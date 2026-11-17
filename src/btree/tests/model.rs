@@ -1,0 +1,357 @@
+//! The model test: long runs of random calls against both the tree and a plain map
+//! of byte vectors, with the snapshot and block accounting checks.
+
+use std::collections::HashSet;
+
+use super::support::{
+    Model, Rng, TestStore, assert_matches, assert_snapshot_matches, dump, is_injected, rk,
+};
+use crate::btree::{BTree, BTreeConfig, BTreeError, Snapshot};
+
+struct Run {
+    seed: u64,
+    steps: usize,
+    config: BTreeConfig,
+    /// Flush after a step with probability `1 / flush_one_in`.
+    flush_one_in: u64,
+    /// Records are keyed `0..keys`, so neighbouring records have adjacent keys.
+    keys: u128,
+    /// Drop every clean node after each flush, so edits load from the store.
+    cold: bool,
+    /// Make the store fail part way through some edits and flushes.
+    failures: bool,
+}
+
+impl Run {
+    fn context(&self, step: usize) -> String {
+        format!(
+            "seed {} step {step} flush 1/{} cold {} failures {} {:?}",
+            self.seed, self.flush_one_in, self.cold, self.failures, self.config
+        )
+    }
+}
+
+/// Small caps that cover the rounding cases, with every tidying setting.
+fn configs(budget: Option<usize>) -> Vec<BTreeConfig> {
+    let mut out = Vec::new();
+    for (n, branch) in [4usize, 5, 6, 7].into_iter().enumerate() {
+        for (m, root_factor) in [1usize, 3].into_iter().enumerate() {
+            let leaf = [8, 5, 13, 16][(n + m) % 4];
+            let mut config = BTreeConfig::new(leaf, branch);
+            config.max_root_entries *= root_factor;
+            config.leaf_merge_threshold = [0, leaf / 2, leaf][(n + m) % 3];
+            config.small_hole_cutoff = [0, leaf, 3 * leaf][(2 * n + m) % 3];
+            config.memory_budget = budget.unwrap_or(1 << 20).max(4 * leaf);
+            out.push(config);
+        }
+    }
+    out
+}
+
+/// The most bytes a removal takes: usually a few leaves, now and then a whole record,
+/// so records grow over a run while large removals still happen.
+fn removal_span(rng: &mut Rng, cap: u64) -> u64 {
+    if rng.below(15) == 0 {
+        u64::MAX
+    } else {
+        4 * cap
+    }
+}
+
+/// Makes the store fail after a few more calls.
+fn arm_failure(tree: &BTree<TestStore>, rng: &mut Rng, most: u64) {
+    if rng.below(2) == 0 {
+        tree.store().fail_reads_after(rng.upto(most));
+    } else {
+        tree.store().fail_writes_after(rng.upto(most));
+    }
+}
+
+/// Whether an edit was applied. Only an injected failure may stop it, and then the
+/// edit must have changed nothing, which the caller checks.
+fn accepted(
+    tree: &BTree<TestStore>,
+    result: Result<(), BTreeError>,
+    armed: bool,
+    context: &str,
+) -> bool {
+    tree.store().heal();
+    match result {
+        Ok(()) => true,
+        Err(err) if armed && is_injected(&err) => false,
+        Err(err) => panic!("{err}: {context}"),
+    }
+}
+
+fn run(run: &Run) {
+    let mut tree = BTree::with_config(TestStore::new(), run.config.clone()).unwrap();
+    let mut rng = Rng::new(run.seed);
+    let cap = run.config.max_leaf_size as u64;
+    let mut model = Model::default();
+    let mut flushed = Model::default();
+    let mut snapshots: Vec<(Snapshot, Model)> = vec![(tree.snapshot(), Model::default())];
+
+    for step in 0..run.steps {
+        let context = run.context(step);
+        let key = rng.below(run.keys as u64) as u128;
+        let len = model.len(key);
+        let roll = rng.below(100);
+        // Whether to make the store fail part way through this edit.
+        let armed = run.failures && rng.below(6) == 0;
+        let edited = match roll {
+            0..30 => {
+                let offset = rng.upto(len);
+                let most = if rng.below(10) == 0 {
+                    30 * cap
+                } else {
+                    3 * cap
+                };
+                let bytes = rng.bytes_upto(most);
+                // A write in pieces may fail after some of them, so only a write of
+                // one piece is made to fail.
+                let armed = armed && bytes.len() <= run.config.memory_budget / 4;
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.write(rk(key), offset, &bytes);
+                if accepted(&tree, result, armed, &context) {
+                    model.write(key, offset, &bytes);
+                }
+                true
+            }
+            30..48 => {
+                let offset = rng.upto(len);
+                let span = removal_span(&mut rng, cap);
+                let length = rng.upto((len - offset).min(span));
+                let bytes = rng.bytes_upto(2 * cap);
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.replace(rk(key), offset, length, &bytes);
+                if accepted(&tree, result, armed, &context) {
+                    model.replace(key, offset, length, &bytes);
+                }
+                true
+            }
+            48..60 => {
+                let offset = rng.upto(len);
+                let amount = 1 + rng.below(3 * cap) as i64;
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.shift(rk(key), offset, amount);
+                if accepted(&tree, result, armed, &context) {
+                    model.shift(key, offset, amount);
+                }
+                true
+            }
+            60..76 => {
+                let offset = rng.upto(len);
+                let span = removal_span(&mut rng, cap);
+                let amount = -(rng.upto(offset.min(span)) as i64);
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.shift(rk(key), offset, amount);
+                if accepted(&tree, result, armed, &context) {
+                    model.shift(key, offset, amount);
+                }
+                true
+            }
+            76..98 => {
+                let offset = rng.upto(len);
+                let length = rng.upto(len - offset);
+                let got = tree.read(rk(key), offset, length).unwrap();
+                let want = &model.get(key)[offset as usize..(offset + length) as usize];
+                assert_eq!(got, want, "read {key} {offset}+{length}: {context}");
+                false
+            }
+            _ => {
+                tree.discard();
+                model = flushed.clone();
+                assert!(!tree.has_pending());
+                true
+            }
+        };
+        if edited {
+            tree.verify()
+                .unwrap_or_else(|e| panic!("verify: {e}: {context}"));
+            assert_matches(&tree, &model, run.keys, &context);
+        }
+        if rng.below(run.flush_one_in) == 0 {
+            if run.failures && rng.below(2) == 0 {
+                // A flush that fails part way publishes nothing and keeps every
+                // pending change. The flush below retries it.
+                let before = tree.snapshot();
+                arm_failure(&tree, &mut rng, 30);
+                let result = tree.flush();
+                tree.store().heal();
+                if let Err(err) = result {
+                    assert!(is_injected(&err), "flush: {err}: {context}");
+                    assert_eq!(tree.snapshot(), before, "{context}");
+                    assert!(tree.has_pending(), "{context}");
+                    tree.verify()
+                        .unwrap_or_else(|e| panic!("verify after a failed flush: {e}: {context}"));
+                    assert_matches(&tree, &model, run.keys, &context);
+                }
+            }
+            let snapshot = tree
+                .flush()
+                .unwrap_or_else(|e| panic!("flush: {e}: {context}"));
+            assert!(!tree.has_pending());
+            assert_eq!(snapshot, tree.snapshot());
+            assert_eq!(snapshot.root, tree.root());
+            assert_snapshot_matches(&tree, snapshot, &model, run.keys, &context);
+            tree.verify()
+                .unwrap_or_else(|e| panic!("verify: {e}: {context}"));
+            flushed = model.clone();
+            snapshots.push((snapshot, model.clone()));
+            if run.cold {
+                tree.drop_clean_nodes();
+                assert_eq!(tree.memory_used(), 0, "{context}");
+            }
+        }
+    }
+
+    let context = run.context(run.steps);
+    let last = tree.flush().unwrap();
+    snapshots.push((last, model.clone()));
+    for (n, (snapshot, model)) in snapshots.iter().enumerate() {
+        assert_snapshot_matches(
+            &tree,
+            *snapshot,
+            model,
+            run.keys,
+            &format!("snapshot {n}: {context}"),
+        );
+    }
+    assert_eq!(tree.store().frees(), 0, "{context}");
+}
+
+/// With no partial flush and no failure, every block in the store belongs to some
+/// flushed version: a flush writes nothing it does not use.
+fn assert_every_block_reachable(tree: &BTree<TestStore>, snapshots: &[Snapshot]) {
+    let mut reachable = HashSet::new();
+    for snapshot in snapshots {
+        if let Some(root) = snapshot.root {
+            dump(tree.store(), root).blocks(&mut reachable);
+        }
+    }
+    let live = tree.store().live();
+    assert!(
+        live.is_subset(&reachable),
+        "{} blocks are unreachable",
+        live.difference(&reachable).count()
+    );
+}
+
+fn runs(budget: Option<usize>, cold: bool, steps: usize) -> Vec<Run> {
+    configs(budget)
+        .into_iter()
+        .enumerate()
+        .map(|(n, config)| Run {
+            seed: 0x5eed_0000
+                + n as u64
+                + if cold { 100 } else { 0 }
+                + if budget.is_some() { 200 } else { 0 },
+            steps,
+            config,
+            flush_one_in: [1, 4, 40][n % 3],
+            keys: 4,
+            cold,
+            failures: false,
+        })
+        .collect()
+}
+
+#[test]
+fn model_with_a_large_budget() {
+    for run in runs(None, false, 400) {
+        self::run(&run);
+    }
+}
+
+#[test]
+fn model_with_a_cold_cache() {
+    for run in runs(None, true, 400) {
+        self::run(&run);
+    }
+}
+
+#[test]
+fn model_with_a_tiny_budget() {
+    for run in runs(Some(256), false, 400) {
+        self::run(&run);
+    }
+}
+
+#[test]
+fn model_with_a_tiny_budget_and_a_cold_cache() {
+    for run in runs(Some(256), true, 300) {
+        self::run(&run);
+    }
+}
+
+#[test]
+fn model_with_default_root_caps_and_long_runs() {
+    for (n, branch) in [4usize, 5].into_iter().enumerate() {
+        self::run(&Run {
+            seed: 0xabc + n as u64,
+            steps: 1500,
+            config: BTreeConfig::new(6, branch),
+            flush_one_in: 25,
+            keys: 6,
+            cold: n == 1,
+            failures: false,
+        });
+    }
+}
+
+#[test]
+fn model_with_injected_failures() {
+    let failing = |mut run: Run| {
+        run.failures = true;
+        run.seed ^= 0xfa11;
+        run.flush_one_in = run.flush_one_in.clamp(2, 6);
+        run
+    };
+    for run in runs(None, false, 400).into_iter().map(failing) {
+        self::run(&run);
+    }
+    for run in runs(Some(256), true, 300).into_iter().map(failing) {
+        self::run(&run);
+    }
+}
+
+/// Every block a flush writes is used by the version it produces.
+#[test]
+fn flushes_write_only_blocks_they_use() {
+    for config in configs(None).into_iter().take(4) {
+        let mut tree = BTree::with_config(TestStore::new(), config.clone()).unwrap();
+        let mut rng = Rng::new(77);
+        let mut model = Model::default();
+        let mut snapshots = Vec::new();
+        for step in 0..300 {
+            let key = rng.below(3) as u128;
+            let len = model.len(key);
+            let offset = rng.upto(len);
+            if rng.below(3) == 0 {
+                let amount = -(rng.upto(offset) as i64);
+                tree.shift(rk(key), offset, amount).unwrap();
+                model.shift(key, offset, amount);
+            } else {
+                let bytes = rng.bytes_upto(20);
+                tree.write(rk(key), offset, &bytes).unwrap();
+                model.write(key, offset, &bytes);
+            }
+            if step % 7 == 0 {
+                snapshots.push(tree.flush().unwrap());
+                assert_every_block_reachable(&tree, &snapshots);
+            }
+        }
+        snapshots.push(tree.flush().unwrap());
+        assert_every_block_reachable(&tree, &snapshots);
+        assert_matches(&tree, &model, 3, "accounting");
+        assert_eq!(tree.store().frees(), 0);
+    }
+}

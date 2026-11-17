@@ -1,0 +1,407 @@
+//! Flush: turns the working tree into a legal stored tree.
+//!
+//! The plan phase settles every dirty node: it tidies leaves and holes, and spreads
+//! branch entries between neighbours until every branch is within its limits. It
+//! reads neighbours when it needs them but writes nothing. The write phase then
+//! writes every dirty node, children before parents.
+
+use crate::block_store::{BlockKey, BlockStore};
+
+use super::BTreeError;
+use super::access::Ctx;
+use super::edit::{grow_root, split_child};
+use super::node::{Branch, Child, Entry, merge_holes};
+
+/// Flushes the working tree and returns its new root.
+pub(crate) fn flush<S: BlockStore>(
+    ctx: &mut Ctx<'_, S>,
+    root: &mut Option<Child>,
+) -> Result<Option<BlockKey>, BTreeError> {
+    plan(ctx, root)?;
+    if let Some(child) = root.as_mut() {
+        write(ctx, child)?;
+    }
+    Ok(root
+        .as_ref()
+        .map(|child| child.block_key().expect("a written root has a block")))
+}
+
+/// The plan phase. On failure the working tree holds the same contents, within the
+/// relaxed limits.
+fn plan<S: BlockStore>(ctx: &mut Ctx<'_, S>, root: &mut Option<Child>) -> Result<(), BTreeError> {
+    let Some(Child::Branch(branch)) = root.as_mut() else {
+        return Ok(());
+    };
+    if !branch.is_dirty() {
+        return Ok(());
+    }
+    let level = branch.level;
+    let result = settle(ctx, &mut branch.entries, level);
+    branch.refresh_mem();
+    if let Err(err) = result {
+        repair(ctx, branch);
+        grow_root(ctx.config, ctx.clock, root);
+        return Err(err);
+    }
+    apply_root_rules(ctx, root);
+    Ok(())
+}
+
+/// Settles `list`, the entries of a branch at `level`, or a pool of such entries.
+///
+/// Afterwards every child in the list is settled, or the list is a single unsettled
+/// node that could not be made legal without neighbours from outside the list. That
+/// node is carried up: the caller settles it once it has neighbours.
+fn settle<S: BlockStore>(
+    ctx: &mut Ctx<'_, S>,
+    list: &mut Vec<Entry>,
+    level: u8,
+) -> Result<(), BTreeError> {
+    if level == 0 {
+        return tidy(ctx, list);
+    }
+    let mut i = 0;
+    while i < list.len() {
+        if list[i].child.is_settled() {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < list.len() && !list[j].child.is_settled() {
+            j += 1;
+        }
+        // Settle each child's own entries first. At level 1 the children's entries
+        // are leaves, and tidying the pool below covers them.
+        if level >= 2 {
+            for entry in &mut list[i..j] {
+                let branch = entry.child.branch_mut();
+                let result = settle(ctx, &mut branch.entries, level - 1);
+                branch.refresh_mem();
+                entry.sync();
+                result?;
+            }
+        }
+        i = settle_run(ctx, list, i, j, level)?;
+    }
+    Ok(())
+}
+
+/// Settles the run of unsettled children `list[i..j]`. Returns the index after the
+/// nodes that replace the run.
+fn settle_run<S: BlockStore>(
+    ctx: &mut Ctx<'_, S>,
+    list: &mut Vec<Entry>,
+    i: usize,
+    j: usize,
+    level: u8,
+) -> Result<usize, BTreeError> {
+    let child_level = level - 1;
+    let mut pool: Vec<Entry> = Vec::new();
+    for entry in list.drain(i..j) {
+        pool.append(&mut into_branch(entry).entries);
+    }
+    // The run now sits between list[..lo] and list[lo..].
+    let mut lo = i;
+    loop {
+        if let Err(err) = settle(ctx, &mut pool, child_level) {
+            restore(ctx, list, lo, pool, child_level);
+            return Err(err);
+        }
+        if pool.is_empty() {
+            return Ok(lo);
+        }
+        if let Some(k) = ctx.config.even_split(pool.len()) {
+            let nodes = spread(ctx.clock, pool, k, child_level);
+            let added = nodes.len();
+            list.splice(lo..lo, nodes);
+            return Ok(lo + added);
+        }
+        // Too few entries, or too many for one node and too few for two: take in a
+        // neighbour, on the right if there is one.
+        let side = if lo < list.len() {
+            lo
+        } else if lo > 0 {
+            lo - 1
+        } else {
+            // Nothing left in this list: carry the pool up as one unsettled node.
+            let node = Branch::dirty(child_level, pool, ctx.clock);
+            list.insert(lo, Entry::branch(Box::new(node)));
+            return Ok(lo + 1);
+        };
+        match take_neighbour(ctx, list, side, child_level) {
+            Ok(mut entries) if side == lo => pool.append(&mut entries),
+            Ok(mut entries) => {
+                lo -= 1;
+                entries.append(&mut pool);
+                pool = entries;
+            }
+            Err(err) => {
+                restore(ctx, list, lo, pool, child_level);
+                return Err(err);
+            }
+        }
+    }
+}
+
+/// Removes `list[index]` and returns its entries, reading it first if it is stored.
+fn take_neighbour<S: BlockStore>(
+    ctx: &Ctx<'_, S>,
+    list: &mut Vec<Entry>,
+    index: usize,
+    level: u8,
+) -> Result<Vec<Entry>, BTreeError> {
+    let entry = &mut list[index];
+    if let Child::Stored(block) = entry.child {
+        let branch = ctx.access.read_child_branch(block, level, entry)?;
+        entry.child = Child::Branch(Box::new(branch));
+    }
+    Ok(into_branch(list.remove(index)).entries)
+}
+
+fn into_branch(entry: Entry) -> Branch {
+    match entry.child {
+        Child::Branch(branch) => *branch,
+        _ => panic!("expected a branch in memory"),
+    }
+}
+
+/// Puts a pool back into `list` at `at` after a failure, as unsettled nodes within
+/// the in-memory limit, so the working tree keeps its contents.
+fn restore<S>(ctx: &Ctx<'_, S>, list: &mut Vec<Entry>, at: usize, pool: Vec<Entry>, level: u8) {
+    let chunk = 2 * ctx.config.max_branch_entries;
+    let mut nodes = Vec::new();
+    let mut pool = pool.into_iter();
+    loop {
+        let part: Vec<Entry> = pool.by_ref().take(chunk).collect();
+        if part.is_empty() {
+            break;
+        }
+        nodes.push(Entry::branch(Box::new(Branch::dirty(
+            level, part, ctx.clock,
+        ))));
+    }
+    list.splice(at..at, nodes);
+}
+
+/// Spreads `pool` evenly over `k` new settled nodes at `level`.
+fn spread(clock: u64, pool: Vec<Entry>, k: usize, level: u8) -> Vec<Entry> {
+    let base = pool.len() / k;
+    let extra = pool.len() % k;
+    let mut pool = pool.into_iter();
+    (0..k)
+        .map(|n| {
+            let part: Vec<Entry> = pool.by_ref().take(base + usize::from(n < extra)).collect();
+            let mut branch = Branch::dirty(level, part, clock);
+            branch.settled = true;
+            Entry::branch(Box::new(branch))
+        })
+        .collect()
+}
+
+/// After a failed plan, splits any in-memory branch that a restored pool left over
+/// the in-memory limit.
+fn repair<S>(ctx: &Ctx<'_, S>, node: &mut Branch) {
+    let mut i = 0;
+    while i < node.entries.len() {
+        if let Child::Branch(child) = &mut node.entries[i].child
+            && child.is_dirty()
+        {
+            repair(ctx, child);
+            node.entries[i].sync();
+            i += split_child(ctx.config, ctx.clock, node, i);
+        }
+        i += 1;
+    }
+    node.refresh_mem();
+}
+
+/// Tidies the leaves and holes of a bottom-level list.
+fn tidy<S: BlockStore>(ctx: &mut Ctx<'_, S>, list: &mut Vec<Entry>) -> Result<(), BTreeError> {
+    let config = ctx.config;
+    let clock = ctx.clock;
+    let cap = config.max_leaf_size;
+
+    // 1. Holes next to holes of the same record are combined.
+    merge_holes(list);
+
+    // 2. A short hole next to a dirty buffer becomes zero bytes.
+    let cutoff = config.small_hole_cutoff as u64;
+    for i in 0..list.len() {
+        let entry = &list[i];
+        if !entry.is_hole() || entry.size >= cutoff {
+            continue;
+        }
+        let (key, size) = (entry.key, entry.size as usize);
+        let near_dirty = (i > 0 && is_dirty_leaf_of(&list[i - 1], key))
+            || list.get(i + 1).is_some_and(|e| is_dirty_leaf_of(e, key));
+        if near_dirty {
+            list[i] = Entry::leaf(vec![0; size], key, clock);
+        }
+    }
+
+    // 3. Dirty buffers next to each other are joined and cut again, full leaves first.
+    let old = std::mem::take(list);
+    let mut run: Option<(u128, Vec<u8>, u64)> = None;
+    for entry in old {
+        match entry.child {
+            Child::Leaf(leaf) if leaf.stored.is_none() => {
+                let leaf = *leaf;
+                match &mut run {
+                    Some((key, bytes, touched)) if *key == entry.key => {
+                        bytes.extend_from_slice(&leaf.bytes);
+                        *touched = (*touched).max(leaf.touched);
+                    }
+                    _ => {
+                        end_run(&mut run, list, cap);
+                        run = Some((entry.key, leaf.bytes, leaf.touched));
+                    }
+                }
+            }
+            child => {
+                end_run(&mut run, list, cap);
+                list.push(Entry {
+                    child,
+                    size: entry.size,
+                    key: entry.key,
+                });
+            }
+        }
+    }
+    end_run(&mut run, list, cap);
+
+    // 4. A dirty leaf below the merge threshold merges into an untouched neighbour of
+    // the same record when the two fit in one leaf: left first, then right.
+    let threshold = config.leaf_merge_threshold as u64;
+    let mut i = 0;
+    while i < list.len() {
+        if is_dirty_leaf_of(&list[i], list[i].key) && list[i].size < threshold {
+            if i > 0 && can_merge(&list[i - 1], &list[i], cap) {
+                let mut bytes = clean_leaf_bytes(ctx, &list[i - 1])?;
+                let entry = list.remove(i);
+                bytes.extend_from_slice(dirty_leaf_bytes(&entry));
+                i -= 1;
+                list[i] = Entry::leaf(bytes, entry.key, clock);
+            }
+            if list[i].size < threshold
+                && i + 1 < list.len()
+                && can_merge(&list[i + 1], &list[i], cap)
+            {
+                let right = clean_leaf_bytes(ctx, &list[i + 1])?;
+                list.remove(i + 1);
+                if let Child::Leaf(leaf) = &mut list[i].child {
+                    leaf.bytes.extend_from_slice(&right);
+                }
+                list[i].sync();
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Ends a run of joined dirty bytes, cutting it into leaves with full ones first.
+fn end_run(run: &mut Option<(u128, Vec<u8>, u64)>, list: &mut Vec<Entry>, cap: usize) {
+    let Some((key, bytes, touched)) = run.take() else {
+        return;
+    };
+    if bytes.len() <= cap {
+        list.push(Entry::leaf(bytes, key, touched));
+    } else {
+        list.extend(
+            bytes
+                .chunks(cap)
+                .map(|c| Entry::leaf(c.to_vec(), key, touched)),
+        );
+    }
+}
+
+fn is_dirty_leaf_of(entry: &Entry, key: u128) -> bool {
+    entry.key == key && matches!(&entry.child, Child::Leaf(leaf) if leaf.stored.is_none())
+}
+
+/// Whether `leaf` can merge into `neighbour`: an untouched leaf of the same record
+/// that the two fit in.
+fn can_merge(neighbour: &Entry, leaf: &Entry, cap: usize) -> bool {
+    let untouched = match &neighbour.child {
+        Child::Stored(_) => true,
+        Child::Leaf(l) => l.stored.is_some(),
+        _ => false,
+    };
+    untouched && neighbour.key == leaf.key && neighbour.size + leaf.size <= cap as u64
+}
+
+fn clean_leaf_bytes<S: BlockStore>(ctx: &Ctx<'_, S>, entry: &Entry) -> Result<Vec<u8>, BTreeError> {
+    match &entry.child {
+        Child::Stored(block) => ctx.access.read_leaf(*block, entry.size),
+        Child::Leaf(leaf) => Ok(leaf.bytes.clone()),
+        _ => panic!("expected a leaf"),
+    }
+}
+
+fn dirty_leaf_bytes(entry: &Entry) -> &[u8] {
+    match &entry.child {
+        Child::Leaf(leaf) => &leaf.bytes,
+        _ => panic!("expected a leaf in memory"),
+    }
+}
+
+/// The rules for the root, once its entries are settled.
+fn apply_root_rules<S>(ctx: &Ctx<'_, S>, root: &mut Option<Child>) {
+    let config = ctx.config;
+    loop {
+        let Some(Child::Branch(branch)) = root.as_mut() else {
+            return;
+        };
+        if branch.entries.is_empty() {
+            *root = None;
+            return;
+        }
+        if branch.entries.len() == 1 && branch.level > 0 {
+            let level = branch.level - 1;
+            let only = branch.entries.pop().expect("one entry");
+            *root = Some(match only.child {
+                // Carried up: its entries become the root's own, one level lower.
+                Child::Branch(child) if !child.settled && child.is_dirty() => {
+                    Child::Branch(Box::new(Branch::dirty(level, child.entries, ctx.clock)))
+                }
+                // A settled child becomes the root.
+                child => child,
+            });
+            continue;
+        }
+        if branch.entries.len() > config.max_root_entries {
+            // Over ROOT_MAX, which is at least 2 * MIN, the entries always split evenly.
+            let k = config
+                .even_split(branch.entries.len())
+                .expect("over the root cap, the entries split evenly");
+            let level = branch.level;
+            let nodes = spread(ctx.clock, std::mem::take(&mut branch.entries), k, level);
+            let up = level.checked_add(1).expect("the tree is too tall");
+            *root = Some(Child::Branch(Box::new(Branch::dirty(up, nodes, ctx.clock))));
+            continue;
+        }
+        return;
+    }
+}
+
+/// The write phase: writes every dirty node under and including `child`, children
+/// before parents. A node is recorded as clean as soon as its write succeeds.
+fn write<S: BlockStore>(ctx: &mut Ctx<'_, S>, child: &mut Child) -> Result<(), BTreeError> {
+    match child {
+        Child::Leaf(leaf) if leaf.stored.is_none() => {
+            debug_assert!(leaf.bytes.len() <= ctx.config.max_leaf_size);
+            leaf.stored = Some(ctx.access.write_leaf(&leaf.bytes)?);
+            leaf.touched = ctx.clock;
+        }
+        Child::Branch(branch) if branch.stored.is_none() => {
+            for entry in &mut branch.entries {
+                write(ctx, &mut entry.child)?;
+            }
+            branch.stored = Some(ctx.access.write_branch(branch.level, &branch.entries)?);
+            branch.settled = true;
+            branch.touched = ctx.clock;
+        }
+        _ => {}
+    }
+    Ok(())
+}
