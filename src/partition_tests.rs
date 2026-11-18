@@ -54,6 +54,13 @@ fn cluster_setup(
     c
 }
 
+#[test]
+fn the_default_caps_are_the_default_tree_shape() {
+    let default = crate::btree::BTreeConfig::default();
+    assert_eq!(tree_config(TreeCaps::DEFAULT), default);
+    assert_eq!(crate::partition::caps_of(&default), Some(TreeCaps::DEFAULT));
+}
+
 fn cluster(name: &str, members: usize) -> SimCluster {
     cluster_setup(name, SimConfig::default(), members, |_| {})
 }

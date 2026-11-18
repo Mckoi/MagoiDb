@@ -22,6 +22,15 @@ pub struct TreeCaps {
 }
 
 impl TreeCaps {
+    /// The shape of [`BTreeConfig::default`](crate::btree::BTreeConfig::default):
+    /// 4,096-byte leaves, 102 entries a branch, and a root of up to `2 * MIN`, where
+    /// `MIN` is `floor(2 * 102 / 3)`, 68.
+    pub const DEFAULT: TreeCaps = TreeCaps {
+        max_leaf_size: 4096,
+        max_branch_entries: 102,
+        max_root_entries: 136,
+    };
+
     pub(crate) fn encode(&self, w: &mut Writer) {
         w.u32(self.max_leaf_size);
         w.u16(self.max_branch_entries);

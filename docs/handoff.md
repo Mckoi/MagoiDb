@@ -4,9 +4,10 @@ This is for whoever continues the work, a person or a new session. It says what 
 original request asked for, what is done, and how to do the rest. Read `CLAUDE.md`
 first for the architecture, then this, then each plan before you build from it.
 
-Written on 18 November 2026. Nothing in this work is committed. The last commit is
-`5270999`, and about 50 files are changed or new in the working tree. The user makes
-every commit.
+Written on 18 November 2026, and kept up to date as the work goes on. The work up to
+and including the review's fixes (section 6) is committed, as `046278b`. What came
+after it is in the working tree and not committed: see section 2. The user makes every
+commit.
 
 ## 1. The original request
 
@@ -48,7 +49,7 @@ The rules that came with it, to keep following:
 | Item | State |
 | --- | --- |
 | 1. Throughput steps 1 to 4 | Done. Step 5 and the tidy-up (step 6) are items 5 below. |
-| 2. Client API steps 1 to 4 | Not started. Blocked on assumptions 1 to 5, 7 and 8. |
+| 2. Client API steps 1 to 4 | Done, not committed: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. Waiting for the user's commit before item 3. |
 | 3. Append steps 1 to 5 | Not started. Its review is unfinished, and assumptions 1, 2, 4, 5 and 6 are open. |
 | 4. Client API step 5 and tidy-up | Not started. |
 | 5. Throughput step 5 and tidy-up | Not started. Step 5 waits on the gate in section 8 of that plan. |
@@ -75,31 +76,40 @@ with the numbers measured.
 
 Section 6 lists the four bugs the review found and the small fixes. All are fixed,
 with a test for each, and recorded in the throughput and load-findings plans'
-Implementation notes. 323 tests pass. Nothing of it is committed.
+Implementation notes. 323 tests passed. All of it is committed in `046278b`.
 
 ### Item 2: the client API plan, steps 1 to 4
 
-1. **Ask the user** about the open assumptions in `docs/client-api-plan.md`
-   ("Assumptions to confirm"): 1 (`io::Write` overwrites and extends, inserting is a
-   method of its own), 2 (one writable handle at a time), 3 (a pool of client sets),
-   4 (a failed flush loses the changes), 5 (`transact` retries `Stale`, `Conflict` and
-   `BaseTooOld` up to 10 times and resumes an in-doubt commit once), 7 (the module is
-   `magoi`, with `Magoi::local` as the only way in) and 8 (the defaults). Record the
-   answers in that section, and change the Status line from "proposed".
-2. **Check the plan against the code as it now is.** It was written before the work
-   above. Two notes are already in it: the block client now waits out `NoServers`
-   (section 4, the `CountServers` wait is still needed), and the throughput plan's
-   load tool exists already. Also check what it says about `PartitionClient` against
-   the cached location, and anything about the block client against `write_many`.
-3. **Build steps 1 to 4** of its section 13, one at a time, stopping after each:
-   1. tree additions (`into_store`, `TreeCaps::DEFAULT`, `next_key_after`);
+1. **Ask the user** about the open assumptions. *Done:* the user accepted 1 to 5, 7
+   and 8 as written, on 18 November 2026. The plan's "Your answers" records it, the
+   points are marked **(agreed)** where the plan states them, and the Status line says
+   agreed.
+2. **Check the plan against the code as it now is.** *Done:* nothing conflicts with a
+   decided or agreed point. The plan's Implementation notes list what was found
+   (`BTree::append` comes only with the append plan, so end writes use `write` until
+   then; the two new messages take the variant count to 69; one `Registry` can serve
+   every partition server).
+3. **Build steps 1 to 4** of its section 13. *Done.* The user asked, after step 1, to
+   go on through step 4 and review all of it together, so steps 2 to 4 ran one after
+   another, each ending with the three checks:
+   1. tree additions (`into_store`, `TreeCaps::DEFAULT`, `next_key_after`). *Built:*
+      325 tests pass, clippy and fmt are clean. `next_key_after`
+      takes an `Option<RecordKey>` (`None` for the first key), and has an `_at` form;
+      the plan's Implementation notes say so. `CLAUDE.md` already lists both, and no
+      longer counts `into_store` among the test-only hooks;
    2. the system (`CountServers`, `Magoi::local`, the connector, the pool,
       `create_partition`, `partition`), then transactions (`Tx`, the write set,
-      `put_system`, `commit`, `transact`, `resume`), each part ending with the checks;
-   3. record handles (`Record` with `Read` and `Seek`, then `RecordMut` with `Write`);
-   4. views and keys.
-   `CountServers` is a new message: the wire tests count message variants (67 now) and
-   need a sample of it.
+      `put_system`, `commit`, `transact`, `resume`). *Built:* 344 tests pass, clippy
+      and fmt are clean, and the `magoi` tests passed five runs in a row. The plan's
+      Implementation notes list what it fills in (the `Settings` and `LocalConfig`
+      shapes, the address scheme, the lock, the wait between attempts);
+   3. record handles (`Record` with `Read` and `Seek`, then `RecordMut` with `Write`).
+      *Built:* 353 tests pass, clippy and fmt are clean;
+   4. views and keys. *Built:* 358 tests pass, clippy and fmt are clean.
+   `CLAUDE.md` has a short "Client API" section and lists the module; the plan's
+   tidy-up (item 4) brings it fully up to date. The directory lock uses
+   `std::fs::File::try_lock` (stable in Rust 1.100; a second lock fails, in the same
+   process too).
 
 ### Item 3: the append plan, steps 1 to 5
 
@@ -260,3 +270,28 @@ them.
 - Counters: tick-only batches are counted, and a batch whose sync failed is not.
 - A service stopped by a failed sync looks silent in the load tool; its error is seen
   only at join.
+
+## 7. The review of item 2
+
+An agent reviewed the client API work (steps 1 to 4) against the plan and the code
+under it. Each finding was checked against the code, and the user chose to fix them
+all. The client API plan's Implementation notes ("After a review of steps 1 to 4")
+record each fix and its test.
+
+- **Bug, fixed:** a failed `RecordMut::insert` applied in pieces (larger than a
+  quarter of the tree's budget) left the handle's length stale, so a later `delete`
+  could underflow. Every failed edit of a handle now reads the length again, or marks
+  it stale for the next operation.
+- **Minor, fixed:** a gathered run that failed to apply left the position past the
+  lost bytes; it now goes back to the run's start.
+- **Test defect, fixed:** the transaction model test assumed edits that cancel out
+  send nothing; it now tracks whether an edit changed the tree, on two seeds.
+- **Gaps, filled:** tests for each edit by method failing, for `Magoi::local` failing
+  (time-out, and a server that cannot open part way), and for the partition client
+  replaced after a `resume` still in doubt.
+- **Doc, fixed:** `Head::EMPTY` no longer says a new partition's head is index 0.
+- **Found sound:** the commit order and `transact`'s rules, the write set on every
+  edit path, the pool on every path and its addresses, `Keys` and `next_key_after`,
+  startup and shutdown order, the wire messages, and that the in-doubt, wait and
+  handle-failure tests take the paths they are named for. No departure from a decided
+  or agreed point.

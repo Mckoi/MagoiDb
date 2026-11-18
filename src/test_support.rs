@@ -3,11 +3,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
+use crate::magoi::{Connector, Magoi, Settings};
 use crate::partition::{
     PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
 };
@@ -182,6 +184,10 @@ pub(crate) struct SimCluster {
     /// The merge functions every partition server starts with.
     pub(crate) registry: Registry<ClusterBlockStore<SimEndpoint>>,
     next_node: u64,
+    /// The next address a [`SimConnector`] of this cluster gives out.
+    connector_addresses: Arc<AtomicU64>,
+    /// The addresses its connectors have released, in order.
+    released: Arc<Mutex<Vec<NodeId>>>,
     // Last, so it is removed after the services above have closed their files.
     dir: TempDir,
 }
@@ -205,6 +211,8 @@ impl SimCluster {
             partition_config: sim_partition_config(),
             registry: Registry::new(),
             next_node: 1000,
+            connector_addresses: Arc::new(AtomicU64::new(FIRST_CONNECTOR_ADDRESS)),
+            released: Arc::new(Mutex::new(Vec::new())),
             dir: TempDir::new(name),
         };
         cluster.start_lookup();
@@ -318,6 +326,57 @@ impl SimCluster {
     /// A new client.
     pub(crate) fn client(&mut self, config: ClientConfig) -> ClusterBlockStore<SimEndpoint> {
         ClusterBlockStore::new(self.endpoint(), NodeId::LOOKUP, config)
+    }
+
+    /// A [`Magoi`] over this cluster. Every one of this cluster's handles gives out
+    /// addresses from one counter.
+    pub(crate) fn magoi(&self, settings: Settings) -> Magoi<SimConnector> {
+        let connector = SimConnector {
+            network: self.network.clone(),
+            next: Arc::clone(&self.connector_addresses),
+            released: Arc::clone(&self.released),
+        };
+        Magoi::with_connector(connector, settings)
+    }
+
+    /// The addresses this cluster's connectors have released, in order.
+    pub(crate) fn released(&self) -> Vec<NodeId> {
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// Where a [`SimConnector`]'s addresses start: above [`SimCluster::endpoint`]'s and
+/// below the simulator's hosted threads'.
+const FIRST_CONNECTOR_ADDRESS: u64 = 1 << 20;
+
+/// A [`Connector`] over a [`SimNetwork`], so that the client API runs under faults.
+pub(crate) struct SimConnector {
+    network: SimNetwork,
+    next: Arc<AtomicU64>,
+    released: Arc<Mutex<Vec<NodeId>>>,
+}
+
+impl Connector for SimConnector {
+    type Endpoint = SimEndpoint;
+
+    fn endpoint(&self) -> SimEndpoint {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.network.endpoint(NodeId(id))
+    }
+
+    fn lookup(&self) -> NodeId {
+        NodeId::LOOKUP
+    }
+
+    fn release(&self, id: NodeId) {
+        self.network.close(id);
+        self.released
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id);
     }
 }
 

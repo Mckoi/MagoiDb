@@ -49,7 +49,9 @@ pub struct Head {
 }
 
 impl Head {
-    /// The head of a new partition: index 0 and the empty tree.
+    /// Index 0 and the empty tree: the base of a log with no entries yet. A new
+    /// partition's head is the no-op entry of its first epoch, at index 1, once a
+    /// primary has been appointed; that entry also holds the empty tree.
     pub const EMPTY: Head = Head {
         index: 0,
         root: None,
@@ -77,6 +79,11 @@ pub struct PendingCommit {
 impl PendingCommit {
     pub fn commit_id(&self) -> u64 {
         self.commit_id
+    }
+
+    /// The name of the partition the commit is for.
+    pub fn partition(&self) -> &str {
+        &self.name
     }
 
     /// The root the commit proposed.
@@ -528,8 +535,10 @@ impl<E: Endpoint> PartitionClient<E> {
         }
     }
 
-    /// Waits for `d`, dropping whatever arrives.
-    fn pause(&mut self, d: Duration) {
+    /// Waits for `d` on this client's endpoint, dropping whatever arrives, so that a
+    /// simulated network's clock moves while it waits. It returns early if the
+    /// endpoint is closed.
+    pub fn pause(&mut self, d: Duration) {
         let until = self.endpoint.now().after(d);
         while self.endpoint.now() < until {
             if self.wait(&[], until).is_none() && self.endpoint.is_closed() {

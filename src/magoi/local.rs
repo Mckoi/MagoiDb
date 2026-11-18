@@ -1,0 +1,322 @@
+//! A whole system in this process, on a [`LocalNetwork`].
+//!
+//! Addresses are fixed, because the lookup journal and the partition logs keep them:
+//! the lookup service is at 0, block server `i` at `1 + i`, partition server `i` at
+//! `2^16 + i`, and clients from `2^24` up to below `2^32`, where [`LocalHost`]'s
+//! worker addresses start. Each server's directory is named by its number, so a
+//! restart from the same directory gives each server its files and its address back.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use super::{Connector, Error, Magoi, Settings};
+use crate::block_server::{BlockServer, BlockServerConfig};
+use crate::block_store::ClusterBlockStore;
+use crate::host::LocalHost;
+use crate::lookup::{LookupConfig, LookupService};
+use crate::partition::{PartitionServer, PartitionServerConfig, Registry};
+use crate::service::Service;
+use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
+use crate::wire::{Message, NodeId, decode_frame, encode_frame};
+
+const FIRST_BLOCK_SERVER: u64 = 1;
+const FIRST_PARTITION_SERVER: u64 = 1 << 16;
+const FIRST_CLIENT: u64 = 1 << 24;
+/// Where [`LocalHost`] starts giving out worker addresses.
+const CLIENTS_END: u64 = 1 << 32;
+
+/// The name of the lock file in a system's directory.
+const LOCK_FILE: &str = "magoi.lock";
+
+/// How a system in this process is made up.
+#[derive(Clone)]
+pub struct LocalConfig {
+    pub block_servers: usize,
+    pub partition_servers: usize,
+    /// The lookup service's settings, the two replication counts among them.
+    pub lookup: LookupConfig,
+    pub block_server: BlockServerConfig,
+    pub partition_server: PartitionServerConfig,
+    /// The merge functions the partition servers know, by type.
+    pub registry: Registry<ClusterBlockStore<LocalEndpoint>>,
+    /// The clients' settings.
+    pub settings: Settings,
+    /// How long [`Magoi::local`] waits for every server to register.
+    pub start_timeout: Duration,
+    /// How often each service ticks.
+    pub tick: Duration,
+}
+
+impl Default for LocalConfig {
+    /// Three block servers and three partition servers, each kind replicated three
+    /// ways, every service at its defaults, syncing included, the registry with
+    /// `records`, and 20 seconds to start.
+    fn default() -> Self {
+        Self {
+            block_servers: 3,
+            partition_servers: 3,
+            lookup: LookupConfig::default(),
+            block_server: BlockServerConfig::default(),
+            partition_server: PartitionServerConfig::default(),
+            registry: Registry::new(),
+            settings: Settings::default(),
+            start_timeout: Duration::from_secs(20),
+            tick: Duration::from_millis(10),
+        }
+    }
+}
+
+impl LocalConfig {
+    /// Refuses a config that cannot make a working system.
+    fn check(&self) -> io::Result<()> {
+        let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why.to_string()));
+        if self.block_servers < self.lookup.replication {
+            return refuse("fewer block servers than the lookup service's replication");
+        }
+        if self.partition_servers < self.lookup.partition_replication {
+            return refuse("fewer partition servers than the partition replication");
+        }
+        if self.block_servers as u64 >= FIRST_PARTITION_SERVER - FIRST_BLOCK_SERVER {
+            return refuse("too many block servers for their addresses");
+        }
+        if self.partition_servers as u64 >= FIRST_CLIENT - FIRST_PARTITION_SERVER {
+            return refuse("too many partition servers for their addresses");
+        }
+        if self.tick.is_zero() {
+            return refuse("the tick must be longer than zero");
+        }
+        self.lookup.validate().or_else(refuse)
+    }
+}
+
+/// The connector of a system in this process: endpoints on its [`LocalNetwork`], at
+/// addresses from a counter that no other part of the system uses.
+#[derive(Debug)]
+pub struct LocalConnector {
+    network: LocalNetwork,
+    next: AtomicU64,
+}
+
+impl Connector for LocalConnector {
+    type Endpoint = LocalEndpoint;
+
+    /// A new endpoint. Addresses are never given out twice.
+    ///
+    /// # Panics
+    ///
+    /// Once every one of the 4,278,190,080 client addresses has been given out.
+    fn endpoint(&self) -> LocalEndpoint {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            id < CLIENTS_END,
+            "the system has given out every client address"
+        );
+        self.network.endpoint(NodeId(id))
+    }
+
+    fn lookup(&self) -> NodeId {
+        NodeId::LOOKUP
+    }
+
+    fn release(&self, id: NodeId) {
+        self.network.close(id);
+    }
+}
+
+/// Waits for a service's thread to finish.
+type Join = Box<dyn FnOnce() + Send>;
+
+/// The services of a system in this process, stopped when it is dropped: each in turn,
+/// from the last started, closing its address and waiting for its thread. Then the
+/// directory's lock is released.
+struct LocalSystem {
+    network: LocalNetwork,
+    services: Mutex<Vec<(NodeId, Join)>>,
+    _lock: File,
+}
+
+impl LocalSystem {
+    fn spawn<S: Service + Send + 'static>(&mut self, id: NodeId, service: S, tick: Duration) {
+        let thread = self.network.spawn(id, service, tick);
+        let join = Box::new(move || {
+            // A service that panicked or stopped on a failed sync has already stopped.
+            let _ = thread.join();
+        });
+        super::lock(&self.services).push((id, join));
+    }
+}
+
+impl Drop for LocalSystem {
+    fn drop(&mut self) {
+        let services = std::mem::take(&mut *super::lock(&self.services));
+        for (id, join) in services.into_iter().rev() {
+            self.network.close(id);
+            join();
+        }
+    }
+}
+
+/// Takes the lock on `dir`, or fails if another system holds it, in this process or
+/// another.
+fn lock_dir(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK_FILE))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!("{} is in use by another system", dir.display()),
+        )),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+impl Magoi<LocalConnector> {
+    /// Starts a whole system in this process, in `dir`: a lookup service, block servers
+    /// and partition servers, each on its own thread and in a subdirectory of its own.
+    /// Starting again from the same directory recovers from the files. A restart needs
+    /// at least as many servers of each kind as before: one left out is a server that
+    /// is down.
+    ///
+    /// It returns once every server has registered with the lookup service. It holds a
+    /// lock on `dir` while the system runs. Every failure is an [`Error::Io`]: a config
+    /// that cannot work, a directory in use, a service that cannot open its files, or
+    /// servers that do not register within `start_timeout`.
+    pub fn local(dir: impl AsRef<Path>, config: LocalConfig) -> Result<Self, Error> {
+        Self::start_local(dir.as_ref(), config).map_err(Error::Io)
+    }
+
+    fn start_local(dir: &Path, config: LocalConfig) -> io::Result<Self> {
+        config.check()?;
+        std::fs::create_dir_all(dir)?;
+        let network = LocalNetwork::new();
+        // Built first, so that a failure part way stops what has started.
+        let mut system = LocalSystem {
+            network: network.clone(),
+            services: Mutex::new(Vec::new()),
+            _lock: lock_dir(dir)?,
+        };
+        let tick = config.tick;
+        let lookup = LookupService::open(dir.join("lookup"), config.lookup.clone())?;
+        system.spawn(NodeId::LOOKUP, lookup, tick);
+        // One host, so that every worker gets an address of its own.
+        let host = LocalHost::new(network.clone());
+        for i in 0..config.block_servers as u64 {
+            let server = BlockServer::open(
+                dir.join(format!("block-{i}")),
+                config.block_server.clone(),
+                NodeId::LOOKUP,
+                host.clone(),
+            )?;
+            system.spawn(NodeId(FIRST_BLOCK_SERVER + i), server, tick);
+        }
+        for i in 0..config.partition_servers as u64 {
+            let id = NodeId(FIRST_PARTITION_SERVER + i);
+            let server = PartitionServer::open(
+                dir.join(format!("partition-{i}")),
+                config.partition_server.clone(),
+                id,
+                NodeId::LOOKUP,
+                host.clone(),
+                config.registry.clone(),
+            )?;
+            system.spawn(id, server, tick);
+        }
+        let connector = LocalConnector {
+            network,
+            next: AtomicU64::new(FIRST_CLIENT),
+        };
+        let magoi = Self::assemble(connector, config.settings, Some(Box::new(system)));
+        magoi.wait_for_servers(
+            config.block_servers,
+            config.partition_servers,
+            config.start_timeout,
+        )?;
+        Ok(magoi)
+    }
+}
+
+impl<C: Connector> Magoi<C> {
+    /// Asks the lookup service how many servers are alive until there are `blocks`
+    /// block servers and `partitions` partition servers, or `timeout` passes.
+    pub(super) fn wait_for_servers(
+        &self,
+        blocks: usize,
+        partitions: usize,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        let connector = &self.inner.connector;
+        let endpoint = connector.endpoint();
+        let id = endpoint.id();
+        let result = count_until(&endpoint, connector.lookup(), blocks, partitions, timeout);
+        drop(endpoint);
+        connector.release(id);
+        result
+    }
+}
+
+fn count_until<E: Endpoint>(
+    endpoint: &E,
+    lookup: NodeId,
+    blocks: usize,
+    partitions: usize,
+    timeout: Duration,
+) -> io::Result<()> {
+    const POLL: Duration = Duration::from_millis(50);
+    let deadline = endpoint.now().after(timeout);
+    let mut seen = (0, 0);
+    let mut request = 0;
+    loop {
+        let now = endpoint.now();
+        if now >= deadline || endpoint.is_closed() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{} of {blocks} block servers and {} of {partitions} partition servers \
+                     registered within {timeout:?}",
+                    seen.0, seen.1
+                ),
+            ));
+        }
+        request += 1;
+        endpoint.send(
+            lookup,
+            encode_frame(request, endpoint.id(), &Message::CountServers),
+        );
+        let until = now.after(POLL).min(deadline);
+        // Waits out the poll interval whatever comes, so a quick answer that is not
+        // yet enough does not ask again at once.
+        loop {
+            let now = endpoint.now();
+            if now >= until {
+                break;
+            }
+            let Some((from, frame)) = endpoint.recv(until.since(now)) else {
+                break;
+            };
+            let Ok(frame) = decode_frame(&frame) else {
+                continue;
+            };
+            if from != lookup || frame.request_id != request {
+                continue;
+            }
+            if let Message::ServerCount {
+                block_servers,
+                partition_servers,
+            } = frame.message
+            {
+                seen = (block_servers as usize, partition_servers as usize);
+                if seen.0 >= blocks && seen.1 >= partitions {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}

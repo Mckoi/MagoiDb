@@ -589,6 +589,45 @@ impl<S: BlockStore> BTree<S> {
         verify::stored(&self.access, &self.config, at.root)
     }
 
+    /// The lowest record key above `after`, or the lowest of all when `after` is
+    /// `None`, including pending changes. `None` when there is no such record. It is one
+    /// walk from the root, which keeps nothing it reads.
+    pub fn next_key_after(
+        &self,
+        after: Option<RecordKey>,
+    ) -> Result<Option<RecordKey>, BTreeError> {
+        let root = locate::working_root(&self.access, self.root.as_ref())?;
+        self.next_key_in(root, after)
+    }
+
+    /// [`next_key_after`](Self::next_key_after) as of `at`.
+    pub fn next_key_after_at(
+        &self,
+        at: Snapshot,
+        after: Option<RecordKey>,
+    ) -> Result<Option<RecordKey>, BTreeError> {
+        let root = locate::stored_root(&self.access, at.root)?;
+        self.next_key_in(root, after)
+    }
+
+    /// Gives back the store, dropping the working tree and any pending change. Every
+    /// flushed version stays in the store, so another tree can open one again.
+    pub fn into_store(self) -> S {
+        self.access.into_store()
+    }
+
+    fn next_key_in(
+        &self,
+        root: Option<View<'_>>,
+        after: Option<RecordKey>,
+    ) -> Result<Option<RecordKey>, BTreeError> {
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        let key = locate::next_key(&self.access, &root, after.map(RecordKey::as_u128))?;
+        Ok(key.map(RecordKey))
+    }
+
     /// The record's start as an absolute position, and its length, in the working tree.
     fn bounds(&self, key: RecordKey) -> Result<(u64, u64), BTreeError> {
         let root = locate::working_root(&self.access, self.root.as_ref())?;
@@ -672,10 +711,6 @@ fn out_of_bounds(key: RecordKey, offset: u64, length: u64, record_len: u64) -> B
 impl<S: BlockStore> BTree<S> {
     pub(crate) fn store(&self) -> &S {
         self.access.store()
-    }
-
-    pub(crate) fn into_store(self) -> S {
-        self.access.into_store()
     }
 
     /// Drops every clean node from memory, so later edits read from the store.

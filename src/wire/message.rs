@@ -118,6 +118,14 @@ pub enum Message {
     },
     /// No such block, or no such allocation.
     NotFound,
+    /// Asks how many servers of each kind are alive.
+    CountServers,
+    /// The block servers and partition servers heard from within the heartbeat
+    /// timeout.
+    ServerCount {
+        block_servers: u32,
+        partition_servers: u32,
+    },
 
     // A block server to the lookup service.
     /// Announces a server and the blocks it holds.
@@ -461,6 +469,8 @@ const NO_SERVERS: u8 = 14;
 const LOCATE: u8 = 15;
 const LOCATED: u8 = 16;
 const NOT_FOUND: u8 = 17;
+const COUNT_SERVERS: u8 = 18;
+const SERVER_COUNT: u8 = 19;
 const REGISTER_SERVER: u8 = 20;
 const SERVER_REGISTERED: u8 = 21;
 const HEARTBEAT: u8 = 22;
@@ -578,6 +588,8 @@ impl Message {
             Message::Locate { .. } => LOCATE,
             Message::Located { .. } => LOCATED,
             Message::NotFound => NOT_FOUND,
+            Message::CountServers => COUNT_SERVERS,
+            Message::ServerCount { .. } => SERVER_COUNT,
             Message::RegisterServer { .. } => REGISTER_SERVER,
             Message::ServerRegistered { .. } => SERVER_REGISTERED,
             Message::Heartbeat => HEARTBEAT,
@@ -651,6 +663,8 @@ impl Message {
             LOCATE => "Locate",
             LOCATED => "Located",
             NOT_FOUND => "NotFound",
+            COUNT_SERVERS => "CountServers",
+            SERVER_COUNT => "ServerCount",
             REGISTER_SERVER => "RegisterServer",
             SERVER_REGISTERED => "ServerRegistered",
             HEARTBEAT => "Heartbeat",
@@ -718,10 +732,18 @@ impl Message {
             Message::RegisterClient
             | Message::NoServers
             | Message::NotFound
+            | Message::CountServers
             | Message::Heartbeat
             | Message::Reregister
             | Message::Ok => {}
             Message::ClientRegistered { client_id } => w.u32(*client_id),
+            Message::ServerCount {
+                block_servers,
+                partition_servers,
+            } => {
+                w.u32(*block_servers);
+                w.u32(*partition_servers);
+            }
             Message::ServerRegistered { existing_below } => w.u64(*existing_below),
             Message::NextBlock { full, failed } => {
                 w.option_u64(*full);
@@ -1130,6 +1152,11 @@ impl Message {
                 state: BlockState::decode(r)?,
             },
             NOT_FOUND => Message::NotFound,
+            COUNT_SERVERS => Message::CountServers,
+            SERVER_COUNT => Message::ServerCount {
+                block_servers: r.u32()?,
+                partition_servers: r.u32()?,
+            },
             REGISTER_SERVER => {
                 let n = r.count(9)?;
                 let blocks = (0..n)
@@ -1497,6 +1524,11 @@ mod tests {
             Message::Pong { token: u64::MAX },
             Message::RegisterClient,
             Message::ClientRegistered { client_id: 7 },
+            Message::CountServers,
+            Message::ServerCount {
+                block_servers: 3,
+                partition_servers: u32::MAX,
+            },
             Message::NextBlock {
                 full: None,
                 failed: None,
@@ -1970,8 +2002,8 @@ mod tests {
         let mut kinds: Vec<u8> = every_message().iter().map(Message::kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        // Every one of the 67 variants appears, some more than once.
-        assert_eq!(kinds.len(), 67);
+        // Every one of the 69 variants appears, some more than once.
+        assert_eq!(kinds.len(), 69);
     }
 
     #[test]

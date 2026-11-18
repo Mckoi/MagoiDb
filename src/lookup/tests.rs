@@ -858,3 +858,26 @@ fn the_lookup_service_restarting_during_an_appointment() {
     let out = send_all(&mut s, P4, Message::Heartbeat, 1500);
     assert_eq!(out[0].message, Message::Reregister);
 }
+
+#[test]
+fn count_servers_counts_live_servers_of_each_kind() {
+    let dir = TempDir::new("count_servers");
+    let mut s = service(dir.path());
+    let count = |s: &mut LookupService, now| match call(s, Message::CountServers, now) {
+        Some(Message::ServerCount {
+            block_servers,
+            partition_servers,
+        }) => (block_servers, partition_servers),
+        other => panic!("unexpected reply {other:?}"),
+    };
+    assert_eq!(count(&mut s, 0), (0, 0));
+    register_servers(&mut s, [1, 2, 3], 0);
+    register_partition_servers(&mut s, &[NodeId(500), NodeId(501)], 0);
+    assert_eq!(count(&mut s, 0), (3, 2));
+    // Block server 3 and partition server 501 fall silent.
+    for id in [1, 2, 500] {
+        assert_eq!(call_from(&mut s, NodeId(id), Message::Heartbeat, 800), None);
+    }
+    assert_eq!(count(&mut s, 1000), (3, 2));
+    assert_eq!(count(&mut s, 1500), (2, 1));
+}

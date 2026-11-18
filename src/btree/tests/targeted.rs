@@ -139,6 +139,57 @@ fn worked_example_walks() {
 }
 
 #[test]
+fn next_key_walks() {
+    let (spec, config) = worked_example();
+    let (mut tree, mut model) = fixture(&spec, config);
+    let at = tree.snapshot();
+    let next = |tree: &BTree<TestStore>, after: Option<u128>| {
+        tree.next_key_after(after.map(rk))
+            .unwrap()
+            .map(RecordKey::as_u128)
+    };
+    // Record 10 spans both bottom branches: the next after it is in the second.
+    for (after, want) in [
+        (None, Some(5)),
+        (Some(0), Some(5)),
+        (Some(5), Some(10)),
+        (Some(7), Some(10)),
+        (Some(10), Some(20)),
+        (Some(20), Some(30)),
+        (Some(30), None),
+        (Some(u128::MAX), None),
+    ] {
+        assert_eq!(next(&tree, after), want, "after {after:?}");
+    }
+    // One walk: the root and one bottom branch, and nothing kept.
+    let reads = tree.store().read_count();
+    assert_eq!(next(&tree, Some(10)), Some(20));
+    assert_eq!(tree.store().read_count() - reads, 2);
+    assert_eq!(tree.memory_used(), 0);
+
+    // Pending changes count: record 20 gone, and a record made of a hole alone.
+    tree.replace(rk(20), 0, 300, &[]).unwrap();
+    model.replace(20, 0, 300, &[]);
+    tree.shift(rk(25), 0, 100).unwrap();
+    model.shift(25, 0, 100);
+    assert_eq!(next(&tree, Some(10)), Some(25));
+    assert_eq!(next(&tree, Some(25)), Some(30));
+    assert_matches(&tree, &model, 40, "after the edits");
+    // The version before them still has record 20.
+    let before = tree.next_key_after_at(at, Some(rk(10))).unwrap();
+    assert_eq!(before, Some(rk(20)));
+    check_and_flush(&mut tree, &model, 40);
+
+    // An empty tree has no keys.
+    let empty = BTree::with_config(TestStore::new(), BTreeConfig::new(16, 4)).unwrap();
+    assert_eq!(empty.next_key_after(None).unwrap(), None);
+    assert_eq!(
+        empty.next_key_after_at(empty.snapshot(), None).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn walks_over_holes() {
     let spec = branch(vec![
         branch(vec![leaf(1, 10, 1), Spec::Hole(1, 1000), leaf(1, 5, 2)]),

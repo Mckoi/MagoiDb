@@ -192,7 +192,7 @@ pub(crate) fn majority(n: usize) -> usize {
 
 impl LookupService {
     /// The partition servers heard from within `heartbeat_timeout` of `now`.
-    fn live_partition_servers(&self, now: Time) -> Vec<NodeId> {
+    pub(super) fn live_partition_servers(&self, now: Time) -> Vec<NodeId> {
         self.partitions
             .servers
             .iter()

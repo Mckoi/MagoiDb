@@ -193,6 +193,34 @@ pub(crate) fn record_bounds<S: BlockStore>(
     }
 }
 
+/// The lowest record key under `node` above `after`, or the lowest of all when `after`
+/// is `None`. One walk: at each level it goes into the first entry whose highest key is
+/// above `after`. That child holds such a key, so the bottom-level entry the walk
+/// reaches is the next record's.
+pub(crate) fn next_key<S: BlockStore>(
+    access: &Access<S>,
+    node: &Branch,
+    after: Option<u128>,
+) -> Result<Option<u128>, BTreeError> {
+    let Some(entry) = node
+        .entries
+        .iter()
+        .find(|e| after.is_none_or(|a| e.key > a))
+    else {
+        return Ok(None);
+    };
+    if node.level == 0 {
+        return Ok(Some(entry.key));
+    }
+    let child = child_branch(access, entry, node.level - 1)?;
+    match next_key(access, &child, after)? {
+        Some(key) => Ok(Some(key)),
+        None => Err(BTreeError::Corrupt(
+            "a branch's key is above every key beneath it",
+        )),
+    }
+}
+
 /// Appends the bottom-level entries of record `key` under `node` to `out`, as grafts.
 /// Reads branches only. Returns true once the walk has passed the record's end.
 pub(crate) fn record_grafts<S: BlockStore>(

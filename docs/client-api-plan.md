@@ -10,7 +10,9 @@ Decisions that came from you are marked **(decided)**. Points you accepted when 
 proposed them are marked **(agreed)**. Everything else is my choice, and the ones worth
 your attention are listed in [Assumptions to confirm](#assumptions-to-confirm).
 
-**Status:** proposed. Nothing is built.
+**Status:** agreed on 18 November 2026: every assumption is answered. Build steps 1 to
+4 exist; step 5 (faster walks) and the tidy-up do not. The
+[Implementation notes](#implementation-notes) say where the code departs from the plan.
 
 Four things are easy to miss:
 
@@ -106,7 +108,8 @@ pub trait Connector: Send + Sync + 'static {
 ```
 
 - **`Magoi::local(dir, LocalConfig)`** starts a whole system in this process, on a
-  `LocalNetwork`, wired the way `on_local_threads` wires it today:
+  `LocalNetwork`, wired the way `on_local_threads` wires it today. It is the only
+  public way in for now, in a module named `magoi`. **(agreed)**
   - a lookup service, `block_servers` block servers and `partition_servers` partition
     servers, each in its own subdirectory of `dir`, with workers through `LocalHost`;
   - the sync settings on (they can be turned off for tests);
@@ -165,14 +168,15 @@ pub trait Connector: Send + Sync + 'static {
 ## 5. The pool of client sets
 
 A client set is a `PartitionClient` and a `ClusterBlockStore`, each on its own
-endpoint.
+endpoint. Each transaction or view takes a set of its own, rather than sharing one
+client behind a lock. **(agreed)**
 
 - `begin` takes a set from the pool, or makes one if the pool is empty. The set returns
   to the pool when the transaction or view ends.
 - **Their caches stay warm** across transactions, and a new transaction doesn't
   register a new client id.
 - The store goes into the transaction's `BTree`, and comes back out with a public
-  `BTree::into_store`. Today that function is test-only.
+  `BTree::into_store`. Before step 1 that function was test-only.
 - The pool keeps at most `max_idle_sets` idle sets (default 8), and drops the rest.
 - **A dropped set releases its two addresses** with `Connector::release`.
   `LocalNetwork` keeps an address's inbox until the address is closed, so a set
@@ -271,6 +275,8 @@ impl<C: Connector> Tx<C> {
 | `Err(Error::Tree(_))` from the flush | Never sent. | Start again. The changes are lost. |
 | `Err(Error::Partition(_))` | The partition service could not be reached or refused the request. Not added. | Start again later. The changes are lost. |
 
+- A failed flush loses the changes, as a rejection does: `commit` takes the
+  transaction by value and does not give it back. **(agreed)**
 - `BaseTooOld` and `Conflict` arrive as `Rejected`. So does `UnknownBase`, which a
   base read from the head should never get.
 - `Superseded` can't arise, because a client whose commit ended in doubt sends
@@ -292,7 +298,7 @@ It runs the closure on a new transaction and commits it.
 
 - **On `Rejected`** with `Stale`, `Conflict` or `BaseTooOld`, it runs the closure again
   from the new head, up to `max_attempts` (default 10) times in all. Any other
-  rejection is returned.
+  rejection is returned. **(agreed)**
 - **Between attempts it waits** a random time, up to a bound that starts at
   `retry_backoff` (default 2 ms) and doubles with each attempt, up to `max_backoff`
   (default 250 ms). **(agreed)**
@@ -346,6 +352,7 @@ wrapping this module's `Error` (`io::Error::other`). The inherent methods return
 
 - **`Write` overwrites, and extends at the end**, as a file does. The tree's own
   `write` inserts. Inserting, deleting and holes are inherent methods instead.
+  **(agreed)**
 - **Seeking past the end** is allowed, as for a file. A read there returns `Ok(0)`, which
   means the end. A write there first opens a hole with `shift`, so the gap reads as
   zeros and costs no space.
@@ -359,6 +366,7 @@ wrapping this module's `Error` (`io::Error::other`). The inherent methods return
 borrows the transaction exclusively.
 
 - Only one `RecordMut` can be open at a time, and none alongside a `Record`.
+  **(agreed)**
 - The compiler enforces this, and it enforces that every handle is gone before
   `commit`, which takes the transaction by value.
 - This is also what makes it safe for a handle to remember things about its record.
@@ -389,7 +397,8 @@ walk that can fail, which is why `record` and `record_mut` both return a `Result
 
 **Writes at the end are cheap.** A write run that starts at the record's length is
 applied with `BTree::append`, so `seek(SeekFrom::End(0))` followed by `write_all` reads
-no leaf. It is still an ordinary change in the write set, and conflicts with another
+no leaf. `BTree::append` comes with the append plan (its step 2), after steps 1 to 4
+here, so until then such a run is applied with the tree's `write` at the end. It is still an ordinary change in the write set, and conflicts with another
 client's change to the record. Only the explicit `append` calls that the append plan
 adds merge with other clients' appends (its section 6). Until that plan is built, a
 write at the end is an ordinary write.
@@ -530,8 +539,8 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
    seeking.
 6. **Tidy-up.** Update the Architecture section of `CLAUDE.md`.
 
-The service throughput plan's load tool (its step 1) can be written with this API if
-step 2 here comes first.
+The service throughput plan's load tool (its step 1) was built first, on the clients
+directly, so it does not use this API.
 
 ## 14. Later
 
@@ -600,4 +609,223 @@ Your answers:
 - **6, 9, 10, 11, 12, 13 and 14:** accepted. These seven were my choices in the fixes
   that followed the review of 18 November 2026, and are marked **(agreed)** where the
   plan states them.
-- **1 to 5, 7 and 8** are still open.
+- **1 to 5, 7 and 8:** accepted as written, on 18 November 2026, and also marked
+  **(agreed)** where the plan states them. The defaults of 8 are agreed as listed.
+
+## Implementation notes
+
+Checked against the code on 18 November 2026, before building, after the service
+throughput and load-findings work:
+
+- **`BTree::append` does not exist yet.** It comes with the append plan's step 2, so
+  until then a write run at a record's end is applied with the tree's `write` (section
+  7 now says so).
+- **The load tool** was built first, on the clients directly (section 13 now says so).
+- **The partition client** keeps where it found each primary, and `commit` starts from
+  that cached location. Nothing here depends on it: `resume` from any set of the pool
+  finds the primary again through the lookup service, as section 5 assumes.
+  `PendingCommit` already holds the partition's name, so `PendingCommit::partition` is
+  an accessor only. `pause` exists, private.
+- **The block client writes through `write_many`** in windows of `max_in_flight`
+  bytes, and waits out `NoServers` within its budget. The transaction's tree uses it
+  as it is.
+- **One `Registry` in `LocalConfig` serves every partition server**: it is `Clone`,
+  and its factories are shared.
+- **`CountServers` and `ServerCount` are two messages**, so the wire tests' count of
+  variants goes from 67 to 69.
+
+Step 1, the tree additions, is built:
+
+- **`BTree::into_store`** is public, and documented as dropping the working tree and
+  any pending change.
+- **`TreeCaps::DEFAULT`** is 4,096-byte leaves, 102 entries a branch and a root of 136
+  (`2 * MIN`). The test `the_default_caps_are_the_default_tree_shape` checks that
+  `tree_config` and `caps_of` map it to `BTreeConfig::default()` and back. The load
+  tool's `commits` uses it in place of `caps_of(&BTreeConfig::default())`.
+- **`next_key_after` takes an `Option<RecordKey>`**, where section 9 has a key:
+  `None` asks for the lowest key of all, so the first step of `keys` needs no call of
+  its own. It returns `Result<Option<RecordKey>, BTreeError>`. There is also
+  `next_key_after_at(snapshot, after)`, as the tree's other reads have an `_at` form,
+  for a stored version. The walk (`locate::next_key`) goes into the first entry whose
+  key is above `after` at each level. A child under such an entry that holds no key
+  above `after` is reported `Corrupt`.
+- **Tests:** `assert_matches` and `assert_snapshot_matches` now also walk every key
+  from the start and check the next key after each key, so every model run and every
+  targeted case that uses them checks the walk, on the working tree and on each
+  version. `next_key_walks` covers a record that spans two bottom branches, pending
+  removals, a record of one hole, an older version, the empty tree, and counts the
+  walk's reads (the root and one bottom branch) with nothing kept in memory.
+
+Step 2, the system and transactions, is built (`src/magoi.rs`, `src/magoi/`). Its two
+parts were built one after the other and the checks run once, at the end of the step,
+not after each part. Where it departs from the plan or fills in what it leaves open:
+
+- **Settings.** The clients' settings are one `Settings` struct, the same for every
+  way in: `block_client` (a `ClientConfig`, whose `cache_budget` is the plan's
+  `cache_budget`), `partition_client`, `tree_memory_budget`, `write_buffer`,
+  `max_idle_sets`, `max_attempts`, `retry_backoff` and `max_backoff`, with the agreed
+  defaults. `Magoi::settings` returns them.
+- **`LocalConfig`** holds each service's whole config rather than a few fields:
+  `lookup` (with the two replication counts), `block_server`, `partition_server`,
+  plus `block_servers`, `partition_servers`, `registry`, `settings`, `start_timeout`
+  and `tick` (10 ms). The sync settings are those configs' own (`sync_journal`,
+  `sync_writes`, `sync_log`), on by default, so a test turns them off there, with
+  quicker heartbeats.
+- **Addresses** are fixed, because the lookup journal and the partition logs keep
+  them: the lookup service at 0, block server `i` at `1 + i`, partition server `i` at
+  `2^16 + i`, clients from `2^24` to below `2^32`, where `LocalHost`'s workers start.
+  Directories are `lookup`, `block-<i>` and `partition-<i>`. `LocalConnector` never
+  gives an address out twice, and panics once all of them are used. The config check
+  refuses counts that would overlap the ranges, a zero tick, and a `LookupConfig` that
+  fails its own `validate`, besides too few servers for the replication counts.
+- **The lock** is the file `magoi.lock` in `dir`, held with `File::try_lock`. One that
+  is held fails `ErrorKind::ResourceBusy`, in this process too. Every failure of
+  `Magoi::local` is an `Error::Io`, as agreed: `InvalidInput` for a config,
+  `ResourceBusy` for the lock, `TimedOut` for servers that do not register.
+- **Stopping.** The services are held by one value that the last handle drops last,
+  after the idle sets have released their addresses: it closes each service's address
+  and waits for its thread, partition servers first and the lookup service last, then
+  drops the lock. A start that fails part way stops what it had started the same way.
+- **Workers are told to stop, not waited for.** A block server's disk worker and a
+  partition server's merge workers are stopped by closing their endpoints when their
+  service is dropped (`WorkerHost::stop` does not wait), so one in the middle of a job
+  may still run for a moment after `Magoi::local`'s system has stopped and released
+  its lock. A restart in the same process straight away could then meet a temporary
+  file that an old disk worker is still writing.
+- **The pool.** A set's block client is moved into the transaction's tree and back out
+  with `into_store`. Every way out of a call gives the set back (a guard, `Lease`, and
+  `Tx`'s `Drop`), an error from `begin` or the closure and a panic included.
+- **After a commit in doubt** the partition client is replaced, as agreed, and also
+  after a `resume` that is still in doubt, so the rule is the same for both.
+- **The wait between attempts** is uniform from zero to the bound, the bound being
+  `retry_backoff` doubled for each attempt after the first, up to `max_backoff`. The
+  generator is splitmix64, seeded with the set's first partition-client address and
+  kept in the set, so successive calls go on with the sequence.
+- **Reads of system keys** (`len`, `get`) are allowed; only edits refuse them.
+- **A key is noted before its edit is applied**, as the plan says, so a key whose edit
+  then fails (an out-of-bounds `delete`, say) is still in the write set. That can only
+  make a commit conflict more often, never less.
+- **Small additions:** `Partition::head`, `name`, `kind` and `caps`; `Tx::partition`;
+  `From<Error> for io::Error` (an `Error::Io` gives back its own error), for the
+  record handles.
+- **A new partition's head is at index 1**, the no-op entry of its first epoch, on the
+  empty tree, and each restart adds another no-op entry. The tests had assumed
+  `Head::EMPTY` at first.
+- **Around the module:** `PartitionClient::pause` is public and
+  `PendingCommit::partition` exists. For the tests, `SimNetwork::close` closes a client
+  address, `test_support::SimConnector` gives out addresses from `2^20` on a
+  `SimCluster`'s network, and `SimCluster::magoi` makes a handle over it. The
+  simulator's baseline tests pass unchanged.
+- **For the tests**, `SimConnector` records the addresses it releases
+  (`SimCluster::released`), so the pool's bound and the replacement after a commit in
+  doubt are checked by the addresses closed, not only by the idle sets.
+- **Tests** (`src/magoi/tests.rs`, `tests/local.rs`; the lookup's is in
+  `lookup/tests.rs`): `CountServers` counting live servers of each kind; the
+  thread-safety bounds; the `io::Error` conversion; partitions created and found; the
+  by-offset edits against a model in a `records` partition and a `HeadOnly` one, with
+  dropped transactions; two transactions on one base, merged or rejected as the type
+  says; `transact` retrying a conflict, its waits on the network's clock within their
+  doubling bounds, and giving up after `max_attempts`; an error from the closure;
+  the three in-doubt cases (added, then rejected and run again, still in doubt and
+  then resumed by hand once the servers are back), with the set's new partition
+  client and same block client; `resume` refusing another partition's commit; system
+  keys; `put_system` for a type made for the test; the write set; a transaction that
+  changed nothing sending no frame; the pool's bound; and on `LocalNetwork` four
+  threads transacting on records of their own, a restart from the same directory, and
+  a directory in use and too few servers refused.
+
+Step 3, the record handles, is built (`src/magoi/record.rs`). What it fills in:
+
+- **Both handles** have `key`, `len` and `is_empty`, and `Debug`. `RecordMut::len`
+  counts the gathered bytes.
+- **The write buffer.** A run is applied as one `replace` of the bytes it overwrites,
+  or as a `write` when it starts at the record's end (section 7's note on
+  `BTree::append`). A write at least as large as the buffer is applied as it is,
+  without being copied, so `write_buffer` 0 applies every write as it comes.
+- **Holes for writes past the end** are opened when a run starts there, with a
+  `shift` at the record's end, so the run itself always starts within the record.
+- **Edits by method.** `insert` and `insert_zeros` move the position past what they
+  add, as a write does; `delete` and `truncate` leave it. Past the end, `insert` and
+  `insert_zeros` open a hole to the position first. `delete` of bytes not all in the
+  record fails `OutOfBounds`, as the tree's edits do. `truncate` beyond the length
+  extends the record with a hole, as a file's `set_len` does.
+- **System keys.** `record_mut` refuses one when it opens (`Error::SystemKey`);
+  `record` reads one.
+- **The write set.** A handle notes its key before its first applied edit, not when
+  it opens, so a handle that only reads and seeks notes nothing.
+- **A failed apply** drops the gathered bytes and reads the record's length again,
+  since an edit applied in pieces may have left some of them (since the review below,
+  every failed edit of a handle does, and the position goes back). `finish` reports the
+  failure and leaves nothing for `Drop` to apply; `Drop` keeps the transaction's first
+  stored error.
+- **Seeks before the start** (and past `u64::MAX`) fail `InvalidInput` and leave the
+  position as it was.
+- **A bug the model test found**, fixed before the step ended: `RecordMut::len`
+  counted where the last run had started even once it was applied, so a `truncate`
+  after a run reported the old length.
+- **Tests** (`src/magoi/tests/handles.rs`): `Read`, `Write` and `Seek` with every
+  edit by method against a model of a file, with write buffers of 0, 5 and 64 bytes;
+  `BufReader`, `BufWriter`, `read_to_end` and `io::copy` both ways; runs applied in
+  order with edits by method and before reads; a seek between two writes that
+  continue each other keeping one run, an empty write past the end doing nothing and
+  a write there opening a hole; seeks before the start and reads past the end; a
+  record cut to nothing being gone; a handle that only reads noting nothing; and a
+  failure left by a dropped handle and one reported by `finish`. For those two the
+  record is written through another set, held meanwhile, with neighbour reads off;
+  the handle opens before the block servers stop (opening reads branches); and the
+  servers start again before the commit, so that the error the commit returns can
+  only be the handle's.
+
+Step 4, views and keys, is built (`src/magoi/view.rs`):
+
+- **`View`** has `head` (the entry it reads), `partition`, `len`, `get`, `record` and
+  `keys`, and holds a client set while it lives. `view_at` of an index the log does
+  not have fails `PartitionError::NotFound`, as `PartitionClient::entry` does.
+- **`Keys`** is the iterator of `Tx::keys` and `View::keys`, over
+  `BTree::next_key_after`. It ends at the first system key, since those are the
+  highest of all, and after the first error, and is a `FusedIterator`. A start of
+  `Included(0)` asks for the lowest key, and one of `Excluded(u128::MAX)` yields
+  nothing. A transaction's keys include its pending changes.
+- **Tests** (`src/magoi/tests/views.rs`): a view that does not change while later
+  commits land; `view_at` for each of several versions, through a `BufReader` and
+  its keys, and past the end of the log; keys in every combination of bounds at the
+  edges (0, the last key below the system keys, `u128::MAX` and random ones) against
+  the expected keys, in a `records` partition, whose write set is present and not
+  yielded, and a `HeadOnly` one, and a transaction's keys with pending changes; the
+  iterator ending after an error, on a set that has read nothing once the block
+  servers stop; and views taking and giving back sets.
+
+Steps 1 to 4 end with 358 tests passing, and clippy and fmt clean. `CLAUDE.md` has a
+short section on the module now; the tidy-up after step 5 brings it up to date.
+
+After a review of steps 1 to 4 (by an agent, on 18 November 2026), these were fixed,
+each with a test that fails without its fix where it is a code change. 363 tests pass.
+
+- **A failed edit by a handle left its length wrong.** An insert larger than a quarter
+  of the tree's budget is applied in pieces, and the pieces before a failed one stay,
+  but `RecordMut::insert` returned without reading the length again, so reads, seeks
+  from the end and a later `delete` (which could underflow) went wrong. Now every
+  failed edit of a handle reads the length again; if that fails too, the handle marks
+  it stale and its next operation reads it first
+  (`a_failed_insert_in_pieces_leaves_the_length_the_tree_has`,
+  `a_length_that_cannot_be_read_again_is_read_at_the_next_operation`).
+- **A dropped run left the position past it.** When a gathered run fails to apply, a
+  position at its end now goes back to where it started, so a write there again does
+  not open a hole over the lost bytes
+  (`a_dropped_run_takes_the_position_back_to_its_start`). A position the caller moved
+  elsewhere stays.
+- **`edits_by_offset_against_a_model` held only for its seed.** It took a transaction
+  whose edits cancel out (a `put` then a `remove` of a missing record) to send
+  nothing, but such a transaction has changes pending and adds an entry, as section 6
+  says. The test now tracks whether an edit changed the tree, and runs seeds 7 and 13,
+  where 13 failed before.
+- **Failure paths now tested:** each edit by method failing on a leaf no server can
+  give (`failed_edits_by_method_leave_the_handle_as_it_was`); `Magoi::local` timing
+  out and failing part way, each stopping what it started and freeing the directory
+  (`a_start_that_fails_stops_what_it_started_and_frees_the_directory`); and the
+  partition client replaced after a `resume` that is still in doubt, checked by the
+  addresses released.
+- **The doc of `Head::EMPTY`** said a new partition's head is index 0; it is the
+  first epoch's no-op entry, at index 1.
+
+The review found no departure from a decided or agreed point.

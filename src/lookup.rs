@@ -548,6 +548,10 @@ impl Service for LookupService {
             Message::RegisterClient => self.register_client(),
             Message::NextBlock { full, failed } => self.next_block(*full, *failed, now, out),
             Message::Locate { block_id } => Some(self.locate(*block_id)),
+            Message::CountServers => Some(Message::ServerCount {
+                block_servers: count(self.live_servers(now).len()),
+                partition_servers: count(self.live_partition_servers(now).len()),
+            }),
             Message::RegisterServer { blocks } => {
                 self.register_server(from, blocks, now, out);
                 Some(Message::ServerRegistered {
@@ -677,6 +681,11 @@ impl Service for LookupService {
             self.repair(now, out);
         }
     }
+}
+
+/// A count of servers as a message carries it.
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]

@@ -42,7 +42,7 @@ use db::btree::{BTree, BTreeConfig, RecordKey};
 use db::lookup::{LookupConfig, LookupService};
 use db::partition::{
     CommitError, LocalHost, PartitionClient, PartitionClientConfig, PartitionError,
-    PartitionServer, PartitionServerConfig, RECORDS, Registry, caps_of, merge, tree_config,
+    PartitionServer, PartitionServerConfig, RECORDS, Registry, TreeCaps, merge, tree_config,
 };
 use db::service::{Histogram, RunCounters, RunSettings, RunStats};
 use db::transport::{Endpoint, LocalEndpoint, LocalNetwork};
@@ -955,7 +955,7 @@ fn commits(options: &Options) -> Result<()> {
     for (clients, partitions) in [(1, 1), (4, 1), (4, 4)] {
         let cluster = Cluster::temporary(options, 3)?;
         let mut admin = cluster.partitions();
-        let caps = caps_of(&BTreeConfig::default()).unwrap();
+        let caps = TreeCaps::DEFAULT;
         let deadline = Instant::now() + Duration::from_secs(60);
         for p in 0..partitions {
             let name = format!("p{p}");

@@ -74,7 +74,6 @@ impl<S: BlockStore> Access<S> {
         &self.store
     }
 
-    #[cfg(test)]
     pub(crate) fn into_store(self) -> S {
         self.store
     }

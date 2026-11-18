@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, MemoryBlockStore};
 use crate::btree::node::{Child, Entry, decode_branch, encode_branch};
@@ -227,6 +228,35 @@ pub(super) fn assert_matches<S: BlockStore>(
         );
     }
     assert_eq!(tree.total_len().unwrap(), model.total(), "total: {context}");
+    assert_keys(|after| tree.next_key_after(after), model, keys, context);
+}
+
+/// Checks that `next`, a key walk, steps through exactly the model's records from the
+/// start, and finds the right next record after every key below `keys` and after each
+/// record.
+pub(super) fn assert_keys(
+    next: impl Fn(Option<RecordKey>) -> Result<Option<RecordKey>, BTreeError>,
+    model: &Model,
+    keys: u128,
+    context: &str,
+) {
+    let want: Vec<u128> = model.records.keys().copied().collect();
+    let mut walked = Vec::new();
+    let mut after = None;
+    while let Some(key) = next(after).unwrap() {
+        walked.push(key.as_u128());
+        after = Some(key);
+    }
+    assert_eq!(walked, want, "keys: {context}");
+    for key in (0..keys).chain(want.iter().copied()) {
+        let expected = model
+            .records
+            .range((Bound::Excluded(key), Bound::Unbounded))
+            .next()
+            .map(|(k, _)| *k);
+        let got = next(Some(rk(key))).unwrap().map(RecordKey::as_u128);
+        assert_eq!(got, expected, "next key after {key}: {context}");
+    }
 }
 
 /// Checks that version `at` holds exactly the model's records.
@@ -256,6 +286,12 @@ pub(super) fn assert_snapshot_matches<S: BlockStore>(
         tree.total_len_at(at).unwrap(),
         model.total(),
         "total: {context}"
+    );
+    assert_keys(
+        |after| tree.next_key_after_at(at, after),
+        model,
+        keys,
+        context,
     );
 }
 

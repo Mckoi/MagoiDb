@@ -5,6 +5,7 @@ pub mod block_store;
 pub mod btree;
 pub mod host;
 pub mod lookup;
+pub mod magoi;
 pub mod partition;
 pub mod service;
 pub mod transport;

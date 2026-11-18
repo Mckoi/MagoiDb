@@ -1,0 +1,434 @@
+//! Record handles: one record of a transaction or view, with a position, read, written
+//! and moved through the `std::io` traits.
+
+use std::fmt;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+
+use super::{Connector, Error, LocalConnector, Store, Tx, check_key};
+use crate::btree::{BTree, RecordKey};
+
+/// Where a seek lands, or `InvalidInput` for a position before the start or past
+/// `u64::MAX`. The position is left alone when it fails.
+fn seek_target(from: SeekFrom, position: u64, len: u64) -> io::Result<u64> {
+    let target = match from {
+        SeekFrom::Start(n) => Some(n),
+        SeekFrom::End(d) => len.checked_add_signed(d),
+        SeekFrom::Current(d) => position.checked_add_signed(d),
+    };
+    target.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a seek before the start of the record",
+        )
+    })
+}
+
+/// Reads up to `buf.len()` bytes of `key` from `position`, which may be past the end.
+fn read_at<S: crate::block_store::BlockStore>(
+    tree: &BTree<S>,
+    key: RecordKey,
+    position: u64,
+    len: u64,
+    buf: &mut [u8],
+) -> Result<usize, Error> {
+    let n = (buf.len() as u64).min(len.saturating_sub(position));
+    if n == 0 {
+        return Ok(0);
+    }
+    let bytes = tree.read(key, position, n)?;
+    buf[..bytes.len()].copy_from_slice(&bytes);
+    Ok(bytes.len())
+}
+
+/// A read-only handle on one record of a transaction or a view.
+///
+/// It learns the record's length when it opens, and nothing can change the record
+/// while it is open, so seeking from the end costs no walk. A read past the end
+/// returns `Ok(0)`.
+pub struct Record<'a, C: Connector = LocalConnector> {
+    tree: &'a BTree<Store<C>>,
+    key: RecordKey,
+    position: u64,
+    len: u64,
+}
+
+impl<'a, C: Connector> Record<'a, C> {
+    pub(super) fn open(tree: &'a BTree<Store<C>>, key: RecordKey) -> Result<Self, Error> {
+        let len = tree.record_len(key)?;
+        Ok(Self {
+            tree,
+            key,
+            position: 0,
+            len,
+        })
+    }
+
+    pub fn key(&self) -> RecordKey {
+        self.key
+    }
+
+    /// The record's length. 0 for a missing record.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<C: Connector> fmt::Debug for Record<'_, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Record")
+            .field("key", &self.key)
+            .field("position", &self.position)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Connector> Read for Record<'_, C> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = read_at(self.tree, self.key, self.position, self.len, buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<C: Connector> Seek for Record<'_, C> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.position = seek_target(from, self.position, self.len)?;
+        Ok(self.position)
+    }
+}
+
+/// A handle that reads and writes one record of a transaction. It borrows the
+/// transaction exclusively, so it is the only one open, and it is gone before
+/// `commit`.
+///
+/// `Write` overwrites and extends at the end, as for a file; inserting, deleting and
+/// holes are methods of their own. Seeking past the end is allowed: a write there
+/// first opens a hole, which reads as zeros and costs no space.
+///
+/// Writes that continue each other are gathered, up to `write_buffer` bytes, and
+/// applied as one edit when a write does not continue the run, when the buffer is
+/// full, and before a read, an edit by method, `flush` or [`finish`](Self::finish).
+/// A seek only moves the position. A handle dropped with bytes still gathered applies
+/// them, and if that fails the transaction's `commit` returns the error; `finish`
+/// reports it directly, and is what code should normally call.
+///
+/// If applying the gathered bytes fails, they are dropped, and a position at their end
+/// goes back to where they started, so it is never past bytes that were not written.
+/// After any failed edit the handle reads the record's length again, since an edit
+/// applied in pieces may have left some of them.
+pub struct RecordMut<'a, C: Connector = LocalConnector> {
+    tx: &'a mut Tx<C>,
+    key: RecordKey,
+    position: u64,
+    /// The record's length in the tree, without the gathered bytes.
+    applied: u64,
+    /// Where the gathered run starts. It is never past `applied`.
+    run_start: u64,
+    run: Vec<u8>,
+    capacity: usize,
+    /// Whether `applied` may be wrong: an edit failed, and so did reading the length
+    /// again. The next operation reads it first.
+    pub(super) stale: bool,
+    /// Runs and edits applied to the tree, for the tests.
+    #[cfg(test)]
+    pub(super) edits: usize,
+}
+
+impl<'a, C: Connector> RecordMut<'a, C> {
+    pub(super) fn open(tx: &'a mut Tx<C>, key: RecordKey) -> Result<Self, Error> {
+        check_key(key)?;
+        let applied = tx.tree().record_len(key)?;
+        let capacity = tx.partition().magoi.inner.settings.write_buffer;
+        Ok(Self {
+            tx,
+            key,
+            position: 0,
+            applied,
+            run_start: 0,
+            run: Vec::new(),
+            capacity,
+            stale: false,
+            #[cfg(test)]
+            edits: 0,
+        })
+    }
+
+    pub fn key(&self) -> RecordKey {
+        self.key
+    }
+
+    /// The record's length, the gathered bytes included. After a failed edit whose
+    /// length could not be read again, it is the last length known until the next
+    /// operation reads it.
+    pub fn len(&self) -> u64 {
+        if self.run.is_empty() {
+            self.applied
+        } else {
+            self.applied.max(self.run_end())
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Inserts `bytes` at the position, and moves past them. Past the end, a hole
+    /// fills the gap first.
+    pub fn insert(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.prepare()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.reach_position()?;
+        self.edit(|tree, key, at| tree.write(key, at, bytes))?;
+        self.applied += bytes.len() as u64;
+        self.position += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Removes `n` bytes from the position, which must all be in the record. The
+    /// position stays.
+    pub fn delete(&mut self, n: u64) -> Result<(), Error> {
+        self.prepare()?;
+        if n == 0 {
+            return Ok(());
+        }
+        self.edit(|tree, key, at| tree.replace(key, at, n, &[]))?;
+        self.applied -= n;
+        Ok(())
+    }
+
+    /// Inserts `n` zero bytes at the position as a hole, which costs no space, and
+    /// moves past them.
+    pub fn insert_zeros(&mut self, n: u64) -> Result<(), Error> {
+        self.prepare()?;
+        if n == 0 {
+            return Ok(());
+        }
+        self.reach_position()?;
+        let amount = i64::try_from(n).map_err(|_| crate::btree::BTreeError::TooLarge)?;
+        self.edit(|tree, key, at| tree.shift(key, at, amount))?;
+        self.applied += n;
+        self.position += n;
+        Ok(())
+    }
+
+    /// Cuts the record to `len` bytes, or extends it to `len` with a hole. The
+    /// position stays. A record cut to nothing is gone.
+    pub fn truncate(&mut self, len: u64) -> Result<(), Error> {
+        self.prepare()?;
+        let applied = self.applied;
+        if len < applied {
+            self.edit_at(len, |tree, key, at| {
+                tree.replace(key, at, applied - len, &[])
+            })?;
+        } else if len > applied {
+            self.open_hole(len)?;
+        }
+        self.applied = len;
+        Ok(())
+    }
+
+    /// Applies the gathered bytes and ends the handle, reporting any failure.
+    pub fn finish(mut self) -> Result<(), Error> {
+        self.apply()
+    }
+
+    fn run_end(&self) -> u64 {
+        self.run_start + self.run.len() as u64
+    }
+
+    /// Applies the gathered run, then makes sure the length is known: what every
+    /// operation that reads or edits the tree does first.
+    fn prepare(&mut self) -> Result<(), Error> {
+        self.apply()?;
+        if self.stale {
+            self.applied = self.tx.tree().record_len(self.key)?;
+            self.stale = false;
+        }
+        Ok(())
+    }
+
+    /// Applies the gathered run as one edit: it overwrites what is there and extends
+    /// past the end. After a failure the gathered bytes are dropped, and a position at
+    /// their end goes back to where they started.
+    fn apply(&mut self) -> Result<(), Error> {
+        if self.run.is_empty() {
+            return Ok(());
+        }
+        let run = std::mem::take(&mut self.run);
+        let start = self.run_start;
+        let end = start + run.len() as u64;
+        let result = self.apply_run(start, &run);
+        if result.is_err() && self.position == end {
+            self.position = start;
+        }
+        // The allocation is kept for the next run.
+        self.run = run;
+        self.run.clear();
+        result
+    }
+
+    fn apply_run(&mut self, start: u64, bytes: &[u8]) -> Result<(), Error> {
+        let over = (bytes.len() as u64).min(self.applied - start);
+        self.edit_at(start, |tree, key, at| {
+            if over == 0 {
+                tree.write(key, at, bytes)
+            } else {
+                tree.replace(key, at, over, bytes)
+            }
+        })?;
+        self.applied = self.applied.max(start + bytes.len() as u64);
+        Ok(())
+    }
+
+    /// Opens a hole from the end to the position, if the position is past the end.
+    fn reach_position(&mut self) -> Result<(), Error> {
+        if self.position > self.applied {
+            self.open_hole(self.position)?;
+        }
+        Ok(())
+    }
+
+    /// Extends the record with a hole to `len`.
+    fn open_hole(&mut self, len: u64) -> Result<(), Error> {
+        let amount =
+            i64::try_from(len - self.applied).map_err(|_| crate::btree::BTreeError::TooLarge)?;
+        let end = self.applied;
+        self.edit_at(end, |tree, key, at| tree.shift(key, at, amount))?;
+        self.applied = len;
+        Ok(())
+    }
+
+    /// An edit at the position. See [`edit_at`](Self::edit_at).
+    fn edit(
+        &mut self,
+        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
+    ) -> Result<(), Error> {
+        self.edit_at(self.position, f)
+    }
+
+    /// Notes the key in the write set, then applies one edit at `at`. A handle that
+    /// only reads notes nothing. After a failure it reads the length again, since an
+    /// edit applied in pieces, a large insert, may have left some of them; if that
+    /// fails too, the next operation reads it first.
+    fn edit_at(
+        &mut self,
+        at: u64,
+        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
+    ) -> Result<(), Error> {
+        self.tx.note(self.key)?;
+        #[cfg(test)]
+        {
+            self.edits += 1;
+        }
+        if let Err(err) = f(self.tx.tree_mut(), self.key, at) {
+            match self.tx.tree().record_len(self.key) {
+                Ok(len) => self.applied = len,
+                Err(_) => self.stale = true,
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<usize, Error> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if !self.run.is_empty() && self.position != self.run_end() {
+            self.apply()?;
+        }
+        if self.run.is_empty() {
+            self.prepare()?;
+            self.reach_position()?;
+            self.run_start = self.position;
+            // A write as large as the buffer is applied as it is.
+            if data.len() >= self.capacity {
+                self.apply_run(self.position, data)?;
+                self.position += data.len() as u64;
+                return Ok(data.len());
+            }
+        }
+        let n = data.len().min(self.capacity - self.run.len());
+        self.run.extend_from_slice(&data[..n]);
+        self.position += n as u64;
+        if self.run.len() >= self.capacity {
+            self.apply()?;
+        }
+        Ok(n)
+    }
+}
+
+impl<C: Connector> fmt::Debug for RecordMut<'_, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordMut")
+            .field("key", &self.key)
+            .field("position", &self.position)
+            .field("len", &self.len())
+            .field("gathered", &self.run.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Connector> Read for RecordMut<'_, C> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.prepare()?;
+        let n = read_at(self.tx.tree(), self.key, self.position, self.applied, buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl<C: Connector> Write for RecordMut<'_, C> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        Ok(self.write_bytes(data)?)
+    }
+
+    /// Applies the gathered bytes to the transaction's tree. It does not write the
+    /// tree to the store: only `commit` does.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(self.apply()?)
+    }
+}
+
+impl<C: Connector> Seek for RecordMut<'_, C> {
+    /// Moves the position only, so asking where it is never cuts a run short.
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        // Seeking from an end that may be wrong reads it first.
+        if self.stale && matches!(from, SeekFrom::End(_)) {
+            self.prepare()?;
+        }
+        self.position = seek_target(from, self.position, self.len())?;
+        Ok(self.position)
+    }
+}
+
+impl<C: Connector> Drop for RecordMut<'_, C> {
+    fn drop(&mut self) {
+        if let Err(err) = self.apply()
+            && self.tx.error.is_none()
+        {
+            self.tx.error = Some(err);
+        }
+    }
+}
+
+impl<C: Connector> Tx<C> {
+    /// A read-only handle on a record, at position 0. A missing record reads as empty.
+    /// System keys can be read.
+    pub fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+        Record::open(self.tree(), key)
+    }
+
+    /// A handle that reads and writes a record, at position 0. A missing record is
+    /// fine: it exists once something is written. It refuses a system key.
+    pub fn record_mut(&mut self, key: RecordKey) -> Result<RecordMut<'_, C>, Error> {
+        RecordMut::open(self, key)
+    }
+}

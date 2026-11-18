@@ -348,6 +348,15 @@ impl SimNetwork {
         stopped
     }
 
+    /// Closes the client endpoint at `id`: frames sent to it from now on are lost, and
+    /// an endpoint still at `id` acts closed. [`endpoint`](Self::endpoint) opens it
+    /// again.
+    pub(crate) fn close(&self, id: NodeId) {
+        let mut state = self.lock();
+        state.inboxes.remove(&id);
+        state.closed.insert(id);
+    }
+
     /// Connects a client at `id`.
     pub(crate) fn endpoint(&self, id: NodeId) -> SimEndpoint {
         let mut state = self.lock();
