@@ -2,17 +2,23 @@
 //! sealed file, and copying a sealed file from another server.
 //!
 //! Building and copying span many messages, so each is kept as a job, and `tick`
-//! repeats a request that has gone unanswered for `retry_interval`.
+//! repeats a request that has gone unanswered for `retry_interval`. The slow file
+//! work of each, writing the sealed file and checking a copy, is a job for the disk
+//! worker (see `jobs`). While the worker has it, the build or copy waits for its
+//! answer, and the server renames the file and puts it in place.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 
+use super::jobs::{Answer, JobKind};
 use super::{
     BUILD_EXTENSION, Block, BlockServer, CORRUPT_EXTENSION, FETCH_EXTENSION, OpenBlock,
-    SEALED_EXTENSION, SealedBlock,
+    SEALED_EXTENSION, SealedBlock, temp_path,
 };
+use crate::host::WorkerHost;
 use crate::service::Outbox;
+use crate::wire::disk::{SealRow, row_pieces};
 use crate::wire::runs::{Piece, Pieces, ids_of, pieces, runs_from_ids};
 use crate::wire::{AllocId, MAX_PAYLOAD, Message, NodeId, Run, Time, allocation_checksum};
 
@@ -40,6 +46,8 @@ pub(crate) struct BuildJob {
     pieces: Pieces,
     /// Set once every piece has arrived.
     fetching: Option<Fetching>,
+    /// The disk worker's job, while it writes the sealed file.
+    disk_job: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -67,7 +75,13 @@ pub(crate) struct FetchJob {
     lookup: NodeId,
     /// The stamp of the latest `Fetch` for this copy, which `Fetched` echoes.
     stamp: u64,
-    file: File,
+    /// The copy's own request id, which names its temporary file and is the id of
+    /// the disk worker's job that checks it.
+    id: u64,
+    /// The temporary file, until every piece has arrived.
+    file: Option<File>,
+    /// Set while the disk worker checks the copy.
+    checking: bool,
     received: u64,
     sent: Time,
     /// The request id of the last `ReadSealed`, to match a `NotFound` answer to it.
@@ -76,7 +90,7 @@ pub(crate) struct FetchJob {
     tries: u32,
 }
 
-impl BlockServer {
+impl<H: WorkerHost> BlockServer<H> {
     /// Freezes a block and returns the pieces of its id list. A sealed block answers
     /// with its length and checksum instead. A block this server does not have is
     /// created frozen, empty and incomplete, so that it can take no allocations later,
@@ -84,7 +98,7 @@ impl BlockServer {
     pub(super) fn freeze(&mut self, block_id: u64) -> Vec<Message> {
         // A new seal attempt makes any build of this block stale, and any copy of a
         // sealed version too: the block is being sealed again.
-        self.builds.remove(&block_id);
+        self.remove_build(block_id);
         self.abandon_fetch(block_id);
         if !self.blocks.contains_key(&block_id) {
             let path = self.open_path(block_id);
@@ -101,7 +115,8 @@ impl BlockServer {
                 checksum: block.checksum(),
             }],
             Block::Open(block) => {
-                if block.freeze(self.config.sync_writes).is_err() {
+                if let Err(err) = block.freeze(self.config.sync_writes) {
+                    self.sync_failed = Some(err.kind());
                     return Vec::new();
                 }
                 let complete = !block.is_incomplete();
@@ -149,24 +164,23 @@ impl BlockServer {
                 return;
             }
         }
+        if self
+            .builds
+            .get(&block_id)
+            .is_some_and(|job| job.attempt < attempt)
+        {
+            self.remove_build(block_id);
+        }
         let job = self.builds.entry(block_id).or_insert_with(|| BuildJob {
             attempt,
             lookup,
             sources: sources.to_vec(),
             pieces: Pieces::default(),
             fetching: None,
+            disk_job: None,
         });
         if job.attempt > attempt {
             return;
-        }
-        if job.attempt < attempt {
-            *job = BuildJob {
-                attempt,
-                lookup,
-                sources: sources.to_vec(),
-                pieces: Pieces::default(),
-                fetching: None,
-            };
         }
         job.pieces.add(piece);
         if job.fetching.is_some() {
@@ -179,10 +193,13 @@ impl BlockServer {
             unreachable!("checked above");
         };
         // A build can start without a freeze, after this server restarted.
-        let _ = block.freeze(self.config.sync_writes);
+        let frozen = block.freeze(self.config.sync_writes);
         let wanted = ids_of(&contents)
             .filter(|&id| block.get((id >> 32) as u32, id as u32).is_none())
             .collect();
+        if let Err(err) = frozen {
+            self.sync_failed = Some(err.kind());
+        }
         let job = self.builds.get_mut(&block_id).expect("inserted above");
         job.fetching = Some(Fetching {
             contents,
@@ -237,7 +254,7 @@ impl BlockServer {
         match next {
             Next::Finish => self.finish_build(block_id, now, out),
             Next::Fail(lookup, attempt) => {
-                self.builds.remove(&block_id);
+                self.remove_build(block_id);
                 let request = self.request_id();
                 out.send(lookup, request, Message::BuildFailed { block_id, attempt });
             }
@@ -254,6 +271,7 @@ impl BlockServer {
         let mut found = Vec::new();
         let mut missing = Vec::new();
         let mut size = 16;
+        self.reading(block_id);
         for &id in ids {
             // One this server cannot read counts as missing, so the builder asks
             // another source rather than this one again.
@@ -295,10 +313,12 @@ impl BlockServer {
         now: Time,
         out: &mut Outbox,
     ) {
-        let sync = self.config.sync_writes;
         let Some(job) = self.builds.get_mut(&block_id) else {
             return;
         };
+        if job.disk_job.is_some() {
+            return;
+        }
         let Some(fetching) = job.fetching.as_mut() else {
             return;
         };
@@ -319,12 +339,13 @@ impl BlockServer {
             }
             // Into the frozen file: it is part of the final contents.
             if block
-                .append(alloc.client_id, alloc.seq, *checksum, bytes, sync)
+                .append(alloc.client_id, alloc.seq, *checksum, bytes)
                 .is_err()
             {
                 fetching.missing_here.insert(*id);
                 continue;
             }
+            self.appended.insert(block_id);
             fetching.wanted.remove(id);
         }
         fetching.missing_here.extend(missing.iter().copied());
@@ -332,86 +353,166 @@ impl BlockServer {
         self.advance_build(block_id, now, out);
     }
 
-    /// Writes the sealed file from the frozen file, which now holds every allocation
-    /// in the final contents, and replaces the open block with it. Each allocation is
-    /// checked as it is read: one found damaged is fetched again from the sources, so
-    /// that damage on this server never reaches the sealed file.
+    /// Hands the disk worker the build of the sealed file. The frozen file now holds
+    /// every allocation in the final contents, and the job lists where each lies. The
+    /// job leaves after the sync point, so the worker never reads past what is synced.
     fn finish_build(&mut self, block_id: u64, now: Time, out: &mut Outbox) {
         let Some(job) = self.builds.get(&block_id) else {
             return;
         };
-        let (lookup, attempt) = (job.lookup, job.attempt);
         let contents = job.fetching.as_ref().expect("fetching").contents.clone();
-        let request = self.request_id();
-        let fail = Message::BuildFailed { block_id, attempt };
-        let mut allocations = Vec::new();
-        let mut damaged = BTreeSet::new();
-        let read_all = match self.blocks.get_mut(&block_id) {
-            Some(Block::Open(block)) => ids_of(&contents).try_for_each(|id| {
-                match block.read_checked((id >> 32) as u32, id as u32)? {
-                    Some(bytes) => allocations.push((id, bytes)),
-                    None => {
-                        damaged.insert(id);
+        let Some(Block::Open(block)) = self.blocks.get(&block_id) else {
+            self.fail_build(block_id, out);
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut missing = Vec::new();
+        for id in ids_of(&contents) {
+            match block.get((id >> 32) as u32, id as u32) {
+                Some(entry) => rows.push(SealRow {
+                    id,
+                    offset: entry.offset,
+                    length: entry.length,
+                    checksum: entry.checksum,
+                }),
+                None => missing.push(id),
+            }
+        }
+        if !missing.is_empty() {
+            self.refetch(block_id, missing, now, out);
+            return;
+        }
+        let id = self.request_id();
+        let (chunk_size, sync) = (self.config.chunk_size, self.config.sync_writes);
+        let messages = row_pieces(&rows)
+            .into_iter()
+            .map(|rows| Message::BuildSealed {
+                job: id,
+                block_id,
+                chunk_size,
+                sync,
+                rows,
+            })
+            .collect();
+        self.builds
+            .get_mut(&block_id)
+            .expect("checked above")
+            .disk_job = Some(id);
+        self.submit(id, block_id, JobKind::Build, messages, now, out);
+    }
+
+    /// Takes the disk worker's answer to build job `id`. The sealed file is renamed
+    /// into place and replaces the open block. Allocations found damaged are taken out
+    /// of the block, which becomes incomplete, and fetched again, so that damage on
+    /// this server never reaches the sealed file.
+    pub(super) fn built(
+        &mut self,
+        block_id: u64,
+        id: u64,
+        answer: Answer,
+        now: Time,
+        out: &mut Outbox,
+    ) {
+        let tmp = temp_path(&self.dir, block_id, id, BUILD_EXTENSION);
+        let Some(job) = self
+            .builds
+            .get_mut(&block_id)
+            .filter(|j| j.disk_job == Some(id))
+        else {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        };
+        job.disk_job = None;
+        let (lookup, attempt) = (job.lookup, job.attempt);
+        match answer {
+            Answer::Sealed(written) => {
+                let path = self.path(block_id, SEALED_EXTENSION);
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    self.fail_build(block_id, out);
+                    return;
+                }
+                let reply = Message::Built {
+                    block_id,
+                    attempt,
+                    length: written.length,
+                    checksum: written.checksum,
+                };
+                self.replace_with_sealed(block_id, SealedBlock::from_written(path, written));
+                let request = self.request_id();
+                out.send(lookup, request, reply);
+            }
+            Answer::Damaged(ids) => {
+                if let Some(Block::Open(block)) = self.blocks.get_mut(&block_id) {
+                    for &id in &ids {
+                        block.mark_damaged((id >> 32) as u32, id as u32);
                     }
                 }
-                Ok::<(), std::io::Error>(())
-            }),
-            _ => Err(std::io::ErrorKind::NotFound.into()),
-        };
-        if read_all.is_err() {
-            self.builds.remove(&block_id);
-            out.send(lookup, request, fail);
-            return;
-        }
-        if !damaged.is_empty() {
-            let job = self.builds.get_mut(&block_id).expect("checked above");
-            let fetching = job.fetching.as_mut().expect("fetching");
-            fetching.refetches += 1;
-            if fetching.refetches > TRIES_PER_SOURCE {
-                self.builds.remove(&block_id);
-                out.send(lookup, request, fail);
-                return;
+                self.refetch(block_id, ids, now, out);
             }
-            fetching.wanted = damaged;
-            fetching.source = 0;
-            fetching.missing_here.clear();
-            fetching.tries = 0;
-            self.advance_build(block_id, now, out);
-            return;
+            Answer::Failed | Answer::Scrubbed { .. } => {
+                let _ = std::fs::remove_file(&tmp);
+                self.fail_build(block_id, out);
+            }
         }
-        let job = self.builds.remove(&block_id).expect("checked above");
-        let built = SealedBlock::build(
-            &self.path(block_id, SEALED_EXTENSION),
-            &self.path(block_id, BUILD_EXTENSION),
-            block_id,
-            &allocations,
-            self.config.chunk_size as usize,
-            self.config.sync_writes,
-        );
-        let Ok(sealed) = built else {
-            out.send(job.lookup, request, fail);
+    }
+
+    /// Fetches `ids` again for a build, from the first source, or fails the build if
+    /// it has done so too often.
+    fn refetch(&mut self, block_id: u64, ids: Vec<u64>, now: Time, out: &mut Outbox) {
+        let Some(fetching) = self
+            .builds
+            .get_mut(&block_id)
+            .and_then(|job| job.fetching.as_mut())
+        else {
             return;
         };
-        let reply = Message::Built {
+        fetching.refetches += 1;
+        if fetching.refetches > TRIES_PER_SOURCE {
+            self.fail_build(block_id, out);
+            return;
+        }
+        fetching.wanted = ids.into_iter().collect();
+        fetching.source = 0;
+        fetching.missing_here.clear();
+        fetching.tries = 0;
+        self.advance_build(block_id, now, out);
+    }
+
+    /// Gives up a build and tells the lookup service.
+    fn fail_build(&mut self, block_id: u64, out: &mut Outbox) {
+        let Some(job) = self.remove_build(block_id) else {
+            return;
+        };
+        let request = self.request_id();
+        let fail = Message::BuildFailed {
             block_id,
             attempt: job.attempt,
-            length: sealed.length(),
-            checksum: sealed.checksum(),
         };
-        self.replace_with_sealed(block_id, sealed);
-        out.send(job.lookup, request, reply);
+        out.send(job.lookup, request, fail);
+    }
+
+    /// Forgets a build, cancelling its disk job if it has one.
+    pub(super) fn remove_build(&mut self, block_id: u64) -> Option<BuildJob> {
+        let job = self.builds.remove(&block_id)?;
+        if let Some(id) = job.disk_job {
+            self.cancel(id);
+        }
+        Some(job)
     }
 
     /// Puts a sealed block in place of whatever the server held, and deletes the open
-    /// file.
+    /// file. A build of the block still under way is cancelled.
     fn replace_with_sealed(&mut self, block_id: u64, sealed: SealedBlock) {
+        // Its file is closed, and the next read opens it.
+        self.open_sealed.forget(block_id);
         let old = self.blocks.insert(block_id, Block::Sealed(sealed));
         if let Some(Block::Open(open)) = old {
             // Close the file before deleting it.
             drop(open);
             let _ = std::fs::remove_file(self.open_path(block_id));
         }
-        self.builds.remove(&block_id);
+        self.remove_build(block_id);
     }
 
     /// Starts copying a block's sealed file from `source`, unless this server holds
@@ -450,14 +551,18 @@ impl BlockServer {
         {
             job.lookup = lookup;
             job.stamp = stamp;
-            if job.from != source {
+            if job.from != source && !job.checking {
                 job.from = source;
                 job.tries = 0;
                 self.request_piece(block_id, now, out);
             }
             return;
         }
-        let path = self.path(block_id, FETCH_EXTENSION);
+        // A copy of another version is given up, and this one starts in a temporary
+        // file of its own.
+        self.abandon_fetch(block_id);
+        let id = self.request_id();
+        let path = temp_path(&self.dir, block_id, id, FETCH_EXTENSION);
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -474,7 +579,9 @@ impl BlockServer {
                 checksum,
                 lookup,
                 stamp,
-                file,
+                id,
+                file: Some(file),
+                checking: false,
                 received: 0,
                 sent: now,
                 read_request: 0,
@@ -538,12 +645,14 @@ impl BlockServer {
         offset: u64,
         length: u32,
     ) -> Option<Message> {
+        match self.blocks.get(&block_id) {
+            Some(Block::Sealed(block)) if block.checksum() == checksum => {}
+            _ => return Some(Message::NotFound),
+        }
+        self.reading(block_id);
         let Some(Block::Sealed(block)) = self.blocks.get(&block_id) else {
             return Some(Message::NotFound);
         };
-        if block.checksum() != checksum {
-            return Some(Message::NotFound);
-        }
         match block.read_range(offset, (length as usize).min(SEALED_PIECE)) {
             Ok(bytes) => Some(Message::SealedPiece {
                 block_id,
@@ -577,10 +686,28 @@ impl BlockServer {
             ),
         };
         if bad {
-            self.blocks.remove(&block_id);
-            let _ = std::fs::rename(&path, path.with_extension(CORRUPT_EXTENSION));
+            self.set_aside(block_id);
         }
         !bad
+    }
+
+    /// Sets aside a sealed file found damaged or gone: it is renamed `.corrupt`, and
+    /// the server no longer holds the block. It answers a later freeze from an empty,
+    /// incomplete block, and copies the sealed version again when asked.
+    ///
+    /// The server then registers again at its next tick, listing what it now holds,
+    /// so that the lookup service sees the copy is gone and repairs it.
+    pub(super) fn set_aside(&mut self, block_id: u64) {
+        if let Some(Block::Sealed(block)) = self.blocks.get(&block_id) {
+            block.close();
+        }
+        self.open_sealed.forget(block_id);
+        self.blocks.remove(&block_id);
+        let path = self.path(block_id, SEALED_EXTENSION);
+        let _ = std::fs::rename(&path, path.with_extension(CORRUPT_EXTENSION));
+        self.registered = false;
+        self.last_register = None;
+        self.register_from = u64::MAX;
     }
 
     /// Takes a piece of a sealed file being copied, and puts the file in place once it
@@ -604,10 +731,13 @@ impl BlockServer {
         {
             return;
         }
-        let written = job
-            .file
+        let Some(file) = job.file.as_mut() else {
+            // The disk worker is checking the copy.
+            return;
+        };
+        let written = file
             .seek(SeekFrom::Start(offset))
-            .and_then(|_| job.file.write_all(bytes));
+            .and_then(|_| file.write_all(bytes));
         if written.is_err() {
             self.abandon_fetch(block_id);
             return;
@@ -618,27 +748,49 @@ impl BlockServer {
             self.request_piece(block_id, now, out);
             return;
         }
-        let job = self.fetches.remove(&block_id).expect("checked above");
-        let tmp = self.path(block_id, FETCH_EXTENSION);
-        let path = self.path(block_id, SEALED_EXTENSION);
-        let synced = !self.config.sync_writes || job.file.sync_all().is_ok();
-        drop(job.file);
-        let checked = SealedBlock::open(&tmp, block_id)
-            .ok()
-            .filter(|b| synced && b.length() == job.length && b.checksum() == job.checksum);
-        let Some(sealed) = checked else {
+        // Closed, so that the worker can check it and the server rename it.
+        drop(job.file.take());
+        job.checking = true;
+        let id = job.id;
+        let sync = self.config.sync_writes;
+        let check = Message::CheckSealed {
+            job: id,
+            block_id,
+            sync,
+        };
+        self.submit(id, block_id, JobKind::Check, vec![check], now, out);
+    }
+
+    /// Takes the disk worker's answer to the check of copy `id`: a copy that checks
+    /// out as the version asked for is renamed into place.
+    pub(super) fn checked(&mut self, block_id: u64, id: u64, answer: Answer, out: &mut Outbox) {
+        let tmp = temp_path(&self.dir, block_id, id, FETCH_EXTENSION);
+        if self.fetches.get(&block_id).is_none_or(|job| job.id != id) {
             let _ = std::fs::remove_file(&tmp);
             return;
+        }
+        let job = self.fetches.remove(&block_id).expect("checked above");
+        let written = match answer {
+            Answer::Sealed(written)
+                if written.length == job.length && written.checksum == job.checksum =>
+            {
+                written
+            }
+            _ => {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
         };
         // Another version of the sealed file may be in place, and open.
         if let Some(Block::Sealed(old)) = self.blocks.get(&block_id) {
             old.close();
         }
+        let path = self.path(block_id, SEALED_EXTENSION);
         if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        self.replace_with_sealed(block_id, sealed.moved_to(path));
+        self.replace_with_sealed(block_id, SealedBlock::from_written(path, written));
         out.send(
             job.lookup,
             job.stamp,
@@ -650,10 +802,17 @@ impl BlockServer {
         );
     }
 
+    /// Gives up a copy, cancelling its check if the disk worker has it, and deletes
+    /// its temporary file.
     pub(super) fn abandon_fetch(&mut self, block_id: u64) {
-        if let Some(job) = self.fetches.remove(&block_id) {
-            drop(job.file);
-            let _ = std::fs::remove_file(self.path(block_id, FETCH_EXTENSION));
+        let Some(job) = self.fetches.remove(&block_id) else {
+            return;
+        };
+        drop(job.file);
+        if job.checking {
+            self.cancel(job.id);
+        } else {
+            let _ = std::fs::remove_file(temp_path(&self.dir, block_id, job.id, FETCH_EXTENSION));
         }
     }
 
@@ -663,6 +822,7 @@ impl BlockServer {
         let stalled: Vec<u64> = self
             .builds
             .iter_mut()
+            .filter(|(_, job)| job.disk_job.is_none())
             .filter_map(|(&block_id, job)| {
                 let fetching = job.fetching.as_mut()?;
                 if fetching.sent.is_some_and(|t| now >= t.after(retry)) {
@@ -684,7 +844,7 @@ impl BlockServer {
         let stalled: Vec<u64> = self
             .fetches
             .iter()
-            .filter(|(_, job)| now >= job.sent.after(retry))
+            .filter(|(_, job)| !job.checking && now >= job.sent.after(retry))
             .map(|(&block_id, _)| block_id)
             .collect();
         // A copy whose source stays silent gives up. If the copy is still wanted, the

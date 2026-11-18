@@ -27,6 +27,7 @@ fn deliver(
         message,
     };
     service.handle(envelope, Time(now), &mut out);
+    service.sync().unwrap();
     out.take()
 }
 
@@ -38,7 +39,27 @@ fn pass(service: &mut impl Service, from: u64, sent: &Outgoing, now: u64) -> Vec
 fn tick(service: &mut impl Service, now: u64) -> Vec<Outgoing> {
     let mut out = Outbox::new();
     service.tick(Time(now), &mut out);
+    service.sync().unwrap();
     out.take()
+}
+
+/// The temporary file of the copy of `block_id` under way in `dir`. Its name carries
+/// the copy's own request id, so it is found by the block's prefix.
+fn copy_file(dir: &std::path::Path, block_id: u64) -> std::path::PathBuf {
+    let prefix = format!("{block_id:016x}.");
+    let files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension().is_some_and(|e| e == "fetch")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(&prefix))
+        })
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    files[0].clone()
 }
 
 fn lookup(dir: &TempDir) -> LookupService {
@@ -95,6 +116,16 @@ fn empty_list() -> Piece {
     pieces(&[]).remove(0)
 }
 
+/// A list of one id, so that the server listing it holds the most and builds.
+fn one_id() -> Piece {
+    pieces(&[Run {
+        client_id: 1,
+        first_seq: 0,
+        count: 1,
+    }])
+    .remove(0)
+}
+
 const LENGTH: u64 = 48;
 const CHECKSUM: u32 = 7;
 
@@ -114,10 +145,12 @@ fn seal_by_hand(l: &mut LookupService) -> (u64, Vec<Outgoing>) {
     deliver(l, CLIENT, 1, Message::RequestSeal { block_id: block }, 0);
     let mut out = Vec::new();
     for id in [1, 2, 3] {
+        // Server 1 holds the most, so it builds whatever turn the block's id gives.
+        let piece = if id == 1 { one_id() } else { empty_list() };
         let frozen = Message::Frozen {
             block_id: block,
             complete: true,
-            piece: empty_list(),
+            piece,
         };
         out = deliver(l, id, 1, frozen, 1);
     }
@@ -126,6 +159,7 @@ fn seal_by_hand(l: &mut LookupService) -> (u64, Vec<Outgoing>) {
         .find(|m| matches!(m.message, Message::Build { .. }))
         .expect("a build");
     let builder = build.to.0;
+    assert_eq!(builder, 1);
     let built = Message::Built {
         block_id: block,
         attempt: 1,
@@ -212,8 +246,8 @@ fn a_server_replacing_one_lost_member_is_not_offered_for_another() {
 fn a_drop_overtaken_by_a_later_fetch_is_ignored() {
     let dir = TempDir::new("by_hand_drop_then_fetch");
     let mut l = lookup(&dir);
-    let mut b =
-        BlockServer::open(dir.sub("server-1"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b = BlockServer::open_inline(dir.sub("server-1"), tiny_server_config(), NodeId::LOOKUP)
+        .unwrap();
     register(&mut l, 1..=4, 0);
     let (block, set) = new_block(&mut l);
     assert_eq!(set, vec![NodeId(1), NodeId(2), NodeId(3)]);
@@ -403,8 +437,8 @@ fn a_source_without_the_file_is_reported_and_another_is_named() {
 
     // The copying server's side: a `NotFound` for its `ReadSealed` stops the copy and
     // is reported.
-    let mut b =
-        BlockServer::open(dir.sub("server-3"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b = BlockServer::open_inline(dir.sub("server-3"), tiny_server_config(), NodeId::LOOKUP)
+        .unwrap();
     let fetch = Message::Fetch {
         block_id: 9,
         from: NodeId(1),
@@ -413,7 +447,7 @@ fn a_source_without_the_file_is_reported_and_another_is_named() {
     };
     let read = deliver(&mut b, 0, 77, fetch, 0).pop().expect("a read");
     assert!(matches!(read.message, Message::ReadSealed { .. }));
-    let fetch_file = dir.sub("server-3").join(format!("{:016x}.fetch", 9));
+    let fetch_file = copy_file(&dir.sub("server-3"), 9);
     assert!(fetch_file.exists());
     // A `NotFound` for another request is not the answer.
     assert!(deliver(&mut b, 1, read.request_id + 1, Message::NotFound, 1).is_empty());
@@ -540,7 +574,8 @@ fn a_list_claiming_billions_of_ids_is_never_used() {
 #[test]
 fn a_drop_stops_a_copy_under_way_and_removes_its_file() {
     let dir = TempDir::new("by_hand_drop_copy");
-    let mut b = BlockServer::open(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b =
+        BlockServer::open_inline(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
     let fetch = Message::Fetch {
         block_id: 9,
         from: NodeId(1),
@@ -548,7 +583,7 @@ fn a_drop_stops_a_copy_under_way_and_removes_its_file() {
         checksum: CHECKSUM,
     };
     let read = deliver(&mut b, 0, 10, fetch, 0).pop().expect("a read");
-    let fetch_file = dir.sub("server").join(format!("{:016x}.fetch", 9));
+    let fetch_file = copy_file(&dir.sub("server"), 9);
     assert!(fetch_file.exists());
     assert!(deliver(&mut b, 0, 11, Message::Drop { block_id: 9 }, 1).is_empty());
     assert!(!fetch_file.exists());
@@ -565,7 +600,8 @@ fn a_drop_stops_a_copy_under_way_and_removes_its_file() {
 #[test]
 fn a_freeze_stops_a_copy_of_an_older_version() {
     let dir = TempDir::new("by_hand_freeze_copy");
-    let mut b = BlockServer::open(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b =
+        BlockServer::open_inline(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
     let fetch = Message::Fetch {
         block_id: 9,
         from: NodeId(1),
@@ -575,7 +611,7 @@ fn a_freeze_stops_a_copy_of_an_older_version() {
     let read = deliver(&mut b, 0, 10, fetch.clone(), 0)
         .pop()
         .expect("a read");
-    let fetch_file = dir.sub("server").join(format!("{:016x}.fetch", 9));
+    let fetch_file = copy_file(&dir.sub("server"), 9);
     assert!(fetch_file.exists());
     // The block is being sealed again: the copy stops.
     let frozen = deliver(&mut b, 0, 11, Message::Freeze { block_id: 9 }, 1);
@@ -601,6 +637,16 @@ fn four_ids() -> Piece {
     .remove(0)
 }
 
+/// Three of the four ids of [`four_ids`].
+fn three_ids() -> Piece {
+    pieces(&[Run {
+        client_id: 1,
+        first_seq: 0,
+        count: 3,
+    }])
+    .remove(0)
+}
+
 fn frozen(block_id: u64, complete: bool, piece: Piece) -> Message {
     Message::Frozen {
         block_id,
@@ -616,15 +662,16 @@ fn builds_of(out: &[Outgoing], block: u64) -> Vec<Outgoing> {
         .collect()
 }
 
-/// Seals a new block on servers 1 to 3, each listing the same four ids, as if server
-/// 1 built it.
+/// Seals a new block on servers 1 to 3, with four ids, and server 1 building it:
+/// it lists all four, and the others three of them, so it holds the most.
 fn seal_four_ids(l: &mut LookupService) -> u64 {
     let (block, set) = new_block(l);
     assert_eq!(set, vec![NodeId(1), NodeId(2), NodeId(3)]);
     deliver(l, CLIENT, 1, Message::RequestSeal { block_id: block }, 0);
     let mut out = Vec::new();
     for id in [1, 2, 3] {
-        out = deliver(l, id, 1, frozen(block, true, four_ids()), 1);
+        let piece = if id == 1 { four_ids() } else { three_ids() };
+        out = deliver(l, id, 1, frozen(block, true, piece), 1);
     }
     assert_eq!(builds_of(&out, block)[0].to, NodeId(1));
     let built = Message::Built {
@@ -651,7 +698,8 @@ fn a_second_seal_decides_only_from_a_complete_list() {
 
     // Server 3 restarts with an empty directory, and its registration is delayed.
     let mut b3 =
-        BlockServer::open(dir.sub("server-3"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+        BlockServer::open_inline(dir.sub("server-3"), tiny_server_config(), NodeId::LOOKUP)
+            .unwrap();
     assert!(matches!(
         tick(&mut b3, 950)[0].message,
         Message::RegisterServer { ref blocks } if blocks.is_empty()
@@ -751,7 +799,9 @@ fn blocks_no_client_had_written_yet_can_be_sealed_again() {
         );
         let mut out = Vec::new();
         for id in [1, 2, 3] {
-            out = deliver(&mut l, id, 1, frozen(block, true, four_ids()), 1);
+            // Server 1 holds the most, so it builds.
+            let piece = if id == 1 { four_ids() } else { three_ids() };
+            out = deliver(&mut l, id, 1, frozen(block, true, piece), 1);
         }
         assert_eq!(builds_of(&out, block)[0].to, NodeId(1));
         let built = Message::Built {
@@ -792,8 +842,8 @@ fn blocks_no_client_had_written_yet_can_be_sealed_again() {
 fn a_sole_holder_whose_file_is_cut_short_is_sealed_again_once() {
     let dir = TempDir::new("by_hand_cut_short");
     let mut l = lookup(&dir);
-    let mut b =
-        BlockServer::open(dir.sub("server-1"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b = BlockServer::open_inline(dir.sub("server-1"), tiny_server_config(), NodeId::LOOKUP)
+        .unwrap();
     register(&mut l, 1..=3, 0);
     let (block, set) = new_block(&mut l);
     assert_eq!(set, vec![NodeId(1), NodeId(2), NodeId(3)]);
@@ -807,6 +857,14 @@ fn a_sole_holder_whose_file_is_cut_short_is_sealed_again_once() {
         alloc_id: id.as_u128(),
         checksum: allocation_checksum(id, b"payload"),
         bytes: b"payload".to_vec(),
+    };
+    deliver(&mut b, CLIENT, 1, write, 0);
+    // A second allocation, only on server 1: it holds the most, so it builds.
+    let orphan = AllocId { seq: 1, ..id };
+    let write = Message::WriteTo {
+        alloc_id: orphan.as_u128(),
+        checksum: allocation_checksum(orphan, b"orphan"),
+        bytes: b"orphan".to_vec(),
     };
     deliver(&mut b, CLIENT, 1, write, 0);
     let list = pieces(&[Run {
@@ -1199,7 +1257,8 @@ fn a_late_first_seal_keeps_the_union() {
 #[test]
 fn a_copy_from_a_silent_source_gives_up() {
     let dir = TempDir::new("by_hand_silent_source");
-    let mut b = BlockServer::open(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b =
+        BlockServer::open_inline(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
     let fetch = Message::Fetch {
         block_id: 9,
         from: NodeId(1),
@@ -1208,7 +1267,7 @@ fn a_copy_from_a_silent_source_gives_up() {
     };
     let read = deliver(&mut b, 0, 10, fetch, 0).pop().expect("a read");
     assert!(matches!(read.message, Message::ReadSealed { .. }));
-    let fetch_file = dir.sub("server").join(format!("{:016x}.fetch", 9));
+    let fetch_file = copy_file(&dir.sub("server"), 9);
     let mut reads = 1;
     let mut now = 0;
     while now < 2000 {
@@ -1347,14 +1406,14 @@ fn a_replacement_registering_during_a_second_seal_is_adopted() {
 #[test]
 fn a_copy_counts_its_resends_afresh_after_progress_or_a_new_source() {
     let dir = TempDir::new("by_hand_copy_tries");
-    let mut b = BlockServer::open(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
+    let mut b =
+        BlockServer::open_inline(dir.sub("server"), tiny_server_config(), NodeId::LOOKUP).unwrap();
     let fetch = |from| Message::Fetch {
         block_id: 9,
         from: NodeId(from),
         length: 1000,
         checksum: CHECKSUM,
     };
-    let fetch_file = dir.sub("server").join(format!("{:016x}.fetch", 9));
     let reads_to = |out: &[Outgoing], to: u64| {
         out.iter()
             .filter(|m| m.to == NodeId(to) && matches!(m.message, Message::ReadSealed { .. }))
@@ -1363,6 +1422,7 @@ fn a_copy_counts_its_resends_afresh_after_progress_or_a_new_source() {
     };
     let first = reads_to(&deliver(&mut b, 0, 10, fetch(1), 0), 1);
     assert_eq!(first.len(), 1);
+    let fetch_file = copy_file(&dir.sub("server"), 9);
     // Two resends go unanswered, then a piece arrives.
     let mut last = first[0].clone();
     for now in [100, 200] {
@@ -1389,4 +1449,44 @@ fn a_copy_counts_its_resends_afresh_after_progress_or_a_new_source() {
     assert!(fetch_file.exists());
     assert!(reads_to(&tick(&mut b, 900), 2).is_empty());
     assert!(!fetch_file.exists());
+}
+
+/// Builds spread over the servers when every server holds the same ids: a seal goes to
+/// a server with the fewest builds under way, and then by the block's turn round its
+/// set. Three seals under way at once go to three servers, and so do seals answered
+/// one after another.
+#[test]
+fn builds_spread_over_the_servers() {
+    let dir = TempDir::new("by_hand_spread_builds");
+    let mut l = lookup(&dir);
+    register(&mut l, 1..=3, 0);
+    let seal = |l: &mut LookupService| {
+        let (block, set) = new_block(l);
+        assert_eq!(set.len(), 3);
+        deliver(l, CLIENT, 1, Message::RequestSeal { block_id: block }, 0);
+        let mut out = Vec::new();
+        for id in [1, 2, 3] {
+            out = deliver(l, id, 1, frozen(block, true, four_ids()), 1);
+        }
+        (block, builds_of(&out, block)[0].to)
+    };
+    let under_way: std::collections::BTreeSet<NodeId> = (0..3).map(|_| seal(&mut l).1).collect();
+    assert_eq!(under_way.len(), 3, "{under_way:?}");
+
+    let dir = TempDir::new("by_hand_spread_builds_in_turn");
+    let mut l = lookup(&dir);
+    register(&mut l, 1..=3, 0);
+    let mut in_turn = std::collections::BTreeSet::new();
+    for _ in 0..6 {
+        let (block, builder) = seal(&mut l);
+        in_turn.insert(builder);
+        let built = Message::Built {
+            block_id: block,
+            attempt: 1,
+            length: LENGTH,
+            checksum: CHECKSUM,
+        };
+        deliver(&mut l, builder.0, 1, built, 2);
+    }
+    assert_eq!(in_turn.len(), 3, "{in_turn:?}");
 }

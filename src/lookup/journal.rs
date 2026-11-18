@@ -12,7 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::wire::{NodeId, PartitionMeta, Reader, WireError, Writer, crc32c};
 
@@ -193,16 +193,27 @@ impl Record {
 }
 
 /// The journal file, open for appending.
+///
+/// Records are not synced as they are appended. The service syncs the journal at its
+/// sync point, through [`sync_whole`](Self::sync_whole), the one place the synced
+/// length moves.
 #[derive(Debug)]
 pub(crate) struct Journal {
+    /// For the tests' record of synced lengths.
+    #[cfg_attr(not(test), allow(dead_code))]
+    path: PathBuf,
     file: File,
     len: u64,
+    /// How much of the file is known to be durable. Kept whether or not syncing is on.
+    synced: u64,
     sync: bool,
 }
 
 impl Journal {
     /// Opens the journal at `path`, creating it if it is missing, and returns it with
-    /// every whole record in it.
+    /// every whole record in it. The file is cut after its last whole record, then
+    /// synced, when `sync` is on: after a process crash it still holds a tail that was
+    /// never synced, which reads back as good records.
     pub(crate) fn open(path: &Path, sync: bool) -> io::Result<(Self, Vec<Record>)> {
         let mut file = OpenOptions::new()
             .read(true)
@@ -221,19 +232,48 @@ impl Journal {
         }
         if pos < bytes.len() {
             file.set_len(pos as u64)?;
-            file.sync_all()?;
         }
-        let journal = Self {
+        let mut journal = Self {
+            path: path.to_path_buf(),
             file,
             len: pos as u64,
+            synced: 0,
             sync,
         };
+        journal.sync_opened()?;
         Ok((journal, records))
     }
 
-    /// Appends a record. When this returns, the record is in the file, and on disk if
-    /// the journal syncs. On failure the file is cut back to where it was, if that is
-    /// possible.
+    /// The sync when the journal is opened.
+    fn sync_opened(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if crate::test_support::switches::skip_sync_at_open() {
+            // Broken on purpose: the file is taken as synced, and is not.
+            self.synced = self.len;
+            return Ok(());
+        }
+        self.sync_whole()
+    }
+
+    /// Makes the whole file durable, if the journal syncs, and moves the synced length
+    /// up to the file's length. The one place the synced length moves.
+    pub(crate) fn sync_whole(&mut self) -> io::Result<()> {
+        if self.sync {
+            self.file.sync_data()?;
+        }
+        self.synced = self.len;
+        #[cfg(test)]
+        crate::test_support::synced::set(&self.path, self.synced);
+        Ok(())
+    }
+
+    /// Whether records were appended since the last sync.
+    pub(crate) fn has_unsynced(&self) -> bool {
+        self.synced < self.len
+    }
+
+    /// Appends a record, without syncing. When this returns, the record is in the file.
+    /// On failure the file is cut back to where it was, if that is possible.
     pub(crate) fn append(&mut self, record: &Record) -> io::Result<()> {
         let payload = record.encode();
         let mut bytes = Vec::with_capacity(8 + payload.len());
@@ -243,14 +283,7 @@ impl Journal {
         let written = self
             .file
             .seek(SeekFrom::Start(self.len))
-            .and_then(|_| self.file.write_all(&bytes))
-            .and_then(|()| {
-                if self.sync {
-                    self.file.sync_data()
-                } else {
-                    Ok(())
-                }
-            });
+            .and_then(|_| self.file.write_all(&bytes));
         if let Err(err) = written {
             let _ = self.file.set_len(self.len);
             return Err(err);
@@ -331,6 +364,26 @@ mod tests {
                 primary: NodeId(501),
             },
         ]
+    }
+
+    /// A journal opened again has synced what was appended before, even if nothing
+    /// synced it then.
+    #[test]
+    fn opening_a_journal_syncs_it() {
+        use crate::test_support::synced;
+        let dir = TempDir::new("journal_sync_at_open");
+        let path = dir.path().join("journal");
+        let (mut journal, _) = Journal::open(&path, false).unwrap();
+        for record in records() {
+            journal.append(&record).unwrap();
+        }
+        assert!(journal.has_unsynced());
+        assert_eq!(synced::get(&path), Some(0));
+        let len = journal.len;
+        drop(journal);
+        let (journal, _) = Journal::open(&path, false).unwrap();
+        assert!(!journal.has_unsynced());
+        assert_eq!(synced::get(&path), Some(len));
     }
 
     #[test]

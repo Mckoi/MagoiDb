@@ -26,6 +26,7 @@ fn call_from(s: &mut LookupService, from: NodeId, message: Message, now: u64) ->
         message,
     };
     s.handle(envelope, Time(now), &mut out);
+    s.sync().unwrap();
     // Only the reply: a call may also send seal requests to block servers.
     let mut replies: Vec<_> = out.take().into_iter().filter(|m| m.to == from).collect();
     assert!(replies.len() <= 1, "{replies:?}");
@@ -511,12 +512,14 @@ fn send_with_id(
         Time(now),
         &mut out,
     );
+    s.sync().unwrap();
     out.take()
 }
 
 fn tick(s: &mut LookupService, now: u64) -> Vec<Outgoing> {
     let mut out = Outbox::new();
     s.tick(Time(now), &mut out);
+    s.sync().unwrap();
     out.take()
 }
 

@@ -89,6 +89,10 @@ pub(crate) struct Branch {
     pub(crate) touched: u64,
     /// Memory this branch and everything in memory beneath it count as.
     pub(crate) mem: usize,
+    /// For a dirty branch made by a partial flush: it is a legal block waiting to be
+    /// written together with the others that flush made. Only set while the partial
+    /// flush runs.
+    pub(crate) queued: bool,
 }
 
 impl Entry {
@@ -205,6 +209,7 @@ impl Branch {
             settled: false,
             touched,
             mem: 0,
+            queued: false,
         };
         branch.refresh_mem();
         branch
@@ -338,6 +343,7 @@ pub(crate) fn decode_branch(block: BlockKey, bytes: &[u8]) -> Result<Branch, BTr
         stored: Some(block),
         settled: true,
         touched: 0,
+        queued: false,
     })
 }
 

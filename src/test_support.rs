@@ -108,6 +108,10 @@ pub(crate) fn tiny_server_config() -> BlockServerConfig {
         sync_writes: false,
         heartbeat_interval: Duration::from_millis(100),
         retry_interval: Duration::from_millis(100),
+        // Small, so that tests close and open sealed files again.
+        max_open_files: 2,
+        disk_timeout: Duration::from_secs(1),
+        scrub_rate: BlockServerConfig::default().scrub_rate,
     }
 }
 
@@ -124,9 +128,12 @@ pub(crate) fn sim_lookup_config() -> LookupConfig {
 }
 
 /// A client config for simulated networks, where a round trip takes at most 12 ms.
+/// Its windows are the gap between the soft and hard limits of
+/// [`tiny_server_config`], as the defaults are.
 pub(crate) fn sim_client_config() -> ClientConfig {
     ClientConfig {
         request_timeout: Duration::from_millis(50),
+        max_in_flight: 512,
         ..ClientConfig::default()
     }
 }
@@ -212,27 +219,38 @@ impl SimCluster {
         self.dir.path().join(format!("server-{i}"))
     }
 
-    /// Starts server `i` from its directory.
+    /// Starts server `i` from its directory. If the network crashes it, it starts again
+    /// from its files.
     pub(crate) fn start_server(&self, i: usize) {
-        let server = BlockServer::open(
-            self.server_dir(i),
-            self.server_config.clone(),
-            NodeId::LOOKUP,
-        )
-        .expect("open a block server");
-        self.network.add_service(self.servers[i], server, TICK);
+        let dir = self.server_dir(i);
+        let config = self.server_config.clone();
+        let host = self.network.host();
+        let open_dir = dir.clone();
+        self.network
+            .add_restartable(self.servers[i], TICK, dir, move || {
+                let server =
+                    BlockServer::open(&open_dir, config.clone(), NodeId::LOOKUP, host.clone())
+                        .expect("open a block server");
+                Box::new(server)
+            });
     }
 
     pub(crate) fn stop_server(&self, i: usize) {
         self.network.stop(self.servers[i]);
     }
 
-    /// Starts the lookup service from its journal.
+    /// Starts the lookup service from its journal. If the network crashes it, it starts
+    /// again from its journal.
     pub(crate) fn start_lookup(&self) {
-        let lookup =
-            LookupService::open(self.dir.path().join("lookup"), self.lookup_config.clone())
-                .expect("open the lookup service");
-        self.network.add_service(NodeId::LOOKUP, lookup, TICK);
+        let dir = self.dir.path().join("lookup");
+        let config = self.lookup_config.clone();
+        let open_dir = dir.clone();
+        self.network
+            .add_restartable(NodeId::LOOKUP, TICK, dir, move || {
+                let lookup = LookupService::open(&open_dir, config.clone())
+                    .expect("open the lookup service");
+                Box::new(lookup)
+            });
     }
 
     pub(crate) fn stop_lookup(&self) {
@@ -254,19 +272,27 @@ impl SimCluster {
         self.dir.path().join(format!("partition-{i}"))
     }
 
-    /// Starts partition server `i` from its directory.
+    /// Starts partition server `i` from its directory. If the network crashes it, it
+    /// starts again from its logs.
     pub(crate) fn start_partition_server(&self, i: usize) {
         let id = self.partition_servers[i];
-        let server = PartitionServer::open(
-            self.partition_server_dir(i),
-            self.partition_config.clone(),
-            id,
-            NodeId::LOOKUP,
-            self.network.host(),
-            self.registry.clone(),
-        )
-        .expect("open a partition server");
-        self.network.add_service(id, server, TICK);
+        let dir = self.partition_server_dir(i);
+        let config = self.partition_config.clone();
+        let host = self.network.host();
+        let registry = self.registry.clone();
+        let open_dir = dir.clone();
+        self.network.add_restartable(id, TICK, dir, move || {
+            let server = PartitionServer::open(
+                &open_dir,
+                config.clone(),
+                id,
+                NodeId::LOOKUP,
+                host.clone(),
+                registry.clone(),
+            )
+            .expect("open a partition server");
+            Box::new(server)
+        });
     }
 
     /// Stops partition server `i`, and with it its workers.
@@ -381,4 +407,107 @@ pub(crate) fn locate(endpoint: &SimEndpoint, block_id: u64) -> (Vec<NodeId>, Blo
         Message::Located { servers, state, .. } => (servers, state),
         other => panic!("unexpected reply {other:?}"),
     }
+}
+
+/// The synced length of every append-only file the services write, by path.
+///
+/// Each service's one function that makes a file durable reports here, whether or not
+/// syncing is on, so the tests can tell what a power loss may cut. It outlives the
+/// services: starting one again does not reset it, and only that function moves a
+/// length up.
+/// Files whose syncs a test makes fail, as a disk error would.
+pub(crate) mod failing_syncs {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+
+    static PATHS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    fn paths() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+        PATHS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every sync of `path` fails from now on, until `heal`.
+    pub(crate) fn fail(path: &Path) {
+        paths().insert(path.to_path_buf());
+    }
+
+    pub(crate) fn heal(path: &Path) {
+        paths().remove(path);
+    }
+
+    pub(crate) fn contains(path: &Path) -> bool {
+        paths().contains(path)
+    }
+}
+
+pub(crate) mod synced {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+
+    static LENGTHS: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+    fn lengths() -> MutexGuard<'static, BTreeMap<PathBuf, u64>> {
+        LENGTHS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records that `path` is durable up to `len`.
+    pub(crate) fn set(path: &Path, len: u64) {
+        lengths().insert(path.to_path_buf(), len);
+    }
+
+    /// How much of `path` is known to be durable.
+    pub(crate) fn get(path: &Path) -> Option<u64> {
+        lengths().get(path).copied()
+    }
+
+    /// Every recorded file under `dir`, with its synced length.
+    pub(crate) fn under(dir: &Path) -> Vec<(PathBuf, u64)> {
+        lengths()
+            .iter()
+            .filter(|(path, _)| path.starts_with(dir))
+            .map(|(path, &len)| (path.clone(), len))
+            .collect()
+    }
+}
+
+/// Rules the tests can break on purpose, to check that the model tests notice. Each is
+/// set by an environment variable when the tests start, and is off otherwise.
+pub(crate) mod switches {
+    use std::sync::OnceLock;
+
+    fn on(name: &str, cell: &OnceLock<bool>) -> bool {
+        *cell.get_or_init(|| std::env::var_os(name).is_some())
+    }
+
+    /// `DB_BREAK_HOLD_RULE`: the simulator sends held messages before the sync point,
+    /// and so before it may crash the service.
+    pub(crate) fn release_held_early() -> bool {
+        static CELL: OnceLock<bool> = OnceLock::new();
+        on("DB_BREAK_HOLD_RULE", &CELL)
+    }
+
+    /// `DB_SKIP_SYNC_AT_OPEN`: opening an append-only file takes it as synced without
+    /// syncing it.
+    pub(crate) fn skip_sync_at_open() -> bool {
+        static CELL: OnceLock<bool> = OnceLock::new();
+        on("DB_SKIP_SYNC_AT_OPEN", &CELL)
+    }
+}
+
+/// A [`WorkerHost`](crate::host::WorkerHost) for services that tests drive by hand,
+/// which never start a worker: a block server opened with `open_inline` does its disk
+/// jobs itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NoHost;
+
+impl crate::host::WorkerHost for NoHost {
+    type Endpoint = crate::transport::LocalEndpoint;
+
+    fn start(&self, _body: Box<dyn FnOnce(Self::Endpoint, Self::Endpoint) + Send>) -> NodeId {
+        unreachable!("a service driven by hand starts no worker")
+    }
+
+    fn stop(&self, _worker: NodeId) {}
 }

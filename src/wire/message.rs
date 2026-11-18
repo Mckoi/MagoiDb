@@ -1,5 +1,6 @@
 //! Every message the services send, with a hand-written encoding for each.
 
+use super::disk::{DiskOutcome, RowPiece, SealRow};
 use super::partition::{
     CommitRejection, ENTRY_LEN, HELD_LEN, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps,
 };
@@ -265,6 +266,39 @@ pub enum Message {
         checksum: u32,
     },
 
+    // A block server to its disk worker, and back.
+    /// Asks the disk worker to build the sealed file of `block_id` from its open
+    /// file: read each allocation as `rows` says, check it, and write the sealed file
+    /// under the job's temporary name, synced if `sync`. The rows go in pieces.
+    BuildSealed {
+        job: u64,
+        block_id: u64,
+        chunk_size: u32,
+        sync: bool,
+        rows: RowPiece<SealRow>,
+    },
+    /// Asks the disk worker to check a copied sealed file, the job's temporary file:
+    /// sync it if `sync`, read it whole and parse it.
+    CheckSealed {
+        job: u64,
+        block_id: u64,
+        sync: bool,
+    },
+    /// The disk worker's answer to a job.
+    SealedBuilt {
+        job: u64,
+        outcome: DiskOutcome,
+    },
+    /// Asks the disk worker to scrub a sealed file, `<block>.sealed`: read it whole
+    /// and check that it holds together, matches its file checksum and is the version
+    /// `length` and `checksum` name. Answered with `SealedBuilt` and `Scrubbed`.
+    ScrubSealed {
+        job: u64,
+        block_id: u64,
+        length: u64,
+        checksum: u32,
+    },
+
     // A client to the lookup service, about partitions.
     /// Creates a partition. Repeatable: one that exists with the same type and caps
     /// is answered `PartitionCreated` again.
@@ -454,6 +488,10 @@ const READ_SEALED: u8 = 51;
 const SEALED_PIECE: u8 = 52;
 const DROP: u8 = 53;
 const FETCH_FAILED: u8 = 54;
+const BUILD_SEALED: u8 = 55;
+const CHECK_SEALED: u8 = 56;
+const SEALED_BUILT: u8 = 57;
+const SCRUB_SEALED: u8 = 58;
 const CREATE_PARTITION: u8 = 60;
 const PARTITION_CREATED: u8 = 61;
 const PARTITION_EXISTS: u8 = 62;
@@ -567,6 +605,10 @@ impl Message {
             Message::SealedPiece { .. } => SEALED_PIECE,
             Message::Drop { .. } => DROP,
             Message::FetchFailed { .. } => FETCH_FAILED,
+            Message::BuildSealed { .. } => BUILD_SEALED,
+            Message::CheckSealed { .. } => CHECK_SEALED,
+            Message::SealedBuilt { .. } => SEALED_BUILT,
+            Message::ScrubSealed { .. } => SCRUB_SEALED,
             Message::CreatePartition { .. } => CREATE_PARTITION,
             Message::PartitionCreated { .. } => PARTITION_CREATED,
             Message::PartitionExists => PARTITION_EXISTS,
@@ -593,6 +635,80 @@ impl Message {
             Message::NotReady => NOT_READY,
             Message::Evaluate { .. } => EVALUATE,
             Message::Verdict { .. } => VERDICT,
+        }
+    }
+
+    /// The name of the message kind `kind`, as in [`kind`](Self::kind), or `"unknown"`.
+    pub fn kind_name(kind: u8) -> &'static str {
+        match kind {
+            PING => "Ping",
+            PONG => "Pong",
+            REGISTER_CLIENT => "RegisterClient",
+            CLIENT_REGISTERED => "ClientRegistered",
+            NEXT_BLOCK => "NextBlock",
+            BLOCK_ASSIGNED => "BlockAssigned",
+            NO_SERVERS => "NoServers",
+            LOCATE => "Locate",
+            LOCATED => "Located",
+            NOT_FOUND => "NotFound",
+            REGISTER_SERVER => "RegisterServer",
+            SERVER_REGISTERED => "ServerRegistered",
+            HEARTBEAT => "Heartbeat",
+            REREGISTER => "Reregister",
+            NEW_BLOCK => "NewBlock",
+            OK => "Ok",
+            WRITE_TO => "WriteTo",
+            WRITTEN => "Written",
+            REJECTED => "Rejected",
+            READ => "Read",
+            ALLOCATION => "Allocation",
+            CHUNK => "Chunk",
+            REQUEST_SEAL => "RequestSeal",
+            FREEZE => "Freeze",
+            FROZEN => "Frozen",
+            ALREADY_SEALED => "AlreadySealed",
+            BUILD => "Build",
+            BUILT => "Built",
+            BUILD_FAILED => "BuildFailed",
+            FETCH_ALLOCATIONS => "FetchAllocations",
+            ALLOCATIONS => "Allocations",
+            FETCH => "Fetch",
+            FETCHED => "Fetched",
+            READ_SEALED => "ReadSealed",
+            SEALED_PIECE => "SealedPiece",
+            DROP => "Drop",
+            FETCH_FAILED => "FetchFailed",
+            BUILD_SEALED => "BuildSealed",
+            CHECK_SEALED => "CheckSealed",
+            SEALED_BUILT => "SealedBuilt",
+            SCRUB_SEALED => "ScrubSealed",
+            CREATE_PARTITION => "CreatePartition",
+            PARTITION_CREATED => "PartitionCreated",
+            PARTITION_EXISTS => "PartitionExists",
+            LOCATE_PARTITION => "LocatePartition",
+            PARTITION_LOCATED => "PartitionLocated",
+            REGISTER_PARTITION_SERVER => "RegisterPartitionServer",
+            PARTITION_SERVER_REGISTERED => "PartitionServerRegistered",
+            PROMISE => "Promise",
+            PROMISED => "Promised",
+            APPOINT => "Appoint",
+            APPOINTED => "Appointed",
+            APPEND => "Append",
+            APPENDED => "Appended",
+            MISMATCH => "Mismatch",
+            STALE => "Stale",
+            GET_HEAD => "GetHead",
+            HEAD => "Head",
+            GET_ENTRY => "GetEntry",
+            ENTRY => "Entry",
+            COMMIT => "Commit",
+            COMMITTED => "Committed",
+            COMMIT_REJECTED => "CommitRejected",
+            NOT_PRIMARY => "NotPrimary",
+            NOT_READY => "NotReady",
+            EVALUATE => "Evaluate",
+            VERDICT => "Verdict",
+            _ => "unknown",
         }
     }
 
@@ -780,6 +896,43 @@ impl Message {
             | Message::PartitionServerRegistered
             | Message::NotPrimary
             | Message::NotReady => {}
+            Message::BuildSealed {
+                job,
+                block_id,
+                chunk_size,
+                sync,
+                rows,
+            } => {
+                w.u64(*job);
+                w.u64(*block_id);
+                w.u32(*chunk_size);
+                w.bool(*sync);
+                rows.encode(w);
+            }
+            Message::CheckSealed {
+                job,
+                block_id,
+                sync,
+            } => {
+                w.u64(*job);
+                w.u64(*block_id);
+                w.bool(*sync);
+            }
+            Message::SealedBuilt { job, outcome } => {
+                w.u64(*job);
+                outcome.encode(w);
+            }
+            Message::ScrubSealed {
+                job,
+                block_id,
+                length,
+                checksum,
+            } => {
+                w.u64(*job);
+                w.u64(*block_id);
+                w.u64(*length);
+                w.u32(*checksum);
+            }
             Message::CreatePartition { name, kind, caps } => {
                 w.name(name);
                 w.name(kind);
@@ -1093,6 +1246,28 @@ impl Message {
                 length: r.u64()?,
                 checksum: r.u32()?,
             },
+            BUILD_SEALED => Message::BuildSealed {
+                job: r.u64()?,
+                block_id: r.u64()?,
+                chunk_size: r.u32()?,
+                sync: r.bool()?,
+                rows: RowPiece::decode(r)?,
+            },
+            CHECK_SEALED => Message::CheckSealed {
+                job: r.u64()?,
+                block_id: r.u64()?,
+                sync: r.bool()?,
+            },
+            SEALED_BUILT => Message::SealedBuilt {
+                job: r.u64()?,
+                outcome: DiskOutcome::decode(r)?,
+            },
+            SCRUB_SEALED => Message::ScrubSealed {
+                job: r.u64()?,
+                block_id: r.u64()?,
+                length: r.u64()?,
+                checksum: r.u32()?,
+            },
             CREATE_PARTITION => Message::CreatePartition {
                 name: r.name()?,
                 kind: r.name()?,
@@ -1240,6 +1415,81 @@ mod tests {
     use crate::wire::{HEADER_LEN, MAX_FRAME, decode_frame, encode_frame};
 
     /// One of every message, with fields that are not all zero.
+    fn disk_messages() -> Vec<Message> {
+        use crate::wire::disk::{TableRow, row_pieces};
+        let rows: Vec<SealRow> = (0..5)
+            .map(|i| SealRow {
+                id: i * 3,
+                offset: 16 + i * 30,
+                length: 14,
+                checksum: 7 * i as u32,
+            })
+            .collect();
+        let table: Vec<TableRow> = (0..4)
+            .map(|i| TableRow {
+                first: i * 9,
+                offset: 16 + i * 100,
+                stored: 100,
+                raw: 100,
+                checksum: i as u32,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (i, rows) in row_pieces(&rows).into_iter().enumerate() {
+            out.push(Message::BuildSealed {
+                job: 40 + i as u64,
+                block_id: 7,
+                chunk_size: 128,
+                sync: i % 2 == 0,
+                rows,
+            });
+        }
+        out.push(Message::BuildSealed {
+            job: 1,
+            block_id: 2,
+            chunk_size: 1,
+            sync: false,
+            rows: row_pieces::<SealRow>(&[]).remove(0),
+        });
+        out.push(Message::CheckSealed {
+            job: 9,
+            block_id: 3,
+            sync: true,
+        });
+        for table in row_pieces(&table) {
+            out.push(Message::SealedBuilt {
+                job: 9,
+                outcome: DiskOutcome::Sealed {
+                    length: 1 << 25,
+                    checksum: 77,
+                    codec: 0,
+                    table,
+                },
+            });
+        }
+        out.push(Message::SealedBuilt {
+            job: 10,
+            outcome: DiskOutcome::Damaged { ids: vec![1, 5, 9] },
+        });
+        out.push(Message::SealedBuilt {
+            job: 11,
+            outcome: DiskOutcome::Failed,
+        });
+        out.push(Message::ScrubSealed {
+            job: 12,
+            block_id: 4,
+            length: 1 << 25,
+            checksum: 78,
+        });
+        for whole in [true, false] {
+            out.push(Message::SealedBuilt {
+                job: 12,
+                outcome: DiskOutcome::Scrubbed { whole },
+            });
+        }
+        out
+    }
+
     fn every_message() -> Vec<Message> {
         let servers = vec![NodeId(3), NodeId(u64::MAX), NodeId(0)];
         let mut out = vec![
@@ -1433,6 +1683,7 @@ mod tests {
                 checksum: 9,
             },
         ]);
+        out.extend(disk_messages());
         out.extend(partition_messages());
         out
     }
@@ -1719,8 +1970,18 @@ mod tests {
         let mut kinds: Vec<u8> = every_message().iter().map(Message::kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        // Every one of the 63 variants appears, some more than once.
-        assert_eq!(kinds.len(), 63);
+        // Every one of the 67 variants appears, some more than once.
+        assert_eq!(kinds.len(), 67);
+    }
+
+    #[test]
+    fn every_kind_is_named_as_its_variant() {
+        for message in every_message() {
+            let debug = format!("{message:?}");
+            let variant = debug.split([' ', '{', '(']).next().unwrap();
+            assert_eq!(Message::kind_name(message.kind()), variant);
+        }
+        assert_eq!(Message::kind_name(0), "unknown");
     }
 
     #[test]

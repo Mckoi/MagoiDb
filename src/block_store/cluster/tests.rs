@@ -1,17 +1,20 @@
 //! Tests of the client against real services: on a simulated network, and on threads.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::*;
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::btree::{BTree, BTreeConfig, RecordKey};
+use crate::host::LocalHost;
 use crate::lookup::{LookupConfig, LookupService};
+use crate::service::{RunSettings, RunStats};
 use crate::test_support::{
     Rng, SimCluster, TempDir, ask, block_of, locate, read_from, sim_client_config,
     sim_lookup_config, tiny_server_config,
 };
-use crate::transport::sim::SimConfig;
+use crate::transport::sim::{SimConfig, SimEndpoint};
 use crate::transport::{LocalEndpoint, LocalNetwork};
 use crate::wire::BlockState;
 
@@ -357,11 +360,322 @@ fn a_write_refused_by_one_server_moves_to_another_block() {
     }
 }
 
+fn slices(blocks: &[Vec<u8>]) -> Vec<&[u8]> {
+    blocks.iter().map(Vec::as_slice).collect()
+}
+
+/// Windows of `max_in_flight` bytes each go to the block's servers together, and the
+/// keys come back in order, with sequence numbers in order within the block.
+#[test]
+fn write_many_sends_each_window_together_and_keeps_the_order() {
+    let mut c = cluster("client_many", SimConfig::default());
+    let mut store = c.client(ClientConfig {
+        max_in_flight: 100,
+        ..uncached()
+    });
+    let probe = c.endpoint();
+    assert!(store.write_many(&[]).is_empty());
+    assert_eq!(
+        store.client_id(),
+        None,
+        "nothing to write, so no registration"
+    );
+    // Ten allocations of 20 bytes, five to a window, all in one block.
+    let blocks: Vec<Vec<u8>> = (0..10u8).map(|n| vec![n; 20]).collect();
+    let keys: Vec<BlockKey> = store
+        .write_many(&slices(&blocks))
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let stats = store.stats();
+    assert_eq!((stats.batches, stats.writes, stats.moved_on), (2, 10, 0));
+    for (n, key) in keys.iter().enumerate() {
+        let id = AllocId::from_u128(key.as_u128());
+        assert_eq!((id.block_id, id.seq), (block_of(keys[0]), n as u32));
+        for &server in &c.servers {
+            assert_eq!(read_from(&probe, server, *key).as_ref(), Some(&blocks[n]));
+        }
+    }
+}
+
+/// A window larger than a block's room runs on into the next blocks. Those blocks do
+/// not count against its allocations' attempts, so it uses more blocks than
+/// `max_attempts` and still succeeds.
+#[test]
+fn a_window_runs_on_into_as_many_blocks_as_it_needs() {
+    let mut c = cluster("client_runs_on", SimConfig::default());
+    let mut store = c.client(ClientConfig {
+        max_in_flight: 1 << 20,
+        ..uncached()
+    });
+    // 40 allocations of 100 bytes: a block holds at most 13 of them.
+    let blocks: Vec<Vec<u8>> = (0..40u8).map(|n| vec![n; 100]).collect();
+    let keys: Vec<BlockKey> = store
+        .write_many(&slices(&blocks))
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let mut used: Vec<u64> = keys.iter().map(|k| block_of(*k)).collect();
+    used.dedup();
+    assert!(used.len() > sim_client_config().max_attempts, "{used:?}");
+    let stats = store.stats();
+    assert_eq!(stats.batches, used.len() as u64, "{stats:?}");
+    assert_eq!(stats.moved_on, used.len() as u64 - 1, "{stats:?}");
+    assert_eq!(stats.writes, 40);
+    for (key, bytes) in keys.iter().zip(&blocks) {
+        assert_eq!(store.read(*key).as_ref(), Ok(bytes));
+    }
+}
+
+/// One server of the block has room for only two of a window's four allocations. The
+/// two it took are kept where they are, and only the other two are written again, in
+/// another block.
+#[test]
+fn a_window_writes_again_only_what_not_every_server_stored() {
+    let mut c = SimCluster::new(
+        "client_window_partial",
+        SimConfig::default(),
+        3,
+        tiny_server_config(),
+        LookupConfig {
+            open_pool_size: 1,
+            ..sim_lookup_config()
+        },
+    );
+    let mut store = c.client(uncached());
+    let probe = c.endpoint();
+    let first = store.write(b"first").unwrap();
+    let block = block_of(first);
+    // Another writer fills the first server's file to 1456 bytes: room for exactly
+    // two entries of 24 bytes (and 16 of header each) under the 1536-byte hard limit.
+    for (seq, n) in [256, 256, 256, 256, 256, 43].into_iter().enumerate() {
+        let id = AllocId {
+            block_id: block,
+            client_id: 9999,
+            seq: seq as u32,
+        };
+        let bytes = vec![5; n];
+        let message = Message::WriteTo {
+            alloc_id: id.as_u128(),
+            checksum: allocation_checksum(id, &bytes),
+            bytes,
+        };
+        assert!(matches!(
+            ask(&probe, c.servers[0], message),
+            Message::Written { .. }
+        ));
+    }
+
+    let blocks: Vec<Vec<u8>> = (1..=4u8).map(|n| vec![n; 24]).collect();
+    let keys: Vec<BlockKey> = store
+        .write_many(&slices(&blocks))
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let ids: Vec<AllocId> = keys
+        .iter()
+        .map(|k| AllocId::from_u128(k.as_u128()))
+        .collect();
+    assert_eq!((ids[0].block_id, ids[0].seq), (block, 1));
+    assert_eq!((ids[1].block_id, ids[1].seq), (block, 2));
+    let next = ids[2].block_id;
+    assert_ne!(next, block);
+    assert_eq!((ids[2].seq, ids[3].block_id, ids[3].seq), (0, next, 1));
+    let stats = store.stats();
+    assert_eq!((stats.batches, stats.moved_on, stats.writes), (3, 1, 5));
+    for (key, bytes) in keys.iter().zip(&blocks) {
+        for &server in &c.servers {
+            assert_eq!(read_from(&probe, server, *key).as_ref(), Some(bytes));
+        }
+    }
+    // The new block holds the two written again and nothing else from this client.
+    let beyond = BlockKey::from_u128(AllocId { seq: 2, ..ids[3] }.as_u128());
+    for &server in &c.servers {
+        assert_eq!(read_from(&probe, server, beyond), None);
+    }
+    // The first try of the third is an orphan in the old block, on the servers that
+    // took it (and, once the block is sealed with the union, on the first too).
+    let orphan = BlockKey::from_u128(AllocId { seq: 3, ..ids[0] }.as_u128());
+    assert_eq!(read_from(&probe, c.servers[1], orphan), Some(vec![3; 24]));
+}
+
+/// A failed allocation fails the windows after its own, with its error, and they are
+/// not sent. Allocations of its own window keep their own results.
+#[test]
+fn a_failure_stops_the_windows_after_it() {
+    let mut c = cluster("client_window_fails", SimConfig::default());
+    let mut store = c.client(ClientConfig {
+        max_in_flight: 100,
+        ..uncached()
+    });
+    // The servers refuse the 300-byte allocation, which is a window of its own.
+    let blocks = vec![
+        vec![1; 50],
+        vec![2; 50],
+        vec![3; 300],
+        vec![4; 50],
+        vec![5; 50],
+    ];
+    let results = store.write_many(&slices(&blocks));
+    assert!(results[0].is_ok() && results[1].is_ok(), "{results:?}");
+    for result in &results[2..] {
+        assert_eq!(*result, Err(BlockStoreError::TooLarge));
+    }
+    assert_eq!((store.stats().batches, store.stats().writes), (2, 2));
+
+    // In one window, the allocation after the refused one is stored all the same.
+    let mut store = c.client(ClientConfig {
+        max_in_flight: 1000,
+        ..uncached()
+    });
+    let blocks = vec![vec![1; 50], vec![2; 300], vec![3; 50]];
+    let results = store.write_many(&slices(&blocks));
+    assert!(results[0].is_ok() && results[2].is_ok(), "{results:?}");
+    assert_eq!(results[1], Err(BlockStoreError::TooLarge));
+    let key = *results[2].as_ref().unwrap();
+    assert_eq!(store.read(key).unwrap(), vec![3; 50]);
+
+    // One too large for any frame ends the window before it, and is not sent.
+    let mut store = c.client(uncached());
+    let blocks = vec![vec![1; 50], vec![2; MAX_PAYLOAD + 1], vec![3; 50]];
+    let results = store.write_many(&slices(&blocks));
+    assert!(results[0].is_ok(), "{results:?}");
+    assert_eq!(
+        results[1..],
+        [
+            Err(BlockStoreError::TooLarge),
+            Err(BlockStoreError::TooLarge)
+        ]
+    );
+    assert_eq!((store.stats().batches, store.stats().writes), (1, 1));
+}
+
+/// Stops server 0 until the lookup service counts it lost, then reports every open
+/// block full, so that the pool is empty and no block can be placed.
+fn empty_the_pool(c: &mut SimCluster) {
+    c.stop_server(0);
+    c.network.run_for(Duration::from_millis(1500));
+    let probe = c.endpoint();
+    let mut full = None;
+    loop {
+        let message = Message::NextBlock { full, failed: None };
+        match ask(&probe, NodeId::LOOKUP, message) {
+            Message::BlockAssigned { block_id, .. } => full = Some(block_id),
+            Message::NoServers => return,
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+}
+
+/// While too few servers are alive to place a block, a write waits within its
+/// budget, and succeeds once the lost server is back.
+#[test]
+fn a_write_waits_out_no_servers_while_a_lost_server_comes_back() {
+    let mut c = cluster("client_no_servers_back", SimConfig::default());
+    empty_the_pool(&mut c);
+    let config = ClientConfig {
+        request_timeout: Duration::from_millis(400),
+        ..uncached()
+    };
+    let out = Arc::new(Mutex::new(None));
+    let result = out.clone();
+    let started = c.network.now();
+    let id = c.network.start_thread(move |a, _| {
+        let now = a.clone();
+        let mut store = ClusterBlockStore::new(a, NodeId::LOOKUP, config);
+        let key = store.write(b"waited");
+        *result.lock().unwrap() = Some((key, now.now(), store.stats()));
+    });
+    // The write's budget is three sends of 400 ms. The server is back after 300 ms.
+    c.network.run_for(Duration::from_millis(300));
+    c.start_server(0);
+    while !c.network.thread_finished(id) {
+        c.network.run_for(Duration::from_millis(10));
+    }
+    let (key, finished, stats) = out.lock().unwrap().take().unwrap();
+    let key = key.unwrap();
+    assert!(finished.since(started) > Duration::from_millis(300));
+    assert_eq!(stats.moved_on, 0);
+    assert_eq!(c.client(uncached()).read(key).unwrap(), b"waited");
+}
+
+/// With the lost server not back, the write fails `Unavailable` once its budget of
+/// `max_attempts` request timeouts is spent, and not before.
+#[test]
+fn a_write_gives_up_on_no_servers_once_its_budget_is_spent() {
+    let mut c = cluster("client_no_servers_lost", SimConfig::default());
+    empty_the_pool(&mut c);
+    let mut store = c.client(ClientConfig {
+        request_timeout: Duration::from_millis(100),
+        ..uncached()
+    });
+    let started = c.network.now();
+    assert_eq!(store.write(b"never"), Err(BlockStoreError::Unavailable));
+    let spent = c.network.now().since(started);
+    assert!(spent >= Duration::from_millis(300), "{spent:?}");
+    assert!(spent < Duration::from_millis(400), "{spent:?}");
+}
+
+/// A flush writes the tree a level at a time: the leaves together, then each level of
+/// branches together, one batch each.
+#[test]
+fn a_flush_sends_each_levels_writes_together() {
+    let server = BlockServerConfig {
+        soft_limit: 64 << 10,
+        hard_limit: 128 << 10,
+        max_allocation: 4096,
+        ..tiny_server_config()
+    };
+    let mut c = SimCluster::new(
+        "client_flush_levels",
+        SimConfig::default(),
+        3,
+        server,
+        sim_lookup_config(),
+    );
+    let client = c.client(ClientConfig {
+        max_in_flight: 64 << 10,
+        ..uncached()
+    });
+    let mut tree = BTree::with_config(client, BTreeConfig::new(64, 8)).unwrap();
+    let mut rng = Rng::new(3);
+    for key in 0..12u128 {
+        let n = 100 + rng.below(200) as usize;
+        tree.write(RecordKey::from_u128(key), 0, &rng.bytes(n))
+            .unwrap();
+    }
+    // The leaves, then each level of branches up to the root's: a branch block starts
+    // with its level.
+    let check = |tree: &BTree<ClusterBlockStore<SimEndpoint>>, before: ClientStats| {
+        let after = tree.store().stats();
+        let root = tree.root().unwrap();
+        let levels = 2 + u64::from(tree.store().read(root).unwrap()[0]);
+        assert!(levels >= 3, "{levels}");
+        assert_eq!(after.batches - before.batches, levels, "{after:?}");
+        assert_eq!(after.moved_on, before.moved_on);
+        after.writes - before.writes
+    };
+    let before = tree.store().stats();
+    tree.flush().unwrap();
+    let written = check(&tree, before);
+    assert!(written > 40, "{written} blocks");
+
+    // An edit rewrites a leaf or two and the branches above them.
+    let before = tree.store().stats();
+    tree.replace(RecordKey::from_u128(5), 10, 20, b"replaced")
+        .unwrap();
+    tree.flush().unwrap();
+    check(&tree, before);
+    tree.verify().unwrap();
+}
+
 /// A lookup service and three block servers, each on its own thread.
 struct ThreadCluster {
     network: LocalNetwork,
-    lookup: Option<JoinHandle<LookupService>>,
-    servers: Vec<JoinHandle<BlockServer>>,
+    lookup: Option<JoinHandle<(LookupService, std::io::Result<()>)>>,
+    servers: Vec<JoinHandle<(BlockServer<LocalHost>, std::io::Result<()>)>>,
+    /// Each block server's runner counters.
+    stats: Vec<RunStats>,
     // Last, so it is removed after the threads have stopped.
     _dir: TempDir,
 }
@@ -370,6 +684,11 @@ const SERVER_IDS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
 
 impl ThreadCluster {
     fn new(name: &str) -> Self {
+        Self::with(name, false)
+    }
+
+    /// A cluster whose block servers sync their writes if `sync`.
+    fn with(name: &str, sync: bool) -> Self {
         let dir = TempDir::new(name);
         let network = LocalNetwork::new();
         let tick = Duration::from_millis(5);
@@ -387,26 +706,35 @@ impl ThreadCluster {
             soft_limit: 4096,
             hard_limit: 6144,
             max_allocation: 1024,
-            sync_writes: false,
+            sync_writes: sync,
             heartbeat_interval: Duration::from_millis(20),
             ..BlockServerConfig::default()
         };
+        let stats: Vec<RunStats> = SERVER_IDS.iter().map(|_| RunStats::new()).collect();
+        let host = LocalHost::new(network.clone());
         let servers = SERVER_IDS
             .iter()
-            .map(|&id| {
+            .zip(&stats)
+            .map(|(&id, stats)| {
                 let server = BlockServer::open(
                     dir.sub(&format!("server-{}", id.0)),
                     config.clone(),
                     NodeId::LOOKUP,
+                    host.clone(),
                 )
                 .unwrap();
-                network.spawn(id, server, tick)
+                let settings = RunSettings {
+                    stats: Some(stats.clone()),
+                    ..RunSettings::new(tick)
+                };
+                network.spawn_with(id, server, settings)
             })
             .collect();
         let cluster = Self {
             network,
             lookup: Some(lookup),
             servers,
+            stats,
             _dir: dir,
         };
         cluster.wait_for_servers();
@@ -490,6 +818,42 @@ fn clients_on_threads_write_at_once_and_read_everything_back() {
     assert_eq!(keys.len(), 400);
     assert!(clients_per_block.len() > 4, "{clients_per_block:?}");
     assert!(clients_per_block.values().any(|c| c.len() > 1));
+}
+
+/// Many writers against block servers that sync: the writes that arrive while a
+/// server syncs join its next batch, so one sync answers several of them, and every
+/// write reads back.
+#[test]
+fn many_writers_share_the_sync_points_of_servers_that_sync() {
+    let cluster = ThreadCluster::with("threads_synced", true);
+    let writers: Vec<JoinHandle<Written>> = (0..8u64)
+        .map(|t| {
+            let mut store = cluster.client(100 + t, 0);
+            std::thread::spawn(move || {
+                let mut rng = Rng::new(t);
+                (0..40)
+                    .map(|_| {
+                        let n = 1 + rng.below(300) as usize;
+                        let bytes = rng.bytes(n);
+                        (store.write(&bytes).unwrap(), bytes)
+                    })
+                    .collect()
+            })
+        })
+        .collect();
+    let written: Vec<(BlockKey, Vec<u8>)> = writers
+        .into_iter()
+        .flat_map(|w| w.join().unwrap())
+        .collect();
+    let reader = cluster.client(200, 0);
+    for (key, bytes) in &written {
+        assert_eq!(reader.read(*key).as_ref(), Ok(bytes));
+    }
+    let counters: Vec<_> = cluster.stats.iter().map(RunStats::snapshot).collect();
+    for c in &counters {
+        assert!(c.largest_batch > 1, "{c:?}");
+        assert!(c.released >= c.handle_all().count() / 2, "{c:?}");
+    }
 }
 
 #[test]

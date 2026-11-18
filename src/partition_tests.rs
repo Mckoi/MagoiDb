@@ -13,8 +13,8 @@ use crate::partition::{
     Proposal, TreeCaps, merge, tree_config,
 };
 use crate::test_support::{
-    SimCluster, ask, sim_client_config, sim_lookup_config, sim_partition_client_config,
-    tiny_server_config,
+    SimCluster, ask, partition_server_id, sim_client_config, sim_lookup_config,
+    sim_partition_client_config, tiny_server_config,
 };
 use crate::transport::Endpoint;
 use crate::transport::sim::{SimConfig, SimEndpoint};
@@ -675,12 +675,15 @@ fn on_local_threads() {
         retry_interval: Duration::from_millis(50),
         ..tiny_server_config()
     };
+    // One host for every worker, so that each gets an address of its own.
+    let host = LocalHost::new(network.clone());
     let mut blocks = Vec::new();
     for i in 1..=3 {
         let server = BlockServer::open(
             dir.sub(&format!("block-{i}")),
             block_config.clone(),
             NodeId::LOOKUP,
+            host.clone(),
         )
         .unwrap();
         blocks.push(network.spawn(NodeId(i), server, tick));
@@ -692,7 +695,6 @@ fn on_local_threads() {
         worker_request_timeout: Duration::from_millis(500),
         ..PartitionServerConfig::default()
     };
-    let host = LocalHost::new(network.clone());
     let mut partitions = Vec::new();
     for i in 0..3 {
         let id = NodeId(500 + i);
@@ -789,17 +791,17 @@ fn on_local_threads() {
         network.close(NodeId(500 + i));
     }
     for server in partitions {
-        drop(server.join().unwrap());
+        server.join().unwrap().1.unwrap();
     }
     for i in 1..=3 {
         network.close(NodeId(i));
     }
     network.close(NodeId::LOOKUP);
     for service in blocks {
-        service.join().unwrap();
+        service.join().unwrap().1.unwrap();
     }
     for service in services.drain(..) {
-        service.join().unwrap();
+        service.join().unwrap().1.unwrap();
     }
 }
 
@@ -822,6 +824,23 @@ fn a_panic_in_a_merge_function_fails_the_test() {
     create(&mut c, "db", "panicking");
     let mut a = Session::new(&mut c, "db");
     let _ = a.commit(&[(1, b"x")]);
+}
+
+/// Three partitions held by the same three servers, all created with empty logs,
+/// each get a different primary: between members whose logs are as advanced, the one
+/// that is primary for the fewest partitions is chosen.
+#[test]
+fn partitions_held_by_the_same_servers_spread_their_primaries() {
+    let mut c = cluster("partition_spread", 3);
+    let names = ["a", "b", "c"];
+    for name in names {
+        create(&mut c, name, "head-only");
+    }
+    c.network.run_for(Duration::from_secs(1));
+    let probe = c.endpoint();
+    let primaries: std::collections::BTreeSet<NodeId> =
+        names.iter().map(|name| locate(&probe, name).2).collect();
+    assert_eq!(primaries.len(), 3, "{primaries:?}");
 }
 
 /// A partition server holds several partitions, primary for some and a replica for
@@ -889,4 +908,74 @@ fn a_server_holds_several_partitions() {
     assert_eq!(a.read(1), [6; 4]);
     assert_eq!(b.read(1), [6; 4]);
     assert_eq!(b.read(2), [11; 4]);
+}
+
+/// The only member of a partition loses power in the step that appends a commit's
+/// entry, which for one member also commits it. With nothing synced, it has told the
+/// client nothing: the client sends the commit again, and once a new epoch has started
+/// it is added. With the hold rule broken, the client was told the commit was added,
+/// and it is gone.
+#[test]
+fn a_member_losing_power_while_appending_has_told_no_client() {
+    use crate::transport::sim::Crash;
+    let mut c = cluster_setup("crash_commit_one_member", SimConfig::default(), 1, |_| {});
+    create(&mut c, "db", merge::RECORDS);
+    let mut a = Session::new(&mut c, "db");
+    a.commit(&[(1, b"one")]).unwrap();
+    let member = c.partition_servers[0];
+    c.network.crash_on(member, Crash::PowerLoss, |m| {
+        matches!(m, Message::Verdict { .. })
+    });
+    let head = a.commit(&[(2, b"two")]).unwrap();
+    assert_eq!(c.network.planned_crashes(), 0);
+    assert_eq!(c.network.stats().power_losses, 1);
+    let b = Session::new(&mut c, "db");
+    assert!(b.head.index >= head.index, "{:?} {head:?}", b.head);
+    assert_eq!(b.read(1), b"one");
+    assert_eq!(b.read(2), b"two");
+}
+
+/// A replica crashes in the step that appends an entry, keeping the unsynced tail,
+/// while the other replica is stopped, so the commit needs its acknowledgement. Started
+/// again, it answers the primary's resent `Append` from its log, writing nothing, and
+/// the commit is added. Then the primary stops, and the replica loses power in the
+/// step of its vote for the next primary. Its log was synced when it was opened, so
+/// it still holds the entry, and the new primary has it. With the sync at open
+/// skipped, the power loss takes the entry from the replica, and no member that can
+/// be chosen holds it.
+#[test]
+fn a_replica_restarted_with_an_unsynced_tail_keeps_the_entries_it_then_acknowledges() {
+    use crate::transport::sim::Crash;
+    let mut c = cluster_setup("crash_replica_open", SimConfig::default(), 3, |_| {});
+    create(&mut c, "db", merge::RECORDS);
+    let mut a = Session::new(&mut c, "db");
+    a.commit(&[(1, b"one")]).unwrap();
+    let probe = c.endpoint();
+    let (_, _, primary) = locate(&probe, "db");
+    let p = (0..3).find(|&i| partition_server_id(i) == primary).unwrap();
+    let replicas: Vec<usize> = (0..3).filter(|&i| i != p).collect();
+    let (r, other) = (replicas[0], replicas[1]);
+
+    c.stop_partition_server(other);
+    c.network
+        .crash_on(partition_server_id(r), Crash::Process, |m| {
+            matches!(m, Message::Append { .. })
+        });
+    a.commit(&[(2, b"two")]).unwrap();
+    assert_eq!(c.network.planned_crashes(), 0);
+    assert_eq!(c.network.stats().process_crashes, 1);
+
+    // Nothing is left to repair the replica: the primary stops before it loses power.
+    c.stop_partition_server(p);
+    c.network
+        .crash_on(partition_server_id(r), Crash::PowerLoss, |m| {
+            matches!(m, Message::Promise { .. })
+        });
+    c.start_partition_server(other);
+    c.network.run_for(Duration::from_secs(3));
+    assert_eq!(c.network.planned_crashes(), 0);
+    assert_eq!(c.network.stats().power_losses, 1);
+    let b = Session::new(&mut c, "db");
+    assert_eq!(b.read(1), b"one");
+    assert_eq!(b.read(2), b"two");
 }

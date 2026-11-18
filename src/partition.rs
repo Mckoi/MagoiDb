@@ -39,6 +39,7 @@ pub mod merge;
 mod replicate;
 mod worker;
 
+pub use crate::host::{LocalHost, WorkerHost};
 pub use client::{
     CommitError, Head, PartitionClient, PartitionClientConfig, PartitionError, PartitionInfo,
     PendingCommit,
@@ -46,7 +47,6 @@ pub use client::{
 pub use merge::{
     Decision, HeadOnly, MergeFunction, Proposal, RECORDS, Records, Registry, SYSTEM_KEYS, WRITE_SET,
 };
-pub use worker::{LocalHost, WorkerHost};
 
 pub use crate::wire::{CommitRejection, TreeCaps};
 
@@ -684,6 +684,18 @@ impl<H: WorkerHost> Drop for PartitionServer<H> {
 }
 
 impl<H: WorkerHost> Service for PartitionServer<H> {
+    /// Syncs every log written to since the last sync point. A replica's `Appended`
+    /// and a vote both wait for it, and so does every `Append` a primary sends, so no
+    /// member counts an entry before the primary has it on disk.
+    fn sync(&mut self) -> io::Result<()> {
+        for partition in self.partitions.values_mut() {
+            if partition.log.has_unsynced() {
+                partition.log.sync_whole()?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {
         self.note_start(now);
         let from = envelope.from;

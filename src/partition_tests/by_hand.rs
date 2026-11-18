@@ -158,10 +158,12 @@ impl Net {
         if to == NodeId::LOOKUP {
             if let Some(lookup) = &mut self.lookup {
                 lookup.handle(envelope, now, &mut outbox);
+                lookup.sync().unwrap();
             }
         } else if let Some(i) = (0..self.servers.len()).find(|&i| p(i) == to) {
             if let Some(server) = &mut self.servers[i] {
                 server.handle(envelope, now, &mut outbox);
+                server.sync().unwrap();
             }
         } else if to == CLIENT {
             self.client.push((envelope.request_id, envelope.message));
@@ -219,11 +221,13 @@ impl Net {
         let mut outbox = Outbox::new();
         if let Some(lookup) = &mut self.lookup {
             lookup.tick(now, &mut outbox);
+            lookup.sync().unwrap();
             self.push(NodeId::LOOKUP, outbox.take());
         }
         for i in 0..self.servers.len() {
             if let Some(server) = &mut self.servers[i] {
                 server.tick(now, &mut outbox);
+                server.sync().unwrap();
                 let sent = outbox.take();
                 self.push(p(i), sent);
             }

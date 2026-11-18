@@ -17,6 +17,7 @@ use std::fmt;
 use std::time::Duration;
 
 pub mod chunk;
+pub mod disk;
 pub mod message;
 pub mod partition;
 pub mod runs;

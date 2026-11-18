@@ -29,23 +29,31 @@ use crate::wire::{
 pub struct ClientConfig {
     /// How long to wait for a reply before sending a request again.
     pub request_timeout: Duration,
-    /// How many times a request is sent before giving up on it, and how many blocks a
-    /// write tries before failing.
+    /// How many times a request is sent before giving up on it, and how many blocks
+    /// may fail to store an allocation before its write fails. A block that stored
+    /// others of the same window and then had no room for it does not count: that is
+    /// the window running on into the next block.
     pub max_attempts: usize,
     /// The most bytes of allocations kept in the cache.
     pub cache_budget: usize,
     /// Whether to ask servers for the allocations stored beside the one read.
     pub neighbours: bool,
+    /// The most bytes of allocations that [`write_many`](BlockStore::write_many) sends
+    /// at once, as one window. It is best no larger than the gap between the servers'
+    /// soft and hard limits, so that a window that reaches a block's soft limit rarely
+    /// runs past the hard one.
+    pub max_in_flight: usize,
 }
 
 impl Default for ClientConfig {
-    /// A 5-second timeout, 3 attempts and a 16 MiB cache.
+    /// A 5-second timeout, 3 attempts, a 16 MiB cache and windows of 4 MiB.
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(5),
             max_attempts: 3,
             cache_budget: 16 << 20,
             neighbours: true,
+            max_in_flight: 4 << 20,
         }
     }
 }
@@ -55,6 +63,9 @@ impl Default for ClientConfig {
 pub struct ClientStats {
     /// Writes that returned a key.
     pub writes: u64,
+    /// Groups of allocations sent to a block's servers together: one for each block
+    /// that a window of writes tried, and one for each single write.
+    pub batches: u64,
     /// Times a write gave up on a block and moved to another.
     pub moved_on: u64,
     /// Blocks the client reported full.
@@ -124,7 +135,15 @@ impl<E: Endpoint> fmt::Debug for ClusterBlockStore<E> {
 
 impl<E: Endpoint> BlockStore for ClusterBlockStore<E> {
     fn write(&mut self, bytes: &[u8]) -> Result<BlockKey, BlockStoreError> {
-        self.client.get_mut().write(bytes)
+        let mut results = self.client.get_mut().write_many(&[bytes]);
+        results.pop().expect("one result for one block")
+    }
+
+    /// Sends the blocks in windows of up to `max_in_flight` bytes. Each window's
+    /// allocations go to their block's servers together, and the client waits for
+    /// every reply before it sends the next window.
+    fn write_many(&mut self, blocks: &[&[u8]]) -> Vec<Result<BlockKey, BlockStoreError>> {
+        self.client.get_mut().write_many(blocks)
     }
 
     fn read(&self, key: BlockKey) -> Result<Vec<u8>, BlockStoreError> {
@@ -158,75 +177,177 @@ struct Client<E> {
     stats: ClientStats,
 }
 
-/// How a write to one block went.
+/// How one allocation of a window went in one block.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
-    Stored {
-        full: bool,
-    },
-    /// The block cannot take the allocation: move on and report it full.
+    /// Every server in the set holds it.
+    Stored,
+    /// A server reported it larger than it accepts: the write fails.
+    TooLarge,
+    /// A server had no room for it: it goes to another block.
     Full,
-    /// Some server refused or did not answer: move on.
+    /// A server refused it for another reason, or did not answer: it goes to another
+    /// block.
     Failed,
 }
+
+/// A result of [`BlockStore::write`].
+type WriteResult = Result<BlockKey, BlockStoreError>;
 
 impl<E: Endpoint> Client<E> {
     fn attempts(&self) -> usize {
         self.config.max_attempts.max(1)
     }
 
-    fn write(&mut self, bytes: &[u8]) -> Result<BlockKey, BlockStoreError> {
-        if bytes.len() > MAX_PAYLOAD {
-            return Err(BlockStoreError::TooLarge);
-        }
-        let client_id = self.register()?;
-        let mut failed = None;
-        for _ in 0..self.attempts() {
-            let block_id = match self.current {
-                Some(block_id) => block_id,
-                None => {
-                    let (block_id, servers) = self.next_block(failed)?;
-                    if !self.create_block(block_id, &servers) {
-                        self.stats.moved_on += 1;
-                        failed = Some(block_id);
-                        continue;
-                    }
-                    self.current = Some(block_id);
-                    block_id
+    /// Writes the blocks in windows of up to `max_in_flight` bytes, one window at a
+    /// time. After a window in which an allocation failed, no other is sent, and the
+    /// blocks left get that allocation's error.
+    fn write_many(&mut self, blocks: &[&[u8]]) -> Vec<WriteResult> {
+        let mut results: Vec<WriteResult> = Vec::with_capacity(blocks.len());
+        while results.len() < blocks.len() {
+            let start = results.len();
+            if blocks[start].len() > MAX_PAYLOAD {
+                results.resize(blocks.len(), Err(BlockStoreError::TooLarge));
+                break;
+            }
+            let client_id = match self.register() {
+                Ok(client_id) => client_id,
+                Err(err) => {
+                    results.resize(blocks.len(), Err(err));
+                    break;
                 }
             };
+            let mut end = start + 1;
+            let mut bytes = blocks[start].len();
+            while let Some(next) = blocks.get(end)
+                && next.len() <= MAX_PAYLOAD
+                && bytes + next.len() <= self.config.max_in_flight
+            {
+                bytes += next.len();
+                end += 1;
+            }
+            let window = self.write_window(client_id, &blocks[start..end]);
+            let failure = window.iter().find_map(|r| r.as_ref().err().cloned());
+            results.extend(window);
+            if let Some(err) = failure {
+                results.resize(blocks.len(), Err(err));
+            }
+        }
+        results
+    }
+
+    /// Writes one window. Each allocation goes to every server in the current block's
+    /// set, all of them at once, and those that not every server stored are written
+    /// again in another block, under new ids.
+    ///
+    /// An allocation fails `Unavailable` once `max_attempts` blocks have not stored
+    /// it. A block counts against an allocation unless it only ran out of room for it
+    /// after storing others of the window: that is the window running on into the next
+    /// block, and each such block stores at least one allocation.
+    fn write_window(&mut self, client_id: u32, blocks: &[&[u8]]) -> Vec<WriteResult> {
+        let attempts = self.attempts();
+        let mut results: Vec<Option<WriteResult>> = vec![None; blocks.len()];
+        let mut tries = vec![0; blocks.len()];
+        let mut count_try = |results: &mut [Option<WriteResult>], i: usize| {
+            tries[i] += 1;
+            if tries[i] >= attempts {
+                results[i] = Some(Err(BlockStoreError::Unavailable));
+            }
+        };
+        let mut failed = None;
+        loop {
+            let pending: Vec<usize> = (0..blocks.len())
+                .filter(|&i| results[i].is_none())
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            let block_id = match self.current {
+                Some(block_id) => block_id,
+                None => match self.next_block(failed) {
+                    Ok((block_id, servers)) => {
+                        if !self.create_block(block_id, &servers) {
+                            self.stats.moved_on += 1;
+                            failed = Some(block_id);
+                            for &i in &pending {
+                                count_try(&mut results, i);
+                            }
+                            continue;
+                        }
+                        self.current = Some(block_id);
+                        block_id
+                    }
+                    Err(err) => {
+                        for &i in &pending {
+                            results[i] = Some(Err(err.clone()));
+                        }
+                        break;
+                    }
+                },
+            };
             let seq = self.next_seq.get(&block_id).copied().unwrap_or(0);
-            let Some(next) = seq.checked_add(1) else {
+            let next = u32::try_from(pending.len())
+                .ok()
+                .and_then(|n| seq.checked_add(n));
+            let Some(next) = next else {
                 // The block holds as many allocations from this client as ids allow.
                 self.retire(block_id, true);
+                for &i in &pending {
+                    count_try(&mut results, i);
+                }
                 continue;
             };
             self.next_seq.insert(block_id, next);
-            let id = AllocId {
-                block_id,
-                client_id,
-                seq,
-            };
-            match self.write_to(id, bytes)? {
-                Outcome::Stored { full } => {
-                    if full {
-                        self.retire(block_id, true);
+            let ids: Vec<AllocId> = (seq..next)
+                .map(|seq| AllocId {
+                    block_id,
+                    client_id,
+                    seq,
+                })
+                .collect();
+            let messages: Vec<Message> = pending
+                .iter()
+                .zip(&ids)
+                .map(|(&i, &id)| Message::WriteTo {
+                    alloc_id: id.as_u128(),
+                    checksum: allocation_checksum(id, blocks[i]),
+                    bytes: blocks[i].to_vec(),
+                })
+                .collect();
+            let (outcomes, full) = self.write_to(block_id, &messages);
+            let stored_any = outcomes.contains(&Outcome::Stored);
+            for ((&i, &id), &outcome) in pending.iter().zip(&ids).zip(&outcomes) {
+                match outcome {
+                    Outcome::Stored => {
+                        self.stats.writes += 1;
+                        self.cache.insert(id.as_u128(), blocks[i], false);
+                        results[i] = Some(Ok(BlockKey::from_u128(id.as_u128())));
                     }
-                    self.stats.writes += 1;
-                    self.cache.insert(id.as_u128(), bytes, false);
-                    return Ok(BlockKey::from_u128(id.as_u128()));
+                    Outcome::TooLarge => results[i] = Some(Err(BlockStoreError::TooLarge)),
+                    // Ran on past the block's room: no try is used.
+                    Outcome::Full if stored_any => {}
+                    Outcome::Full | Outcome::Failed => count_try(&mut results, i),
                 }
-                Outcome::Full => {
-                    self.stats.moved_on += 1;
+            }
+            let moving = outcomes
+                .iter()
+                .any(|o| matches!(o, Outcome::Full | Outcome::Failed));
+            if moving {
+                self.stats.moved_on += 1;
+                if full {
                     self.retire(block_id, true);
-                }
-                Outcome::Failed => {
-                    self.stats.moved_on += 1;
+                } else {
                     self.retire(block_id, false);
                     failed = Some(block_id);
                 }
+            } else if full {
+                self.retire(block_id, true);
             }
         }
-        Err(BlockStoreError::Unavailable)
+        results
+            .into_iter()
+            .map(|r| r.expect("every allocation has a result"))
+            .collect()
     }
 
     /// Stops writing to `block_id`, and reports it full in the next `NextBlock` if
@@ -241,39 +362,45 @@ impl<E: Endpoint> Client<E> {
         }
     }
 
-    /// Sends the allocation to every server in its block's set.
-    fn write_to(&mut self, id: AllocId, bytes: &[u8]) -> Result<Outcome, BlockStoreError> {
-        let servers = self.sets[&id.block_id].clone();
-        let message = Message::WriteTo {
-            alloc_id: id.as_u128(),
-            checksum: allocation_checksum(id, bytes),
-            bytes: bytes.to_vec(),
-        };
-        let replies = self.call_all(&servers, &message);
-        let mut full = false;
-        let mut stored = 0;
-        for reply in &replies {
-            match reply {
-                Some(Message::Written { full: f }) => {
-                    stored += 1;
-                    full |= f;
+    /// Sends each `WriteTo` in `messages` to every server in `block_id`'s set, and
+    /// returns how each went, and whether the block is full: a server reported it past
+    /// its soft limit, or had no room for an allocation.
+    fn write_to(&mut self, block_id: u64, messages: &[Message]) -> (Vec<Outcome>, bool) {
+        let servers = self.sets[&block_id].clone();
+        self.stats.batches += 1;
+        let mut block_full = false;
+        let outcomes = self
+            .call_each(&servers, messages)
+            .iter()
+            .map(|replies| {
+                let mut full = false;
+                let mut stored = 0;
+                for reply in replies {
+                    match reply {
+                        Some(Message::Written { full: f }) => {
+                            stored += 1;
+                            full |= f;
+                        }
+                        Some(Message::Rejected {
+                            reason: RejectReason::TooLarge,
+                        }) => return Outcome::TooLarge,
+                        Some(Message::Rejected {
+                            reason: RejectReason::Full,
+                        }) => full = true,
+                        _ => {}
+                    }
                 }
-                Some(Message::Rejected {
-                    reason: RejectReason::TooLarge,
-                }) => return Err(BlockStoreError::TooLarge),
-                Some(Message::Rejected {
-                    reason: RejectReason::Full,
-                }) => full = true,
-                _ => {}
-            }
-        }
-        Ok(if stored == servers.len() {
-            Outcome::Stored { full }
-        } else if full {
-            Outcome::Full
-        } else {
-            Outcome::Failed
-        })
+                block_full |= full;
+                if stored == servers.len() {
+                    Outcome::Stored
+                } else if full {
+                    Outcome::Full
+                } else {
+                    Outcome::Failed
+                }
+            })
+            .collect();
+        (outcomes, block_full)
     }
 
     /// Registers with the lookup service if this client has not yet.
@@ -291,26 +418,52 @@ impl<E: Endpoint> Client<E> {
     }
 
     /// Asks the lookup service for an open block, reporting the one found full, if any.
+    ///
+    /// It has the budget of a `call`: `max_attempts` sends, `request_timeout` apart.
+    /// `NoServers`, too few servers alive to place a block, is waited out like silence:
+    /// the client asks again half a `request_timeout` later, within the same budget,
+    /// since a server that was briefly lost may register again.
     fn next_block(&mut self, failed: Option<u64>) -> Result<(u64, Vec<NodeId>), BlockStoreError> {
         let full = self.full;
-        let reply = self.call(self.lookup, &Message::NextBlock { full, failed });
-        if reply.is_some() && self.full == full {
-            // The lookup service has handled the report.
-            self.full = None;
-        }
-        match reply {
-            Some(Message::BlockAssigned { block_id, servers }) if !servers.is_empty() => {
-                self.sets.insert(block_id, servers.clone());
-                Ok((block_id, servers))
+        let message = Message::NextBlock { full, failed };
+        let timeout = self.config.request_timeout;
+        let sends = u32::try_from(self.attempts()).unwrap_or(u32::MAX);
+        let budget = self.endpoint.now().after(timeout.saturating_mul(sends));
+        let mut sent = Vec::new();
+        loop {
+            let now = self.endpoint.now();
+            if now >= budget {
+                return Err(BlockStoreError::Unavailable);
             }
-            _ => Err(BlockStoreError::Unavailable),
+            sent.push(self.send(self.lookup, &message));
+            let deadline = now.after(timeout).min(budget);
+            let Some((_, reply)) = self.wait_reply(|r| sent.contains(&r), deadline) else {
+                continue;
+            };
+            if self.full == full {
+                // The lookup service has handled the report.
+                self.full = None;
+            }
+            match reply {
+                Message::BlockAssigned { block_id, servers } if !servers.is_empty() => {
+                    self.sets.insert(block_id, servers.clone());
+                    return Ok((block_id, servers));
+                }
+                Message::NoServers => {
+                    let until = self.endpoint.now().after(timeout / 2).min(budget);
+                    // Nothing is waited for: frames that arrive meanwhile are dropped.
+                    self.wait_reply(|_| false, until);
+                }
+                _ => return Err(BlockStoreError::Unavailable),
+            }
         }
     }
 
     /// Creates the block on every server in its set. False if any did not.
     fn create_block(&mut self, block_id: u64, servers: &[NodeId]) -> bool {
-        self.call_all(servers, &Message::NewBlock { block_id })
+        self.call_each(servers, &[Message::NewBlock { block_id }])
             .iter()
+            .flatten()
             .all(|reply| *reply == Some(Message::Ok))
     }
 
@@ -483,40 +636,59 @@ impl<E: Endpoint> Client<E> {
         None
     }
 
-    /// Sends `message` to every server in `servers` and collects their replies. Servers
-    /// that have not answered after `request_timeout` are sent it again, up to
-    /// `max_attempts` times in all. Stops early once a server refuses. The request must
-    /// be safe to repeat.
-    fn call_all(&mut self, servers: &[NodeId], message: &Message) -> Vec<Option<Message>> {
-        let mut replies: Vec<Option<Message>> = vec![None; servers.len()];
-        let mut sent: HashMap<u64, usize> = HashMap::new();
-        let refused = |replies: &[Option<Message>]| {
-            replies
-                .iter()
-                .any(|r| matches!(r, Some(Message::Rejected { .. })))
+    /// Sends each of `messages` to every server in `servers`, all at once, and collects
+    /// the replies: `replies[m][s]` is server `s`'s reply to message `m`. Servers that
+    /// have not answered a message after `request_timeout` are sent it again, up to
+    /// `max_attempts` times in all. A message is settled once every server has answered
+    /// it, or once one has refused it, and is not sent again. The requests must be
+    /// safe to repeat.
+    fn call_each(&mut self, servers: &[NodeId], messages: &[Message]) -> Vec<Vec<Option<Message>>> {
+        let mut replies: Vec<Vec<Option<Message>>> =
+            vec![vec![None; servers.len()]; messages.len()];
+        let settled = |replies: &[Option<Message>]| {
+            replies.iter().all(Option::is_some)
+                || replies
+                    .iter()
+                    .any(|r| matches!(r, Some(Message::Rejected { .. })))
         };
+        let mut unsettled = messages.len();
+        let mut sent: HashMap<u64, (usize, usize)> = HashMap::new();
         for _ in 0..self.attempts() {
-            for (i, &server) in servers.iter().enumerate() {
-                if replies[i].is_none() {
-                    let request = self.send(server, message);
-                    sent.insert(request, i);
+            // Every frame of a round is encoded before the first is sent, so that they
+            // reach the servers close together and share their sync points.
+            let mut frames = Vec::new();
+            for (m, message) in messages.iter().enumerate() {
+                if settled(&replies[m]) {
+                    continue;
+                }
+                for (s, &server) in servers.iter().enumerate() {
+                    if replies[m][s].is_none() {
+                        self.next_request += 1;
+                        let request = self.next_request;
+                        sent.insert(request, (m, s));
+                        frames.push((server, encode_frame(request, self.endpoint.id(), message)));
+                    }
                 }
             }
+            for (server, frame) in frames {
+                self.endpoint.send(server, frame);
+            }
             let deadline = self.endpoint.now().after(self.config.request_timeout);
-            while replies.iter().any(Option::is_none) {
+            while unsettled > 0 {
                 let Some((request, reply)) = self.wait_reply(|r| sent.contains_key(&r), deadline)
                 else {
                     break;
                 };
-                let slot = &mut replies[sent[&request]];
-                if slot.is_none() {
-                    *slot = Some(reply);
+                let (m, s) = sent[&request];
+                if replies[m][s].is_some() || settled(&replies[m]) {
+                    continue;
                 }
-                if refused(&replies) {
-                    return replies;
+                replies[m][s] = Some(reply);
+                if settled(&replies[m]) {
+                    unsettled -= 1;
                 }
             }
-            if replies.iter().all(Option::is_some) {
+            if unsettled == 0 {
                 break;
             }
         }

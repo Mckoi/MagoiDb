@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::block_store::BlockStoreError;
 use crate::partition::{PartitionError, read_log};
 use crate::test_support::{Rng, partition_server_id};
 use crate::wire::LogEntry;
@@ -158,12 +159,26 @@ fn contents(tree: &BTree<ClusterBlockStore<SimEndpoint>>, root: Option<u128>) ->
     let at = Snapshot::at(root.map(BlockKey::from_u128));
     let mut out = Changes::new();
     for key in 0..KEYS {
-        let len = tree.record_len_at(at, rk(key)).unwrap();
+        let len = patiently(|| tree.record_len_at(at, rk(key)));
         if len > 0 {
-            out.insert(key, tree.read_at(at, rk(key), 0, len).unwrap());
+            out.insert(key, patiently(|| tree.read_at(at, rk(key), 0, len)));
         }
     }
     out
+}
+
+/// Runs a read again while it fails `Unavailable`, as `check` does for the head: on
+/// the faulty network every request of a read can be lost. Any other error, or ten
+/// failures in a row, fails the test.
+fn patiently<T>(read: impl Fn() -> Result<T, BTreeError>) -> T {
+    for _ in 0..10 {
+        match read() {
+            Ok(value) => return value,
+            Err(BTreeError::Store(BlockStoreError::Unavailable)) => {}
+            Err(err) => panic!("read: {err}"),
+        }
+    }
+    panic!("read: unavailable ten times in a row")
 }
 
 /// Checks the log of the current primary and its head against the history.
@@ -309,7 +324,7 @@ fn the_model_with_faults() {
     for seed in 0..3u64 {
         let mut c = cluster_setup(
             &format!("partition_model_{seed}"),
-            SimConfig::faulty(seed),
+            SimConfig::crashing(seed, crate::cluster_tests::CRASH_ONE_IN),
             3,
             |c| c.servers.push(NodeId(4)),
         );

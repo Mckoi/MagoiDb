@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::wire::{AllocId, Time, allocation_checksum};
 
@@ -42,11 +42,23 @@ pub(crate) struct Entry {
 }
 
 /// An open block: its file, kept open, and its index.
+///
+/// Appends are not synced as they are made. The server syncs every file appended to
+/// at its sync point, through [`sync_whole`](Self::sync_whole), which is the one place
+/// the synced length moves.
 #[derive(Debug)]
 pub(crate) struct OpenBlock {
     block_id: u64,
+    /// For the tests' record of synced lengths.
+    #[cfg_attr(not(test), allow(dead_code))]
+    path: PathBuf,
     file: File,
     len: u64,
+    /// How much of the file is known to be durable: by the last sync, or by the sync
+    /// when the file was created or opened. Kept whether or not syncing is on.
+    synced: u64,
+    /// A sync of the file has failed, so no later one is trusted.
+    sync_failed: bool,
     index: HashMap<(u32, u32), Entry>,
     frozen: bool,
     incomplete: bool,
@@ -73,18 +85,23 @@ impl OpenBlock {
             .write(true)
             .create_new(true)
             .open(path)?;
-        let written = file
-            .write_all(&header_with(block_id, flags))
-            .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
-        if let Err(err) = written {
+        if let Err(err) = file.write_all(&header_with(block_id, flags)) {
             drop(file);
             let _ = std::fs::remove_file(path);
             return Err(err);
         }
-        Ok(Self::new(block_id, file, HEADER_LEN, HashMap::new(), flags))
+        let mut block = Self::new(path, block_id, file, HEADER_LEN, HashMap::new(), flags);
+        // A new file is synced as it is created.
+        if let Err(err) = block.sync_whole(sync) {
+            drop(block);
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(block)
     }
 
     fn new(
+        path: &Path,
         block_id: u64,
         file: File,
         len: u64,
@@ -93,8 +110,11 @@ impl OpenBlock {
     ) -> Self {
         Self {
             block_id,
+            path: path.to_path_buf(),
             file,
             len,
+            synced: 0,
+            sync_failed: false,
             index,
             frozen: flags & FROZEN != 0,
             incomplete: flags & INCOMPLETE != 0,
@@ -106,12 +126,15 @@ impl OpenBlock {
     /// Opens the file of a block after a restart. Rebuilds the index and cuts the file
     /// at the first entry that is incomplete or fails its checksum. A file too short to
     /// hold its header was torn while being created, and is made an empty block again.
+    /// Then it syncs the file, when `sync` is on: after a process crash the file still
+    /// holds a tail that was never synced, which reads back as good entries, and a
+    /// resent write of one of them is answered from the index with nothing appended.
     ///
     /// Any cut marks the block incomplete. A torn append looks like a damaged length
     /// field that runs past the end of the file, and that damage may cut acknowledged
     /// allocations, so the two are not told apart. A file torn while being created may
     /// have been meant to be incomplete, so it is made incomplete too.
-    pub(crate) fn recover(path: &Path, block_id: u64) -> io::Result<Self> {
+    pub(crate) fn recover(path: &Path, block_id: u64, sync: bool) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -120,14 +143,9 @@ impl OpenBlock {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&header_with(block_id, INCOMPLETE))?;
-            file.sync_all()?;
-            return Ok(Self::new(
-                block_id,
-                file,
-                HEADER_LEN,
-                HashMap::new(),
-                INCOMPLETE,
-            ));
+            let mut block = Self::new(path, block_id, file, HEADER_LEN, HashMap::new(), INCOMPLETE);
+            block.sync_opened(sync)?;
+            return Ok(block);
         }
         let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
         let mut expected = header(block_id);
@@ -163,9 +181,50 @@ impl OpenBlock {
         }
         if pos < bytes.len() || damaged {
             file.set_len(pos as u64)?;
-            file.sync_all()?;
         }
-        Ok(Self::new(block_id, file, pos as u64, index, flags))
+        let mut block = Self::new(path, block_id, file, pos as u64, index, flags);
+        block.sync_opened(sync)?;
+        Ok(block)
+    }
+
+    /// The sync when a file is opened.
+    fn sync_opened(&mut self, sync: bool) -> io::Result<()> {
+        #[cfg(test)]
+        if crate::test_support::switches::skip_sync_at_open() {
+            // Broken on purpose: the file is taken as synced, and is not.
+            self.synced = self.len;
+            return Ok(());
+        }
+        self.sync_whole(sync)
+    }
+
+    /// Makes the whole file durable, if `sync` is on, and moves the synced length up to
+    /// the file's length. The one place the synced length moves.
+    ///
+    /// Once a sync of the file has failed, every later one fails too: after a failed
+    /// `fsync`, a later one can succeed although the data written before was lost.
+    pub(crate) fn sync_whole(&mut self, sync: bool) -> io::Result<()> {
+        if self.sync_failed {
+            return Err(io::Error::other("an earlier sync of this file failed"));
+        }
+        #[cfg(test)]
+        if crate::test_support::failing_syncs::contains(&self.path) {
+            self.sync_failed = true;
+            return Err(io::Error::other("a sync made to fail by a test"));
+        }
+        if sync && let Err(err) = self.file.sync_data() {
+            self.sync_failed = true;
+            return Err(err);
+        }
+        self.synced = self.len;
+        #[cfg(test)]
+        crate::test_support::synced::set(&self.path, self.synced);
+        Ok(())
+    }
+
+    /// How much of the file is known to be durable.
+    pub(crate) fn synced(&self) -> u64 {
+        self.synced
     }
 
     pub(crate) fn is_frozen(&self) -> bool {
@@ -178,28 +237,19 @@ impl OpenBlock {
     }
 
     /// Marks the block frozen, in the file as well, so that it stays frozen after a
-    /// restart.
+    /// restart. The flag write syncs the whole file, appends before it included.
     pub(crate) fn freeze(&mut self, sync: bool) -> io::Result<()> {
         if self.frozen {
             return Ok(());
         }
-        self.write_flags(FROZEN, sync)?;
+        self.write_flags(FROZEN)?;
+        self.sync_whole(sync)?;
         self.frozen = true;
         Ok(())
     }
 
-    /// Marks the block incomplete, in the file as well. The mark is set in memory even
-    /// if the file cannot be written.
-    pub(crate) fn mark_incomplete(&mut self, sync: bool) -> io::Result<()> {
-        if self.incomplete {
-            return Ok(());
-        }
-        self.incomplete = true;
-        self.write_flags(INCOMPLETE, sync)
-    }
-
-    /// Writes the flags held now, with `adding`.
-    fn write_flags(&mut self, adding: u16, sync: bool) -> io::Result<()> {
+    /// Writes the flags held now, with `adding`, without syncing.
+    fn write_flags(&mut self, adding: u16) -> io::Result<()> {
         let mut flags = adding;
         if self.frozen {
             flags |= FROZEN;
@@ -208,11 +258,7 @@ impl OpenBlock {
             flags |= INCOMPLETE;
         }
         self.file.seek(SeekFrom::Start(6))?;
-        self.file.write_all(&flags.to_le_bytes())?;
-        if sync {
-            self.file.sync_data()?;
-        }
-        Ok(())
+        self.file.write_all(&flags.to_le_bytes())
     }
 
     /// The ids, within the block, of every allocation it holds, in order.
@@ -240,16 +286,15 @@ impl OpenBlock {
         self.len + ENTRY_HEADER_LEN + n as u64
     }
 
-    /// Appends an allocation whose checksum the caller has checked. On failure the
-    /// file is cut back to where it was, if that is possible, and the index is
-    /// unchanged.
+    /// Appends an allocation whose checksum the caller has checked, without syncing.
+    /// On failure the file is cut back to where it was, if that is possible, and the
+    /// index is unchanged.
     pub(crate) fn append(
         &mut self,
         client_id: u32,
         seq: u32,
         checksum: u32,
         bytes: &[u8],
-        sync: bool,
     ) -> io::Result<()> {
         debug_assert!(!self.index.contains_key(&(client_id, seq)));
         let mut entry = Vec::with_capacity(ENTRY_HEADER_LEN as usize + bytes.len());
@@ -262,8 +307,7 @@ impl OpenBlock {
         let written = self
             .file
             .seek(SeekFrom::Start(self.len))
-            .and_then(|_| self.file.write_all(&entry))
-            .and_then(|()| if sync { self.file.sync_data() } else { Ok(()) });
+            .and_then(|_| self.file.write_all(&entry));
         if let Err(err) = written {
             let _ = self.file.set_len(self.len);
             return Err(err);
@@ -278,6 +322,15 @@ impl OpenBlock {
         );
         self.len += entry.len() as u64;
         Ok(())
+    }
+
+    /// Takes an allocation found damaged out of the index, so the block no longer
+    /// lists it or offers it to a seal, and marks the block incomplete. The mark is
+    /// in memory at once, and in the file when it is next synced.
+    pub(crate) fn mark_damaged(&mut self, client_id: u32, seq: u32) {
+        self.index.remove(&(client_id, seq));
+        self.incomplete = true;
+        let _ = self.write_flags(INCOMPLETE);
     }
 
     /// Reads an allocation's bytes as they are stored, without checking them.
@@ -303,8 +356,7 @@ impl OpenBlock {
             seq,
         };
         if allocation_checksum(id, &bytes) != entry.checksum {
-            self.index.remove(&(client_id, seq));
-            let _ = self.mark_incomplete(false);
+            self.mark_damaged(client_id, seq);
             return Ok(None);
         }
         Ok(Some(bytes))

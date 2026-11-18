@@ -336,7 +336,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             .position(|e| p.log.epoch_at(e.index) != Some(e.epoch));
         if let Some(k) = first_new {
             let keep = entries[k].index - 1;
-            // 5. Written, and synced if the log syncs, before the answer.
+            // 5. Written now, and synced at the sync point before the answer leaves.
             p.log.replace_from(keep, &entries[k..]).ok()?;
         }
         Some(Message::Appended {

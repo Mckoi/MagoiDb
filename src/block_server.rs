@@ -16,26 +16,37 @@
 //! heartbeat every `heartbeat_interval`.
 //!
 //! Files in the directory, named by block id in hexadecimal: `.open` for an open or
-//! frozen block, `.sealed` for a sealed one, and `.build` and `.fetch` for a sealed
-//! file being written, which are deleted at startup.
+//! frozen block, `.sealed` for a sealed one, and `<block>.<job>.build` and
+//! `<block>.<job>.fetch` for a sealed file being written, which are deleted at startup.
+//!
+//! Writing a sealed file, checking a copied one and scrubbing the ones found at
+//! startup are slow, so they are done by a disk worker, a thread the server starts
+//! through its [`WorkerHost`] and talks to only by messages (see `jobs`, `disk` and
+//! `scrub`).
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::host::WorkerHost;
 use crate::service::{Envelope, Outbox, Service};
 use crate::wire::runs::MAX_LIST_IDS;
 use crate::wire::{
     AllocId, BlockState, MAX_PAYLOAD, Message, NodeId, RejectReason, Time, allocation_checksum,
 };
 
+mod disk;
+mod jobs;
 mod open;
+mod scrub;
 mod seal;
 mod sealed;
 
+use jobs::Disk;
 use open::OpenBlock;
+use scrub::{Scrub, ToScrub};
 use seal::{BuildJob, FetchJob};
 use sealed::SealedBlock;
 
@@ -61,11 +72,22 @@ pub struct BlockServerConfig {
     /// How long the server waits for another server's reply, while building or
     /// copying a sealed file, before asking again.
     pub retry_interval: Duration,
+    /// The most sealed files the server keeps open between reads. Past it, the file
+    /// read least recently is closed, and opened again when it is next read.
+    pub max_open_files: usize,
+    /// How long the disk worker may take over one job, from when it is handed the job,
+    /// before it is replaced and the job fails.
+    pub disk_timeout: Duration,
+    /// The bytes a second the scrub reads, on average: after a sealed file of `n`
+    /// bytes, the next starts `n / scrub_rate` seconds later.
+    pub scrub_rate: u64,
 }
 
 impl Default for BlockServerConfig {
     /// 32 MiB soft and 36 MiB hard limits, 1 MiB allocations, 32 KiB chunks, blocks
-    /// open for 10 minutes, synced writes, a heartbeat a second and a retry a second.
+    /// open for 10 minutes, synced writes, a heartbeat a second, a retry a second, up
+    /// to 256 sealed files open, 10 seconds for the disk worker's job and a scrub of
+    /// 16 MiB a second.
     fn default() -> Self {
         Self {
             soft_limit: 32 << 20,
@@ -76,6 +98,9 @@ impl Default for BlockServerConfig {
             sync_writes: true,
             heartbeat_interval: Duration::from_secs(1),
             retry_interval: Duration::from_secs(1),
+            max_open_files: 256,
+            disk_timeout: Duration::from_secs(10),
+            scrub_rate: 16 << 20,
         }
     }
 }
@@ -99,6 +124,12 @@ impl BlockServerConfig {
         if self.hard_limit < self.soft_limit + u64::from(self.max_allocation) {
             return Err("hard_limit must be at least soft_limit + max_allocation");
         }
+        if self.max_open_files == 0 {
+            return Err("max_open_files must be at least 1");
+        }
+        if self.scrub_rate == 0 {
+            return Err("scrub_rate must be at least 1");
+        }
         if self.chunk_size == 0 || self.chunk_size as usize > MAX_CHUNK {
             return Err("chunk_size must be at least 1 and fit in a frame");
         }
@@ -119,17 +150,72 @@ enum Block {
     Sealed(SealedBlock),
 }
 
-/// One block server.
-#[derive(Debug)]
-pub struct BlockServer {
+/// The sealed blocks whose files may be open, by when each was last read.
+///
+/// A sealed file is opened only by a read, which notes its block here first, and it
+/// stays open until it is closed. So every open sealed file is among these blocks, and
+/// noting a read closes the least recent past `max_open_files`. An entry whose file
+/// was closed some other way only leaves fewer files open.
+#[derive(Debug, Default)]
+struct OpenSealed {
+    /// Block ids by the stamp of their last read, least recent first.
+    by_stamp: BTreeMap<u64, u64>,
+    stamps: BTreeMap<u64, u64>,
+    next: u64,
+}
+
+impl OpenSealed {
+    /// Notes a read of `block_id`, and returns the blocks whose files to close to keep
+    /// within `max`.
+    fn read(&mut self, block_id: u64, max: usize) -> Vec<u64> {
+        if let Some(stamp) = self.stamps.insert(block_id, self.next) {
+            self.by_stamp.remove(&stamp);
+        }
+        self.by_stamp.insert(self.next, block_id);
+        self.next += 1;
+        let mut close = Vec::new();
+        while self.by_stamp.len() > max {
+            let (_, old) = self
+                .by_stamp
+                .pop_first()
+                .expect("over a limit of at least 1");
+            self.stamps.remove(&old);
+            close.push(old);
+        }
+        close
+    }
+
+    /// Forgets a block whose file has been closed for good.
+    fn forget(&mut self, block_id: u64) {
+        if let Some(stamp) = self.stamps.remove(&block_id) {
+            self.by_stamp.remove(&stamp);
+        }
+    }
+}
+
+/// One block server, which starts its disk worker through `H`.
+pub struct BlockServer<H: WorkerHost> {
     dir: PathBuf,
+    host: H,
+    /// The disk worker and its jobs.
+    disk: Disk,
+    /// For tests that call the handlers directly: jobs are done at once, in the
+    /// handler, with no worker.
+    #[cfg(test)]
+    inline_disk: bool,
     config: BlockServerConfig,
     lookup: NodeId,
     blocks: BTreeMap<u64, Block>,
+    /// The sealed blocks whose files may be open.
+    open_sealed: OpenSealed,
+    /// Open blocks appended to since the last sync point.
+    appended: BTreeSet<u64>,
     /// Sealed files this server is building.
     builds: BTreeMap<u64, BuildJob>,
     /// Sealed files this server is copying from another.
     fetches: BTreeMap<u64, FetchJob>,
+    /// The sealed files found at startup, which the disk worker checks whole.
+    scrub: Scrub,
     /// For each block, the stamp of the latest `Freeze`, `Fetch` or `Drop` acted on.
     /// The lookup service stamps them in the order it decides them, so an older one
     /// that arrives late is ignored: a late `Drop` never deletes a copy a later `Fetch`
@@ -137,6 +223,13 @@ pub struct BlockServer {
     order: BTreeMap<u64, u64>,
     /// Whether the lookup service has acknowledged this server's registration.
     registered: bool,
+    /// Only an answer to a registration with this request id or a later one counts.
+    /// A set-aside raises it past every registration sent, so that the answer to one
+    /// that still listed the block does not stop the server registering again.
+    register_from: u64,
+    /// A sync made in a handler failed, so the service stops at the next sync point:
+    /// a later sync of the same file can report success for data that was lost.
+    sync_failed: Option<io::ErrorKind>,
     /// From the first registration of this server's directory, kept in the file
     /// `existing_below`: every block with a lower id existed before, so this server
     /// may have held it and lost it. A wiped directory loses the file too.
@@ -164,16 +257,45 @@ fn read_cut_off(dir: &Path) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.try_into().ok()?))
 }
 
-impl BlockServer {
+/// The path of block `block_id`'s file with `extension` in `dir`.
+pub(crate) fn block_path(dir: &Path, block_id: u64, extension: &str) -> PathBuf {
+    dir.join(format!("{block_id:016x}.{extension}"))
+}
+
+/// The path of the temporary file of job `id` for block `block_id` in `dir`.
+pub(crate) fn temp_path(dir: &Path, block_id: u64, id: u64, extension: &str) -> PathBuf {
+    dir.join(format!("{block_id:016x}.{id:016x}.{extension}"))
+}
+
+#[cfg(test)]
+impl BlockServer<crate::test_support::NoHost> {
+    /// A server for tests that call the handlers directly: it does each disk job at
+    /// once, in the handler, and starts no worker.
+    pub(crate) fn open_inline(
+        dir: impl Into<PathBuf>,
+        config: BlockServerConfig,
+        lookup: NodeId,
+    ) -> io::Result<Self> {
+        let mut server = Self::open(dir, config, lookup, crate::test_support::NoHost)?;
+        server.inline_disk = true;
+        Ok(server)
+    }
+}
+
+impl<H: WorkerHost> BlockServer<H> {
     /// Opens the server whose blocks live in `dir`, creating the directory if it is
-    /// missing. Each open block's file is scanned to rebuild its index, and cut at the
-    /// first entry that is incomplete or fails its checksum. Each sealed file is
-    /// checked against its checksum, and one that fails is renamed `.corrupt` and
-    /// ignored. A block with both files is sealed, and its open file is deleted.
+    /// missing, with `host` to start its disk worker. Each open block's file is scanned
+    /// to rebuild its index, and cut at the first entry that is incomplete or fails its
+    /// checksum. Of each sealed file only the metadata is read and checked (see
+    /// [`SealedBlock::open_metadata`]), and one that fails is renamed `.corrupt` and
+    /// ignored; its chunks are checked later by the scrub. A block with both files is
+    /// sealed, and its open file is deleted. Every `.build` and `.fetch` file is
+    /// deleted.
     pub fn open(
         dir: impl Into<PathBuf>,
         config: BlockServerConfig,
         lookup: NodeId,
+        host: H,
     ) -> io::Result<Self> {
         config
             .validate()
@@ -186,12 +308,11 @@ impl BlockServer {
         }
         let mut blocks = BTreeMap::new();
         for path in &paths {
-            if block_id_of(path, BUILD_EXTENSION).is_some()
-                || block_id_of(path, FETCH_EXTENSION).is_some()
-            {
+            let extension = path.extension().and_then(|e| e.to_str());
+            if extension == Some(BUILD_EXTENSION) || extension == Some(FETCH_EXTENSION) {
                 std::fs::remove_file(path)?;
             } else if let Some(block_id) = block_id_of(path, SEALED_EXTENSION) {
-                match SealedBlock::open(path, block_id) {
+                match SealedBlock::open_metadata(path, block_id) {
                     Ok(block) => {
                         blocks.insert(block_id, Block::Sealed(block));
                     }
@@ -207,21 +328,45 @@ impl BlockServer {
                 match blocks.entry(block_id) {
                     Entry::Occupied(_) => std::fs::remove_file(path)?,
                     Entry::Vacant(slot) => {
-                        slot.insert(Block::Open(OpenBlock::recover(path, block_id)?));
+                        let block = OpenBlock::recover(path, block_id, config.sync_writes)?;
+                        slot.insert(Block::Open(block));
                     }
                 }
             }
         }
         let existing_below = read_cut_off(&dir);
+        let waiting = blocks
+            .iter()
+            .filter_map(|(&block_id, block)| match block {
+                Block::Sealed(sealed) => Some(ToScrub {
+                    block_id,
+                    length: sealed.length(),
+                    checksum: sealed.checksum(),
+                }),
+                Block::Open(_) => None,
+            })
+            .collect();
         Ok(Self {
             dir,
+            host,
+            disk: Disk::default(),
+            #[cfg(test)]
+            inline_disk: false,
             config,
             lookup,
             blocks,
+            open_sealed: OpenSealed::default(),
+            appended: BTreeSet::new(),
             builds: BTreeMap::new(),
             fetches: BTreeMap::new(),
+            scrub: Scrub {
+                waiting,
+                ..Scrub::default()
+            },
             order: BTreeMap::new(),
             registered: false,
+            register_from: 0,
+            sync_failed: None,
             existing_below,
             run_base: None,
             last_register: None,
@@ -263,7 +408,7 @@ impl BlockServer {
     }
 
     fn path(&self, block_id: u64, extension: &str) -> PathBuf {
-        self.dir.join(format!("{block_id:016x}.{extension}"))
+        block_path(&self.dir, block_id, extension)
     }
 
     fn request_id(&mut self) -> u64 {
@@ -357,36 +502,55 @@ impl BlockServer {
         if block.len_with(bytes.len()) > self.config.hard_limit {
             return reject(RejectReason::Full);
         }
-        // 6. Stored.
-        let sync = self.config.sync_writes;
-        match block.append(id.client_id, id.seq, checksum, bytes, sync) {
-            Ok(()) => Message::Written {
-                full: block.len() >= self.config.soft_limit,
-            },
+        // 6. Stored, and synced at the sync point before the reply leaves.
+        match block.append(id.client_id, id.seq, checksum, bytes) {
+            Ok(()) => {
+                let full = block.len() >= self.config.soft_limit;
+                self.appended.insert(id.block_id);
+                Message::Written { full }
+            }
             Err(_) => reject(RejectReason::Io),
         }
     }
 
-    /// The reply to a read, or `None` if the file could not be read, so that the
-    /// client asks another server.
-    fn read(&mut self, alloc_id: u128, neighbours: bool) -> Option<Message> {
+    /// The reply to a read, and whether it may leave at once, or `None` if the file
+    /// could not be read, so that the client asks another server.
+    ///
+    /// A reply leaves at once when what it reports is durable: `NotFound`, anything
+    /// from a sealed block, and an allocation of an open block that ends within the
+    /// synced part of its file. Any other is held until the sync point, so that a read
+    /// never reports an allocation a crash could still lose.
+    fn read(&mut self, alloc_id: u128, neighbours: bool) -> Option<(Message, bool)> {
+        self.read_reply(alloc_id, neighbours)
+            .map(|(reply, durable)| {
+                let immediate = durable || matches!(reply, Message::NotFound);
+                (reply, immediate)
+            })
+    }
+
+    /// The reply to a read, and whether what it reports is durable.
+    fn read_reply(&mut self, alloc_id: u128, neighbours: bool) -> Option<(Message, bool)> {
         let id = AllocId::from_u128(alloc_id);
-        match self.blocks.get_mut(&id.block_id) {
-            None => Some(Message::NotFound),
+        self.reading(id.block_id);
+        let reply = match self.blocks.get_mut(&id.block_id) {
+            None => Message::NotFound,
             Some(Block::Open(block)) => {
                 let Some(entry) = block.get(id.client_id, id.seq) else {
-                    return Some(Message::NotFound);
+                    return Some((Message::NotFound, true));
                 };
                 let bytes = block.read(entry).ok()?;
-                Some(Message::Allocation {
+                let durable = entry.offset + u64::from(entry.length) <= block.synced();
+                let reply = Message::Allocation {
                     alloc_id,
                     checksum: entry.checksum,
                     bytes,
-                })
+                };
+                return Some((reply, durable));
             }
+            // A sealed file is synced before it is put in place.
             Some(Block::Sealed(block)) => {
                 let Some(row) = block.find(id.local()) else {
-                    return Some(Message::NotFound);
+                    return Some((Message::NotFound, true));
                 };
                 let stored = block.read_chunk(row).ok()?;
                 let chunk = |bytes| Message::Chunk {
@@ -399,23 +563,24 @@ impl BlockServer {
                 // The chunk goes as it is stored, and the client checks it and looks
                 // for the allocation in it.
                 if neighbours {
-                    return Some(chunk(stored));
+                    return Some((chunk(stored), true));
                 }
                 // A damaged chunk goes to the client as it is too, which finds the
                 // damage and asks another server.
                 let Ok(entries) = block.unpack(row, &stored) else {
-                    return Some(chunk(stored));
+                    return Some((chunk(stored), true));
                 };
                 let Some((_, bytes)) = entries.into_iter().find(|(l, _)| *l == id.local()) else {
-                    return Some(Message::NotFound);
+                    return Some((Message::NotFound, true));
                 };
-                Some(Message::Allocation {
+                Message::Allocation {
                     alloc_id,
                     checksum: allocation_checksum(id, &bytes),
                     bytes,
-                })
+                }
             }
-        }
+        };
+        Some((reply, true))
     }
 
     fn held_blocks(&self) -> Vec<(u64, BlockState)> {
@@ -445,10 +610,34 @@ impl BlockServer {
         true
     }
 
+    /// Notes that `block_id` is about to be read. If it is sealed, its file is then
+    /// kept open, and the sealed files read least recently past `max_open_files` are
+    /// closed.
+    fn reading(&mut self, block_id: u64) {
+        if !matches!(self.blocks.get(&block_id), Some(Block::Sealed(_))) {
+            return;
+        }
+        for old in self.open_sealed.read(block_id, self.config.max_open_files) {
+            if let Some(Block::Sealed(block)) = self.blocks.get(&old) {
+                block.close();
+            }
+        }
+    }
+
+    /// How many sealed files the server holds open.
+    #[cfg(test)]
+    pub(crate) fn open_sealed_files(&self) -> usize {
+        self.blocks
+            .values()
+            .filter(|b| matches!(b, Block::Sealed(s) if s.is_open()))
+            .count()
+    }
+
     /// Deletes a block that the lookup service says this server is not in the set for.
     fn drop_block(&mut self, block_id: u64) {
-        self.builds.remove(&block_id);
+        self.remove_build(block_id);
         self.abandon_fetch(block_id);
+        self.open_sealed.forget(block_id);
         if self.blocks.remove(&block_id).is_some() {
             let _ = std::fs::remove_file(self.open_path(block_id));
             let _ = std::fs::remove_file(self.sealed_path(block_id));
@@ -479,7 +668,43 @@ impl BlockServer {
     }
 }
 
-impl Service for BlockServer {
+impl<H: WorkerHost> std::fmt::Debug for BlockServer<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockServer")
+            .field("dir", &self.dir)
+            .field("blocks", &self.blocks.len())
+            .field("builds", &self.builds.len())
+            .field("fetches", &self.fetches.len())
+            .field("disk", &self.disk)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<H: WorkerHost> Drop for BlockServer<H> {
+    /// Stops the disk worker.
+    fn drop(&mut self) {
+        if let Some(worker) = self.disk.take_worker() {
+            self.host.stop(worker);
+        }
+    }
+}
+
+impl<H: WorkerHost> Service for BlockServer<H> {
+    /// Syncs every open block appended to since the last sync point. Fails if a sync
+    /// in a handler failed since the last one.
+    fn sync(&mut self) -> io::Result<()> {
+        if let Some(kind) = self.sync_failed {
+            return Err(io::Error::new(kind, "a sync in a handler failed"));
+        }
+        let sync = self.config.sync_writes;
+        for block_id in std::mem::take(&mut self.appended) {
+            if let Some(Block::Open(block)) = self.blocks.get_mut(&block_id) {
+                block.sync_whole(sync)?;
+            }
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {
         self.note_start(now);
         let from = envelope.from;
@@ -494,12 +719,21 @@ impl Service for BlockServer {
             Message::Read {
                 alloc_id,
                 neighbours,
-            } => self.read(*alloc_id, *neighbours),
+            } => {
+                match self.read(*alloc_id, *neighbours) {
+                    Some((reply, true)) => out.reply_now(&envelope, reply),
+                    Some((reply, false)) => out.reply(&envelope, reply),
+                    None => {}
+                }
+                None
+            }
             Message::Ping { token } => Some(Message::Pong { token: *token }),
             // An answer to a registration this run sent: one delayed from before a
             // restart says nothing about what this run holds.
             Message::ServerRegistered { existing_below }
-                if from_lookup && self.is_this_run(envelope.request_id) =>
+                if from_lookup
+                    && self.is_this_run(envelope.request_id)
+                    && envelope.request_id >= self.register_from =>
             {
                 self.registered = true;
                 self.take_cut_off(*existing_below);
@@ -578,6 +812,10 @@ impl Service for BlockServer {
                 self.on_source_not_found(from, envelope.request_id, out);
                 None
             }
+            Message::SealedBuilt { job, outcome } if Some(from) == self.disk.worker() => {
+                self.on_disk_answer(*job, outcome.clone(), now, out);
+                None
+            }
             _ => None,
         };
         if let Some(reply) = reply {
@@ -594,6 +832,9 @@ impl Service for BlockServer {
             if due(self.last_register) {
                 self.last_register = Some(now);
                 let request = self.request_id();
+                if self.register_from == u64::MAX {
+                    self.register_from = request;
+                }
                 let blocks = self.held_blocks();
                 out.send(self.lookup, request, Message::RegisterServer { blocks });
             }
@@ -604,6 +845,8 @@ impl Service for BlockServer {
         }
         self.request_seals(now, out);
         self.retry_jobs(now, out);
+        self.tick_disk(now, out);
+        self.scrub_next(now, out);
     }
 }
 

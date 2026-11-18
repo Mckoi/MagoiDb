@@ -44,8 +44,8 @@ pub struct LookupConfig {
     /// How long the service waits for a server's reply during a seal or a repair
     /// before sending its request again.
     pub retry_interval: Duration,
-    /// Whether each journal record is synced to disk before the change it records
-    /// takes effect.
+    /// Whether each journal record is synced to disk before any message that depends
+    /// on it is sent.
     pub sync_journal: bool,
     /// How many partition servers hold each partition.
     pub partition_replication: usize,
@@ -312,7 +312,8 @@ impl LookupService {
         out.send(server, stamp, Message::Drop { block_id });
     }
 
-    /// Appends a record and applies it.
+    /// Appends a record and applies it. The record is synced at the sync point, before
+    /// any message that depends on it leaves.
     fn record(&mut self, record: Record) -> io::Result<()> {
         self.journal.append(&record)?;
         self.replay(record);
@@ -532,6 +533,14 @@ impl LookupService {
 }
 
 impl Service for LookupService {
+    /// Syncs the journal, if records were appended since the last sync point.
+    fn sync(&mut self) -> io::Result<()> {
+        if self.journal.has_unsynced() {
+            self.journal.sync_whole()?;
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {
         self.note_start(now);
         let from = envelope.from;

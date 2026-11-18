@@ -2,7 +2,7 @@
 
 use crate::block_store::{BlockKey, BlockStore};
 
-use super::node::{Branch, Entry, decode_branch, encode_branch};
+use super::node::{Branch, Entry, decode_branch};
 use super::{BTreeConfig, BTreeError};
 
 /// Reads and writes the tree's blocks, decoding and encoding branches on the way.
@@ -54,17 +54,19 @@ impl<S: BlockStore> Access<S> {
         Ok(bytes)
     }
 
-    pub(crate) fn write_leaf(&mut self, bytes: &[u8]) -> Result<BlockKey, BTreeError> {
-        Ok(self.store.write(bytes)?)
-    }
-
-    /// Encodes and writes a branch. Every child must be stored, clean or a hole.
-    pub(crate) fn write_branch(
-        &mut self,
-        level: u8,
-        entries: &[Entry],
-    ) -> Result<BlockKey, BTreeError> {
-        Ok(self.store.write(&encode_branch(level, entries))?)
+    /// Writes several blocks together: leaves as they are, branches already encoded.
+    /// One result per block, in order, as
+    /// [`BlockStore::write_many`] gives them: after a failure, an `Ok` can still
+    /// follow, for a block that was already under way.
+    pub(crate) fn write_many(&mut self, blocks: &[&[u8]]) -> Vec<Result<BlockKey, BTreeError>> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        self.store
+            .write_many(blocks)
+            .into_iter()
+            .map(|r| r.map_err(BTreeError::from))
+            .collect()
     }
 
     #[cfg(test)]

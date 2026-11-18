@@ -95,6 +95,28 @@ pub trait BlockStore {
     /// Stores `bytes` as a new block and returns the key that identifies it.
     fn write(&mut self, bytes: &[u8]) -> Result<BlockKey, BlockStoreError>;
 
+    /// Writes several blocks. One result per block, in order. After a block fails,
+    /// blocks not yet started are not written, and get the same error. Blocks already
+    /// started when one fails keep their own results, so an `Ok` can follow an `Err`.
+    ///
+    /// The default writes them one at a time. A store that can have several writes in
+    /// flight at once overrides it.
+    fn write_many(&mut self, blocks: &[&[u8]]) -> Vec<Result<BlockKey, BlockStoreError>> {
+        let mut results = Vec::with_capacity(blocks.len());
+        let mut failed: Option<BlockStoreError> = None;
+        for block in blocks {
+            let result = match failed.clone() {
+                Some(err) => Err(err),
+                None => self.write(block),
+            };
+            if let Err(err) = &result {
+                failed.get_or_insert_with(|| err.clone());
+            }
+            results.push(result);
+        }
+        results
+    }
+
     /// Returns a copy of the bytes in the block identified by `key`.
     ///
     /// Returns [`BlockStoreError::NotFound`] if the key was never issued or has been freed.

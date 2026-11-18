@@ -8,6 +8,22 @@
 //!
 //! # Hosted threads
 //!
+//! # Crashes
+//!
+//! A service started with [`add_restartable`](SimNetwork::add_restartable) can be
+//! crashed by the simulation, at a seeded rate. A crash happens inside a step, after
+//! the delivery or tick and before the sync, since a crash between steps could never
+//! lose anything: every step ends with a sync. The immediate messages have left, the
+//! held ones are dropped, and the service is dropped. Then either the power is lost,
+//! and each of the service's append-only files is cut at a random point between its
+//! synced length and its length, or only the process crashed, and the files are left
+//! as they are. The service is then opened again from its files.
+//!
+//! A test can also plan a crash with [`crash_on`](SimNetwork::crash_on): the service
+//! crashes in the first step that delivers it a message the test picks and leaves
+//! one of its files with bytes not yet synced. A planned power loss cuts every file
+//! back to exactly its synced length.
+//!
 //! The network can also host real threads, for code that blocks, such as a merge
 //! worker. Exactly one thread runs at a time: the one holding the *turn*. The test's
 //! own thread holds it first. The turn changes hands only inside `recv` and
@@ -20,13 +36,14 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
 use super::Endpoint;
-use crate::service::{self, Outbox, Service};
+use crate::service::{self, Outbox, Outgoing, Service};
 use crate::test_support::Rng;
 use crate::wire::{NodeId, Time, encode_frame, millis};
 
@@ -42,6 +59,10 @@ pub(crate) struct SimConfig {
     pub(crate) drop_one_in: u64,
     /// Delivers a frame twice with odds of one in this many. 0 duplicates none.
     pub(crate) duplicate_one_in: u64,
+    /// After each delivery or tick to a restartable service, crashes it with odds of
+    /// one in this many, a power loss or a process crash with even odds. 0 crashes
+    /// none, and draws nothing from the seed.
+    pub(crate) crash_one_in: u64,
 }
 
 impl Default for SimConfig {
@@ -53,6 +74,7 @@ impl Default for SimConfig {
             max_latency: Duration::from_millis(1),
             drop_one_in: 0,
             duplicate_one_in: 0,
+            crash_one_in: 0,
         }
     }
 }
@@ -66,6 +88,15 @@ impl SimConfig {
             max_latency: Duration::from_millis(6),
             drop_one_in: 40,
             duplicate_one_in: 30,
+            crash_one_in: 0,
+        }
+    }
+
+    /// [`faulty`](Self::faulty), with services crashing too.
+    pub(crate) fn crashing(seed: u64, crash_one_in: u64) -> Self {
+        Self {
+            crash_one_in,
+            ..Self::faulty(seed)
         }
     }
 }
@@ -84,6 +115,40 @@ struct Node {
     service: Box<dyn Service + Send>,
     tick_interval: Duration,
     next_tick: Time,
+    /// How to start the service again after a crash, if it may crash.
+    restart: Option<Restart>,
+}
+
+/// Opens a service from its files.
+type Open = Box<dyn Fn() -> Box<dyn Service + Send> + Send>;
+
+/// How a planned crash takes a service down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Crash {
+    /// Every file of the service is cut back to its synced length.
+    PowerLoss,
+    /// The files are left as they are, unsynced tails included.
+    Process,
+}
+
+/// What a planned crash waits for.
+type When = Box<dyn Fn(&crate::wire::Message) -> bool + Send>;
+
+/// How a crash cuts the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    /// Each file at a random point between its synced length and its length.
+    Random,
+    /// Each file at its synced length.
+    ToSynced,
+    /// No file: only the process crashed.
+    Nothing,
+}
+
+struct Restart {
+    /// The directory that holds the service's files.
+    dir: PathBuf,
+    open: Open,
 }
 
 struct Flight {
@@ -145,6 +210,8 @@ struct State {
     next_thread: u64,
     /// A panic in a hosted thread, to raise again on the test's thread.
     panic: Option<Box<dyn Any + Send>>,
+    /// Crashes tests have planned, in the order they were planned, for each service.
+    planned: BTreeMap<NodeId, VecDeque<(Crash, When)>>,
 }
 
 /// Counts of what happened to frames.
@@ -154,6 +221,10 @@ pub(crate) struct SimStats {
     pub(crate) dropped: u64,
     pub(crate) duplicated: u64,
     pub(crate) delivered: u64,
+    /// Crashes that cut the unsynced tails of the service's files.
+    pub(crate) power_losses: u64,
+    /// Crashes that left the files as they were.
+    pub(crate) process_crashes: u64,
 }
 
 /// A request a service makes through a [`SimHost`], carried out when the step that
@@ -203,6 +274,7 @@ impl SimNetwork {
                 turn: MAIN,
                 next_thread: 1,
                 panic: None,
+                planned: BTreeMap::new(),
             }),
             turn: Condvar::new(),
             requests: Mutex::new(Vec::new()),
@@ -222,14 +294,43 @@ impl SimNetwork {
         service: impl Service + Send + 'static,
         tick_interval: Duration,
     ) {
+        self.insert(id, Box::new(service), tick_interval, None);
+    }
+
+    /// Starts the service that `open` opens from the files in `dir`, replacing any
+    /// service at `id`. The simulation may crash it (see the module's documentation),
+    /// and then calls `open` again.
+    pub(crate) fn add_restartable(
+        &self,
+        id: NodeId,
+        tick_interval: Duration,
+        dir: PathBuf,
+        open: impl Fn() -> Box<dyn Service + Send> + Send + 'static,
+    ) {
+        let service = open();
+        let restart = Restart {
+            dir,
+            open: Box::new(open),
+        };
+        self.insert(id, service, tick_interval, Some(restart));
+    }
+
+    fn insert(
+        &self,
+        id: NodeId,
+        service: Box<dyn Service + Send>,
+        tick_interval: Duration,
+        restart: Option<Restart>,
+    ) {
         let mut state = self.lock();
         let next_tick = state.now;
         let old = state.services.insert(
             id,
             Node {
-                service: Box::new(service),
+                service,
                 tick_interval: tick_interval.max(Duration::from_millis(1)),
                 next_tick,
+                restart,
             },
         );
         drop(old);
@@ -280,6 +381,29 @@ impl SimNetwork {
         // The wait ends once nothing is due before the deadline, with the clock moved
         // to it; a stopped thread's wait ends at once, and the clock stays.
         drop(self.wait(state, me, wait));
+    }
+
+    /// Plans a crash of the restartable service at `id`: in the first step that
+    /// delivers it a message `when` accepts and leaves one of its files with bytes
+    /// not yet synced, after its handler and before its sync. Crashes planned for one
+    /// service happen in the order they were planned.
+    pub(crate) fn crash_on(
+        &self,
+        id: NodeId,
+        crash: Crash,
+        when: impl Fn(&crate::wire::Message) -> bool + Send + 'static,
+    ) {
+        let mut state = self.lock();
+        state
+            .planned
+            .entry(id)
+            .or_default()
+            .push_back((crash, Box::new(when)));
+    }
+
+    /// How many planned crashes have not happened yet.
+    pub(crate) fn planned_crashes(&self) -> usize {
+        self.lock().planned.values().map(VecDeque::len).sum()
     }
 
     /// Adds `extra` to the latency of every frame from `from` to `to`.
@@ -542,7 +666,7 @@ impl SimHost {
     }
 }
 
-impl crate::partition::WorkerHost for SimHost {
+impl crate::host::WorkerHost for SimHost {
     type Endpoint = SimEndpoint;
 
     fn start(&self, body: ThreadBody) -> NodeId {
@@ -698,11 +822,129 @@ impl State {
         });
     }
 
-    fn send_outbox(&mut self, from: NodeId, out: &mut Outbox) {
-        for m in out.take() {
+    fn send_all(&mut self, from: NodeId, messages: Vec<Outgoing>) {
+        for m in messages {
             let frame = encode_frame(m.request_id, from, &m.message);
             self.send(from, m.to, frame);
         }
+    }
+
+    /// Ends the batch of one that a delivery or a tick to the service at `id` makes,
+    /// as the runner does: the immediate messages leave, the service syncs, and then
+    /// the held ones leave. If the sync fails, the held messages are dropped and the
+    /// service is stopped. A restartable service may crash before its sync instead.
+    fn end_batch(&mut self, id: NodeId, out: &mut Outbox, delivered: Option<&[u8]>) {
+        let immediate = out.take_immediate();
+        self.send_all(id, immediate);
+        let mut held = out.take();
+        if crate::test_support::switches::release_held_early() {
+            // Broken on purpose: held messages leave before the sync, and so before a
+            // crash.
+            self.send_all(id, std::mem::take(&mut held));
+        }
+        if let Some(crash) = self.planned_crash(id, delivered) {
+            let cut = match crash {
+                Crash::PowerLoss => Cut::ToSynced,
+                Crash::Process => Cut::Nothing,
+            };
+            self.crash(id, cut);
+            return;
+        }
+        let restartable = self
+            .services
+            .get(&id)
+            .is_some_and(|node| node.restart.is_some());
+        if restartable && self.rng.one_in(self.config.crash_one_in) {
+            let cut = if self.rng.one_in(2) {
+                Cut::Random
+            } else {
+                Cut::Nothing
+            };
+            self.crash(id, cut);
+            return;
+        }
+        let synced = self
+            .services
+            .get_mut(&id)
+            .map_or(Ok(()), |node| node.service.sync());
+        match synced {
+            Ok(()) => self.send_all(id, held),
+            Err(_) => {
+                // Dropping a service may ask for threads it started to stop, which
+                // is carried out when the step ends.
+                self.services.remove(&id);
+            }
+        }
+    }
+
+    /// The crash planned for the service at `id` that this step sets off, taken from
+    /// the plan: `delivered` is the frame the step delivered, if it delivered one.
+    fn planned_crash(&mut self, id: NodeId, delivered: Option<&[u8]>) -> Option<Crash> {
+        let (crash, when) = self.planned.get(&id)?.front()?;
+        let crash = *crash;
+        let frame = crate::wire::decode_frame(delivered?).ok()?;
+        if !when(&frame.message) {
+            return None;
+        }
+        let dir = &self.services.get(&id)?.restart.as_ref()?.dir;
+        let unsynced = crate::test_support::synced::under(dir)
+            .into_iter()
+            .any(|(path, synced)| std::fs::metadata(&path).is_ok_and(|m| m.len() > synced));
+        if !unsynced {
+            return None;
+        }
+        let plan = self.planned.get_mut(&id).expect("checked above");
+        plan.pop_front();
+        if plan.is_empty() {
+            self.planned.remove(&id);
+        }
+        Some(crash)
+    }
+
+    /// Crashes the service at `id` (see the module's documentation), cutting its files
+    /// as `cut` says, and starts it again from its files.
+    fn crash(&mut self, id: NodeId, cut: Cut) {
+        let node = self.services.remove(&id).expect("a crashing service");
+        let Node {
+            service,
+            tick_interval,
+            restart,
+            ..
+        } = node;
+        let restart = restart.expect("a restartable service");
+        // Closes its files. Threads it started are stopped when the step ends.
+        drop(service);
+        if cut == Cut::Nothing {
+            self.stats.process_crashes += 1;
+        } else {
+            self.stats.power_losses += 1;
+            for (path, synced) in crate::test_support::synced::under(&restart.dir) {
+                let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
+                    continue;
+                };
+                if len > synced {
+                    let at = match cut {
+                        Cut::Random => synced + self.rng.upto(len - synced),
+                        _ => synced,
+                    };
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.set_len(at))
+                        .expect("cut a file as a power loss would");
+                }
+            }
+        }
+        let service = (restart.open)();
+        self.services.insert(
+            id,
+            Node {
+                service,
+                tick_interval,
+                next_tick: self.now,
+                restart: Some(restart),
+            },
+        );
     }
 
     /// The earliest flight, as an index into `flights`.
@@ -750,7 +992,7 @@ impl State {
                     self.now,
                     &mut out,
                 );
-                self.send_outbox(flight.to, &mut out);
+                self.end_batch(flight.to, &mut out, Some(&flight.frame));
             } else if let Some(inbox) = self.inboxes.get_mut(&flight.to) {
                 self.stats.delivered += 1;
                 inbox.push_back((self.now, flight.from, flight.frame));
@@ -762,7 +1004,7 @@ impl State {
             let node = self.services.get_mut(&id).expect("a ticking service");
             node.service.tick(now, &mut out);
             node.next_tick = now.after(node.tick_interval);
-            self.send_outbox(id, &mut out);
+            self.end_batch(id, &mut out, None);
         }
     }
 }
@@ -848,6 +1090,52 @@ mod tests {
             }
         }
         (network.now(), stale)
+    }
+
+    /// Answers pings after the sync point, and fails the sync after a ping of 0.
+    #[derive(Default)]
+    struct FailingSync {
+        fail: bool,
+    }
+
+    impl Service for FailingSync {
+        fn handle(&mut self, envelope: crate::service::Envelope, _now: Time, out: &mut Outbox) {
+            if let Message::Ping { token } = envelope.message {
+                self.fail |= token == 0;
+                out.reply(&envelope, Message::Pong { token });
+            }
+        }
+
+        fn tick(&mut self, _now: Time, _out: &mut Outbox) {}
+
+        fn sync(&mut self) -> std::io::Result<()> {
+            if std::mem::take(&mut self.fail) {
+                return Err(std::io::Error::other("the disk is gone"));
+            }
+            Ok(())
+        }
+    }
+
+    /// A step's held messages leave after its sync. If the sync fails, none leaves, and
+    /// the service stops, as the runner stops it.
+    #[test]
+    fn a_failed_sync_sends_nothing_held_and_stops_the_service() {
+        let network = SimNetwork::new(SimConfig::default());
+        network.add_service(NodeId(1), FailingSync::default(), Duration::from_millis(10));
+        let client = network.endpoint(NodeId(2));
+        let ping = |token| {
+            client.send(
+                NodeId(1),
+                encode_frame(token, client.id(), &Message::Ping { token }),
+            );
+            client
+                .recv(Duration::from_millis(100))
+                .map(|(_, frame)| decode_frame(&frame).unwrap().message)
+        };
+        assert_eq!(ping(1), Some(Message::Pong { token: 1 }));
+        assert_eq!(ping(0), None);
+        assert_eq!(ping(2), None);
+        assert!(!network.stop(NodeId(1)));
     }
 
     #[test]

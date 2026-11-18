@@ -1040,3 +1040,13 @@ differs from it:
     holds the zero bytes of every hole it converts in memory. An unbounded cutoff let
     one terabyte hole become a terabyte allocation. Section 9 said no check covers the
     tuning settings, and this is now the one exception.
+15. **Writes go to the store a level at a time** (section 5, the write phase, and
+    section 6). Built with step 4 of `docs/service-throughput-plan.md`, which adds
+    `BlockStore::write_many`. A flush writes every dirty leaf with one `write_many`,
+    then the dirty branches of each level from the bottom up, one `write_many` a level.
+    That is still children before parents, with the root last. A partial flush gathers
+    every block it writes, leaves and then branches, and writes them together. A part
+    of a branch that was not written stays in memory as a dirty branch, still a legal
+    block, where before the rest of a branch whose write failed stayed as one unsettled
+    branch. The failures in section 8 leave what they did: written nodes recorded as
+    stored, the others dirty in memory.

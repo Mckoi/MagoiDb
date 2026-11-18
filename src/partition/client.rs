@@ -309,12 +309,22 @@ impl<E: Endpoint> PartitionClient<E> {
     ///
     /// Only an answer from the primary asked now counts. A late rejection from an
     /// earlier primary can be about a commit the new one has added since.
+    ///
+    /// It starts from where the partition was last located, if it has been, and asks
+    /// the lookup service only when it has not, when the primary says it is not one,
+    /// or when the primary is silent: for one window if it came from that cache,
+    /// since it may have failed long ago, and for two if it was just located.
     pub fn resume(&mut self, pending: PendingCommit) -> Result<Head, CommitError> {
         let deadline = self.endpoint.now().after(self.config.commit_timeout);
         // The requests sent to `sent_to`, the primary and epoch asked now.
         let mut sent: Vec<u64> = Vec::new();
         let mut sent_to: Option<(NodeId, u64)> = None;
-        let mut target: Option<(NodeId, u64, u64)> = None;
+        let mut target: Option<(NodeId, u64, u64)> = self
+            .located
+            .get(&pending.name)
+            .and_then(|l| l.primary.map(|primary| (primary, l.epoch, l.info.id)));
+        // Whether `target` came from the cache.
+        let mut cached = target.is_some();
         let mut silent = 0;
         loop {
             let now = self.endpoint.now();
@@ -379,16 +389,22 @@ impl<E: Endpoint> PartitionClient<E> {
                     }
                     Some(Message::NotPrimary) => {
                         target = None;
+                        cached = false;
                         silent = 0;
                         break;
                     }
                     // Busy, unavailable or not ready: sent again once the window ends.
-                    Some(_) => silent = 0,
+                    // The primary answered, so it is kept as if just located.
+                    Some(_) => {
+                        silent = 0;
+                        cached = false;
+                    }
                     None => {
                         silent += 1;
                         // A silent primary may have failed: ask where it is now.
-                        if silent >= 2 {
+                        if silent >= 2 || cached {
                             target = None;
+                            cached = false;
                             silent = 0;
                         }
                         break;
@@ -632,6 +648,162 @@ mod tests {
                 root: Some(BlockKey::from_u128(5))
             }))
         );
+        network.shutdown();
+    }
+
+    fn quick() -> PartitionClientConfig {
+        PartitionClientConfig {
+            request_timeout: Duration::from_millis(100),
+            commit_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Starts a client on a hosted thread that registers and makes two commits to
+    /// "db", each on the last's head, and returns where their answers will be.
+    fn two_commits(network: &SimNetwork) -> Arc<Mutex<Vec<Result<Head, CommitError>>>> {
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let out = answers.clone();
+        network.start_thread(move |a, _| {
+            let mut client = PartitionClient::new(a, NodeId::LOOKUP, quick());
+            let first = client.commit("db", Head::EMPTY, Some(BlockKey::from_u128(5)));
+            let base = first.clone().unwrap_or(Head::EMPTY);
+            out.lock().unwrap().push(first);
+            let second = client.commit("db", base, Some(BlockKey::from_u128(6)));
+            out.lock().unwrap().push(second);
+        });
+        answers
+    }
+
+    /// Answers the client's registration, then its `LocatePartition` with `primary`,
+    /// and returns the client's address.
+    fn register_and_locate(lookup: &SimEndpoint, primary: NodeId) -> NodeId {
+        let (client, request, message) = next(lookup);
+        assert_eq!(message, Message::RegisterClient);
+        reply(
+            lookup,
+            client,
+            request,
+            &Message::ClientRegistered { client_id: 1 },
+        );
+        let (_, request, message) = next(lookup);
+        assert!(
+            matches!(message, Message::LocatePartition { .. }),
+            "{message:?}"
+        );
+        reply(lookup, client, request, &located(primary, 1));
+        client
+    }
+
+    /// Answers the next `Commit` at `primary` as added at `index`.
+    fn commit_at(primary: &SimEndpoint, client: NodeId, epoch: u64, index: u64) {
+        let (_, request, message) = next(primary);
+        let Message::Commit {
+            epoch: sent_epoch,
+            root,
+            ..
+        } = message
+        else {
+            panic!("{message:?}");
+        };
+        assert_eq!(sent_epoch, epoch);
+        reply(
+            primary,
+            client,
+            request,
+            &Message::Committed { index, root },
+        );
+    }
+
+    fn finish(network: &SimNetwork, answers: &Mutex<Vec<Result<Head, CommitError>>>) {
+        for _ in 0..100 {
+            if answers.lock().unwrap().len() == 2 {
+                return;
+            }
+            network.run_for(Duration::from_millis(10));
+        }
+        panic!("the commits did not finish: {:?}", answers.lock().unwrap());
+    }
+
+    /// The first commit locates the partition. The second goes straight to the primary
+    /// the first found, and the lookup service hears nothing more.
+    #[test]
+    fn a_commit_starts_from_where_the_partition_was_last_located() {
+        let network = SimNetwork::new(SimConfig::default());
+        let lookup = network.endpoint(NodeId::LOOKUP);
+        let primary = network.endpoint(NodeId(500));
+        let answers = two_commits(&network);
+        let client = register_and_locate(&lookup, primary.id());
+        commit_at(&primary, client, 1, 2);
+        commit_at(&primary, client, 1, 3);
+        finish(&network, &answers);
+        let answers = answers.lock().unwrap();
+        assert!(
+            matches!(answers[1], Ok(Head { index: 3, .. })),
+            "{answers:?}"
+        );
+        assert!(lookup.recv(Duration::from_millis(500)).is_none());
+        network.shutdown();
+    }
+
+    /// The primary in the cache has stopped. The commit asks it once, and after one
+    /// silent window locates the partition again and is added by the new primary.
+    #[test]
+    fn a_silent_primary_from_the_cache_is_given_up_after_one_window() {
+        let network = SimNetwork::new(SimConfig::default());
+        let lookup = network.endpoint(NodeId::LOOKUP);
+        let old = network.endpoint(NodeId(500));
+        let new = network.endpoint(NodeId(501));
+        let answers = two_commits(&network);
+        let client = register_and_locate(&lookup, old.id());
+        commit_at(&old, client, 1, 2);
+        // The second commit reaches the old primary, which says nothing.
+        let (_, _, message) = next(&old);
+        assert!(matches!(message, Message::Commit { .. }), "{message:?}");
+        let (_, request, message) = next(&lookup);
+        assert!(
+            matches!(message, Message::LocatePartition { .. }),
+            "{message:?}"
+        );
+        reply(&lookup, client, request, &located(new.id(), 2));
+        commit_at(&new, client, 2, 3);
+        finish(&network, &answers);
+        let answers = answers.lock().unwrap();
+        assert!(
+            matches!(answers[1], Ok(Head { index: 3, .. })),
+            "{answers:?}"
+        );
+        // The old primary was asked once only.
+        assert!(old.recv(Duration::from_millis(500)).is_none());
+        network.shutdown();
+    }
+
+    /// The primary in the cache answers `Busy`. It is not silent, so the commit sends
+    /// to it again once the window ends, without asking the lookup service, and is
+    /// added there.
+    #[test]
+    fn a_cached_primary_that_answers_busy_is_kept() {
+        let network = SimNetwork::new(SimConfig::default());
+        let lookup = network.endpoint(NodeId::LOOKUP);
+        let primary = network.endpoint(NodeId(500));
+        let answers = two_commits(&network);
+        let client = register_and_locate(&lookup, primary.id());
+        commit_at(&primary, client, 1, 2);
+        let (_, request, message) = next(&primary);
+        assert!(matches!(message, Message::Commit { .. }), "{message:?}");
+        let busy = Message::CommitRejected {
+            reason: CommitRejection::Busy,
+            head_index: 2,
+            head_root: Some(5),
+        };
+        reply(&primary, client, request, &busy);
+        commit_at(&primary, client, 1, 3);
+        finish(&network, &answers);
+        let answers = answers.lock().unwrap();
+        assert!(
+            matches!(answers[1], Ok(Head { index: 3, .. })),
+            "{answers:?}"
+        );
+        assert!(lookup.recv(Duration::from_millis(500)).is_none());
         network.shutdown();
     }
 }

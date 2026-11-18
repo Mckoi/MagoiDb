@@ -522,10 +522,14 @@ fn a_server_returning_while_its_block_is_freezing_joins_the_union() {
     );
 }
 
+/// The odds, after each delivery or tick, that the model tests crash the service.
+pub(crate) const CRASH_ONE_IN: u64 = 4000;
+
 /// The model test of the block services: rounds of writes and reads on a network that
 /// drops, delays, duplicates and reorders frames, while servers stop and restart, up
 /// to two of the four at a time, and the lookup service restarts part way through the
-/// seals and repairs a round sets off.
+/// seals and repairs a round sets off. Every service also crashes now and then, losing
+/// the unsynced tails of its files or keeping them, and starts again at once.
 /// After every round, each key a write returned reads back the same bytes from every
 /// running server in its block's set, whether the block is open, being sealed or
 /// sealed.
@@ -539,7 +543,7 @@ fn the_model_with_faults() {
         };
         let mut c = SimCluster::new(
             &format!("model_faults_{seed}"),
-            SimConfig::faulty(seed),
+            SimConfig::crashing(seed, CRASH_ONE_IN),
             4,
             server,
             sim_lookup_config(),
@@ -634,8 +638,10 @@ fn the_model_with_faults() {
     eprintln!("{rounds_with_two_down} rounds with two servers down");
 }
 
-/// A run recorded before the simulator could host threads. With no hosted thread it
-/// must run exactly as it did, frame for frame.
+/// A recorded run, which must go exactly as it did, frame for frame. Recorded first
+/// before the simulator could host threads, and again once, in step 3 of the service
+/// throughput plan, when seal work moved to a disk worker on a hosted thread, builds
+/// spread over the servers and sealed files gained version 2.
 #[test]
 fn a_cluster_run_matches_the_recorded_baseline() {
     let mut c = SimCluster::new(
@@ -667,7 +673,7 @@ fn a_cluster_run_matches_the_recorded_baseline() {
             s.duplicated,
             s.delivered
         ),
-        (5564, 819, 19, 23, 773)
+        (5854, 902, 23, 27, 859)
     );
 }
 
@@ -1035,3 +1041,146 @@ fn a_damaged_sealed_chunk_is_skipped_and_damage_everywhere_is_reported() {
 }
 
 mod by_hand;
+
+/// A client with no cache, its first write, and the servers holding its block.
+fn crash_setup(
+    name: &str,
+) -> (
+    SimCluster,
+    ClusterBlockStore<SimEndpoint>,
+    SimEndpoint,
+    Vec<NodeId>,
+) {
+    let mut c = cluster(name);
+    let mut store = c.client(ClientConfig {
+        cache_budget: 0,
+        ..sim_client_config()
+    });
+    let probe = c.endpoint();
+    let first = store.write(b"first").unwrap();
+    let set = locate(&probe, block_of(first)).0;
+    assert_eq!(set.len(), 3);
+    (c, store, probe, set)
+}
+
+fn is_write(m: &Message) -> bool {
+    matches!(m, Message::WriteTo { .. })
+}
+
+/// Reads `key` with a new client that has no cache, so it asks the servers.
+fn read_fresh(c: &mut SimCluster, key: BlockKey) -> Result<Vec<u8>, BlockStoreError> {
+    c.client(ClientConfig {
+        cache_budget: 0,
+        ..sim_client_config()
+    })
+    .read(key)
+}
+
+/// A server loses power in the step that appends an allocation, before its sync. It
+/// never acknowledged the allocation, so the client sends it again and the server,
+/// started again, stores it: its own file holds it before any seal. With the hold
+/// rule broken it acknowledged, then lost it.
+#[test]
+fn a_server_that_loses_power_while_appending_never_acknowledged_the_allocation() {
+    use crate::transport::sim::Crash;
+    let (mut c, mut store, probe, set) = crash_setup("crash_hold_one");
+    c.network.crash_on(set[0], Crash::PowerLoss, is_write);
+    let key = store.write(b"second").unwrap();
+    assert_eq!(c.network.planned_crashes(), 0);
+    assert_eq!(c.network.stats().power_losses, 1);
+    assert_eq!(read_from(&probe, set[0], key), Some(b"second".to_vec()));
+    assert_eq!(read_fresh(&mut c, key), Ok(b"second".to_vec()));
+}
+
+/// A server crashes in the step that appends an allocation, keeping the unsynced
+/// tail, and starts again. The client sends the allocation again, and the server
+/// answers from its index. Then it loses power in the step of its next write. The
+/// file was synced when it was opened, so the allocation it acknowledged survives.
+/// With the sync at open skipped, it acknowledged one it then lost.
+#[test]
+fn a_server_restarted_with_an_unsynced_tail_keeps_what_it_then_acknowledges() {
+    use crate::transport::sim::Crash;
+    let (c, mut store, probe, set) = crash_setup("crash_open_one");
+    c.network.crash_on(set[0], Crash::Process, is_write);
+    let key = store.write(b"second").unwrap();
+    c.network.crash_on(set[0], Crash::PowerLoss, is_write);
+    let later = store.write(b"third").unwrap();
+    assert_eq!(c.network.planned_crashes(), 0);
+    let stats = c.network.stats();
+    assert_eq!((stats.process_crashes, stats.power_losses), (1, 1));
+    assert_eq!(read_from(&probe, set[0], key), Some(b"second".to_vec()));
+    assert_eq!(read_from(&probe, set[0], later), Some(b"third".to_vec()));
+}
+
+/// Every server of the set loses power in the step that appends an allocation. No
+/// copy is left to repair from, so a client's read shows whether a write counted
+/// before it was durable.
+#[test]
+fn every_holder_losing_power_while_appending_loses_nothing_acknowledged() {
+    use crate::transport::sim::Crash;
+    let (mut c, mut store, _probe, set) = crash_setup("crash_hold_all");
+    for &server in &set {
+        c.network.crash_on(server, Crash::PowerLoss, is_write);
+    }
+    let key = store.write(b"second").unwrap();
+    assert_eq!(c.network.planned_crashes(), 0);
+    assert_eq!(c.network.stats().power_losses, 3);
+    assert_eq!(read_fresh(&mut c, key), Ok(b"second".to_vec()));
+}
+
+/// Every server of the set crashes with an unsynced tail, starts again and answers
+/// the resent write from its index. Then every one loses power in the step of its
+/// next write. With the sync at open skipped, the acknowledged allocation is gone
+/// from every copy.
+#[test]
+fn every_holder_restarted_with_an_unsynced_tail_keeps_what_it_then_acknowledges() {
+    use crate::transport::sim::Crash;
+    let (mut c, mut store, _probe, set) = crash_setup("crash_open_all");
+    for &server in &set {
+        c.network.crash_on(server, Crash::Process, is_write);
+    }
+    let key = store.write(b"second").unwrap();
+    for &server in &set {
+        c.network.crash_on(server, Crash::PowerLoss, is_write);
+    }
+    let later = store.write(b"third").unwrap();
+    assert_eq!(c.network.planned_crashes(), 0);
+    let stats = c.network.stats();
+    assert_eq!((stats.process_crashes, stats.power_losses), (3, 3));
+    assert_eq!(read_fresh(&mut c, key), Ok(b"second".to_vec()));
+    assert_eq!(read_fresh(&mut c, later), Ok(b"third".to_vec()));
+}
+
+/// A chunk damaged in one server's sealed file while it was stopped: the server starts
+/// with the block, its scrub sets the file aside, and every allocation still reads.
+/// The server then registers again without the block, and the lookup service has the
+/// copy repaired: the server copies the sealed file back from another holder.
+#[test]
+fn a_chunk_damaged_on_one_server_is_set_aside_by_its_scrub() {
+    let mut c = cluster("scrub_on_a_cluster");
+    let mut store = c.client(ClientConfig {
+        cache_budget: 0,
+        ..sim_client_config()
+    });
+    let written = write_some(&mut store, 40, 100, 11);
+    c.network.run_for(Duration::from_secs(3));
+    let block = written
+        .iter()
+        .map(|(k, _)| block_of(*k))
+        .find(|&b| (0..3).all(|i| sealed_file(&c, i, b).is_some()))
+        .expect("a block sealed on every server");
+    c.stop_server(0);
+    let path = c.server_dir(0).join(format!("{block:016x}.sealed"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[16 + 5] ^= 0x10;
+    std::fs::write(&path, &bytes).unwrap();
+    c.start_server(0);
+    c.network.run_for(Duration::from_secs(1));
+    assert!(path.with_extension("corrupt").exists());
+    for (key, bytes) in &written {
+        assert_eq!(store.read(*key).as_ref(), Ok(bytes));
+    }
+    c.network.run_for(Duration::from_secs(10));
+    let repaired = sealed_file(&c, 0, block).expect("the copy is repaired");
+    assert_eq!(Some(repaired), sealed_file(&c, 1, block));
+}

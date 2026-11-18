@@ -202,7 +202,8 @@ impl LookupService {
     }
 
     /// Step 3: the final contents are the union of the lists that arrived. The server
-    /// holding the most builds, preferring one that has not failed before. Returns
+    /// holding the most builds, preferring one that has not failed before, then one
+    /// with the fewest builds under way, then the block's turn round its set. Returns
     /// whether it decided: not before a list has arrived, and, when the block is being
     /// sealed again, not before a list its server reports complete. A version was
     /// sealed before, so the lost holders' copies hold every acknowledged allocation,
@@ -224,13 +225,36 @@ impl LookupService {
         {
             return false;
         }
+        // How many builds each server has under way, so that builds spread over the
+        // servers instead of all going to the lowest address.
+        let mut building: BTreeMap<NodeId, usize> = BTreeMap::new();
+        for other in self.seals.values() {
+            if let Phase::Building { builder, .. } = other.phase {
+                *building.entry(builder).or_default() += 1;
+            }
+        }
+        // Then round the block's set, starting at a place its id chooses. The set is
+        // taken in address order: as placed, each block's set already starts one server
+        // further round, which would cancel the turn.
+        let mut set = self.blocks[&block_id].servers.clone();
+        set.sort_unstable();
+        let turn = |server: &NodeId| {
+            set.iter()
+                .position(|s| s == server)
+                .map_or(usize::MAX, |at| {
+                    (at + (block_id % set.len() as u64) as usize) % set.len()
+                })
+        };
         let seal = self.seals.get_mut(&block_id).expect("checked above");
         let contents = union_of(complete.iter().map(|(_, l)| l.as_slice()));
-        // Most ids first; servers that failed to build last.
+        // Servers that have not failed to build it first, then the most ids, then the
+        // fewest builds under way, then the block's turn round its set.
         complete.sort_by_key(|(server, list)| {
             (
                 seal.failed_builders.contains(server),
                 std::cmp::Reverse(count_of(list)),
+                building.get(server).copied().unwrap_or(0),
+                turn(server),
                 *server,
             )
         });

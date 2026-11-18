@@ -103,11 +103,20 @@ fn parse(bytes: &[u8], pos: usize) -> Option<(Record, usize)> {
 }
 
 /// One partition's log, in a file and in memory.
+///
+/// Records are not synced as they are written. The server syncs every log written to
+/// at its sync point, through [`sync_whole`](Self::sync_whole), the one place the
+/// synced length moves.
 #[derive(Debug)]
 pub(crate) struct Log {
+    /// For the tests' record of synced lengths.
+    #[cfg_attr(not(test), allow(dead_code))]
+    path: PathBuf,
     file: File,
     /// The file's length: where the next record goes.
     len: u64,
+    /// How much of the file is known to be durable. Kept whether or not syncing is on.
+    synced: u64,
     sync: bool,
     meta: PartitionMeta,
     promise: u64,
@@ -137,20 +146,27 @@ impl Log {
         drop(file);
         std::fs::rename(&tmp, path)?;
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        Ok(Self {
+        let mut log = Self {
+            path: path.to_path_buf(),
             file,
             len: bytes.len() as u64,
+            synced: 0,
             sync,
             meta,
             promise: 0,
             voted: 0,
             entries: Vec::new(),
-        })
+        };
+        log.sync_whole()?;
+        Ok(log)
     }
 
     /// Opens and replays the log file at `path`. Fails with `InvalidData` if the file
     /// does not begin with a whole `Meta` record: since [`create`](Self::create)
-    /// writes that record before the file has its name, the file is damaged.
+    /// writes that record before the file has its name, the file is damaged. The file
+    /// is cut after its last whole record, then synced, when the log syncs: after a
+    /// process crash it still holds a tail that was never synced, which reads back as
+    /// good records.
     pub(crate) fn open(path: &Path, sync: bool) -> io::Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut bytes = Vec::new();
@@ -184,21 +200,52 @@ impl Log {
         }
         if pos < bytes.len() {
             file.set_len(pos as u64)?;
-            file.sync_all()?;
         }
-        Ok(Self {
+        let mut log = Self {
+            path: path.to_path_buf(),
             file,
             len: pos as u64,
+            synced: 0,
             sync,
             meta,
             promise,
             voted,
             entries,
-        })
+        };
+        log.sync_opened()?;
+        Ok(log)
     }
 
-    /// Appends records. When this returns, they are in the file, and on disk if the log
-    /// syncs. On failure the file is cut back to where it was, if that is possible.
+    /// The sync when the log is opened.
+    fn sync_opened(&mut self) -> io::Result<()> {
+        #[cfg(test)]
+        if crate::test_support::switches::skip_sync_at_open() {
+            // Broken on purpose: the file is taken as synced, and is not.
+            self.synced = self.len;
+            return Ok(());
+        }
+        self.sync_whole()
+    }
+
+    /// Makes the whole file durable, if the log syncs, and moves the synced length up
+    /// to the file's length. The one place the synced length moves.
+    pub(crate) fn sync_whole(&mut self) -> io::Result<()> {
+        if self.sync {
+            self.file.sync_data()?;
+        }
+        self.synced = self.len;
+        #[cfg(test)]
+        crate::test_support::synced::set(&self.path, self.synced);
+        Ok(())
+    }
+
+    /// Whether records were written since the last sync.
+    pub(crate) fn has_unsynced(&self) -> bool {
+        self.synced < self.len
+    }
+
+    /// Appends records, without syncing. When this returns, they are in the file. On
+    /// failure the file is cut back to where it was, if that is possible.
     fn write(&mut self, records: &[Record]) -> io::Result<()> {
         let mut bytes = Vec::new();
         for record in records {
@@ -207,14 +254,7 @@ impl Log {
         let written = self
             .file
             .seek(SeekFrom::Start(self.len))
-            .and_then(|_| self.file.write_all(&bytes))
-            .and_then(|()| {
-                if self.sync {
-                    self.file.sync_data()
-                } else {
-                    Ok(())
-                }
-            });
+            .and_then(|_| self.file.write_all(&bytes));
         if let Err(err) = written {
             let _ = self.file.set_len(self.len);
             return Err(err);
@@ -374,6 +414,26 @@ mod tests {
             },
             root: (!index.is_multiple_of(4)).then_some(u128::from(index) << 70),
         }
+    }
+
+    /// A log opened again has synced what was written before, even if nothing synced it
+    /// then. A new log is synced as it is created.
+    #[test]
+    fn opening_a_log_syncs_it() {
+        use crate::test_support::synced;
+        let dir = TempDir::new("log_sync_at_open");
+        let path = dir.path().join("log");
+        let mut log = Log::create(&path, meta(), false).unwrap();
+        assert_eq!(synced::get(&path), Some(log.len));
+        log.append(&[entry(1, 1), entry(2, 1)]).unwrap();
+        assert!(log.vote(2).unwrap());
+        assert!(log.has_unsynced());
+        let len = log.len;
+        assert!(synced::get(&path).unwrap() < len);
+        drop(log);
+        let log = Log::open(&path, false).unwrap();
+        assert!(!log.has_unsynced());
+        assert_eq!(synced::get(&path), Some(len));
     }
 
     /// Writes a log with a promise, a vote, entries and a truncation, and returns the file

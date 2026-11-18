@@ -635,7 +635,9 @@ appointed again, under a new epoch.
 3. **Choose.** Once every member has replied, or `retry_interval` has passed with a
    majority, the lookup service picks the member whose log is the most advanced:
    the highest epoch in its last entry, then the longest. On a tie it keeps the previous
-   primary, then takes the lowest address. It journals the appointment.
+   primary, then takes the lowest address. It journals the appointment. (Since then,
+   the member that is primary for the fewest partitions comes before the lowest
+   address: `docs/load-findings-plan.md`, section 2.)
 4. **Appoint.** It sends `Appoint(epoch, primary, members)` to every member, again every
    `retry_interval` until each has answered.
 5. **Take over.** The new primary appends a no-op entry in the new epoch, starts the
@@ -746,6 +748,9 @@ What `commit` does:
 - It sends `Commit` to the primary, and again every `request_timeout`.
 - On `NotPrimary`, or no answer after a few sends, it asks the lookup service where the
   primary is now, and sends the same commit with the new epoch.
+- (Since then, a commit starts from the primary the client last found, and gives up a
+  silent one from that cache after one `request_timeout`: `docs/load-findings-plan.md`,
+  section 3.)
 - On `Busy` or `Unavailable` it waits and sends the same commit again.
 - On `Committed` it returns the new head.
 - On any other rejection it returns the reason and the current head. The client's
@@ -1003,6 +1008,10 @@ Not part of this plan:
 - **Commits that span partitions.** These need a two-phase commit between primaries.
 - **Evaluating the next commit before the last is committed, and committing several in
   one entry.** One primary per partition is the limit on commit rate.
+- **Spreading primaries, and commits that use the cached location.** New partitions
+  held by the same members all got the lowest address as primary, and every commit
+  located its partition first. Both are now built, as `docs/load-findings-plan.md`
+  plans them (sections 2 and 3, and its Implementation notes).
 
 ## Assumptions to confirm
 

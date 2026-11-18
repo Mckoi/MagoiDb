@@ -14,8 +14,10 @@
 //!    starts again above it.
 //! 3. **Choose.** Once every member has answered, or `retry_interval` has passed with
 //!    a majority, the member with the most advanced log is chosen: the highest last
-//!    epoch, then the longest log, then the previous primary, then the lowest address.
-//!    The appointment is journaled.
+//!    epoch, then the longest log, then the previous primary, then the member that is
+//!    primary for the fewest partitions, then the lowest address. So partitions with
+//!    the same members spread their primaries over them. The appointment is
+//!    journaled.
 //! 4. **Appoint.** Every member is sent `Appoint`, again every `retry_interval` until
 //!    each has answered.
 //!
@@ -360,6 +362,14 @@ impl LookupService {
             return;
         }
         let previous = p.last_primary;
+        // How many partitions each member is primary for now.
+        let primary_for = |member: NodeId| {
+            self.partitions
+                .table
+                .values()
+                .filter(|other| other.primary == Some(member))
+                .count()
+        };
         let (&primary, _) = election
             .replies
             .iter()
@@ -368,6 +378,7 @@ impl LookupService {
                     last_epoch,
                     length,
                     Some(member) == previous,
+                    std::cmp::Reverse(primary_for(member)),
                     std::cmp::Reverse(member),
                 )
             })

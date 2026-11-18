@@ -272,7 +272,9 @@ is at least `max_allocation`.
 
 When a server starts, it scans each open block file and rebuilds the index. It stops at
 the first entry that is incomplete or fails its checksum, and truncates the file there.
-A sealed file is checked against the checksum in its footer.
+A sealed file is checked against the checksum in its footer. (Since changed: startup
+checks only a sealed file's metadata, and a scrub on the disk worker reads it whole
+later. See `docs/load-findings-plan.md`, section 4.)
 
 A server can therefore come back without an allocation it had acknowledged, if
 `sync_writes` was off. The seal's union rule repairs that from the other servers.
@@ -426,7 +428,9 @@ itself. It coordinates every seal.
 3. **Decide the contents.** Once every server has replied, or `seal_timeout` has passed
    with at least one reply, the final contents are the **union** of the replies. With no
    reply at all, the block stays `Sealing` and step 2 is sent again.
-4. **Build.** The server that holds the most becomes the builder. The lookup service
+4. **Build.** The server that holds the most becomes the builder. (Since then, a tie
+   goes to the server with the fewest builds under way, then round the set by block
+   id: `docs/load-findings-plan.md`, section 1.) The lookup service
    sends it `Build` with the final list and the servers that replied. The builder asks
    those servers for the allocations it lacks (`FetchAllocations`), then writes the
    sealed file under a temporary name, syncs it, and renames it into place. It replies
@@ -476,6 +480,11 @@ footer:       [chunk table offset: u64] [chunk count: u32]
               [dictionary offset: u64] [dictionary length: u32]
               [file checksum: u32] [magic: 4 bytes]
 ```
+
+(Since then this is version 1. Version 2, which the builder now writes, adds a
+metadata checksum before the file checksum, over the header, the dictionary, the chunk
+table and the footer's first four fields. Version 1 files are still read. See
+`src/block_server/sealed.rs` and `docs/load-findings-plan.md`, section 4.)
 
 A chunk, before compression:
 
@@ -545,6 +554,7 @@ pub struct BlockServerConfig {
     pub chunk_size: u32,        // default 32 KiB
     pub max_open_age: Duration, // default 10 minutes
     pub sync_writes: bool,      // default true
+    pub max_open_files: usize,  // default 256, added after the build (Implementation notes)
 }
 
 pub struct LookupConfig {
@@ -797,7 +807,8 @@ plan or differs from it, first for steps 1 to 5:
    may fail the same way.
    `NoServers` is the reply only when the pool is empty and too few servers are alive
    to refill it. While the pool holds blocks, they are handed out even if their
-   servers have since gone quiet.
+   servers have since gone quiet. (Since then, the client waits `NoServers` out within
+   its retry budget: `docs/load-findings-plan.md`, section 5.)
 10. **Retries within an attempt.** The client sends each request again, every
     `request_timeout`, to servers that have not answered, up to `max_attempts` sends.
     Only then does a write give up on the block, and it tries at most `max_attempts`
@@ -899,12 +910,17 @@ And for steps 6 and 7:
     - a sealed file that fails its checksum is renamed `.corrupt` and ignored;
     - a block with both an open and a sealed file is sealed, and its open file is
       deleted.
+
+    (Since changed: startup reads and checks only each sealed file's metadata, and a
+    scrub on the disk worker reads each file whole afterwards and sets aside one that
+    fails. See `docs/load-findings-plan.md`, section 4 and its Implementation notes.)
 31. **Reads of sealed blocks.** With `neighbours` on, the server sends the chunk as
     stored without opening it. The client checks its checksum and finds the allocation
     in it. With `neighbours` off, the server checks the chunk and sends the one
     allocation. A chunk that fails its checksum is sent as it is either way, so that
     the client reports `Corrupt` rather than `NotFound`. A sealed file is opened at its
-    first read and kept open.
+    first read and kept open. (Since bounded: see "After the build: a bound on open
+    sealed files" below.)
 32. **The client caches every allocation in a chunk.** Neighbours are marked.
     `ClientStats` counts `neighbours_received`, and `neighbours_used`: the first read
     of a marked allocation. In the test that walks a sealed B-tree, neighbours cut the
@@ -969,6 +985,9 @@ order. Undoing any one fix makes its test fail: each of 48 such changes was trie
     files, may pass: the file is kept and the read goes unanswered, so the copier
     asks again and then gives up, and the source is not reported as lacking the
     file. Reporting it would start the second seal it would then win again.
+    (Since then, a server that sets a file aside also registers again, so that the
+    lookup service has the copy repaired: `docs/load-findings-plan.md`, section 4's
+    Implementation notes.)
 
     A copy whose source stays silent through three resends gives up and removes its
     `.fetch` file. If the copy is still wanted, the lookup service's next `Fetch`
@@ -1082,3 +1101,38 @@ order. Undoing any one fix makes its test fail: each of 48 such changes was trie
       waits in `Sealing` for good. Before the reviews such a block stayed `Sealed`;
       now it waits in `Sealing`.
 
+
+### After the build: a bound on open sealed files
+
+Added on 18 November 2026, after the throughput plan's load tool found the problem
+(`docs/service-throughput-plan.md`, Implementation notes, "a block server keeps a
+file open for every sealed block it has read").
+
+- **The problem.** A sealed block opened its file at its first read and kept it open
+  until the block was replaced or dropped. The server that builds a sealed file
+  serves every copy of it, so it held one open file for each block it had sealed, and
+  any server held one for each sealed block it had been read from. On Linux, whose
+  default limit is 1,024 open files a process, writes failed after about 1,000
+  sealed blocks: new block files could not be created.
+- **The bound.** `BlockServerConfig::max_open_files`, default 256, is the most sealed
+  files a server keeps open between reads. Every read of a sealed file (`Read`,
+  `FetchAllocations` and `ReadSealed`) first notes its block in the server's
+  `OpenSealed` set, by when it was last read. Past the limit, the file of the block
+  read least recently is closed, and the next read of it opens it again. A block
+  that is replaced or dropped leaves the set.
+- **Open blocks are not counted.** Each keeps its file open for appends. They are
+  few: the lookup service's open pool, and the blocks being frozen and sealed.
+- **Tests** use `max_open_files: 2` in `tiny_server_config`, so every cluster test
+  closes and opens sealed files again. A server test reads, fetches and copies from
+  five sealed blocks in turn and checks that no more than two are ever open, and it
+  fails if the close is left out. Closing changes no messages, so the cluster
+  baseline is unchanged.
+
+Other follow-ups from the same runs are built, as `docs/load-findings-plan.md` plans
+them; its Implementation notes say where they differ. Three change this plan's block
+services, and the passages above that they change point to it: the builder's
+tie-break (one server built every block), sealed files of version 2 with a checksum of
+everything read at startup, which leaves the whole-file checksum to a scrub, and a
+client that waits out `NoServers` within its retry budget. A server that sets a sealed
+file aside, after a scrub or a failed read, now registers again, so that the lost copy
+is repaired.

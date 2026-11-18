@@ -7,12 +7,12 @@
 
 use std::collections::HashSet;
 
-use crate::block_store::BlockStore;
+use crate::block_store::{BlockKey, BlockStore};
 
 use super::BTreeError;
 use super::access::Ctx;
 use super::edit::{grow_root, split_child};
-use super::node::{Branch, Child, ENTRY_BYTES, Entry, merge_holes};
+use super::node::{Branch, Child, ENTRY_BYTES, Entry, encode_branch, merge_holes};
 
 /// Memory the working tree counts as.
 pub(crate) fn memory(root: Option<&Child>) -> usize {
@@ -192,10 +192,54 @@ fn write_leaves<S: BlockStore>(
         .into_iter()
         .map(|c| c.path)
         .collect();
+    // Every piece of every marked leaf goes to the store together, in the order the
+    // walk below takes them back.
+    let mut pieces = Vec::new();
+    marked_pieces(
+        branch,
+        &mut Vec::new(),
+        &marked,
+        ctx.config.max_leaf_size,
+        &mut pieces,
+    );
+    let results = ctx.access.write_many(&pieces);
+    let mut results = results.into_iter();
     let mut error = None;
-    write_marked_leaves(ctx, branch, &mut Vec::new(), &marked, &mut error);
+    write_marked_leaves(
+        ctx,
+        branch,
+        &mut Vec::new(),
+        &marked,
+        &mut results,
+        &mut error,
+    );
+    debug_assert!(results.next().is_none(), "every result was taken");
     grow_root(ctx.config, ctx.clock, root);
     error.map_or(Ok(()), Err)
+}
+
+/// The pieces the marked leaves are written as, of at most `cap` bytes each, in the
+/// order [`write_marked_leaves`] visits them.
+fn marked_pieces<'a>(
+    node: &'a Branch,
+    path: &mut Vec<usize>,
+    marked: &HashSet<Vec<usize>>,
+    cap: usize,
+    out: &mut Vec<&'a [u8]>,
+) {
+    for (i, entry) in node.entries.iter().enumerate() {
+        path.push(i);
+        match &entry.child {
+            Child::Branch(branch) if node.level > 0 && branch.is_dirty() => {
+                marked_pieces(branch, path, marked, cap, out);
+            }
+            Child::Leaf(leaf) if node.level == 0 && marked.contains(path) => {
+                out.extend(leaf.bytes.chunks(cap));
+            }
+            _ => {}
+        }
+        path.pop();
+    }
 }
 
 fn collect_dirty_leaves(
@@ -225,13 +269,17 @@ fn collect_dirty_leaves(
     }
 }
 
-/// Writes the leaves whose paths are marked. After a failed write it writes nothing
-/// more, but still keeps every branch within the in-memory limit.
+/// Puts in place the leaves whose paths are marked, taking each piece's result of
+/// the write from `results`. A piece that was written becomes a stored entry. Pieces
+/// next to each other that were not stay in memory as one dirty leaf, which is never
+/// larger than the leaf they came from. Every branch is kept within the in-memory
+/// limit.
 fn write_marked_leaves<S: BlockStore>(
     ctx: &mut Ctx<'_, S>,
     node: &mut Branch,
     path: &mut Vec<usize>,
     marked: &HashSet<Vec<usize>>,
+    results: &mut impl Iterator<Item = Result<BlockKey, BTreeError>>,
     error: &mut Option<BTreeError>,
 ) {
     let cap = ctx.config.max_leaf_size;
@@ -244,28 +292,32 @@ fn write_marked_leaves<S: BlockStore>(
             if let Child::Branch(branch) = &mut entry.child
                 && branch.is_dirty()
             {
-                write_marked_leaves(ctx, branch, path, marked, error);
+                write_marked_leaves(ctx, branch, path, marked, results, error);
                 entry.sync();
             }
             out.push(entry);
-        } else if error.is_none() && marked.contains(path) {
+        } else if marked.contains(path) {
             let Child::Leaf(leaf) = entry.child else {
                 unreachable!("only dirty leaves are marked")
             };
-            let mut rest: &[u8] = &leaf.bytes;
-            while !rest.is_empty() {
-                let piece = &rest[..rest.len().min(cap)];
-                match ctx.access.write_leaf(piece) {
+            let mut unwritten: Vec<u8> = Vec::new();
+            for piece in leaf.bytes.chunks(cap) {
+                match results.next().expect("a result for every piece") {
                     Ok(block) => {
+                        if !unwritten.is_empty() {
+                            let bytes = std::mem::take(&mut unwritten);
+                            out.push(Entry::leaf(bytes, entry.key, leaf.touched));
+                        }
                         out.push(Entry::stored(block, piece.len() as u64, entry.key));
-                        rest = &rest[piece.len()..];
                     }
                     Err(err) => {
-                        *error = Some(err);
-                        out.push(Entry::leaf(rest.to_vec(), entry.key, leaf.touched));
-                        break;
+                        error.get_or_insert(err);
+                        unwritten.extend_from_slice(piece);
                     }
                 }
+            }
+            if !unwritten.is_empty() {
+                out.push(Entry::leaf(unwritten, entry.key, leaf.touched));
             }
         } else {
             out.push(entry);
@@ -297,6 +349,10 @@ fn split_children<S>(ctx: &Ctx<'_, S>, node: &mut Branch) {
 /// until the pool can be, as a flush would, and the pool is written instead. A
 /// neighbour that is only stored is read. A branch with no untouched neighbour stays
 /// in memory.
+///
+/// The blocks are first made as *queued* parts, then all written together. A part
+/// that was written becomes a stored entry. One that was not stays in memory as a
+/// dirty branch, settled, since it is already a legal block.
 fn write_branches<S: BlockStore>(
     ctx: &mut Ctx<'_, S>,
     root: &mut Option<Child>,
@@ -315,8 +371,57 @@ fn write_branches<S: BlockStore>(
         .collect();
     let mut error = None;
     write_marked_branches(ctx, branch, &mut Vec::new(), &marked, &mut error);
+    let mut parts = Vec::new();
+    queued_parts(branch, &mut parts);
+    let encoded: Vec<Vec<u8>> = parts
+        .iter()
+        .map(|entry| match &entry.child {
+            Child::Branch(part) => encode_branch(part.level, &part.entries),
+            _ => unreachable!("only branches are queued"),
+        })
+        .collect();
+    let blocks: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+    let results = ctx.access.write_many(&blocks);
+    debug_assert_eq!(results.len(), parts.len(), "one result for each block");
+    for (entry, result) in parts.into_iter().zip(results) {
+        match result {
+            Ok(block) => entry.child = Child::Stored(block),
+            Err(err) => {
+                error.get_or_insert(err);
+                entry.child.branch_mut().queued = false;
+            }
+        }
+    }
+    refresh_dirty_mem(branch);
     grow_root(ctx.config, ctx.clock, root);
     error.map_or(Ok(()), Err)
+}
+
+/// The entries of the queued parts under `node`, in key order.
+fn queued_parts<'a>(node: &'a mut Branch, out: &mut Vec<&'a mut Entry>) {
+    for entry in &mut node.entries {
+        let queued = matches!(&entry.child, Child::Branch(branch) if branch.queued);
+        if queued {
+            out.push(entry);
+        } else if let Child::Branch(branch) = &mut entry.child
+            && branch.is_dirty()
+        {
+            queued_parts(branch, out);
+        }
+    }
+}
+
+/// Recomputes the memory of every dirty branch under and including `node`, children
+/// first.
+fn refresh_dirty_mem(node: &mut Branch) {
+    for entry in &mut node.entries {
+        if let Child::Branch(branch) = &mut entry.child
+            && branch.is_dirty()
+        {
+            refresh_dirty_mem(branch);
+        }
+    }
+    node.refresh_mem();
 }
 
 fn collect_writable<S>(
@@ -357,8 +462,9 @@ fn collect_writable<S>(
     }
 }
 
-/// Writes the branches whose paths are marked. After a failed write it writes nothing
-/// more, but still keeps every branch within the in-memory limit.
+/// Queues the branches whose paths are marked, as parts to be written. After a failed
+/// read it queues nothing more, but still keeps every branch within the in-memory
+/// limit.
 fn write_marked_branches<S: BlockStore>(
     ctx: &mut Ctx<'_, S>,
     node: &mut Branch,
@@ -396,10 +502,11 @@ fn write_marked_branches<S: BlockStore>(
     split_children(ctx, node);
 }
 
-/// Writes the marked branch in `entry`, pushing what replaces it onto `out`: on its
+/// Queues the marked branch in `entry`, pushing what replaces it onto `out`: on its
 /// own if its entries split evenly into legal blocks, and otherwise pooled with
 /// untouched neighbours until they do. Right neighbours come from `rest`, the entries
-/// after it, and left neighbours from the end of `out`. The right is tried first.
+/// after it, and left neighbours from the end of `out`. The right is tried first. A
+/// part queued just before counts as untouched, as it would once written.
 ///
 /// Neighbours are legal blocks of at least `MIN` entries, so two are always enough:
 /// with them the pool holds over `2 * MIN`.
@@ -414,15 +521,15 @@ fn write_marked<S: BlockStore>(
         unreachable!("only branches are marked")
     };
     if ctx.config.even_split(branch.entries.len()).is_some() {
-        if write_in_parts(ctx, branch, out, error) {
-            entry.sync();
-            out.push(entry);
-        }
+        queue_in_parts(ctx, branch, out);
         return;
     }
     let level = branch.level;
     let mut pool = std::mem::take(&mut branch.entries);
-    let untouched = |e: &Entry| !e.child.is_dirty();
+    let untouched = |e: &Entry| match &e.child {
+        Child::Branch(part) if part.queued => true,
+        child => !child.is_dirty(),
+    };
     let mut right = 0;
     let mut taken = false;
     loop {
@@ -477,9 +584,7 @@ fn write_marked<S: BlockStore>(
         }
         if ctx.config.even_split(pool.len()).is_some() {
             let mut pool = Branch::dirty(level, pool, ctx.clock);
-            if write_in_parts(ctx, &mut pool, out, error) {
-                out.push(Entry::branch(Box::new(pool)));
-            }
+            queue_in_parts(ctx, &mut pool, out);
             return;
         }
     }
@@ -500,15 +605,9 @@ enum Side {
     Right,
 }
 
-/// Writes a writable branch as the fewest blocks of even size, pushing an entry for
-/// each onto `out`. Returns whether any of its entries are left in memory, which
-/// happens only after a failed write.
-fn write_in_parts<S: BlockStore>(
-    ctx: &mut Ctx<'_, S>,
-    branch: &mut Branch,
-    out: &mut Vec<Entry>,
-    error: &mut Option<BTreeError>,
-) -> bool {
+/// Takes every entry of a writable branch into the fewest parts of even size, each a
+/// legal block queued to be written, and pushes an entry for each onto `out`.
+fn queue_in_parts<S>(ctx: &Ctx<'_, S>, branch: &mut Branch, out: &mut Vec<Entry>) {
     let n = branch.entries.len();
     let k = ctx
         .config
@@ -516,26 +615,10 @@ fn write_in_parts<S: BlockStore>(
         .expect("only branches that split evenly are written early");
     for part in 0..k {
         let len = n / k + usize::from(part < n % k);
-        match ctx
-            .access
-            .write_branch(branch.level, &branch.entries[..len])
-        {
-            Ok(block) => {
-                let written: Vec<Entry> = branch.entries.drain(..len).collect();
-                let size = written.iter().map(|e| e.size).sum();
-                let key = written.last().expect("a part has entries").key;
-                out.push(Entry::stored(block, size, key));
-            }
-            Err(err) => {
-                *error = Some(err);
-                break;
-            }
-        }
+        let entries: Vec<Entry> = branch.entries.drain(..len).collect();
+        let mut part = Branch::dirty(branch.level, entries, ctx.clock);
+        part.settled = true;
+        part.queued = true;
+        out.push(Entry::branch(Box::new(part)));
     }
-    if branch.entries.is_empty() {
-        return false;
-    }
-    branch.settled = false;
-    branch.refresh_mem();
-    true
 }

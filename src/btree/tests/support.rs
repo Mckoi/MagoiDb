@@ -117,6 +117,32 @@ impl<S: BlockStore> BlockStore for TestStore<S> {
         Ok(block)
     }
 
+    /// Each block counts as one write, and fail-after-N fails the Nth and every block
+    /// after it. The blocks before go to the wrapped store's own `write_many`, so a
+    /// store that sends them together still does.
+    fn write_many(&mut self, blocks: &[&[u8]]) -> Vec<Result<BlockKey, BlockStoreError>> {
+        let allowed = match self.fail_writes_at.get() {
+            Some(n) => (n.saturating_sub(self.writes.get()) as usize).min(blocks.len()),
+            None => blocks.len(),
+        };
+        self.writes.set(self.writes.get() + allowed as u64);
+        let mut results = if allowed == 0 {
+            Vec::new()
+        } else {
+            self.inner.write_many(&blocks[..allowed])
+        };
+        for block in results.iter().flatten() {
+            self.live.borrow_mut().insert(*block);
+        }
+        // The blocks not started get the first failure's error.
+        let failure = results
+            .iter()
+            .find_map(|r| r.as_ref().err().cloned())
+            .unwrap_or(BlockStoreError::NotFound(sentinel()));
+        results.resize(blocks.len(), Err(failure));
+        results
+    }
+
     fn read(&self, block: BlockKey) -> Result<Vec<u8>, BlockStoreError> {
         if self
             .fail_reads_at
