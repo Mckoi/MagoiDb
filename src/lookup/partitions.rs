@@ -1,0 +1,543 @@
+//! Partitions, as the lookup service keeps them: the table of partitions, their
+//! creation, and the epochs and appointments that name each one's primary.
+//!
+//! An epoch goes through these steps (section 9 of the partition plan):
+//!
+//! 1. **Start.** The partition's next epoch is journaled, above every promise a member
+//!    has reported. If the journal lost records, an epoch may be started again: the
+//!    votes of step 2 keep it from getting a second primary.
+//! 2. **Promise.** Every member is sent `Promise`, with a new stamp as its request id,
+//!    and answers with its own promise, whether that request got its vote, and its
+//!    log's last epoch and length. An answer counts only if it echoes the stamp and is
+//!    the member's vote. A member votes once in each epoch, and one that has voted in
+//!    the epoch already may have voted in an election lost from the journal: the epoch
+//!    starts again above it.
+//! 3. **Choose.** Once every member has answered, or `retry_interval` has passed with
+//!    a majority, the member with the most advanced log is chosen: the highest last
+//!    epoch, then the longest log, then the previous primary, then the lowest address.
+//!    The appointment is journaled.
+//! 4. **Appoint.** Every member is sent `Appoint`, again every `retry_interval` until
+//!    each has answered.
+//!
+//! A new epoch starts when a partition is created, when its primary has been silent
+//! for `heartbeat_timeout`, and when its primary registers again without being
+//! primary, which means it restarted. An epoch with no appointment when the service
+//! starts is abandoned for a new one.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+
+use super::LookupService;
+use super::journal::Record;
+use crate::service::Outbox;
+use crate::wire::{HeldPartition, Message, NodeId, PartitionMeta, Time, TreeCaps};
+
+/// One partition.
+#[derive(Debug)]
+pub(super) struct Partition {
+    meta: PartitionMeta,
+    members: Vec<NodeId>,
+    /// The latest epoch started.
+    epoch: u64,
+    /// The primary appointed in `epoch`, once there is one.
+    primary: Option<NodeId>,
+    /// The primary of the latest epoch that had one.
+    last_primary: Option<NodeId>,
+    /// The highest promise a member has reported.
+    highest_promise: u64,
+    /// Steps 2 and 3 of the current epoch, while they last.
+    election: Option<Election>,
+    /// Members that have not answered the current `Appoint`.
+    unacknowledged: BTreeSet<NodeId>,
+    last_appoint: Option<Time>,
+}
+
+#[derive(Debug)]
+struct Election {
+    /// The request id of every `Promise` of this election. A reply that echoes
+    /// another answers a request of another election, or of an earlier run of this
+    /// service, and is not counted.
+    stamp: u64,
+    started: Time,
+    last_sent: Time,
+    /// Each member's answer: its log's last epoch and length.
+    replies: BTreeMap<NodeId, (u64, u64)>,
+}
+
+/// A member's answer to `Promise`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Promised {
+    /// The request id it echoes.
+    pub stamp: u64,
+    /// The epoch asked.
+    pub epoch: u64,
+    /// The member's own promise.
+    pub promise: u64,
+    /// Whether this request got the member's vote in `epoch`.
+    pub fresh: bool,
+    /// Its log's last epoch and length.
+    pub last: (u64, u64),
+}
+
+/// The partitions and the partition servers.
+#[derive(Debug, Default)]
+pub(super) struct Partitions {
+    table: BTreeMap<u64, Partition>,
+    names: BTreeMap<String, u64>,
+    next_id: u64,
+    /// Each registered partition server and when it was last heard from.
+    servers: BTreeMap<NodeId, Time>,
+    /// The partition servers seen as lost at the last check.
+    lost: BTreeSet<NodeId>,
+    /// Where in the list of live partition servers the next partition's members start.
+    cursor: usize,
+}
+
+impl Partitions {
+    pub(super) fn new() -> Self {
+        Self {
+            next_id: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Applies a journal record.
+    pub(super) fn replay(&mut self, record: &Record) {
+        match record {
+            Record::PartitionCreated {
+                partition_id,
+                meta,
+                members,
+            } => {
+                self.names.insert(meta.name.clone(), *partition_id);
+                self.table.insert(
+                    *partition_id,
+                    Partition {
+                        meta: meta.clone(),
+                        members: members.clone(),
+                        epoch: 0,
+                        primary: None,
+                        last_primary: None,
+                        highest_promise: 0,
+                        election: None,
+                        unacknowledged: BTreeSet::new(),
+                        last_appoint: None,
+                    },
+                );
+                self.next_id = self.next_id.max(partition_id + 1);
+            }
+            Record::EpochStarted {
+                partition_id,
+                epoch,
+            } => {
+                if let Some(p) = self.table.get_mut(partition_id) {
+                    p.epoch = p.epoch.max(*epoch);
+                    p.primary = None;
+                    p.unacknowledged.clear();
+                }
+            }
+            Record::PrimaryAppointed {
+                partition_id,
+                epoch,
+                primary,
+            } => {
+                if let Some(p) = self.table.get_mut(partition_id)
+                    && p.epoch == *epoch
+                {
+                    p.primary = Some(*primary);
+                    p.last_primary = Some(*primary);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `server` is a known partition server.
+    pub(super) fn knows(&self, server: NodeId) -> bool {
+        self.servers.contains_key(&server)
+    }
+
+    /// Notes a heartbeat. False if the server must register again: it is unknown, or
+    /// it was seen as lost.
+    pub(super) fn heartbeat(&mut self, server: NodeId, now: Time) -> bool {
+        match self.servers.get_mut(&server) {
+            Some(last) if !self.lost.contains(&server) => {
+                *last = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The stamp of the partition's election, while there is one.
+    #[cfg(test)]
+    pub(super) fn election_stamp(&self, partition_id: u64) -> Option<u64> {
+        self.table[&partition_id].election.as_ref().map(|e| e.stamp)
+    }
+
+    /// A partition's primary, epoch and members, for tests and tools.
+    pub(super) fn describe(&self, name: &str) -> Option<(u64, u64, Option<NodeId>, Vec<NodeId>)> {
+        let id = *self.names.get(name)?;
+        let p = &self.table[&id];
+        Some((id, p.epoch, p.primary, p.members.clone()))
+    }
+}
+
+/// The fewest members that make a majority of `n`.
+pub(crate) fn majority(n: usize) -> usize {
+    n / 2 + 1
+}
+
+impl LookupService {
+    /// The partition servers heard from within `heartbeat_timeout` of `now`.
+    fn live_partition_servers(&self, now: Time) -> Vec<NodeId> {
+        self.partitions
+            .servers
+            .iter()
+            .filter(|(_, last)| now <= last.after(self.config.heartbeat_timeout))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    fn partition_server_lost(&self, server: NodeId, now: Time) -> bool {
+        let last = self
+            .partitions
+            .servers
+            .get(&server)
+            .copied()
+            .or(self.started)
+            .unwrap_or(now);
+        now > last.after(self.config.heartbeat_timeout)
+    }
+
+    /// Creates a partition, or finds the one of that name.
+    pub(super) fn create_partition(
+        &mut self,
+        name: &str,
+        kind: &str,
+        caps: TreeCaps,
+        now: Time,
+        out: &mut Outbox,
+    ) -> Option<Message> {
+        if let Some(&id) = self.partitions.names.get(name) {
+            let meta = &self.partitions.table[&id].meta;
+            return Some(if meta.kind == kind && meta.caps == caps {
+                Message::PartitionCreated { partition_id: id }
+            } else {
+                Message::PartitionExists
+            });
+        }
+        let live = self.live_partition_servers(now);
+        let n = self.config.partition_replication;
+        if live.len() < n {
+            return Some(Message::NoServers);
+        }
+        let start = self.partitions.cursor % live.len();
+        let members: Vec<NodeId> = (0..n).map(|i| live[(start + i) % live.len()]).collect();
+        let partition_id = self.partitions.next_id;
+        let record = Record::PartitionCreated {
+            partition_id,
+            meta: PartitionMeta {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                caps,
+            },
+            members,
+        };
+        self.record(record).ok()?;
+        self.partitions.cursor += 1;
+        // The partition exists once journaled. If its first epoch cannot be started
+        // now, the next tick starts one.
+        let _ = self.start_epoch(partition_id, now, out);
+        Some(Message::PartitionCreated { partition_id })
+    }
+
+    pub(super) fn locate_partition(&self, name: &str) -> Message {
+        let Some(&id) = self.partitions.names.get(name) else {
+            return Message::NotFound;
+        };
+        let p = &self.partitions.table[&id];
+        Message::PartitionLocated {
+            partition_id: id,
+            kind: p.meta.kind.clone(),
+            caps: p.meta.caps,
+            epoch: p.epoch,
+            primary: p.primary,
+            members: p.members.clone(),
+        }
+    }
+
+    /// Starts the partition's next epoch and sends `Promise` to every member.
+    fn start_epoch(&mut self, partition_id: u64, now: Time, out: &mut Outbox) -> io::Result<()> {
+        let p = &self.partitions.table[&partition_id];
+        let epoch = p.epoch.max(p.highest_promise) + 1;
+        self.record(Record::EpochStarted {
+            partition_id,
+            epoch,
+        })?;
+        let stamp = self.stamp(now);
+        let p = self
+            .partitions
+            .table
+            .get_mut(&partition_id)
+            .expect("checked above");
+        p.election = Some(Election {
+            stamp,
+            started: now,
+            last_sent: now,
+            replies: BTreeMap::new(),
+        });
+        for &member in &p.members {
+            out.send(
+                member,
+                stamp,
+                Message::Promise {
+                    partition_id,
+                    epoch,
+                    meta: p.meta.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// A member's answer to `Promise`. It counts only if it answers this election's
+    /// own request and is the member's vote. A member that has voted in the epoch
+    /// already may have voted in an election this service lost from its journal, and
+    /// two elections in one epoch could otherwise each count a majority: the epoch
+    /// starts again above it, as it does above a later promise.
+    pub(super) fn on_promised(
+        &mut self,
+        from: NodeId,
+        partition_id: u64,
+        reply: Promised,
+        now: Time,
+        out: &mut Outbox,
+    ) {
+        let Some(p) = self.partitions.table.get_mut(&partition_id) else {
+            return;
+        };
+        if !p.members.contains(&from) {
+            return;
+        }
+        p.highest_promise = p.highest_promise.max(reply.promise);
+        let Some(election) = &mut p.election else {
+            return;
+        };
+        if reply.epoch != p.epoch || reply.stamp != election.stamp {
+            return;
+        }
+        // A member that has promised a later epoch will not follow this one's primary.
+        if reply.promise > reply.epoch {
+            let _ = self.start_epoch(partition_id, now, out);
+            return;
+        }
+        // A repeat: this member's vote is counted already.
+        if election.replies.contains_key(&from) {
+            return;
+        }
+        if !reply.fresh {
+            // Also when this election's own answer was lost and a resent `Promise` was
+            // answered instead: that costs an epoch, never a second primary.
+            let _ = self.start_epoch(partition_id, now, out);
+            return;
+        }
+        election.replies.insert(from, reply.last);
+        self.try_choose(partition_id, now, out);
+    }
+
+    /// Chooses the primary once enough members have answered.
+    fn try_choose(&mut self, partition_id: u64, now: Time, out: &mut Outbox) {
+        let retry = self.config.retry_interval;
+        let p = &self.partitions.table[&partition_id];
+        let Some(election) = &p.election else {
+            return;
+        };
+        let all = election.replies.len() == p.members.len();
+        let enough = election.replies.len() >= majority(p.members.len())
+            && now >= election.started.after(retry);
+        if !all && !enough {
+            return;
+        }
+        let previous = p.last_primary;
+        let (&primary, _) = election
+            .replies
+            .iter()
+            .max_by_key(|&(&member, &(last_epoch, length))| {
+                (
+                    last_epoch,
+                    length,
+                    Some(member) == previous,
+                    std::cmp::Reverse(member),
+                )
+            })
+            .expect("a majority is at least one");
+        let epoch = p.epoch;
+        if self
+            .record(Record::PrimaryAppointed {
+                partition_id,
+                epoch,
+                primary,
+            })
+            .is_err()
+        {
+            return;
+        }
+        let p = self
+            .partitions
+            .table
+            .get_mut(&partition_id)
+            .expect("checked above");
+        p.election = None;
+        p.unacknowledged = p.members.iter().copied().collect();
+        p.last_appoint = Some(now);
+        let members = p.unacknowledged.clone();
+        for member in members {
+            self.send_appoint(partition_id, member, out);
+        }
+    }
+
+    fn send_appoint(&self, partition_id: u64, member: NodeId, out: &mut Outbox) {
+        let p = &self.partitions.table[&partition_id];
+        let Some(primary) = p.primary else {
+            return;
+        };
+        out.send(
+            member,
+            p.epoch,
+            Message::Appoint {
+                partition_id,
+                epoch: p.epoch,
+                primary,
+                members: p.members.clone(),
+                meta: p.meta.clone(),
+            },
+        );
+    }
+
+    pub(super) fn on_appointed(&mut self, from: NodeId, partition_id: u64, epoch: u64) {
+        if let Some(p) = self.partitions.table.get_mut(&partition_id)
+            && p.epoch == epoch
+            && p.primary.is_some()
+        {
+            p.unacknowledged.remove(&from);
+        }
+    }
+
+    /// Records a partition server and compares what it holds with the table. A primary
+    /// that registers without being primary has restarted, and its partition gets a
+    /// new epoch. Every member is sent the current appointment of each of its
+    /// partitions.
+    pub(super) fn register_partition_server(
+        &mut self,
+        server: NodeId,
+        held: &[HeldPartition],
+        now: Time,
+        out: &mut Outbox,
+        reply_to: (NodeId, u64),
+    ) {
+        self.partitions.servers.insert(server, now);
+        self.partitions.lost.remove(&server);
+        let held: BTreeMap<u64, HeldPartition> =
+            held.iter().map(|h| (h.partition_id, *h)).collect();
+        let mine: Vec<u64> = self
+            .partitions
+            .table
+            .iter()
+            .filter(|(_, p)| p.members.contains(&server))
+            .map(|(&id, _)| id)
+            .collect();
+        let mut restart = Vec::new();
+        for &id in &mine {
+            let p = self.partitions.table.get_mut(&id).expect("listed above");
+            let report = held.get(&id);
+            if let Some(h) = report {
+                p.highest_promise = p.highest_promise.max(h.promise);
+            }
+            let still_primary = report.is_some_and(|h| h.primary && h.promise == p.epoch);
+            let above = report.is_some_and(|h| h.promise > p.epoch);
+            if (p.primary == Some(server) && !still_primary) || (above && p.primary.is_some()) {
+                restart.push(id);
+            }
+        }
+        out.send(reply_to.0, reply_to.1, Message::PartitionServerRegistered);
+        for id in mine {
+            if restart.contains(&id) {
+                let _ = self.start_epoch(id, now, out);
+            } else if self.partitions.table[&id].primary.is_some() {
+                let p = self.partitions.table.get_mut(&id).expect("listed above");
+                p.unacknowledged.insert(server);
+                self.send_appoint(id, server, out);
+            }
+        }
+    }
+
+    /// Notices lost primaries, resends `Promise` and `Appoint`, and starts the epochs
+    /// that are due.
+    pub(super) fn drive_partitions(&mut self, now: Time, out: &mut Outbox) {
+        let lost: BTreeSet<NodeId> = self
+            .partitions
+            .servers
+            .keys()
+            .copied()
+            .filter(|&s| self.partition_server_lost(s, now))
+            .collect();
+        self.partitions.lost = lost;
+        let retry = self.config.retry_interval;
+        let ids: Vec<u64> = self.partitions.table.keys().copied().collect();
+        for id in ids {
+            let p = &self.partitions.table[&id];
+            match (&p.election, p.primary) {
+                (Some(election), _) => {
+                    if now >= election.last_sent.after(retry) {
+                        let epoch = p.epoch;
+                        let stamp = election.stamp;
+                        let waiting: Vec<NodeId> = p
+                            .members
+                            .iter()
+                            .copied()
+                            .filter(|m| !election.replies.contains_key(m))
+                            .collect();
+                        for member in waiting {
+                            out.send(
+                                member,
+                                stamp,
+                                Message::Promise {
+                                    partition_id: id,
+                                    epoch,
+                                    meta: p.meta.clone(),
+                                },
+                            );
+                        }
+                        let p = self.partitions.table.get_mut(&id).expect("listed");
+                        if let Some(election) = &mut p.election {
+                            election.last_sent = now;
+                        }
+                    }
+                    self.try_choose(id, now, out);
+                }
+                (None, Some(primary)) => {
+                    let lost = self.partition_server_lost(primary, now)
+                        || self.partitions.lost.contains(&primary);
+                    if lost {
+                        let _ = self.start_epoch(id, now, out);
+                    } else if !p.unacknowledged.is_empty()
+                        && p.last_appoint.is_none_or(|t| now >= t.after(retry))
+                    {
+                        let members: Vec<NodeId> = p.unacknowledged.iter().copied().collect();
+                        let p = self.partitions.table.get_mut(&id).expect("listed");
+                        p.last_appoint = Some(now);
+                        for member in members {
+                            self.send_appoint(id, member, out);
+                        }
+                    }
+                }
+                // An epoch with no appointment and no election: one this service
+                // started before it restarted. It is abandoned for a new one.
+                (None, None) => {
+                    let _ = self.start_epoch(id, now, out);
+                }
+            }
+        }
+    }
+}

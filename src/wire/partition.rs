@@ -1,0 +1,255 @@
+//! The values that partition messages carry, with their encodings.
+
+use super::{Reader, WireError, Writer};
+
+/// The longest name or type, in bytes.
+pub const MAX_NAME: usize = 255;
+
+/// The most bytes of detail a [`CommitRejection::Conflict`] carries.
+pub const MAX_DETAIL: usize = 1024;
+
+/// Bytes in one encoded [`LogEntry`].
+pub const ENTRY_LEN: usize = 41;
+
+/// The caps of every tree in a partition. They are fixed when the partition is
+/// created, so that every tree in its log, and every tree a client builds on one, has
+/// the same shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeCaps {
+    pub max_leaf_size: u32,
+    pub max_branch_entries: u16,
+    pub max_root_entries: u16,
+}
+
+impl TreeCaps {
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.u32(self.max_leaf_size);
+        w.u16(self.max_branch_entries);
+        w.u16(self.max_root_entries);
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Self {
+            max_leaf_size: r.u32()?,
+            max_branch_entries: r.u16()?,
+            max_root_entries: r.u16()?,
+        })
+    }
+}
+
+/// What every member of a partition holds about it, fixed at creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionMeta {
+    pub name: String,
+    /// The partition's type, which selects its merge function. `type` is a keyword.
+    pub kind: String,
+    pub caps: TreeCaps,
+}
+
+impl PartitionMeta {
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.name(&self.name);
+        w.name(&self.kind);
+        self.caps.encode(w);
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Self {
+            name: r.name()?,
+            kind: r.name()?,
+            caps: TreeCaps::decode(r)?,
+        })
+    }
+}
+
+/// What a partition server reports about one partition it holds when it registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldPartition {
+    pub partition_id: u64,
+    /// The highest epoch it has promised.
+    pub promise: u64,
+    /// The epoch of its log's last entry, 0 for an empty log.
+    pub last_epoch: u64,
+    pub length: u64,
+    /// Whether it is the partition's primary.
+    pub primary: bool,
+}
+
+/// Bytes in one encoded [`HeldPartition`].
+pub(crate) const HELD_LEN: usize = 33;
+
+impl HeldPartition {
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.u64(self.partition_id);
+        w.u64(self.promise);
+        w.u64(self.last_epoch);
+        w.u64(self.length);
+        w.bool(self.primary);
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(Self {
+            partition_id: r.u64()?,
+            promise: r.u64()?,
+            last_epoch: r.u64()?,
+            length: r.u64()?,
+            primary: r.bool()?,
+        })
+    }
+}
+
+/// One entry of a partition's commit log.
+///
+/// ```text
+/// entry:  [index: u64] [epoch: u64] [commit_id: u64] [has root: u8] [root: u128]
+/// ```
+///
+/// A no-op entry has `commit_id` 0 and repeats the root of the entry before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogEntry {
+    /// Its position in the log, from 1.
+    pub index: u64,
+    /// The epoch of the primary that created it.
+    pub epoch: u64,
+    /// `[client_id: u32] [seq: u32]`, or 0 for a no-op entry.
+    pub commit_id: u64,
+    /// The tree's root, `None` for the empty tree.
+    pub root: Option<u128>,
+}
+
+impl LogEntry {
+    pub fn is_no_op(&self) -> bool {
+        self.commit_id == 0
+    }
+
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        w.u64(self.index);
+        w.u64(self.epoch);
+        w.u64(self.commit_id);
+        w.bool(self.root.is_some());
+        w.u128(self.root.unwrap_or(0));
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let index = r.u64()?;
+        let epoch = r.u64()?;
+        let commit_id = r.u64()?;
+        let has_root = r.bool()?;
+        let root = r.u128()?;
+        if !has_root && root != 0 {
+            return Err(WireError::Invalid("an entry with no root has root bits"));
+        }
+        Ok(Self {
+            index,
+            epoch,
+            commit_id,
+            root: has_root.then_some(root),
+        })
+    }
+}
+
+/// Why a commit was not added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitRejection {
+    /// The default merge function: the base is not the head. Start again from the
+    /// new head.
+    Stale,
+    /// The type's merge function refused. The detail, at most [`MAX_DETAIL`] bytes,
+    /// means what the type says it means.
+    Conflict(Vec<u8>),
+    /// The base is not an entry of this log.
+    UnknownBase,
+    /// The base stopped being the head more than `max_base_age` ago.
+    BaseTooOld,
+    /// The queue is full. Worth sending again, with the same `commit_id`.
+    Busy,
+    /// The worker could not read or write blocks in time. Worth sending again, with
+    /// the same `commit_id`.
+    Unavailable,
+    /// A later commit from the same client has had its final answer or been queued, and
+    /// this one was not added and is not waiting. A primary that knows of the later one
+    /// does not evaluate it; the partition plan's implementation note 26 gives the case
+    /// a change of primary leaves open.
+    Superseded,
+}
+
+impl CommitRejection {
+    /// Whether the same commit is worth sending again.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, CommitRejection::Busy | CommitRejection::Unavailable)
+    }
+
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        match self {
+            CommitRejection::Stale => w.u8(0),
+            CommitRejection::Conflict(detail) => {
+                w.u8(1);
+                w.bytes(detail);
+            }
+            CommitRejection::UnknownBase => w.u8(2),
+            CommitRejection::BaseTooOld => w.u8(3),
+            CommitRejection::Busy => w.u8(4),
+            CommitRejection::Unavailable => w.u8(5),
+            CommitRejection::Superseded => w.u8(6),
+        }
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.u8()? {
+            0 => CommitRejection::Stale,
+            1 => {
+                let detail = r.bytes()?;
+                if detail.len() > MAX_DETAIL {
+                    return Err(WireError::Invalid("a conflict's detail is too long"));
+                }
+                CommitRejection::Conflict(detail)
+            }
+            2 => CommitRejection::UnknownBase,
+            3 => CommitRejection::BaseTooOld,
+            4 => CommitRejection::Busy,
+            5 => CommitRejection::Unavailable,
+            6 => CommitRejection::Superseded,
+            _ => return Err(WireError::Invalid("unknown commit rejection")),
+        })
+    }
+}
+
+/// A merge worker's answer to one job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Take the proposal's root as it is.
+    Accept,
+    /// Take this root, which the function built on the head and the worker flushed.
+    Merged(Option<u128>),
+    Reject(CommitRejection),
+    /// The worker could not finish the job: a block store error, the time limit, or a
+    /// fault in the function.
+    Failed,
+}
+
+impl Outcome {
+    pub(crate) fn encode(&self, w: &mut Writer) {
+        match self {
+            Outcome::Accept => w.u8(0),
+            Outcome::Merged(root) => {
+                w.u8(1);
+                w.option_u128(*root);
+            }
+            Outcome::Reject(reason) => {
+                w.u8(2);
+                reason.encode(w);
+            }
+            Outcome::Failed => w.u8(3),
+        }
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.u8()? {
+            0 => Outcome::Accept,
+            1 => Outcome::Merged(r.option_u128()?),
+            2 => Outcome::Reject(CommitRejection::decode(r)?),
+            3 => Outcome::Failed,
+            _ => return Err(WireError::Invalid("unknown outcome")),
+        })
+    }
+}

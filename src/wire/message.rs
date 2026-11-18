@@ -1,5 +1,8 @@
 //! Every message the services send, with a hand-written encoding for each.
 
+use super::partition::{
+    CommitRejection, ENTRY_LEN, HELD_LEN, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps,
+};
 use super::runs::{MAX_LIST_IDS, Piece, RUN_LEN, Run};
 use super::{NodeId, Reader, WireError, Writer};
 
@@ -261,6 +264,157 @@ pub enum Message {
         length: u64,
         checksum: u32,
     },
+
+    // A client to the lookup service, about partitions.
+    /// Creates a partition. Repeatable: one that exists with the same type and caps
+    /// is answered `PartitionCreated` again.
+    CreatePartition {
+        name: String,
+        kind: String,
+        caps: TreeCaps,
+    },
+    PartitionCreated {
+        partition_id: u64,
+    },
+    /// A partition of that name exists with another type or other caps.
+    PartitionExists,
+    /// Asks where a partition is. Answered `PartitionLocated` or `NotFound`.
+    LocatePartition {
+        name: String,
+    },
+    /// `primary` is `None` while an epoch is being decided.
+    PartitionLocated {
+        partition_id: u64,
+        kind: String,
+        caps: TreeCaps,
+        epoch: u64,
+        primary: Option<NodeId>,
+        members: Vec<NodeId>,
+    },
+
+    // A partition server and the lookup service.
+    /// Announces a partition server and the partitions it holds.
+    RegisterPartitionServer {
+        partitions: Vec<HeldPartition>,
+    },
+    PartitionServerRegistered,
+    /// Starts an epoch at a member: from now on it refuses an `Append` from an earlier
+    /// one. It creates the partition if it does not hold it.
+    Promise {
+        partition_id: u64,
+        epoch: u64,
+        meta: PartitionMeta,
+    },
+    /// A member's answer: its own promise, whether this request got its vote in
+    /// `epoch`'s election (false if it had voted in `epoch` or a later one, or promised a
+    /// later one), and its log's last epoch and length.
+    Promised {
+        partition_id: u64,
+        epoch: u64,
+        promise: u64,
+        fresh: bool,
+        last_epoch: u64,
+        length: u64,
+    },
+    /// Names the epoch's primary.
+    Appoint {
+        partition_id: u64,
+        epoch: u64,
+        primary: NodeId,
+        members: Vec<NodeId>,
+        meta: PartitionMeta,
+    },
+    Appointed {
+        partition_id: u64,
+        epoch: u64,
+    },
+
+    // The primary and a replica.
+    /// Entries from index `from`. `previous_epoch` is the epoch of the entry before
+    /// them, 0 when `from` is 1. Empty, it is a heartbeat and a probe.
+    Append {
+        partition_id: u64,
+        epoch: u64,
+        from: u64,
+        previous_epoch: u64,
+        entries: Vec<LogEntry>,
+    },
+    /// The replica's log matches the primary's for its first `length` entries.
+    Appended {
+        partition_id: u64,
+        epoch: u64,
+        length: u64,
+    },
+    /// The replica lacks the entry before `from`, or holds another one there.
+    /// `length` is its log's length.
+    Mismatch {
+        partition_id: u64,
+        epoch: u64,
+        length: u64,
+    },
+    /// The replica has promised a later epoch than the `Append`'s.
+    Stale {
+        partition_id: u64,
+        promise: u64,
+    },
+
+    // A client and a partition's primary.
+    GetHead {
+        partition_id: u64,
+    },
+    /// The head: the last committed entry.
+    Head {
+        epoch: u64,
+        index: u64,
+        root: Option<u128>,
+    },
+    GetEntry {
+        partition_id: u64,
+        index: u64,
+    },
+    /// A committed entry. Answered `NotFound` past the head.
+    Entry {
+        index: u64,
+        root: Option<u128>,
+    },
+    /// Asks for `root`, built on the entry `base_index` whose root is `base_root`, to
+    /// be added.
+    Commit {
+        partition_id: u64,
+        epoch: u64,
+        commit_id: u64,
+        base_index: u64,
+        base_root: Option<u128>,
+        root: Option<u128>,
+    },
+    /// The commit is the entry `index`, whose root may be a merged one.
+    Committed {
+        index: u64,
+        root: Option<u128>,
+    },
+    CommitRejected {
+        reason: CommitRejection,
+        head_index: u64,
+        head_root: Option<u128>,
+    },
+    /// This server is not the partition's primary in that epoch.
+    NotPrimary,
+    /// The primary has not finished taking over.
+    NotReady,
+
+    // A partition's primary and its merge worker.
+    Evaluate {
+        job: u64,
+        base_index: u64,
+        base_root: Option<u128>,
+        head_index: u64,
+        head_root: Option<u128>,
+        proposal: Option<u128>,
+    },
+    Verdict {
+        job: u64,
+        outcome: Outcome,
+    },
 }
 
 const PING: u8 = 1;
@@ -300,6 +454,32 @@ const READ_SEALED: u8 = 51;
 const SEALED_PIECE: u8 = 52;
 const DROP: u8 = 53;
 const FETCH_FAILED: u8 = 54;
+const CREATE_PARTITION: u8 = 60;
+const PARTITION_CREATED: u8 = 61;
+const PARTITION_EXISTS: u8 = 62;
+const LOCATE_PARTITION: u8 = 63;
+const PARTITION_LOCATED: u8 = 64;
+const REGISTER_PARTITION_SERVER: u8 = 65;
+const PARTITION_SERVER_REGISTERED: u8 = 66;
+const PROMISE: u8 = 67;
+const PROMISED: u8 = 68;
+const APPOINT: u8 = 69;
+const APPOINTED: u8 = 70;
+const APPEND: u8 = 71;
+const APPENDED: u8 = 72;
+const MISMATCH: u8 = 73;
+const STALE: u8 = 74;
+const GET_HEAD: u8 = 75;
+const HEAD: u8 = 76;
+const GET_ENTRY: u8 = 77;
+const ENTRY: u8 = 78;
+const COMMIT: u8 = 79;
+const COMMITTED: u8 = 80;
+const COMMIT_REJECTED: u8 = 81;
+const NOT_PRIMARY: u8 = 82;
+const NOT_READY: u8 = 83;
+const EVALUATE: u8 = 84;
+const VERDICT: u8 = 85;
 
 fn encode_piece(piece: &Piece, w: &mut Writer) {
     w.u32(piece.fingerprint);
@@ -387,6 +567,32 @@ impl Message {
             Message::SealedPiece { .. } => SEALED_PIECE,
             Message::Drop { .. } => DROP,
             Message::FetchFailed { .. } => FETCH_FAILED,
+            Message::CreatePartition { .. } => CREATE_PARTITION,
+            Message::PartitionCreated { .. } => PARTITION_CREATED,
+            Message::PartitionExists => PARTITION_EXISTS,
+            Message::LocatePartition { .. } => LOCATE_PARTITION,
+            Message::PartitionLocated { .. } => PARTITION_LOCATED,
+            Message::RegisterPartitionServer { .. } => REGISTER_PARTITION_SERVER,
+            Message::PartitionServerRegistered => PARTITION_SERVER_REGISTERED,
+            Message::Promise { .. } => PROMISE,
+            Message::Promised { .. } => PROMISED,
+            Message::Appoint { .. } => APPOINT,
+            Message::Appointed { .. } => APPOINTED,
+            Message::Append { .. } => APPEND,
+            Message::Appended { .. } => APPENDED,
+            Message::Mismatch { .. } => MISMATCH,
+            Message::Stale { .. } => STALE,
+            Message::GetHead { .. } => GET_HEAD,
+            Message::Head { .. } => HEAD,
+            Message::GetEntry { .. } => GET_ENTRY,
+            Message::Entry { .. } => ENTRY,
+            Message::Commit { .. } => COMMIT,
+            Message::Committed { .. } => COMMITTED,
+            Message::CommitRejected { .. } => COMMIT_REJECTED,
+            Message::NotPrimary => NOT_PRIMARY,
+            Message::NotReady => NOT_READY,
+            Message::Evaluate { .. } => EVALUATE,
+            Message::Verdict { .. } => VERDICT,
         }
     }
 
@@ -570,6 +776,180 @@ impl Message {
                 w.u64(*offset);
                 w.bytes(bytes);
             }
+            Message::PartitionExists
+            | Message::PartitionServerRegistered
+            | Message::NotPrimary
+            | Message::NotReady => {}
+            Message::CreatePartition { name, kind, caps } => {
+                w.name(name);
+                w.name(kind);
+                caps.encode(w);
+            }
+            Message::PartitionCreated { partition_id } | Message::GetHead { partition_id } => {
+                w.u64(*partition_id)
+            }
+            Message::LocatePartition { name } => w.name(name),
+            Message::PartitionLocated {
+                partition_id,
+                kind,
+                caps,
+                epoch,
+                primary,
+                members,
+            } => {
+                w.u64(*partition_id);
+                w.name(kind);
+                caps.encode(w);
+                w.u64(*epoch);
+                w.option_u64(primary.map(|p| p.0));
+                w.nodes(members);
+            }
+            Message::RegisterPartitionServer { partitions } => {
+                w.u32(partitions.len() as u32);
+                for held in partitions {
+                    held.encode(w);
+                }
+            }
+            Message::Promise {
+                partition_id,
+                epoch,
+                meta,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                meta.encode(w);
+            }
+            Message::Promised {
+                partition_id,
+                epoch,
+                promise,
+                fresh,
+                last_epoch,
+                length,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(*promise);
+                w.bool(*fresh);
+                w.u64(*last_epoch);
+                w.u64(*length);
+            }
+            Message::Appoint {
+                partition_id,
+                epoch,
+                primary,
+                members,
+                meta,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(primary.0);
+                w.nodes(members);
+                meta.encode(w);
+            }
+            Message::Appointed {
+                partition_id,
+                epoch,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+            }
+            Message::Append {
+                partition_id,
+                epoch,
+                from,
+                previous_epoch,
+                entries,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(*from);
+                w.u64(*previous_epoch);
+                w.u32(entries.len() as u32);
+                for entry in entries {
+                    entry.encode(w);
+                }
+            }
+            Message::Appended {
+                partition_id,
+                epoch,
+                length,
+            }
+            | Message::Mismatch {
+                partition_id,
+                epoch,
+                length,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(*length);
+            }
+            Message::Stale {
+                partition_id,
+                promise,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*promise);
+            }
+            Message::Head { epoch, index, root } => {
+                w.u64(*epoch);
+                w.u64(*index);
+                w.option_u128(*root);
+            }
+            Message::GetEntry {
+                partition_id,
+                index,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*index);
+            }
+            Message::Entry { index, root } | Message::Committed { index, root } => {
+                w.u64(*index);
+                w.option_u128(*root);
+            }
+            Message::Commit {
+                partition_id,
+                epoch,
+                commit_id,
+                base_index,
+                base_root,
+                root,
+            } => {
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(*commit_id);
+                w.u64(*base_index);
+                w.option_u128(*base_root);
+                w.option_u128(*root);
+            }
+            Message::CommitRejected {
+                reason,
+                head_index,
+                head_root,
+            } => {
+                reason.encode(w);
+                w.u64(*head_index);
+                w.option_u128(*head_root);
+            }
+            Message::Evaluate {
+                job,
+                base_index,
+                base_root,
+                head_index,
+                head_root,
+                proposal,
+            } => {
+                w.u64(*job);
+                w.u64(*base_index);
+                w.option_u128(*base_root);
+                w.u64(*head_index);
+                w.option_u128(*head_root);
+                w.option_u128(*proposal);
+            }
+            Message::Verdict { job, outcome } => {
+                w.u64(*job);
+                outcome.encode(w);
+            }
         }
     }
 
@@ -713,6 +1093,141 @@ impl Message {
                 length: r.u64()?,
                 checksum: r.u32()?,
             },
+            CREATE_PARTITION => Message::CreatePartition {
+                name: r.name()?,
+                kind: r.name()?,
+                caps: TreeCaps::decode(r)?,
+            },
+            PARTITION_CREATED => Message::PartitionCreated {
+                partition_id: r.u64()?,
+            },
+            PARTITION_EXISTS => Message::PartitionExists,
+            LOCATE_PARTITION => Message::LocatePartition { name: r.name()? },
+            PARTITION_LOCATED => Message::PartitionLocated {
+                partition_id: r.u64()?,
+                kind: r.name()?,
+                caps: TreeCaps::decode(r)?,
+                epoch: r.u64()?,
+                primary: r.option_u64()?.map(NodeId),
+                members: r.nodes()?,
+            },
+            REGISTER_PARTITION_SERVER => {
+                let n = r.count(HELD_LEN)?;
+                let partitions = (0..n)
+                    .map(|_| HeldPartition::decode(r))
+                    .collect::<Result<_, _>>()?;
+                Message::RegisterPartitionServer { partitions }
+            }
+            PARTITION_SERVER_REGISTERED => Message::PartitionServerRegistered,
+            PROMISE => Message::Promise {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                meta: PartitionMeta::decode(r)?,
+            },
+            PROMISED => Message::Promised {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                promise: r.u64()?,
+                fresh: r.bool()?,
+                last_epoch: r.u64()?,
+                length: r.u64()?,
+            },
+            APPOINT => Message::Appoint {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                primary: NodeId(r.u64()?),
+                members: r.nodes()?,
+                meta: PartitionMeta::decode(r)?,
+            },
+            APPOINTED => Message::Appointed {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+            },
+            APPEND => {
+                let partition_id = r.u64()?;
+                let epoch = r.u64()?;
+                let from = r.u64()?;
+                let previous_epoch = r.u64()?;
+                let n = r.count(ENTRY_LEN)?;
+                let entries: Vec<LogEntry> = (0..n)
+                    .map(|_| LogEntry::decode(r))
+                    .collect::<Result<_, _>>()?;
+                let in_order = entries
+                    .iter()
+                    .enumerate()
+                    .all(|(i, e)| Some(e.index) == from.checked_add(i as u64));
+                if from == 0 || !in_order {
+                    return Err(WireError::Invalid("an append's entries are out of place"));
+                }
+                Message::Append {
+                    partition_id,
+                    epoch,
+                    from,
+                    previous_epoch,
+                    entries,
+                }
+            }
+            APPENDED => Message::Appended {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                length: r.u64()?,
+            },
+            MISMATCH => Message::Mismatch {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                length: r.u64()?,
+            },
+            STALE => Message::Stale {
+                partition_id: r.u64()?,
+                promise: r.u64()?,
+            },
+            GET_HEAD => Message::GetHead {
+                partition_id: r.u64()?,
+            },
+            HEAD => Message::Head {
+                epoch: r.u64()?,
+                index: r.u64()?,
+                root: r.option_u128()?,
+            },
+            GET_ENTRY => Message::GetEntry {
+                partition_id: r.u64()?,
+                index: r.u64()?,
+            },
+            ENTRY => Message::Entry {
+                index: r.u64()?,
+                root: r.option_u128()?,
+            },
+            COMMIT => Message::Commit {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                commit_id: r.u64()?,
+                base_index: r.u64()?,
+                base_root: r.option_u128()?,
+                root: r.option_u128()?,
+            },
+            COMMITTED => Message::Committed {
+                index: r.u64()?,
+                root: r.option_u128()?,
+            },
+            COMMIT_REJECTED => Message::CommitRejected {
+                reason: CommitRejection::decode(r)?,
+                head_index: r.u64()?,
+                head_root: r.option_u128()?,
+            },
+            NOT_PRIMARY => Message::NotPrimary,
+            NOT_READY => Message::NotReady,
+            EVALUATE => Message::Evaluate {
+                job: r.u64()?,
+                base_index: r.u64()?,
+                base_root: r.option_u128()?,
+                head_index: r.u64()?,
+                head_root: r.option_u128()?,
+                proposal: r.option_u128()?,
+            },
+            VERDICT => Message::Verdict {
+                job: r.u64()?,
+                outcome: Outcome::decode(r)?,
+            },
             other => return Err(WireError::UnknownKind(other)),
         })
     }
@@ -721,6 +1236,7 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::partition::MAX_DETAIL;
     use crate::wire::{HEADER_LEN, MAX_FRAME, decode_frame, encode_frame};
 
     /// One of every message, with fields that are not all zero.
@@ -917,7 +1433,274 @@ mod tests {
                 checksum: 9,
             },
         ]);
+        out.extend(partition_messages());
         out
+    }
+
+    fn caps() -> TreeCaps {
+        TreeCaps {
+            max_leaf_size: 4096,
+            max_branch_entries: 102,
+            max_root_entries: 136,
+        }
+    }
+
+    fn meta() -> PartitionMeta {
+        PartitionMeta {
+            name: "users-db".to_string(),
+            kind: "records".to_string(),
+            caps: caps(),
+        }
+    }
+
+    /// One of every partition message, with fields that are not all zero.
+    fn partition_messages() -> Vec<Message> {
+        let members = vec![NodeId(500), NodeId(501), NodeId(502)];
+        let entries = vec![
+            LogEntry {
+                index: 7,
+                epoch: 2,
+                commit_id: (5 << 32) | 9,
+                root: Some(u128::MAX - 3),
+            },
+            LogEntry {
+                index: 8,
+                epoch: 3,
+                commit_id: 0,
+                root: None,
+            },
+        ];
+        let mut out = vec![
+            Message::CreatePartition {
+                name: "ü".repeat(127),
+                kind: "records".to_string(),
+                caps: caps(),
+            },
+            Message::PartitionCreated { partition_id: 3 },
+            Message::PartitionExists,
+            Message::LocatePartition {
+                name: "x".to_string(),
+            },
+            Message::PartitionLocated {
+                partition_id: 4,
+                kind: "head-only".to_string(),
+                caps: caps(),
+                epoch: 9,
+                primary: Some(NodeId(501)),
+                members: members.clone(),
+            },
+            Message::PartitionLocated {
+                partition_id: 4,
+                kind: "k".to_string(),
+                caps: caps(),
+                epoch: 10,
+                primary: None,
+                members: members.clone(),
+            },
+            Message::RegisterPartitionServer {
+                partitions: Vec::new(),
+            },
+            Message::RegisterPartitionServer {
+                partitions: vec![
+                    HeldPartition {
+                        partition_id: 1,
+                        promise: 4,
+                        last_epoch: 3,
+                        length: 100,
+                        primary: true,
+                    },
+                    HeldPartition {
+                        partition_id: 2,
+                        promise: 1,
+                        last_epoch: 0,
+                        length: 0,
+                        primary: false,
+                    },
+                ],
+            },
+            Message::PartitionServerRegistered,
+            Message::Promise {
+                partition_id: 5,
+                epoch: 6,
+                meta: meta(),
+            },
+            Message::Promised {
+                partition_id: 5,
+                epoch: 6,
+                promise: 7,
+                fresh: true,
+                last_epoch: 4,
+                length: 1 << 40,
+            },
+            Message::Appoint {
+                partition_id: 5,
+                epoch: 6,
+                primary: NodeId(502),
+                members,
+                meta: meta(),
+            },
+            Message::Appointed {
+                partition_id: 5,
+                epoch: 6,
+            },
+            Message::Append {
+                partition_id: 5,
+                epoch: 3,
+                from: 7,
+                previous_epoch: 2,
+                entries,
+            },
+            Message::Append {
+                partition_id: 5,
+                epoch: 3,
+                from: 1,
+                previous_epoch: 0,
+                entries: Vec::new(),
+            },
+            Message::Appended {
+                partition_id: 5,
+                epoch: 3,
+                length: 8,
+            },
+            Message::Mismatch {
+                partition_id: 5,
+                epoch: 3,
+                length: 2,
+            },
+            Message::Stale {
+                partition_id: 5,
+                promise: 11,
+            },
+            Message::GetHead { partition_id: 6 },
+            Message::Head {
+                epoch: 2,
+                index: 0,
+                root: None,
+            },
+            Message::Head {
+                epoch: 2,
+                index: 5,
+                root: Some(1),
+            },
+            Message::GetEntry {
+                partition_id: 6,
+                index: 3,
+            },
+            Message::Entry {
+                index: 3,
+                root: Some(u128::MAX),
+            },
+            Message::Commit {
+                partition_id: 6,
+                epoch: 2,
+                commit_id: u64::MAX,
+                base_index: 4,
+                base_root: Some(17),
+                root: None,
+            },
+            Message::Committed {
+                index: 9,
+                root: Some(18),
+            },
+            Message::NotPrimary,
+            Message::NotReady,
+            Message::Evaluate {
+                job: 12,
+                base_index: 4,
+                base_root: None,
+                head_index: 6,
+                head_root: Some(20),
+                proposal: Some(21),
+            },
+        ];
+        let reasons = [
+            CommitRejection::Stale,
+            CommitRejection::Conflict(vec![7; MAX_DETAIL]),
+            CommitRejection::Conflict(Vec::new()),
+            CommitRejection::UnknownBase,
+            CommitRejection::BaseTooOld,
+            CommitRejection::Busy,
+            CommitRejection::Unavailable,
+            CommitRejection::Superseded,
+        ];
+        for reason in reasons.clone() {
+            out.push(Message::CommitRejected {
+                reason,
+                head_index: 3,
+                head_root: Some(4),
+            });
+        }
+        let outcomes = [Outcome::Accept, Outcome::Merged(Some(5)), Outcome::Failed]
+            .into_iter()
+            .chain([Outcome::Merged(None)])
+            .chain(reasons.into_iter().map(Outcome::Reject));
+        for (job, outcome) in outcomes.enumerate() {
+            out.push(Message::Verdict {
+                job: job as u64,
+                outcome,
+            });
+        }
+        out
+    }
+
+    /// A frame of `kind` whose body is `body`, as it would arrive.
+    fn raw_frame(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(crate::wire::VERSION);
+        w.u8(kind);
+        w.u16(0);
+        w.u64(1);
+        w.u64(2);
+        w.u32(body.len() as u32);
+        w.raw(body);
+        w.into_bytes()
+    }
+
+    #[test]
+    fn partition_fields_are_checked_on_decode() {
+        let invalid = |kind: u8, body: Vec<u8>| {
+            assert!(
+                matches!(
+                    decode_frame(&raw_frame(kind, &body)),
+                    Err(WireError::Invalid(_))
+                ),
+                "kind {kind}"
+            );
+        };
+        // An empty name, and one that is not UTF-8.
+        invalid(LOCATE_PARTITION, vec![0]);
+        invalid(LOCATE_PARTITION, vec![2, 0xc3, 0x28]);
+        // A detail over 1 KiB.
+        let mut w = Writer::new();
+        CommitRejection::Conflict(vec![1; MAX_DETAIL + 1]).encode(&mut w);
+        w.u64(0);
+        w.option_u128(None);
+        invalid(COMMIT_REJECTED, w.into_bytes());
+        // An entry out of place, and one with root bits but no root.
+        let append = |from: u64, entry: LogEntry, has_root: u8| {
+            let mut w = Writer::new();
+            for v in [1, 2, from, 0] {
+                w.u64(v);
+            }
+            w.u32(1);
+            w.u64(entry.index);
+            w.u64(entry.epoch);
+            w.u64(entry.commit_id);
+            w.u8(has_root);
+            w.u128(entry.root.unwrap_or(0));
+            w.into_bytes()
+        };
+        let entry = LogEntry {
+            index: 4,
+            epoch: 1,
+            commit_id: 1,
+            root: Some(3),
+        };
+        invalid(APPEND, append(5, entry, 1));
+        invalid(APPEND, append(0, LogEntry { index: 0, ..entry }, 1));
+        invalid(APPEND, append(4, entry, 0));
+        invalid(APPEND, append(4, entry, 2));
+        assert!(decode_frame(&raw_frame(APPEND, &append(4, entry, 1))).is_ok());
     }
 
     #[test]
@@ -936,8 +1719,8 @@ mod tests {
         let mut kinds: Vec<u8> = every_message().iter().map(Message::kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        // Every one of the 37 variants appears, some more than once.
-        assert_eq!(kinds.len(), 37);
+        // Every one of the 63 variants appears, some more than once.
+        assert_eq!(kinds.len(), 63);
     }
 
     #[test]

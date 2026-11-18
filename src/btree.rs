@@ -76,7 +76,7 @@ const SIZE_LIMIT: u64 = 1 << 63;
 pub struct RecordKey(u128);
 
 impl RecordKey {
-    pub fn from_u128(value: u128) -> Self {
+    pub const fn from_u128(value: u128) -> Self {
         Self(value)
     }
 
@@ -97,6 +97,19 @@ impl fmt::Display for RecordKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Snapshot {
     root: Option<BlockKey>,
+}
+
+impl Snapshot {
+    /// The version whose root is `root`, such as a root kept in a commit log. It must
+    /// have been built with the caps of the tree that reads it.
+    pub fn at(root: Option<BlockKey>) -> Self {
+        Self { root }
+    }
+
+    /// The version's root, `None` for the empty tree.
+    pub fn root(self) -> Option<BlockKey> {
+        self.root
+    }
 }
 
 /// Settings of a tree. The two caps and the root cap shape the stored tree, so a tree
@@ -155,7 +168,8 @@ impl BTreeConfig {
         self.max_root_entries.max(2 * self.max_branch_entries)
     }
 
-    fn validate(&self) -> Result<(), BTreeError> {
+    /// Checks the rules the settings must follow. Opening a tree checks them too.
+    pub fn validate(&self) -> Result<(), BTreeError> {
         let invalid = BTreeError::InvalidConfig;
         if self.max_leaf_size == 0 {
             return Err(invalid("max_leaf_size must be at least 1"));
@@ -423,9 +437,66 @@ impl<S: BlockStore> BTree<S> {
 
     /// Throws away every pending change and returns to the last flushed version.
     pub fn discard(&mut self) {
-        self.root = self.flushed.map(Child::Stored);
+        self.reopen(self.flushed);
+    }
+
+    /// Throws away every pending change and continues from the version whose root is
+    /// `root`, which must have been built with this tree's caps. Nothing is read until
+    /// it is needed.
+    pub fn reopen(&mut self, root: Option<BlockKey>) {
+        self.flushed = root;
+        self.root = root.map(Child::Stored);
         self.pending = false;
         self.pressure_floor = 0;
+    }
+
+    /// Makes record `key` in the working tree the same as it is in `from`, by pointing
+    /// at the same leaves and holes. If `from` has no such record, removes it.
+    ///
+    /// No leaf is read and none is written: the record's entries are taken from
+    /// `from`'s branches, and the next flush writes new branches above them. `from`
+    /// must be a version in this tree's store, or in one that shares its keys, built
+    /// with this tree's caps.
+    ///
+    /// A record of more entries than a quarter of the memory budget holds is grafted
+    /// in runs of that size. A failure before the first run leaves the working tree as
+    /// it was. One after it leaves the runs before it pending, and the caller can
+    /// [`discard`](Self::discard).
+    pub fn clone_record(&mut self, from: Snapshot, key: RecordKey) -> Result<(), BTreeError> {
+        let mut grafts = Vec::new();
+        if let Some(source) = locate::stored_root(&self.access, from.root)? {
+            locate::record_grafts(&self.access, &source, key.0, &mut grafts)?;
+        }
+        let (start, len) = self.edit_bounds(key)?;
+        if len == 0 && grafts.is_empty() {
+            return Ok(());
+        }
+        let size = grafts.iter().map(|g| g.size).sum();
+        self.check_growth(len, size)?;
+        if grafts.is_empty() {
+            return self.splice(Splice {
+                key: key.0,
+                record_start: start,
+                pos: start,
+                del: len,
+                ins: Insert::Nothing,
+            });
+        }
+        let per_run = (self.config.memory_budget / 4 / node::ENTRY_BYTES).max(1);
+        let mut pos = start;
+        let mut del = len;
+        for run in grafts.chunks(per_run) {
+            self.splice(Splice {
+                key: key.0,
+                record_start: start,
+                pos,
+                del,
+                ins: Insert::Entries(run),
+            })?;
+            pos += run.iter().map(|g| g.size).sum::<u64>();
+            del = 0;
+        }
+        Ok(())
     }
 
     /// Whether there are changes since the last flush.
@@ -489,6 +560,28 @@ impl<S: BlockStore> BTree<S> {
     pub fn total_len_at(&self, at: Snapshot) -> Result<u64, BTreeError> {
         let root = locate::stored_root(&self.access, at.root)?;
         Ok(root.map_or(0, |r| r.size()))
+    }
+
+    /// Whether record `key` is stored the same way in `a` and in `b`: the same leaves
+    /// and holes, with the same sizes, in the same order.
+    ///
+    /// True means the bytes are equal, since blocks never change, and a record absent
+    /// from both is the same. False means they may differ: a record rewritten with the
+    /// same bytes has new leaves. Only branches are read, and a subtree that is the
+    /// same block in both versions is skipped unread, so the cost follows the size of
+    /// the difference, not of the record.
+    pub fn same_record_at(
+        &self,
+        a: Snapshot,
+        b: Snapshot,
+        key: RecordKey,
+    ) -> Result<bool, BTreeError> {
+        if a.root == b.root {
+            return Ok(true);
+        }
+        let ra = locate::stored_root(&self.access, a.root)?;
+        let rb = locate::stored_root(&self.access, b.root)?;
+        locate::same_record(&self.access, ra.as_deref(), rb.as_deref(), key.0)
     }
 
     /// Checks the version `at` against every limit of the stored tree.
@@ -588,6 +681,30 @@ impl<S: BlockStore> BTree<S> {
     /// Drops every clean node from memory, so later edits read from the store.
     pub(crate) fn drop_clean_nodes(&mut self) {
         pressure::drop_clean(&mut self.root, 0);
+    }
+
+    /// The leaf blocks of version `at`, in order.
+    pub(crate) fn leaves_at(&self, at: Snapshot) -> Result<Vec<BlockKey>, BTreeError> {
+        fn walk<S: BlockStore>(
+            access: &Access<S>,
+            block: BlockKey,
+            out: &mut Vec<BlockKey>,
+        ) -> Result<(), BTreeError> {
+            let branch = access.read_branch(block)?;
+            for entry in &branch.entries {
+                match entry.child {
+                    Child::Stored(child) if branch.level == 0 => out.push(child),
+                    Child::Stored(child) => walk(access, child, out)?,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        if let Some(root) = at.root {
+            walk(&self.access, root, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// The most memory the working tree has used between splices, since this was last

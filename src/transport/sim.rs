@@ -1,14 +1,28 @@
-//! A simulated network for tests: every service runs on the calling thread, and a
+//! A simulated network for tests: every service runs inside the simulation, and a
 //! seeded generator decides each frame's latency and whether it is dropped or
-//! duplicated. The network owns the clock, which moves only when a node waits.
+//! duplicated. The network owns the clock, which moves only when a thread waits.
 //!
-//! A client's [`recv`](Endpoint::recv) steps the simulation, delivering frames and
-//! running ticks in time order, until a frame for that client arrives or its timeout
+//! A thread's [`recv`](Endpoint::recv) steps the simulation, delivering frames and
+//! running ticks in time order, until a frame for that endpoint arrives or its timeout
 //! passes. The same seed gives the same run.
+//!
+//! # Hosted threads
+//!
+//! The network can also host real threads, for code that blocks, such as a merge
+//! worker. Exactly one thread runs at a time: the one holding the *turn*. The test's
+//! own thread holds it first. The turn changes hands only inside `recv` and
+//! [`run_for`](SimNetwork::run_for): a thread that waits steps the simulation, and
+//! after each step, if a waiting thread has a frame or has reached its deadline, the
+//! turn goes to it. With several ready, the one with the earliest event goes first,
+//! then the lowest address. So a run is still decided by its seed alone, and a test
+//! that starts no hosted thread runs exactly as it did before threads existed.
 
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::rc::Rc;
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
 use super::Endpoint;
@@ -56,8 +70,18 @@ impl SimConfig {
     }
 }
 
+/// What a hosted thread runs. It is given two fresh endpoints.
+pub(crate) type ThreadBody = Box<dyn FnOnce(SimEndpoint, SimEndpoint) + Send>;
+
+/// The key of the thread that is not hosted: the test's own.
+const MAIN: u64 = 0;
+
+/// The first address given to a hosted thread's endpoints, far above the addresses
+/// tests choose.
+const FIRST_HOSTED_ADDRESS: u64 = 1 << 32;
+
 struct Node {
-    service: Box<dyn Service>,
+    service: Box<dyn Service + Send>,
     tick_interval: Duration,
     next_tick: Time,
 }
@@ -71,16 +95,56 @@ struct Flight {
     frame: Vec<u8>,
 }
 
+/// What a thread is doing, as the scheduler sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// It holds the turn.
+    Running,
+    /// In `recv` on `endpoint`, or in `run_for` with no endpoint, until `deadline`.
+    /// `timed_out` once the simulation has nothing left to do before the deadline.
+    Recv {
+        endpoint: Option<NodeId>,
+        deadline: Time,
+        timed_out: bool,
+    },
+    /// Started and not yet given the turn.
+    Starting { since: Time },
+    /// Waiting for the hosted thread with this key to finish.
+    Join(u64),
+    /// Finished.
+    Done,
+}
+
+struct Hosted {
+    os: ThreadId,
+    endpoints: [NodeId; 2],
+    handle: Option<JoinHandle<()>>,
+    /// Stopped: to this thread every endpoint is closed, not only its own two.
+    stopped: bool,
+}
+
 struct State {
     config: SimConfig,
     rng: Rng,
     now: Time,
     services: BTreeMap<NodeId, Node>,
-    inboxes: BTreeMap<NodeId, VecDeque<(NodeId, Vec<u8>)>>,
+    /// Each endpoint's frames, with the time each arrived.
+    inboxes: BTreeMap<NodeId, VecDeque<(Time, NodeId, Vec<u8>)>>,
+    /// Endpoints of stopped threads. Frames to them are lost.
+    closed: BTreeSet<NodeId>,
     flights: Vec<Flight>,
     next_seq: u64,
     link_delay: HashMap<(NodeId, NodeId), Duration>,
     stats: SimStats,
+    /// Hosted threads by key, from 1 in the order they started.
+    threads: BTreeMap<u64, Hosted>,
+    /// What each thread is doing, the test's own included.
+    waits: BTreeMap<u64, Wait>,
+    /// The thread that may run.
+    turn: u64,
+    next_thread: u64,
+    /// A panic in a hosted thread, to raise again on the test's thread.
+    panic: Option<Box<dyn Any + Send>>,
 }
 
 /// Counts of what happened to frames.
@@ -92,23 +156,62 @@ pub(crate) struct SimStats {
     pub(crate) delivered: u64,
 }
 
+/// A request a service makes through a [`SimHost`], carried out when the step that
+/// made it ends.
+enum Request {
+    Start {
+        endpoints: [NodeId; 2],
+        body: ThreadBody,
+    },
+    Stop(NodeId),
+}
+
+struct Shared {
+    state: Mutex<State>,
+    turn: Condvar,
+    /// Not behind `state`, which is locked while a service runs.
+    requests: Mutex<Vec<Request>>,
+    next_address: AtomicU64,
+}
+
 /// A simulated network. Cloning shares it.
 #[derive(Clone)]
-pub(crate) struct SimNetwork(Rc<RefCell<State>>);
+pub(crate) struct SimNetwork(Arc<Shared>);
+
+/// Locks a mutex, even one a panicking thread held: the simulation's state stays
+/// consistent between steps, and the panic is raised on the test's thread anyway.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl SimNetwork {
     pub(crate) fn new(config: SimConfig) -> Self {
-        Self(Rc::new(RefCell::new(State {
-            rng: Rng::new(config.seed),
-            config,
-            now: Time(0),
-            services: BTreeMap::new(),
-            inboxes: BTreeMap::new(),
-            flights: Vec::new(),
-            next_seq: 0,
-            link_delay: HashMap::new(),
-            stats: SimStats::default(),
-        })))
+        Self(Arc::new(Shared {
+            state: Mutex::new(State {
+                rng: Rng::new(config.seed),
+                config,
+                now: Time(0),
+                services: BTreeMap::new(),
+                inboxes: BTreeMap::new(),
+                closed: BTreeSet::new(),
+                flights: Vec::new(),
+                next_seq: 0,
+                link_delay: HashMap::new(),
+                stats: SimStats::default(),
+                threads: BTreeMap::new(),
+                waits: BTreeMap::from([(MAIN, Wait::Running)]),
+                turn: MAIN,
+                next_thread: 1,
+                panic: None,
+            }),
+            turn: Condvar::new(),
+            requests: Mutex::new(Vec::new()),
+            next_address: AtomicU64::new(FIRST_HOSTED_ADDRESS),
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        lock(&self.0.state)
     }
 
     /// Starts `service` at `id`, replacing any service there. It ticks at once, then
@@ -116,12 +219,12 @@ impl SimNetwork {
     pub(crate) fn add_service(
         &self,
         id: NodeId,
-        service: impl Service + 'static,
+        service: impl Service + Send + 'static,
         tick_interval: Duration,
     ) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.lock();
         let next_tick = state.now;
-        state.services.insert(
+        let old = state.services.insert(
             id,
             Node {
                 service: Box::new(service),
@@ -129,16 +232,26 @@ impl SimNetwork {
                 next_tick,
             },
         );
+        drop(old);
+        self.carry_out_requests(&mut state);
     }
 
     /// Stops the service at `id`. Frames that reach it while it is stopped are lost.
     pub(crate) fn stop(&self, id: NodeId) -> bool {
-        self.0.borrow_mut().services.remove(&id).is_some()
+        let mut state = self.lock();
+        let old = state.services.remove(&id);
+        let stopped = old.is_some();
+        // Dropping a service may stop threads it started.
+        drop(old);
+        self.carry_out_requests(&mut state);
+        stopped
     }
 
     /// Connects a client at `id`.
     pub(crate) fn endpoint(&self, id: NodeId) -> SimEndpoint {
-        self.0.borrow_mut().inboxes.entry(id).or_default();
+        let mut state = self.lock();
+        state.closed.remove(&id);
+        state.inboxes.entry(id).or_default();
         SimEndpoint {
             id,
             network: self.clone(),
@@ -146,30 +259,412 @@ impl SimNetwork {
     }
 
     pub(crate) fn now(&self) -> Time {
-        self.0.borrow().now
+        self.lock().now
     }
 
     pub(crate) fn stats(&self) -> SimStats {
-        self.0.borrow().stats
+        self.lock().stats
     }
 
-    /// Runs the network for `d`.
+    /// Runs the network for `d`. Hosted threads run as their frames and deadlines
+    /// come.
     pub(crate) fn run_for(&self, d: Duration) {
-        let mut state = self.0.borrow_mut();
+        let state = self.lock();
         let deadline = state.now.after(d);
-        while state.next_event().is_some_and(|t| t <= deadline) {
-            state.step();
-        }
-        state.now = deadline;
+        let me = state.me();
+        let wait = Wait::Recv {
+            endpoint: None,
+            deadline,
+            timed_out: false,
+        };
+        // The wait ends once nothing is due before the deadline, with the clock moved
+        // to it; a stopped thread's wait ends at once, and the clock stays.
+        drop(self.wait(state, me, wait));
     }
 
     /// Adds `extra` to the latency of every frame from `from` to `to`.
     pub(crate) fn set_link_delay(&self, from: NodeId, to: NodeId, extra: Duration) {
-        self.0.borrow_mut().link_delay.insert((from, to), extra);
+        self.lock().link_delay.insert((from, to), extra);
+    }
+
+    /// Starts a hosted thread running `body`, which is given two fresh endpoints, and
+    /// returns the address of the first. The thread first runs when the caller next
+    /// waits.
+    pub(crate) fn start_thread(
+        &self,
+        body: impl FnOnce(SimEndpoint, SimEndpoint) + Send + 'static,
+    ) -> NodeId {
+        let endpoints = self.0.addresses();
+        let mut state = self.lock();
+        self.spawn(&mut state, endpoints, Box::new(body));
+        endpoints[0]
+    }
+
+    /// Closes the endpoints of the hosted thread whose first address is `id`, hands it
+    /// the turn and waits until it has finished. From then on every endpoint acts
+    /// closed to it, its own and any other it uses, so its waits end at once. Called
+    /// by the thread itself, it only closes: the thread finishes when its body returns.
+    pub(crate) fn stop_thread(&self, id: NodeId) {
+        let mut state = self.lock();
+        let Some(key) = state.thread_at(id) else {
+            return;
+        };
+        state.close_thread(key);
+        if key == state.me() {
+            return;
+        }
+        if state.waits.get(&key) != Some(&Wait::Done) {
+            let me = state.me();
+            state = self.wait(state, me, Wait::Join(key)).0;
+        }
+        let handle = state.threads.get_mut(&key).and_then(|t| t.handle.take());
+        drop(state);
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+
+    /// Whether the hosted thread whose first address is `id` has finished.
+    pub(crate) fn thread_finished(&self, id: NodeId) -> bool {
+        let state = self.lock();
+        state
+            .thread_at(id)
+            .is_some_and(|key| state.waits.get(&key) == Some(&Wait::Done))
+    }
+
+    /// Stops every hosted thread. While the test's thread is panicking, it only closes
+    /// their endpoints: waiting could raise a second panic.
+    pub(crate) fn shutdown(&self) {
+        if thread::panicking() {
+            let mut state = self.lock();
+            let keys: Vec<u64> = state.threads.keys().copied().collect();
+            for key in keys {
+                state.close_thread(key);
+            }
+            return;
+        }
+        loop {
+            let next = {
+                let state = self.lock();
+                state
+                    .threads
+                    .iter()
+                    .find(|(key, _)| state.waits.get(key) != Some(&Wait::Done))
+                    .map(|(_, t)| t.endpoints[0])
+            };
+            match next {
+                Some(id) => self.stop_thread(id),
+                None => break,
+            }
+        }
+        let handles: Vec<JoinHandle<()>> = self
+            .lock()
+            .threads
+            .values_mut()
+            .filter_map(|t| t.handle.take())
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
+    /// A handle that services use to start and stop threads.
+    pub(crate) fn host(&self) -> SimHost {
+        SimHost(Arc::downgrade(&self.0))
+    }
+
+    /// Starts a hosted thread at `endpoints`.
+    fn spawn(&self, state: &mut State, endpoints: [NodeId; 2], body: ThreadBody) {
+        for id in endpoints {
+            state.closed.remove(&id);
+            state.inboxes.entry(id).or_default();
+        }
+        let key = state.next_thread;
+        state.next_thread += 1;
+        let [a, b] = endpoints.map(|id| SimEndpoint {
+            id,
+            network: self.clone(),
+        });
+        let network = self.clone();
+        let handle = thread::Builder::new()
+            .name(format!("sim-{}", endpoints[0].0))
+            .spawn(move || {
+                let state = network.lock();
+                let mut state = network.wait_for_turn(state, key);
+                state.waits.insert(key, Wait::Running);
+                drop(state);
+                let result = panic::catch_unwind(AssertUnwindSafe(move || body(a, b)));
+                network.finish(key, result.err());
+            })
+            .expect("start a hosted thread");
+        state.threads.insert(
+            key,
+            Hosted {
+                os: handle.thread().id(),
+                endpoints,
+                handle: Some(handle),
+                stopped: false,
+            },
+        );
+        let since = state.now;
+        state.waits.insert(key, Wait::Starting { since });
+    }
+
+    /// Carries out the requests services made through a [`SimHost`].
+    fn carry_out_requests(&self, state: &mut State) {
+        loop {
+            let requests = std::mem::take(&mut *lock(&self.0.requests));
+            if requests.is_empty() {
+                return;
+            }
+            for request in requests {
+                match request {
+                    Request::Start { endpoints, body } => self.spawn(state, endpoints, body),
+                    Request::Stop(id) => {
+                        if let Some(key) = state.thread_at(id) {
+                            state.close_thread(key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Blocks until the turn is `me`'s.
+    fn wait_for_turn<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        me: u64,
+    ) -> MutexGuard<'a, State> {
+        while state.turn != me {
+            state = self.0.turn.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state
+    }
+
+    /// Records that `me`, which holds the turn, is waiting as `wait`, and steps the
+    /// simulation and hands the turn round until `me` is the thread picked to run.
+    /// Returns with the turn and with what `me` was waiting for.
+    fn wait<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        me: u64,
+        wait: Wait,
+    ) -> (MutexGuard<'a, State>, Wait) {
+        state.waits.insert(me, wait);
+        loop {
+            if me == MAIN
+                && let Some(payload) = state.panic.take()
+            {
+                state.waits.insert(MAIN, Wait::Running);
+                drop(state);
+                panic::resume_unwind(payload);
+            }
+            match state.pick() {
+                Some(key) if key == me => {
+                    let waited = state.waits.insert(me, Wait::Running).expect("a wait");
+                    return (state, waited);
+                }
+                Some(key) => {
+                    state.turn = key;
+                    self.0.turn.notify_all();
+                    state = self.wait_for_turn(state, me);
+                }
+                None => {
+                    state.advance();
+                    self.carry_out_requests(&mut state);
+                }
+            }
+        }
+    }
+
+    /// Called by a hosted thread as it ends: hands the turn on, to the test's thread
+    /// at once if it panicked. Handing it on can step the simulation, which runs
+    /// services, and a panic there goes to the test's thread too: the guard stays
+    /// outside the unwinding, so the turn is never lost with this thread.
+    fn finish(&self, key: u64, panic: Option<Box<dyn Any + Send>>) {
+        let mut state = self.lock();
+        state.waits.insert(key, Wait::Done);
+        let panic = panic
+            .or_else(|| panic::catch_unwind(AssertUnwindSafe(|| self.hand_on(&mut state))).err());
+        if let Some(payload) = panic {
+            state.panic.get_or_insert(payload);
+            state.turn = MAIN;
+            self.0.turn.notify_all();
+        }
+    }
+
+    /// Steps the simulation until a thread is ready, and gives it the turn.
+    fn hand_on(&self, state: &mut State) {
+        loop {
+            if let Some(next) = state.pick() {
+                state.turn = next;
+                self.0.turn.notify_all();
+                return;
+            }
+            state.advance();
+            self.carry_out_requests(state);
+        }
+    }
+}
+
+impl Shared {
+    /// Two addresses no endpoint has used.
+    fn addresses(&self) -> [NodeId; 2] {
+        let first = self.next_address.fetch_add(2, Ordering::Relaxed);
+        [NodeId(first), NodeId(first + 1)]
+    }
+}
+
+/// Starts and stops hosted threads from inside a service. The service runs inside a
+/// step, so nothing here waits: a request is carried out when the step ends.
+#[derive(Clone)]
+pub(crate) struct SimHost(Weak<Shared>);
+
+impl SimHost {
+    /// Asks for a hosted thread running `body`, and returns the address of its first
+    /// endpoint.
+    pub(crate) fn start(&self, body: ThreadBody) -> NodeId {
+        let Some(shared) = self.0.upgrade() else {
+            return NodeId(u64::MAX);
+        };
+        let endpoints = shared.addresses();
+        lock(&shared.requests).push(Request::Start { endpoints, body });
+        endpoints[0]
+    }
+
+    /// Asks for the hosted thread at `id` to be stopped. It finishes the next time it
+    /// is given the turn.
+    pub(crate) fn stop(&self, id: NodeId) {
+        if let Some(shared) = self.0.upgrade() {
+            lock(&shared.requests).push(Request::Stop(id));
+        }
+    }
+}
+
+impl crate::partition::WorkerHost for SimHost {
+    type Endpoint = SimEndpoint;
+
+    fn start(&self, body: ThreadBody) -> NodeId {
+        SimHost::start(self, body)
+    }
+
+    fn stop(&self, worker: NodeId) {
+        SimHost::stop(self, worker);
     }
 }
 
 impl State {
+    /// The key of the thread calling.
+    fn me(&self) -> u64 {
+        let id = thread::current().id();
+        self.threads
+            .iter()
+            .find(|(_, t)| t.os == id)
+            .map_or(MAIN, |(&key, _)| key)
+    }
+
+    /// The hosted thread whose first address is `id`.
+    fn thread_at(&self, id: NodeId) -> Option<u64> {
+        self.threads
+            .iter()
+            .find(|(_, t)| t.endpoints[0] == id)
+            .map(|(&key, _)| key)
+    }
+
+    /// Stops the hosted thread with this key: closes its endpoints, and from now on
+    /// every endpoint it uses acts closed to it.
+    fn close_thread(&mut self, key: u64) {
+        if let Some(thread) = self.threads.get_mut(&key) {
+            thread.stopped = true;
+            for id in thread.endpoints {
+                self.inboxes.remove(&id);
+                self.closed.insert(id);
+            }
+        }
+    }
+
+    /// Whether `endpoint` acts closed to the thread calling: it is closed, or the
+    /// thread has been stopped.
+    fn closed_to_me(&self, endpoint: NodeId) -> bool {
+        self.closed.contains(&endpoint) || self.is_stopped(self.me())
+    }
+
+    fn is_stopped(&self, key: u64) -> bool {
+        self.threads.get(&key).is_some_and(|t| t.stopped)
+    }
+
+    /// The time and address by which a waiting thread is ordered, if it is ready.
+    fn ready(&self, key: u64, wait: Wait) -> Option<(Time, u64)> {
+        match wait {
+            // A stopped thread's waits end at once, whatever they wait on.
+            Wait::Recv { endpoint, .. } if self.is_stopped(key) => {
+                Some((self.now, endpoint.map_or(0, |id| id.0)))
+            }
+            Wait::Recv {
+                endpoint: Some(id),
+                deadline,
+                timed_out,
+            } => {
+                if let Some((at, _, _)) = self.inboxes.get(&id).and_then(VecDeque::front) {
+                    Some((*at, id.0))
+                } else if self.closed.contains(&id) {
+                    Some((self.now, id.0))
+                } else {
+                    timed_out.then_some((deadline, id.0))
+                }
+            }
+            Wait::Recv {
+                endpoint: None,
+                deadline,
+                timed_out,
+            } => timed_out.then_some((deadline, 0)),
+            Wait::Starting { since } => Some((since, self.threads[&key].endpoints[0].0)),
+            Wait::Join(other) => {
+                (self.waits.get(&other) == Some(&Wait::Done)).then_some((self.now, 0))
+            }
+            Wait::Running | Wait::Done => None,
+        }
+    }
+
+    /// The ready thread to run next: the earliest event, then the lowest address.
+    fn pick(&self) -> Option<u64> {
+        self.waits
+            .iter()
+            .filter_map(|(&key, &wait)| self.ready(key, wait).map(|(at, addr)| (at, addr, key)))
+            .min()
+            .map(|(_, _, key)| key)
+    }
+
+    /// Moves the simulation on when no thread is ready: delivers the next frame or
+    /// runs the next tick, or, if a waiting thread's deadline comes first, moves the
+    /// clock there and lets that thread time out.
+    fn advance(&mut self) {
+        let deadline = self
+            .waits
+            .iter()
+            .filter_map(|(&key, &wait)| match wait {
+                Wait::Recv {
+                    endpoint,
+                    deadline,
+                    timed_out: false,
+                } => Some((deadline, endpoint.map_or(0, |e| e.0), key)),
+                _ => None,
+            })
+            .min();
+        match (self.next_event(), deadline) {
+            (Some(t), Some((d, _, _))) if t <= d => self.step(),
+            (Some(_), None) => self.step(),
+            (_, Some((d, _, key))) => {
+                self.now = self.now.max(d);
+                if let Some(Wait::Recv { timed_out, .. }) = self.waits.get_mut(&key) {
+                    *timed_out = true;
+                }
+            }
+            (None, None) => panic!("the simulation is stuck: no thread can ever run"),
+        }
+    }
+
     fn latency(&mut self, from: NodeId, to: NodeId) -> u64 {
         let least = millis(self.config.min_latency);
         let most = millis(self.config.max_latency).max(least);
@@ -258,7 +753,7 @@ impl State {
                 self.send_outbox(flight.to, &mut out);
             } else if let Some(inbox) = self.inboxes.get_mut(&flight.to) {
                 self.stats.delivered += 1;
-                inbox.push_back((flight.from, flight.frame));
+                inbox.push_back((self.now, flight.from, flight.frame));
             }
         } else {
             let (id, at) = tick.expect("checked above");
@@ -272,7 +767,7 @@ impl State {
     }
 }
 
-/// A client's connection to a [`SimNetwork`].
+/// A thread's connection to a [`SimNetwork`].
 #[derive(Clone)]
 pub(crate) struct SimEndpoint {
     id: NodeId,
@@ -289,32 +784,39 @@ impl Endpoint for SimEndpoint {
     }
 
     fn send(&self, to: NodeId, frame: Vec<u8>) {
-        self.network.0.borrow_mut().send(self.id, to, frame);
-    }
-
-    fn recv(&self, timeout: Duration) -> Option<(NodeId, Vec<u8>)> {
-        let mut state = self.network.0.borrow_mut();
-        let deadline = state.now.after(timeout);
-        loop {
-            if let Some(frame) = state
-                .inboxes
-                .get_mut(&self.id)
-                .and_then(VecDeque::pop_front)
-            {
-                return Some(frame);
-            }
-            match state.next_event() {
-                Some(t) if t <= deadline => state.step(),
-                _ => {
-                    state.now = state.now.max(deadline);
-                    return None;
-                }
-            }
+        let mut state = self.network.lock();
+        if !state.closed_to_me(self.id) {
+            state.send(self.id, to, frame);
         }
     }
 
+    fn recv(&self, timeout: Duration) -> Option<(NodeId, Vec<u8>)> {
+        let state = self.network.lock();
+        // A closed endpoint returns at once, and no time passes.
+        if state.closed_to_me(self.id) {
+            return None;
+        }
+        let deadline = state.now.after(timeout);
+        let me = state.me();
+        let wait = Wait::Recv {
+            endpoint: Some(self.id),
+            deadline,
+            timed_out: false,
+        };
+        let (mut state, _) = self.network.wait(state, me, wait);
+        // Stopped while it waited: a frame there is left for others.
+        if state.is_stopped(me) {
+            return None;
+        }
+        state
+            .inboxes
+            .get_mut(&self.id)
+            .and_then(VecDeque::pop_front)
+            .map(|(_, from, frame)| (from, frame))
+    }
+
     fn is_closed(&self) -> bool {
-        false
+        self.network.lock().closed_to_me(self.id)
     }
 }
 
@@ -382,6 +884,22 @@ mod tests {
         assert_ne!(run(11), run(12));
     }
 
+    /// Runs recorded before hosted threads existed. A network with no hosted thread
+    /// must keep running exactly as it did, frame for frame, so that seeds keep their
+    /// meaning.
+    #[test]
+    fn runs_match_the_recorded_baseline() {
+        let run = |seed| {
+            let network = SimNetwork::new(SimConfig::faulty(seed));
+            network.add_service(NodeId(1), Echo::default(), Duration::from_millis(3));
+            let (now, stale) = ping_until_answered(&network, 100);
+            let s = network.stats();
+            (now.0, stale, s.sent, s.dropped, s.duplicated, s.delivered)
+        };
+        assert_eq!(run(11), (965, 11, 213, 7, 11, 217));
+        assert_eq!(run(12), (763, 4, 204, 2, 4, 206));
+    }
+
     #[test]
     fn a_stopped_service_answers_nothing() {
         let network = SimNetwork::new(SimConfig::default());
@@ -414,5 +932,291 @@ mod tests {
         b.send(c.id(), vec![2]);
         assert_eq!(c.recv(Duration::from_secs(1)), Some((NodeId(2), vec![2])));
         assert_eq!(c.recv(Duration::from_secs(1)), Some((NodeId(1), vec![1])));
+    }
+
+    /// Pings `server` from `endpoint` `n` times, resending each until its pong
+    /// arrives, and returns the time each pong arrived.
+    fn ping_from(endpoint: &SimEndpoint, server: NodeId, n: u64) -> Vec<Time> {
+        let mut times = Vec::new();
+        for token in 0..n {
+            'resend: loop {
+                endpoint.send(
+                    server,
+                    encode_frame(token, endpoint.id(), &Message::Ping { token }),
+                );
+                while let Some((_, frame)) = endpoint.recv(Duration::from_millis(40)) {
+                    let frame = decode_frame(&frame).unwrap();
+                    if frame.request_id == token {
+                        times.push(endpoint.now());
+                        break 'resend;
+                    }
+                }
+                if endpoint.is_closed() {
+                    return times;
+                }
+            }
+        }
+        times
+    }
+
+    /// Runs the network until every thread in `ids` has finished.
+    fn run_until_finished(network: &SimNetwork, ids: &[NodeId]) {
+        for _ in 0..10_000 {
+            if ids.iter().all(|&id| network.thread_finished(id)) {
+                return;
+            }
+            network.run_for(Duration::from_millis(10));
+        }
+        panic!("the threads never finished");
+    }
+
+    #[test]
+    fn a_hosted_thread_exchanges_pings_with_a_service() {
+        let network = SimNetwork::new(SimConfig::default());
+        network.add_service(NodeId(1), Echo::default(), Duration::from_millis(10));
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let out = times.clone();
+        let id = network.start_thread(move |a, _b| {
+            *out.lock().unwrap() = ping_from(&a, NodeId(1), 20);
+        });
+        assert!(id.0 >= FIRST_HOSTED_ADDRESS);
+        run_until_finished(&network, &[id]);
+        let times = times.lock().unwrap().clone();
+        // Each round trip takes two 1 ms hops, and the thread started at 0.
+        assert_eq!(times, (1..=20).map(|n| Time(2 * n)).collect::<Vec<_>>());
+        network.shutdown();
+    }
+
+    /// The pong times of three hosted threads and of the test's own thread, pinging two
+    /// services at once on a faulty network, and the network's counts.
+    type Interleaved = (Vec<Vec<Time>>, Vec<Time>, SimStats);
+
+    fn interleaved_run(seed: u64) -> Interleaved {
+        let network = SimNetwork::new(SimConfig::faulty(seed));
+        network.add_service(NodeId(1), Echo::default(), Duration::from_millis(3));
+        network.add_service(NodeId(2), Echo::default(), Duration::from_millis(5));
+        let results: Vec<Arc<Mutex<Vec<Time>>>> = (0..3).map(|_| Arc::default()).collect();
+        let ids: Vec<NodeId> = results
+            .iter()
+            .enumerate()
+            .map(|(n, out)| {
+                let out = out.clone();
+                network.start_thread(move |a, b| {
+                    let server = NodeId(1 + n as u64 % 2);
+                    let mut times = ping_from(&a, server, 30);
+                    times.extend(ping_from(&b, NodeId(1), 10));
+                    *out.lock().unwrap() = times;
+                })
+            })
+            .collect();
+        let main = network.endpoint(NodeId(50));
+        let mine = ping_from(&main, NodeId(2), 40);
+        run_until_finished(&network, &ids);
+        let stats = network.stats();
+        network.shutdown();
+        let threads = results.iter().map(|r| r.lock().unwrap().clone()).collect();
+        (threads, mine, stats)
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_run_with_hosted_threads() {
+        let first = interleaved_run(3);
+        assert!(first.0.iter().all(|times| times.len() == 40));
+        assert_eq!(first.1.len(), 40);
+        assert_eq!(first, interleaved_run(3));
+        assert_ne!(first, interleaved_run(4));
+        // The threads ran at the same time: each started before every other ended.
+        let ends: Vec<Time> = first.0.iter().map(|t| *t.last().unwrap()).collect();
+        let starts: Vec<Time> = first.0.iter().map(|t| t[0]).collect();
+        assert!(starts.iter().all(|s| ends.iter().all(|e| s < e)));
+    }
+
+    #[test]
+    fn a_thread_stopped_while_waiting_returns_at_once() {
+        let network = SimNetwork::new(SimConfig::default());
+        let waits = Arc::new(Mutex::new(0u32));
+        let out = waits.clone();
+        let id = network.start_thread(move |a, b| {
+            while !a.is_closed() {
+                assert_eq!(a.recv(Duration::from_secs(3600)), None);
+                *out.lock().unwrap() += 1;
+            }
+            // Closed endpoints answer at once and send nothing.
+            assert_eq!(b.recv(Duration::from_secs(3600)), None);
+            assert!(b.is_closed());
+            b.send(NodeId(1), vec![1]);
+        });
+        network.run_for(Duration::from_millis(5));
+        assert!(!network.thread_finished(id));
+        let before = network.now();
+        network.stop_thread(id);
+        assert!(network.thread_finished(id));
+        assert_eq!(network.now(), before, "a stop takes no simulated time");
+        assert_eq!(*waits.lock().unwrap(), 1);
+        assert_eq!(network.stats().sent, 0);
+        network.shutdown();
+    }
+
+    /// A stopped thread sees every endpoint closed, not only its own two: a wait on
+    /// another endpoint ends at once too, and sends from it are dropped. Others still
+    /// use that endpoint.
+    #[test]
+    fn a_thread_stopped_while_waiting_on_another_endpoint_returns_at_once() {
+        let network = SimNetwork::new(SimConfig::default());
+        let other = network.endpoint(NodeId(7));
+        let outside = network.endpoint(NodeId(7));
+        let seen = Arc::new(Mutex::new(None));
+        let out = seen.clone();
+        let id = network.start_thread(move |_, _| {
+            let got = other.recv(Duration::from_secs(3600));
+            let closed = other.is_closed();
+            other.send(NodeId(1), vec![1]);
+            *out.lock().unwrap() = Some((got.is_none(), closed));
+        });
+        network.run_for(Duration::from_millis(5));
+        let before = network.now();
+        network.stop_thread(id);
+        assert!(network.thread_finished(id));
+        assert_eq!(network.now(), before, "a stop takes no simulated time");
+        assert_eq!(*seen.lock().unwrap(), Some((true, true)));
+        assert_eq!(network.stats().sent, 0);
+        assert!(!outside.is_closed());
+        outside.send(NodeId(7), vec![2]);
+        assert_eq!(
+            outside.recv(Duration::from_secs(1)),
+            Some((NodeId(7), vec![2]))
+        );
+        network.shutdown();
+    }
+
+    /// A thread that stops itself is not left waiting for itself to finish: it sees
+    /// its endpoints closed, and finishes when its body returns. A `run_for` it calls
+    /// once stopped returns at once and does not move the clock.
+    #[test]
+    fn a_thread_can_stop_itself() {
+        let network = SimNetwork::new(SimConfig::default());
+        let inner = network.clone();
+        let closed = Arc::new(Mutex::new(false));
+        let out = closed.clone();
+        let id = network.start_thread(move |a, _| {
+            inner.stop_thread(a.id());
+            inner.run_for(Duration::from_secs(3600));
+            *out.lock().unwrap() = a.is_closed();
+        });
+        network.run_for(Duration::from_millis(10));
+        assert!(network.thread_finished(id));
+        assert!(*closed.lock().unwrap());
+        assert_eq!(network.now(), Time(10));
+        network.shutdown();
+    }
+
+    #[test]
+    #[should_panic(expected = "a bug in a hosted thread")]
+    fn a_panic_in_a_hosted_thread_fails_the_test() {
+        let network = SimNetwork::new(SimConfig::default());
+        network.start_thread(|a, _| {
+            a.recv(Duration::from_millis(3));
+            panic!("a bug in a hosted thread");
+        });
+        network.run_for(Duration::from_secs(1));
+    }
+
+    /// Starts a thread on its first tick that pings it, and stops the thread when the
+    /// tenth ping arrives. With `panic_after_stop`, its next tick panics.
+    struct Starter {
+        host: SimHost,
+        thread: Option<NodeId>,
+        pings: u64,
+        stopped: bool,
+        panic_after_stop: bool,
+    }
+
+    impl Starter {
+        fn new(network: &SimNetwork, panic_after_stop: bool) -> Self {
+            Self {
+                host: network.host(),
+                thread: None,
+                pings: 0,
+                stopped: false,
+                panic_after_stop,
+            }
+        }
+    }
+
+    impl Service for Starter {
+        fn handle(&mut self, envelope: crate::service::Envelope, _now: Time, out: &mut Outbox) {
+            if let Message::Ping { token } = envelope.message {
+                self.pings += 1;
+                out.reply(&envelope, Message::Pong { token });
+                if self.pings == 10
+                    && let Some(id) = self.thread
+                {
+                    self.host.stop(id);
+                    self.stopped = true;
+                }
+            }
+        }
+
+        fn tick(&mut self, _now: Time, _out: &mut Outbox) {
+            if self.stopped && self.panic_after_stop {
+                panic!("a bug in a service");
+            }
+            if self.thread.is_none() {
+                let body: ThreadBody = Box::new(|a, _| {
+                    let mut token = 0;
+                    while !a.is_closed() {
+                        let ping = Message::Ping { token };
+                        a.send(NodeId(1), encode_frame(token, a.id(), &ping));
+                        a.recv(Duration::from_millis(40));
+                        token += 1;
+                    }
+                });
+                self.thread = Some(self.host.start(body));
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_starts_and_stops_a_thread_without_waiting() {
+        let network = SimNetwork::new(SimConfig::default());
+        network.add_service(
+            NodeId(1),
+            Starter::new(&network, false),
+            Duration::from_millis(10),
+        );
+        network.run_for(Duration::from_secs(1));
+        let id = NodeId(FIRST_HOSTED_ADDRESS);
+        assert!(network.thread_finished(id));
+        // Ten pings and nine pongs: the tenth pong went to a closed endpoint.
+        assert_eq!(network.stats().sent, 20);
+        assert_eq!(network.stats().delivered, 19);
+        network.shutdown();
+    }
+
+    /// The service stops its thread, and panics on its next tick, which the stopped
+    /// thread runs as it hands the turn on. The panic fails the test instead of hanging
+    /// it. The run is on a thread of its own, so a hang fails the test too.
+    #[test]
+    fn a_service_panicking_while_a_finished_thread_steps_is_raised_on_the_tests_thread() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = panic::catch_unwind(|| {
+                let network = SimNetwork::new(SimConfig::default());
+                network.add_service(
+                    NodeId(1),
+                    Starter::new(&network, true),
+                    Duration::from_millis(10),
+                );
+                network.run_for(Duration::from_secs(1));
+            });
+            let message = result
+                .err()
+                .and_then(|payload| payload.downcast_ref::<&str>().map(|s| s.to_string()));
+            let _ = sender.send(message);
+        });
+        let message = receiver
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the run ends");
+        assert_eq!(message.as_deref(), Some("a bug in a service"));
     }
 }

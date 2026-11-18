@@ -1,7 +1,7 @@
 //! The model test: long runs of random calls against both the tree and a plain map
 //! of byte vectors, with the snapshot and block accounting checks.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use super::support::{
@@ -100,15 +100,60 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
     let mut model = Model::default();
     let mut flushed = Model::default();
     let mut snapshots: Vec<(Snapshot, Model)> = vec![(tree.snapshot(), Model::default())];
+    // Records edited since the last flush, and records cloned since then and not
+    // edited after, with the version they were cloned from.
+    let mut touched: BTreeSet<u128> = BTreeSet::new();
+    let mut cloned: BTreeMap<u128, Snapshot> = BTreeMap::new();
 
     for step in 0..run.steps {
         let context = run.context(step);
         let key = rng.below(run.keys as u64) as u128;
         let len = model.len(key);
-        let roll = rng.below(100);
+        let roll = rng.below(110);
         // Whether to make the store fail part way through this edit.
         let armed = run.failures && rng.below(6) == 0;
+        if !(76..100).contains(&roll) {
+            touched.insert(key);
+            cloned.remove(&key);
+        }
         let edited = match roll {
+            100..110 => {
+                let (from, source) = &snapshots[rng.below(snapshots.len() as u64) as usize];
+                let from = *from;
+                let bytes = source.get(key).to_vec();
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.clone_record(from, rk(key));
+                tree.store().heal();
+                match result {
+                    Ok(()) => {
+                        model.replace(key, 0, len, &bytes);
+                        cloned.insert(key, from);
+                    }
+                    // A clone in several runs may fail after some of them: back to
+                    // the last flush.
+                    Err(err) if armed && is_injected(&err) => {
+                        tree.discard();
+                        model = flushed.clone();
+                        touched.clear();
+                        cloned.clear();
+                    }
+                    Err(err) => panic!("clone: {err}: {context}"),
+                }
+                true
+            }
+            76..98 if rng.below(4) == 0 => {
+                // Two versions said to hold a record the same way hold the same bytes.
+                let (a, ma) = &snapshots[rng.below(snapshots.len() as u64) as usize];
+                let (b, mb) = &snapshots[rng.below(snapshots.len() as u64) as usize];
+                let same = tree.same_record_at(*a, *b, rk(key)).unwrap();
+                if same {
+                    assert_eq!(ma.get(key), mb.get(key), "same {key}: {context}");
+                }
+                assert!(tree.same_record_at(*a, *a, rk(key)).unwrap());
+                false
+            }
             0..30 => {
                 let offset = rng.upto(len);
                 let most = if rng.below(10) == 0 {
@@ -180,6 +225,8 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                 tree.discard();
                 model = flushed.clone();
                 assert!(!tree.has_pending());
+                touched.clear();
+                cloned.clear();
                 true
             }
         };
@@ -205,6 +252,7 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                     assert_matches(&tree, &model, run.keys, &context);
                 }
             }
+            let previous = tree.snapshot();
             let snapshot = tree
                 .flush()
                 .unwrap_or_else(|e| panic!("flush: {e}: {context}"));
@@ -214,6 +262,18 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
             assert_snapshot_matches(&tree, snapshot, &model, run.keys, &context);
             tree.verify()
                 .unwrap_or_else(|e| panic!("verify: {e}: {context}"));
+            // A record nobody touched keeps its leaves and holes, and a cloned record
+            // has its source's.
+            for key in (0..run.keys).filter(|k| !touched.contains(k)) {
+                let same = tree.same_record_at(previous, snapshot, rk(key)).unwrap();
+                assert!(same, "untouched {key} changed: {context}");
+            }
+            for (&key, &from) in &cloned {
+                let same = tree.same_record_at(from, snapshot, rk(key)).unwrap();
+                assert!(same, "cloned {key} differs from its source: {context}");
+            }
+            touched.clear();
+            cloned.clear();
             flushed = model.clone();
             snapshots.push((snapshot, model.clone()));
             if run.cold {

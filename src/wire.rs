@@ -18,9 +18,11 @@ use std::time::Duration;
 
 pub mod chunk;
 pub mod message;
+pub mod partition;
 pub mod runs;
 
 pub use message::{BlockState, Message, RejectReason};
+pub use partition::{CommitRejection, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps};
 pub use runs::Run;
 
 /// The frame format version.
@@ -285,6 +287,25 @@ impl Writer {
         }
     }
 
+    /// A tag byte, then the value if there is one.
+    pub fn option_u128(&mut self, v: Option<u128>) {
+        match v {
+            None => self.u8(0),
+            Some(v) => {
+                self.u8(1);
+                self.u128(v);
+            }
+        }
+    }
+
+    /// A name or a type: a `u8` length, then its UTF-8 bytes. It must be 1 to 255
+    /// bytes long.
+    pub fn name(&mut self, name: &str) {
+        debug_assert!((1..=partition::MAX_NAME).contains(&name.len()));
+        self.u8(name.len() as u8);
+        self.raw(name.as_bytes());
+    }
+
     /// A `u32` count, then each id.
     pub fn nodes(&mut self, nodes: &[NodeId]) {
         self.u32(nodes.len() as u32);
@@ -376,6 +397,23 @@ impl<'a> Reader<'a> {
             1 => Ok(Some(self.u64()?)),
             _ => Err(WireError::Invalid("an option tag is neither 0 nor 1")),
         }
+    }
+
+    pub fn option_u128(&mut self) -> Result<Option<u128>, WireError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u128()?)),
+            _ => Err(WireError::Invalid("an option tag is neither 0 nor 1")),
+        }
+    }
+
+    pub fn name(&mut self) -> Result<String, WireError> {
+        let n = usize::from(self.u8()?);
+        if n == 0 {
+            return Err(WireError::Invalid("an empty name"));
+        }
+        String::from_utf8(self.raw(n)?.to_vec())
+            .map_err(|_| WireError::Invalid("a name that is not UTF-8"))
     }
 
     pub fn nodes(&mut self) -> Result<Vec<NodeId>, WireError> {

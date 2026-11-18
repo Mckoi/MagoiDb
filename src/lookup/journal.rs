@@ -14,7 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::wire::{NodeId, Reader, WireError, Writer, crc32c};
+use crate::wire::{NodeId, PartitionMeta, Reader, WireError, Writer, crc32c};
 
 /// One change to the lookup service's durable state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,20 @@ pub(crate) enum Record {
         old: NodeId,
         new: NodeId,
     },
+    /// A partition was created on these partition servers.
+    PartitionCreated {
+        partition_id: u64,
+        meta: PartitionMeta,
+        members: Vec<NodeId>,
+    },
+    /// A partition's epoch started. No epoch is used twice.
+    EpochStarted { partition_id: u64, epoch: u64 },
+    /// The primary of a partition's epoch was chosen.
+    PrimaryAppointed {
+        partition_id: u64,
+        epoch: u64,
+        primary: NodeId,
+    },
 }
 
 const CLIENT_IDS_RESERVED: u8 = 1;
@@ -51,6 +65,9 @@ const SEALED: u8 = 4;
 const COPY_HELD: u8 = 5;
 const COPY_LOST: u8 = 6;
 const SERVER_REPLACED: u8 = 7;
+const PARTITION_CREATED: u8 = 8;
+const EPOCH_STARTED: u8 = 9;
+const PRIMARY_APPOINTED: u8 = 10;
 
 impl Record {
     fn encode(&self) -> Vec<u8> {
@@ -95,6 +112,34 @@ impl Record {
                 w.u64(old.0);
                 w.u64(new.0);
             }
+            Record::PartitionCreated {
+                partition_id,
+                meta,
+                members,
+            } => {
+                w.u8(PARTITION_CREATED);
+                w.u64(*partition_id);
+                meta.encode(&mut w);
+                w.nodes(members);
+            }
+            Record::EpochStarted {
+                partition_id,
+                epoch,
+            } => {
+                w.u8(EPOCH_STARTED);
+                w.u64(*partition_id);
+                w.u64(*epoch);
+            }
+            Record::PrimaryAppointed {
+                partition_id,
+                epoch,
+                primary,
+            } => {
+                w.u8(PRIMARY_APPOINTED);
+                w.u64(*partition_id);
+                w.u64(*epoch);
+                w.u64(primary.0);
+            }
         }
         w.into_bytes()
     }
@@ -125,6 +170,20 @@ impl Record {
                 block_id: r.u64()?,
                 old: NodeId(r.u64()?),
                 new: NodeId(r.u64()?),
+            },
+            PARTITION_CREATED => Record::PartitionCreated {
+                partition_id: r.u64()?,
+                meta: PartitionMeta::decode(&mut r)?,
+                members: r.nodes()?,
+            },
+            EPOCH_STARTED => Record::EpochStarted {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+            },
+            PRIMARY_APPOINTED => Record::PrimaryAppointed {
+                partition_id: r.u64()?,
+                epoch: r.u64()?,
+                primary: NodeId(r.u64()?),
             },
             other => return Err(WireError::UnknownKind(other)),
         };
@@ -248,6 +307,28 @@ mod tests {
                 block_id: 1,
                 old: NodeId(3),
                 new: NodeId(9),
+            },
+            Record::PartitionCreated {
+                partition_id: 1,
+                meta: PartitionMeta {
+                    name: "users-db".to_string(),
+                    kind: "records".to_string(),
+                    caps: crate::wire::TreeCaps {
+                        max_leaf_size: 8,
+                        max_branch_entries: 4,
+                        max_root_entries: 4,
+                    },
+                },
+                members: vec![NodeId(500), NodeId(501), NodeId(502)],
+            },
+            Record::EpochStarted {
+                partition_id: 1,
+                epoch: 1,
+            },
+            Record::PrimaryAppointed {
+                partition_id: 1,
+                epoch: 1,
+                primary: NodeId(501),
             },
         ]
     }

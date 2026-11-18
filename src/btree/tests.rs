@@ -1,6 +1,7 @@
 //! Tests for the B*-tree as a whole. Tests of the plain functions live beside them.
 
 mod failure;
+mod graft;
 mod memory;
 mod model;
 mod support;

@@ -11,7 +11,7 @@ use std::ops::Range;
 use crate::block_store::BlockStore;
 
 use super::access::Ctx;
-use super::node::{Branch, Child, Entry, Leaf, merge_holes};
+use super::node::{Branch, Child, Entry, Graft, Leaf, merge_holes};
 use super::{BTreeConfig, BTreeError};
 
 /// What a splice puts in place of the bytes it removes.
@@ -19,6 +19,10 @@ pub(crate) enum Insert<'a> {
     Nothing,
     Bytes(&'a [u8]),
     Hole(u64),
+    /// Leaves and holes of another version, taken as they are: no leaf is read or
+    /// written. Only inserted where the record has no entry the position falls
+    /// inside, so they always go beside the entries there.
+    Entries(&'a [Graft]),
 }
 
 pub(crate) struct Splice<'a> {
@@ -157,7 +161,7 @@ fn insert_changes_leaf(
     end: u64,
     sp: &Splice<'_>,
 ) -> bool {
-    if entry.key != sp.key || entry.is_hole() {
+    if entry.key != sp.key || entry.is_hole() || matches!(sp.ins, Insert::Entries(_)) {
         return false;
     }
     let inside = start < sp.pos && sp.pos < end;
@@ -287,6 +291,12 @@ fn insert_bottom(
     let entry = &mut node.entries[i];
     let size = entry.size;
     let inside = offset > 0 && offset < size;
+    if let Insert::Entries(grafts) = sp.ins {
+        debug_assert!(entry.key != key || !inside, "a graft inside an entry");
+        node.entries
+            .splice(beside, grafts.iter().map(|g| g.entry(key)));
+        return;
+    }
     let (range, new) = if entry.key != key {
         // The record has nothing here yet: the content stands alone.
         (beside, new_content(config, clock, key, &sp.ins))
@@ -353,6 +363,7 @@ fn new_content(config: &BTreeConfig, clock: u64, key: u128, ins: &Insert<'_>) ->
         Insert::Nothing => Vec::new(),
         Insert::Bytes(bytes) => leaf_entries(config.max_leaf_size, clock, key, bytes.to_vec()),
         Insert::Hole(n) => vec![Entry::hole(*n, key)],
+        Insert::Entries(grafts) => grafts.iter().map(|g| g.entry(key)).collect(),
     }
 }
 

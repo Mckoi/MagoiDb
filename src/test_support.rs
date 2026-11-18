@@ -8,6 +8,9 @@ use std::time::Duration;
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
+use crate::partition::{
+    PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
+};
 use crate::transport::Endpoint;
 use crate::transport::sim::{SimConfig, SimEndpoint, SimNetwork};
 use crate::wire::chunk::{self, Codec};
@@ -128,14 +131,49 @@ pub(crate) fn sim_client_config() -> ClientConfig {
     }
 }
 
+/// A partition server config for simulated networks: tiny `Append` batches, bases
+/// that age in five seconds, and a worker block client as quick as a test client.
+pub(crate) fn sim_partition_config() -> PartitionServerConfig {
+    PartitionServerConfig {
+        heartbeat_interval: Duration::from_millis(100),
+        retry_interval: Duration::from_millis(100),
+        sync_log: false,
+        max_base_age: Duration::from_secs(5),
+        max_queue: 64,
+        evaluate_timeout: Duration::from_secs(2),
+        append_batch: 2,
+        worker_memory_budget: 1 << 20,
+        worker_cache_budget: 64 << 10,
+        worker_request_timeout: Duration::from_millis(50),
+    }
+}
+
+/// A partition client config for simulated networks.
+pub(crate) fn sim_partition_client_config() -> PartitionClientConfig {
+    PartitionClientConfig {
+        request_timeout: Duration::from_millis(200),
+        commit_timeout: Duration::from_secs(10),
+    }
+}
+
+/// The address of partition server `i`.
+pub(crate) fn partition_server_id(i: usize) -> NodeId {
+    NodeId(500 + i as u64)
+}
+
 /// A lookup service and block servers on a [`SimNetwork`], each with a directory
 /// under one temporary directory.
 pub(crate) struct SimCluster {
     pub(crate) network: SimNetwork,
     /// The block servers' addresses: server `i` is `NodeId(i + 1)`.
     pub(crate) servers: Vec<NodeId>,
+    /// The partition servers' addresses: server `i` is `NodeId(500 + i)`.
+    pub(crate) partition_servers: Vec<NodeId>,
     server_config: BlockServerConfig,
     lookup_config: LookupConfig,
+    pub(crate) partition_config: PartitionServerConfig,
+    /// The merge functions every partition server starts with.
+    pub(crate) registry: Registry<ClusterBlockStore<SimEndpoint>>,
     next_node: u64,
     // Last, so it is removed after the services above have closed their files.
     dir: TempDir,
@@ -154,8 +192,11 @@ impl SimCluster {
         let cluster = Self {
             network: SimNetwork::new(sim),
             servers: (1..=servers as u64).map(NodeId).collect(),
+            partition_servers: Vec::new(),
             server_config,
             lookup_config,
+            partition_config: sim_partition_config(),
+            registry: Registry::new(),
             next_node: 1000,
             dir: TempDir::new(name),
         };
@@ -198,6 +239,50 @@ impl SimCluster {
         self.network.stop(NodeId::LOOKUP);
     }
 
+    /// Starts `n` partition servers, and runs the network for a second of simulated
+    /// time so that each has registered.
+    pub(crate) fn add_partition_servers(&mut self, n: usize) {
+        for _ in 0..n {
+            let i = self.partition_servers.len();
+            self.partition_servers.push(partition_server_id(i));
+            self.start_partition_server(i);
+        }
+        self.network.run_for(Duration::from_secs(1));
+    }
+
+    pub(crate) fn partition_server_dir(&self, i: usize) -> PathBuf {
+        self.dir.path().join(format!("partition-{i}"))
+    }
+
+    /// Starts partition server `i` from its directory.
+    pub(crate) fn start_partition_server(&self, i: usize) {
+        let id = self.partition_servers[i];
+        let server = PartitionServer::open(
+            self.partition_server_dir(i),
+            self.partition_config.clone(),
+            id,
+            NodeId::LOOKUP,
+            self.network.host(),
+            self.registry.clone(),
+        )
+        .expect("open a partition server");
+        self.network.add_service(id, server, TICK);
+    }
+
+    /// Stops partition server `i`, and with it its workers.
+    pub(crate) fn stop_partition_server(&self, i: usize) {
+        self.network.stop(self.partition_servers[i]);
+    }
+
+    /// A new partition client.
+    pub(crate) fn partition_client(&mut self) -> PartitionClient<SimEndpoint> {
+        PartitionClient::new(
+            self.endpoint(),
+            NodeId::LOOKUP,
+            sim_partition_client_config(),
+        )
+    }
+
     /// An endpoint at a new address.
     pub(crate) fn endpoint(&mut self) -> SimEndpoint {
         self.next_node += 1;
@@ -217,6 +302,10 @@ impl Drop for SimCluster {
         for i in 0..self.servers.len() {
             self.stop_server(i);
         }
+        for i in 0..self.partition_servers.len() {
+            self.stop_partition_server(i);
+        }
+        self.network.shutdown();
     }
 }
 

@@ -4,11 +4,14 @@ pub mod block_server;
 pub mod block_store;
 pub mod btree;
 pub mod lookup;
+pub mod partition;
 pub mod service;
 pub mod transport;
 pub mod wire;
 
 #[cfg(test)]
 mod cluster_tests;
+#[cfg(test)]
+mod partition_tests;
 #[cfg(test)]
 mod test_support;

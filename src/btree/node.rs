@@ -30,6 +30,25 @@ pub(crate) struct Entry {
     pub(crate) key: u128,
 }
 
+/// A bottom-level entry of one version, taken as it is into another: a leaf by its
+/// block, or a hole. Its record key is the record it is grafted into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Graft {
+    /// The leaf's block, or `None` for a hole.
+    pub(crate) block: Option<BlockKey>,
+    pub(crate) size: u64,
+}
+
+impl Graft {
+    /// The entry for this graft in record `key`.
+    pub(crate) fn entry(self, key: u128) -> Entry {
+        match self.block {
+            Some(block) => Entry::stored(block, self.size, key),
+            None => Entry::hole(self.size, key),
+        }
+    }
+}
+
 /// The child an entry refers to.
 #[derive(Debug)]
 pub(crate) enum Child {

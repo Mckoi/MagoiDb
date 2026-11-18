@@ -1,0 +1,432 @@
+//! The model test with faults: several clients commit to one `records` partition,
+//! some on hosted threads so that their transactions truly interleave, while the
+//! network drops, delays, duplicates and reorders frames, and partition servers,
+//! block servers and the lookup service stop and restart. A client resumes a commit
+//! that ended in doubt, but not always before its next one, so that an earlier commit
+//! is resumed after a later one. After every round the log and the head are checked
+//! against what the clients were told.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::partition::{PartitionError, read_log};
+use crate::test_support::{Rng, partition_server_id};
+use crate::wire::LogEntry;
+
+/// Records are keyed `0..KEYS`, so commits often touch the same ones.
+const KEYS: u128 = 6;
+
+/// What one commit changed: each record's new bytes, empty for a removed record.
+type Changes = BTreeMap<u128, Vec<u8>>;
+
+/// Everything the clients proposed and were told.
+#[derive(Debug, Default)]
+struct History {
+    /// Every commit sent, by commit id.
+    changes: BTreeMap<u64, Changes>,
+    /// Commits answered `Committed`, with their index.
+    committed: Vec<(u64, u64)>,
+    rejected: BTreeSet<u64>,
+    in_doubt: BTreeSet<u64>,
+    /// How many transactions ended each way: committed, rejected, in doubt, not sent;
+    /// of the committed, how many were merged; and of the rejected, how many were
+    /// superseded.
+    counts: [u64; 6],
+}
+
+/// A client's partition client and tree.
+struct Client {
+    partitions: PartitionClient<SimEndpoint>,
+    tree: BTree<ClusterBlockStore<SimEndpoint>>,
+    rng: Rng,
+    /// Commits that ended in doubt, to resume.
+    pending: Vec<crate::partition::PendingCommit>,
+}
+
+impl Client {
+    fn new(partition: SimEndpoint, blocks: SimEndpoint, seed: u64) -> Self {
+        // A short commit timeout, so that commits end in doubt during failovers.
+        let config = crate::partition::PartitionClientConfig {
+            commit_timeout: Duration::from_millis(800),
+            ..sim_partition_client_config()
+        };
+        let mut partitions = PartitionClient::new(partition, NodeId::LOOKUP, config);
+        let caps = loop {
+            match partitions.open("db") {
+                Ok(info) => break info.caps,
+                Err(PartitionError::Unavailable) => {}
+                Err(err) => panic!("open: {err}"),
+            }
+        };
+        let store = ClusterBlockStore::new(blocks, NodeId::LOOKUP, sim_client_config());
+        let tree = BTree::open(store, None, tree_config(caps)).unwrap();
+        Self {
+            partitions,
+            tree,
+            rng: Rng::new(seed),
+            pending: Vec::new(),
+        }
+    }
+
+    /// One transaction: resume a commit in doubt, or read the head, change one or two
+    /// records, flush and commit. A new commit may go ahead of commits in doubt, up to
+    /// two of them, and which one is resumed is chosen at random. Does nothing if a
+    /// step fails before the commit is sent.
+    fn transaction(&mut self, history: &Mutex<History>) {
+        if !self.pending.is_empty() && (self.pending.len() >= 2 || self.rng.one_in(2)) {
+            let i = self.rng.below(self.pending.len() as u64) as usize;
+            let pending = self.pending.remove(i);
+            let id = pending.commit_id();
+            let root = pending.root();
+            let result = self.partitions.resume(pending);
+            self.settle(id, root, result, history);
+            return;
+        }
+        let Ok(head) = self.partitions.head("db") else {
+            return;
+        };
+        self.tree.reopen(head.root);
+        let mut changes = Changes::new();
+        for _ in 0..1 + self.rng.below(2) {
+            let key = self.rng.below(KEYS as u64) as u128;
+            let bytes = if self.rng.one_in(8) {
+                Vec::new()
+            } else {
+                let n = 1 + self.rng.below(40) as usize;
+                self.rng.bytes(n)
+            };
+            changes.insert(key, bytes);
+        }
+        let applied = changes.iter().all(|(&key, bytes)| {
+            let len = self.tree.record_len(rk(key));
+            len.and_then(|len| self.tree.replace(rk(key), 0, len, bytes))
+                .is_ok()
+        });
+        let keys: Vec<RecordKey> = changes.keys().map(|&k| rk(k)).collect();
+        let flushed = applied
+            && merge::write_write_set(&mut self.tree, &keys).is_ok()
+            && self.tree.flush().is_ok();
+        if !flushed {
+            self.tree.discard();
+            history.lock().unwrap().counts[3] += 1;
+            return;
+        }
+        let root = self.tree.root();
+        let Ok(id) = self.partitions.next_commit_id() else {
+            history.lock().unwrap().counts[3] += 1;
+            return;
+        };
+        history.lock().unwrap().changes.insert(id, changes);
+        let result = self.partitions.commit("db", head, root);
+        self.settle(id, root, result, history);
+    }
+
+    fn settle(
+        &mut self,
+        id: u64,
+        proposed: Option<BlockKey>,
+        result: Result<Head, CommitError>,
+        history: &Mutex<History>,
+    ) {
+        let mut h = history.lock().unwrap();
+        match result {
+            Ok(head) => {
+                h.committed.push((id, head.index));
+                h.in_doubt.remove(&id);
+                h.counts[0] += 1;
+                h.counts[4] += u64::from(head.root != proposed);
+            }
+            Err(CommitError::Rejected { reason, .. }) => {
+                h.rejected.insert(id);
+                h.in_doubt.remove(&id);
+                h.counts[1] += 1;
+                h.counts[5] += u64::from(reason == CommitRejection::Superseded);
+            }
+            Err(CommitError::InDoubt(pending)) => {
+                h.in_doubt.insert(id);
+                h.counts[2] += 1;
+                self.pending.push(pending);
+            }
+            Err(CommitError::Partition(err)) => panic!("commit {id:x}: {err}"),
+        }
+    }
+}
+
+/// Reads every record of the version `root` as a map, missing records left out.
+fn contents(tree: &BTree<ClusterBlockStore<SimEndpoint>>, root: Option<u128>) -> Changes {
+    let at = Snapshot::at(root.map(BlockKey::from_u128));
+    let mut out = Changes::new();
+    for key in 0..KEYS {
+        let len = tree.record_len_at(at, rk(key)).unwrap();
+        if len > 0 {
+            out.insert(key, tree.read_at(at, rk(key), 0, len).unwrap());
+        }
+    }
+    out
+}
+
+/// Checks the log of the current primary and its head against the history.
+/// `checked` is how many entries earlier rounds checked in full.
+fn check(
+    c: &mut SimCluster,
+    reader: &mut Client,
+    history: &Mutex<History>,
+    checked: &mut u64,
+    context: &str,
+) {
+    let head = loop {
+        match reader.partitions.head("db") {
+            Ok(head) => break head,
+            Err(PartitionError::Unavailable) => {}
+            Err(err) => panic!("head: {err}: {context}"),
+        }
+    };
+    let probe = c.endpoint();
+    let (pid, _, primary) = locate(&probe, "db");
+    let i = (0..3).find(|&i| partition_server_id(i) == primary).unwrap();
+    let path = c.partition_server_dir(i).join(format!("{pid:016x}.log"));
+    let (_, log) = read_log(&path).unwrap();
+    assert!(log.len() as u64 >= head.index, "{context}");
+    let committed: &[LogEntry] = &log[..head.index as usize];
+    let h = history.lock().unwrap();
+
+    // Every commit answered `Committed` is in the log exactly once, where it was
+    // said to be: none is lost by a change of primary.
+    let mut seen = BTreeSet::new();
+    // The last seq of each client in the log so far.
+    let mut last_seq: BTreeMap<u64, u64> = BTreeMap::new();
+    for entry in committed.iter().filter(|e| !e.is_no_op()) {
+        assert!(
+            seen.insert(entry.commit_id),
+            "{:x} twice: {context}",
+            entry.commit_id
+        );
+        assert!(h.changes.contains_key(&entry.commit_id), "{context}");
+        // Nothing from a rejected commit is in the head.
+        assert!(!h.rejected.contains(&entry.commit_id), "{context}");
+        // A client's commits are added in the order it made them: an earlier one
+        // resumed after a later one is superseded, not added after it.
+        let (client, seq) = (entry.commit_id >> 32, entry.commit_id & 0xffff_ffff);
+        let last = last_seq.insert(client, seq);
+        assert!(
+            last.is_none_or(|last| last < seq),
+            "{:x} after seq {last:?}: {context}",
+            entry.commit_id
+        );
+    }
+    for &(id, index) in &h.committed {
+        assert!(index <= head.index, "{context}");
+        assert_eq!(committed[index as usize - 1].commit_id, id, "{context}");
+    }
+    assert_eq!(
+        head.root.map(BlockKey::as_u128),
+        committed.last().and_then(|e| e.root)
+    );
+
+    // Each entry's tree is the one before with its commit's changes, and its write
+    // set names exactly those records. So the head is the model with the log's
+    // commits applied in order, and a commit in doubt is wholly in or wholly out.
+    let mut model = Changes::new();
+    for entry in &committed[..*checked as usize] {
+        if !entry.is_no_op() {
+            apply(&mut model, &h.changes[&entry.commit_id]);
+        }
+    }
+    let changes = h.changes.clone();
+    drop(h);
+    for entry in &committed[*checked as usize..] {
+        if entry.is_no_op() {
+            continue;
+        }
+        let declared = &changes[&entry.commit_id];
+        apply(&mut model, declared);
+        let ctx = format!("entry {}: {context}", entry.index);
+        assert_eq!(contents(&reader.tree, entry.root), model, "{ctx}");
+        let at = Snapshot::at(entry.root.map(BlockKey::from_u128));
+        let len = reader.tree.record_len_at(at, merge::WRITE_SET).unwrap();
+        let bytes = reader.tree.read_at(at, merge::WRITE_SET, 0, len).unwrap();
+        let keys: Vec<RecordKey> = declared.keys().map(|&k| rk(k)).collect();
+        assert_eq!(bytes, merge::encode_write_set(&keys), "{ctx}");
+    }
+    assert_eq!(
+        contents(&reader.tree, head.root.map(BlockKey::as_u128)),
+        model,
+        "head: {context}"
+    );
+    *checked = head.index;
+}
+
+fn apply(model: &mut Changes, changes: &Changes) {
+    for (&key, bytes) in changes {
+        if bytes.is_empty() {
+            model.remove(&key);
+        } else {
+            model.insert(key, bytes.clone());
+        }
+    }
+}
+
+/// A client on a hosted thread. Each `Ping` from the test starts a round of
+/// `per_round` transactions, and a `Pong` with the same token says it is done.
+fn hosted_client(
+    a: SimEndpoint,
+    b: SimEndpoint,
+    seed: u64,
+    per_round: usize,
+    history: Arc<Mutex<History>>,
+) {
+    let control = a.clone();
+    let mut client = Client::new(a, b, seed);
+    let mut done = None;
+    loop {
+        let Some((sender, frame)) = control.recv(Duration::from_secs(3600)) else {
+            if control.is_closed() {
+                return;
+            }
+            continue;
+        };
+        let Ok(frame) = decode_frame(&frame) else {
+            continue;
+        };
+        let Message::Ping { token } = frame.message else {
+            continue;
+        };
+        if done != Some(token) {
+            for _ in 0..per_round {
+                client.transaction(&history);
+            }
+            done = Some(token);
+        }
+        let pong = Message::Pong { token };
+        control.send(sender, encode_frame(frame.request_id, control.id(), &pong));
+    }
+}
+
+#[test]
+fn the_model_with_faults() {
+    let mut totals = [0u64; 6];
+    for seed in 0..3u64 {
+        let mut c = cluster_setup(
+            &format!("partition_model_{seed}"),
+            SimConfig::faulty(seed),
+            3,
+            |c| c.servers.push(NodeId(4)),
+        );
+        c.start_server(3);
+        c.network.run_for(Duration::from_secs(1));
+        create(&mut c, "db", merge::RECORDS);
+
+        let history = Arc::new(Mutex::new(History::default()));
+        let hosted: Vec<NodeId> = (0..2)
+            .map(|n| {
+                let history = history.clone();
+                c.network.start_thread(move |a, b| {
+                    hosted_client(a, b, seed * 10 + n, 3, history);
+                })
+            })
+            .collect();
+        let (partition, blocks) = (c.endpoint(), c.endpoint());
+        let mut main = Client::new(partition, blocks, seed * 10 + 9);
+        let (partition, blocks) = (c.endpoint(), c.endpoint());
+        let mut reader = Client::new(partition, blocks, 0);
+        let control = c.endpoint();
+        let mut rng = Rng::new(seed ^ 0xfa);
+        let mut partition_down: Option<usize> = None;
+        let mut block_down: Option<usize> = None;
+        let mut checked = 0;
+        let mut faults = 0;
+
+        for round in 0..12u64 {
+            let context = format!("seed {seed} round {round}");
+            // Faults: one partition server and one block server at most, and now and
+            // then the lookup service.
+            if let Some(i) = partition_down
+                && rng.one_in(2)
+            {
+                c.start_partition_server(i);
+                partition_down = None;
+            }
+            match block_down {
+                Some(i) if rng.one_in(2) => {
+                    c.start_server(i);
+                    block_down = None;
+                }
+                None if rng.one_in(4) => {
+                    let i = rng.below(4) as usize;
+                    c.stop_server(i);
+                    block_down = Some(i);
+                    faults += 1;
+                }
+                _ => {}
+            }
+            let restart_lookup = rng.one_in(5);
+            if restart_lookup {
+                c.stop_lookup();
+                faults += 1;
+            }
+
+            // A round: every hosted client and this thread commit at once.
+            let mut waiting: BTreeSet<NodeId> = hosted.iter().copied().collect();
+            let ping = Message::Ping { token: round };
+            for &id in &waiting {
+                control.send(id, encode_frame(round, control.id(), &ping));
+            }
+            if restart_lookup {
+                c.network.run_for(Duration::from_millis(rng.below(400)));
+                c.start_lookup();
+            }
+            // A partition server stops in the middle of the round, often the primary,
+            // so that commits are under way.
+            if partition_down.is_none() && rng.one_in(3) {
+                c.network.run_for(Duration::from_millis(rng.below(200)));
+                let i = if rng.one_in(2) {
+                    let (_, _, primary) = locate(&control, "db");
+                    (0..3).find(|&i| partition_server_id(i) == primary).unwrap()
+                } else {
+                    rng.below(3) as usize
+                };
+                c.stop_partition_server(i);
+                partition_down = Some(i);
+                faults += 1;
+            }
+            for _ in 0..2 {
+                main.transaction(&history);
+            }
+            while !waiting.is_empty() {
+                match control.recv(Duration::from_secs(2)) {
+                    Some((from, frame)) => {
+                        let frame = decode_frame(&frame).unwrap();
+                        if frame.message == (Message::Pong { token: round }) {
+                            waiting.remove(&from);
+                        }
+                    }
+                    None => {
+                        for &id in &waiting {
+                            control.send(id, encode_frame(round, control.id(), &ping));
+                        }
+                    }
+                }
+            }
+            check(&mut c, &mut reader, &history, &mut checked, &context);
+        }
+
+        let h = history.lock().unwrap();
+        for (total, n) in totals.iter_mut().zip(h.counts) {
+            *total += n;
+        }
+        assert!(h.counts[0] > 20, "seed {seed}: {:?}", h.counts);
+        assert!(faults > 0, "seed {seed}");
+        eprintln!(
+            "seed {seed}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded: {:?}; {} entries; {:?}",
+            h.counts,
+            checked,
+            c.network.stats()
+        );
+    }
+    // Merges, conflicts, commits in doubt and superseded commits all happened.
+    assert!(
+        totals[1] > 0 && totals[2] > 0 && totals[4] > 0 && totals[5] > 0,
+        "{totals:?}"
+    );
+}

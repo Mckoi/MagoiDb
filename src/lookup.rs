@@ -7,7 +7,8 @@
 //! state is appended to a journal first and replayed when the service starts.
 //!
 //! It also coordinates every seal (see [`seal`]) and repairs sealed blocks whose
-//! servers are lost. Block servers register when they start and then send heartbeats.
+//! servers are lost. And it keeps the table of partitions (see [`partitions`]):
+//! it creates them on partition servers, and names each one's primary. Block servers register when they start and then send heartbeats.
 //! A server not heard from for `heartbeat_timeout` is lost: it gets no new blocks, its
 //! open blocks are sealed, and its place in each sealed block's set is taken by
 //! another server.
@@ -21,9 +22,12 @@ use crate::service::{Envelope, Outbox, Service};
 use crate::wire::{BlockState, Message, NodeId, Time};
 
 mod journal;
+mod partitions;
 mod seal;
 
 use journal::{Journal, Record};
+pub(crate) use partitions::majority;
+use partitions::{Partitions, Promised};
 use seal::Seal;
 
 /// Settings of the lookup service.
@@ -43,11 +47,14 @@ pub struct LookupConfig {
     /// Whether each journal record is synced to disk before the change it records
     /// takes effect.
     pub sync_journal: bool,
+    /// How many partition servers hold each partition.
+    pub partition_replication: usize,
 }
 
 impl Default for LookupConfig {
     /// Three copies of each block, a pool of two, a 10-second heartbeat timeout, a
-    /// 30-second seal timeout, a retry a second and a synced journal.
+    /// 30-second seal timeout, a retry a second, a synced journal and three members
+    /// for each partition.
     fn default() -> Self {
         Self {
             replication: 3,
@@ -56,6 +63,7 @@ impl Default for LookupConfig {
             seal_timeout: Duration::from_secs(30),
             retry_interval: Duration::from_secs(1),
             sync_journal: true,
+            partition_replication: 3,
         }
     }
 }
@@ -68,6 +76,9 @@ impl LookupConfig {
         }
         if self.open_pool_size == 0 {
             return Err("open_pool_size must be at least 1");
+        }
+        if self.partition_replication == 0 {
+            return Err("partition_replication must be at least 1");
         }
         Ok(())
     }
@@ -135,6 +146,8 @@ pub struct LookupService {
     /// The stamp of the last `Drop` sent to each server, by block. A reply about the
     /// block to a request stamped before it describes a copy since dropped.
     dropped_stamp: BTreeMap<(u64, NodeId), u64>,
+    /// The partitions and the partition servers.
+    partitions: Partitions,
 }
 
 impl LookupService {
@@ -170,6 +183,7 @@ impl LookupService {
             start_stamp: 0,
             registered_stamp: BTreeMap::new(),
             dropped_stamp: BTreeMap::new(),
+            partitions: Partitions::new(),
         };
         for record in records {
             service.replay(record);
@@ -193,6 +207,9 @@ impl LookupService {
 
     fn replay(&mut self, record: Record) {
         match record {
+            Record::PartitionCreated { .. }
+            | Record::EpochStarted { .. }
+            | Record::PrimaryAppointed { .. } => self.partitions.replay(&record),
             Record::ClientIdsReserved { upto } => {
                 self.client_ids_reserved = self.client_ids_reserved.max(upto);
                 self.next_client_id = self.client_ids_reserved;
@@ -330,6 +347,12 @@ impl LookupService {
     /// A block's state, for tests and tools.
     pub fn block_state(&self, block_id: u64) -> Option<BlockState> {
         self.blocks.get(&block_id).map(|b| b.state)
+    }
+
+    /// A partition's id, latest epoch, primary in that epoch and members, for tests
+    /// and tools.
+    pub fn partition(&self, name: &str) -> Option<(u64, u64, Option<NodeId>, Vec<NodeId>)> {
+        self.partitions.describe(name)
     }
 
     /// Issues a client id, or `None` if the journal could not record it.
@@ -524,6 +547,13 @@ impl Service for LookupService {
             }
             // A server seen as lost registers again, so that what it holds is
             // compared with the journal: it may have been replaced meanwhile.
+            Message::Heartbeat if self.partitions.knows(from) => {
+                if self.partitions.heartbeat(from, now) {
+                    None
+                } else {
+                    Some(Message::Reregister)
+                }
+            }
             Message::Heartbeat => match self.servers.get_mut(&from) {
                 Some(last) if !self.lost.contains(&from) => {
                     *last = now;
@@ -531,6 +561,40 @@ impl Service for LookupService {
                 }
                 _ => Some(Message::Reregister),
             },
+            Message::CreatePartition { name, kind, caps } => {
+                self.create_partition(name, kind, *caps, now, out)
+            }
+            Message::LocatePartition { name } => Some(self.locate_partition(name)),
+            Message::RegisterPartitionServer { partitions } => {
+                let reply_to = (from, envelope.request_id);
+                self.register_partition_server(from, partitions, now, out, reply_to);
+                None
+            }
+            Message::Promised {
+                partition_id,
+                epoch,
+                promise,
+                fresh,
+                last_epoch,
+                length,
+            } => {
+                let reply = Promised {
+                    stamp: envelope.request_id,
+                    epoch: *epoch,
+                    promise: *promise,
+                    fresh: *fresh,
+                    last: (*last_epoch, *length),
+                };
+                self.on_promised(from, *partition_id, reply, now, out);
+                None
+            }
+            Message::Appointed {
+                partition_id,
+                epoch,
+            } => {
+                self.on_appointed(from, *partition_id, *epoch);
+                None
+            }
             Message::Ping { token } => Some(Message::Pong { token: *token }),
             Message::RequestSeal { block_id } => {
                 if self.pool.contains(block_id) {
@@ -595,6 +659,7 @@ impl Service for LookupService {
         self.note_start(now);
         self.check_lost(now, out);
         self.drive_seals(now, out);
+        self.drive_partitions(now, out);
         if self
             .last_repair
             .is_none_or(|t| now >= t.after(self.config.retry_interval))

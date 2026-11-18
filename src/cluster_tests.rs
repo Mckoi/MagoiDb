@@ -634,6 +634,43 @@ fn the_model_with_faults() {
     eprintln!("{rounds_with_two_down} rounds with two servers down");
 }
 
+/// A run recorded before the simulator could host threads. With no hosted thread it
+/// must run exactly as it did, frame for frame.
+#[test]
+fn a_cluster_run_matches_the_recorded_baseline() {
+    let mut c = SimCluster::new(
+        "baseline",
+        SimConfig::faulty(5),
+        4,
+        aging(),
+        sim_lookup_config(),
+    );
+    let mut store = c.client(ClientConfig {
+        cache_budget: 0,
+        ..sim_client_config()
+    });
+    let written = write_some(&mut store, 40, 80, 5);
+    for (key, bytes) in &written {
+        assert_eq!(store.read(*key).as_ref(), Ok(bytes));
+    }
+    c.stop_server(1);
+    c.network.run_for(Duration::from_secs(3));
+    for (key, bytes) in &written {
+        assert_eq!(store.read(*key).as_ref(), Ok(bytes));
+    }
+    let s = c.network.stats();
+    assert_eq!(
+        (
+            c.network.now().0,
+            s.sent,
+            s.dropped,
+            s.duplicated,
+            s.delivered
+        ),
+        (5564, 819, 19, 23, 773)
+    );
+}
+
 /// Every key reads back from every running server in its block's current set.
 fn check_everywhere(
     c: &SimCluster,
