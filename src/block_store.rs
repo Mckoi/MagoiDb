@@ -8,8 +8,9 @@
 //! There is deliberately no update operation. To change data, a higher layer writes a
 //! new block containing the change, then changes its references to point at the new key.
 //!
-//! [`MemoryBlockStore`] keeps blocks in main memory. Other backends, such as one that
-//! stores blocks on disk, can implement the same trait.
+//! [`MemoryBlockStore`] keeps blocks in main memory. [`ClusterBlockStore`] stores each
+//! block as an *allocation* replicated on several block servers (see
+//! [`block_server`](crate::block_server) and [`lookup`](crate::lookup)).
 //!
 //! # Example
 //!
@@ -26,8 +27,10 @@
 
 use std::fmt;
 
+mod cluster;
 mod memory;
 
+pub use cluster::{ClientConfig, ClientStats, ClusterBlockStore};
 pub use memory::MemoryBlockStore;
 
 /// Identifies one block in a [`BlockStore`].
@@ -62,12 +65,25 @@ impl fmt::Display for BlockKey {
 pub enum BlockStoreError {
     /// No block exists for this key: the store never issued it, or the block has been freed.
     NotFound(BlockKey),
+    /// The store could not be reached: no reply came in time, or too few servers are
+    /// running.
+    Unavailable,
+    /// The block's bytes do not match their checksum.
+    Corrupt(BlockKey),
+    /// The block is larger than the store accepts.
+    TooLarge,
+    /// The store does not support this operation.
+    Unsupported,
 }
 
 impl fmt::Display for BlockStoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BlockStoreError::NotFound(key) => write!(f, "no block with key {key}"),
+            BlockStoreError::Unavailable => write!(f, "the block store is unavailable"),
+            BlockStoreError::Corrupt(key) => write!(f, "block {key} is corrupt"),
+            BlockStoreError::TooLarge => write!(f, "the block is too large"),
+            BlockStoreError::Unsupported => write!(f, "the block store does not support this"),
         }
     }
 }

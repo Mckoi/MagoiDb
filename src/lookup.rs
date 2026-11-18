@@ -1,0 +1,609 @@
+//! The block lookup service: the one place that knows which block servers hold which
+//! block.
+//!
+//! It issues `client_id`s and `block_id`s, places each new block on a set of servers,
+//! answers where a block is, and keeps a small *open pool* of blocks that it hands out
+//! in turn, so that many clients write to the same few blocks. Every change to that
+//! state is appended to a journal first and replayed when the service starts.
+//!
+//! It also coordinates every seal (see [`seal`]) and repairs sealed blocks whose
+//! servers are lost. Block servers register when they start and then send heartbeats.
+//! A server not heard from for `heartbeat_timeout` is lost: it gets no new blocks, its
+//! open blocks are sealed, and its place in each sealed block's set is taken by
+//! another server.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::service::{Envelope, Outbox, Service};
+use crate::wire::{BlockState, Message, NodeId, Time};
+
+mod journal;
+mod seal;
+
+use journal::{Journal, Record};
+use seal::Seal;
+
+/// Settings of the lookup service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupConfig {
+    /// How many servers hold each block.
+    pub replication: usize,
+    /// How many open blocks are handed out in turn.
+    pub open_pool_size: usize,
+    /// A server not heard from for this long is treated as lost.
+    pub heartbeat_timeout: Duration,
+    /// How long a seal waits for servers that have not answered, and for a builder.
+    pub seal_timeout: Duration,
+    /// How long the service waits for a server's reply during a seal or a repair
+    /// before sending its request again.
+    pub retry_interval: Duration,
+    /// Whether each journal record is synced to disk before the change it records
+    /// takes effect.
+    pub sync_journal: bool,
+}
+
+impl Default for LookupConfig {
+    /// Three copies of each block, a pool of two, a 10-second heartbeat timeout, a
+    /// 30-second seal timeout, a retry a second and a synced journal.
+    fn default() -> Self {
+        Self {
+            replication: 3,
+            open_pool_size: 2,
+            heartbeat_timeout: Duration::from_secs(10),
+            seal_timeout: Duration::from_secs(30),
+            retry_interval: Duration::from_secs(1),
+            sync_journal: true,
+        }
+    }
+}
+
+impl LookupConfig {
+    /// Checks the rules the settings must follow.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.replication == 0 {
+            return Err("replication must be at least 1");
+        }
+        if self.open_pool_size == 0 {
+            return Err("open_pool_size must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+/// How many client ids one journal record reserves.
+const CLIENT_ID_BATCH: u32 = 64;
+
+/// The name of the journal file in the service's directory.
+const JOURNAL_FILE: &str = "lookup.journal";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlockInfo {
+    servers: Vec<NodeId>,
+    state: BlockState,
+    /// The servers known to hold the sealed version.
+    holders: BTreeSet<NodeId>,
+    /// While a block that was sealed is being sealed again, because no live server
+    /// held its sealed version: that version's length and checksum.
+    previous: Option<(u64, u32)>,
+}
+
+/// The block lookup service.
+#[derive(Debug)]
+pub struct LookupService {
+    config: LookupConfig,
+    journal: Journal,
+    next_client_id: u32,
+    /// Client ids below this are reserved in the journal.
+    client_ids_reserved: u32,
+    next_block_id: u64,
+    blocks: BTreeMap<u64, BlockInfo>,
+    /// Each registered server and when it was last heard from.
+    servers: BTreeMap<NodeId, Time>,
+    /// Every server registered or named in a block's set.
+    known: BTreeSet<NodeId>,
+    /// The servers seen as lost at the last check.
+    lost: BTreeSet<NodeId>,
+    /// When the service first saw the time. A server it has not heard from since
+    /// counts as heard from then, so a restart gives every server time to register.
+    started: Option<Time>,
+    /// The open blocks being handed out, oldest first.
+    pool: Vec<u64>,
+    /// Where in the pool the next hand-out starts.
+    pool_cursor: usize,
+    /// Where in the list of live servers the next block's set starts.
+    placement_cursor: usize,
+    /// The seals that have not reached a sealed version yet.
+    seals: BTreeMap<u64, Seal>,
+    /// Sealed blocks with a server that lacks the sealed version or is lost.
+    needs_repair: BTreeSet<u64>,
+    /// For each lost server being replaced, by block: the server taking its place.
+    replacing: BTreeMap<(u64, NodeId), NodeId>,
+    last_repair: Option<Time>,
+    /// The last stamp issued. `Freeze`, `Fetch` and `Drop` go out with a stamp as
+    /// their request id, and replies echo it. Stamps grow with the time, so they keep
+    /// growing across a restart of the service.
+    last_stamp: u64,
+    /// The stamp issued when the service started.
+    start_stamp: u64,
+    /// The stamp issued when each server last registered. A reply to a request
+    /// stamped before that describes a server that has restarted since, and is
+    /// ignored.
+    registered_stamp: BTreeMap<NodeId, u64>,
+    /// The stamp of the last `Drop` sent to each server, by block. A reply about the
+    /// block to a request stamped before it describes a copy since dropped.
+    dropped_stamp: BTreeMap<(u64, NodeId), u64>,
+}
+
+impl LookupService {
+    /// Opens the service whose journal lives in `dir`, creating both if they are
+    /// missing, and replays the journal. Seals that were under way start again from
+    /// the freeze, and sealed blocks not yet copied everywhere are repaired.
+    pub fn open(dir: impl AsRef<Path>, config: LookupConfig) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)?;
+        let (journal, records) = Journal::open(&dir.join(JOURNAL_FILE), config.sync_journal)?;
+        let mut service = Self {
+            config,
+            journal,
+            next_client_id: 1,
+            client_ids_reserved: 1,
+            next_block_id: 1,
+            blocks: BTreeMap::new(),
+            servers: BTreeMap::new(),
+            known: BTreeSet::new(),
+            lost: BTreeSet::new(),
+            started: None,
+            pool: Vec::new(),
+            pool_cursor: 0,
+            placement_cursor: 0,
+            seals: BTreeMap::new(),
+            needs_repair: BTreeSet::new(),
+            replacing: BTreeMap::new(),
+            last_repair: None,
+            last_stamp: 0,
+            start_stamp: 0,
+            registered_stamp: BTreeMap::new(),
+            dropped_stamp: BTreeMap::new(),
+        };
+        for record in records {
+            service.replay(record);
+        }
+        for (&block_id, block) in &service.blocks {
+            service.known.extend(block.servers.iter().copied());
+            match block.state {
+                BlockState::Open => service.pool.push(block_id),
+                BlockState::Sealing => {
+                    service.seals.insert(block_id, Seal::new());
+                }
+                BlockState::Sealed { .. } => {
+                    if block.servers.iter().any(|s| !block.holders.contains(s)) {
+                        service.needs_repair.insert(block_id);
+                    }
+                }
+            }
+        }
+        Ok(service)
+    }
+
+    fn replay(&mut self, record: Record) {
+        match record {
+            Record::ClientIdsReserved { upto } => {
+                self.client_ids_reserved = self.client_ids_reserved.max(upto);
+                self.next_client_id = self.client_ids_reserved;
+            }
+            Record::BlockCreated { block_id, servers } => {
+                self.blocks.insert(
+                    block_id,
+                    BlockInfo {
+                        servers,
+                        state: BlockState::Open,
+                        holders: BTreeSet::new(),
+                        previous: None,
+                    },
+                );
+                self.next_block_id = self.next_block_id.max(block_id + 1);
+            }
+            // From `Open`, a seal; from `Sealed`, the block is sealed again because no
+            // live server holds the sealed version.
+            Record::SealStarted { block_id } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.previous = match block.state {
+                        BlockState::Sealed { length, checksum } => Some((length, checksum)),
+                        _ => None,
+                    };
+                    block.state = BlockState::Sealing;
+                    block.holders.clear();
+                }
+            }
+            Record::Sealed {
+                block_id,
+                length,
+                checksum,
+            } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.state = BlockState::Sealed { length, checksum };
+                    block.holders.clear();
+                    block.previous = None;
+                }
+            }
+            Record::CopyHeld { block_id, server } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.holders.insert(server);
+                }
+            }
+            Record::CopyLost { block_id, server } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.holders.remove(&server);
+                }
+            }
+            Record::ServerReplaced { block_id, old, new } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    for server in &mut block.servers {
+                        if *server == old {
+                            *server = new;
+                        }
+                    }
+                    block.holders.remove(&old);
+                    block.holders.insert(new);
+                }
+            }
+        }
+    }
+
+    /// Notes the first time the service sees.
+    fn note_start(&mut self, now: Time) {
+        if self.started.is_none() {
+            self.started = Some(now);
+            self.start_stamp = self.stamp(now);
+        }
+    }
+
+    /// A new stamp: larger than every stamp issued before, by this run of the service
+    /// or an earlier one, as long as the clock moves forward.
+    fn stamp(&mut self, now: Time) -> u64 {
+        self.last_stamp = (self.last_stamp + 1).max(now.0.saturating_mul(1 << 16));
+        self.last_stamp
+    }
+
+    /// Whether a reply from `server` about `block_id`, echoing `stamp`, answers a
+    /// request sent since the server last registered and since it was last told to
+    /// drop the block.
+    fn is_fresh(&self, server: NodeId, block_id: u64, stamp: u64) -> bool {
+        let registered = self
+            .registered_stamp
+            .get(&server)
+            .copied()
+            .unwrap_or(self.start_stamp);
+        let dropped = self
+            .dropped_stamp
+            .get(&(block_id, server))
+            .copied()
+            .unwrap_or(0);
+        stamp > registered && stamp > dropped
+    }
+
+    /// Tells `server` to delete `block_id`.
+    fn send_drop(&mut self, server: NodeId, block_id: u64, now: Time, out: &mut Outbox) {
+        let stamp = self.stamp(now);
+        self.dropped_stamp.insert((block_id, server), stamp);
+        out.send(server, stamp, Message::Drop { block_id });
+    }
+
+    /// Appends a record and applies it.
+    fn record(&mut self, record: Record) -> io::Result<()> {
+        self.journal.append(&record)?;
+        self.replay(record);
+        Ok(())
+    }
+
+    /// The open blocks being handed out.
+    pub fn pool(&self) -> &[u64] {
+        &self.pool
+    }
+
+    /// The servers heard from within `heartbeat_timeout` of `now`, in order.
+    pub fn live_servers(&self, now: Time) -> Vec<NodeId> {
+        self.servers
+            .iter()
+            .filter(|(_, last)| now <= last.after(self.config.heartbeat_timeout))
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Whether `server` has been silent for longer than `heartbeat_timeout`.
+    fn is_lost(&self, server: NodeId, now: Time) -> bool {
+        let last = self
+            .servers
+            .get(&server)
+            .copied()
+            .or(self.started)
+            .unwrap_or(now);
+        now > last.after(self.config.heartbeat_timeout)
+    }
+
+    /// A block's state, for tests and tools.
+    pub fn block_state(&self, block_id: u64) -> Option<BlockState> {
+        self.blocks.get(&block_id).map(|b| b.state)
+    }
+
+    /// Issues a client id, or `None` if the journal could not record it.
+    fn register_client(&mut self) -> Option<Message> {
+        if self.next_client_id == u32::MAX {
+            return None;
+        }
+        if self.next_client_id >= self.client_ids_reserved {
+            let upto = self.client_ids_reserved.saturating_add(CLIENT_ID_BATCH);
+            self.journal
+                .append(&Record::ClientIdsReserved { upto })
+                .ok()?;
+            self.client_ids_reserved = upto;
+        }
+        let client_id = self.next_client_id;
+        self.next_client_id += 1;
+        Some(Message::ClientRegistered { client_id })
+    }
+
+    /// Hands out an open block. `None` if the journal could not record a change, so
+    /// the client times out and asks again.
+    fn next_block(
+        &mut self,
+        full: Option<u64>,
+        failed: Option<u64>,
+        now: Time,
+        out: &mut Outbox,
+    ) -> Option<Message> {
+        if let Some(block_id) = full
+            && self.pool.contains(&block_id)
+        {
+            self.start_seal(block_id, now, out).ok()?;
+        }
+        while self.pool.len() < self.config.open_pool_size {
+            match self.create_block(now).ok()? {
+                Some(block_id) => self.pool.push(block_id),
+                None => break,
+            }
+        }
+        if self.pool.is_empty() {
+            return Some(Message::NoServers);
+        }
+        // In turn, passing over the block that just failed if there is another.
+        let n = self.pool.len();
+        let start = self.pool_cursor % n;
+        let pick = (0..n)
+            .map(|i| (start + i) % n)
+            .find(|&i| Some(self.pool[i]) != failed)
+            .unwrap_or(start);
+        self.pool_cursor = pick + 1;
+        let block_id = self.pool[pick];
+        Some(Message::BlockAssigned {
+            block_id,
+            servers: self.blocks[&block_id].servers.clone(),
+        })
+    }
+
+    /// Creates a block on `replication` live servers, chosen in rotation. `None` if
+    /// too few servers are alive.
+    fn create_block(&mut self, now: Time) -> io::Result<Option<u64>> {
+        let live = self.live_servers(now);
+        if live.len() < self.config.replication {
+            return Ok(None);
+        }
+        let start = self.placement_cursor % live.len();
+        let servers: Vec<NodeId> = (0..self.config.replication)
+            .map(|i| live[(start + i) % live.len()])
+            .collect();
+        let block_id = self.next_block_id;
+        self.record(Record::BlockCreated { block_id, servers })?;
+        self.placement_cursor += 1;
+        Ok(Some(block_id))
+    }
+
+    fn locate(&self, block_id: u64) -> Message {
+        match self.blocks.get(&block_id) {
+            Some(block) => Message::Located {
+                block_id,
+                servers: block.servers.clone(),
+                state: block.state,
+            },
+            None => Message::NotFound,
+        }
+    }
+
+    /// Records a server and compares the blocks it holds with the journal: a sealed
+    /// copy it holds is noted, one it lacks or holds in another version is repaired,
+    /// and a block whose set it is not in is dropped.
+    fn register_server(
+        &mut self,
+        server: NodeId,
+        held: &[(u64, BlockState)],
+        now: Time,
+        out: &mut Outbox,
+    ) {
+        self.servers.insert(server, now);
+        self.known.insert(server);
+        self.lost.remove(&server);
+        let stamp = self.stamp(now);
+        self.registered_stamp.insert(server, stamp);
+        let held: BTreeMap<u64, BlockState> = held.iter().copied().collect();
+        let pending_targets: BTreeSet<(u64, NodeId)> = self
+            .replacing
+            .iter()
+            .map(|(&(block_id, _), &new)| (block_id, new))
+            .collect();
+        // Sealed copies of blocks being sealed: adopted after the loop.
+        let mut adopt = Vec::new();
+        for (&block_id, &state) in &held {
+            let Some(block) = self.blocks.get(&block_id) else {
+                // Unknown to the journal: never dropped, in case the journal is the
+                // one at fault.
+                continue;
+            };
+            let sealing_copy = match state {
+                BlockState::Sealed { length, checksum } if block.state == BlockState::Sealing => {
+                    Some((length, checksum))
+                }
+                _ => None,
+            };
+            if !block.servers.contains(&server) {
+                // A copy of the version sealed before is kept, and adopted if a lost
+                // member's place is free, even when this service has restarted and no
+                // longer knows the server was replacing one.
+                let old_version = sealing_copy.filter(|&v| block.previous == Some(v));
+                if let Some(version) = old_version {
+                    adopt.push((block_id, version));
+                } else if !pending_targets.contains(&(block_id, server)) {
+                    self.send_drop(server, block_id, now, out);
+                }
+                continue;
+            }
+            if let Some(version) = sealing_copy {
+                adopt.push((block_id, version));
+                continue;
+            }
+            if let BlockState::Sealed { .. } = block.state {
+                let holder = block.holders.contains(&server);
+                let sealed = block.state;
+                if state == sealed && !holder {
+                    let _ = self.record(Record::CopyHeld { block_id, server });
+                } else if state != sealed && holder {
+                    let _ = self.record(Record::CopyLost { block_id, server });
+                }
+                if state != sealed {
+                    self.needs_repair.insert(block_id);
+                }
+            }
+        }
+        // A server holding a sealed version of a block being sealed ends that seal, as
+        // its answer to the freeze would.
+        for (block_id, (length, checksum)) in adopt {
+            if self.blocks[&block_id].servers.contains(&server) {
+                self.on_already_sealed(server, block_id, length, checksum, now, out);
+            } else {
+                self.on_fetched(server, block_id, length, checksum, now, out);
+            }
+        }
+        // Sealed blocks it should hold but did not list.
+        let missing: Vec<(u64, bool)> = self
+            .blocks
+            .iter()
+            .filter(|(id, b)| {
+                matches!(b.state, BlockState::Sealed { .. })
+                    && b.servers.contains(&server)
+                    && !held.contains_key(id)
+            })
+            .map(|(&id, b)| (id, b.holders.contains(&server)))
+            .collect();
+        for (block_id, holder) in missing {
+            if holder {
+                let _ = self.record(Record::CopyLost { block_id, server });
+            }
+            self.needs_repair.insert(block_id);
+        }
+    }
+}
+
+impl Service for LookupService {
+    fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {
+        self.note_start(now);
+        let from = envelope.from;
+        let reply = match &envelope.message {
+            Message::RegisterClient => self.register_client(),
+            Message::NextBlock { full, failed } => self.next_block(*full, *failed, now, out),
+            Message::Locate { block_id } => Some(self.locate(*block_id)),
+            Message::RegisterServer { blocks } => {
+                self.register_server(from, blocks, now, out);
+                Some(Message::ServerRegistered {
+                    existing_below: self.next_block_id,
+                })
+            }
+            // A server seen as lost registers again, so that what it holds is
+            // compared with the journal: it may have been replaced meanwhile.
+            Message::Heartbeat => match self.servers.get_mut(&from) {
+                Some(last) if !self.lost.contains(&from) => {
+                    *last = now;
+                    None
+                }
+                _ => Some(Message::Reregister),
+            },
+            Message::Ping { token } => Some(Message::Pong { token: *token }),
+            Message::RequestSeal { block_id } => {
+                if self.pool.contains(block_id) {
+                    let _ = self.start_seal(*block_id, now, out);
+                }
+                None
+            }
+            Message::Frozen {
+                block_id,
+                complete,
+                piece,
+            } => {
+                self.on_frozen(from, *block_id, *complete, piece.clone(), now, out);
+                None
+            }
+            Message::AlreadySealed {
+                block_id,
+                length,
+                checksum,
+            } if self.is_fresh(from, *block_id, envelope.request_id) => {
+                self.on_already_sealed(from, *block_id, *length, *checksum, now, out);
+                None
+            }
+            Message::Built {
+                block_id,
+                attempt,
+                length,
+                checksum,
+            } => {
+                self.on_built(from, *block_id, *attempt, *length, *checksum, now, out);
+                None
+            }
+            Message::BuildFailed { block_id, attempt } => {
+                self.on_build_failed(from, *block_id, *attempt, now, out);
+                None
+            }
+            Message::Fetched {
+                block_id,
+                length,
+                checksum,
+            } if self.is_fresh(from, *block_id, envelope.request_id) => {
+                self.on_fetched(from, *block_id, *length, *checksum, now, out);
+                None
+            }
+            Message::FetchFailed {
+                block_id,
+                source,
+                length,
+                checksum,
+            } => {
+                self.on_fetch_failed(*block_id, *source, *length, *checksum);
+                None
+            }
+            _ => None,
+        };
+        if let Some(reply) = reply {
+            out.reply(&envelope, reply);
+        }
+    }
+
+    fn tick(&mut self, now: Time, out: &mut Outbox) {
+        self.note_start(now);
+        self.check_lost(now, out);
+        self.drive_seals(now, out);
+        if self
+            .last_repair
+            .is_none_or(|t| now >= t.after(self.config.retry_interval))
+        {
+            self.last_repair = Some(now);
+            self.repair(now, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

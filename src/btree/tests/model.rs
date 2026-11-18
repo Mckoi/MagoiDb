@@ -2,11 +2,16 @@
 //! of byte vectors, with the snapshot and block accounting checks.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use super::support::{
     Model, Rng, TestStore, assert_matches, assert_snapshot_matches, dump, is_injected, rk,
 };
+use crate::block_server::BlockServerConfig;
+use crate::block_store::{BlockStore, ClientConfig};
 use crate::btree::{BTree, BTreeConfig, BTreeError, Snapshot};
+use crate::test_support::{SimCluster, sim_client_config, sim_lookup_config};
+use crate::transport::sim::SimConfig;
 
 struct Run {
     seed: u64,
@@ -59,7 +64,7 @@ fn removal_span(rng: &mut Rng, cap: u64) -> u64 {
 }
 
 /// Makes the store fail after a few more calls.
-fn arm_failure(tree: &BTree<TestStore>, rng: &mut Rng, most: u64) {
+fn arm_failure<S: BlockStore>(tree: &BTree<TestStore<S>>, rng: &mut Rng, most: u64) {
     if rng.below(2) == 0 {
         tree.store().fail_reads_after(rng.upto(most));
     } else {
@@ -69,8 +74,8 @@ fn arm_failure(tree: &BTree<TestStore>, rng: &mut Rng, most: u64) {
 
 /// Whether an edit was applied. Only an injected failure may stop it, and then the
 /// edit must have changed nothing, which the caller checks.
-fn accepted(
-    tree: &BTree<TestStore>,
+fn accepted<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
     result: Result<(), BTreeError>,
     armed: bool,
     context: &str,
@@ -84,7 +89,12 @@ fn accepted(
 }
 
 fn run(run: &Run) {
-    let mut tree = BTree::with_config(TestStore::new(), run.config.clone()).unwrap();
+    run_on(run, TestStore::new());
+}
+
+/// Runs the model test with the tree's blocks in `store`.
+fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
+    let mut tree = BTree::with_config(store, run.config.clone()).unwrap();
     let mut rng = Rng::new(run.seed);
     let cap = run.config.max_leaf_size as u64;
     let mut model = Model::default();
@@ -353,5 +363,54 @@ fn flushes_write_only_blocks_they_use() {
         assert_every_block_reachable(&tree, &snapshots);
         assert_matches(&tree, &model, 3, "accounting");
         assert_eq!(tree.store().frees(), 0);
+    }
+}
+
+/// Block limits for running the tree on a cluster. `max_allocation` must hold the
+/// largest root the test configs produce: 24 entries, 964 bytes.
+fn cluster_server_config() -> BlockServerConfig {
+    BlockServerConfig {
+        soft_limit: 4096,
+        hard_limit: 6144,
+        max_allocation: 1024,
+        chunk_size: 512,
+        sync_writes: false,
+        heartbeat_interval: Duration::from_millis(100),
+        retry_interval: Duration::from_millis(100),
+        ..BlockServerConfig::default()
+    }
+}
+
+/// The model test with the tree's blocks on three block servers, over a simulated
+/// network that drops, delays, duplicates and reorders frames. The client's cache is
+/// small and the tree drops its clean nodes after each flush, so most reads go to the
+/// servers. Blocks fill and are sealed during the run, so reads come from open and
+/// sealed blocks alike.
+#[test]
+fn model_on_a_cluster() {
+    for (n, run) in runs(None, true, 200).into_iter().enumerate() {
+        let mut cluster = SimCluster::new(
+            &format!("model_cluster_{n}"),
+            SimConfig::faulty(run.seed),
+            3,
+            cluster_server_config(),
+            sim_lookup_config(),
+        );
+        let client = cluster.client(ClientConfig {
+            cache_budget: 8192,
+            ..sim_client_config()
+        });
+        run_on(&run, TestStore::wrapping(client));
+        let sealed = (0..3)
+            .flat_map(|i| std::fs::read_dir(cluster.server_dir(i)).unwrap())
+            .filter(|e| {
+                let path = e.as_ref().unwrap().path();
+                path.extension().is_some_and(|x| x == "sealed")
+            })
+            .count();
+        // Blocks filled and were sealed, so reads also came from sealed files.
+        assert!(sealed > 0, "run {n} sealed no block");
+        let stats = cluster.network.stats();
+        assert!(stats.dropped > 0 && stats.duplicated > 0, "{stats:?}");
     }
 }

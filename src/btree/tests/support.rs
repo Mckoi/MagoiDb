@@ -8,6 +8,8 @@ use crate::block_store::{BlockKey, BlockStore, BlockStoreError, MemoryBlockStore
 use crate::btree::node::{Child, Entry, decode_branch, encode_branch};
 use crate::btree::{BTree, BTreeConfig, BTreeError, RecordKey, Snapshot};
 
+pub(super) use crate::test_support::Rng;
+
 pub(super) fn rk(key: u128) -> RecordKey {
     RecordKey::from_u128(key)
 }
@@ -22,11 +24,11 @@ pub(super) fn is_injected(err: &BTreeError) -> bool {
     *err == BTreeError::Store(BlockStoreError::NotFound(sentinel()))
 }
 
-/// A [`MemoryBlockStore`] that counts calls, tracks live blocks and logs reads, and
-/// can be told to fail.
-#[derive(Debug, Default)]
-pub(super) struct TestStore {
-    inner: MemoryBlockStore,
+/// A block store, by default a [`MemoryBlockStore`], wrapped so that it counts calls,
+/// tracks live blocks and logs reads, and can be told to fail.
+#[derive(Debug)]
+pub(super) struct TestStore<S = MemoryBlockStore> {
+    inner: S,
     reads: Cell<u64>,
     writes: Cell<u64>,
     frees: Cell<u64>,
@@ -38,7 +40,22 @@ pub(super) struct TestStore {
 
 impl TestStore {
     pub(super) fn new() -> Self {
-        Self::default()
+        Self::wrapping(MemoryBlockStore::new())
+    }
+}
+
+impl<S> TestStore<S> {
+    pub(super) fn wrapping(inner: S) -> Self {
+        Self {
+            inner,
+            reads: Cell::new(0),
+            writes: Cell::new(0),
+            frees: Cell::new(0),
+            read_log: RefCell::new(Vec::new()),
+            live: RefCell::new(HashSet::new()),
+            fail_reads_at: Cell::new(None),
+            fail_writes_at: Cell::new(None),
+        }
     }
 
     pub(super) fn read_count(&self) -> u64 {
@@ -85,7 +102,7 @@ impl TestStore {
     }
 }
 
-impl BlockStore for TestStore {
+impl<S: BlockStore> BlockStore for TestStore<S> {
     fn write(&mut self, bytes: &[u8]) -> Result<BlockKey, BlockStoreError> {
         if self
             .fail_writes_at
@@ -117,44 +134,6 @@ impl BlockStore for TestStore {
         self.frees.set(self.frees.get() + 1);
         self.live.borrow_mut().remove(&block);
         self.inner.free(block)
-    }
-}
-
-/// splitmix64: a small seeded generator, since the crate has no dependencies.
-pub(super) struct Rng(u64);
-
-impl Rng {
-    pub(super) fn new(seed: u64) -> Self {
-        Self(seed)
-    }
-
-    pub(super) fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// A value in `0..n`, or 0 when `n` is 0.
-    pub(super) fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next() % n }
-    }
-
-    /// A value in `0..=n`.
-    pub(super) fn upto(&mut self, n: u64) -> u64 {
-        self.below(n + 1)
-    }
-
-    /// Random bytes, never zero, so stray zeros from holes show up.
-    pub(super) fn bytes(&mut self, n: usize) -> Vec<u8> {
-        (0..n).map(|_| (self.next() % 255) as u8 + 1).collect()
-    }
-
-    /// Up to `max` random bytes.
-    pub(super) fn bytes_upto(&mut self, max: u64) -> Vec<u8> {
-        let n = self.upto(max) as usize;
-        self.bytes(n)
     }
 }
 
@@ -202,7 +181,12 @@ impl Model {
 
 /// Checks that the working tree holds exactly the model's records, for every key in
 /// `keys` and every key the model has.
-pub(super) fn assert_matches(tree: &BTree<TestStore>, model: &Model, keys: u128, context: &str) {
+pub(super) fn assert_matches<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    model: &Model,
+    keys: u128,
+    context: &str,
+) {
     for key in (0..keys).chain(model.records.keys().copied()) {
         let len = model.len(key);
         assert_eq!(
@@ -220,8 +204,8 @@ pub(super) fn assert_matches(tree: &BTree<TestStore>, model: &Model, keys: u128,
 }
 
 /// Checks that version `at` holds exactly the model's records.
-pub(super) fn assert_snapshot_matches(
-    tree: &BTree<TestStore>,
+pub(super) fn assert_snapshot_matches<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
     at: Snapshot,
     model: &Model,
     keys: u128,
@@ -407,6 +391,10 @@ pub(super) fn shape(store: &impl BlockStore, root: Option<BlockKey>) -> Vec<(u12
 }
 
 /// Opens a tree over `store` at `root`, with nothing in memory.
-pub(super) fn open(store: TestStore, root: BlockKey, config: BTreeConfig) -> BTree<TestStore> {
+pub(super) fn open<S: BlockStore>(
+    store: TestStore<S>,
+    root: BlockKey,
+    config: BTreeConfig,
+) -> BTree<TestStore<S>> {
     BTree::open(store, Some(root), config).unwrap()
 }
