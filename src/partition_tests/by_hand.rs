@@ -6,11 +6,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use super::*;
-use crate::lookup::LookupService;
-use crate::partition::{PartitionServer, PartitionServerConfig, Registry, WorkerHost};
+use super::support::caps;
+use crate::lookup::{LookupConfig, LookupService};
+use crate::partition::{
+    CommitRejection, PartitionServer, PartitionServerConfig, Registry, WorkerHost,
+};
 use crate::service::{Envelope, Outbox, Outgoing, Service};
-use crate::test_support::{TempDir, partition_server_id, sim_partition_config};
+use crate::test_support::{TempDir, partition_server_id, sim_lookup_config, sim_partition_config};
 use crate::transport::LocalEndpoint;
 use crate::wire::{LogEntry, Message, NodeId, Outcome, Time};
 

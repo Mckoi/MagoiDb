@@ -1,0 +1,367 @@
+//! Partitions: creation, epochs, votes and appointing a primary.
+
+use super::support::{CLIENT, call, config, register_partition_servers, send_all, send_with_id};
+use crate::lookup::*;
+use crate::service::Outgoing;
+use crate::test_support::TempDir;
+use crate::wire::{HeldPartition, TreeCaps};
+
+// Partitions.
+
+const P1: NodeId = NodeId(501);
+
+const P2: NodeId = NodeId(502);
+
+const P3: NodeId = NodeId(503);
+
+const P4: NodeId = NodeId(504);
+
+/// A service that sends its requests again every 100 ms.
+fn partition_service(dir: &Path) -> LookupService {
+    let config = LookupConfig {
+        retry_interval: Duration::from_millis(100),
+        ..config()
+    };
+    LookupService::open(dir, config).unwrap()
+}
+
+fn caps() -> TreeCaps {
+    TreeCaps {
+        max_leaf_size: 8,
+        max_branch_entries: 4,
+        max_root_entries: 4,
+    }
+}
+
+fn tick(s: &mut LookupService, now: u64) -> Vec<Outgoing> {
+    let mut out = Outbox::new();
+    s.tick(Time(now), &mut out);
+    s.sync().unwrap();
+    out.take()
+}
+
+fn create(s: &mut LookupService, name: &str, kind: &str, now: u64) -> (Message, Vec<Outgoing>) {
+    let message = Message::CreatePartition {
+        name: name.to_string(),
+        kind: kind.to_string(),
+        caps: caps(),
+    };
+    let out = send_all(s, CLIENT, message, now);
+    let reply = out
+        .iter()
+        .find(|m| m.to == CLIENT)
+        .expect("a reply")
+        .message
+        .clone();
+    (reply, out.into_iter().filter(|m| m.to != CLIENT).collect())
+}
+
+/// The `Promise` messages in `out`: member and epoch.
+fn promises(out: &[Outgoing]) -> Vec<(NodeId, u64)> {
+    out.iter()
+        .filter_map(|m| match m.message {
+            Message::Promise { epoch, .. } => Some((m.to, epoch)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `Appoint` messages in `out`: member, epoch and primary.
+fn appoints(out: &[Outgoing]) -> Vec<(NodeId, u64, NodeId)> {
+    out.iter()
+        .filter_map(|m| match m.message {
+            Message::Appoint { epoch, primary, .. } => Some((m.to, epoch, primary)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A member's answer to partition 1's current `Promise`: a promise this election made.
+fn promised(
+    s: &mut LookupService,
+    from: NodeId,
+    epoch: u64,
+    last: (u64, u64),
+    now: u64,
+) -> Vec<Outgoing> {
+    answer_promise(s, from, (epoch, epoch, true), last, now)
+}
+
+/// A member's answer to partition 1's current `Promise`: the epoch asked, the member's
+/// promise and whether the request got its vote.
+fn answer_promise(
+    s: &mut LookupService,
+    from: NodeId,
+    (epoch, promise, fresh): (u64, u64, bool),
+    last: (u64, u64),
+    now: u64,
+) -> Vec<Outgoing> {
+    let stamp = s.partitions.election_stamp(1).expect("an election");
+    let message = Message::Promised {
+        partition_id: 1,
+        epoch,
+        promise,
+        fresh,
+        last_epoch: last.0,
+        length: last.1,
+    };
+    send_with_id(s, from, stamp, message, now)
+}
+
+fn located_primary(s: &mut LookupService, name: &str) -> (u64, Option<NodeId>) {
+    let message = Message::LocatePartition {
+        name: name.to_string(),
+    };
+    match call(s, message, 0) {
+        Some(Message::PartitionLocated { epoch, primary, .. }) => (epoch, primary),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+fn register_holding(
+    s: &mut LookupService,
+    from: NodeId,
+    held: HeldPartition,
+    now: u64,
+) -> Vec<Outgoing> {
+    let message = Message::RegisterPartitionServer {
+        partitions: vec![held],
+    };
+    send_all(s, from, message, now)
+}
+
+#[test]
+fn partitions_are_created_on_live_partition_servers_in_rotation() {
+    let dir = TempDir::new("partition_create");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2], 0);
+    assert_eq!(create(&mut s, "a", "records", 0).0, Message::NoServers);
+    register_partition_servers(&mut s, &[P3, P4], 0);
+    // Partition servers are not block servers: they get no blocks.
+    let next = Message::NextBlock {
+        full: None,
+        failed: None,
+    };
+    assert_eq!(call(&mut s, next, 0), Some(Message::NoServers));
+
+    let (reply, out) = create(&mut s, "a", "records", 0);
+    assert_eq!(reply, Message::PartitionCreated { partition_id: 1 });
+    assert_eq!(promises(&out), [(P1, 1), (P2, 1), (P3, 1)]);
+    let (reply, out) = create(&mut s, "b", "head-only", 0);
+    assert_eq!(reply, Message::PartitionCreated { partition_id: 2 });
+    assert_eq!(promises(&out), [(P2, 1), (P3, 1), (P4, 1)]);
+
+    // Repeatable with the same type and caps, refused with others.
+    let (reply, out) = create(&mut s, "a", "records", 0);
+    assert_eq!(reply, Message::PartitionCreated { partition_id: 1 });
+    assert!(out.is_empty());
+    assert_eq!(create(&mut s, "a", "other", 0).0, Message::PartitionExists);
+    let other_caps = Message::CreatePartition {
+        name: "a".to_string(),
+        kind: "records".to_string(),
+        caps: TreeCaps {
+            max_leaf_size: 16,
+            ..caps()
+        },
+    };
+    assert_eq!(call(&mut s, other_caps, 0), Some(Message::PartitionExists));
+
+    let locate = Message::LocatePartition {
+        name: "b".to_string(),
+    };
+    assert_eq!(
+        call(&mut s, locate, 0),
+        Some(Message::PartitionLocated {
+            partition_id: 2,
+            kind: "head-only".to_string(),
+            caps: caps(),
+            epoch: 1,
+            primary: None,
+            members: vec![P2, P3, P4],
+        })
+    );
+    let missing = Message::LocatePartition {
+        name: "c".to_string(),
+    };
+    assert_eq!(call(&mut s, missing, 0), Some(Message::NotFound));
+}
+
+#[test]
+fn the_most_advanced_log_is_appointed_once_the_members_answer() {
+    let dir = TempDir::new("partition_appoint");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2, P3], 0);
+    create(&mut s, "a", "records", 0);
+    assert!(promised(&mut s, P1, 1, (0, 0), 10).is_empty());
+    assert!(promised(&mut s, P3, 1, (0, 0), 10).is_empty());
+    assert_eq!(located_primary(&mut s, "a"), (1, None));
+    // A tie: the lowest address.
+    let out = promised(&mut s, P2, 1, (0, 0), 10);
+    assert_eq!(appoints(&out), [(P1, 1, P1), (P2, 1, P1), (P3, 1, P1)]);
+    assert_eq!(located_primary(&mut s, "a"), (1, Some(P1)));
+
+    // Unanswered appointments are sent again, every retry interval.
+    let ack = |s: &mut LookupService, from| {
+        let message = Message::Appointed {
+            partition_id: 1,
+            epoch: 1,
+        };
+        send_all(s, from, message, 20)
+    };
+    ack(&mut s, P1);
+    ack(&mut s, P3);
+    assert!(appoints(&tick(&mut s, 50)).is_empty());
+    assert_eq!(appoints(&tick(&mut s, 120)), [(P2, 1, P1)]);
+    ack(&mut s, P2);
+    assert!(appoints(&tick(&mut s, 300)).is_empty());
+
+    // P1 goes silent: a new epoch, and the log whose last entry has the latest epoch
+    // wins over a longer one.
+    for member in [P2, P3] {
+        assert!(send_all(&mut s, member, Message::Heartbeat, 900).is_empty());
+    }
+    assert!(promises(&tick(&mut s, 900)).is_empty());
+    assert_eq!(promises(&tick(&mut s, 1001)), [(P1, 2), (P2, 2), (P3, 2)]);
+    assert_eq!(located_primary(&mut s, "a"), (2, None));
+    promised(&mut s, P3, 2, (1, 9), 1010);
+    // A majority, but a retry interval has not passed since the epoch started.
+    assert!(appoints(&promised(&mut s, P2, 2, (2, 1), 1010)).is_empty());
+    // Silent members are sent their promise again, and then a majority is enough.
+    let out = tick(&mut s, 1101);
+    assert_eq!(promises(&out), [(P1, 2)]);
+    assert_eq!(appoints(&out), [(P1, 2, P2), (P2, 2, P2), (P3, 2, P2)]);
+}
+
+#[test]
+fn a_restarted_primary_starts_an_epoch_and_a_tie_keeps_it() {
+    let dir = TempDir::new("partition_tie");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2, P3], 0);
+    create(&mut s, "a", "records", 0);
+    for member in [P2, P3, P1] {
+        promised(&mut s, member, 1, (0, 0), 0);
+    }
+    assert_eq!(located_primary(&mut s, "a"), (1, Some(P1)));
+    let held = |primary| HeldPartition {
+        partition_id: 1,
+        promise: 1,
+        last_epoch: 1,
+        length: 1,
+        primary,
+    };
+    // A replica that registers is sent the current appointment.
+    let out = register_holding(&mut s, P2, held(false), 5);
+    assert_eq!(appoints(&out), [(P2, 1, P1)]);
+    assert!(promises(&out).is_empty());
+    // The primary registers without being primary: it restarted.
+    let out = register_holding(&mut s, P1, held(false), 5);
+    assert_eq!(promises(&out), [(P1, 2), (P2, 2), (P3, 2)]);
+    // Every log alike: the previous primary is kept, though not the lowest address
+    // asking last.
+    promised(&mut s, P3, 2, (1, 1), 6);
+    promised(&mut s, P1, 2, (1, 1), 6);
+    let out = promised(&mut s, P2, 2, (1, 1), 6);
+    assert_eq!(appoints(&out)[0], (P1, 2, P1));
+}
+
+#[test]
+fn a_reported_promise_above_the_journal_starts_a_later_epoch() {
+    let dir = TempDir::new("partition_promise");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2, P3], 0);
+    create(&mut s, "a", "records", 0);
+    let out = answer_promise(&mut s, P2, (1, 7, false), (7, 3), 1);
+    assert_eq!(promises(&out), [(P1, 8), (P2, 8), (P3, 8)]);
+}
+
+/// A member that voted in the epoch before this election asked may have voted in an
+/// election the journal lost: the epoch starts again above it.
+#[test]
+fn a_member_that_voted_in_the_epoch_already_starts_a_later_one() {
+    let dir = TempDir::new("partition_voted");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2, P3], 0);
+    create(&mut s, "a", "records", 0);
+    promised(&mut s, P1, 1, (0, 0), 1);
+    let out = answer_promise(&mut s, P2, (1, 1, false), (0, 0), 1);
+    assert_eq!(promises(&out), [(P1, 2), (P2, 2), (P3, 2)]);
+    assert_eq!(located_primary(&mut s, "a"), (2, None));
+}
+
+/// A repeat of a vote already counted changes nothing, and an answer to another
+/// election's request, or another run's, is not counted.
+#[test]
+fn only_this_elections_votes_count_and_each_once() {
+    let dir = TempDir::new("partition_votes");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2, P3], 0);
+    create(&mut s, "a", "records", 0);
+    let stamp = s.partitions.election_stamp(1).unwrap();
+    promised(&mut s, P1, 1, (0, 0), 1);
+    // P1 answers a resent `Promise`: no longer its vote, but already counted.
+    let out = answer_promise(&mut s, P1, (1, 1, false), (0, 0), 1);
+    assert!(out.is_empty(), "{out:?}");
+    // P2 and P3 vote, in answers to another request.
+    for from in [P2, P3] {
+        let message = Message::Promised {
+            partition_id: 1,
+            epoch: 1,
+            promise: 1,
+            fresh: true,
+            last_epoch: 0,
+            length: 0,
+        };
+        let out = send_with_id(&mut s, from, stamp - 1, message, 1);
+        assert!(out.is_empty(), "{out:?}");
+    }
+    assert_eq!(located_primary(&mut s, "a"), (1, None));
+    let out = promised(&mut s, P2, 1, (0, 0), 1);
+    assert!(appoints(&out).is_empty());
+    let out = promised(&mut s, P3, 1, (0, 0), 1);
+    assert_eq!(appoints(&out)[0], (P1, 1, P1));
+}
+
+/// The service restarts after each step of an appointment. An epoch with no
+/// appointment is abandoned for a new one, and an appointment survives.
+#[test]
+fn the_lookup_service_restarting_during_an_appointment() {
+    let dir = TempDir::new("partition_restart");
+    let mut s = partition_service(dir.path());
+    register_partition_servers(&mut s, &[P1, P2, P3], 0);
+    create(&mut s, "a", "records", 0);
+    promised(&mut s, P1, 1, (0, 0), 0);
+
+    // Restarted after the promises: epoch 1 had no appointment.
+    drop(s);
+    let mut s = partition_service(dir.path());
+    assert_eq!(located_primary(&mut s, "a"), (1, None));
+    assert_eq!(promises(&tick(&mut s, 0)), [(P1, 2), (P2, 2), (P3, 2)]);
+    for member in [P1, P2, P3] {
+        promised(&mut s, member, 2, (0, 0), 1);
+    }
+    assert_eq!(located_primary(&mut s, "a"), (2, Some(P1)));
+
+    // Restarted after the appointment: it holds, and a member that registers is sent
+    // it.
+    drop(s);
+    let mut s = partition_service(dir.path());
+    assert_eq!(located_primary(&mut s, "a"), (2, Some(P1)));
+    assert!(promises(&tick(&mut s, 0)).is_empty());
+    let held = HeldPartition {
+        partition_id: 1,
+        promise: 2,
+        last_epoch: 2,
+        length: 1,
+        primary: true,
+    };
+    let out = register_holding(&mut s, P1, held, 10);
+    assert_eq!(appoints(&out), [(P1, 2, P1)]);
+    // Heartbeats keep it primary.
+    for now in [500, 1000, 1500] {
+        assert!(send_all(&mut s, P1, Message::Heartbeat, now).is_empty());
+        assert!(promises(&tick(&mut s, now)).is_empty());
+    }
+    // An unknown partition server is asked to register.
+    let out = send_all(&mut s, P4, Message::Heartbeat, 1500);
+    assert_eq!(out[0].message, Message::Reregister);
+}

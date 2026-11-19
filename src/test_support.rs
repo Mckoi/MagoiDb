@@ -99,6 +99,9 @@ impl Drop for TempDir {
 /// How often services tick on a simulated network.
 pub(crate) const TICK: Duration = Duration::from_millis(25);
 
+/// The odds, after each delivery or tick, that the model tests crash the service.
+pub(crate) const CRASH_ONE_IN: u64 = 4000;
+
 /// The tiny block limits the plan suggests for tests.
 pub(crate) fn tiny_server_config() -> BlockServerConfig {
     BlockServerConfig {

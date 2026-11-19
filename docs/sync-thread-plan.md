@@ -309,8 +309,8 @@ pub trait Service {
   **(agreed)** (assumption 7: this default stays for good.) Its
   `begin_sync` does the whole sync and returns `None`, and no sync of its is ever in
   flight. So the three services can move one at a time, and the test services that
-  block or fail inside `sync` (`Gated` in `transport/local.rs`, the one in
-  `transport/sim.rs`) keep testing that path unchanged.
+  block or fail inside `sync` (`Gated` in `transport/local/tests.rs`, the one in
+  `transport/sim/tests.rs`) keep testing that path unchanged.
 - **A service that has moved** overrides all four. Its `sync` is one line,
   `service::sync_inline(self)`, which calls begin, runs the job and calls end. If it
   forgot to, the dozens of tests that call `sync()` by hand would see no synced
@@ -585,7 +585,7 @@ should not move.
 - Every test that calls `sync()` by hand: the block server's and lookup service's
   handler tests and the helpers in `cluster_tests/by_hand.rs` and
   `partition_tests/by_hand.rs`.
-- The runner's tests on `Gated` and `Ordered` in `transport/local.rs`, and the
+- The runner's tests on `Gated` and `Ordered` in `transport/local/tests.rs`, and the
   simulator's `a_failed_sync_sends_nothing_held_and_stops_the_service`: their services
   override only `sync`, so they stay on their own threads.
 - `a_failed_sync_in_a_freeze_stops_the_service` and the six targeted crash tests of
@@ -596,7 +596,7 @@ should not move.
 None is weakened. Each change is for the reason given.
 
 - `many_writers_share_the_sync_points_of_servers_that_sync`
-  (`block_store/cluster/tests.rs`) asserts that some batch held more than one frame,
+  (`block_store/cluster/tests/threads.rs`) asserts that some batch held more than one frame,
   which happens because frames pile up in the channel during an `fsync`. With the
   sync thread they are taken as they come. It keeps its assertion with
   `sync_thread` off, and gains a twin with it on that asserts a sync released more
@@ -605,7 +605,7 @@ None is weakened. Each change is for the reason given.
   each batch. That holds for its `Echo`, which stays on its own thread. If it does
   not hold once built, the assertion becomes one sample for each sync, and the notes
   say so.
-- **The two model tests with faults** (`cluster_tests::the_model_with_faults` and
+- **The two model tests with faults** (`cluster_tests::model::the_model_with_faults` and
   `partition_tests::model::the_model_with_faults`) run their odd seeds with syncs of
   0 to 8 ms, about a frame's latency, and their even seeds as now. The odd seeds'
   schedules change. No check changes. **(agreed)** (assumption 8.)
@@ -726,14 +726,14 @@ their names and defaults. The load tool gains `--no-sync-thread` and the
 | `src/service.rs` | the trait's new methods, `sync_inline`, the runner's loop, the sync thread, `RunSettings::sync_thread` |
 | new `src/service/sync.rs` | `SyncJob`, `SyncDone`, `HeldQueue`, the type that holds a file's lengths |
 | `src/service/stats.rs` | the new counters; `busy` without the sync thread's time |
-| `src/transport.rs`, `transport/local.rs` | `Endpoint::waker`, the marker in a `LocalEndpoint`'s inbox, the runner's new tests |
+| `src/transport.rs`, `transport/local.rs`, `transport/local/tests.rs` | `Endpoint::waker`, the marker in a `LocalEndpoint`'s inbox, the runner's new tests |
 | `src/transport/sim.rs` | a `HeldQueue` and a sync in flight for each service, a sync's end as an event, `min_sync` and `max_sync` |
 | `src/block_server.rs`, `block_server/open.rs` | the second handle, `begin_sync`, `end_sync`, `unsynced` |
 | `src/lookup.rs`, `lookup/journal.rs` | the same, for the journal |
 | `src/partition.rs`, `partition/log.rs` | the same, for each log |
 | `src/test_support.rs` | `DB_BREAK_SYNC_COVER`; `DB_BREAK_HOLD_RULE` read by `HeldQueue` |
-| `src/cluster_tests.rs`, `src/partition_tests.rs`, `partition_tests/model.rs` | the targeted crash tests; odd seeds with syncs that take time |
-| `src/main.rs` | `sync-probe`, `--no-sync-thread`, the new counters |
+| `src/cluster_tests/` and `src/partition_tests/` (`crashes.rs`, `model.rs`) | the targeted crash tests; odd seeds with syncs that take time |
+| `src/bin/load/` | `sync-probe`, `--no-sync-thread`, the new counters |
 
 No wire message is added, and no file format changes.
 

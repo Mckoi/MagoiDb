@@ -4,10 +4,12 @@
 
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
-use super::*;
-use crate::btree::Snapshot;
-use crate::partition::merge::Change;
+use super::support::{caps, cluster, get, partition, put_all, rk, settings};
+use crate::btree::{BTree, Snapshot};
+use crate::magoi::*;
+use crate::partition::merge::{self, Change};
 use crate::partition::tree_config;
+use crate::test_support::{Rng, SimCluster, SimConnector, sim_client_config};
 
 /// An edit that a test makes to record 1 with some bytes.
 type Edit = fn(&mut Tx<SimConnector>, &[u8]);

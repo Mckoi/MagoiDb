@@ -3,7 +3,9 @@
 use std::io::{BufRead, BufReader};
 use std::ops::{Bound, RangeBounds};
 
-use super::*;
+use super::support::{PLAIN, cluster, partition, put_all, rk, settings};
+use crate::magoi::*;
+use crate::test_support::{Rng, SimConnector};
 
 #[test]
 fn a_view_never_changes() {

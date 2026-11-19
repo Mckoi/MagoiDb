@@ -1,0 +1,202 @@
+//! The model test with faults, and the recorded baseline.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use super::support::{aging, wait_until_sealed, write_some};
+use crate::block_server::BlockServerConfig;
+use crate::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig};
+use crate::test_support::{
+    CRASH_ONE_IN, Rng, SimCluster, block_of, locate, read_from, sim_client_config,
+    sim_lookup_config, tiny_server_config,
+};
+use crate::transport::sim::{SimConfig, SimEndpoint};
+use crate::wire::NodeId;
+
+/// The model test of the block services: rounds of writes and reads on a network that
+/// drops, delays, duplicates and reorders frames, while servers stop and restart, up
+/// to two of the four at a time, and the lookup service restarts part way through the
+/// seals and repairs a round sets off. Every service also crashes now and then, losing
+/// the unsynced tails of its files or keeping them, and starts again at once.
+/// After every round, each key a write returned reads back the same bytes from every
+/// running server in its block's set, whether the block is open, being sealed or
+/// sealed.
+#[test]
+fn the_model_with_faults() {
+    let mut rounds_with_two_down = 0;
+    for seed in 0..8u64 {
+        let server = BlockServerConfig {
+            max_open_age: Duration::from_millis(1500),
+            ..tiny_server_config()
+        };
+        let mut c = SimCluster::new(
+            &format!("model_faults_{seed}"),
+            SimConfig::crashing(seed, CRASH_ONE_IN),
+            4,
+            server,
+            sim_lookup_config(),
+        );
+        let mut store = c.client(ClientConfig {
+            cache_budget: 0,
+            ..sim_client_config()
+        });
+        let probe = c.endpoint();
+        let mut rng = Rng::new(seed ^ 0xfa);
+        let mut model: BTreeMap<u128, Vec<u8>> = BTreeMap::new();
+        let mut down: Vec<usize> = Vec::new();
+        let mut failed_writes = 0;
+        let mut stops = 0;
+        let mut lookup_restarts = 0;
+
+        for round in 0..20 {
+            let context = format!("seed {seed} round {round}");
+            if down.len() < 2 && rng.one_in(3) {
+                let up: Vec<usize> = (0..4).filter(|i| !down.contains(i)).collect();
+                let i = up[rng.below(up.len() as u64) as usize];
+                c.stop_server(i);
+                down.push(i);
+                stops += 1;
+            } else if !down.is_empty() && rng.one_in(2) {
+                let i = down.remove(rng.below(down.len() as u64) as usize);
+                c.start_server(i);
+            }
+            if down.len() == 2 {
+                rounds_with_two_down += 1;
+            }
+            for _ in 0..6 {
+                let bytes = rng.bytes_upto(80);
+                match store.write(&bytes) {
+                    Ok(key) => {
+                        assert!(model.insert(key.as_u128(), bytes).is_none(), "{context}");
+                    }
+                    // Allowed while a server is down and not yet seen as lost.
+                    Err(BlockStoreError::Unavailable) => failed_writes += 1,
+                    Err(err) => panic!("write: {err}: {context}"),
+                }
+            }
+            for _ in 0..6 {
+                if model.is_empty() {
+                    break;
+                }
+                let n = rng.below(model.len() as u64) as usize;
+                let (&key, bytes) = model.iter().nth(n).unwrap();
+                let got = store.read(BlockKey::from_u128(key));
+                assert_eq!(got.as_ref(), Ok(bytes), "read {key:x}: {context}");
+            }
+            // The rest of the round, with the lookup service perhaps restarting in
+            // the middle of seals and repairs.
+            let rest = rng.below(2500);
+            if rng.one_in(4) {
+                let at = rng.below(rest + 1);
+                c.network.run_for(Duration::from_millis(at));
+                c.stop_lookup();
+                c.network.run_for(Duration::from_millis(rng.below(300)));
+                c.start_lookup();
+                c.network.run_for(Duration::from_millis(rest - at));
+                lookup_restarts += 1;
+            } else {
+                c.network.run_for(Duration::from_millis(rest));
+            }
+            check_everywhere(&c, &probe, &model, &down, &context);
+        }
+
+        // With every server back, every block ends sealed on every server in its set.
+        for i in down.drain(..) {
+            c.start_server(i);
+        }
+        c.network.run_for(Duration::from_secs(5));
+        let blocks: BTreeSet<u64> = model
+            .keys()
+            .map(|&k| block_of(BlockKey::from_u128(k)))
+            .collect();
+        for &block in &blocks {
+            wait_until_sealed(&c, &probe, block);
+        }
+        check_everywhere(&c, &probe, &model, &[], &format!("seed {seed} end"));
+        assert!(model.len() > 50, "seed {seed}: only {} writes", model.len());
+        assert!(stops > 0, "seed {seed}: no server stopped");
+        eprintln!(
+            "seed {seed}: {stops} stops, {lookup_restarts} lookup restarts, {} writes kept, {failed_writes} failed, {} blocks, {:?}",
+            model.len(),
+            blocks.len(),
+            c.network.stats()
+        );
+    }
+    assert!(rounds_with_two_down > 0);
+    eprintln!("{rounds_with_two_down} rounds with two servers down");
+}
+
+/// A recorded run, which must go exactly as it did, frame for frame. Recorded first
+/// before the simulator could host threads, and again once, in step 3 of the service
+/// throughput plan, when seal work moved to a disk worker on a hosted thread, builds
+/// spread over the servers and sealed files gained version 2.
+#[test]
+fn a_cluster_run_matches_the_recorded_baseline() {
+    // Sealed blocks read on the servers' threads, as when the baseline was recorded:
+    // read workers add frames of their own.
+    let config = BlockServerConfig {
+        read_workers: 0,
+        ..aging()
+    };
+    let mut c = SimCluster::new(
+        "baseline",
+        SimConfig::faulty(5),
+        4,
+        config,
+        sim_lookup_config(),
+    );
+    let mut store = c.client(ClientConfig {
+        cache_budget: 0,
+        ..sim_client_config()
+    });
+    let written = write_some(&mut store, 40, 80, 5);
+    for (key, bytes) in &written {
+        assert_eq!(store.read(*key).as_ref(), Ok(bytes));
+    }
+    c.stop_server(1);
+    c.network.run_for(Duration::from_secs(3));
+    for (key, bytes) in &written {
+        assert_eq!(store.read(*key).as_ref(), Ok(bytes));
+    }
+    let s = c.network.stats();
+    assert_eq!(
+        (
+            c.network.now().0,
+            s.sent,
+            s.dropped,
+            s.duplicated,
+            s.delivered
+        ),
+        (5854, 902, 23, 27, 859)
+    );
+}
+
+/// Every key reads back from every running server in its block's current set.
+fn check_everywhere(
+    c: &SimCluster,
+    probe: &SimEndpoint,
+    model: &BTreeMap<u128, Vec<u8>>,
+    down: &[usize],
+    context: &str,
+) {
+    let down: Vec<NodeId> = down.iter().map(|&i| c.servers[i]).collect();
+    let mut sets = BTreeMap::new();
+    for (&key, bytes) in model {
+        let key = BlockKey::from_u128(key);
+        let block = block_of(key);
+        let set = sets
+            .entry(block)
+            .or_insert_with(|| locate(probe, block).0)
+            .clone();
+        for server in set {
+            if down.contains(&server) {
+                continue;
+            }
+            assert_eq!(
+                read_from(probe, server, key).as_ref(),
+                Some(bytes),
+                "{key} on {server}: {context}"
+            );
+        }
+    }
+}

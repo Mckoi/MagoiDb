@@ -1,13 +1,12 @@
 //! Tests that drive a lookup service and block servers by calling their handlers,
 //! choosing exactly which message arrives when: late, repeated or out of order.
 
-use super::*;
 use crate::block_server::BlockServer;
 use crate::lookup::LookupService;
 use crate::service::{Envelope, Outbox, Outgoing, Service};
-use crate::test_support::TempDir;
-use crate::wire::Time;
+use crate::test_support::{TempDir, sim_lookup_config, tiny_server_config};
 use crate::wire::runs::{Piece, Run, pieces};
+use crate::wire::{AllocId, BlockState, Message, NodeId, Time, allocation_checksum, encode_frame};
 
 const CLIENT: u64 = 100;
 

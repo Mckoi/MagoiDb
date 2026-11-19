@@ -1,7 +1,12 @@
 //! The client API on `LocalNetwork` threads, in directories on disk.
 
-use super::*;
+use std::io;
+use std::time::Duration;
+
+use super::support::{get, put_all, rk};
 use crate::block_server::BlockServerConfig;
+use crate::lookup::LookupConfig;
+use crate::magoi::*;
 use crate::partition::PartitionServerConfig;
 use crate::test_support::TempDir;
 

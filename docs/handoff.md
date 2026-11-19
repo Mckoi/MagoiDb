@@ -42,8 +42,8 @@ The rules that came with it, to keep following:
   point marked **(decided)** or **(agreed)**, stop and ask first.
 - **Do not weaken or delete a test to make it pass.** If a test's expectation has to
   change, say which test and why. The two simulator baseline tests
-  (`runs_match_the_recorded_baseline` in `transport/sim.rs` and
-  `a_cluster_run_matches_the_recorded_baseline` in `cluster_tests.rs`) must pass
+  (`runs_match_the_recorded_baseline` in `transport/sim/tests.rs` and
+  `a_cluster_run_matches_the_recorded_baseline` in `cluster_tests/model.rs`) must pass
   unchanged. The cluster one was recorded again once, in throughput step 3, the one
   step that allowed it.
 - **Report results as they are**, failures and surprises included.
@@ -702,8 +702,8 @@ which have the details:
     seeds pass;
   - the suite takes about 25 to 28 s on the development PC, from 16 s, since the read
     workers;
-  - `partition_tests::on_local_threads` failed once in 21 suite runs and was not
-    reproduced;
+  - `partition_tests::on_local_threads` (now `partition_tests::local::on_local_threads`)
+    failed once in 21 suite runs and was not reproduced;
   - no test of a server silent through a window of several allocations (throughput
     step 4), nor of one put-back path of the B-tree's partial flush;
   - several tests prove less than their names (section 6 lists them).

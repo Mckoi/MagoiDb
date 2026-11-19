@@ -1,8 +1,13 @@
 //! Record handles, against a model of a record that acts as a file does.
 
+use std::io;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::time::Duration;
 
-use super::*;
+use super::support::{cluster, get, partition, put_all, rk, settings};
+use crate::magoi::*;
+use crate::partition::merge;
+use crate::test_support::{Rng, SimCluster, SimConnector, sim_client_config};
 
 /// A record as a file holds it, with a position.
 #[derive(Debug, Default)]

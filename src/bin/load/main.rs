@@ -1,0 +1,60 @@
+//! A load tool for the block and partition services (`docs/service-throughput-plan.md`,
+//! section 3). It runs a real cluster on `LocalNetwork` threads, in directories on
+//! disk, with syncing on, and reports what clients saw and what each service's runner
+//! counted.
+//!
+//! ```text
+//! cargo run --release -- [scenario] [options]
+//!
+//! scenarios:
+//!   all              writes, reads, seals and commits, one after another (the default)
+//!   writes           N clients writing allocations of S bytes
+//!   reads            reads of a data set just written, alone and during writes
+//!   seals            writes while full blocks are sealed
+//!   commits          commits to one partition and to several
+//!   flushes          a B-tree flushed with writes in flight together, and one at a time
+//!   write-data DIR   writes a data set into DIR, keeps it and exits
+//!   read-data DIR    starts the cluster from DIR and reads the data set back
+//!
+//! options:
+//!   --clients N[,N...]  client counts to run (writes, reads; first one for seals)
+//!   --size BYTES        allocation size (default 4096; 65536 for seals)
+//!   --batch N           allocations each client writes together (writes, seals)
+//!   --seconds S         how long each measurement runs
+//!   --mib M             most MiB a data set holds (and a flushed tree, default 16)
+//!   --dir DIR           where temporary clusters go (default: the system temp dir)
+//!   --scrub-rate BYTES  bytes a second each block server scrubs (default 16 MiB)
+//!   --read-workers N    read workers on each block server (default 4; 0 reads on its
+//!                       own thread)
+//!   --no-sync           turns syncing off in every service
+//! ```
+
+mod clients;
+mod cluster;
+mod options;
+mod report;
+mod scenarios;
+
+use crate::options::Options;
+
+type Result<T> = std::result::Result<T, String>;
+
+fn main() {
+    let options = match Options::parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(why) => {
+            eprintln!("{why}\n\n{}", usage());
+            std::process::exit(2);
+        }
+    };
+    if let Err(why) = options.run() {
+        eprintln!("error: {why}");
+        std::process::exit(1);
+    }
+}
+
+fn usage() -> &'static str {
+    "usage: load [all|writes|reads|seals|commits|flushes|write-data DIR|read-data DIR] \
+     [--clients N[,N...]] [--size BYTES] [--batch N] [--seconds S] [--mib M] [--dir DIR] \
+     [--scrub-rate BYTES] [--read-workers N] [--no-sync]"
+}

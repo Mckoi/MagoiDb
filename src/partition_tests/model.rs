@@ -14,12 +14,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use super::*;
-use crate::block_store::BlockStoreError;
-use crate::partition::{PartitionError, read_log};
-use crate::test_support::{Rng, partition_server_id};
-use crate::wire::{LogEntry, Time};
+use super::support::{cluster_setup, create, locate, rk};
+use crate::block_store::{BlockKey, BlockStoreError, ClusterBlockStore};
+use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
+use crate::partition::{
+    CommitError, CommitRejection, Head, PartitionClient, PartitionError, merge, read_log,
+    tree_config,
+};
+use crate::test_support::{
+    Rng, SimCluster, partition_server_id, sim_client_config, sim_partition_client_config,
+};
+use crate::transport::Endpoint;
+use crate::transport::sim::{SimConfig, SimEndpoint};
+use crate::wire::{LogEntry, Message, NodeId, Time, decode_frame, encode_frame};
 
 /// Records are keyed `0..KEYS`, so commits often touch the same ones.
 const KEYS: u128 = 6;
@@ -445,7 +454,7 @@ fn the_model_with_faults() {
     for seed in 0..3u64 {
         let mut c = cluster_setup(
             &format!("partition_model_{seed}"),
-            SimConfig::crashing(seed, crate::cluster_tests::CRASH_ONE_IN),
+            SimConfig::crashing(seed, crate::test_support::CRASH_ONE_IN),
             3,
             |c| c.servers.push(NodeId(4)),
         );
