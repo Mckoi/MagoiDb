@@ -5,15 +5,14 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-19 November 2026, after item 3 was committed. Everything up to the end of item 3 is
-committed: throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`,
-the client API plan's steps 1 to 4 with their review's fixes (section 7) as `2fa7d76`,
-and the append plan, built, reviewed and every question it raised answered by the user
-(section 8), as `677e2a2`. Item 4 is next. Not committed: the plan
-`docs/model-test-hang-plan.md` and what was built from it on 19 November 2026, the
-cause of the hanging partition model test found and fixed (section 9), and the
-removal of the sealed file's version 1 reader (section 10). The user makes every
-commit.
+19 November 2026, after item 4, build step 5 and the tidy-up. Committed: throughput steps 1 to 4 and
+their review's fixes (section 6) as `046278b`, the client API plan's steps 1 to 4 with
+their review's fixes (section 7) as `2fa7d76`, the append plan, built, reviewed and
+every question it raised answered by the user (section 8), as `677e2a2`, and the
+partition model test hang found and fixed (section 9) with the removal of the sealed
+file's version 1 reader (section 10) as `c09dd17`. Not committed: item 4, the client
+API plan's build step 5 (the faster walks) and its tidy-up (step 6), which wait for the
+user's review (section 3). Item 5 is next after that. The user makes every commit.
 
 ## 1. The original request
 
@@ -57,7 +56,7 @@ The rules that came with it, to keep following:
 | 1. Throughput steps 1 to 4 | Done. Step 5 and the tidy-up (step 6) are items 5 below. |
 | 2. Client API steps 1 to 4 | Done and committed as `2fa7d76`: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. |
 | 3. Append steps 1 to 5 | Done and committed as `677e2a2`, all six steps, tidy-up included. The user asked on 19 November 2026 to build every remaining step and to review and commit once the plan was done. Every assumption answered (all accepted as written), the build reviewed and every finding fixed or left for the user (section 8), and the user accepted `compact`'s three readings of section 8 as built. 406 unit tests and 3 doc tests pass, clippy and fmt are clean, and both simulator baseline tests pass unchanged. A final review found nothing serious, and its one open point was settled by the user (section 8). |
-| 4. Client API step 5 and tidy-up | Not started. Next. |
+| 4. Client API step 5 and tidy-up | Done on 19 November 2026, not committed, waiting for the user's review: step 5 built, then the tidy-up at the user's request, then reviewed by an agent and the test gaps it found closed (section 3). 422 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
 | 5. Throughput step 5 and tidy-up | Not started. Step 5 waits on the gate in section 8 of that plan. |
 
 Work done beyond the request, at the user's direction:
@@ -69,16 +68,16 @@ Work done beyond the request, at the user's direction:
   user also chose that a server registers again after it sets a sealed file aside.
 - **A bound on open sealed files** (`max_open_files`), after `write-data` ran out of
   file handles (block-services plan, "After the build: a bound on open sealed files").
-- **`docs/model-test-hang-plan.md`**, built, all its steps, and not committed: the
+- **`docs/model-test-hang-plan.md`**, built, all its steps, committed as `c09dd17`: the
   stall that could hang the partition model test, found and fixed, and a stall
   detector in the simulator (section 9).
-- **No compatibility between versions** (section 10), not committed: the sealed
+- **No compatibility between versions** (section 10), committed as `c09dd17`: the sealed
   file's version 1 reader is removed.
 - **Targeted crash tests**, per server and cluster-wide, after the throughput plan's two
   checks found that the model tests passed with a rule broken on purpose.
 
 `CLAUDE.md`'s Architecture section describes the code as it is now, throughput steps 1
-to 4 and the whole append plan included. Each plan's Implementation notes say where the
+to 4, the whole append plan and the whole client API plan included. Each plan's Implementation notes say where the
 code departs from it, with the numbers measured.
 
 ## 3. How to continue
@@ -167,17 +166,50 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
 
 ### Item 4: the client API plan, step 5, then its tidy-up
 
-Next. The combined bounds walk, then the read
-cursor, then hole-aware seeking (its section 9). Then the tidy-up: `CLAUDE.md`'s
-Architecture section, and the notes in the other plans.
-
-Before building, check its Status line and open assumptions, and read section 9 against
-the code as it now is. The append plan changed the walks in `btree/locate.rs`:
-`record_end_keeping` (an append's one walk to the end, carrying whether the byte before
-it is the record's) should follow whatever step 5 does to `record_bounds_keeping`, as
-the client API plan's section 9 now says; `record_pieces` takes a length limit; and
-there are new walks for suffix grafts (`suffix_grafts`) and compaction
-(`record_spans`). `Splice::record_start` is now `joins_record`.
+1. **Check the plan first.** *Done:* its Status line says agreed, no assumption is
+   open, and section 9 has no point marked decided or agreed. Read against the code as
+   the append plan left it.
+2. **Build step 5.** *Built on 19 November 2026, not committed:* the combined bounds
+   walk, the read cursor and hole-aware seeking. The plan's Implementation notes, "Step
+   5, faster walks", say what was built, where it departs from section 9, the tests and
+   what they cost. In short:
+   - `record_bounds` and `record_bounds_keeping` are one walk each, parting only where
+     the ways to the record's start and end part; the keeping one's end half is the
+     walk `record_end_keeping` takes, so the append's walk follows it.
+   - **A departure from section 9:** the cursor (`btree::Cursor`, from `BTree::cursor`
+     and `cursor_at`) borrows nothing. Each call takes the tree; between calls it holds
+     only the stored branches on its path and the last stored leaf, and finds the
+     branches in memory again by index. So `Record` and `RecordMut` share one cursor,
+     and `RecordMut` keeps it across edits: the tree stamps its state, and a cursor's
+     first call after a change finds its place again, reusing the stored branches it
+     holds. The plan had a borrowing cursor for `Record` and owned copies of the path,
+     dropped at each edit, for `RecordMut`.
+   - `seek_data` and `seek_hole` on both handles, and `next_data` and `next_hole` on
+     the cursor, as `lseek`'s `SEEK_DATA` and `SEEK_HOLE`, with `None` for `ENXIO`.
+   - Ten mutation checks were run on it, and the plan's notes list what caught each.
+     Each of the ten was caught, but they did not cover everything: the review (item 4
+     below) found three lines that no test needed.
+   - No test was weakened or deleted, and no existing test's expectation changed.
+3. **The tidy-up** (step 6). *Done on 19 November 2026, not committed*, which the user
+   asked for after step 5's report, to review both together: `CLAUDE.md`'s Architecture
+   section (the cursor, the one-walk bounds, the handles' searches for holes, the tests,
+   and "Plans not built yet", which now lists only the throughput plan's step 5), the
+   client API plan's Status line, section 9 and a closing note, and notes in the B-tree
+   plan (section 3 and note 16), the append plan (a closing note) and the throughput
+   plan (its section 12, on the cursor).
+4. **A review** of steps 5 and 6, by an agent at the user's request, on 19 November
+   2026. *Done, and its findings fixed, not committed.* It found no bug. It found that
+   the new state taken by `flush` and by `reopen`, and the partial read after a failed
+   store read, could each be removed with no test failing; that no handle test read
+   after a failed edit; that no test counted the reads after a nearby edit; that the
+   cursor's check of its position was a debug assertion only; and some doc mismatches.
+   All are fixed: the B-tree model test keeps a cursor on each record through its whole
+   run, three targeted tests and reads in four handle tests are added, the check fails
+   `Corrupt` in every build, and the docs are corrected. The plan's notes, "After a
+   review of steps 5 and 6", give the details and the mutations run again. 422 unit
+   tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests
+   pass unchanged, and the suite takes about 16 seconds on the development PC, from 11
+   before item 4.
 
 ### Item 5: throughput step 5, then its tidy-up
 
@@ -253,6 +285,16 @@ matter to the user's choices.
   `append` on a record handle drops the gathered bytes and reports only to that caller,
   as writes did before; and one put-back path of the partial flush has no test. (The
   partition model test's hang is found and fixed, section 9.)
+- **`partition_tests::on_local_threads` failed once** in 21 runs of the whole suite on
+  the development PC, on 19 November 2026, after item 4: a client thread's
+  `tree.flush().unwrap()` panicked, so a flush to the block servers failed. The error
+  text was not captured. It passed alone five times and in the next 20 runs of the
+  suite. The test runs on real threads with 500 ms request timeouts, and the suite now
+  loads the machine more (item 4's cursor checks), so a timeout under load is the
+  likely cause; nothing in item 4 touches the flush or the block client, but this is not
+  confirmed. The review of item 4 could not make it fail either: 25 runs of the suite
+  with item 4 and 25 without it, run alongside each other, and 40 runs of the test
+  alone.
 - **The cold-read data set on the second machine cannot be read**, not fixed: it is
   version 1 sealed files, and the version 1 reader was removed (section 10). It has to
   be written again before throughput step 5's gate is measured (item 5 in section 3).
@@ -460,14 +502,14 @@ record once flushed is narrowed to records with no other pending edit, in the co
 docs and `CLAUDE.md`, and the B-tree model test's after-flush check (new in this work)
 is narrowed to match.
 
-## 9. The partition model test hang (found and fixed, not committed)
+## 9. The partition model test hang (found and fixed, committed as `c09dd17`)
 
 Found while item 3 was built, and planned on 19 November 2026 at the user's request in
 `docs/model-test-hang-plan.md`. It is not part of the original request. The user then
 asked for the investigation and the fix in one request, and both were done the same
-day. Nothing of it is committed but step 0, the correction of the account in this
-document and the append plan (committed with item 3). The plan's Implementation notes
-have the details.
+day. Step 0, the correction of the account in this document and the append plan, was
+committed with item 3, and the rest as `c09dd17`. The plan's Implementation notes have
+the details.
 
 - **The cause:** `ClusterBlockStore::next_block` asked for a block in a loop that only
   a budget of simulated time ended. To a stopped hosted thread every endpoint is
@@ -496,7 +538,7 @@ have the details.
   test after 60 seconds of simulated time, saying what was waited for. The longest
   over seeds 0 to 99 was 4.5 seconds.
 
-## 10. No compatibility between versions (not committed)
+## 10. No compatibility between versions (committed as `c09dd17`)
 
 The user said on 19 November 2026 that nothing is deployed, so compatibility between
 versions has no priority, and asked for the two things kept for it to be removed.

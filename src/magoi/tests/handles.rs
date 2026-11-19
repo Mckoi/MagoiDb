@@ -448,6 +448,12 @@ fn failed_edits_by_method_leave_the_handle_as_it_was() {
         assert_eq!(handle.len(), 100, "{name}");
         assert_eq!(handle.stream_position().unwrap(), 40, "{name}");
         start_block_servers(&c);
+        // Reads and searches through the handle see the record as it was.
+        let mut all = Vec::new();
+        handle.read_to_end(&mut all).unwrap();
+        assert_eq!(all, [7; 60], "{name}");
+        assert_eq!(handle.seek_data(0).unwrap(), Some(0), "{name}");
+        assert_eq!(handle.seek_hole(0).unwrap(), Some(100), "{name}");
         handle.finish().unwrap();
         assert_eq!(tx.get(rk(1)).unwrap(), [7; 100], "{name}");
     }
@@ -478,6 +484,10 @@ fn a_failed_insert_in_pieces_leaves_the_length_the_tree_has() {
         start_block_servers(&c);
         assert_eq!(handle.seek(SeekFrom::End(0)).unwrap(), len);
         handle.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = Vec::new();
+        handle.read_to_end(&mut all).unwrap();
+        assert_eq!(all, vec![7; len as usize]);
+        handle.seek(SeekFrom::Start(0)).unwrap();
         handle.delete(10).unwrap();
         assert_eq!(handle.len(), len - 10);
         handle.finish().unwrap();
@@ -500,6 +510,10 @@ fn a_length_that_cannot_be_read_again_is_read_at_the_next_operation() {
     start_block_servers(&c);
     assert_eq!(handle.seek(SeekFrom::End(0)).unwrap(), 100);
     assert!(!handle.stale);
+    handle.seek(SeekFrom::Start(40)).unwrap();
+    let mut all = Vec::new();
+    handle.read_to_end(&mut all).unwrap();
+    assert_eq!(all, [7; 60]);
     handle.seek(SeekFrom::Start(40)).unwrap();
     handle.delete(5).unwrap();
     handle.finish().unwrap();
@@ -530,6 +544,9 @@ fn a_dropped_run_takes_the_position_back_to_its_start() {
         assert_eq!(handle.stream_position().unwrap(), 40, "flush {by_flush}");
         assert_eq!(handle.len(), 100, "flush {by_flush}");
         start_block_servers(&c);
+        let mut all = Vec::new();
+        handle.read_to_end(&mut all).unwrap();
+        assert_eq!(all, [7; 60], "flush {by_flush}");
         handle.finish().unwrap();
         assert_eq!(tx.get(rk(1)).unwrap(), [7; 100]);
     }
@@ -603,4 +620,218 @@ fn a_failed_append_or_compaction_is_noted_as_one() {
     // With the servers back, the compaction runs, and the key stays compacted.
     assert!(tx.compact(rk(1)).unwrap());
     assert_eq!(tx.noted_kind(rk(1)), Some(Noted::Compacted));
+}
+
+/// Which bytes of a record are holes, kept beside a [`FileModel`] within one
+/// transaction: the working tree keeps every hole an edit makes until it is flushed.
+#[derive(Debug)]
+struct HoleMap(Vec<bool>);
+
+impl HoleMap {
+    /// A gap between the end and `position` is a hole.
+    fn reach(&mut self, position: u64) {
+        if position as usize > self.0.len() {
+            self.0.resize(position as usize, true);
+        }
+    }
+
+    fn write(&mut self, position: u64, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.reach(position);
+        let at = position as usize;
+        let end = (at + n).min(self.0.len());
+        self.0.splice(at..end, std::iter::repeat_n(false, n));
+    }
+
+    fn insert(&mut self, position: u64, n: usize, hole: bool) {
+        if n == 0 {
+            return;
+        }
+        self.reach(position);
+        let at = position as usize;
+        self.0.splice(at..at, std::iter::repeat_n(hole, n));
+    }
+
+    fn delete(&mut self, position: u64, n: u64) {
+        let at = position as usize;
+        self.0.drain(at..at + n as usize);
+    }
+
+    fn truncate(&mut self, len: u64) {
+        self.0.resize(len as usize, true);
+    }
+
+    fn append(&mut self, n: usize) {
+        self.0.extend(std::iter::repeat_n(false, n));
+    }
+
+    /// Where `seek_hole` (`hole`) or `seek_data` should land from `from`.
+    fn next(&self, from: u64, hole: bool) -> Option<u64> {
+        let len = self.0.len() as u64;
+        if from >= len {
+            return None;
+        }
+        match self.0[from as usize..].iter().position(|&h| h == hole) {
+            Some(i) => Some(from + i as u64),
+            None => hole.then_some(len),
+        }
+    }
+}
+
+#[test]
+fn seek_data_and_seek_hole_against_a_model() {
+    for (n, write_buffer) in [0, 64].into_iter().enumerate() {
+        let (_c, magoi) = handles_cluster(&format!("magoi_holes_{n}"), write_buffer);
+        let db = partition(&magoi, "db", RECORDS);
+        let mut rng = Rng::new(31 + n as u64);
+        let first = rng.bytes(40);
+        put_all(&db, &[(1, &first)]);
+        let mut model = FileModel {
+            bytes: first,
+            position: 0,
+        };
+        let mut holes = HoleMap(vec![false; 40]);
+        let mut tx = db.begin().unwrap();
+        let mut handle = tx.record_mut(rk(1)).unwrap();
+        let mut found = [0; 2];
+        for step in 0..400 {
+            let context = format!("buffer {write_buffer} step {step}");
+            let len = model.len();
+            let at = model.position;
+            match rng.below(10) {
+                0 | 1 => {
+                    let data = rng.bytes_upto(12);
+                    handle.write_all(&data).unwrap();
+                    holes.write(at, data.len());
+                    model.write(&data);
+                }
+                2 => {
+                    let to = SeekFrom::Start(rng.upto(len + 30));
+                    assert_eq!(handle.seek(to).unwrap(), model.seek(to).unwrap());
+                }
+                3 => {
+                    let n = rng.upto(25);
+                    handle.insert_zeros(n).unwrap();
+                    holes.insert(at, n as usize, true);
+                    model.insert(&vec![0; n as usize]);
+                }
+                4 => {
+                    let data = rng.bytes_upto(6);
+                    handle.insert(&data).unwrap();
+                    holes.insert(at, data.len(), false);
+                    model.insert(&data);
+                }
+                5 => {
+                    let n = rng.upto(10);
+                    let fits = model.delete(n);
+                    if fits {
+                        holes.delete(at, n);
+                    }
+                    assert_eq!(handle.delete(n).is_ok(), fits, "{context}");
+                }
+                6 => {
+                    let to = rng.upto(len + 30);
+                    handle.truncate(to).unwrap();
+                    holes.truncate(to);
+                    model.truncate(to);
+                }
+                7 => {
+                    let data = rng.bytes_upto(8);
+                    handle.append(&data).unwrap();
+                    holes.append(data.len());
+                    model.append(&data);
+                }
+                _ => {
+                    let from = rng.upto(len + 5);
+                    let hole = rng.below(2) == 0;
+                    let want = holes.next(from, hole);
+                    let got = if hole {
+                        handle.seek_hole(from)
+                    } else {
+                        handle.seek_data(from)
+                    }
+                    .unwrap();
+                    assert_eq!(got, want, "{context}: from {from}, hole {hole}");
+                    found[usize::from(hole)] += usize::from(got.is_some());
+                    if let Some(to) = got {
+                        model.position = to;
+                        // What is there reads as the model has it: zeros in a hole.
+                        let want = model.read(1);
+                        let mut got = vec![0; want.len()];
+                        handle.read_exact(&mut got).unwrap();
+                        assert_eq!(got, want, "{context}");
+                    }
+                }
+            }
+            assert_eq!(handle.len(), model.len(), "{context}");
+            assert_eq!(holes.0.len() as u64, model.len(), "{context}");
+            assert_eq!(
+                handle.stream_position().unwrap(),
+                model.position,
+                "{context}"
+            );
+        }
+        assert!(found[0] > 10 && found[1] > 10, "searches found {found:?}");
+        handle.finish().unwrap();
+        assert_eq!(tx.get(rk(1)).unwrap(), model.bytes, "buffer {write_buffer}");
+    }
+}
+
+/// Holes of at least a leaf stay holes once committed, so a view finds them too.
+#[test]
+fn a_record_finds_its_holes_in_a_view_and_a_transaction() {
+    let (_c, magoi) = handles_cluster("magoi_view_holes", 64);
+    let db = partition(&magoi, "db", RECORDS);
+    let mut tx = db.begin().unwrap();
+    let mut rec = tx.record_mut(rk(1)).unwrap();
+    rec.write_all(&[7; 20]).unwrap();
+    rec.seek(SeekFrom::Start(120)).unwrap();
+    rec.write_all(&[8; 30]).unwrap();
+    rec.insert_zeros(50).unwrap();
+    rec.write_all(&[9; 5]).unwrap();
+    rec.truncate(300).unwrap();
+    // Gathered bytes are applied before a search.
+    rec.seek(SeekFrom::Start(205)).unwrap();
+    rec.write_all(&[6; 3]).unwrap();
+    assert_eq!(rec.seek_hole(200).unwrap(), Some(208));
+    rec.finish().unwrap();
+    tx.commit().unwrap();
+    // 0..20 data, 20..120 a hole, 120..150 data, 150..200 a hole, 200..208 data, and a
+    // hole to the end at 300.
+    let steps = [
+        (0, false, Some(0)),
+        (0, true, Some(20)),
+        (20, false, Some(120)),
+        (119, true, Some(119)),
+        (120, true, Some(150)),
+        (150, false, Some(200)),
+        (200, true, Some(208)),
+        (208, false, None),
+        (299, true, Some(299)),
+        (300, true, None),
+        (300, false, None),
+    ];
+    let view = db.view().unwrap();
+    let tx = db.begin().unwrap();
+    for mut record in [view.record(rk(1)).unwrap(), tx.record(rk(1)).unwrap()] {
+        assert_eq!(record.len(), 300);
+        for (from, hole, want) in steps {
+            let before = record.stream_position().unwrap();
+            let got = if hole {
+                record.seek_hole(from)
+            } else {
+                record.seek_data(from)
+            }
+            .unwrap();
+            assert_eq!(got, want, "from {from}, hole {hole}");
+            assert_eq!(record.stream_position().unwrap(), want.unwrap_or(before));
+        }
+        // After a search the position is where it landed.
+        assert_eq!(record.seek_data(20).unwrap(), Some(120));
+        let mut byte = [0];
+        record.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [8]);
+    }
 }

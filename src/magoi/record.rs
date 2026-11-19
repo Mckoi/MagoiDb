@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::tx::Noted;
 use super::{Connector, Error, LocalConnector, Store, Tx, check_key};
-use crate::btree::{BTree, RecordKey};
+use crate::btree::{BTree, Cursor, RecordKey};
 
 /// Where a seek lands, or `InvalidInput` for a position before the start or past
 /// `u64::MAX`. The position is left alone when it fails.
@@ -24,73 +24,86 @@ fn seek_target(from: SeekFrom, position: u64, len: u64) -> io::Result<u64> {
     })
 }
 
-/// Reads up to `buf.len()` bytes of `key` from `position`, which may be past the end.
-fn read_at<S: crate::block_store::BlockStore>(
-    tree: &BTree<S>,
-    key: RecordKey,
-    position: u64,
-    len: u64,
-    buf: &mut [u8],
-) -> Result<usize, Error> {
-    let n = (buf.len() as u64).min(len.saturating_sub(position));
-    if n == 0 {
-        return Ok(0);
+/// Moves `position` to what `found` gives, if anything.
+fn moved(position: &mut u64, found: Option<u64>) -> Option<u64> {
+    if let Some(found) = found {
+        *position = found;
     }
-    let bytes = tree.read(key, position, n)?;
-    buf[..bytes.len()].copy_from_slice(&bytes);
-    Ok(bytes.len())
+    found
 }
 
 /// A read-only handle on one record of a transaction or a view.
 ///
 /// It learns the record's length when it opens, and nothing can change the record
 /// while it is open, so seeking from the end costs no walk. A read past the end
-/// returns `Ok(0)`.
+/// returns `Ok(0)`. It reads through a [`Cursor`], so reads that go on from one another
+/// read each branch and leaf once, and [`seek_data`](Self::seek_data) and
+/// [`seek_hole`](Self::seek_hole) find the record's holes without reading a leaf.
 pub struct Record<'a, C: Connector = LocalConnector> {
     tree: &'a BTree<Store<C>>,
-    key: RecordKey,
+    cursor: Cursor,
     position: u64,
-    len: u64,
 }
 
 impl<'a, C: Connector> Record<'a, C> {
     pub(super) fn open(tree: &'a BTree<Store<C>>, key: RecordKey) -> Result<Self, Error> {
-        let len = tree.record_len(key)?;
         Ok(Self {
             tree,
-            key,
+            cursor: tree.cursor(key)?,
             position: 0,
-            len,
         })
     }
 
     pub fn key(&self) -> RecordKey {
-        self.key
+        self.cursor.key()
     }
 
     /// The record's length. 0 for a missing record.
     pub fn len(&self) -> u64 {
-        self.len
+        self.cursor.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
+    }
+
+    /// Moves to the first byte at or after `from` that is stored in a leaf rather than
+    /// a hole, and returns it, as `SEEK_DATA` in Linux `lseek` does. `None`, and the
+    /// position left as it was, if no stored bytes follow `from`. It reads no leaf.
+    ///
+    /// Holes are as the tree stores them: a short hole may be stored as zeros once
+    /// committed, and then counts as data.
+    pub fn seek_data(&mut self, from: u64) -> Result<Option<u64>, Error> {
+        let found = self.cursor.next_data(self.tree, from)?;
+        Ok(moved(&mut self.position, found))
+    }
+
+    /// Moves to the first byte at or after `from` in a hole, or to the record's end,
+    /// which counts as one, and returns it, as `SEEK_HOLE` in Linux `lseek` does.
+    /// `None`, and the position left as it was, if `from` is at or past the end. It
+    /// reads no leaf, and holes are as for [`seek_data`](Self::seek_data).
+    pub fn seek_hole(&mut self, from: u64) -> Result<Option<u64>, Error> {
+        let found = self.cursor.next_hole(self.tree, from)?;
+        Ok(moved(&mut self.position, found))
     }
 }
 
 impl<C: Connector> fmt::Debug for Record<'_, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Record")
-            .field("key", &self.key)
+            .field("key", &self.key())
             .field("position", &self.position)
-            .field("len", &self.len)
+            .field("len", &self.len())
             .finish_non_exhaustive()
     }
 }
 
 impl<C: Connector> Read for Record<'_, C> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = read_at(self.tree, self.key, self.position, self.len, buf)?;
+        let n = self
+            .cursor
+            .read(self.tree, self.position, buf)
+            .map_err(Error::from)?;
         self.position += n as u64;
         Ok(n)
     }
@@ -98,7 +111,7 @@ impl<C: Connector> Read for Record<'_, C> {
 
 impl<C: Connector> Seek for Record<'_, C> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.position = seek_target(from, self.position, self.len)?;
+        self.position = seek_target(from, self.position, self.len())?;
         Ok(self.position)
     }
 }
@@ -126,9 +139,13 @@ impl<C: Connector> Seek for Record<'_, C> {
 /// goes back to where they started, so it is never past bytes that were not written.
 /// After any failed edit the handle reads the record's length again, since an edit
 /// applied in pieces may have left some of them.
+///
+/// It reads through a [`Cursor`], as a [`Record`] does. An edit changes the tree, so
+/// the first read after one finds its place in the tree again.
 pub struct RecordMut<'a, C: Connector = LocalConnector> {
     tx: &'a mut Tx<C>,
     key: RecordKey,
+    cursor: Cursor,
     position: u64,
     /// The record's length in the tree, without the gathered bytes.
     applied: u64,
@@ -149,11 +166,13 @@ pub struct RecordMut<'a, C: Connector = LocalConnector> {
 impl<'a, C: Connector> RecordMut<'a, C> {
     pub(super) fn open(tx: &'a mut Tx<C>, key: RecordKey) -> Result<Self, Error> {
         check_key(key)?;
-        let applied = tx.tree().record_len(key)?;
+        let cursor = tx.tree().cursor(key)?;
+        let applied = cursor.len();
         let capacity = tx.partition().magoi.inner.settings.write_buffer;
         Ok(Self {
             tx,
             key,
+            cursor,
             position: 0,
             applied,
             run_start: 0,
@@ -278,6 +297,28 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     /// Applies the gathered bytes and ends the handle, reporting any failure.
     pub fn finish(mut self) -> Result<(), Error> {
         self.apply()
+    }
+
+    /// Moves to the first byte at or after `from` that is stored in a leaf rather than
+    /// a hole, and returns it, as [`Record::seek_data`] does. Unlike a seek, it first
+    /// applies the gathered bytes, as a read does. `None`, and the position left as it
+    /// was, if no stored bytes follow `from`. If applying the gathered bytes fails, the
+    /// position goes back to their start, as after any failed apply.
+    pub fn seek_data(&mut self, from: u64) -> Result<Option<u64>, Error> {
+        self.prepare()?;
+        let found = self.cursor.next_data(self.tx.tree(), from)?;
+        Ok(moved(&mut self.position, found))
+    }
+
+    /// Moves to the first byte at or after `from` in a hole, or to the record's end, as
+    /// [`Record::seek_hole`] does. Unlike a seek, it first applies the gathered bytes, as
+    /// a read does. `None`, and the position left as it was, if `from` is at or past the
+    /// end. If applying the gathered bytes fails, the position goes back to their start,
+    /// as after any failed apply.
+    pub fn seek_hole(&mut self, from: u64) -> Result<Option<u64>, Error> {
+        self.prepare()?;
+        let found = self.cursor.next_hole(self.tx.tree(), from)?;
+        Ok(moved(&mut self.position, found))
     }
 
     fn run_end(&self) -> u64 {
@@ -446,7 +487,11 @@ impl<C: Connector> fmt::Debug for RecordMut<'_, C> {
 impl<C: Connector> Read for RecordMut<'_, C> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.prepare()?;
-        let n = read_at(self.tx.tree(), self.key, self.position, self.applied, buf)?;
+        let n = self
+            .cursor
+            .read(self.tx.tree(), self.position, buf)
+            .map_err(Error::from)?;
+        debug_assert_eq!(self.cursor.len(), self.applied, "the handle's length");
         self.position += n as u64;
         Ok(n)
     }

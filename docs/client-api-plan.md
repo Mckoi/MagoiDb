@@ -10,8 +10,8 @@ Decisions that came from you are marked **(decided)**. Points you accepted when 
 proposed them are marked **(agreed)**. Everything else is my choice, and the ones worth
 your attention are listed in [Assumptions to confirm](#assumptions-to-confirm).
 
-**Status:** agreed on 18 November 2026: every assumption is answered. Build steps 1 to
-4 exist; step 5 (faster walks) and the tidy-up do not. The
+**Status:** built. Agreed on 18 November 2026, every assumption answered; every build
+step exists, the tidy-up (step 6) included, as of 19 November 2026. The
 [Implementation notes](#implementation-notes) say where the code departs from the plan.
 
 Four things are easy to miss:
@@ -452,6 +452,9 @@ The append plan added a walk to a record's end alone, for appends
 (`locate::record_end_keeping`). It should follow whatever step 1 here does to
 `record_bounds_keeping`.
 
+All four are built. The cursor departs from item 2: it borrows nothing, and a
+`RecordMut` keeps it across its edits (Implementation notes, "Step 5, faster walks").
+
 ## 10. Errors
 
 ```rust
@@ -544,6 +547,8 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 5. **Faster walks.** The combined bounds walk, then the read cursor, then hole-aware
    seeking.
 6. **Tidy-up.** Update the Architecture section of `CLAUDE.md`.
+
+All six steps are built (Implementation notes).
 
 The service throughput plan's load tool (its step 1) was built first, on the clients
 directly, so it does not use this API.
@@ -846,3 +851,179 @@ appends) and `Tx::compact`; a kind for each key of the write set, decided when t
 is noted; and no noting for edits of no bytes, through `Tx` as through a handle.
 Writes at a record's end made any other way stay ordinary writes (section 7). The
 append plan's Implementation notes give the details and the tests.
+
+### Step 5, faster walks
+
+Built on 19 November 2026: the combined bounds walk, the read cursor and hole-aware
+seeking. Checked against the code first: section 9 has no point marked decided or
+agreed, and nothing here changes one elsewhere.
+
+- **The combined bounds walk** (`locate::record_bounds`, with `record_split`). At each
+  level it takes the first entry whose highest key is at least the record's and the
+  first whose highest key is above it. While they are the same entry, one child holds
+  both ends and the walk goes down one way; where they differ, the start is under the
+  first and the end under the second, or at the node's end, and only below that are
+  both taken. A record under one bottom branch costs one walk, so `record_len` is one
+  walk and `read` two, from two and three.
+- **`record_bounds_keeping` takes the same walk**, keeping what it reads. That saves
+  CPU only: the old second walk read nothing that the first had not kept. Its end half
+  is `end_keeping`, the walk `record_end_keeping` takes from the root, so the append's
+  walk follows it as section 9 asks; what was `bytes_before_keeping` is now only the
+  start half, `start_keeping`.
+- **The cursor borrows nothing**, where section 9 has one that borrows the tree for
+  `Record` and one holding owned copies for `RecordMut`. Copies were the problem: a
+  branch in memory owns its children, and a dirty leaf has no block to point at. So
+  `Cursor` (`btree/cursor.rs`, public as `btree::Cursor`, made by `BTree::cursor` and
+  `BTree::cursor_at`) takes the tree in every call, and between calls keeps only what
+  it read from the store: the stored branches on its path and the last stored leaf. A
+  branch of the working tree in memory is found again from the root by the entry
+  indices on the path; a branch read from the store has only stored children, so a
+  path is branches in memory from the root, then stored ones. `Record` and `RecordMut`
+  use the same cursor.
+- **`RecordMut` keeps its cursor across edits**, rather than dropping it. A cursor on
+  the working tree notes the tree's state, a number from a global counter that the
+  tree takes again in every call that may change the working tree (loading nodes
+  included: every edit, `append`, `flush`, `discard` and `reopen`). Its first call after
+  a change finds its place again from the root, taking the stored branches it holds
+  instead of reading them, since blocks never change. `RecordMut::read` checks in debug
+  builds that the cursor's length is the handle's.
+- **Finding its place** is one walk as the bounds walk takes. It keeps the way to the
+  record's first byte as the path, and the stored branches on the way to the end as
+  spares (at most 8, found again by block), so a scan reaches the end without reading
+  them again. Making a cursor costs what `record_len` does, so `record` and
+  `record_mut` cost what they did.
+- **Moves.** A read at an offset climbs until a branch on the path covers it, moves
+  along that branch, and goes down. Branches it climbs out of are dropped, so a scan
+  holds one branch a level. A read fills the buffer across entries, holes reading as
+  zeros. If the store fails after some bytes, it returns those, as `io::Read` asks, and
+  the failure comes again at the next call; the path stays a path from the root, which
+  the next call goes on from.
+- **What finding its place again costs.** It walks to the record's start, so a stored
+  branch the cursor left meanwhile is read again. In a `RecordMut` an edit's own walks
+  keep the record's start, its end and the edited place in memory, so a read after an
+  edit close by reads nothing new.
+- **Hole-aware seeking:** `Cursor::next_data` and `next_hole`, and `seek_data` and
+  `seek_hole` on `Record` and `RecordMut`, which move the position. Each takes an
+  offset, as `lseek` does, and returns `Option<u64>`: `None`, the position left as it
+  was, where `lseek` fails with `ENXIO` (no data at or after the offset, or an offset
+  at or past the end). The record's end counts as a hole. A search steps through the
+  record's bottom-level entries from the offset and reads no leaf; neighbouring holes
+  in different bottom branches are one hole to it. `RecordMut`'s two apply the gathered
+  bytes first, as a read does: the one exception to "a seek only moves the position".
+  The answers follow how the bytes are stored, so a short hole that the commit's flush
+  stores as zeros is a hole before the commit and data after it.
+- **Item 4 of section 9**, the next-key walk, was built in step 1.
+- **Left as they were:** `BTree::read` keeps its two walks (the bounds, then the range),
+  and `Tx::get` and `View::get` read the length first, three walks in all. Reading
+  through a cursor would take them to about one.
+- **Tests.** `btree/tests/cursor.rs`: a scan in small pieces reads each branch and leaf
+  once, exactly the record's blocks when the ways to its ends part at the root, and in
+  a four-level tree each record's blocks with at most three branches more (the walk to
+  the end going down the first branches of the subtree after the record); a move
+  climbs only as high as it must, with each step's reads counted; a cursor finds its
+  place again after an edit elsewhere reading nothing, and after edits that move and
+  change its record, a flush, a discard and a reopen, while a cursor on a flushed
+  version keeps reading it; pending changes and holes in memory; a read failing at
+  every point leaves the cursor usable; missing records (below, between and above the
+  others, and in an empty tree); and holes found from every offset, both ways, without
+  a leaf read. `assert_matches` and `assert_snapshot_matches` also read every record
+  through a cursor, in pieces forward, back and whole, and check `next_data` and
+  `next_hole` at the edges of its entries against the bottom-level entries
+  (`record_spans`), so the model tests and every targeted test that uses them check the
+  cursor, on the working tree and on each version. They draw nothing from the model
+  test's generator, so its calls are the same; but `compact` reads through `read`, which
+  now takes fewer store reads, so the model test's injected failures can land at other
+  points, and on the cluster run the cursor checks add reads through the block client.
+  `record_len_and_read_walk_once_to_the_bounds` counts the reads of `record_len` and
+  `read` on a cold tree: one walk to the bounds, parting where the ways to the ends
+  part. `magoi/tests/handles.rs`: `seek_data` and `seek_hole` on a `RecordMut` against
+  a model of which bytes are holes, with write buffers of 0 and 64, and on a committed
+  record through a view and a transaction. 419 unit tests and 3 doc tests pass; clippy
+  and fmt are clean, with one `#[allow(clippy::vec_box)]` on the cursor's spares, which
+  move to and from the path as boxes.
+- **A check** in the cursor's move that the entry it reaches holds the position. Without
+  it, a mistake in the climb made a search step round for ever rather than fail
+  (mutation 4 below). It was a debug assertion; since the review below, it fails
+  `Corrupt` in every build, as a stored branch with keys out of order could also reach
+  it.
+- **Mutation checks**, each run against the B-tree tests and the handle tests, the
+  source restored after each:
+  1. `record_split` taking the first entry above the key for the first at it: 98 B-tree
+     and 16 handle tests fail.
+  2. The read-only walk's end half going down the start's child: 55 and 7 fail.
+  3. The keeping walk's end half taking the start walk: 51 and 3 fail.
+  4. The cursor climbing one level short: before the debug assertion, tests went round
+     for ever and were stopped by hand (two handle tests had failed); with it, 68
+     B-tree tests fail.
+  5. No new state in `splice` alone: nothing fails, as `edit_bounds` and `append` take
+     one before every splice. With none in `splice`, `edit_bounds` or `append`:
+     `a_cursor_finds_its_place_again_after_an_edit` and 4 handle tests fail, reading
+     wrong bytes or lengths. The model tests make a new cursor at each check, so they
+     cannot see this one.
+  6. The walk to the end keeping no spares: 3 cursor tests fail, on their read counts.
+  7. A hole search running past the record's end: 1 B-tree and 2 handle tests fail.
+  8. The read-only walk giving an empty record when one child holds both ends: 52 B-tree
+     tests fail.
+  9. A move that cannot go back along a branch: 71 B-tree tests fail.
+  10. The read-only bounds in two walks, as before this step:
+      `record_len_and_read_walk_once_to_the_bounds` fails, and only it, since the old
+      walks gave the same answers.
+- **The checks cost time:** the cursor checks take the B-tree model tests from about 1
+  to 3.5 seconds each on their own, and `model_on_a_cluster` from 7 to 12; the whole
+  suite runs in about 15 seconds on the development PC, from 11. To keep it there, the
+  cursor checks read a record in at most a dozen or so pieces, check each key once, and
+  search from the edges of the first few holes' entries and of the last entries only.
+
+### After a review of steps 5 and 6
+
+An agent reviewed the working tree on 19 November 2026, running its own checks in a
+copy: the one-walk bounds against the old two walks for every key of every model run,
+cursors kept through whole model runs, holes of 2^62 bytes, and reads through handles
+after failed edits. It found no bug. It found test gaps, which are now closed:
+
+- **Nothing needed the new state that `flush` and `reopen` take.** Removing either
+  passed every test, and mutation 5 above had shown the same for `splice`. A flush
+  reorganises branches in memory, and a cursor made on an empty tree has no path for
+  `found_again` to compare, so both are needed. The B-tree model test now keeps a
+  cursor on each record for its whole run and checks it after every step (its read
+  from the middle on and up to the middle, its length, and both searches from its start
+  and middle), and `a_cursor_made_on_an_empty_tree_sees_a_root_reopened_under_it`
+  covers `reopen`. Removing the state in `flush` now fails 4 model tests; in `reopen`,
+  the new test and 4 model tests. The state taken in `splice`, `edit_bounds`, `append`
+  or `drop_clean_nodes`, each removed alone, still fails nothing: every edit takes one
+  in `edit_bounds` or `append` and again in `splice`, and a node loaded or dropped
+  without a new state changes no content, which `found_again` notices as a branch in
+  memory where the path held a stored one, or the other way round.
+- **The partial read on failure was not tested.** Removing it passed every test;
+  `a_read_that_fails_part_way_returns_what_it_read` now fails without it.
+- **No handle test read after a failed edit.** The tests of failed edits by method, of
+  an insert in pieces, of a length read again and of a dropped run now read the record
+  back through the handle once the servers are back, and the first also searches it,
+  so the cursor after a failed edit, and the length check in `RecordMut::read`, run.
+- **No test counted the reads after a nearby edit.**
+  `a_read_beside_an_edit_reads_nothing_new` does.
+- **The check in the cursor's move was a debug assertion**, so in a release build a
+  stored branch with keys out of order could make a search loop for ever. It now fails
+  `Corrupt`. Mutation 4 (the climb one level short) now fails 76 tests with it, and no
+  test hangs.
+- **Docs:** the B-tree plan's "three walks" (section 4) and "two more walks"
+  (assumption 20) now point to its note 16; `locate.rs`'s module doc no longer says
+  every walk keeps nothing; `cursor.rs`'s says it also keeps spares; and
+  `RecordMut::seek_data` and `seek_hole` say that a failed apply of the gathered bytes
+  takes the position back to their start, as any failed apply does.
+
+It could not make `partition_tests::on_local_threads` fail, in 25 runs of the suite
+with this work and 25 without it run alongside, and 40 runs of the test alone.
+
+With the fixes, 422 unit tests and 3 doc tests pass, clippy and fmt are clean, and the
+suite takes about 16 seconds on the development PC.
+
+### Step 6, the tidy-up
+
+Done on 19 November 2026. `CLAUDE.md`'s Architecture section describes the module as
+it now is, the cursor (`btree/cursor.rs`), the one-walk bounds, the handles' searches
+for holes and the tests, and lists the throughput plan's step 5 as the one plan step
+left. Notes in the other plans: the B-tree plan's section 3 and its note 16 (the start
+and end walks are one walk, and the cursor), the append plan's closing note
+(`record_end_keeping` and the bounds walk now share their end half), and the throughput
+plan's section 12 (the cursor exists, without read-ahead).

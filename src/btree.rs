@@ -48,10 +48,12 @@
 //! ```
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError};
 
 mod access;
+mod cursor;
 mod edit;
 mod flush;
 mod locate;
@@ -61,6 +63,8 @@ mod verify;
 
 #[cfg(test)]
 mod tests;
+
+pub use cursor::Cursor;
 
 use access::{Access, Ctx};
 use edit::{Insert, Splice};
@@ -287,6 +291,9 @@ pub struct BTree<S: BlockStore> {
     clock: u64,
     /// Where the last partial flush left memory, if it could not reach its target.
     pressure_floor: usize,
+    /// Names the working tree's state, for cursors: a value no tree has had before,
+    /// taken again whenever the working tree may change, even only by loading nodes.
+    state: u64,
     /// The most memory the working tree has used between splices.
     #[cfg(test)]
     peak_memory: usize,
@@ -316,6 +323,7 @@ impl<S: BlockStore> BTree<S> {
             pending: false,
             clock: 0,
             pressure_floor: 0,
+            state: new_state(),
             #[cfg(test)]
             peak_memory: 0,
         })
@@ -370,6 +378,7 @@ impl<S: BlockStore> BTree<S> {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.state = new_state();
         let (mut pos, mut joins_record) =
             locate::record_end_keeping(&self.access, &mut self.root, key.0, self.clock + 1)?;
         self.check_growth(0, bytes.len() as u64)?;
@@ -553,6 +562,7 @@ impl<S: BlockStore> BTree<S> {
         if !self.pending {
             return Ok(self.snapshot());
         }
+        self.state = new_state();
         self.clock += 1;
         let mut ctx = Ctx {
             access: &mut self.access,
@@ -574,6 +584,7 @@ impl<S: BlockStore> BTree<S> {
     /// `root`, which must have been built with this tree's caps. Nothing is read until
     /// it is needed.
     pub fn reopen(&mut self, root: Option<BlockKey>) {
+        self.state = new_state();
         self.flushed = root;
         self.root = root.map(Child::Stored);
         self.pending = false;
@@ -791,6 +802,18 @@ impl<S: BlockStore> BTree<S> {
         self.next_key_in(root, after)
     }
 
+    /// A read cursor on record `key` of the working tree, pending changes included: for
+    /// reads that go on from one another, which then read each branch and leaf once, and
+    /// for finding holes. Making it is one walk from the root. See [`Cursor`].
+    pub fn cursor(&self, key: RecordKey) -> Result<Cursor, BTreeError> {
+        Cursor::new(self, cursor::Source::Working, key)
+    }
+
+    /// A read cursor on record `key` as of `at`.
+    pub fn cursor_at(&self, at: Snapshot, key: RecordKey) -> Result<Cursor, BTreeError> {
+        Cursor::new(self, cursor::Source::Stored(at.root), key)
+    }
+
     /// Gives back the store, dropping the working tree and any pending change. Every
     /// flushed version stays in the store, so another tree can open one again.
     pub fn into_store(self) -> S {
@@ -819,6 +842,7 @@ impl<S: BlockStore> BTree<S> {
     /// [`bounds`](Self::bounds) for an edit: the branches the walks read stay in memory,
     /// as the edit's other loads do.
     fn edit_bounds(&mut self, key: RecordKey) -> Result<(u64, u64), BTreeError> {
+        self.state = new_state();
         let (start, end) =
             locate::record_bounds_keeping(&self.access, &mut self.root, key.0, self.clock + 1)?;
         Ok((start, end - start))
@@ -888,6 +912,7 @@ impl<S: BlockStore> BTree<S> {
 
     /// Relieves memory pressure, then applies one splice.
     fn splice(&mut self, sp: Splice<'_>) -> Result<(), BTreeError> {
+        self.state = new_state();
         self.clock += 1;
         let mut ctx = Ctx {
             access: &mut self.access,
@@ -903,6 +928,12 @@ impl<S: BlockStore> BTree<S> {
         }
         Ok(())
     }
+}
+
+/// A value for [`BTree::state`] that no tree has had before.
+fn new_state() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 fn out_of_bounds(key: RecordKey, offset: u64, length: u64, record_len: u64) -> BTreeError {
@@ -923,6 +954,7 @@ impl<S: BlockStore> BTree<S> {
 
     /// Drops every clean node from memory, so later edits read from the store.
     pub(crate) fn drop_clean_nodes(&mut self) {
+        self.state = new_state();
         pressure::drop_clean(&mut self.root, 0);
     }
 

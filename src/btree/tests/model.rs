@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use super::support::{
-    Dump, Model, Rng, TestStore, assert_matches, assert_snapshot_matches, dump, is_injected, rk,
+    Dump, Model, Rng, TestStore, assert_matches, assert_snapshot_matches, dump, expected_next,
+    is_injected, rk, spans_of,
 };
 use crate::block_server::BlockServerConfig;
 use crate::block_store::{BlockStore, ClientConfig};
-use crate::btree::{BTree, BTreeConfig, BTreeError, Snapshot};
+use crate::btree::{BTree, BTreeConfig, BTreeError, Cursor, Snapshot};
 use crate::test_support::{SimCluster, sim_client_config, sim_lookup_config};
 use crate::transport::sim::SimConfig;
 
@@ -111,6 +112,48 @@ fn run(run: &Run) {
     run_on(run, TestStore::new());
 }
 
+/// Checks a cursor on the working tree that has lived through every step so far, so
+/// through every kind of change, against the model: the record read from its middle on
+/// and then up to its middle, its length, and where holes and stored bytes are found
+/// from its start and its middle.
+fn check_kept_cursor<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    cursor: &mut Cursor,
+    model: &Model,
+    context: &str,
+) {
+    let key = cursor.key().as_u128();
+    let want = model.get(key);
+    let len = want.len();
+    let half = len / 2;
+    let mut got = vec![0; len + 1];
+    let n = cursor.read(tree, half as u64, &mut got[half..]).unwrap();
+    assert_eq!(
+        n,
+        len - half,
+        "kept cursor on {key}, from its middle: {context}"
+    );
+    let n = cursor.read(tree, 0, &mut got[..half]).unwrap();
+    assert_eq!(n, half, "kept cursor on {key}, from its start: {context}");
+    assert_eq!(&got[..len], want, "kept cursor on {key}: {context}");
+    assert_eq!(cursor.len(), len as u64, "kept cursor on {key}: {context}");
+    let spans = spans_of(tree, None, key);
+    for from in [0, half as u64] {
+        let data = cursor.next_data(tree, from).unwrap();
+        assert_eq!(
+            data,
+            expected_next(&spans, from, false),
+            "kept cursor on {key}: {context}"
+        );
+        let hole = cursor.next_hole(tree, from).unwrap();
+        assert_eq!(
+            hole,
+            expected_next(&spans, from, true),
+            "kept cursor on {key}: {context}"
+        );
+    }
+}
+
 /// Runs the model test with the tree's blocks in `store`.
 fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
     let mut tree = BTree::with_config(store, run.config.clone()).unwrap();
@@ -130,6 +173,10 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
     let mut appended: BTreeMap<u128, u64> = BTreeMap::new();
     // Records compacted with no other edit since the last flush, before or after.
     let mut compacted: BTreeSet<u128> = BTreeSet::new();
+    // A cursor on each record, made once and checked after every step: they live
+    // through every edit, failed edit, flush, failed flush, discard and drop of clean
+    // nodes, so each of those must make them find their place again.
+    let mut kept: Vec<Cursor> = (0..run.keys).map(|k| tree.cursor(rk(k)).unwrap()).collect();
 
     for step in 0..run.steps {
         let context = run.context(step);
@@ -443,6 +490,9 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                 tree.drop_clean_nodes();
                 assert_eq!(tree.memory_used(), 0, "{context}");
             }
+        }
+        for cursor in &mut kept {
+            check_kept_cursor(&tree, cursor, &model, &context);
         }
     }
 

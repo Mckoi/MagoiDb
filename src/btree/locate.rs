@@ -1,6 +1,7 @@
 //! Walks that find positions and read bytes. They work the same on the working tree
 //! and on a stored version, because sizes and keys are correct in both. A walk reads
-//! stored nodes as it needs them and keeps nothing it reads.
+//! stored nodes as it needs them. Read-only walks keep nothing they read; the `_keeping`
+//! walks of an edit or an append keep the branches they read in the working tree.
 
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -96,9 +97,27 @@ pub(crate) fn bytes_before<S: BlockStore>(
     Ok(sum)
 }
 
-/// The start and end of record `key` in the working tree, for an edit. Unlike
-/// [`record_bounds`], the branches it reads stay in memory as clean nodes, so editing
-/// the same place again reads nothing.
+/// Where record `key` lies among `node`'s entries: the first entry whose highest key is
+/// at least `key`, and the first whose highest key is above it. The entries between
+/// have `key` as their highest key: the first of them may begin with lower keys, and
+/// the others hold only the record. So the record's start is under the first index,
+/// and its end under the second, whose child may begin with the record's tail, or at
+/// the node's end. When the two are equal, one child holds both ends.
+pub(crate) fn record_split(node: &Branch, key: u128) -> (usize, usize) {
+    let first = node.entries.partition_point(|e| e.key < key);
+    let past = first + node.entries[first..].partition_point(|e| e.key <= key);
+    (first, past)
+}
+
+/// The bytes under `entries`.
+pub(crate) fn sizes(entries: &[Entry]) -> u64 {
+    entries.iter().map(|e| e.size).sum()
+}
+
+/// The start and end of record `key` in the working tree, for an edit, in one walk as
+/// [`record_bounds`] takes. Unlike it, the branches it reads stay in memory as clean
+/// nodes, so editing the same place again reads nothing. Its end half is the walk that
+/// [`record_end_keeping`] takes from the root.
 pub(crate) fn record_bounds_keeping<S: BlockStore>(
     access: &Access<S>,
     root: &mut Option<Child>,
@@ -116,37 +135,78 @@ pub(crate) fn record_bounds_keeping<S: BlockStore>(
     let Child::Branch(branch) = child else {
         return Err(BTreeError::Corrupt("the root is not a branch"));
     };
-    Ok((
-        bytes_before_keeping(access, branch, key, false, clock)?,
-        bytes_before_keeping(access, branch, key, true, clock)?,
-    ))
+    bounds_keeping(access, branch, key, clock)
 }
 
-/// [`bytes_before`], keeping the branches it reads in memory.
-fn bytes_before_keeping<S: BlockStore>(
+/// The start and end of record `key` under `node`, keeping the branches it reads.
+fn bounds_keeping<S: BlockStore>(
     access: &Access<S>,
     node: &mut Branch,
     key: u128,
-    inclusive: bool,
+    clock: u64,
+) -> Result<(u64, u64), BTreeError> {
+    let result = bounds_keeping_below(access, node, key, clock);
+    // Whatever was loaded beneath counts toward memory, even after a failed read.
+    node.refresh_mem();
+    result
+}
+
+fn bounds_keeping_below<S: BlockStore>(
+    access: &Access<S>,
+    node: &mut Branch,
+    key: u128,
+    clock: u64,
+) -> Result<(u64, u64), BTreeError> {
+    let level = node.level;
+    let (first, past) = record_split(node, key);
+    let start = sizes(&node.entries[..first]);
+    let end = start + sizes(&node.entries[first..past]);
+    if level == 0 {
+        return Ok((start, end));
+    }
+    if first == past {
+        // Both ends are under one child, or at the node's end if the record is above
+        // every key here.
+        let Some(entry) = node.entries.get_mut(first) else {
+            return Ok((start, start));
+        };
+        keep_child(access, entry, level - 1, clock)?;
+        let (s, e) = bounds_keeping(access, entry.child.branch_mut(), key, clock)?;
+        return Ok((start + s, start + e));
+    }
+    // The two ends part here.
+    let entry = &mut node.entries[first];
+    keep_child(access, entry, level - 1, clock)?;
+    let s = start_keeping(access, entry.child.branch_mut(), key, clock)?;
+    let e = match node.entries.get_mut(past) {
+        None => 0,
+        Some(entry) => {
+            keep_child(access, entry, level - 1, clock)?;
+            end_keeping(access, entry.child.branch_mut(), key, true, clock)?.0
+        }
+    };
+    Ok((start + s, end + e))
+}
+
+/// The bytes under `node` of records with keys below `key`: the start of record `key`.
+/// [`bytes_before`], keeping the branches it reads in memory.
+fn start_keeping<S: BlockStore>(
+    access: &Access<S>,
+    node: &mut Branch,
+    key: u128,
     clock: u64,
 ) -> Result<u64, BTreeError> {
     let level = node.level;
     let mut sum = 0;
     let mut result = Ok(());
     for entry in &mut node.entries {
-        let before = if inclusive {
-            entry.key <= key
-        } else {
-            entry.key < key
-        };
-        if before {
+        if entry.key < key {
             sum += entry.size;
             continue;
         }
         if level > 0 {
             result = keep_child(access, entry, level - 1, clock).and_then(|()| {
-                sum +=
-                    bytes_before_keeping(access, entry.child.branch_mut(), key, inclusive, clock)?;
+                sum += start_keeping(access, entry.child.branch_mut(), key, clock)?;
                 Ok(())
             });
         }
@@ -242,7 +302,9 @@ fn keep_child<S: BlockStore>(
     }
 }
 
-/// The start and end of record `key`, as absolute positions.
+/// The start and end of record `key`, as absolute positions. One walk: the ways to the
+/// start and to the end are the same down to the first branch where they part, and only
+/// below it are both taken. So a record under one bottom branch costs one walk.
 pub(crate) fn record_bounds<S: BlockStore>(
     access: &Access<S>,
     root: Option<&Branch>,
@@ -250,11 +312,43 @@ pub(crate) fn record_bounds<S: BlockStore>(
 ) -> Result<(u64, u64), BTreeError> {
     match root {
         None => Ok((0, 0)),
-        Some(root) => Ok((
-            bytes_before(access, root, key, false)?,
-            bytes_before(access, root, key, true)?,
-        )),
+        Some(root) => bounds_below(access, root, key),
     }
+}
+
+/// The start and end of record `key` under `node`.
+fn bounds_below<S: BlockStore>(
+    access: &Access<S>,
+    node: &Branch,
+    key: u128,
+) -> Result<(u64, u64), BTreeError> {
+    let (first, past) = record_split(node, key);
+    let start = sizes(&node.entries[..first]);
+    let end = start + sizes(&node.entries[first..past]);
+    if node.level == 0 {
+        return Ok((start, end));
+    }
+    if first == past {
+        // Both ends are under one child, or at the node's end if the record is above
+        // every key here.
+        let Some(entry) = node.entries.get(first) else {
+            return Ok((start, start));
+        };
+        let child = child_branch(access, entry, node.level - 1)?;
+        let (s, e) = bounds_below(access, &child, key)?;
+        return Ok((start + s, start + e));
+    }
+    // The two ends part here.
+    let child = child_branch(access, &node.entries[first], node.level - 1)?;
+    let s = bytes_before(access, &child, key, false)?;
+    let e = match node.entries.get(past) {
+        None => 0,
+        Some(entry) => {
+            let child = child_branch(access, entry, node.level - 1)?;
+            bytes_before(access, &child, key, true)?
+        }
+    };
+    Ok((start + s, end + e))
 }
 
 /// The lowest record key under `node` above `after`, or the lowest of all when `after`

@@ -651,7 +651,9 @@ Not part of this plan:
   block ids, if one thread's CPU becomes the limit.
 - **Batched reads in the B-tree.** `read_range` and a cursor's read-ahead would ask for
   several leaves at once. This belongs with the client API discussion, as does one
-  block cache shared by every client in a process.
+  block cache shared by every client in a process. (The client API plan's step 5 has
+  since built the cursor, `btree::Cursor`, without read-ahead: it reads one leaf at a
+  time, and each branch and leaf once in a scan.)
 - **An async runtime.** Not planned. Reconsider it with real sockets, together with the
   no-dependencies rule.
 

@@ -2,12 +2,13 @@
 //! records, and builders and dumps of stored trees.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, MemoryBlockStore};
+use crate::btree::locate;
 use crate::btree::node::{Child, Entry, decode_branch, encode_branch};
-use crate::btree::{BTree, BTreeConfig, BTreeError, RecordKey, Snapshot};
+use crate::btree::{BTree, BTreeConfig, BTreeError, Cursor, RecordKey, Snapshot};
 
 pub(super) use crate::test_support::Rng;
 
@@ -92,6 +93,11 @@ impl<S> TestStore<S> {
 
     pub(super) fn was_read(&self, block: BlockKey) -> bool {
         self.read_log.borrow().contains(&block)
+    }
+
+    /// Every block read since the log was last cleared, in order.
+    pub(super) fn read_log(&self) -> Vec<BlockKey> {
+        self.read_log.borrow().clone()
     }
 
     pub(super) fn contains(&self, block: BlockKey) -> bool {
@@ -229,6 +235,143 @@ pub(super) fn assert_matches<S: BlockStore>(
     }
     assert_eq!(tree.total_len().unwrap(), model.total(), "total: {context}");
     assert_keys(|after| tree.next_key_after(after), model, keys, context);
+    assert_cursor_matches(tree, None, model, keys, context);
+}
+
+/// Checks reads through a cursor against the model, for every key in `keys` and every
+/// key the model has: each record read in pieces from its start, again a piece at a time
+/// from its end back, and whole; and its holes found where the tree's bottom-level
+/// entries have them (see [`assert_holes`]). `at` is a flushed version, or `None` for the
+/// working tree.
+pub(super) fn assert_cursor_matches<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    at: Option<Snapshot>,
+    model: &Model,
+    keys: u128,
+    context: &str,
+) {
+    let every: BTreeSet<u128> = (0..keys).chain(model.records.keys().copied()).collect();
+    for key in every {
+        let want = model.get(key);
+        let mut cursor = match at {
+            None => tree.cursor(rk(key)),
+            Some(at) => tree.cursor_at(at, rk(key)),
+        }
+        .unwrap();
+        let context = format!("cursor on {key}: {context}");
+        assert_eq!(cursor.len(), want.len() as u64, "length: {context}");
+        // Pieces of a few sizes, so that they end at every place in an entry, and no more
+        // than a dozen or so in a record, so that the checks stay quick.
+        let piece = (1 + (key as usize * 5 + 2) % 11).max(want.len() / 12);
+        let mut buf = vec![0; piece];
+        let mut got = Vec::new();
+        loop {
+            let n = cursor.read(tree, got.len() as u64, &mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, want, "forward: {context}");
+        let mut end = want.len();
+        while end > 0 {
+            let from = end.saturating_sub(piece);
+            let n = cursor
+                .read(tree, from as u64, &mut buf[..end - from])
+                .unwrap();
+            assert_eq!(&buf[..n], &want[from..end], "backward: {context}");
+            end = from;
+        }
+        let mut all = vec![0; want.len() + 3];
+        assert_eq!(
+            cursor.read(tree, 0, &mut all).unwrap(),
+            want.len(),
+            "{context}"
+        );
+        assert_eq!(&all[..want.len()], want, "whole: {context}");
+        let past = cursor.read(tree, want.len() as u64 + 1, &mut buf).unwrap();
+        assert_eq!(past, 0, "past the end: {context}");
+        let spans = spans_of(tree, at, key);
+        assert_holes(tree, &mut cursor, &spans, &context);
+    }
+}
+
+/// Record `key`'s bottom-level entries in the working tree or in version `at`, as
+/// whether each is a hole and its size, with neighbouring holes joined.
+pub(super) fn spans_of<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    at: Option<Snapshot>,
+    key: u128,
+) -> Vec<(bool, u64)> {
+    let root = match at {
+        None => locate::working_root(&tree.access, tree.root.as_ref()),
+        Some(at) => locate::stored_root(&tree.access, at.root),
+    }
+    .unwrap();
+    let mut spans = Vec::new();
+    if let Some(root) = root {
+        locate::record_spans(&tree.access, &root, key, &mut spans).unwrap();
+    }
+    spans.into_iter().map(|s| (s.hole, s.size)).collect()
+}
+
+/// Where `next_data` (`hole` false) or `next_hole` should find, from `from`, in a
+/// record of these bottom-level entries.
+pub(super) fn expected_next(spans: &[(bool, u64)], from: u64, hole: bool) -> Option<u64> {
+    let len: u64 = spans.iter().map(|s| s.1).sum();
+    if from >= len {
+        return None;
+    }
+    let mut start = 0;
+    for &(is_hole, size) in spans {
+        let end = start + size;
+        if end > from && is_hole == hole {
+            return Some(from.max(start));
+        }
+        start = end;
+    }
+    hole.then_some(len)
+}
+
+/// Checks `next_data` and `next_hole` through `cursor` from the edges of entries, from
+/// the record's start and end and from past it, against what `spans` say. The offsets
+/// go forward and back, so the cursor moves both ways. A search can step through every
+/// entry after its offset, so the entries' edges are taken from the first few holes and
+/// the entries beside them, and from the last few entries.
+pub(super) fn assert_holes<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    cursor: &mut Cursor,
+    spans: &[(bool, u64)],
+    context: &str,
+) {
+    let len: u64 = spans.iter().map(|s| s.1).sum();
+    let mut offsets = vec![0, len.saturating_sub(1), len, len + 5];
+    let mut start = 0;
+    let mut holes = 0;
+    for (i, &(hole, size)) in spans.iter().enumerate() {
+        let beside_hole = |j: usize| spans.get(j).is_some_and(|s| s.0);
+        let near_hole = hole || beside_hole(i + 1) || i.checked_sub(1).is_some_and(beside_hole);
+        if (near_hole && holes < 4) || i + 3 >= spans.len() {
+            offsets.extend([start, start + 1, start + size - 1]);
+        }
+        holes += usize::from(hole);
+        start += size;
+    }
+    for from in offsets {
+        for hole in [false, true] {
+            let got = if hole {
+                cursor.next_hole(tree, from)
+            } else {
+                cursor.next_data(tree, from)
+            }
+            .unwrap();
+            let want = expected_next(spans, from, hole);
+            assert_eq!(
+                got, want,
+                "next hole {hole} from {from} in {spans:?}: {context}"
+            );
+        }
+    }
 }
 
 /// Checks that `next`, a key walk, steps through exactly the model's records from the
@@ -293,6 +436,7 @@ pub(super) fn assert_snapshot_matches<S: BlockStore>(
         keys,
         context,
     );
+    assert_cursor_matches(tree, Some(at), model, keys, context);
 }
 
 /// A tree to write by hand, for fixtures.

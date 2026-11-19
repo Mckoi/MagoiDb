@@ -996,3 +996,13 @@ What it found, and what was done:
 - **No test checked that a failed append or compaction is noted with its kind.**
   `a_failed_append_or_compaction_is_noted_as_one` does, with a test-only
   `Tx::noted_kind`.
+
+### After the client API plan's step 5
+
+Built on 19 November 2026. The point left open in section 11 (step 6) and in the review
+(item 15), that
+`record_end_keeping` should follow what that step does to `record_bounds_keeping`, is
+met: `record_bounds_keeping` is now one walk, and its end half is `end_keeping`, the walk
+`record_end_keeping` takes from the root, so an append's walk and an edit's walk to the
+end are the same code. `record_end_keeping` itself did not change. `compact` reads its
+runs through `BTree::read`, whose bounds now take one walk, not two.

@@ -218,7 +218,8 @@ next, the amount in the first child is only known by walking down to it.
 
 Each operation therefore makes up to three walks of the tree height before it does
 anything else. They can be fused into one walk later, when both the start and end fall
-under the same child. That is an optimisation and not part of the first version.
+under the same child. That is an optimisation and not part of the first version. (Since
+done: Implementation notes, note 16.)
 
 These walks work the same on the stored tree and on the working tree in memory, because
 sizes and keys are kept correct in both.
@@ -331,8 +332,8 @@ Both produce pieces that are legal blocks on their own. That matters for partial
 flushes (section 6): in a long append, the pieces left behind are full leaves and full
 branches that can be written out as they stand.
 
-**Cost.** An edit reads at most the three walks plus the leaves at the edges of its
-range, and writes nothing. Editing the same place twice reads nothing the second time.
+**Cost.** An edit reads at most the three walks (two since note 16 of the
+Implementation notes) plus the leaves at the edges of its range, and writes nothing. Editing the same place twice reads nothing the second time.
 
 ## 5. Flush
 
@@ -957,7 +958,8 @@ Nothing in this plan stands in the way of either.
 19. **Naming**: module `btree`, type `BTree`.
 20. **Three walks per operation.** You said reaching offset n should be a simple tree
     walk using the child sizes. It is, once the record's start is known, but finding the
-    start and the length takes two more walks of the same kind (section 3). The
+    start and the length takes two more walks of the same kind (section 3; one since
+    note 16 of the Implementation notes). The
     alternative is to store more in each branch entry, such as the lowest key under the
     child, which changes your layout.
 
@@ -1050,3 +1052,12 @@ differs from it:
     block, where before the rest of a branch whose write failed stayed as one unsettled
     branch. The failures in section 8 leave what they did: written nodes recorded as
     stored, the others dirty in memory.
+16. **The start and end walks are one walk** (section 3), built with step 5 of
+    `docs/client-api-plan.md`. It goes down one way while one child holds both ends,
+    and both ways only below the branch where they part, so a record under one bottom
+    branch costs one walk: `record_len` takes one walk and `read` two. An edit's walks
+    keep what they read, as before (note 9); its end half is the append's walk to the
+    end. The same step added a read cursor (`BTree::cursor`, `btree/cursor.rs`), which
+    keeps the path to the last place read so a scan reads each branch and leaf once,
+    and finds holes from the bottom-level entries without reading a leaf. That plan's
+    Implementation notes ("Step 5, faster walks") describe both.
