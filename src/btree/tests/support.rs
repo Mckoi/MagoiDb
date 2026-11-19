@@ -460,3 +460,31 @@ pub(super) fn open<S: BlockStore>(
 ) -> BTree<TestStore<S>> {
     BTree::open(store, Some(root), config).unwrap()
 }
+
+/// A record's bottom-level entries: a leaf as its block and size, a hole as `None` and
+/// its size.
+pub(super) type Bottom = Vec<(Option<BlockKey>, u64)>;
+
+/// Adds an entry to `out`, joining a hole to a hole before it.
+pub(super) fn push_entry(out: &mut Bottom, block: Option<BlockKey>, size: u64) {
+    match (block, out.last_mut()) {
+        (None, Some((None, n))) => *n += size,
+        _ => out.push((block, size)),
+    }
+}
+
+/// Record `key`'s bottom-level entries in version `at`, in order, with neighbouring
+/// holes joined.
+pub(super) fn bottom_of(tree: &BTree<TestStore>, at: Snapshot, key: u128) -> Bottom {
+    let mut out = Vec::new();
+    if let Some(root) = at.root() {
+        for d in dump(tree.store(), root).bottom() {
+            match *d {
+                Dump::Leaf { key: k, block, len } if k == key => out.push((Some(block), len)),
+                Dump::Hole { key: k, len } if k == key => push_entry(&mut out, None, len),
+                _ => {}
+            }
+        }
+    }
+    out
+}

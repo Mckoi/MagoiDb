@@ -49,7 +49,7 @@ pub use crate::partition::{
 };
 pub use error::Error;
 pub use local::{LocalConfig, LocalConnector};
-pub use record::{Record, RecordMut};
+pub use record::{Appender, Record, RecordMut};
 pub use tx::Tx;
 pub use view::{Keys, View};
 

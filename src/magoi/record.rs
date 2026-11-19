@@ -4,6 +4,7 @@
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+use super::tx::Noted;
 use super::{Connector, Error, LocalConnector, Store, Tx, check_key};
 use crate::btree::{BTree, RecordKey};
 
@@ -117,6 +118,10 @@ impl<C: Connector> Seek for Record<'_, C> {
 /// them, and if that fails the transaction's `commit` returns the error; `finish`
 /// reports it directly, and is what code should normally call.
 ///
+/// A write at the end is an ordinary change of the record, as for
+/// [`Tx::insert`]: [`append`](Self::append) is the explicit append, which merges with
+/// other clients' appends. Its bytes are gathered the same way, as a run of their own.
+///
 /// If applying the gathered bytes fails, they are dropped, and a position at their end
 /// goes back to where they started, so it is never past bytes that were not written.
 /// After any failed edit the handle reads the record's length again, since an edit
@@ -130,6 +135,8 @@ pub struct RecordMut<'a, C: Connector = LocalConnector> {
     /// Where the gathered run starts. It is never past `applied`.
     run_start: u64,
     run: Vec<u8>,
+    /// Whether the gathered run is of appended bytes, which start at `applied`.
+    appending: bool,
     capacity: usize,
     /// Whether `applied` may be wrong: an edit failed, and so did reading the length
     /// again. The next operation reads it first.
@@ -151,6 +158,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
             applied,
             run_start: 0,
             run: Vec::new(),
+            appending: false,
             capacity,
             stale: false,
             #[cfg(test)]
@@ -234,6 +242,39 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         Ok(())
     }
 
+    /// Adds `bytes` at the record's end, wherever the position is, as an explicit
+    /// append: in a `records` partition it merges with other clients' appends, as
+    /// [`Tx::append`] does. It first applies gathered writes, so a write at the end
+    /// followed by an append is an ordinary change. Appended bytes are gathered as
+    /// writes are, up to `write_buffer`, and applied as one append; `len` counts them.
+    /// The position is left at the record's end.
+    pub fn append(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // Gathered writes, or appended bytes that this would take past the buffer.
+        if !self.appending || self.run.len() + bytes.len() > self.capacity {
+            self.apply()?;
+        }
+        if self.run.is_empty() {
+            self.prepare()?;
+            self.run_start = self.applied;
+            // An append as large as the buffer is applied as it is.
+            if bytes.len() >= self.capacity {
+                self.append_now(bytes)?;
+                self.position = self.applied;
+                return Ok(());
+            }
+            self.appending = true;
+        }
+        self.run.extend_from_slice(bytes);
+        self.position = self.run_end();
+        if self.run.len() >= self.capacity {
+            self.apply()?;
+        }
+        Ok(())
+    }
+
     /// Applies the gathered bytes and ends the handle, reporting any failure.
     pub fn finish(mut self) -> Result<(), Error> {
         self.apply()
@@ -254,17 +295,24 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         Ok(())
     }
 
-    /// Applies the gathered run as one edit: it overwrites what is there and extends
-    /// past the end. After a failure the gathered bytes are dropped, and a position at
-    /// their end goes back to where they started.
+    /// Applies the gathered run as one edit: a write run overwrites what is there and
+    /// extends past the end, and an append run is one explicit append at the end.
+    /// After a failure the gathered bytes are dropped, and a position at their end goes
+    /// back to where they started. A position that a seek moved elsewhere stays where
+    /// it is, even past the end.
     fn apply(&mut self) -> Result<(), Error> {
+        let appending = std::mem::replace(&mut self.appending, false);
         if self.run.is_empty() {
             return Ok(());
         }
         let run = std::mem::take(&mut self.run);
         let start = self.run_start;
         let end = start + run.len() as u64;
-        let result = self.apply_run(start, &run);
+        let result = if appending {
+            self.append_now(&run)
+        } else {
+            self.apply_run(start, &run)
+        };
         if result.is_err() && self.position == end {
             self.position = start;
         }
@@ -284,6 +332,14 @@ impl<'a, C: Connector> RecordMut<'a, C> {
             }
         })?;
         self.applied = self.applied.max(start + bytes.len() as u64);
+        Ok(())
+    }
+
+    /// Applies `bytes` as one explicit append.
+    fn append_now(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let end = self.applied;
+        self.edit_as(Noted::Appended, end, |tree, key, _| tree.append(key, bytes))?;
+        self.applied += bytes.len() as u64;
         Ok(())
     }
 
@@ -322,7 +378,17 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         at: u64,
         f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
     ) -> Result<(), Error> {
-        self.tx.note(self.key)?;
+        self.edit_as(Noted::Replaced, at, f)
+    }
+
+    /// [`edit_at`](Self::edit_at), noting the key as `kind`.
+    fn edit_as(
+        &mut self,
+        kind: Noted,
+        at: u64,
+        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
+    ) -> Result<(), Error> {
+        self.tx.note_as(self.key, kind)?;
         #[cfg(test)]
         {
             self.edits += 1;
@@ -341,7 +407,8 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         if data.is_empty() {
             return Ok(0);
         }
-        if !self.run.is_empty() && self.position != self.run_end() {
+        // Appended bytes, or writes this does not continue, are applied first.
+        if !self.run.is_empty() && (self.appending || self.position != self.run_end()) {
             self.apply()?;
         }
         if self.run.is_empty() {
@@ -416,6 +483,67 @@ impl<C: Connector> Drop for RecordMut<'_, C> {
         {
             self.tx.error = Some(err);
         }
+    }
+}
+
+/// A handle whose `Write` makes explicit appends to one record of a transaction, so
+/// that `io::copy`, `BufWriter` and other writers can append. Made by
+/// [`Tx::appender`].
+///
+/// What is written is gathered, up to `write_buffer` bytes, and applied as one append
+/// when the buffer is full, on `flush` and on [`finish`](Self::finish). As for a
+/// [`RecordMut`], a handle dropped with bytes still gathered applies them, and if that
+/// fails the transaction's `commit` returns the error.
+pub struct Appender<'a, C: Connector = LocalConnector> {
+    inner: RecordMut<'a, C>,
+}
+
+impl<'a, C: Connector> Appender<'a, C> {
+    pub(super) fn open(tx: &'a mut Tx<C>, key: RecordKey) -> Result<Self, Error> {
+        Ok(Self {
+            inner: RecordMut::open(tx, key)?,
+        })
+    }
+
+    pub fn key(&self) -> RecordKey {
+        self.inner.key()
+    }
+
+    /// The record's length, the gathered bytes included.
+    pub fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// Applies the gathered bytes and ends the handle, reporting any failure.
+    pub fn finish(self) -> Result<(), Error> {
+        self.inner.finish()
+    }
+}
+
+impl<C: Connector> fmt::Debug for Appender<'_, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Appender")
+            .field("key", &self.inner.key)
+            .field("len", &self.inner.len())
+            .field("gathered", &self.inner.run.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Connector> Write for Appender<'_, C> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.inner.append(data)?;
+        Ok(data.len())
+    }
+
+    /// Applies the gathered bytes to the transaction's tree. It does not write the
+    /// tree to the store: only `commit` does.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(self.inner.apply()?)
     }
 }
 

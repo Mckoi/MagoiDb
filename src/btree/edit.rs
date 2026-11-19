@@ -23,13 +23,19 @@ pub(crate) enum Insert<'a> {
     /// written. Only inserted where the record has no entry the position falls
     /// inside, so they always go beside the entries there.
     Entries(&'a [Graft]),
+    /// Bytes added at the record's end by an append. They join the record's last
+    /// entry only if it is a dirty leaf, and otherwise go beside it as new leaves
+    /// marked [`appended`](super::node::Leaf::appended), so no leaf is read.
+    Append(&'a [u8]),
 }
 
 pub(crate) struct Splice<'a> {
     /// The record being edited.
     pub(crate) key: u128,
-    /// Absolute position of the record's first byte.
-    pub(crate) record_start: u64,
+    /// Whether the byte before `pos` belongs to the record, so that new bytes join the
+    /// record's own entries. A wrong answer sends the load phase down a path the apply
+    /// phase does not take, which then panics on a node it did not load.
+    pub(crate) joins_record: bool,
     /// Absolute position of the edit.
     pub(crate) pos: u64,
     /// Bytes removed from `pos` onward.
@@ -106,7 +112,7 @@ fn root_branch(root: &mut Option<Child>) -> &mut Branch {
 fn insert_target(sp: &Splice<'_>, total: u64) -> Option<u64> {
     if !sp.inserts() {
         None
-    } else if sp.pos > sp.record_start {
+    } else if sp.joins_record {
         Some(sp.pos - 1)
     } else if sp.pos + sp.del < total {
         Some(sp.pos + sp.del)
@@ -154,6 +160,8 @@ fn prepare<S: BlockStore>(
 
 /// Whether the insert walk, ending at this entry, adds to the leaf itself rather than
 /// putting new content beside it. Only called for an entry outside the removed range.
+/// Grafts and appends never need a leaf read: an append joins only a dirty leaf,
+/// which is in memory already.
 fn insert_changes_leaf(
     config: &BTreeConfig,
     entry: &Entry,
@@ -161,7 +169,10 @@ fn insert_changes_leaf(
     end: u64,
     sp: &Splice<'_>,
 ) -> bool {
-    if entry.key != sp.key || entry.is_hole() || matches!(sp.ins, Insert::Entries(_)) {
+    if entry.key != sp.key
+        || entry.is_hole()
+        || matches!(sp.ins, Insert::Entries(_) | Insert::Append(_))
+    {
         return false;
     }
     let inside = start < sp.pos && sp.pos < end;
@@ -188,6 +199,7 @@ fn load_leaf<S: BlockStore>(ctx: &Ctx<'_, S>, entry: &mut Entry) -> Result<(), B
             bytes,
             stored: Some(block),
             touched: ctx.clock,
+            appended: false,
         }));
     }
     Ok(())
@@ -291,6 +303,10 @@ fn insert_bottom(
     let entry = &mut node.entries[i];
     let size = entry.size;
     let inside = offset > 0 && offset < size;
+    debug_assert!(
+        !matches!(sp.ins, Insert::Append(_)) || entry.key != key || offset == size,
+        "an append that is not at its record's end"
+    );
     if let Insert::Entries(grafts) = sp.ins {
         debug_assert!(entry.key != key || !inside, "a graft inside an entry");
         node.entries
@@ -311,11 +327,24 @@ fn insert_bottom(
                 if offset > 0 {
                     new.push(Entry::hole(offset, key));
                 }
-                new.extend(leaf_entries(cap, clock, key, bytes.to_vec()));
+                new.extend(leaf_entries(cap, clock, key, bytes.to_vec(), false));
                 if offset < size {
                     new.push(Entry::hole(size - offset, key));
                 }
                 (i..i + 1, new)
+            }
+            // An append joins a dirty last leaf, which costs no read. The leaf keeps
+            // its own mark: one an ordinary edit made dirty is no pure append anyway.
+            (Child::Leaf(leaf), Insert::Append(bytes)) if leaf.stored.is_none() => {
+                leaf.bytes.extend_from_slice(bytes);
+                leaf.touched = clock;
+                if leaf.bytes.len() <= 2 * cap {
+                    entry.sync();
+                    return;
+                }
+                let appended = leaf.appended;
+                let bytes = std::mem::take(&mut leaf.bytes);
+                (i..i + 1, leaf_entries(cap, clock, key, bytes, appended))
             }
             // Bytes join a leaf that is below the cap, or that is already a dirty
             // buffer, which costs no read. Appends then leave every buffer but the
@@ -331,8 +360,9 @@ fn insert_bottom(
                     entry.sync();
                     return;
                 }
+                let appended = leaf.appended;
                 let bytes = std::mem::take(&mut leaf.bytes);
-                (i..i + 1, leaf_entries(cap, clock, key, bytes))
+                (i..i + 1, leaf_entries(cap, clock, key, bytes, appended))
             }
             (Child::Leaf(leaf), Insert::Hole(n)) if inside => {
                 let tail = leaf.bytes.split_off(offset as usize);
@@ -350,7 +380,8 @@ fn insert_bottom(
             (Child::Stored(_), Insert::Hole(_)) if inside => {
                 panic!("an edit reached a leaf that was not loaded")
             }
-            // At the edge of a leaf that stays as it is: the content goes beside it.
+            // At the edge of a leaf that stays as it is, a hole, or a leaf an append
+            // does not join: the content goes beside it.
             _ => (beside, new_content(config, clock, key, &sp.ins)),
         }
     };
@@ -359,23 +390,25 @@ fn insert_bottom(
 
 /// Entries holding new content for record `key`.
 fn new_content(config: &BTreeConfig, clock: u64, key: u128, ins: &Insert<'_>) -> Vec<Entry> {
+    let cap = config.max_leaf_size;
     match ins {
         Insert::Nothing => Vec::new(),
-        Insert::Bytes(bytes) => leaf_entries(config.max_leaf_size, clock, key, bytes.to_vec()),
+        Insert::Bytes(bytes) => leaf_entries(cap, clock, key, bytes.to_vec(), false),
+        Insert::Append(bytes) => leaf_entries(cap, clock, key, bytes.to_vec(), true),
         Insert::Hole(n) => vec![Entry::hole(*n, key)],
         Insert::Entries(grafts) => grafts.iter().map(|g| g.entry(key)).collect(),
     }
 }
 
-/// Dirty leaves holding `bytes`. A buffer over twice the leaf cap is cut into full
-/// buffers with the remainder last.
-fn leaf_entries(cap: usize, clock: u64, key: u128, bytes: Vec<u8>) -> Vec<Entry> {
+/// Dirty leaves holding `bytes`, marked `appended` or not. A buffer over twice the
+/// leaf cap is cut into full buffers with the remainder last.
+fn leaf_entries(cap: usize, clock: u64, key: u128, bytes: Vec<u8>, appended: bool) -> Vec<Entry> {
     if bytes.len() <= 2 * cap {
-        return vec![Entry::leaf(bytes, key, clock)];
+        return vec![Entry::dirty_leaf(bytes, key, clock, appended)];
     }
     bytes
         .chunks(cap)
-        .map(|chunk| Entry::leaf(chunk.to_vec(), key, clock))
+        .map(|chunk| Entry::dirty_leaf(chunk.to_vec(), key, clock, appended))
         .collect()
 }
 

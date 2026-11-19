@@ -4,10 +4,14 @@ This is for whoever continues the work, a person or a new session. It says what 
 original request asked for, what is done, and how to do the rest. Read `CLAUDE.md`
 first for the architecture, then this, then each plan before you build from it.
 
-Written on 18 November 2026, and kept up to date as the work goes on. The work up to
-and including the review's fixes (section 6) is committed, as `046278b`. What came
-after it is in the working tree and not committed: see section 2. The user makes every
-commit.
+Written on 18 November 2026, and kept up to date as the work goes on; last updated on
+19 November 2026, when item 3 was finished. Everything up to the end of item 2 is
+committed: throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`,
+and the client API plan's steps 1 to 4 with their review's fixes (section 7) as
+`2fa7d76`. Item 3, the append plan, is finished: built, reviewed, the review's findings
+fixed, and every question the build raised answered by the user (section 8). It is in
+the working tree, not committed, waiting for the user's review and commit. Item 4 comes
+after that commit. The user makes every commit.
 
 ## 1. The original request
 
@@ -49,9 +53,9 @@ The rules that came with it, to keep following:
 | Item | State |
 | --- | --- |
 | 1. Throughput steps 1 to 4 | Done. Step 5 and the tidy-up (step 6) are items 5 below. |
-| 2. Client API steps 1 to 4 | Done, not committed: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. Waiting for the user's commit before item 3. |
-| 3. Append steps 1 to 5 | Not started. Its review is unfinished, and assumptions 1, 2, 4, 5 and 6 are open. |
-| 4. Client API step 5 and tidy-up | Not started. |
+| 2. Client API steps 1 to 4 | Done and committed as `2fa7d76`: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. |
+| 3. Append steps 1 to 5 | Done, all six steps, tidy-up included; not committed. The user asked on 19 November 2026 to build every remaining step and to review and commit once the plan was done. Every assumption answered (all accepted as written), the build reviewed and every finding fixed or left for the user (section 8), and the user accepted `compact`'s three readings of section 8 as built. 406 unit tests and 3 doc tests pass, clippy and fmt are clean, and both simulator baseline tests pass unchanged. A final review found nothing serious, and its one open point was settled by the user (section 8). Waiting for the user's commit. |
+| 4. Client API step 5 and tidy-up | Not started. Next, once item 3 is committed. |
 | 5. Throughput step 5 and tidy-up | Not started. Step 5 waits on the gate in section 8 of that plan. |
 
 Work done beyond the request, at the user's direction:
@@ -67,8 +71,8 @@ Work done beyond the request, at the user's direction:
   checks found that the model tests passed with a rule broken on purpose.
 
 `CLAUDE.md`'s Architecture section describes the code as it is now, throughput steps 1
-to 4 included. Each plan's Implementation notes say where the code departs from it,
-with the numbers measured.
+to 4 and the whole append plan included. Each plan's Implementation notes say where the
+code departs from it, with the numbers measured.
 
 ## 3. How to continue
 
@@ -78,7 +82,7 @@ Section 6 lists the four bugs the review found and the small fixes. All are fixe
 with a test for each, and recorded in the throughput and load-findings plans'
 Implementation notes. 323 tests passed. All of it is committed in `046278b`.
 
-### Item 2: the client API plan, steps 1 to 4
+### Item 2: the client API plan, steps 1 to 4 (done, committed as `2fa7d76`)
 
 1. **Ask the user** about the open assumptions. *Done:* the user accepted 1 to 5, 7
    and 8 as written, on 18 November 2026. The plan's "Your answers" records it, the
@@ -111,28 +115,62 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
    `std::fs::File::try_lock` (stable in Rust 1.100; a second lock fails, in the same
    process too).
 
-### Item 3: the append plan, steps 1 to 5
+### Item 3: the append plan, steps 1 to 5 (done, not committed)
 
 1. **Finish its review first**, as the request says: read it against the code (the
    B-tree's flush and partial flush changed in throughput step 4, and the `records`
    merge is as in `partition/merge.rs`), list problems, and let the user accept fixes.
-2. **Ask about assumptions 1, 2, 4, 5 and 6.**
-3. **Build steps 1 to 5** of its section 11. Step 4 needs the client API plan's steps 2
-   and 3.
-4. **Carry the `appended` flag through the partial flush.** Throughput step 4 is built,
-   so this plan is the second of the two that touch the leaf writer: the leaves a
-   `write_many` batch did not write are put back in `write_marked_leaves`
-   (`btree/pressure.rs`), where unwritten pieces of one leaf next to each other go back
-   as one dirty leaf. That is where the flag must survive. The plan's section 4 says
-   so, and its failed-partial-flush test must cover it.
+   *Done:* the findings are the plan's last section, "Review against the code". On 19
+   November 2026 the user accepted all of them, with the proposed answer to each of
+   the three choices: only declared appends take the new-leaf path (other end-writes
+   keep today's), `RecordMut::append` gathers its bytes and `Tx::appender` is added,
+   and `compact` packs leaves itself, keeping holes of at least `small_hole_cutoff`.
+   The fixes are folded into the plan's sections, and its "Your answers" records them.
+   Build step 3 now also moves the six callers of the write-set functions, and the
+   partition model test's write-set expectation changes (the plan says so).
+2. **Ask about assumptions 1, 2, 4, 5 and 6.** *Done:* on 19 November 2026 the user
+   accepted all five as written. The plan's "Your answers" records it, the points are
+   marked **(agreed)** where the plan states them, and the Status line says agreed.
+3. **Build steps 1 to 5** of its section 11. *Done.* Step 1 was built and reported on
+   its own; the user then asked to build every remaining step and review and commit the
+   plan as a whole, so steps 2 to 5 ran one after another, each ending with the three
+   checks passing. The plan's Implementation notes have a part for each step, with its
+   tests and the mutation checks run on it:
+   1. prefix compare and suffix grafts (`same_prefix_at`, `clone_suffix`): 371 unit
+      tests;
+   2. `BTree::append`, the end walk, `joins_record`, the `appended` flag and the tidy
+      exemptions: 378;
+   3. the write set's kinds and the merge rule, with every caller of the write-set
+      functions moved: 388;
+   4. the client API (`Tx::append`, `RecordMut::append`, `Tx::appender`, the kinds, no
+      noting for edits of no bytes): 392;
+   5. compaction (`BTree::compact`, `Tx::compact` and its merge case): 402.
+   Each with 3 doc tests, clippy and fmt clean.
+4. **Carry the `appended` flag through the partial flush.** *Done*: unwritten pieces
+   that `write_marked_leaves` (`btree/pressure.rs`) puts back keep the flag of the leaf
+   they came from, with a test of a failed partial flush's put-back. (One put-back path,
+   unwritten pieces before a written piece of one leaf, has no test; see section 8.)
 5. **Then its tidy-up** (its step 6): `CLAUDE.md`, and the partition plan's description
-   of the `records` write set.
+   of the `records` write set. *Done*, and the client API plan's description of writes
+   at a record's end too.
+6. **Review the build.** *Done*: two agents reviewed it, and their findings were fixed,
+   with a test for each, taking the count to 405 (section 8). On 19 November 2026 the
+   user accepted `compact`'s three readings of the plan's section 8 as built; the plan's
+   "Your answers" records it and its Status line says built.
 
 ### Item 4: the client API plan, step 5, then its tidy-up
 
-The combined bounds walk, then the read cursor, then hole-aware seeking (its section
-9). Then the tidy-up: `CLAUDE.md`'s Architecture section, and the notes in the other
-plans.
+Start once the user has committed item 3. The combined bounds walk, then the read
+cursor, then hole-aware seeking (its section 9). Then the tidy-up: `CLAUDE.md`'s
+Architecture section, and the notes in the other plans.
+
+Before building, check its Status line and open assumptions, and read section 9 against
+the code as it now is. The append plan changed the walks in `btree/locate.rs`:
+`record_end_keeping` (an append's one walk to the end, carrying whether the byte before
+it is the record's) should follow whatever step 5 does to `record_bounds_keeping`, as
+the client API plan's section 9 now says; `record_pieces` takes a length limit; and
+there are new walks for suffix grafts (`suffix_grafts`) and compaction
+(`record_spans`). `Splice::record_start` is now `joins_record`.
 
 ### Item 5: throughput step 5, then its tidy-up
 
@@ -198,6 +236,11 @@ matter to the user's choices.
   next startup.
 - **Throughput step 4**: a window of several allocations in which a server stays silent
   has no targeted test.
+- **From the append plan** (section 8 has the details): a failed apply inside `write` or
+  `append` on a record handle drops the gathered bytes and reports only to that caller,
+  as writes did before; the partition model test can hang rather than fail, a stall in
+  the simulator (`docs/model-test-hang-plan.md`); and one put-back path of the partial
+  flush has no test.
 
 ## 6. The review of this work
 
@@ -273,7 +316,7 @@ them.
 
 ## 7. The review of item 2
 
-An agent reviewed the client API work (steps 1 to 4) against the plan and the code
+Committed with item 2, as `2fa7d76`. An agent reviewed the client API work (steps 1 to 4) against the plan and the code
 under it. Each finding was checked against the code, and the user chose to fix them
 all. The client API plan's Implementation notes ("After a review of steps 1 to 4")
 record each fix and its test.
@@ -295,3 +338,108 @@ record each fix and its test.
   startup and shutdown order, the wire messages, and that the in-doubt, wait and
   handle-failure tests take the paths they are named for. No departure from a decided
   or agreed point.
+
+## 8. The append plan's build (item 3)
+
+Built on 19 November 2026, all six steps, at the user's request to finish the plan and
+review and commit it as a whole. Finished, and not committed: waiting for the user's
+review and commit. The plan's Implementation notes have a part for each step, with its
+tests and the mutation checks run on it, and a part on the review.
+
+Final checks: 406 unit tests and 3 doc tests pass, `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` are clean, and both simulator baseline tests pass
+unchanged. The load tool's `commits` scenario ran cleanly on the development PC (no
+rejections), as a smoke test of the new write set on real threads and disk.
+
+New files: `src/btree/tests/append.rs` (the `append` and `compact` cases) and
+`src/magoi/tests/appends.rs` (appends and compaction through the client API).
+
+### Where the build reads the plan freely (accepted)
+
+None of these changes an outcome the plan states. The first two touch the wording of
+points marked **(agreed)** in section 8, and were built before asking, against the
+rule in section 1. On 19 November 2026 the user accepted the three readings put to
+them: `compact` writes the zeros itself and starts back from the first fragment (1),
+and rewrites in same-length pieces (2). The plan records it in "Your answers" and at
+each point. Entering a split long hole again as one (in 1) keeps the agreed rule that
+long holes stay holes, so it needed no answer. Items 3 to 5 fill in cases the plan
+does not address and were not put to the user one by one; item 3 widens the wording of
+the agreed start rule, for dirty leaves in memory only:
+
+1. **`compact` writes short holes as zeros itself** (section 8 says "by the flush's own
+   rule"). The flush tidies only within one pool of bottom branches, so a short hole it
+   zeroed at a pool boundary would leave a short leaf before a leaf, and a second
+   compaction would not be a no-op. The outcome is the one the plan states: holes of at
+   least `small_hole_cutoff` stay, shorter ones next to a rewritten run become zeros.
+   To make it hold at every boundary, `compact` also starts back from the first
+   fragment over the short holes, short leaves and dirty leaves just before it, to the
+   last clean full leaf or long hole: the review found that taking in less leaves a
+   fragment once flushed. So in that case it rewrites a little before "the first leaf
+   below the cap with another leaf after it". And a long hole whose pieces lie in
+   different bottom branches is entered again as one entry, so that the flush keeps it
+   a hole. The other choice was the plan's wording exactly, with a second compaction
+   sometimes finding a little more to do; the user chose the build's reading.
+2. **`compact` rewrites in pieces of the same length** (`replace` of whole entries),
+   rather than removing a run and inserting its bytes again. A failure part way then
+   loses nothing; with remove-then-insert, the bytes not yet put back would be lost
+   from the working tree.
+3. **A fragment** is a leaf that is not a whole number of full leaves, which for
+   stored leaves is "below the cap", and also covers a dirty leaf in memory over the
+   cap.
+4. **`Tx::compact` notes the key when the compaction fails too**, as for every other
+   edit, since part of the record may be rewritten; one that changes nothing notes
+   nothing, as the plan says.
+5. **`clone_suffix` reads the path to the record's start** as well as the branches over
+   the suffix (one branch a level), since where `offset` lies is known only from there.
+
+### Also found
+
+- **Two tests' expectations changed with the write-set format**, both in `magoi`:
+  `the_write_set_holds_exactly_the_keys_edited` (pairs, then kinds) and
+  `a_record_cut_to_nothing_is_gone_and_system_keys_open_for_reading_only` (a one-entry
+  write set is 25 bytes, not 16). The partition model test's expectation changed as
+  the plan said.
+- **Three model tests do more each run**, so their sequences of calls differ from
+  before: the B-tree model test (now also grafting suffixes, appending and compacting;
+  its roll is 132 values, from 110), the record handle model test (now also appending;
+  13 values, from 12) and the partition model test (now also appending). No assertion
+  was removed or weakened.
+- **The partition model test can hang rather than fail**, seen with the merge broken
+  on purpose. As first written here, an assertion in its `check` while hosted client
+  threads run did not end the test; a later look showed that wrong. A check made to
+  fail on purpose fails the test in seconds. The hang is a stall in the simulator: a
+  stopped worker thread holds the turn while blocked outside it, so no thread runs
+  again. `docs/model-test-hang-plan.md` plans the investigation and fix.
+- **No test reaches one put-back path** of the partial flush (unwritten pieces before a
+  written piece of one leaf): `TestStore`'s `write_many` never answers `Ok` after an
+  `Err`.
+
+### The review of item 3
+
+Two agents reviewed the build, one on the tree and one on the merge and the client
+API. No wrong bytes, panics, lost edits or broken invariants. Fixed: `compact` could
+leave a fragment once flushed (above), and could let the flush fill a long hole whose
+pieces lay under different parents (now entered again as one hole); a boundary test
+that proved less for a missing record; a missing test of failing appends; and three
+comments. Left for the user, not decided yet: a failed apply inside `write` or
+`append` drops the gathered bytes and reports only to that caller (a `BufWriter`
+dropped unflushed loses them; a retried append that failed part way repeats its first
+pieces), as writes already did; making every such failure fail `commit` is a change to
+the client API's error handling. The plan's Implementation notes, "After a review of
+the whole build", list each point.
+
+### The final review
+
+One more agent reviewed the whole working tree: nothing serious, the three checks
+passed, no test weakened or deleted. Its points, as the append plan's Implementation
+notes ("After a final review") record them: the documents now agree on what the user
+accepted about `compact`; the account of the model test hang is corrected (above);
+and a test now checks that a failed append or compaction is noted with its kind (406
+unit tests). One point needed the user: `compact` can leave a fragment once flushed
+when the record has another pending edit before its first fragment (a dirty leaf
+beside a short hole, ahead of a clean full leaf). Bytes and declarations are
+unaffected. The user chose not to move the start rule for it, since one short leaf in
+a rare case matters little and the next compaction packs it; the promise of a packed
+record once flushed is narrowed to records with no other pending edit, in the code's
+docs and `CLAUDE.md`, and the B-tree model test's after-flush check (new in this work)
+is narrowed to match.

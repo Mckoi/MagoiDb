@@ -241,8 +241,9 @@ impl<C: Connector> Tx<C> {
   every type. The one way to write one is `put_system`.
 - **The write set.** In a `records` partition the transaction notes each key it
   edits, and at commit it writes them with `write_write_set`. The transaction writes
-  no write set for other types. The append plan adds a second kind of entry to the
-  write set.
+  no write set for other types. The append plan, built since, gives each entry a
+  kind: replaced, appended or compacted (its section 6), decided as each key is
+  noted; an edit of no bytes notes nothing.
   - A key is noted before its edit is applied. A large write is applied in pieces,
     and one that fails partway leaves the earlier pieces in the tree.
 - **`put_system(key, bytes)`** replaces a whole system record. **(agreed)** It is for
@@ -395,13 +396,16 @@ it up to date through its own edits, which nothing else can change while it is o
 walk that can fail, which is why `record` and `record_mut` both return a `Result`.
 **(agreed)**
 
-**Writes at the end are cheap.** A write run that starts at the record's length is
-applied with `BTree::append`, so `seek(SeekFrom::End(0))` followed by `write_all` reads
-no leaf. `BTree::append` comes with the append plan (its step 2), after steps 1 to 4
-here, so until then such a run is applied with the tree's `write` at the end. It is still an ordinary change in the write set, and conflicts with another
-client's change to the record. Only the explicit `append` calls that the append plan
-adds merge with other clients' appends (its section 6). Until that plan is built, a
-write at the end is an ordinary write.
+**Writes at the end are ordinary writes.** A write run that starts at the record's
+length is applied with the tree's `write`, which joins the record's last leaf (reading
+it once in a commit if it is stored and not full), so ordinary records do not gain a
+leaf with every commit. It is an ordinary change in the write set, and conflicts with
+another client's change to the record. This first said such a run would be applied
+with `BTree::append`; the append plan's review chose instead that only declared
+appends take that path **(agreed there)**, since `BTree::append` adds a leaf per commit
+that a record which never merges gains nothing from. The explicit appends,
+`Tx::append`, `RecordMut::append` and `Tx::appender`, use `BTree::append`, read no leaf,
+and merge with other clients' appends (the append plan's section 6).
 
 ## 8. Views
 
@@ -444,7 +448,9 @@ which `keys` needs from the start. The rest come in build step 5, in `src/btree/
    first entry whose key is above `key`. The bottom-level entry it reaches belongs to
    the next record. `Tx::keys` and `View::keys` iterate with it, and skip system keys.
 
-The append plan adds a walk to a record's end alone, for appends.
+The append plan added a walk to a record's end alone, for appends
+(`locate::record_end_keeping`). It should follow whatever step 1 here does to
+`record_bounds_keeping`.
 
 ## 10. Errors
 
@@ -619,7 +625,8 @@ throughput and load-findings work:
 
 - **`BTree::append` does not exist yet.** It comes with the append plan's step 2, so
   until then a write run at a record's end is applied with the tree's `write` (section
-  7 now says so).
+  7 now says so). The append plan then kept it so: only its explicit appends use
+  `BTree::append`.
 - **The load tool** was built first, on the clients directly (section 13 now says so).
 - **The partition client** keeps where it found each primary, and `commit` starts from
   that cached location. Nothing here depends on it: `resume` from any set of the pool
@@ -739,8 +746,9 @@ Step 3, the record handles, is built (`src/magoi/record.rs`). What it fills in:
 - **Both handles** have `key`, `len` and `is_empty`, and `Debug`. `RecordMut::len`
   counts the gathered bytes.
 - **The write buffer.** A run is applied as one `replace` of the bytes it overwrites,
-  or as a `write` when it starts at the record's end (section 7's note on
-  `BTree::append`). A write at least as large as the buffer is applied as it is,
+  or as a `write` when it starts at the record's end (section 7). Since the append
+  plan, `RecordMut::append` gathers its bytes as a run of its own, applied as one
+  `BTree::append`. A write at least as large as the buffer is applied as it is,
   without being copied, so `write_buffer` 0 applies every write as it comes.
 - **Holes for writes past the end** are opened when a run starts there, with a
   `shift` at the record's end, so the run itself always starts within the record.
@@ -829,3 +837,12 @@ each with a test that fails without its fix where it is a code change. 363 tests
   first epoch's no-op entry, at index 1.
 
 The review found no departure from a decided or agreed point.
+
+### After the append plan
+
+The append plan (`docs/append-plan.md`, built on 19 November 2026) added to this API:
+`Tx::append`, `RecordMut::append`, `Tx::appender` (an `Appender`, whose `Write`
+appends) and `Tx::compact`; a kind for each key of the write set, decided when the key
+is noted; and no noting for edits of no bytes, through `Tx` as through a handle.
+Writes at a record's end made any other way stay ordinary writes (section 7). The
+append plan's Implementation notes give the details and the tests.

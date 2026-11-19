@@ -435,7 +435,9 @@ type's clients and its function:
   the set names, it checks the head against the base. It never reads the write set of
   another commit.
 - **After a merge.** The function clones the proposal's write set onto the head, so
-  the head's write set describes the commit that produced it.
+  the head's write set describes the commit that produced it. (`records` writes it
+  again instead when it grafts an append, so that it says where the bytes landed: see
+  below.)
 
 The function believes what the proposal's write set says. A change the client leaves out
 is published on `Accept` and silently dropped on `Merge`. The damage stops there: later
@@ -455,6 +457,21 @@ filesystem example:
   detail.
 - Otherwise, for each key in the proposal's list, `clone_record(proposal, key)` onto the
   head. Then `clone_record(proposal, WRITE_SET)`. Then `Merge`.
+
+**Extended by the append plan** (`docs/append-plan.md`, built on 19 November 2026).
+The write set is now a sorted list of 25-byte entries, `[key u128][kind u8][value u64]`,
+one for each record: replaced (kind 0, value 0), appended from the record's length in
+the base (kind 1), or compacted up to it (kind 2). A list in the old format of bare
+16-byte keys does not decode, which is a conflict with no detail. A record the head did
+not change is still cloned whole, whatever its kind. An appended record the head did
+change merges when the head and the proposal both kept the base's first `from` bytes
+as the same leaves and holes: the proposal's bytes from `from` on are grafted after the
+head's (`clone_suffix`), so concurrent appends land in commit order, and the write set
+is written again with that `from` set to the record's length in the head. A compacted
+record the head changed merges when it kept its length and the head kept the base's
+bytes: the proposal's record is taken and the head's suffix grafted after it. Anything
+else the head changed is a conflict, as before. The append plan's sections 6 to 8 give
+the rules and the reasons.
 
 In your example, with the tables as two records, client B's commit clones the `Notes`
 record onto the head. The worker writes new branches and no leaves.
@@ -950,7 +967,8 @@ round:
 - nothing from a rejected commit is in the head
 - a commit that ended `InDoubt` is either wholly in the head or wholly absent
 - for `records`, each entry's write set matches the difference between its tree and
-  the tree before it
+  the tree before it: since the append plan, an appended record's `from` is its length
+  in the entry before
 
 **Threads.** One end-to-end test on `LocalNetwork`: a lookup service, block servers,
 three partition servers and several clients committing at once.
@@ -1269,3 +1287,12 @@ went first. Where the code differs from the plan or adds to it:
     Ignoring a late `Committed` from an earlier primary loses no answer: the entry is
     in the new primary's log, which answers it under rule 2.
 
+### After the append plan
+
+The append plan (`docs/append-plan.md`, built on 19 November 2026) changed the `records`
+type in place, as its assumption 1 agreed: the write set gained a kind for each record
+(section 6 above now says so), and `Records::evaluate` merges explicit appends and
+compactions as well as records the head did not change. `encode_write_set`,
+`decode_write_set` and `write_write_set` take `(RecordKey, Change)` pairs. The model test
+of section 16 now also appends, and expects each appended record's `from` to be its
+length in the entry before.

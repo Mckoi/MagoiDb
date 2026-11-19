@@ -3,8 +3,9 @@
 //! network drops, delays, duplicates and reorders frames, and partition servers,
 //! block servers and the lookup service stop and restart. A client resumes a commit
 //! that ended in doubt, but not always before its next one, so that an earlier commit
-//! is resumed after a later one. After every round the log and the head are checked
-//! against what the clients were told.
+//! is resumed after a later one. Some edits replace a record and some append to it,
+//! so that appends from the same base are merged one after the other. After every
+//! round the log and the head are checked against what the clients were told.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -18,8 +19,20 @@ use crate::wire::LogEntry;
 /// Records are keyed `0..KEYS`, so commits often touch the same ones.
 const KEYS: u128 = 6;
 
-/// What one commit changed: each record's new bytes, empty for a removed record.
-type Changes = BTreeMap<u128, Vec<u8>>;
+/// One commit's edit of one record.
+#[derive(Debug, Clone)]
+enum Edit {
+    /// The record's new bytes, empty for a removed record.
+    Set(Vec<u8>),
+    /// Bytes appended, declared from `from`, the record's length in the base.
+    Append { bytes: Vec<u8>, from: u64 },
+}
+
+/// What one commit changed.
+type Changes = BTreeMap<u128, Edit>;
+
+/// The records of one version.
+type Contents = BTreeMap<u128, Vec<u8>>;
 
 /// Everything the clients proposed and were told.
 #[derive(Debug, Default)]
@@ -31,9 +44,10 @@ struct History {
     rejected: BTreeSet<u64>,
     in_doubt: BTreeSet<u64>,
     /// How many transactions ended each way: committed, rejected, in doubt, not sent;
-    /// of the committed, how many were merged; and of the rejected, how many were
-    /// superseded.
-    counts: [u64; 6],
+    /// of the committed, how many were merged; of the rejected, how many were
+    /// superseded; and how many appends landed after bytes another commit appended
+    /// since their base.
+    counts: [u64; 7],
 }
 
 /// A client's partition client and tree.
@@ -88,25 +102,52 @@ impl Client {
             return;
         };
         self.tree.reopen(head.root);
-        let mut changes = Changes::new();
+        let mut picked: BTreeMap<u128, Option<Vec<u8>>> = BTreeMap::new();
         for _ in 0..1 + self.rng.below(2) {
             let key = self.rng.below(KEYS as u64) as u128;
-            let bytes = if self.rng.one_in(8) {
-                Vec::new()
+            let edit = if self.rng.one_in(3) {
+                let n = 1 + self.rng.below(20) as usize;
+                Some(self.rng.bytes(n))
             } else {
-                let n = 1 + self.rng.below(40) as usize;
-                self.rng.bytes(n)
+                None
             };
-            changes.insert(key, bytes);
+            picked.insert(key, edit);
         }
-        let applied = changes.iter().all(|(&key, bytes)| {
-            let len = self.tree.record_len(rk(key));
-            len.and_then(|len| self.tree.replace(rk(key), 0, len, bytes))
-                .is_ok()
-        });
-        let keys: Vec<RecordKey> = changes.keys().map(|&k| rk(k)).collect();
+        // Each record is edited once, so its length before its edit is the base's.
+        let mut changes = Changes::new();
+        let mut declared = Vec::new();
+        let mut applied = true;
+        for (key, append) in picked {
+            let Ok(len) = self.tree.record_len(rk(key)) else {
+                applied = false;
+                break;
+            };
+            let (edit, change, result) = match append {
+                Some(bytes) => {
+                    let result = self.tree.append(rk(key), &bytes);
+                    let edit = Edit::Append { bytes, from: len };
+                    (edit, merge::Change::Appended { from: len }, result)
+                }
+                None => {
+                    let bytes = if self.rng.one_in(8) {
+                        Vec::new()
+                    } else {
+                        let n = 1 + self.rng.below(40) as usize;
+                        self.rng.bytes(n)
+                    };
+                    let result = self.tree.replace(rk(key), 0, len, &bytes);
+                    (Edit::Set(bytes), merge::Change::Replaced, result)
+                }
+            };
+            changes.insert(key, edit);
+            declared.push((rk(key), change));
+            if result.is_err() {
+                applied = false;
+                break;
+            }
+        }
         let flushed = applied
-            && merge::write_write_set(&mut self.tree, &keys).is_ok()
+            && merge::write_write_set(&mut self.tree, &declared).is_ok()
             && self.tree.flush().is_ok();
         if !flushed {
             self.tree.discard();
@@ -155,9 +196,9 @@ impl Client {
 }
 
 /// Reads every record of the version `root` as a map, missing records left out.
-fn contents(tree: &BTree<ClusterBlockStore<SimEndpoint>>, root: Option<u128>) -> Changes {
+fn contents(tree: &BTree<ClusterBlockStore<SimEndpoint>>, root: Option<u128>) -> Contents {
     let at = Snapshot::at(root.map(BlockKey::from_u128));
-    let mut out = Changes::new();
+    let mut out = Contents::new();
     for key in 0..KEYS {
         let len = patiently(|| tree.record_len_at(at, rk(key)));
         if len > 0 {
@@ -240,9 +281,11 @@ fn check(
     );
 
     // Each entry's tree is the one before with its commit's changes, and its write
-    // set names exactly those records. So the head is the model with the log's
-    // commits applied in order, and a commit in doubt is wholly in or wholly out.
-    let mut model = Changes::new();
+    // set names exactly those records, an append from the record's length in the
+    // entry before, where its bytes landed. So the head is the model with the log's
+    // commits applied in order, appends after whatever was committed first, and a
+    // commit in doubt is wholly in or wholly out.
+    let mut model = Contents::new();
     for entry in &committed[..*checked as usize] {
         if !entry.is_no_op() {
             apply(&mut model, &h.changes[&entry.commit_id]);
@@ -250,20 +293,35 @@ fn check(
     }
     let changes = h.changes.clone();
     drop(h);
+    let mut landed_later = 0;
     for entry in &committed[*checked as usize..] {
         if entry.is_no_op() {
             continue;
         }
         let declared = &changes[&entry.commit_id];
+        let expected: Vec<(RecordKey, merge::Change)> = declared
+            .iter()
+            .map(|(&key, edit)| {
+                let change = match edit {
+                    Edit::Set(_) => merge::Change::Replaced,
+                    Edit::Append { from, .. } => {
+                        let now = model.get(&key).map_or(0, |r| r.len() as u64);
+                        landed_later += u64::from(now != *from);
+                        merge::Change::Appended { from: now }
+                    }
+                };
+                (rk(key), change)
+            })
+            .collect();
         apply(&mut model, declared);
         let ctx = format!("entry {}: {context}", entry.index);
         assert_eq!(contents(&reader.tree, entry.root), model, "{ctx}");
         let at = Snapshot::at(entry.root.map(BlockKey::from_u128));
         let len = reader.tree.record_len_at(at, merge::WRITE_SET).unwrap();
         let bytes = reader.tree.read_at(at, merge::WRITE_SET, 0, len).unwrap();
-        let keys: Vec<RecordKey> = declared.keys().map(|&k| rk(k)).collect();
-        assert_eq!(bytes, merge::encode_write_set(&keys), "{ctx}");
+        assert_eq!(bytes, merge::encode_write_set(&expected), "{ctx}");
     }
+    history.lock().unwrap().counts[6] += landed_later;
     assert_eq!(
         contents(&reader.tree, head.root.map(BlockKey::as_u128)),
         model,
@@ -272,12 +330,16 @@ fn check(
     *checked = head.index;
 }
 
-fn apply(model: &mut Changes, changes: &Changes) {
-    for (&key, bytes) in changes {
-        if bytes.is_empty() {
-            model.remove(&key);
-        } else {
-            model.insert(key, bytes.clone());
+fn apply(model: &mut Contents, changes: &Changes) {
+    for (&key, edit) in changes {
+        match edit {
+            Edit::Set(bytes) if bytes.is_empty() => {
+                model.remove(&key);
+            }
+            Edit::Set(bytes) => {
+                model.insert(key, bytes.clone());
+            }
+            Edit::Append { bytes, .. } => model.entry(key).or_default().extend(bytes),
         }
     }
 }
@@ -320,7 +382,7 @@ fn hosted_client(
 
 #[test]
 fn the_model_with_faults() {
-    let mut totals = [0u64; 6];
+    let mut totals = [0u64; 7];
     for seed in 0..3u64 {
         let mut c = cluster_setup(
             &format!("partition_model_{seed}"),
@@ -433,15 +495,16 @@ fn the_model_with_faults() {
         assert!(h.counts[0] > 20, "seed {seed}: {:?}", h.counts);
         assert!(faults > 0, "seed {seed}");
         eprintln!(
-            "seed {seed}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded: {:?}; {} entries; {:?}",
+            "seed {seed}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded, appends landed later: {:?}; {} entries; {:?}",
             h.counts,
             checked,
             c.network.stats()
         );
     }
-    // Merges, conflicts, commits in doubt and superseded commits all happened.
+    // Merges, conflicts, commits in doubt, superseded commits and appends grafted
+    // after other appends all happened.
     assert!(
-        totals[1] > 0 && totals[2] > 0 && totals[4] > 0 && totals[5] > 0,
+        totals[1] > 0 && totals[2] > 0 && totals[4] > 0 && totals[5] > 0 && totals[6] > 0,
         "{totals:?}"
     );
 }

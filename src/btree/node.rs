@@ -72,6 +72,10 @@ pub(crate) struct Leaf {
     pub(crate) stored: Option<BlockKey>,
     /// When the leaf was last loaded, edited or written, for memory pressure.
     pub(crate) touched: u64,
+    /// Made by an append and not yet written: it starts at or after where its record
+    /// ended before, so the flush's tidying leaves the entries before it alone. Cleared
+    /// once the leaf is written.
+    pub(crate) appended: bool,
 }
 
 /// A branch held in memory.
@@ -114,15 +118,26 @@ impl Entry {
 
     /// A new dirty leaf holding `bytes`.
     pub(crate) fn leaf(bytes: Vec<u8>, key: u128, touched: u64) -> Self {
+        Self::dirty_leaf(bytes, key, touched, false)
+    }
+
+    /// A new dirty leaf holding `bytes`, marked [`appended`](Leaf::appended) or not.
+    pub(crate) fn dirty_leaf(bytes: Vec<u8>, key: u128, touched: u64, appended: bool) -> Self {
         Self {
             size: bytes.len() as u64,
             child: Child::Leaf(Box::new(Leaf {
                 bytes,
                 stored: None,
                 touched,
+                appended,
             })),
             key,
         }
+    }
+
+    /// Whether this is a dirty leaf made by an append.
+    pub(crate) fn is_appended_leaf(&self) -> bool {
+        matches!(&self.child, Child::Leaf(leaf) if leaf.appended && leaf.stored.is_none())
     }
 
     /// An entry for an in-memory branch, with its size and key taken from it.

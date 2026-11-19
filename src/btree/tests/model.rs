@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use super::support::{
-    Model, Rng, TestStore, assert_matches, assert_snapshot_matches, dump, is_injected, rk,
+    Dump, Model, Rng, TestStore, assert_matches, assert_snapshot_matches, dump, is_injected, rk,
 };
 use crate::block_server::BlockServerConfig;
 use crate::block_store::{BlockStore, ClientConfig};
@@ -88,6 +88,25 @@ fn accepted<S: BlockStore>(
     }
 }
 
+/// The offsets in record `key` of version `at` that fall between two bottom-level
+/// entries, 0 and the record's end included.
+fn boundaries<S: BlockStore>(tree: &BTree<TestStore<S>>, at: Snapshot, key: u128) -> Vec<u64> {
+    let mut out = vec![0];
+    if let Some(root) = at.root {
+        let mut pos = 0;
+        for d in dump(tree.store(), root).bottom() {
+            match *d {
+                Dump::Leaf { key: k, len, .. } | Dump::Hole { key: k, len } if k == key => {
+                    pos += len;
+                    out.push(pos);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 fn run(run: &Run) {
     run_on(run, TestStore::new());
 }
@@ -104,19 +123,116 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
     // edited after, with the version they were cloned from.
     let mut touched: BTreeSet<u128> = BTreeSet::new();
     let mut cloned: BTreeMap<u128, Snapshot> = BTreeMap::new();
+    // Records untouched since the last flush until a suffix was grafted after them,
+    // and not edited after, with their length before it.
+    let mut suffixed: BTreeMap<u128, u64> = BTreeMap::new();
+    // Records untouched since the last flush but for appends, with their length then.
+    let mut appended: BTreeMap<u128, u64> = BTreeMap::new();
+    // Records compacted with no other edit since the last flush, before or after.
+    let mut compacted: BTreeSet<u128> = BTreeSet::new();
 
     for step in 0..run.steps {
         let context = run.context(step);
         let key = rng.below(run.keys as u64) as u128;
         let len = model.len(key);
-        let roll = rng.below(110);
+        let roll = rng.below(132);
         // Whether to make the store fail part way through this edit.
         let armed = run.failures && rng.below(6) == 0;
+        let untouched = !touched.contains(&key);
         if !(76..100).contains(&roll) {
             touched.insert(key);
             cloned.remove(&key);
+            suffixed.remove(&key);
+            if !(116..126).contains(&roll) {
+                appended.remove(&key);
+            }
+            compacted.remove(&key);
         }
         let edited = match roll {
+            126..132 => {
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.compact(rk(key));
+                tree.store().heal();
+                match result {
+                    // The same bytes, and nothing left for another compaction.
+                    Ok(changed) => {
+                        let again = tree.compact(rk(key));
+                        assert_eq!(again, Ok(false), "compact {key} again: {context}");
+                        // Once flushed it stays packed if it had no other pending edit.
+                        if changed && untouched {
+                            compacted.insert(key);
+                        }
+                    }
+                    // A compaction in pieces may fail after some of them, which keeps
+                    // the bytes: nothing to undo.
+                    Err(err) if armed && is_injected(&err) => {}
+                    Err(err) => panic!("compact: {err}: {context}"),
+                }
+                true
+            }
+            116..126 => {
+                let most = if rng.below(10) == 0 {
+                    30 * cap
+                } else {
+                    3 * cap
+                };
+                let bytes = rng.bytes_upto(most);
+                // As for a write, only an append of one piece is made to fail.
+                let armed = armed && bytes.len() <= run.config.memory_budget / 4;
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.append(rk(key), &bytes);
+                if accepted(&tree, result, armed, &context) {
+                    model.write(key, len, &bytes);
+                }
+                if untouched {
+                    appended.insert(key, len);
+                }
+                true
+            }
+            110..116 => {
+                let (from, source) = &snapshots[rng.below(snapshots.len() as u64) as usize];
+                let from = *from;
+                // Half the time an offset between two entries, so that it grafts.
+                let offset = if rng.below(2) == 0 {
+                    let offsets = boundaries(&tree, from, key);
+                    offsets[rng.below(offsets.len() as u64) as usize]
+                } else {
+                    rng.upto(source.len(key))
+                };
+                let suffix = source.get(key)[offset as usize..].to_vec();
+                if armed {
+                    arm_failure(&tree, &mut rng, 8);
+                }
+                let result = tree.clone_suffix(from, rk(key), offset);
+                tree.store().heal();
+                match result {
+                    Ok(true) => {
+                        model.write(key, len, &suffix);
+                        if untouched {
+                            suffixed.insert(key, len);
+                        }
+                    }
+                    // The offset falls inside a leaf.
+                    Ok(false) => {}
+                    // A graft in several runs may fail after some of them: back to the
+                    // last flush.
+                    Err(err) if armed && is_injected(&err) => {
+                        tree.discard();
+                        model = flushed.clone();
+                        touched.clear();
+                        cloned.clear();
+                        suffixed.clear();
+                        appended.clear();
+                        compacted.clear();
+                    }
+                    Err(err) => panic!("clone_suffix: {err}: {context}"),
+                }
+                true
+            }
             100..110 => {
                 let (from, source) = &snapshots[rng.below(snapshots.len() as u64) as usize];
                 let from = *from;
@@ -138,6 +254,9 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                         model = flushed.clone();
                         touched.clear();
                         cloned.clear();
+                        suffixed.clear();
+                        appended.clear();
+                        compacted.clear();
                     }
                     Err(err) => panic!("clone: {err}: {context}"),
                 }
@@ -152,6 +271,23 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                     assert_eq!(ma.get(key), mb.get(key), "same {key}: {context}");
                 }
                 assert!(tree.same_record_at(*a, *a, rk(key)).unwrap());
+                // And so do two said to hold a prefix the same way.
+                let (la, lb) = (ma.len(key), mb.len(key));
+                let n = rng.upto(la.max(lb) + 1);
+                if tree.same_prefix_at(*a, *b, rk(key), n).unwrap() {
+                    assert!(la >= n && lb >= n, "prefix {key} {n}: {context}");
+                    let (n, context) = (n as usize, &context);
+                    assert_eq!(
+                        ma.get(key)[..n],
+                        mb.get(key)[..n],
+                        "prefix {key}: {context}"
+                    );
+                }
+                if same && n <= la {
+                    assert!(tree.same_prefix_at(*a, *b, rk(key), n).unwrap());
+                }
+                let reaches = tree.same_prefix_at(*a, *a, rk(key), n).unwrap();
+                assert_eq!(reaches, la >= n, "prefix {key} {n} of one: {context}");
                 false
             }
             0..30 => {
@@ -227,6 +363,9 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                 assert!(!tree.has_pending());
                 touched.clear();
                 cloned.clear();
+                suffixed.clear();
+                appended.clear();
+                compacted.clear();
                 true
             }
         };
@@ -272,8 +411,32 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
                 let same = tree.same_record_at(from, snapshot, rk(key)).unwrap();
                 assert!(same, "cloned {key} differs from its source: {context}");
             }
+            // A suffix grafted after an untouched record leaves its entries as they
+            // were.
+            for (&key, &len) in &suffixed {
+                let same = tree
+                    .same_prefix_at(previous, snapshot, rk(key), len)
+                    .unwrap();
+                assert!(same, "suffixed {key} changed before {len}: {context}");
+            }
+            // A record compacted with no other pending edit is still packed once
+            // flushed.
+            for &key in &compacted {
+                let again = tree.compact(rk(key));
+                assert_eq!(again, Ok(false), "compacted {key}, flushed: {context}");
+            }
+            // Appends leave a record's earlier entries as they were.
+            for (&key, &len) in &appended {
+                let same = tree
+                    .same_prefix_at(previous, snapshot, rk(key), len)
+                    .unwrap();
+                assert!(same, "appended {key} changed before {len}: {context}");
+            }
             touched.clear();
             cloned.clear();
+            suffixed.clear();
+            appended.clear();
+            compacted.clear();
             flushed = model.clone();
             snapshots.push((snapshot, model.clone()));
             if run.cold {

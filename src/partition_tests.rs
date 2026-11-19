@@ -105,8 +105,7 @@ impl Session {
             let len = self.tree.record_len(rk(*key)).unwrap();
             self.tree.replace(rk(*key), 0, len, bytes).unwrap();
         }
-        let keys: Vec<RecordKey> = records.iter().map(|(k, _)| rk(*k)).collect();
-        merge::write_write_set(&mut self.tree, &keys).unwrap();
+        merge::write_write_set(&mut self.tree, &replaced(records)).unwrap();
         let root = self.tree.flush().unwrap().root();
         let result = self.partitions.commit(&self.name, self.head, root);
         match &result {
@@ -123,6 +122,14 @@ impl Session {
         let len = self.tree.record_len(rk(key)).unwrap();
         self.tree.read(rk(key), 0, len).unwrap()
     }
+}
+
+/// A write set that declares each record replaced.
+fn replaced(records: &[(u128, &[u8])]) -> Vec<(RecordKey, merge::Change)> {
+    records
+        .iter()
+        .map(|(k, _)| (rk(*k), merge::Change::Replaced))
+        .collect()
 }
 
 fn create(c: &mut SimCluster, name: &str, kind: &str) {
@@ -197,8 +204,7 @@ fn propose(s: &mut Session, records: &[(u128, &[u8])]) -> Option<BlockKey> {
         let len = s.tree.record_len(rk(*key)).unwrap();
         s.tree.replace(rk(*key), 0, len, bytes).unwrap();
     }
-    let keys: Vec<RecordKey> = records.iter().map(|(k, _)| rk(*k)).collect();
-    merge::write_write_set(&mut s.tree, &keys).unwrap();
+    merge::write_write_set(&mut s.tree, &replaced(records)).unwrap();
     s.tree.flush().unwrap().root()
 }
 
@@ -280,6 +286,87 @@ fn records_rejects_a_commit_that_declares_a_system_key() {
             head: a.head,
         })
     );
+}
+
+/// Appends `bytes` to record `key` in a session, declares the append from the
+/// record's length in its base, flushes and returns the root, without committing.
+fn propose_append(s: &mut Session, key: u128, bytes: &[u8]) -> Option<BlockKey> {
+    let from = s.tree.record_len(rk(key)).unwrap();
+    s.tree.append(rk(key), bytes).unwrap();
+    let declared = [(rk(key), merge::Change::Appended { from })];
+    merge::write_write_set(&mut s.tree, &declared).unwrap();
+    s.tree.flush().unwrap().root()
+}
+
+/// The write set of the entry `head` names.
+fn write_set_at(s: &Session, head: Head) -> Vec<(RecordKey, merge::Change)> {
+    let at = Snapshot::at(head.root);
+    let len = s.tree.record_len_at(at, merge::WRITE_SET).unwrap();
+    let bytes = s.tree.read_at(at, merge::WRITE_SET, 0, len).unwrap();
+    merge::decode_write_set(&bytes).unwrap()
+}
+
+/// Two clients append to one record from the same head. Both are committed, in commit
+/// order, and the second entry's write set says where its bytes landed. Then an append
+/// against a head that replaced the record is a conflict.
+#[test]
+fn records_merges_appends_to_one_record_in_commit_order() {
+    const LOG: u128 = 7;
+    let mut c = cluster("records_appends", 1);
+    create(&mut c, "db", merge::RECORDS);
+    let mut setup = Session::new(&mut c, "db");
+    setup.commit(&[(LOG, b"log:"), (8, b"other")]).unwrap();
+    let mut a = Session::new(&mut c, "db");
+    let mut b = Session::new(&mut c, "db");
+    let base = a.head;
+
+    let a_root = propose_append(&mut a, LOG, b" one from a");
+    let b_root = propose_append(&mut b, LOG, b" one from b");
+    let a_head = a.partitions.commit("db", base, a_root).unwrap();
+    assert_eq!(a_head.root, a_root, "built on the head: accepted as it is");
+    let b_head = b.partitions.commit("db", base, b_root).unwrap();
+    assert_ne!(b_head.root, b_root, "built on an older entry: merged");
+    b.refresh();
+    assert_eq!(b.read(LOG), b"log: one from a one from b");
+    assert_eq!(b.read(8), b"other");
+    let from = |from| vec![(rk(LOG), merge::Change::Appended { from })];
+    assert_eq!(write_set_at(&b, a_head), from(4));
+    assert_eq!(write_set_at(&b, b_head), from(15));
+
+    // From b's new head, a appends while b replaces the record.
+    a.refresh();
+    let base = a.head;
+    let a_root = propose_append(&mut a, LOG, b"!");
+    b.commit(&[(LOG, b"replaced")]).unwrap();
+    let rejected = a.partitions.commit("db", base, a_root);
+    let Err(CommitError::Rejected { reason, .. }) = rejected else {
+        panic!("not rejected: {rejected:?}");
+    };
+    assert_eq!(
+        reason,
+        CommitRejection::Conflict(LOG.to_le_bytes().to_vec())
+    );
+}
+
+/// A write set in the format from before appends, bare 16-byte keys, does not decode:
+/// a conflict with no detail.
+#[test]
+fn records_rejects_a_write_set_in_the_old_format() {
+    let mut c = cluster("records_old_write_set", 1);
+    create(&mut c, "db", merge::RECORDS);
+    let mut a = Session::new(&mut c, "db");
+    let mut b = Session::new(&mut c, "db");
+    a.commit(&[(1, b"first")]).unwrap();
+    b.tree.write(rk(2), 0, b"second").unwrap();
+    b.tree
+        .write(merge::WRITE_SET, 0, &2u128.to_le_bytes())
+        .unwrap();
+    let root = b.tree.flush().unwrap().root();
+    let rejected = b.partitions.commit("db", b.head, root);
+    let Err(CommitError::Rejected { reason, .. }) = rejected else {
+        panic!("not rejected: {rejected:?}");
+    };
+    assert_eq!(reason, CommitRejection::Conflict(Vec::new()));
 }
 
 /// Where a partition is, asked straight from the lookup service.
@@ -757,7 +844,8 @@ fn on_local_threads() {
                         tree.reopen(head.root);
                         tree.write(key, 0, format!("client {n} record {k}").as_bytes())
                             .unwrap();
-                        merge::write_write_set(&mut tree, &[key]).unwrap();
+                        merge::write_write_set(&mut tree, &[(key, merge::Change::Replaced)])
+                            .unwrap();
                         let root = tree.flush().unwrap().root();
                         match partitions.commit("db", head, root) {
                             Ok(new_head) => {

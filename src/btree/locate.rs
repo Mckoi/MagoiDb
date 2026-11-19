@@ -157,6 +157,70 @@ fn bytes_before_keeping<S: BlockStore>(
     result.map(|()| sum)
 }
 
+/// The end of record `key` in the working tree as an absolute position, and whether
+/// the byte before it belongs to the record, that is whether the record has any bytes.
+/// One walk, without the start. The branches it reads stay in memory, as for
+/// [`record_bounds_keeping`].
+pub(crate) fn record_end_keeping<S: BlockStore>(
+    access: &Access<S>,
+    root: &mut Option<Child>,
+    key: u128,
+    clock: u64,
+) -> Result<(u64, bool), BTreeError> {
+    let Some(child) = root.as_mut() else {
+        return Ok((0, false));
+    };
+    if let Child::Stored(block) = *child {
+        let mut branch = access.read_branch(block)?;
+        branch.touched = clock;
+        *child = Child::Branch(Box::new(branch));
+    }
+    let Child::Branch(branch) = child else {
+        return Err(BTreeError::Corrupt("the root is not a branch"));
+    };
+    end_keeping(access, branch, key, false, clock)
+}
+
+/// The bytes under `node` of records with keys up to `key`, and whether the last of
+/// them belongs to `key`. `before_is_key` says whether the entry before `node`'s first,
+/// in the order of the whole tree, belongs to the record: the answer when `node` has
+/// no such bytes. So the flag is carried down from the lowest level where the walk
+/// did not take the first entry, perhaps the root.
+fn end_keeping<S: BlockStore>(
+    access: &Access<S>,
+    node: &mut Branch,
+    key: u128,
+    before_is_key: bool,
+    clock: u64,
+) -> Result<(u64, bool), BTreeError> {
+    let level = node.level;
+    let mut sum = 0;
+    let mut previous_is_key = before_is_key;
+    let mut result = Ok(());
+    for entry in &mut node.entries {
+        if entry.key <= key {
+            sum += entry.size;
+            previous_is_key = entry.key == key;
+            continue;
+        }
+        // The record's end is at this entry's start, or inside it if it begins with
+        // the record's tail.
+        if level > 0 {
+            result = keep_child(access, entry, level - 1, clock).and_then(|()| {
+                let child = entry.child.branch_mut();
+                let (bytes, is_key) = end_keeping(access, child, key, previous_is_key, clock)?;
+                sum += bytes;
+                previous_is_key = is_key;
+                Ok(())
+            });
+        }
+        break;
+    }
+    // Whatever was loaded beneath counts toward memory, even after a failed read.
+    node.refresh_mem();
+    result.map(|()| (sum, previous_is_key))
+}
+
 /// Loads a stored branch child into memory, unchanged.
 fn keep_child<S: BlockStore>(
     access: &Access<S>,
@@ -237,19 +301,8 @@ pub(crate) fn record_grafts<S: BlockStore>(
             if entry.key > key {
                 return Ok(true);
             }
-            let block = match &entry.child {
-                Child::Hole => None,
-                Child::Stored(block) => Some(*block),
-                Child::Leaf(leaf) => Some(
-                    leaf.stored
-                        .ok_or(BTreeError::Corrupt("a grafted leaf is not stored"))?,
-                ),
-                Child::Branch(_) => {
-                    return Err(BTreeError::Corrupt("a branch at the bottom level"));
-                }
-            };
             out.push(Graft {
-                block,
+                block: graft_block(entry)?,
                 size: entry.size,
             });
         } else {
@@ -260,6 +313,159 @@ pub(crate) fn record_grafts<S: BlockStore>(
                 return Ok(true);
             }
         }
+    }
+    Ok(false)
+}
+
+/// One bottom-level entry of a record, as a compaction plans from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) size: u64,
+    pub(crate) hole: bool,
+    /// A leaf in memory that differs from the store.
+    pub(crate) dirty: bool,
+    /// How many entries were joined into it: more than one only for a hole whose
+    /// pieces are in different bottom branches.
+    pub(crate) entries: u32,
+}
+
+/// Appends to `out` the bottom-level entries of record `key` under `node`, in the
+/// working tree or a stored version, with neighbouring holes joined. Reads branches
+/// only. Returns true once the walk has passed the record's end.
+pub(crate) fn record_spans<S: BlockStore>(
+    access: &Access<S>,
+    node: &Branch,
+    key: u128,
+    out: &mut Vec<Span>,
+) -> Result<bool, BTreeError> {
+    for entry in &node.entries {
+        if entry.key < key {
+            continue;
+        }
+        if node.level == 0 {
+            if entry.key > key {
+                return Ok(true);
+            }
+            let hole = entry.is_hole();
+            match out.last_mut() {
+                Some(last) if hole && last.hole => {
+                    last.size += entry.size;
+                    last.entries += 1;
+                }
+                _ => out.push(Span {
+                    size: entry.size,
+                    hole,
+                    dirty: entry.child.is_dirty(),
+                    entries: 1,
+                }),
+            }
+        } else {
+            let child = child_branch(access, entry, node.level - 1)?;
+            if record_spans(access, &child, key, out)? || entry.key > key {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The block a bottom-level entry grafts, `None` for a hole.
+fn graft_block(entry: &Entry) -> Result<Option<BlockKey>, BTreeError> {
+    match &entry.child {
+        Child::Hole => Ok(None),
+        Child::Stored(block) => Ok(Some(*block)),
+        Child::Leaf(leaf) => leaf
+            .stored
+            .map(Some)
+            .ok_or(BTreeError::Corrupt("a grafted leaf is not stored")),
+        Child::Branch(_) => Err(BTreeError::Corrupt("a branch at the bottom level")),
+    }
+}
+
+/// What [`suffix_grafts`] collects: the bottom-level entries of one record from an
+/// offset into it to its end, as grafts.
+pub(crate) struct SuffixGrafts {
+    /// Where in the record the grafts begin.
+    offset: u64,
+    /// The record's bytes the walk has passed: once it is done, the record's length.
+    pub(crate) seen: u64,
+    pub(crate) grafts: Vec<Graft>,
+    /// Set, and the walk stopped, when the offset falls inside a leaf.
+    pub(crate) inside_leaf: bool,
+}
+
+impl SuffixGrafts {
+    pub(crate) fn new(offset: u64) -> Self {
+        Self {
+            offset,
+            seen: 0,
+            grafts: Vec::new(),
+            inside_leaf: false,
+        }
+    }
+
+    /// Takes the record's next bottom-level entry: skipped if it ends at or before the
+    /// offset, cut if it is a hole the offset falls inside, and whole if it starts at or
+    /// after the offset. False, and nothing taken, if the offset falls inside a leaf.
+    fn take(&mut self, entry: &Entry) -> Result<bool, BTreeError> {
+        let block = graft_block(entry)?;
+        let start = self.seen;
+        let end = start + entry.size;
+        if end > self.offset {
+            if start >= self.offset {
+                self.grafts.push(Graft {
+                    block,
+                    size: entry.size,
+                });
+            } else if block.is_none() {
+                self.grafts.push(Graft {
+                    block: None,
+                    size: end - self.offset,
+                });
+            } else {
+                self.inside_leaf = true;
+                return Ok(false);
+            }
+        }
+        self.seen = end;
+        Ok(true)
+    }
+}
+
+/// Collects into `walk` record `key`'s bottom-level entries under `node`, from the
+/// walk's offset to the record's end, as grafts. A child that holds nothing but the
+/// record, and ends at or before the offset, is skipped by its size, unread. So the
+/// walk reads the branches on the way to the record's start and those over the
+/// suffix, and none wholly before the offset. `before_is_key` is as for
+/// [`record_pieces`]. Returns true once the walk has passed the record's end, or found
+/// the offset inside a leaf.
+pub(crate) fn suffix_grafts<S: BlockStore>(
+    access: &Access<S>,
+    node: &Branch,
+    key: u128,
+    before_is_key: bool,
+    walk: &mut SuffixGrafts,
+) -> Result<bool, BTreeError> {
+    let mut previous_is_key = before_is_key;
+    for entry in &node.entries {
+        if entry.key < key {
+            previous_is_key = false;
+            continue;
+        }
+        if node.level == 0 {
+            if entry.key > key || !walk.take(entry)? {
+                return Ok(true);
+            }
+        } else if entry.key == key && previous_is_key && walk.seen + entry.size <= walk.offset {
+            // Its keys run from the key before it to its own, and both are `key`.
+            walk.seen += entry.size;
+        } else {
+            let child = child_branch(access, entry, node.level - 1)?;
+            if suffix_grafts(access, &child, key, previous_is_key, walk)? || entry.key > key {
+                return Ok(true);
+            }
+        }
+        previous_is_key = entry.key == key;
     }
     Ok(false)
 }
@@ -277,19 +483,61 @@ enum Piece {
     },
 }
 
-/// Appends to `out` record `key`'s pieces under `node`. A subtree that holds only the
-/// record is added unread. `before_is_key` says whether the entry before `node`'s
-/// first, in the order of the whole tree, belongs to the record. Returns true once
-/// the walk has passed the record's end.
+impl Piece {
+    fn size(&self) -> u64 {
+        match self {
+            Piece::Leaf(_, size) | Piece::Hole(size) | Piece::Subtree { size, .. } => *size,
+        }
+    }
+}
+
+/// One version's pieces of a record, front first, and the bytes they cover.
+#[derive(Default)]
+struct Pieces {
+    queue: VecDeque<Piece>,
+    len: u64,
+}
+
+impl Pieces {
+    /// Record `key`'s pieces in the version under `root`, until they cover `limit`
+    /// bytes or the record ends.
+    fn collect<S: BlockStore>(
+        access: &Access<S>,
+        root: Option<&Branch>,
+        key: u128,
+        limit: u64,
+    ) -> Result<Self, BTreeError> {
+        let mut pieces = Self::default();
+        if let Some(root) = root {
+            record_pieces(access, root, key, false, limit, &mut pieces)?;
+        }
+        Ok(pieces)
+    }
+
+    fn push(&mut self, piece: Piece) {
+        self.len += piece.size();
+        self.queue.push_back(piece);
+    }
+}
+
+/// Appends to `out` record `key`'s pieces under `node`, until they cover `limit`
+/// bytes. A subtree that holds only the record is added unread. `before_is_key` says
+/// whether the entry before `node`'s first, in the order of the whole tree, belongs to
+/// the record. Returns true once the walk has passed the record's end or the pieces
+/// cover `limit`, so no branch past either is read.
 fn record_pieces<S: BlockStore>(
     access: &Access<S>,
     node: &Branch,
     key: u128,
     before_is_key: bool,
-    out: &mut VecDeque<Piece>,
+    limit: u64,
+    out: &mut Pieces,
 ) -> Result<bool, BTreeError> {
     let mut previous_is_key = before_is_key;
     for entry in &node.entries {
+        if out.len >= limit {
+            return Ok(true);
+        }
         if entry.key < key {
             previous_is_key = false;
             continue;
@@ -298,13 +546,13 @@ fn record_pieces<S: BlockStore>(
             if entry.key > key {
                 return Ok(true);
             }
-            out.push_back(bottom_piece(entry)?);
+            out.push(bottom_piece(entry)?);
         } else if entry.key == key
             && previous_is_key
             && let Some(block) = entry.child.block_key()
         {
             // Its keys run from the key before it to its own, and both are `key`.
-            out.push_back(Piece::Subtree {
+            out.push(Piece::Subtree {
                 block,
                 size: entry.size,
                 key,
@@ -312,7 +560,7 @@ fn record_pieces<S: BlockStore>(
             });
         } else {
             let child = child_branch(access, entry, node.level - 1)?;
-            if record_pieces(access, &child, key, previous_is_key, out)? || entry.key > key {
+            if record_pieces(access, &child, key, previous_is_key, limit, out)? || entry.key > key {
                 return Ok(true);
             }
         }
@@ -374,23 +622,71 @@ pub(crate) fn same_record<S: BlockStore>(
     b: Option<&Branch>,
     key: u128,
 ) -> Result<bool, BTreeError> {
-    let mut pa = VecDeque::new();
-    let mut pb = VecDeque::new();
-    if let Some(a) = a {
-        record_pieces(access, a, key, false, &mut pa)?;
+    let pa = Pieces::collect(access, a, key, u64::MAX)?;
+    let pb = Pieces::collect(access, b, key, u64::MAX)?;
+    same_pieces(access, pa.queue, pb.queue, u64::MAX)
+}
+
+/// Whether the first `len` bytes of record `key` are stored as the same leaves and
+/// holes in two stored versions, compared as [`same_record`] compares a whole record.
+/// A hole that `len` falls inside counts up to `len` in each, and a leaf that it falls
+/// inside counts as the same only if it is the same block in both. False if the record
+/// is shorter than `len` in either. No leaf is read, and no branch past `len`.
+pub(crate) fn same_prefix<S: BlockStore>(
+    access: &Access<S>,
+    a: Option<&Branch>,
+    b: Option<&Branch>,
+    key: u128,
+    len: u64,
+) -> Result<bool, BTreeError> {
+    if len == 0 {
+        return Ok(true);
     }
-    if let Some(b) = b {
-        record_pieces(access, b, key, false, &mut pb)?;
+    let pa = Pieces::collect(access, a, key, len)?;
+    if pa.len < len {
+        return Ok(false);
     }
+    let pb = Pieces::collect(access, b, key, len)?;
+    if pb.len < len {
+        return Ok(false);
+    }
+    same_pieces(access, pa.queue, pb.queue, len)
+}
+
+/// Whether record `key` is at least `len` bytes long in the version under `root`. No
+/// leaf is read, and no branch past `len`.
+pub(crate) fn record_reaches<S: BlockStore>(
+    access: &Access<S>,
+    root: Option<&Branch>,
+    key: u128,
+    len: u64,
+) -> Result<bool, BTreeError> {
+    Ok(len == 0 || Pieces::collect(access, root, key, len)?.len >= len)
+}
+
+/// Whether two versions' pieces of a record are the same leaves and holes for their
+/// first `limit` bytes, or to their ends, when they end together before it. A caller
+/// with a smaller `limit` checks first that both cover it.
+fn same_pieces<S: BlockStore>(
+    access: &Access<S>,
+    mut pa: VecDeque<Piece>,
+    mut pb: VecDeque<Piece>,
+    limit: u64,
+) -> Result<bool, BTreeError> {
     let subtree = |p: Option<&Piece>| match p {
         Some(Piece::Subtree { block, level, .. }) => Some((*block, *level)),
         _ => None,
     };
+    let mut remaining = limit;
     loop {
+        if remaining == 0 {
+            return Ok(true);
+        }
         match (subtree(pa.front()), subtree(pb.front())) {
             (Some((x, _)), Some((y, _))) if x == y => {
-                pa.pop_front();
+                let size = pa.pop_front().map_or(0, |p| p.size());
                 pb.pop_front();
+                remaining = remaining.saturating_sub(size);
                 continue;
             }
             (Some((_, la)), Some((_, lb))) => {
@@ -416,11 +712,13 @@ pub(crate) fn same_record<S: BlockStore>(
         match (pa.front_mut(), pb.front_mut()) {
             (None, None) => return Ok(true),
             (Some(Piece::Leaf(x, n)), Some(Piece::Leaf(y, m))) if x == y && n == m => {
+                remaining = remaining.saturating_sub(*n);
                 pa.pop_front();
                 pb.pop_front();
             }
             (Some(Piece::Hole(n)), Some(Piece::Hole(m))) => {
-                let k = (*n).min(*m);
+                let k = (*n).min(*m).min(remaining);
+                remaining -= k;
                 *n -= k;
                 *m -= k;
                 if *n == 0 {

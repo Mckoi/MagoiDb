@@ -65,7 +65,7 @@ mod tests;
 use access::{Access, Ctx};
 use edit::{Insert, Splice};
 use locate::View;
-use node::Child;
+use node::{Child, Graft};
 
 /// Every size in the tree stays below this, because the top bit of an encoded size
 /// marks a hole.
@@ -223,8 +223,8 @@ pub enum BTreeError {
     /// A [`BTreeConfig`] broke one of its rules.
     InvalidConfig(&'static str),
     /// The bytes a call needed lie outside the record. `offset` and `length` are the
-    /// call's: for `write` and a forward `shift` the length is 0, and for a backward
-    /// shift it is the number of bytes removed before `offset`.
+    /// call's: for `write`, `clone_suffix` and a forward `shift` the length is 0, and
+    /// for a backward shift it is the number of bytes removed before `offset`.
     OutOfBounds {
         key: RecordKey,
         offset: u64,
@@ -346,7 +346,7 @@ impl<S: BlockStore> BTree<S> {
         for chunk in bytes.chunks(piece) {
             self.splice(Splice {
                 key: key.0,
-                record_start: start,
+                joins_record: pos > start,
                 pos,
                 del: 0,
                 ins: Insert::Bytes(chunk),
@@ -354,6 +354,136 @@ impl<S: BlockStore> BTree<S> {
             pos += chunk.len() as u64;
         }
         Ok(())
+    }
+
+    /// Adds `bytes` at the end of record `key`, creating it if it is missing. The leaves
+    /// already stored for the record are left as they are: the bytes join the record's
+    /// last entry only if it is a leaf this working tree has changed, and otherwise go
+    /// beside it as new leaves, so no leaf is read. The next flush leaves the entries
+    /// before them alone too, so the record's first bytes stay the same leaves and holes
+    /// as before (see [`same_prefix_at`](Self::same_prefix_at)).
+    ///
+    /// It walks once to the record's end, and not to its start. As for
+    /// [`write`](Self::write), a large append is applied in pieces, and if one fails
+    /// the pieces before it stay pending.
+    pub fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), BTreeError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let (mut pos, mut joins_record) =
+            locate::record_end_keeping(&self.access, &mut self.root, key.0, self.clock + 1)?;
+        self.check_growth(0, bytes.len() as u64)?;
+        let piece = (self.config.memory_budget / 4).max(1);
+        for chunk in bytes.chunks(piece) {
+            self.splice(Splice {
+                key: key.0,
+                joins_record,
+                pos,
+                del: 0,
+                ins: Insert::Append(chunk),
+            })?;
+            pos += chunk.len() as u64;
+            joins_record = true;
+        }
+        Ok(())
+    }
+
+    /// Writes record `key` again as full leaves, with the same bytes, from its first
+    /// fragment on, and returns whether it changed anything. A fragment is a leaf that
+    /// is not a whole number of full leaves and has another leaf straight after it: the
+    /// small leaves that appends committed one at a time leave.
+    ///
+    /// The leaves before the first fragment are left as they are, back to the last
+    /// clean full leaf or long hole before it: the short leaves and short holes just
+    /// before it are rewritten too, since the first piece would join them, or the
+    /// flush fill them. From there to the record's end, each run of leaves is read and
+    /// written again as full leaves with one shorter leaf last, so a second compaction
+    /// finds nothing to do, before the flush and after it. Holes of at least
+    /// `small_hole_cutoff` stay holes and end a run (one in pieces in several bottom
+    /// branches is entered again as one entry, so the flush keeps it whole); a shorter
+    /// hole next to the run, which the flush would store as zeros, is written as zeros
+    /// here. A record with no fragment is left alone, and only branches are read.
+    ///
+    /// After the flush, that holds for a record with no other pending edit. A dirty leaf
+    /// of the record before the rewrite, beside a short hole, can still leave one short
+    /// leaf once the flush fills the hole; the next compaction packs it.
+    ///
+    /// It reads only the leaves it writes again, though it reads every bottom branch
+    /// of the record to find the first fragment. A run is rewritten in pieces of about
+    /// a quarter of the memory budget, each one edit, so a failure leaves the record
+    /// with the same bytes, part of it rewritten.
+    pub fn compact(&mut self, key: RecordKey) -> Result<bool, BTreeError> {
+        let cap = self.config.max_leaf_size as u64;
+        let cutoff = self.config.small_hole_cutoff as u64;
+        let mut spans = Vec::new();
+        if let Some(root) = locate::working_root(&self.access, self.root.as_ref())? {
+            locate::record_spans(&self.access, &root, key.0, &mut spans)?;
+        }
+        let fragment = (0..spans.len().saturating_sub(1))
+            .find(|&i| !spans[i].hole && spans[i].size % cap != 0 && !spans[i + 1].hole);
+        let Some(fragment) = fragment else {
+            return Ok(false);
+        };
+        let is_data = |s: &locate::Span| !s.hole || s.size < cutoff;
+        // Back from the fragment over what the rewrite would otherwise pull in after
+        // it: the first piece's bytes join a leaf before them that is below the cap or
+        // dirty, and the flush then stores a short hole before a dirty leaf as zeros,
+        // which would leave the leaf before that hole short with a leaf after it. So
+        // the rewrite starts after a clean full leaf, a long hole, or at the start.
+        let mut first = fragment;
+        while let Some(before) = first.checked_sub(1) {
+            let span = spans[before];
+            let pulled_in = if span.hole {
+                span.size < cutoff
+            } else {
+                span.size % cap != 0 || span.dirty
+            };
+            if !pulled_in {
+                // A long hole in pieces is entered again as one, below.
+                if span.hole && span.entries > 1 {
+                    first = before;
+                }
+                break;
+            }
+            first = before;
+        }
+        let piece = ((self.config.memory_budget as u64 / 4) / cap * cap).max(cap);
+        let mut offset: u64 = spans[..first].iter().map(|s| s.size).sum();
+        let mut i = first;
+        while i < spans.len() {
+            if !is_data(&spans[i]) {
+                // A long hole stays a hole. One whose pieces are in different bottom
+                // branches is entered again as one entry: the flush tidies a pool of
+                // branches at a time, and would take a piece of it beside a rewritten
+                // run for a short hole, and fill it.
+                if spans[i].entries > 1 {
+                    let (start, _) = self.edit_bounds(key)?;
+                    let size = spans[i].size;
+                    self.splice(Splice {
+                        key: key.0,
+                        joins_record: offset > 0,
+                        pos: start + offset,
+                        del: size,
+                        ins: Insert::Hole(size),
+                    })?;
+                }
+                offset += spans[i].size;
+                i += 1;
+                continue;
+            }
+            // A piece is whole entries, so removing it loads no leaf, and its bytes
+            // join the dirty leaf the piece before left, so that only the run's last
+            // leaf is short.
+            let mut len = 0;
+            while i < spans.len() && is_data(&spans[i]) && (len == 0 || len < piece) {
+                len += spans[i].size;
+                i += 1;
+            }
+            let bytes = self.read(key, offset, len)?;
+            self.replace(key, offset, len, &bytes)?;
+            offset += len;
+        }
+        Ok(true)
     }
 
     /// Removes the `length` bytes that start at `offset` and puts `bytes` in their
@@ -375,7 +505,7 @@ impl<S: BlockStore> BTree<S> {
         self.check_growth(length, bytes.len() as u64)?;
         self.splice(Splice {
             key: key.0,
-            record_start: start,
+            joins_record: offset > 0,
             pos: start + offset,
             del: length,
             ins: if bytes.is_empty() {
@@ -407,7 +537,7 @@ impl<S: BlockStore> BTree<S> {
         };
         self.splice(Splice {
             key: key.0,
-            record_start: start,
+            joins_record: pos > start,
             pos,
             del,
             ins,
@@ -476,27 +606,51 @@ impl<S: BlockStore> BTree<S> {
         if grafts.is_empty() {
             return self.splice(Splice {
                 key: key.0,
-                record_start: start,
+                joins_record: false,
                 pos: start,
                 del: len,
                 ins: Insert::Nothing,
             });
         }
-        let per_run = (self.config.memory_budget / 4 / node::ENTRY_BYTES).max(1);
-        let mut pos = start;
-        let mut del = len;
-        for run in grafts.chunks(per_run) {
-            self.splice(Splice {
-                key: key.0,
-                record_start: start,
-                pos,
-                del,
-                ins: Insert::Entries(run),
-            })?;
-            pos += run.iter().map(|g| g.size).sum::<u64>();
-            del = 0;
+        self.graft(key, start, start, len, &grafts)
+    }
+
+    /// Puts the entries of record `key` in `from`, from `offset` to its end, after the
+    /// end of record `key` in the working tree, creating the record if it is missing.
+    /// A hole that `offset` falls inside is cut. Returns false, and changes nothing, if
+    /// `offset` falls inside a leaf. An `offset` at the record's end in `from` grafts
+    /// nothing and returns true, and one past it is `OutOfBounds`.
+    ///
+    /// As for [`clone_record`](Self::clone_record), the graft reads and writes no leaf,
+    /// and the entries are grafted in runs. Of `from` it reads only branches: those on
+    /// the way to the record's start, and those over the suffix. If the record in the
+    /// working tree ends in a dirty leaf, the next flush tidies next to it as after any
+    /// edit, so it may join that leaf with the first grafted one, or store a short
+    /// grafted hole beside it as zeros. A record whose end is clean keeps every grafted
+    /// entry.
+    pub fn clone_suffix(
+        &mut self,
+        from: Snapshot,
+        key: RecordKey,
+        offset: u64,
+    ) -> Result<bool, BTreeError> {
+        let mut walk = locate::SuffixGrafts::new(offset);
+        if let Some(source) = locate::stored_root(&self.access, from.root)? {
+            locate::suffix_grafts(&self.access, &source, key.0, false, &mut walk)?;
         }
-        Ok(())
+        if walk.inside_leaf {
+            return Ok(false);
+        }
+        if offset > walk.seen {
+            return Err(out_of_bounds(key, offset, 0, walk.seen));
+        }
+        if walk.grafts.is_empty() {
+            return Ok(true);
+        }
+        let (start, len) = self.edit_bounds(key)?;
+        self.check_growth(0, walk.grafts.iter().map(|g| g.size).sum())?;
+        self.graft(key, start, start + len, 0, &walk.grafts)?;
+        Ok(true)
     }
 
     /// Whether there are changes since the last flush.
@@ -582,6 +736,33 @@ impl<S: BlockStore> BTree<S> {
         let ra = locate::stored_root(&self.access, a.root)?;
         let rb = locate::stored_root(&self.access, b.root)?;
         locate::same_record(&self.access, ra.as_deref(), rb.as_deref(), key.0)
+    }
+
+    /// Whether the first `len` bytes of record `key` are stored as the same leaves and
+    /// holes in `a` and in `b`, compared as [`same_record_at`](Self::same_record_at)
+    /// compares a whole record. A hole that `len` falls inside counts up to `len` in
+    /// each, and a leaf that it falls inside counts as the same only if it is the same
+    /// block in both. False if the record is shorter than `len` in either; true for a
+    /// `len` of 0.
+    ///
+    /// Only branches are read, a subtree that is the same block in both versions is
+    /// skipped unread, and no branch past `len` is read.
+    pub fn same_prefix_at(
+        &self,
+        a: Snapshot,
+        b: Snapshot,
+        key: RecordKey,
+        len: u64,
+    ) -> Result<bool, BTreeError> {
+        if len == 0 {
+            return Ok(true);
+        }
+        let ra = locate::stored_root(&self.access, a.root)?;
+        if a.root == b.root {
+            return locate::record_reaches(&self.access, ra.as_deref(), key.0, len);
+        }
+        let rb = locate::stored_root(&self.access, b.root)?;
+        locate::same_prefix(&self.access, ra.as_deref(), rb.as_deref(), key.0, len)
     }
 
     /// Checks the version `at` against every limit of the stored tree.
@@ -678,6 +859,33 @@ impl<S: BlockStore> BTree<S> {
         Ok(())
     }
 
+    /// Splices `grafts` into record `key`, which starts at `start`, at `pos`, removing
+    /// `del` bytes there with the first run. Each run is as many entries as a quarter of
+    /// the memory budget holds. A failure after the first run leaves the runs before it
+    /// pending.
+    fn graft(
+        &mut self,
+        key: RecordKey,
+        start: u64,
+        mut pos: u64,
+        mut del: u64,
+        grafts: &[Graft],
+    ) -> Result<(), BTreeError> {
+        let per_run = (self.config.memory_budget / 4 / node::ENTRY_BYTES).max(1);
+        for run in grafts.chunks(per_run) {
+            self.splice(Splice {
+                key: key.0,
+                joins_record: pos > start,
+                pos,
+                del,
+                ins: Insert::Entries(run),
+            })?;
+            pos += run.iter().map(|g| g.size).sum::<u64>();
+            del = 0;
+        }
+        Ok(())
+    }
+
     /// Relieves memory pressure, then applies one splice.
     fn splice(&mut self, sp: Splice<'_>) -> Result<(), BTreeError> {
         self.clock += 1;
@@ -740,6 +948,30 @@ impl<S: BlockStore> BTree<S> {
             walk(&self.access, root, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// How many leaves in memory are marked appended, and how many of those are clean,
+    /// which should be none.
+    pub(crate) fn appended_leaves(&self) -> (usize, usize) {
+        fn walk(child: &Child, out: &mut (usize, usize)) {
+            match child {
+                Child::Leaf(leaf) if leaf.appended => {
+                    out.0 += 1;
+                    out.1 += usize::from(leaf.stored.is_some());
+                }
+                Child::Branch(branch) => {
+                    for entry in &branch.entries {
+                        walk(&entry.child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = (0, 0);
+        if let Some(root) = &self.root {
+            walk(root, &mut out);
+        }
+        out
     }
 
     /// The most memory the working tree has used between splices, since this was last

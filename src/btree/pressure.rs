@@ -306,7 +306,12 @@ fn write_marked_leaves<S: BlockStore>(
                     Ok(block) => {
                         if !unwritten.is_empty() {
                             let bytes = std::mem::take(&mut unwritten);
-                            out.push(Entry::leaf(bytes, entry.key, leaf.touched));
+                            out.push(Entry::dirty_leaf(
+                                bytes,
+                                entry.key,
+                                leaf.touched,
+                                leaf.appended,
+                            ));
                         }
                         out.push(Entry::stored(block, piece.len() as u64, entry.key));
                     }
@@ -316,8 +321,15 @@ fn write_marked_leaves<S: BlockStore>(
                     }
                 }
             }
+            // What was not written goes back as a leaf that keeps the mark of the one
+            // it came from.
             if !unwritten.is_empty() {
-                out.push(Entry::leaf(unwritten, entry.key, leaf.touched));
+                out.push(Entry::dirty_leaf(
+                    unwritten,
+                    entry.key,
+                    leaf.touched,
+                    leaf.appended,
+                ));
             }
         } else {
             out.push(entry);

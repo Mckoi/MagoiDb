@@ -1029,7 +1029,8 @@ fn committer(cluster: &Cluster, name: String, client: usize, rejected: Arc<Atomi
             tree.reopen(base.root);
             tree.write(key, 0, &bytes)
                 .map_err(|e| format!("edit: {e}"))?;
-            merge::write_write_set(tree, &[key]).map_err(|e| format!("edit: {e}"))?;
+            merge::write_write_set(tree, &[(key, merge::Change::Replaced)])
+                .map_err(|e| format!("edit: {e}"))?;
             let root = tree.flush().map_err(|e| format!("flush: {e}"))?.root();
             match partitions.commit(&name, base, root) {
                 Ok(new_head) => {

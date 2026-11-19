@@ -225,7 +225,8 @@ fn tidy<S: BlockStore>(ctx: &mut Ctx<'_, S>, list: &mut Vec<Entry>) -> Result<()
     // 1. Holes next to holes of the same record are combined.
     merge_holes(list);
 
-    // 2. A short hole next to a dirty buffer becomes zero bytes.
+    // 2. A short hole next to a dirty buffer becomes zero bytes, unless it lies just
+    // before an appended leaf: then it is one of the entries the append left alone.
     let cutoff = config.small_hole_cutoff as u64;
     for i in 0..list.len() {
         let entry = &list[i];
@@ -233,28 +234,39 @@ fn tidy<S: BlockStore>(ctx: &mut Ctx<'_, S>, list: &mut Vec<Entry>) -> Result<()
             continue;
         }
         let (key, size) = (entry.key, entry.size as usize);
+        let next = list.get(i + 1).filter(|e| e.key == key);
+        if next.is_some_and(Entry::is_appended_leaf) {
+            continue;
+        }
         let near_dirty = (i > 0 && is_dirty_leaf_of(&list[i - 1], key))
-            || list.get(i + 1).is_some_and(|e| is_dirty_leaf_of(e, key));
+            || next.is_some_and(|e| is_dirty_leaf_of(e, key));
         if near_dirty {
             list[i] = Entry::leaf(vec![0; size], key, clock);
         }
     }
 
     // 3. Dirty buffers next to each other are joined and cut again, full leaves first.
+    // The leaves cut from a run are appended if its first leaf is: a run that starts
+    // with an appended leaf starts at or after where its record ended.
     let old = std::mem::take(list);
-    let mut run: Option<(u128, Vec<u8>, u64)> = None;
+    let mut run: Option<Run> = None;
     for entry in old {
         match entry.child {
             Child::Leaf(leaf) if leaf.stored.is_none() => {
                 let leaf = *leaf;
                 match &mut run {
-                    Some((key, bytes, touched)) if *key == entry.key => {
-                        bytes.extend_from_slice(&leaf.bytes);
-                        *touched = (*touched).max(leaf.touched);
+                    Some(run) if run.key == entry.key => {
+                        run.bytes.extend_from_slice(&leaf.bytes);
+                        run.touched = run.touched.max(leaf.touched);
                     }
                     _ => {
                         end_run(&mut run, list, cap);
-                        run = Some((entry.key, leaf.bytes, leaf.touched));
+                        run = Some(Run {
+                            key: entry.key,
+                            bytes: leaf.bytes,
+                            touched: leaf.touched,
+                            appended: leaf.appended,
+                        });
                     }
                 }
             }
@@ -271,12 +283,13 @@ fn tidy<S: BlockStore>(ctx: &mut Ctx<'_, S>, list: &mut Vec<Entry>) -> Result<()
     end_run(&mut run, list, cap);
 
     // 4. A dirty leaf below the merge threshold merges into an untouched neighbour of
-    // the same record when the two fit in one leaf: left first, then right.
+    // the same record when the two fit in one leaf: left first, then right. An
+    // appended leaf never merges into the leaf before it, which the append left alone.
     let threshold = config.leaf_merge_threshold as u64;
     let mut i = 0;
     while i < list.len() {
         if is_dirty_leaf_of(&list[i], list[i].key) && list[i].size < threshold {
-            if i > 0 && can_merge(&list[i - 1], &list[i], cap) {
+            if i > 0 && !list[i].is_appended_leaf() && can_merge(&list[i - 1], &list[i], cap) {
                 let mut bytes = clean_leaf_bytes(ctx, &list[i - 1])?;
                 let entry = list.remove(i);
                 bytes.extend_from_slice(dirty_leaf_bytes(&entry));
@@ -300,18 +313,33 @@ fn tidy<S: BlockStore>(ctx: &mut Ctx<'_, S>, list: &mut Vec<Entry>) -> Result<()
     Ok(())
 }
 
+/// Dirty bytes of one record joined from neighbouring leaves, while tidy step 3 runs.
+struct Run {
+    key: u128,
+    bytes: Vec<u8>,
+    touched: u64,
+    /// Whether the run's first leaf was appended.
+    appended: bool,
+}
+
 /// Ends a run of joined dirty bytes, cutting it into leaves with full ones first.
-fn end_run(run: &mut Option<(u128, Vec<u8>, u64)>, list: &mut Vec<Entry>, cap: usize) {
-    let Some((key, bytes, touched)) = run.take() else {
+fn end_run(run: &mut Option<Run>, list: &mut Vec<Entry>, cap: usize) {
+    let Some(Run {
+        key,
+        bytes,
+        touched,
+        appended,
+    }) = run.take()
+    else {
         return;
     };
     if bytes.len() <= cap {
-        list.push(Entry::leaf(bytes, key, touched));
+        list.push(Entry::dirty_leaf(bytes, key, touched, appended));
     } else {
         list.extend(
             bytes
                 .chunks(cap)
-                .map(|c| Entry::leaf(c.to_vec(), key, touched)),
+                .map(|c| Entry::dirty_leaf(c.to_vec(), key, touched, appended)),
         );
     }
 }
@@ -407,6 +435,7 @@ fn write<S: BlockStore>(ctx: &mut Ctx<'_, S>, child: &mut Child) -> Result<(), B
             Ok(block) => {
                 leaf.stored = Some(block);
                 leaf.touched = ctx.clock;
+                leaf.appended = false;
             }
             Err(err) => {
                 failure.get_or_insert(err);

@@ -77,6 +77,15 @@ impl FileModel {
     fn truncate(&mut self, len: u64) {
         self.bytes.resize(len as usize, 0);
     }
+
+    /// Adds at the end and moves there; adding nothing moves nothing.
+    fn append(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.bytes.extend_from_slice(data);
+        self.position = self.len();
+    }
 }
 
 fn handles_cluster(name: &str, write_buffer: usize) -> (SimCluster, Magoi<SimConnector>) {
@@ -105,7 +114,7 @@ fn read_write_and_seek_against_a_model() {
         for step in 0..300 {
             let context = format!("buffer {write_buffer} step {step}");
             let len = model.len();
-            match rng.below(12) {
+            match rng.below(13) {
                 0..=3 => {
                     let data = rng.bytes_upto(12);
                     handle.write_all(&data).unwrap();
@@ -153,6 +162,11 @@ fn read_write_and_seek_against_a_model() {
                     let to = rng.upto(len + 15);
                     handle.truncate(to).unwrap();
                     model.truncate(to);
+                }
+                11 => {
+                    let data = rng.bytes_upto(12);
+                    handle.append(&data).unwrap();
+                    model.append(&data);
                 }
                 _ => handle.flush().unwrap(),
             }
@@ -302,8 +316,11 @@ fn a_record_cut_to_nothing_is_gone_and_system_keys_open_for_reading_only() {
         tx.record_mut(WRITE_SET),
         Err(Error::SystemKey(key)) if key == WRITE_SET
     ));
-    // The write set of the commit before, which `record` can read.
-    assert_eq!(tx.record(WRITE_SET).unwrap().len(), 16);
+    // The write set of the commit before, one entry, which `record` can read.
+    assert_eq!(
+        tx.record(WRITE_SET).unwrap().len(),
+        merge::WRITE_SET_ENTRY_BYTES as u64
+    );
     tx.commit().unwrap();
     assert_eq!(get(&db, 1), b"");
 }
@@ -516,4 +533,74 @@ fn a_dropped_run_takes_the_position_back_to_its_start() {
         handle.finish().unwrap();
         assert_eq!(tx.get(rk(1)).unwrap(), [7; 100]);
     }
+}
+
+/// An append that fails, gathered or applied as it comes, leaves the record and the
+/// handle's length as they were. The position of a gathered one goes back to where its
+/// bytes would have started, the record's end; one applied as it comes never moved it.
+/// A dropped appender's failure is returned by `commit`.
+#[test]
+fn a_failed_append_leaves_the_handle_as_it_was() {
+    for gathered in [false, true] {
+        let name = format!("magoi_failed_append_{gathered}");
+        let (c, magoi) = cold_cluster_with(&name, |s| s.block_client.cache_budget = 0);
+        let db = partition(&magoi, "db", RECORDS);
+        let mut tx = tx_on_a_cold_record(&db);
+        let mut handle = tx.record_mut(rk(1)).unwrap();
+        handle.seek(SeekFrom::Start(40)).unwrap();
+        stop_block_servers(&c);
+        let result = if gathered {
+            handle.append(&[1; 10]).unwrap();
+            assert_eq!(handle.len(), 110);
+            assert_eq!(handle.stream_position().unwrap(), 110);
+            handle.flush().map_err(Error::from)
+        } else {
+            // As large as the 64-byte buffer, so applied at once.
+            handle.append(&[1; 64])
+        };
+        assert!(matches!(result, Err(Error::Tree(_))), "{result:?}");
+        assert_eq!(handle.len(), 100, "gathered {gathered}");
+        let position = if gathered { 100 } else { 40 };
+        assert_eq!(handle.stream_position().unwrap(), position);
+        start_block_servers(&c);
+        handle.finish().unwrap();
+        assert_eq!(tx.get(rk(1)).unwrap(), [7; 100], "gathered {gathered}");
+    }
+
+    let (c, magoi) = cold_cluster_with("magoi_dropped_appender", |s| {
+        s.block_client.cache_budget = 0
+    });
+    let db = partition(&magoi, "db", RECORDS);
+    let mut tx = tx_on_a_cold_record(&db);
+    let mut appender = tx.appender(rk(1)).unwrap();
+    stop_block_servers(&c);
+    appender.write_all(b"late").unwrap();
+    drop(appender);
+    assert!(matches!(tx.error, Some(Error::Tree(_))));
+    start_block_servers(&c);
+    assert!(matches!(tx.commit(), Err(Error::Tree(_))));
+}
+
+/// An append or a compaction that fails is still noted, as what it would have been:
+/// the key is noted before the edit runs, since an edit applied in pieces can fail part
+/// way and leave some of them.
+#[test]
+fn a_failed_append_or_compaction_is_noted_as_one() {
+    use crate::magoi::tx::Noted;
+    let (c, magoi) = cold_cluster_with("magoi_failed_kinds", |s| s.block_client.cache_budget = 0);
+    let db = partition(&magoi, "db", RECORDS);
+    // Small appends, committed one at a time, so record 1 has fragments.
+    for i in 0..4u8 {
+        db.transact(|tx| tx.append(rk(1), &[i; 5])).unwrap();
+    }
+    let mut tx = db.begin().unwrap();
+    stop_block_servers(&c);
+    assert!(matches!(tx.append(rk(2), b"new"), Err(Error::Tree(_))));
+    assert!(matches!(tx.compact(rk(1)), Err(Error::Tree(_))));
+    assert_eq!(tx.noted_kind(rk(2)), Some(Noted::Appended));
+    assert_eq!(tx.noted_kind(rk(1)), Some(Noted::Compacted));
+    start_block_servers(&c);
+    // With the servers back, the compaction runs, and the key stays compacted.
+    assert!(tx.compact(rk(1)).unwrap());
+    assert_eq!(tx.noted_kind(rk(1)), Some(Noted::Compacted));
 }

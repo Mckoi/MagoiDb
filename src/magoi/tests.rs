@@ -17,6 +17,7 @@ use crate::test_support::{
 use crate::transport::sim::SimConfig;
 use crate::wire::Message;
 
+mod appends;
 mod handles;
 mod local;
 mod views;
@@ -596,16 +597,50 @@ fn the_write_set_holds_exactly_the_keys_edited() {
     tx.put(rk(5), b"five").unwrap();
     tx.insert(rk(1), 0, b"one").unwrap();
     tx.delete(rk(3), 0, 2).unwrap();
+    // An append alone is an append, from the base's length; after another edit of the
+    // record it is an ordinary change (`tests/appends.rs` has the other order too).
+    tx.append(rk(9), b"!").unwrap();
+    tx.append(rk(2), b"two").unwrap();
+    tx.append(rk(3), b"!").unwrap();
+    tx.append(rk(5), b"!").unwrap();
     // Reads note nothing. An edit that fails is still noted: keys are noted before
     // their edits are applied, and an edit applied in pieces can fail part way.
     tx.get(rk(9)).unwrap();
     tx.len(rk(7)).unwrap();
     assert!(tx.delete(rk(8), 0, 1).is_err());
-    assert_eq!(tx.noted().unwrap(), [rk(1), rk(3), rk(5), rk(8)]);
+    // An edit of no bytes notes nothing, through `Tx` or a handle, and so does not
+    // make an append an ordinary change.
+    tx.insert(rk(9), 0, b"").unwrap();
+    tx.delete(rk(9), 1, 0).unwrap();
+    tx.remove(rk(6)).unwrap();
+    tx.append(rk(6), b"").unwrap();
+    assert!(tx.insert(rk(6), 1, b"").is_err());
+    let mut handle = tx.record_mut(rk(9)).unwrap();
+    handle.insert(b"").unwrap();
+    handle.delete(0).unwrap();
+    io::Write::write_all(&mut handle, b"").unwrap();
+    handle.append(b"").unwrap();
+    handle.finish().unwrap();
+    assert_eq!(
+        tx.noted().unwrap(),
+        [rk(1), rk(2), rk(3), rk(5), rk(8), rk(9)]
+    );
     tx.commit().unwrap();
     let written = db.begin().unwrap().get(WRITE_SET).unwrap();
-    let keys = merge::decode_write_set(&written).unwrap();
-    assert_eq!(keys, [rk(1), rk(3), rk(5), rk(8)]);
+    let changes = merge::decode_write_set(&written).unwrap();
+    let replaced = |k| (rk(k), merge::Change::Replaced);
+    let appended = |k, from| (rk(k), merge::Change::Appended { from });
+    assert_eq!(
+        changes,
+        [
+            replaced(1),
+            appended(2, 0),
+            replaced(3),
+            replaced(5),
+            replaced(8),
+            appended(9, 4)
+        ]
+    );
 }
 
 #[test]
