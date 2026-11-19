@@ -32,8 +32,25 @@
 //! turn goes to it. With several ready, the one with the earliest event goes first,
 //! then the lowest address. So a run is still decided by its seed alone, and a test
 //! that starts no hosted thread runs exactly as it did before threads existed.
+//!
+//! # Stalls
+//!
+//! A thread that holds the turn and never waits again stops the whole run: no other
+//! thread can ever run, and no simulated time passes, so nothing times out. A thread
+//! blocked outside the simulator does that, and so does a stopped thread in a loop
+//! that only simulated time ends, since each of its waits ends at once with the clock
+//! where it was. The threads waiting for the turn watch for it in real time. Once the
+//! simulation has not moved for the *stall limit* (a minute, unless
+//! [`set_stall_limit`](SimNetwork::set_stall_limit) changes it), the thread holding
+//! the turn is suspected: if it goes on calling the simulator without waiting, it
+//! panics inside such a call, with a report of every thread and its own stack. If it
+//! calls nothing for a quarter of the limit more, and it is a hosted thread, the
+//! report is raised on the test's thread instead, without a stack. Either way the test
+//! fails instead of hanging. A stall of the test's own thread that calls nothing is
+//! not reported: it cannot be told from a test that has ended.
 
 use std::any::Any;
+use std::backtrace::Backtrace;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -111,6 +128,19 @@ const MAIN: u64 = 0;
 /// tests choose.
 const FIRST_HOSTED_ADDRESS: u64 = 1 << 32;
 
+/// How long, in real time, the simulation may stand still with the turn held before
+/// the run counts as stalled. Far above any stretch a thread runs without waiting.
+const STALL_LIMIT: Duration = Duration::from_secs(60);
+
+/// How many times in a stall limit a thread waiting for the turn looks at whether the
+/// simulation has moved. A stall is that many looks in a row that found it had not,
+/// so one long pause of the whole process, under a debugger for one, is not a stall.
+const STALL_LOOKS: u32 = 4;
+
+/// How many calls a suspected thread may make without waiting before it counts as
+/// looping.
+const SPIN_CALLS: u32 = 1000;
+
 struct Node {
     service: Box<dyn Service + Send>,
     tick_interval: Duration,
@@ -186,6 +216,8 @@ struct Hosted {
     handle: Option<JoinHandle<()>>,
     /// Stopped: to this thread every endpoint is closed, not only its own two.
     stopped: bool,
+    /// Who started it, for a stall's report.
+    label: String,
 }
 
 struct State {
@@ -212,6 +244,18 @@ struct State {
     panic: Option<Box<dyn Any + Send>>,
     /// Crashes tests have planned, in the order they were planned, for each service.
     planned: BTreeMap<NodeId, VecDeque<(Crash, When)>>,
+    /// Counts every time the simulation moves: a thread waits, a step runs, the turn
+    /// changes hands or a thread ends. The threads waiting for the turn watch it.
+    progress: u64,
+    stall_limit: Duration,
+    /// The thread that held the turn while the simulation stood still for the stall
+    /// limit, with the calls it has made since without waiting.
+    suspect: Option<(u64, u32)>,
+    /// The report of a stall, to raise on the test's thread.
+    stall: Option<String>,
+    /// The service that ran last, which a thread started through a [`SimHost`] is
+    /// labelled with.
+    acting: Option<NodeId>,
 }
 
 /// Counts of what happened to frames.
@@ -275,6 +319,11 @@ impl SimNetwork {
                 next_thread: 1,
                 panic: None,
                 planned: BTreeMap::new(),
+                progress: 0,
+                stall_limit: STALL_LIMIT,
+                suspect: None,
+                stall: None,
+                acting: None,
             }),
             turn: Condvar::new(),
             requests: Mutex::new(Vec::new()),
@@ -323,6 +372,7 @@ impl SimNetwork {
         restart: Option<Restart>,
     ) {
         let mut state = self.lock();
+        state.acting = Some(id);
         let next_tick = state.now;
         let old = state.services.insert(
             id,
@@ -340,6 +390,7 @@ impl SimNetwork {
     /// Stops the service at `id`. Frames that reach it while it is stopped are lost.
     pub(crate) fn stop(&self, id: NodeId) -> bool {
         let mut state = self.lock();
+        state.acting = Some(id);
         let old = state.services.remove(&id);
         let stopped = old.is_some();
         // Dropping a service may stop threads it started.
@@ -369,7 +420,13 @@ impl SimNetwork {
     }
 
     pub(crate) fn now(&self) -> Time {
-        self.lock().now
+        self.unwaited(self.lock()).now
+    }
+
+    /// Sets how long, in real time, the simulation may stand still with the turn held
+    /// before the run counts as stalled (see the module's documentation).
+    pub(crate) fn set_stall_limit(&self, limit: Duration) {
+        self.lock().stall_limit = limit;
     }
 
     pub(crate) fn stats(&self) -> SimStats {
@@ -429,7 +486,8 @@ impl SimNetwork {
     ) -> NodeId {
         let endpoints = self.0.addresses();
         let mut state = self.lock();
-        self.spawn(&mut state, endpoints, Box::new(body));
+        let label = "started by the test".to_string();
+        self.spawn(&mut state, endpoints, Box::new(body), label);
         endpoints[0]
     }
 
@@ -506,8 +564,8 @@ impl SimNetwork {
         SimHost(Arc::downgrade(&self.0))
     }
 
-    /// Starts a hosted thread at `endpoints`.
-    fn spawn(&self, state: &mut State, endpoints: [NodeId; 2], body: ThreadBody) {
+    /// Starts a hosted thread at `endpoints`. `label` says who started it.
+    fn spawn(&self, state: &mut State, endpoints: [NodeId; 2], body: ThreadBody, label: String) {
         for id in endpoints {
             state.closed.remove(&id);
             state.inboxes.entry(id).or_default();
@@ -537,6 +595,7 @@ impl SimNetwork {
                 endpoints,
                 handle: Some(handle),
                 stopped: false,
+                label,
             },
         );
         let since = state.now;
@@ -552,7 +611,13 @@ impl SimNetwork {
             }
             for request in requests {
                 match request {
-                    Request::Start { endpoints, body } => self.spawn(state, endpoints, body),
+                    Request::Start { endpoints, body } => {
+                        let label = match state.acting {
+                            Some(id) => format!("a worker of the service at {id}"),
+                            None => "a worker of a service".to_string(),
+                        };
+                        self.spawn(state, endpoints, body, label);
+                    }
                     Request::Stop(id) => {
                         if let Some(key) = state.thread_at(id) {
                             state.close_thread(key);
@@ -563,16 +628,63 @@ impl SimNetwork {
         }
     }
 
-    /// Blocks until the turn is `me`'s.
+    /// Blocks until the turn is `me`'s, watching in real time for a stall (see the
+    /// module's documentation).
     fn wait_for_turn<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
         me: u64,
     ) -> MutexGuard<'a, State> {
+        let mut seen = state.progress;
+        // Looks in a row that found the simulation where it was.
+        let mut still = 0;
         while state.turn != me {
-            state = self.0.turn.wait(state).unwrap_or_else(|e| e.into_inner());
+            let look = (state.stall_limit / STALL_LOOKS).max(Duration::from_millis(1));
+            let (guard, timeout) = self
+                .0
+                .turn
+                .wait_timeout(state, look)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if !timeout.timed_out() {
+                continue;
+            }
+            if state.progress != seen {
+                seen = state.progress;
+                still = 0;
+                continue;
+            }
+            still += 1;
+            if state.stood_still(still) {
+                self.0.turn.notify_all();
+            }
         }
         state
+    }
+
+    /// Called with the lock by each call that returns without waiting. A suspected
+    /// thread that makes many of them is looping: it panics here, on its own stack,
+    /// with the stall's report.
+    fn unwaited<'a>(&'a self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let Some((key, calls)) = state.suspect else {
+            return state;
+        };
+        if key != state.me() {
+            return state;
+        }
+        if calls < SPIN_CALLS {
+            state.suspect = Some((key, calls + 1));
+            return state;
+        }
+        let report = state.stall_report(key);
+        // The panic ends this thread, which moves the simulation on: the threads
+        // watching must not report the stall as well while the stack is taken.
+        state.moved();
+        drop(state);
+        panic!(
+            "{report}it loops, calling the simulator without waiting, at:\n{}",
+            Backtrace::force_capture()
+        );
     }
 
     /// Records that `me`, which holds the turn, is waiting as `wait`, and steps the
@@ -584,8 +696,21 @@ impl SimNetwork {
         me: u64,
         wait: Wait,
     ) -> (MutexGuard<'a, State>, Wait) {
+        if state.is_stopped(me) && matches!(wait, Wait::Recv { .. }) {
+            // It ends at once, and the clock stays: not a wait at all.
+            state = self.unwaited(state);
+        } else {
+            state.moved();
+        }
         state.waits.insert(me, wait);
         loop {
+            if me == MAIN
+                && let Some(report) = state.stall.take()
+            {
+                state.waits.insert(MAIN, Wait::Running);
+                drop(state);
+                panic!("{report}");
+            }
             if me == MAIN
                 && let Some(payload) = state.panic.take()
             {
@@ -600,11 +725,13 @@ impl SimNetwork {
                 }
                 Some(key) => {
                     state.turn = key;
+                    state.moved();
                     self.0.turn.notify_all();
                     state = self.wait_for_turn(state, me);
                 }
                 None => {
                     state.advance();
+                    state.moved();
                     self.carry_out_requests(&mut state);
                 }
             }
@@ -618,6 +745,11 @@ impl SimNetwork {
     fn finish(&self, key: u64, panic: Option<Box<dyn Any + Send>>) {
         let mut state = self.lock();
         state.waits.insert(key, Wait::Done);
+        state.moved();
+        if state.turn != key {
+            // The turn was taken from it as stalled, so it has none to hand on.
+            return;
+        }
         let panic = panic
             .or_else(|| panic::catch_unwind(AssertUnwindSafe(|| self.hand_on(&mut state))).err());
         if let Some(payload) = panic {
@@ -632,10 +764,12 @@ impl SimNetwork {
         loop {
             if let Some(next) = state.pick() {
                 state.turn = next;
+                state.moved();
                 self.0.turn.notify_all();
                 return;
             }
             state.advance();
+            state.moved();
             self.carry_out_requests(state);
         }
     }
@@ -725,6 +859,73 @@ impl State {
 
     fn is_stopped(&self, key: u64) -> bool {
         self.threads.get(&key).is_some_and(|t| t.stopped)
+    }
+
+    /// Records that the simulation moved, which clears any suspicion of a stall.
+    fn moved(&mut self) {
+        self.progress += 1;
+        self.suspect = None;
+    }
+
+    /// Called by a thread waiting for the turn that has looked `still` times in a row
+    /// and found the simulation where it was. After a stall limit of that, the thread
+    /// holding the turn is suspected, so that it reports itself if it is looping. If
+    /// it has not by the next look, it is blocked outside the simulator: if it is a
+    /// hosted thread, it is stopped and the report goes to the test's thread, which
+    /// is given the turn. True if the turn changed.
+    fn stood_still(&mut self, still: u32) -> bool {
+        let holder = self.turn;
+        if still < STALL_LOOKS {
+            return false;
+        }
+        if still == STALL_LOOKS {
+            if self.suspect.is_none() {
+                self.suspect = Some((holder, 0));
+            }
+            return false;
+        }
+        if holder == MAIN || self.stall.is_some() {
+            return false;
+        }
+        self.stall = Some(self.stall_report(holder));
+        self.close_thread(holder);
+        self.turn = MAIN;
+        self.moved();
+        true
+    }
+
+    /// What a stall's report calls the thread with this key.
+    fn thread_name(&self, key: u64) -> String {
+        match self.threads.get(&key) {
+            Some(thread) => format!("thread {key} at {} ({})", thread.endpoints[0], thread.label),
+            None => "the test's thread".to_string(),
+        }
+    }
+
+    /// The report of a stall with `holder` holding the turn: every thread, what it
+    /// waits for, and whether it was stopped.
+    fn stall_report(&self, holder: u64) -> String {
+        let mut report = format!(
+            "the simulation has stalled: {} has held the turn for {:?} of real time \
+             without waiting in the simulator, at {} ms of simulated time\n",
+            self.thread_name(holder),
+            self.stall_limit,
+            self.now.0
+        );
+        for (&key, wait) in &self.waits {
+            let thread = self.threads.get(&key);
+            let stopped = if thread.is_some_and(|t| t.stopped) {
+                ", stopped"
+            } else {
+                ""
+            };
+            let ended = thread
+                .and_then(|t| t.handle.as_ref())
+                .is_some_and(JoinHandle::is_finished);
+            let ended = if ended { ", its OS thread ended" } else { "" };
+            report += &format!("  {}: {wait:?}{stopped}{ended}\n", self.thread_name(key));
+        }
+        report
     }
 
     /// The time and address by which a waiting thread is ordered, if it is ready.
@@ -993,6 +1194,7 @@ impl State {
             let flight = self.flights.swap_remove(flight.expect("checked above"));
             self.now = self.now.max(flight.at);
             if let Some(node) = self.services.get_mut(&flight.to) {
+                self.acting = Some(flight.to);
                 self.stats.delivered += 1;
                 service::deliver(
                     node.service.as_mut(),
@@ -1008,6 +1210,7 @@ impl State {
             }
         } else {
             let (id, at) = tick.expect("checked above");
+            self.acting = Some(id);
             self.now = self.now.max(at);
             let now = self.now;
             let node = self.services.get_mut(&id).expect("a ticking service");
@@ -1035,7 +1238,7 @@ impl Endpoint for SimEndpoint {
     }
 
     fn send(&self, to: NodeId, frame: Vec<u8>) {
-        let mut state = self.network.lock();
+        let mut state = self.network.unwaited(self.network.lock());
         if !state.closed_to_me(self.id) {
             state.send(self.id, to, frame);
         }
@@ -1045,6 +1248,7 @@ impl Endpoint for SimEndpoint {
         let state = self.network.lock();
         // A closed endpoint returns at once, and no time passes.
         if state.closed_to_me(self.id) {
+            drop(self.network.unwaited(state));
             return None;
         }
         let deadline = state.now.after(timeout);
@@ -1067,7 +1271,9 @@ impl Endpoint for SimEndpoint {
     }
 
     fn is_closed(&self) -> bool {
-        self.network.lock().closed_to_me(self.id)
+        self.network
+            .unwaited(self.network.lock())
+            .closed_to_me(self.id)
     }
 }
 
@@ -1416,6 +1622,58 @@ mod tests {
             panic!("a bug in a hosted thread");
         });
         network.run_for(Duration::from_secs(1));
+    }
+
+    /// A hosted thread blocked outside the simulator while it holds the turn fails
+    /// the test with a report, where it would hang: here it waits for a lock that the
+    /// test's thread holds.
+    #[test]
+    #[should_panic(expected = "the simulation has stalled: thread 1 at")]
+    fn a_thread_blocked_outside_the_simulator_fails_the_test() {
+        let network = SimNetwork::new(SimConfig::default());
+        network.set_stall_limit(Duration::from_millis(200));
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let blocked = gate.clone();
+        network.start_thread(move |_, _| drop(blocked.lock()));
+        network.run_for(Duration::from_secs(1));
+        drop(held);
+    }
+
+    /// A stopped thread in a loop that only simulated time ends, which no longer
+    /// passes for it, fails the test with a report and its stack, where it would hang.
+    #[test]
+    #[should_panic(expected = "it loops, calling the simulator without waiting")]
+    fn a_stopped_thread_that_loops_fails_the_test() {
+        let network = SimNetwork::new(SimConfig::default());
+        // Long enough that the thread makes its calls well within one look.
+        network.set_stall_limit(Duration::from_secs(1));
+        let id = network.start_thread(|a, _| {
+            let until = a.now().after(Duration::from_secs(3600));
+            while a.now() < until {
+                a.recv(Duration::from_secs(1));
+            }
+        });
+        network.run_for(Duration::from_millis(5));
+        network.stop_thread(id);
+    }
+
+    /// A suspected thread that waits again was only slow: the suspicion is dropped,
+    /// and its later calls are not counted.
+    #[test]
+    fn a_suspected_thread_that_waits_again_has_not_stalled() {
+        let network = SimNetwork::new(SimConfig::default());
+        network.lock().suspect = Some((MAIN, 0));
+        // Calls that do not wait, fewer than a loop would make.
+        for _ in 0..10 {
+            network.now();
+        }
+        assert_eq!(network.lock().suspect, Some((MAIN, 10)));
+        network.run_for(Duration::from_millis(1));
+        assert_eq!(network.lock().suspect, None);
+        for _ in 0..2 * SPIN_CALLS {
+            network.now();
+        }
     }
 
     /// Starts a thread on its first tick that pings it, and stops the thread when the

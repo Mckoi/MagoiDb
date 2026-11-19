@@ -6,6 +6,11 @@
 //! is resumed after a later one. Some edits replace a record and some append to it,
 //! so that appends from the same base are merged one after the other. After every
 //! round the log and the head are checked against what the clients were told.
+//!
+//! The test's own waits, for the partition to open, for its head and for the clients
+//! to end a round, are each bounded by [`PATIENCE`] of simulated time: the faults all
+//! heal, so a wait that long means the partition is stuck, and the test fails saying
+//! what it waited for instead of running for ever.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -14,10 +19,25 @@ use super::*;
 use crate::block_store::BlockStoreError;
 use crate::partition::{PartitionError, read_log};
 use crate::test_support::{Rng, partition_server_id};
-use crate::wire::LogEntry;
+use crate::wire::{LogEntry, Time};
 
 /// Records are keyed `0..KEYS`, so commits often touch the same ones.
 const KEYS: u128 = 6;
+
+/// How long, in simulated time, the test waits for the partition or for its clients
+/// before it fails. The longest such wait over seeds 0 to 99 was 4.5 seconds.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Fails the test once a wait that began at `since` has lasted longer than
+/// [`PATIENCE`]. `what` says what was waited for.
+fn check_patience(now: Time, since: Time, what: impl FnOnce() -> String) {
+    let waited = now.since(since);
+    assert!(
+        waited <= PATIENCE,
+        "waited {waited:?} of simulated time for {}",
+        what()
+    );
+}
 
 /// One commit's edit of one record.
 #[derive(Debug, Clone)]
@@ -39,6 +59,8 @@ type Contents = BTreeMap<u128, Vec<u8>>;
 struct History {
     /// Every commit sent, by commit id.
     changes: BTreeMap<u64, Changes>,
+    /// The index of the entry each commit sent was built on, by commit id.
+    bases: BTreeMap<u64, u64>,
     /// Commits answered `Committed`, with their index.
     committed: Vec<(u64, u64)>,
     rejected: BTreeSet<u64>,
@@ -60,28 +82,38 @@ struct Client {
 }
 
 impl Client {
-    fn new(partition: SimEndpoint, blocks: SimEndpoint, seed: u64) -> Self {
+    /// Opens the partition, asking again while it is unavailable. `None` if the
+    /// endpoint was closed first, as a stopped hosted thread's is: no simulated time
+    /// passes for it, so nothing else would end the wait.
+    fn new(partition: SimEndpoint, blocks: SimEndpoint, seed: u64) -> Option<Self> {
         // A short commit timeout, so that commits end in doubt during failovers.
         let config = crate::partition::PartitionClientConfig {
             commit_timeout: Duration::from_millis(800),
             ..sim_partition_client_config()
         };
+        let clock = partition.clone();
+        let started = clock.now();
         let mut partitions = PartitionClient::new(partition, NodeId::LOOKUP, config);
         let caps = loop {
             match partitions.open("db") {
                 Ok(info) => break info.caps,
-                Err(PartitionError::Unavailable) => {}
+                Err(PartitionError::Unavailable) if clock.is_closed() => return None,
+                Err(PartitionError::Unavailable) => {
+                    check_patience(clock.now(), started, || {
+                        format!("client {seed} to open the partition")
+                    });
+                }
                 Err(err) => panic!("open: {err}"),
             }
         };
         let store = ClusterBlockStore::new(blocks, NodeId::LOOKUP, sim_client_config());
         let tree = BTree::open(store, None, tree_config(caps)).unwrap();
-        Self {
+        Some(Self {
             partitions,
             tree,
             rng: Rng::new(seed),
             pending: Vec::new(),
-        }
+        })
     }
 
     /// One transaction: resume a commit in doubt, or read the head, change one or two
@@ -159,7 +191,11 @@ impl Client {
             history.lock().unwrap().counts[3] += 1;
             return;
         };
-        history.lock().unwrap().changes.insert(id, changes);
+        {
+            let mut h = history.lock().unwrap();
+            h.changes.insert(id, changes);
+            h.bases.insert(id, head.index);
+        }
         let result = self.partitions.commit("db", head, root);
         self.settle(id, root, result, history);
     }
@@ -231,10 +267,15 @@ fn check(
     checked: &mut u64,
     context: &str,
 ) {
+    let started = c.network.now();
     let head = loop {
         match reader.partitions.head("db") {
             Ok(head) => break head,
-            Err(PartitionError::Unavailable) => {}
+            Err(PartitionError::Unavailable) => {
+                check_patience(c.network.now(), started, || {
+                    format!("the partition's head: {context}")
+                });
+            }
             Err(err) => panic!("head: {err}: {context}"),
         }
     };
@@ -284,28 +325,44 @@ fn check(
     // set names exactly those records, an append from the record's length in the
     // entry before, where its bytes landed. So the head is the model with the log's
     // commits applied in order, appends after whatever was committed first, and a
-    // commit in doubt is wholly in or wholly out.
+    // commit in doubt is wholly in or wholly out. An append lands only after a record
+    // that still starts with the bytes its base had: one whose base's bytes another
+    // commit replaced or cut is a conflict, not a merge.
     let mut model = Contents::new();
+    // The records as of each entry, by index, from the empty partition at 0.
+    let mut versions = vec![model.clone()];
     for entry in &committed[..*checked as usize] {
         if !entry.is_no_op() {
             apply(&mut model, &h.changes[&entry.commit_id]);
         }
+        versions.push(model.clone());
     }
     let changes = h.changes.clone();
+    let bases = h.bases.clone();
     drop(h);
     let mut landed_later = 0;
     for entry in &committed[*checked as usize..] {
         if entry.is_no_op() {
+            versions.push(model.clone());
             continue;
         }
+        let ctx = format!("entry {}: {context}", entry.index);
         let declared = &changes[&entry.commit_id];
+        let base = &versions[bases[&entry.commit_id] as usize];
         let expected: Vec<(RecordKey, merge::Change)> = declared
             .iter()
             .map(|(&key, edit)| {
                 let change = match edit {
                     Edit::Set(_) => merge::Change::Replaced,
                     Edit::Append { from, .. } => {
-                        let now = model.get(&key).map_or(0, |r| r.len() as u64);
+                        let record = model.get(&key).map_or(&[][..], Vec::as_slice);
+                        let kept = base.get(&key).map_or(&[][..], Vec::as_slice);
+                        assert_eq!(kept.len() as u64, *from, "record {key}: {ctx}");
+                        assert!(
+                            record.starts_with(kept),
+                            "record {key}: an append merged after its base's bytes were changed: {ctx}"
+                        );
+                        let now = record.len() as u64;
                         landed_later += u64::from(now != *from);
                         merge::Change::Appended { from: now }
                     }
@@ -314,7 +371,7 @@ fn check(
             })
             .collect();
         apply(&mut model, declared);
-        let ctx = format!("entry {}: {context}", entry.index);
+        versions.push(model.clone());
         assert_eq!(contents(&reader.tree, entry.root), model, "{ctx}");
         let at = Snapshot::at(entry.root.map(BlockKey::from_u128));
         let len = reader.tree.record_len_at(at, merge::WRITE_SET).unwrap();
@@ -354,7 +411,9 @@ fn hosted_client(
     history: Arc<Mutex<History>>,
 ) {
     let control = a.clone();
-    let mut client = Client::new(a, b, seed);
+    let Some(mut client) = Client::new(a, b, seed) else {
+        return;
+    };
     let mut done = None;
     loop {
         let Some((sender, frame)) = control.recv(Duration::from_secs(3600)) else {
@@ -404,9 +463,10 @@ fn the_model_with_faults() {
             })
             .collect();
         let (partition, blocks) = (c.endpoint(), c.endpoint());
-        let mut main = Client::new(partition, blocks, seed * 10 + 9);
+        let open = "the test's endpoints stay open";
+        let mut main = Client::new(partition, blocks, seed * 10 + 9).expect(open);
         let (partition, blocks) = (c.endpoint(), c.endpoint());
-        let mut reader = Client::new(partition, blocks, 0);
+        let mut reader = Client::new(partition, blocks, 0).expect(open);
         let control = c.endpoint();
         let mut rng = Rng::new(seed ^ 0xfa);
         let mut partition_down: Option<usize> = None;
@@ -470,7 +530,11 @@ fn the_model_with_faults() {
             for _ in 0..2 {
                 main.transaction(&history);
             }
+            let started = c.network.now();
             while !waiting.is_empty() {
+                check_patience(c.network.now(), started, || {
+                    format!("clients {waiting:?} to end the round: {context}")
+                });
                 match control.recv(Duration::from_secs(2)) {
                     Some((from, frame)) => {
                         let frame = decode_frame(&frame).unwrap();

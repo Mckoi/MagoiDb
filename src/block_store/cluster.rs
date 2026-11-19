@@ -432,7 +432,9 @@ impl<E: Endpoint> Client<E> {
         let mut sent = Vec::new();
         loop {
             let now = self.endpoint.now();
-            if now >= budget {
+            // A closed endpoint gets no reply and waits for none, so on a simulated
+            // network, where the clock moves only in a wait, the budget never ends.
+            if now >= budget || self.endpoint.is_closed() {
                 return Err(BlockStoreError::Unavailable);
             }
             sent.push(self.send(self.lookup, &message));

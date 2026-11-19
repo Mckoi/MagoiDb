@@ -11,10 +11,9 @@
 //!               [metadata checksum: u32] [file checksum: u32] [magic: 4 bytes]
 //! ```
 //!
-//! This is version 2. Its metadata checksum is CRC-32C over the header, the
-//! dictionary, the chunk table and the footer's four fields before it: everything a
-//! server needs to find a chunk. Version 1, which has no metadata checksum and a
-//! footer four bytes shorter, is still read.
+//! The metadata checksum is CRC-32C over the header, the dictionary, the chunk table
+//! and the footer's four fields before it: everything a server needs to find a chunk.
+//! The version is 2, and a file of any other version is refused.
 //!
 //! A server opening its directory reads only that metadata
 //! ([`SealedBlock::open_metadata`]), and checks the metadata checksum and the
@@ -39,12 +38,10 @@ use crate::wire::chunk::{self, Codec};
 use crate::wire::crc32c;
 
 const MAGIC: [u8; 4] = *b"DBSB";
-/// The version written.
+/// The version written, and the only one read.
 const VERSION: u16 = 2;
 const HEADER_LEN: usize = 16;
 const ROW_LEN: usize = 28;
-/// The footer of version 1, which has no metadata checksum.
-const FOOTER_LEN_V1: usize = 32;
 const FOOTER_LEN: usize = 36;
 
 /// One row of the chunk table, as the disk worker sends it too.
@@ -225,28 +222,27 @@ impl SealedBlock {
     }
 
     /// Opens a sealed file from its metadata alone: the header, the footer, the
-    /// dictionary and the chunk table. A version 2 file must match its metadata
-    /// checksum, and any file must hold together: the magic, the version, the block
-    /// id, the table inside the file, the rows in order and the chunks inside the file.
+    /// dictionary and the chunk table. The file must match its metadata checksum and
+    /// hold together: the magic, the version, the block id, the table inside the
+    /// file, the rows in order and the chunks inside the file.
     /// The chunks are not read, and the file checksum is taken as the footer gives it,
     /// so damage there is found only by reading the whole file. It accepts every file
     /// [`open`](Self::open) does, with the same table.
     pub(crate) fn open_metadata(path: &Path, block_id: u64) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let len = usize::try_from(file.metadata()?.len()).map_err(|_| invalid(path, "too long"))?;
-        if len < HEADER_LEN + FOOTER_LEN_V1 {
+        if len < HEADER_LEN + FOOTER_LEN {
             return Err(invalid(path, "too short"));
         }
         let header = read_at(&mut file, 0, HEADER_LEN)?;
-        let tail = read_at(&mut file, len - FOOTER_LEN, FOOTER_LEN)?;
-        let layout = layout(&header, &tail, len, block_id).map_err(|why| invalid(path, why))?;
+        let footer = read_at(&mut file, len - FOOTER_LEN, FOOTER_LEN)?;
+        let layout = layout(&header, &footer, len, block_id).map_err(|why| invalid(path, why))?;
         let middle = read_at(
             &mut file,
             layout.dictionary,
             layout.footer - layout.dictionary,
         )?;
-        let footer = &tail[layout.footer - (len - FOOTER_LEN)..];
-        let rows = rows_of(&layout, &header, &middle, footer).map_err(|why| invalid(path, why))?;
+        let rows = rows_of(&layout, &header, &middle, &footer).map_err(|why| invalid(path, why))?;
         Ok(Self {
             path: path.to_path_buf(),
             file: RefCell::new(None),
@@ -398,40 +394,35 @@ struct Layout {
     table: usize,
     count: usize,
     dictionary: usize,
-    /// The metadata checksum, which only version 2 has.
-    metadata: Option<u32>,
+    /// The metadata checksum, as the footer gives it.
+    metadata: u32,
     /// The file checksum, as the footer gives it.
     checksum: u32,
 }
 
-/// Reads the layout of a file `len` bytes long, at least `HEADER_LEN + FOOTER_LEN_V1`
-/// (an empty version 1 file),
-/// from its header and its last `FOOTER_LEN` bytes (`tail`), and checks that it holds
+/// Reads the layout of a file `len` bytes long, at least `HEADER_LEN + FOOTER_LEN`
+/// (an empty block's file), from its header and its footer, and checks that it holds
 /// together.
-fn layout(header: &[u8], tail: &[u8], len: usize, block_id: u64) -> Result<Layout, &'static str> {
-    debug_assert!(len >= HEADER_LEN + FOOTER_LEN_V1 && tail.len() == FOOTER_LEN);
-    if header[..4] != MAGIC || tail[FOOTER_LEN - 4..] != MAGIC {
+fn layout(header: &[u8], footer: &[u8], len: usize, block_id: u64) -> Result<Layout, &'static str> {
+    debug_assert!(len >= HEADER_LEN + FOOTER_LEN && footer.len() == FOOTER_LEN);
+    if header[..4] != MAGIC || footer[FOOTER_LEN - 4..] != MAGIC {
         return Err("bad magic");
     }
-    let footer_len = match u16::from_le_bytes([header[4], header[5]]) {
-        1 => FOOTER_LEN_V1,
-        VERSION => FOOTER_LEN,
-        _ => return Err("unknown version"),
-    };
-    if len < HEADER_LEN + footer_len {
-        return Err("too short");
+    if u16::from_le_bytes([header[4], header[5]]) != VERSION {
+        return Err("unknown version");
     }
     let codec = Codec::from_u8(header[6]).ok_or("unknown codec")?;
     if le_u64(header, 8) != block_id {
         return Err("another block's file");
     }
-    let footer = len - footer_len;
-    // The footer's start within the tail.
-    let at = FOOTER_LEN - footer_len;
-    let table = le_u64(tail, at) as usize;
-    let count = le_u32(tail, at + 8) as usize;
-    let dictionary = le_u64(tail, at + 12) as usize;
-    let dictionary_len = le_u32(tail, at + 20) as usize;
+    let metadata = le_u32(footer, FOOTER_FIELDS);
+    let checksum = le_u32(footer, FOOTER_LEN - 8);
+    let table = le_u64(footer, 0) as usize;
+    let count = le_u32(footer, 8) as usize;
+    let dictionary = le_u64(footer, 12) as usize;
+    let dictionary_len = le_u32(footer, 20) as usize;
+    // Where the footer starts in the file.
+    let footer = len - FOOTER_LEN;
     if count
         .checked_mul(ROW_LEN)
         .and_then(|n| n.checked_add(table))
@@ -447,12 +438,12 @@ fn layout(header: &[u8], tail: &[u8], len: usize, block_id: u64) -> Result<Layou
         table,
         count,
         dictionary,
-        metadata: (footer_len == FOOTER_LEN).then(|| le_u32(tail, at + FOOTER_FIELDS)),
-        checksum: le_u32(tail, FOOTER_LEN - 8),
+        metadata,
+        checksum,
     })
 }
 
-/// Checks the metadata checksum, if the file has one, and reads the chunk table.
+/// Checks the metadata checksum and reads the chunk table.
 /// `middle` is the file from the dictionary to the footer, and `footer` the footer.
 fn rows_of(
     layout: &Layout,
@@ -460,10 +451,7 @@ fn rows_of(
     middle: &[u8],
     footer: &[u8],
 ) -> Result<Vec<ChunkRow>, &'static str> {
-    if layout
-        .metadata
-        .is_some_and(|m| metadata_checksum(header, middle, footer) != m)
-    {
+    if metadata_checksum(header, middle, footer) != layout.metadata {
         return Err("fails its metadata checksum");
     }
     let table = &middle[layout.table - layout.dictionary..];
@@ -493,7 +481,7 @@ fn rows_of(
 /// Checks a whole sealed file and returns its codec, checksum and chunk table.
 fn parse(bytes: &[u8], block_id: u64) -> Result<(Codec, u32, Vec<ChunkRow>), &'static str> {
     let len = bytes.len();
-    if len < HEADER_LEN + FOOTER_LEN_V1 {
+    if len < HEADER_LEN + FOOTER_LEN {
         return Err("too short");
     }
     let layout = layout(
@@ -512,19 +500,6 @@ fn parse(bytes: &[u8], block_id: u64) -> Result<(Codec, u32, Vec<ChunkRow>), &'s
         &bytes[layout.footer..],
     )?;
     Ok((layout.codec, layout.checksum, rows))
-}
-
-/// The same file as `v2` in version 1, which has no metadata checksum, as files
-/// written before version 2 are.
-#[cfg(test)]
-pub(crate) fn as_version_one(v2: &[u8]) -> Vec<u8> {
-    let footer = v2.len() - FOOTER_LEN;
-    let mut v1 = v2[..footer + FOOTER_FIELDS].to_vec();
-    v1[4..6].copy_from_slice(&1u16.to_le_bytes());
-    let checksum = crc32c(&v1);
-    v1.extend_from_slice(&checksum.to_le_bytes());
-    v1.extend_from_slice(&MAGIC);
-    v1
 }
 
 /// The byte ranges of a whole sealed file's chunks, and of its file checksum.
@@ -569,8 +544,8 @@ mod tests {
             .collect()
     }
 
-    /// A version 2 file whose chunk table is damaged, with its file checksum made to
-    /// match again, still fails on its metadata checksum.
+    /// A file whose chunk table is damaged, with its file checksum made to match
+    /// again, still fails on its metadata checksum.
     #[test]
     fn the_metadata_checksum_covers_the_chunk_table() {
         let dir = TempDir::new("sealed_metadata");
@@ -590,28 +565,33 @@ mod tests {
         drop(block);
     }
 
-    /// A version 1 file, which has no metadata checksum, is still read.
+    /// A file of another version is refused, by both ways of opening it, even with
+    /// both its checksums made to match.
     #[test]
-    fn a_version_one_file_is_still_read() {
-        let dir = TempDir::new("sealed_v1");
-        let allocations = sample(30, 40, 3);
-        build(&dir, &allocations, 128);
+    fn a_file_of_another_version_is_refused() {
+        let dir = TempDir::new("sealed_other_version");
+        build(&dir, &sample(30, 40, 3), 128);
         let path = dir.path().join("block.sealed");
-        let v1 = as_version_one(&std::fs::read(&path).unwrap());
-        let checksum = le_u32(&v1, v1.len() - 8);
-        std::fs::write(&path, &v1).unwrap();
-        let block = SealedBlock::open(&path, 7).unwrap();
-        assert_eq!(
-            (block.length(), block.checksum()),
-            (v1.len() as u64, checksum)
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let n = bytes.len();
+        let footer = n - FOOTER_LEN;
+        let dictionary = le_u64(&bytes, footer + 12) as usize;
+        let metadata = metadata_checksum(
+            &bytes[..HEADER_LEN],
+            &bytes[dictionary..footer],
+            &bytes[footer..],
         );
-        for (id, bytes) in &allocations {
-            assert_eq!(block.read_allocation(*id).unwrap().as_ref(), Some(bytes));
-        }
+        bytes[footer + FOOTER_FIELDS..n - 8].copy_from_slice(&metadata.to_le_bytes());
+        let checksum = crc32c(&bytes[..n - 8]);
+        bytes[n - 8..n - 4].copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(parse(&bytes, 7), Err("unknown version"));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(SealedBlock::open(&path, 7).is_err());
+        assert!(SealedBlock::open_metadata(&path, 7).is_err());
     }
 
-    /// Opening from the metadata alone finds what reading the whole file finds, in
-    /// both versions.
+    /// Opening from the metadata alone finds what reading the whole file finds.
     #[test]
     fn the_metadata_alone_opens_what_the_whole_file_opens() {
         let dir = TempDir::new("sealed_metadata_open");
@@ -621,32 +601,26 @@ mod tests {
             .enumerate()
         {
             build(&dir, &allocations, 128);
-            let v2 = std::fs::read(&path).unwrap();
-            for bytes in [v2.clone(), as_version_one(&v2)] {
-                std::fs::write(&path, &bytes).unwrap();
-                // An empty block's version 1 file is 48 bytes, shorter than any
-                // version 2 file, and both open it.
-                let whole = SealedBlock::open(&path, 7).unwrap();
-                let metadata = SealedBlock::open_metadata(&path, 7).unwrap();
-                assert_eq!(metadata.rows, whole.rows, "set {n}");
-                assert_eq!(
-                    (metadata.length, metadata.checksum, metadata.codec),
-                    (whole.length, whole.checksum, whole.codec),
-                    "set {n}"
-                );
-                for (id, bytes) in &allocations {
-                    assert_eq!(metadata.read_allocation(*id).unwrap().as_ref(), Some(bytes));
-                }
-                assert!(scrub(&path, 7, whole.length, whole.checksum).unwrap());
-                assert!(!scrub(&path, 7, whole.length, whole.checksum ^ 1).unwrap());
-                assert!(!scrub(&path, 8, whole.length, whole.checksum).unwrap());
+            let whole = SealedBlock::open(&path, 7).unwrap();
+            let metadata = SealedBlock::open_metadata(&path, 7).unwrap();
+            assert_eq!(metadata.rows, whole.rows, "set {n}");
+            assert_eq!(
+                (metadata.length, metadata.checksum, metadata.codec),
+                (whole.length, whole.checksum, whole.codec),
+                "set {n}"
+            );
+            for (id, bytes) in &allocations {
+                assert_eq!(metadata.read_allocation(*id).unwrap().as_ref(), Some(bytes));
             }
+            assert!(scrub(&path, 7, whole.length, whole.checksum).unwrap());
+            assert!(!scrub(&path, 7, whole.length, whole.checksum ^ 1).unwrap());
+            assert!(!scrub(&path, 8, whole.length, whole.checksum).unwrap());
         }
     }
 
-    /// In version 2, damage to any byte outside the chunks is found from the metadata
-    /// alone, except in the file checksum, which only reading the whole file can
-    /// check. Damage inside a chunk is left to the scrub.
+    /// Damage to any byte outside the chunks is found from the metadata alone, except
+    /// in the file checksum, which only reading the whole file can check. Damage
+    /// inside a chunk is left to the scrub.
     #[test]
     fn the_metadata_alone_finds_damage_outside_the_chunks() {
         let dir = TempDir::new("sealed_metadata_damage");
@@ -674,15 +648,6 @@ mod tests {
             }
             assert!(!scrub(&path, 7, length, checksum).unwrap(), "byte {at}");
         }
-
-        // Version 1 has no metadata checksum: a damaged row's chunk checksum passes
-        // the structural check, and only the scrub finds it.
-        let mut v1 = as_version_one(&whole);
-        let table = le_u64(&v1, v1.len() - FOOTER_LEN_V1) as usize;
-        v1[table + 24] ^= 1;
-        std::fs::write(&path, &v1).unwrap();
-        let opened = SealedBlock::open_metadata(&path, 7).unwrap();
-        assert!(!scrub(&path, 7, opened.length, opened.checksum).unwrap());
     }
 
     #[test]

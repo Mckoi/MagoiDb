@@ -483,7 +483,7 @@ footer:       [chunk table offset: u64] [chunk count: u32]
 
 (Since then this is version 1. Version 2, which the builder now writes, adds a
 metadata checksum before the file checksum, over the header, the dictionary, the chunk
-table and the footer's first four fields. Version 1 files are still read. See
+table and the footer's first four fields. Version 1 files are no longer read. See
 `src/block_server/sealed.rs` and `docs/load-findings-plan.md`, section 4.)
 
 A chunk, before compression:

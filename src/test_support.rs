@@ -553,6 +553,13 @@ pub(crate) mod switches {
         static CELL: OnceLock<bool> = OnceLock::new();
         on("DB_SKIP_SYNC_AT_OPEN", &CELL)
     }
+
+    /// `DB_BREAK_APPEND_HEAD_CHECK`: the `records` merge grafts an append without
+    /// checking that the head kept the base's first bytes.
+    pub(crate) fn break_append_head_check() -> bool {
+        static CELL: OnceLock<bool> = OnceLock::new();
+        on("DB_BREAK_APPEND_HEAD_CHECK", &CELL)
+    }
 }
 
 /// A [`WorkerHost`](crate::host::WorkerHost) for services that tests drive by hand,

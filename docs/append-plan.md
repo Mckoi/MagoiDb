@@ -20,7 +20,7 @@ folded in on 19 November 2026 (see
 [Review against the code](#review-against-the-code-18-november-2026)), and every
 assumption answered on 19 November 2026. Built, steps 1 to 6, on 19 November 2026;
 the [Implementation notes](#implementation-notes) say how, and where the code departs
-from the sections above. Not yet committed.
+from the sections above. Committed as `677e2a2`.
 
 Six things are easy to miss:
 
@@ -814,7 +814,13 @@ Step 3, the merge rule, is built (19 November 2026):
   thread holds the simulator's turn while blocked outside it, so no thread runs again
   and nothing times out. It is not, as first written here, an assertion that fails to
   end the test: a check made to fail on purpose fails it in seconds.
-  `docs/model-test-hang-plan.md` plans the investigation and fix.
+  `docs/model-test-hang-plan.md` planned the investigation and fix, and its
+  Implementation notes have what was found: the worker was not blocked but looping, in
+  `ClusterBlockStore::next_block`, which only simulated time ended; that is fixed.
+  With it fixed, the model test passed without the check of the head's prefix (its
+  model put an append after whatever the record held), though three targeted tests
+  failed. The model test now checks that a merged append's record still starts with
+  the bytes of the commit's base, and fails without the head's check.
 
 Step 4, the client API, is built (19 November 2026):
 
@@ -982,8 +988,11 @@ What it found, and what was done:
   hole again as one keeps the agreed rule rather than changing it, and that the other
   items in `docs/handoff.md` section 8 fill in cases the plan leaves open.
 - **The account of the hanging partition model test was wrong** (see step 3's notes,
-  corrected); `docs/model-test-hang-plan.md` plans its investigation and fix, and
-  `CLAUDE.md` and the handoff list it.
+  corrected); `docs/model-test-hang-plan.md` planned its investigation and fix, since
+  done, and `CLAUDE.md` and the handoff list it.
+- **The tests of a write set in the old 16-byte format were renamed** (19 November
+  2026): they check that a write set that does not decode is a conflict with no
+  detail, and their names now say that. No code ever read the old format.
 - **No test checked that a failed append or compaction is noted with its kind.**
   `a_failed_append_or_compaction_is_noted_as_one` does, with a test-only
   `Tx::noted_kind`.

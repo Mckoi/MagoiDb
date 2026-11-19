@@ -461,8 +461,8 @@ filesystem example:
 **Extended by the append plan** (`docs/append-plan.md`, built on 19 November 2026).
 The write set is now a sorted list of 25-byte entries, `[key u128][kind u8][value u64]`,
 one for each record: replaced (kind 0, value 0), appended from the record's length in
-the base (kind 1), or compacted up to it (kind 2). A list in the old format of bare
-16-byte keys does not decode, which is a conflict with no detail. A record the head did
+the base (kind 1), or compacted up to it (kind 2). A list that does not decode, as
+one in the old format of bare 16-byte keys does not, is a conflict with no detail. A record the head did
 not change is still cloned whole, whatever its kind. An appended record the head did
 change merges when the head and the proposal both kept the base's first `from` bytes
 as the same leaves and holes: the proposal's bytes from `from` on are grafted after the

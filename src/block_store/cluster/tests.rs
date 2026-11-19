@@ -616,6 +616,37 @@ fn a_write_gives_up_on_no_servers_once_its_budget_is_spent() {
     assert!(spent < Duration::from_millis(400), "{spent:?}");
 }
 
+/// A client whose endpoint is closed gives up at once: a hosted thread stopped in the
+/// middle of its writes ends, with no simulated time passed. It once asked for
+/// another block for ever, since its budget was in simulated time, which does not
+/// pass for a stopped thread (`docs/model-test-hang-plan.md`).
+#[test]
+fn a_thread_stopped_in_a_write_gives_up_at_once() {
+    let c = cluster("client_stopped_in_a_write", SimConfig::default());
+    let out = Arc::new(Mutex::new(None));
+    let result = out.clone();
+    let id = c.network.start_thread(move |a, _| {
+        let mut store = ClusterBlockStore::new(a, NodeId::LOOKUP, uncached());
+        let mut written = 0;
+        let failed = loop {
+            match store.write(b"until stopped") {
+                Ok(_) => written += 1,
+                Err(err) => break err,
+            }
+        };
+        *result.lock().unwrap() = Some((written, failed));
+    });
+    // Stopped while a write waits for its servers.
+    c.network.run_for(Duration::from_millis(50));
+    assert!(!c.network.thread_finished(id));
+    let before = c.network.now();
+    c.network.stop_thread(id);
+    assert_eq!(c.network.now(), before);
+    let (written, failed) = out.lock().unwrap().take().unwrap();
+    assert!(written > 0);
+    assert_eq!(failed, BlockStoreError::Unavailable);
+}
+
 /// A flush writes the tree a level at a time: the leaves together, then each level of
 /// branches together, one batch each.
 #[test]

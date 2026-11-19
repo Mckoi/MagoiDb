@@ -940,7 +940,11 @@ The gate on step 5 (section 8) asks whether read misses wait behind the disk. Th
 do: every miss blocks its server's only thread for about half a millisecond. The
 decision is still meant to use the numbers taken again after steps 2 to 4, which
 change what reads wait behind. The data set is kept in `~/db_work/cold` on the second
-machine, so `read-data` can be run against it again then.
+machine, so `read-data` can be run against it again then. (No longer as it is: the
+set is version 1 sealed files, and on 19 November 2026 the version 1 reader was
+removed. It must be written again with `write-data` first; a block server started on
+it now would rename every sealed file `.corrupt`. Not done yet: `docs/handoff.md`,
+section 10.)
 
 ### Step 3: seal work on a disk worker
 
@@ -1264,6 +1268,9 @@ these in this plan's steps. Each fix has a test that fails without it.
   ask for 48, then for what the version needs. **An expectation changed:**
   `the_metadata_alone_opens_what_the_whole_file_opens` asserted that such a file is
   refused, as if that were the old behaviour; it now asserts that both ways open it.
+  (Since overtaken: on 19 November 2026 the user had the version 1 reader removed,
+  since nothing is deployed. Where these notes say version 1 files are still read,
+  they no longer are: `docs/handoff.md`, section 10.)
 - **Step 2: a failed sync inside a freeze was swallowed.** `freeze` syncs the block's
   file, appends included, and the handlers ignored its error. The sync point then
   synced the file again, and on Linux a second `fsync` after a write-back error can

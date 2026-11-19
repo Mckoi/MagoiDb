@@ -1778,8 +1778,8 @@ fn a_damaged_chunk_is_served_as_it_is_until_the_scrub_sets_the_file_aside() {
     );
 }
 
-/// A version 2 file damaged in any byte of its header, chunk table or footer is set
-/// aside at startup, except in the four bytes of the file checksum, which the
+/// A file damaged in any byte of its header, chunk table or footer is set aside at
+/// startup, except in the four bytes of the file checksum, which the
 /// metadata checksum cannot cover: those are found by the scrub.
 #[test]
 fn damage_outside_the_chunks_is_set_aside_at_startup_and_the_file_checksum_by_the_scrub() {
@@ -1801,33 +1801,6 @@ fn damage_outside_the_chunks_is_set_aside_at_startup_and_the_file_checksum_by_th
         assert!(s.sealed_blocks().is_empty(), "byte {at}");
         assert!(corrupt.exists() && !path.exists(), "byte {at}");
     }
-}
-
-/// A version 1 file, which has no metadata checksum, is opened and read, and the
-/// scrub checks it whole: a whole one is kept, and one with a damaged chunk is set
-/// aside.
-#[test]
-fn a_version_one_file_is_opened_read_and_scrubbed_whole() {
-    let dir = TempDir::new("scrub_v1");
-    let v1 = super::sealed::as_version_one(&plant_sealed(dir.path(), 3));
-    let path = block_path(dir.path(), 3, SEALED_EXTENSION);
-    std::fs::write(&path, &v1).unwrap();
-    let mut s = server(dir.path());
-    assert_eq!(read(&mut s, id(3, 0, 7)), Some(vec![8; 30]));
-    tick(&mut s, 0);
-    assert_eq!(s.sealed_blocks(), vec![3]);
-    assert_eq!(s.scrubs_left(), 0);
-    drop(s);
-
-    let mut damaged = v1.clone();
-    let (chunks, _) = super::sealed::chunks_and_checksum(&v1);
-    damaged[chunks.end - 3] ^= 0x10;
-    std::fs::write(&path, &damaged).unwrap();
-    let mut s = server(dir.path());
-    assert_eq!(s.sealed_blocks(), vec![3]);
-    tick(&mut s, 0);
-    assert!(s.sealed_blocks().is_empty());
-    assert!(path.with_extension(CORRUPT_EXTENSION).exists());
 }
 
 /// The scrub hands the worker one file at a time, only while it has no other job,

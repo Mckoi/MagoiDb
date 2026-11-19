@@ -348,11 +348,11 @@ fn records_merges_appends_to_one_record_in_commit_order() {
     );
 }
 
-/// A write set in the format from before appends, bare 16-byte keys, does not decode:
-/// a conflict with no detail.
+/// A write set that does not decode, here one that is not whole entries, is a
+/// conflict with no detail.
 #[test]
-fn records_rejects_a_write_set_in_the_old_format() {
-    let mut c = cluster("records_old_write_set", 1);
+fn records_rejects_a_write_set_that_does_not_decode() {
+    let mut c = cluster("records_bad_write_set", 1);
     create(&mut c, "db", merge::RECORDS);
     let mut a = Session::new(&mut c, "db");
     let mut b = Session::new(&mut c, "db");

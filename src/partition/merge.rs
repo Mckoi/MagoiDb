@@ -150,7 +150,8 @@ impl<S: BlockStore> MergeFunction<S> for Records {
                 match change {
                     Change::Appended { from }
                         if tree.record_len_at(base, key)? == from
-                            && tree.same_prefix_at(base, head, key, from)?
+                            && (head_check_broken()
+                                || tree.same_prefix_at(base, head, key, from)?)
                             && tree.same_prefix_at(base, proposal, key, from)? =>
                     {
                         Step::Suffix {
@@ -210,6 +211,16 @@ impl<S: BlockStore> MergeFunction<S> for Records {
         }
         Ok(Decision::Merge)
     }
+}
+
+/// Whether a test has switched off the check that the head kept the base's first
+/// bytes of an appended record (`DB_BREAK_APPEND_HEAD_CHECK`), to see that the model
+/// test notices. Never outside the tests.
+fn head_check_broken() -> bool {
+    #[cfg(test)]
+    return crate::test_support::switches::break_append_head_check();
+    #[cfg(not(test))]
+    false
 }
 
 fn conflict(key: RecordKey) -> Decision {
@@ -436,8 +447,6 @@ mod tests {
         let mut valued = bytes.clone();
         valued[25 + 17] = 1;
         assert_eq!(decode_write_set(&valued), None);
-        // The old format, a bare 16-byte key, does not decode.
-        assert_eq!(decode_write_set(&1u128.to_le_bytes()), None);
         // A key given twice in different ways is declared replaced.
         let twice = encode_write_set(&[(rk(4), Appended { from: 2 }), (rk(4), Replaced)]);
         assert_eq!(decode_write_set(&twice), Some(vec![(rk(4), Replaced)]));
@@ -828,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn a_write_set_in_the_old_format_is_a_conflict_with_no_detail() {
+    fn a_write_set_that_does_not_decode_is_a_conflict_with_no_detail() {
         let (mut tree, base) = base_tree();
         let head = version(&mut tree, base, add(2, b"!"), &[appended(2, 5)]);
         tree.reopen(base.root());

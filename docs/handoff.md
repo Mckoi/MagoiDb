@@ -5,13 +5,15 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-19 November 2026, when item 3 was finished. Everything up to the end of item 2 is
+19 November 2026, after item 3 was committed. Everything up to the end of item 3 is
 committed: throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`,
-and the client API plan's steps 1 to 4 with their review's fixes (section 7) as
-`2fa7d76`. Item 3, the append plan, is finished: built, reviewed, the review's findings
-fixed, and every question the build raised answered by the user (section 8). It is in
-the working tree, not committed, waiting for the user's review and commit. Item 4 comes
-after that commit. The user makes every commit.
+the client API plan's steps 1 to 4 with their review's fixes (section 7) as `2fa7d76`,
+and the append plan, built, reviewed and every question it raised answered by the user
+(section 8), as `677e2a2`. Item 4 is next. Not committed: the plan
+`docs/model-test-hang-plan.md` and what was built from it on 19 November 2026, the
+cause of the hanging partition model test found and fixed (section 9), and the
+removal of the sealed file's version 1 reader (section 10). The user makes every
+commit.
 
 ## 1. The original request
 
@@ -54,8 +56,8 @@ The rules that came with it, to keep following:
 | --- | --- |
 | 1. Throughput steps 1 to 4 | Done. Step 5 and the tidy-up (step 6) are items 5 below. |
 | 2. Client API steps 1 to 4 | Done and committed as `2fa7d76`: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. |
-| 3. Append steps 1 to 5 | Done, all six steps, tidy-up included; not committed. The user asked on 19 November 2026 to build every remaining step and to review and commit once the plan was done. Every assumption answered (all accepted as written), the build reviewed and every finding fixed or left for the user (section 8), and the user accepted `compact`'s three readings of section 8 as built. 406 unit tests and 3 doc tests pass, clippy and fmt are clean, and both simulator baseline tests pass unchanged. A final review found nothing serious, and its one open point was settled by the user (section 8). Waiting for the user's commit. |
-| 4. Client API step 5 and tidy-up | Not started. Next, once item 3 is committed. |
+| 3. Append steps 1 to 5 | Done and committed as `677e2a2`, all six steps, tidy-up included. The user asked on 19 November 2026 to build every remaining step and to review and commit once the plan was done. Every assumption answered (all accepted as written), the build reviewed and every finding fixed or left for the user (section 8), and the user accepted `compact`'s three readings of section 8 as built. 406 unit tests and 3 doc tests pass, clippy and fmt are clean, and both simulator baseline tests pass unchanged. A final review found nothing serious, and its one open point was settled by the user (section 8). |
+| 4. Client API step 5 and tidy-up | Not started. Next. |
 | 5. Throughput step 5 and tidy-up | Not started. Step 5 waits on the gate in section 8 of that plan. |
 
 Work done beyond the request, at the user's direction:
@@ -67,6 +69,11 @@ Work done beyond the request, at the user's direction:
   user also chose that a server registers again after it sets a sealed file aside.
 - **A bound on open sealed files** (`max_open_files`), after `write-data` ran out of
   file handles (block-services plan, "After the build: a bound on open sealed files").
+- **`docs/model-test-hang-plan.md`**, built, all its steps, and not committed: the
+  stall that could hang the partition model test, found and fixed, and a stall
+  detector in the simulator (section 9).
+- **No compatibility between versions** (section 10), not committed: the sealed
+  file's version 1 reader is removed.
 - **Targeted crash tests**, per server and cluster-wide, after the throughput plan's two
   checks found that the model tests passed with a rule broken on purpose.
 
@@ -115,7 +122,7 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
    `std::fs::File::try_lock` (stable in Rust 1.100; a second lock fails, in the same
    process too).
 
-### Item 3: the append plan, steps 1 to 5 (done, not committed)
+### Item 3: the append plan, steps 1 to 5 (done, committed as `677e2a2`)
 
 1. **Finish its review first**, as the request says: read it against the code (the
    B-tree's flush and partial flush changed in throughput step 4, and the `records`
@@ -160,7 +167,7 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
 
 ### Item 4: the client API plan, step 5, then its tidy-up
 
-Start once the user has committed item 3. The combined bounds walk, then the read
+Next. The combined bounds walk, then the read
 cursor, then hole-aware seeking (its section 9). Then the tidy-up: `CLAUDE.md`'s
 Architecture section, and the notes in the other plans.
 
@@ -181,6 +188,10 @@ there are new walks for suffix grafts (`suffix_grafts`) and compaction
    dropped against 98 µs cached, and on the 122 GiB data set 492 µs at p50 with each
    server 73% busy at 1,500 reads a second. Present it, and let the user decide. Take
    fresh numbers on the second machine first if the code has changed much since.
+   **To do first, not done:** that 122 GiB set (`~/db_work/cold`) is version 1 sealed
+   files, which the code no longer reads (section 10). Write it again with
+   `write-data` before any `read-data` on it, and ask the user before deleting the old
+   set.
 2. **If built:** the cache (`cache_budget`, 64 MiB) and the read pool (`read_workers`,
    4) through the same `WorkerHost`, the queue in the service, and the rule on renames
    and deletes while reads are under way (section 8 leaves waiting against abandoning
@@ -201,7 +212,9 @@ on.
   `Cargo.toml` and `Cargo.lock` over with tar before building there), temporary
   clusters go in `~/db_work/tmp`, results in `~/db_work/results`. There is no sudo.
 - **Data sets kept there:** `~/db_work/cold` (the 122 GiB cold-read set, version 1
-  sealed files, larger than memory), `~/db_work/warm` (2 GiB of 64 KiB allocations) and
+  sealed files, larger than memory; **the code no longer reads version 1, and a block
+  server started on it would rename every file `.corrupt`**: write the set again with
+  `write-data` before the next `read-data`, section 10), `~/db_work/warm` (2 GiB of 64 KiB allocations) and
   `~/db_work/warm4k` (256 MiB of 4 KiB allocations).
 - **Its disk varies a lot**: probe before and after each run with
   `dd if=/dev/zero of=~/db_work/tmp/dd.probe bs=4k count=500 oflag=dsync`, repeat runs,
@@ -238,9 +251,11 @@ matter to the user's choices.
   has no targeted test.
 - **From the append plan** (section 8 has the details): a failed apply inside `write` or
   `append` on a record handle drops the gathered bytes and reports only to that caller,
-  as writes did before; the partition model test can hang rather than fail, a stall in
-  the simulator (`docs/model-test-hang-plan.md`); and one put-back path of the partial
-  flush has no test.
+  as writes did before; and one put-back path of the partial flush has no test. (The
+  partition model test's hang is found and fixed, section 9.)
+- **The cold-read data set on the second machine cannot be read**, not fixed: it is
+  version 1 sealed files, and the version 1 reader was removed (section 10). It has to
+  be written again before throughput step 5's gate is measured (item 5 in section 3).
 
 ## 6. The review of this work
 
@@ -260,7 +275,8 @@ them.
    startup. Whether any such file exists on the second machine is not known. They now
    require 48 bytes, then what the version needs. The test
    `the_metadata_alone_opens_what_the_whole_file_opens` had asserted the refusal, and
-   now asserts that both ways open the file.
+   now asserts that both ways open the file. (Since overtaken: version 1 is no longer
+   read at all, section 10, and that test runs on version 2 files only.)
 2. **The registration after a set-aside could be lost.** A `ServerRegistered`
    answering any registration of this run marked the server registered, so an answer
    to a registration sent before a set-aside stopped the server registering again,
@@ -342,9 +358,9 @@ record each fix and its test.
 ## 8. The append plan's build (item 3)
 
 Built on 19 November 2026, all six steps, at the user's request to finish the plan and
-review and commit it as a whole. Finished, and not committed: waiting for the user's
-review and commit. The plan's Implementation notes have a part for each step, with its
-tests and the mutation checks run on it, and a part on the review.
+review and commit it as a whole, and committed by the user as `677e2a2`. The plan's
+Implementation notes have a part for each step, with its tests and the mutation checks
+run on it, and parts on the reviews.
 
 Final checks: 406 unit tests and 3 doc tests pass, `cargo clippy --all-targets -- -D
 warnings` and `cargo fmt --check` are clean, and both simulator baseline tests pass
@@ -404,12 +420,12 @@ the agreed start rule, for dirty leaves in memory only:
   its roll is 132 values, from 110), the record handle model test (now also appending;
   13 values, from 12) and the partition model test (now also appending). No assertion
   was removed or weakened.
-- **The partition model test can hang rather than fail**, seen with the merge broken
-  on purpose. As first written here, an assertion in its `check` while hosted client
+- **The partition model test could hang rather than fail (fixed, section 9)**, seen
+  with the merge broken on purpose. As first written here, an assertion in its `check` while hosted client
   threads run did not end the test; a later look showed that wrong. A check made to
-  fail on purpose fails the test in seconds. The hang is a stall in the simulator: a
-  stopped worker thread holds the turn while blocked outside it, so no thread runs
-  again. `docs/model-test-hang-plan.md` plans the investigation and fix.
+  fail on purpose fails the test in seconds. The hang was a stall in the simulator: a
+  stopped merge worker held the turn in a loop of the block client that only simulated
+  time ended. It is found and fixed (section 9, `docs/model-test-hang-plan.md`).
 - **No test reaches one put-back path** of the partial flush (unwritten pieces before a
   written piece of one leaf): `TestStore`'s `write_many` never answers `Ok` after an
   `Err`.
@@ -443,3 +459,64 @@ a rare case matters little and the next compaction packs it; the promise of a pa
 record once flushed is narrowed to records with no other pending edit, in the code's
 docs and `CLAUDE.md`, and the B-tree model test's after-flush check (new in this work)
 is narrowed to match.
+
+## 9. The partition model test hang (found and fixed, not committed)
+
+Found while item 3 was built, and planned on 19 November 2026 at the user's request in
+`docs/model-test-hang-plan.md`. It is not part of the original request. The user then
+asked for the investigation and the fix in one request, and both were done the same
+day. Nothing of it is committed but step 0, the correction of the account in this
+document and the append plan (committed with item 3). The plan's Implementation notes
+have the details.
+
+- **The cause:** `ClusterBlockStore::next_block` asked for a block in a loop that only
+  a budget of simulated time ended. To a stopped hosted thread every endpoint is
+  closed, so its waits end at once and the clock never moves: a merge worker stopped
+  while it flushed a merged tree looped there for ever, holding the turn. It spins (a
+  whole core, memory growing); the plan's experiment 3, "no CPU", was wrong, and so
+  were its four hypotheses. A correct build can reach it; the broken merge only made
+  merges, and so flushes, more common.
+- **The fix:** `next_block` ends `Unavailable` on a closed endpoint. One line.
+  `a_thread_stopped_in_a_write_gives_up_at_once` reproduces it in miniature.
+- **A stall detector in the simulator** (`transport/sim.rs`, "Stalls"): threads
+  waiting for the turn watch in real time whether the simulation moves. After the
+  limit (60 seconds; `set_stall_limit`), a thread that goes on calling the simulator
+  without waiting panics with a report of every thread and its own stack, and a hosted
+  thread blocked outside the simulator has the report raised on the test's thread. It
+  found the cause without a debugger. Not covered: the test's own thread blocked
+  outside the simulator, and a service that never returns from a handler.
+- **A switch,** `DB_BREAK_APPEND_HEAD_CHECK`, drops the head's prefix check of an
+  append in the `records` merge, as the reproduction.
+- **The partition model test did not notice that broken merge:** with the fix in, it
+  passed under the switch. It now checks that a merged append's record still starts
+  with the bytes it had in the commit's base, and fails under the switch in a tenth of
+  a second. A new assertion in a model test; none was removed or weakened.
+- **Step 5**, built after the user accepted assumption 5: the model test's own waits
+  (for the partition to open, for its head, for the clients to end a round) fail the
+  test after 60 seconds of simulated time, saying what was waited for. The longest
+  over seeds 0 to 99 was 4.5 seconds.
+
+## 10. No compatibility between versions (not committed)
+
+The user said on 19 November 2026 that nothing is deployed, so compatibility between
+versions has no priority, and asked for the two things kept for it to be removed.
+`CLAUDE.md` now says so under "Project".
+
+- **The sealed file's version 1 reader is removed** (`block_server/sealed.rs`).
+  Version 2 is the only version written and read; a file of any other version is
+  refused, which at startup means it is renamed `.corrupt`. The format written did
+  not change, so both baseline tests pass unchanged. Two tests of version 1 went
+  (`a_version_one_file_is_still_read`,
+  `a_version_one_file_is_opened_read_and_scrubbed_whole`) and one came
+  (`a_file_of_another_version_is_refused`), and
+  `the_metadata_alone_opens_what_the_whole_file_opens` and
+  `the_metadata_alone_finds_damage_outside_the_chunks` lost their version 1 parts.
+  409 tests pass, with clippy and fmt.
+- **The cold-read data set on the second machine is version 1** (section 4). Do not
+  start block servers on `~/db_work/cold` with this code: write the set again first.
+  It is the set throughput step 5's gate is measured on.
+- **The old 16-byte write-set format had no code to remove**: `decode_write_set`
+  never read it. Its two tests checked that a write set that does not decode is a
+  conflict with no detail, and are kept under names that say so
+  (`a_write_set_that_does_not_decode_is_a_conflict_with_no_detail`,
+  `records_rejects_a_write_set_that_does_not_decode`).
