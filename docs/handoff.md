@@ -5,9 +5,8 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-19 November 2026, after item 5, the throughput plan's step 5 (the read workers), its
-review and its tidy-up, which are not committed and wait for the user (section 3).
-With it every item of the original request is done; section 11 lists what remains.
+19 November 2026, after the source reorganisation (section 11), committed as
+`678373c`. Every item of the original request is done; section 12 lists what remains.
 Committed before it:
 throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`, the client
 API plan's steps 1 to 4 with their review's fixes (section 7) as `2fa7d76`, the append
@@ -15,7 +14,10 @@ plan, built, reviewed and every question it raised answered by the user (section
 `677e2a2`, the partition model test hang found and fixed (section 9) with the removal of
 the sealed file's version 1 reader (section 10) as `c09dd17`, and item 4, the client API
 plan's step 5 (the faster walks), its tidy-up and its review's fixes (section 3), as
-`173ced2`. The client API plan is now built in full. The user makes every commit.
+`173ced2`, and item 5, the throughput plan's step 5 (the read workers), its review and
+its tidy-up (section 3), as `5455887`. The client API plan is built in full, and so is
+the throughput plan, but for the block cache its step 5 also planned. The user makes
+every commit.
 
 ## 1. The original request
 
@@ -60,10 +62,9 @@ The rules that came with it, to keep following:
 | 2. Client API steps 1 to 4 | Done and committed as `2fa7d76`: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. |
 | 3. Append steps 1 to 5 | Done and committed as `677e2a2`, all six steps, tidy-up included. The user asked on 19 November 2026 to build every remaining step and to review and commit once the plan was done. Every assumption answered (all accepted as written), the build reviewed and every finding fixed or left for the user (section 8), and the user accepted `compact`'s three readings of section 8 as built. 406 unit tests and 3 doc tests pass, clippy and fmt are clean, and both simulator baseline tests pass unchanged. A final review found nothing serious, and its one open point was settled by the user (section 8). |
 | 4. Client API step 5 and tidy-up | Done and committed as `173ced2`, on 19 November 2026: step 5 built, then the tidy-up at the user's request, then reviewed by an agent and the test gaps it found closed (section 3). 422 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
-| 5. Throughput step 5 and tidy-up | Done on 19 November 2026, not committed: the gate decided by the user (build the read pool first, without the cache), the cold-read set written again, the pool built, measured, changed at the user's choice so that workers answer clients directly, measured again, reviewed by an agent and its findings fixed, and the tidy-up (step 6) done (section 3). 437 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
+| 5. Throughput step 5 and tidy-up | Done on 19 November 2026 and committed as `5455887`: the gate decided by the user (build the read pool first, without the cache), the cold-read set written again, the pool built, measured, changed at the user's choice so that workers answer clients directly, measured again, reviewed by an agent and its findings fixed, and the tidy-up (step 6) done (section 3). 437 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
 
-Nothing of the request remains but the user's commit of item 5. What remains beyond
-it is in section 11.
+Nothing of the request remains. What remains beyond it is in section 12.
 
 Work done beyond the request, at the user's direction:
 
@@ -81,9 +82,12 @@ Work done beyond the request, at the user's direction:
   file's version 1 reader is removed.
 - **Targeted crash tests**, per server and cluster-wide, after the throughput plan's two
   checks found that the model tests passed with a rule broken on purpose.
+- **The source reorganisation** (section 11), committed as `678373c`: the load tool
+  split into modules under `src/bin/load/`, and the big test files split by topic.
 
 `CLAUDE.md`'s Architecture section describes the code as it is now, throughput steps 1
-to 4, the whole append plan and the whole client API plan included. Each plan's Implementation notes say where the
+to 4, the whole append plan and the whole client API plan included, and its "Test
+layout" section says where tests go. Each plan's Implementation notes say where the
 code departs from it, with the numbers measured.
 
 ## 3. How to continue
@@ -217,9 +221,9 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
    pass unchanged, and the suite takes about 16 seconds on the development PC, from 11
    before item 4.
 
-### Item 5: throughput step 5, then its tidy-up
+### Item 5: throughput step 5, then its tidy-up (done, committed as `5455887`)
 
-Done: step 5 built, reviewed and the tidy-up done, not committed. Since the gate's numbers were taken (after throughput step 4),
+Done: step 5 built, reviewed and the tidy-up done, committed as `5455887`. Since the gate's numbers were taken (after throughput step 4),
 the read path of the block services changed only in the sealed file's reader, which
 lost its version 1 parts (`c09dd17`); the other changes under `src/block_server`,
 `src/block_store`, `src/lookup` and `src/wire` since then are new messages
@@ -239,7 +243,7 @@ tests. The B-tree and client API work does not touch what `read-data` measures.
    (`write-data --size 4096 --mib 40960 --no-sync`, 375 s against 780 s the first
    time), every one of its 3,849 sealed files checked as version 2, then the old set
    deleted and the new one renamed `~/db_work/cold`.
-2. **Build step 5.** *Built on 19 November 2026, not committed.* The plan's
+2. **Build step 5.** *Built on 19 November 2026, committed as `5455887`.* The plan's
    Implementation notes, "Step 5: read workers", say what was built, the tests, the
    mutations and the numbers. In short:
    - `read_workers` (4) workers through the same `WorkerHost`, one job each, the rest
@@ -642,16 +646,72 @@ versions has no priority, and asked for the two things kept for it to be removed
   (`a_write_set_that_does_not_decode_is_a_conflict_with_no_detail`,
   `records_rejects_a_write_set_that_does_not_decode`).
 
-## 11. What remains
+## 11. The source reorganisation (committed as `678373c`)
+
+Done on 19 November 2026, after item 5. The user asked whether the file organisation
+suited a Rust project of this kind, and chose two of the suggestions: move the load
+tool into modules, and give every module's tests one layout. Nothing behaves
+differently. The production files lost only their inline test blocks, and the same
+437 unit tests and 3 doc tests pass. Both simulator baseline tests pass unchanged, and
+clippy and fmt are clean.
+
+- **The load tool is in `src/bin/load/` and builds as the binary `load`.** It was
+  `src/main.rs`, which built as `db`. Its files are `main.rs` (the entry point and the
+  usage line), `options.rs`, `cluster.rs`, `clients.rs`, `scenarios.rs` and
+  `report.rs`. `cargo run --release -- all` works as before. To start it directly, run
+  `target/release/load`; the usage line names `load` too.
+- **Tests follow one layout**, now written into `CLAUDE.md` ("Test layout"):
+  - A module's tests go in `<module>/tests.rs` unless they are short (up to about 150
+    lines).
+  - Once they need more than one file, `tests.rs` holds only `mod` lines, the shared
+    helpers go in `tests/support.rs` (marked `pub(super)`), and each topic gets a file
+    of its own.
+- **Inline test blocks moved out** into `tests.rs` files: `wire/message`,
+  `transport/sim`, `transport/local`, `partition/merge`, `partition/client`,
+  `partition/log`, `block_server/sealed` and `wire/runs`.
+- **Big test files split by topic** (existing topic files in brackets):
+  - `block_server/tests`: `writes`, `recovery`, `registration`, `sync`, `freeze`,
+    `files`, `disk` and `scrub` (with `reads`).
+  - `lookup/tests`: `blocks`, `servers`, `journal` and `partitions`.
+  - `block_store/cluster/tests`: `basics`, `windows`, `no_servers` and `threads`.
+  - `cluster_tests`: `seal`, `neighbours`, `repair`, `model`, `damage` and `crashes`
+    (with `by_hand`).
+  - `partition_tests`: `commits`, `merges`, `bases`, `servers`, `local` and `crashes`
+    (with `by_hand` and `model`).
+  - `magoi/tests`: `basics`, `transact` and `edits` (with `appends`, `handles`, `local`
+    and `views`).
+- **Test paths changed with the split.** For example,
+  `cluster_tests::the_model_with_faults` is now `cluster_tests::model::the_model_with_faults`,
+  and `partition_tests::on_local_threads` is now `partition_tests::local::on_local_threads`.
+  A filter by a test's name still finds it. The baseline tests are now in
+  `transport/sim/tests.rs` (`runs_match_the_recorded_baseline`) and
+  `cluster_tests/model.rs` (`a_cluster_run_matches_the_recorded_baseline`).
+- **`CRASH_ONE_IN`**, the crash rate both model tests use, moved from `cluster_tests`
+  to `test_support.rs`.
+- **Docs:** `CLAUDE.md`, the sync-thread plan (not built yet) and this document name the
+  new places. The user chose to leave the built plans naming the old places, as a record
+  of what was true when they were written.
+
+Suggestions the user did not take up:
+- an integration test under `tests/` that uses only the public API;
+- the three test-only modules at the crate root grouped under one parent;
+- the package renamed, or `Magoi` re-exported at the crate root.
+
+Advised against:
+- splitting the crate into a workspace, since the simulator and the test support are
+  `#[cfg(test)]` and private to the crate;
+- grouping the top-level modules into folders.
+
+## 12. What remains
 
 Written on 19 November 2026, once every item of the request was done. Nothing here is
 scheduled: each is for the user to take up or leave.
 
 ### To do now
 
-- **Commit item 5.** The read workers, their review's fixes and the tidy-up are in the
-  working tree: `src/block_server/reads.rs` and `src/block_server/tests/reads.rs` are
-  new, and so is `docs/sync-thread-plan.md`. The user makes every commit.
+- **Scripts on the second machine** that start `target/release/db` (as
+  `~/db_work/step5-ab.sh` ran the two binaries) now need `target/release/load`
+  (section 11). Not checked.
 
 ### Planned, not started
 
