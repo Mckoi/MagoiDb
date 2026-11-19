@@ -5,14 +5,17 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-19 November 2026, after item 4, build step 5 and the tidy-up. Committed: throughput steps 1 to 4 and
-their review's fixes (section 6) as `046278b`, the client API plan's steps 1 to 4 with
-their review's fixes (section 7) as `2fa7d76`, the append plan, built, reviewed and
-every question it raised answered by the user (section 8), as `677e2a2`, and the
-partition model test hang found and fixed (section 9) with the removal of the sealed
-file's version 1 reader (section 10) as `c09dd17`. Not committed: item 4, the client
-API plan's build step 5 (the faster walks) and its tidy-up (step 6), which wait for the
-user's review (section 3). Item 5 is next after that. The user makes every commit.
+19 November 2026, after item 5, the throughput plan's step 5 (the read workers), its
+review and its tidy-up, which are not committed and wait for the user (section 3).
+With it every item of the original request is done; section 11 lists what remains.
+Committed before it:
+throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`, the client
+API plan's steps 1 to 4 with their review's fixes (section 7) as `2fa7d76`, the append
+plan, built, reviewed and every question it raised answered by the user (section 8), as
+`677e2a2`, the partition model test hang found and fixed (section 9) with the removal of
+the sealed file's version 1 reader (section 10) as `c09dd17`, and item 4, the client API
+plan's step 5 (the faster walks), its tidy-up and its review's fixes (section 3), as
+`173ced2`. The client API plan is now built in full. The user makes every commit.
 
 ## 1. The original request
 
@@ -56,8 +59,11 @@ The rules that came with it, to keep following:
 | 1. Throughput steps 1 to 4 | Done. Step 5 and the tidy-up (step 6) are items 5 below. |
 | 2. Client API steps 1 to 4 | Done and committed as `2fa7d76`: every assumption answered (all accepted as written), steps 1 to 4 built, then reviewed and the review's findings fixed (section 7). 363 tests pass, clippy and fmt are clean. |
 | 3. Append steps 1 to 5 | Done and committed as `677e2a2`, all six steps, tidy-up included. The user asked on 19 November 2026 to build every remaining step and to review and commit once the plan was done. Every assumption answered (all accepted as written), the build reviewed and every finding fixed or left for the user (section 8), and the user accepted `compact`'s three readings of section 8 as built. 406 unit tests and 3 doc tests pass, clippy and fmt are clean, and both simulator baseline tests pass unchanged. A final review found nothing serious, and its one open point was settled by the user (section 8). |
-| 4. Client API step 5 and tidy-up | Done on 19 November 2026, not committed, waiting for the user's review: step 5 built, then the tidy-up at the user's request, then reviewed by an agent and the test gaps it found closed (section 3). 422 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
-| 5. Throughput step 5 and tidy-up | Not started. Step 5 waits on the gate in section 8 of that plan. |
+| 4. Client API step 5 and tidy-up | Done and committed as `173ced2`, on 19 November 2026: step 5 built, then the tidy-up at the user's request, then reviewed by an agent and the test gaps it found closed (section 3). 422 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
+| 5. Throughput step 5 and tidy-up | Done on 19 November 2026, not committed: the gate decided by the user (build the read pool first, without the cache), the cold-read set written again, the pool built, measured, changed at the user's choice so that workers answer clients directly, measured again, reviewed by an agent and its findings fixed, and the tidy-up (step 6) done (section 3). 437 unit tests and 3 doc tests pass, clippy and fmt are clean, both simulator baseline tests pass unchanged. |
+
+Nothing of the request remains but the user's commit of item 5. What remains beyond
+it is in section 11.
 
 Work done beyond the request, at the user's direction:
 
@@ -164,12 +170,12 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
    user accepted `compact`'s three readings of the plan's section 8 as built; the plan's
    "Your answers" records it and its Status line says built.
 
-### Item 4: the client API plan, step 5, then its tidy-up
+### Item 4: the client API plan, step 5, then its tidy-up (done, committed as `173ced2`)
 
 1. **Check the plan first.** *Done:* its Status line says agreed, no assumption is
    open, and section 9 has no point marked decided or agreed. Read against the code as
    the append plan left it.
-2. **Build step 5.** *Built on 19 November 2026, not committed:* the combined bounds
+2. **Build step 5.** *Built on 19 November 2026:* the combined bounds
    walk, the read cursor and hole-aware seeking. The plan's Implementation notes, "Step
    5, faster walks", say what was built, where it departs from section 9, the tests and
    what they cost. In short:
@@ -190,7 +196,7 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
      Each of the ten was caught, but they did not cover everything: the review (item 4
      below) found three lines that no test needed.
    - No test was weakened or deleted, and no existing test's expectation changed.
-3. **The tidy-up** (step 6). *Done on 19 November 2026, not committed*, which the user
+3. **The tidy-up** (step 6). *Done on 19 November 2026*, which the user
    asked for after step 5's report, to review both together: `CLAUDE.md`'s Architecture
    section (the cursor, the one-walk bounds, the handles' searches for holes, the tests,
    and "Plans not built yet", which now lists only the throughput plan's step 5), the
@@ -198,7 +204,7 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
    plan (section 3 and note 16), the append plan (a closing note) and the throughput
    plan (its section 12, on the cursor).
 4. **A review** of steps 5 and 6, by an agent at the user's request, on 19 November
-   2026. *Done, and its findings fixed, not committed.* It found no bug. It found that
+   2026. *Done, and its findings fixed.* It found no bug. It found that
    the new state taken by `flush` and by `reopen`, and the partial read after a failed
    store read, could each be removed with no test failing; that no handle test read
    after a failed edit; that no test counted the reads after a nearby edit; that the
@@ -213,25 +219,93 @@ Implementation notes. 323 tests passed. All of it is committed in `046278b`.
 
 ### Item 5: throughput step 5, then its tidy-up
 
-1. **Decide the gate with the user.** Section 8 of the throughput plan runs only if
-   reads that miss the page cache wait behind the disk. The evidence so far is in its
-   Implementation notes, "After step 4: reads that miss the page cache, for step 5's
-   gate": a 4 KiB `Read` took 328 to 360 µs on the service thread with its pages
-   dropped against 98 µs cached, and on the 122 GiB data set 492 µs at p50 with each
-   server 73% busy at 1,500 reads a second. Present it, and let the user decide. Take
-   fresh numbers on the second machine first if the code has changed much since.
-   **To do first, not done:** that 122 GiB set (`~/db_work/cold`) is version 1 sealed
-   files, which the code no longer reads (section 10). Write it again with
-   `write-data` before any `read-data` on it, and ask the user before deleting the old
-   set.
-2. **If built:** the cache (`cache_budget`, 64 MiB) and the read pool (`read_workers`,
-   4) through the same `WorkerHost`, the queue in the service, and the rule on renames
-   and deletes while reads are under way (section 8 leaves waiting against abandoning
-   to be found out).
-3. **The tidy-up** (its step 6): bring `CLAUDE.md` up to date for step 5 if built (it
-   already covers steps 1 to 4); note in the block-services plan that its assumptions
-   11 and 12 are taken up by the throughput plan; and add pipelined commits to section
-   18 of the partition plan (the throughput plan's section 12 explains them).
+Done: step 5 built, reviewed and the tidy-up done, not committed. Since the gate's numbers were taken (after throughput step 4),
+the read path of the block services changed only in the sealed file's reader, which
+lost its version 1 parts (`c09dd17`); the other changes under `src/block_server`,
+`src/block_store`, `src/lookup` and `src/wire` since then are new messages
+(`CountServers`, `ServerCount`), `next_block` giving up on a closed endpoint, and
+tests. The B-tree and client API work does not touch what `read-data` measures.
+
+1. **Decide the gate with the user.** *Done on 19 November 2026.* The evidence put
+   to the user: a read that misses the page cache keeps a block server's only thread
+   waiting about 0.5 ms (492 µs at p50 on the 122 GiB set), while the second machine's
+   SSD gives 2,339 random 32 KiB reads a second one at a time and about 17,000 with 12
+   or more under way (measured with a small threaded `pread` probe over the old set),
+   and a 64 MiB cache would almost never hit on that set. The user chose to build the
+   read pool first, without the cache, to keep the cluster baseline on reads on the
+   servers' threads (`read_workers: 0`), and to delete the old set once a new one was
+   checked. The plan's "Your answers" records it as answers 12 and 13.
+   **The cold-read set was written again first**, as version 2, beside the old one
+   (`write-data --size 4096 --mib 40960 --no-sync`, 375 s against 780 s the first
+   time), every one of its 3,849 sealed files checked as version 2, then the old set
+   deleted and the new one renamed `~/db_work/cold`.
+2. **Build step 5.** *Built on 19 November 2026, not committed.* The plan's
+   Implementation notes, "Step 5: read workers", say what was built, the tests, the
+   mutations and the numbers. In short:
+   - `read_workers` (4) workers through the same `WorkerHost`, one job each, the rest
+     queued in the service; clients' reads of sealed blocks and other servers' reads
+     of pieces of sealed files go to them; reads of open blocks stay on the thread.
+     No cache.
+   - Section 8's open question: the server does not wait for reads under way before
+     it renames or deletes a sealed file, which works on Windows too because the
+     standard library opens files with `FILE_SHARE_DELETE` (a test checks it on both
+     platforms).
+   - Read jobs leave at once (`Outbox::send_now`, new), not at the sync point, or
+     each read waits behind the batch's `fsync` as before. It adds to section 4's
+     agreed list of immediate messages, and was built before asking; the user
+     accepted it on 19 November 2026 (the plan's answer 14).
+   - Clients' reads go ahead of other servers' reads of pieces in the queue; once a
+     piece has waited `retry_interval` the two take turns; and a repeated request for
+     a piece shares the job already reading it (the plan's answer 15, from a failure
+     found with one worker a server). With one worker a server the cluster model test
+     can still fail in the simulator, which drops frames on the link to a worker; the
+     tests use two, and pass over 8 times their seeds.
+   - The simulator wakes only the thread the turn goes to (a condition variable for
+     each thread), which the pool's extra hand-offs needed; seeded runs are unchanged
+     and both baselines pass unchanged.
+   - Tests changed (none weakened, no expectation changed): the cluster baseline and
+     three handler tests set `read_workers: 0`, the B-tree's `model_on_a_cluster` uses
+     workers in one run in 8, and two tests of failed pieces run with and without
+     workers. The plan's notes give the reason for each.
+   - **The numbers** (the plan's "Step 5: the numbers", before and after interleaved
+     twice on the second machine): reads alone 1.7 to 2.6 times as fast when they miss
+     the page cache (cold set, 32 readers: about 6,000 to 15,600 a second, near the
+     disk's limit) and 19% faster when cached; writes beside many readers no longer
+     starved (35 to 96 a second to about 300); but **reads beside writes 2.2 to 4
+     times slower** (cold set, 4 readers: about 1,050 to 375 a second; the same with
+     one worker as with four). A read crosses the server's thread twice, and its
+     worker's answer waits for nearly a whole sync point's `fsync`, which is also
+     slower with workers (3.4 to 5.2 ms at p50). `--read-workers 0` gives the old
+     numbers. The user chose to have workers answer clients directly (the plan's
+     answer 16): measured again, reads alone keep their gains, and with 4 readers
+     beside writers reads are back to 70 to 80% of the old rate (about 750 a second
+     against 1,040), with writes as before or faster. With many readers beside
+     writers they stay far below it (about 1,500 against 4,600 to 5,600 a second,
+     though writes went from 35 to 99 a second to about 320): a server hands out at
+     most `read_workers` reads in a sync cycle. A plan for section 5's sync thread is
+     being written in another session (`docs/sync-thread-plan.md`).
+   - Over 8 times its seeds the cluster model test fails on one (seed 42) with two
+     workers, from the simulator dropping frames on the link to a worker; its own 8
+     seeds pass. The plan's notes have the details and what was tried.
+3. **A review of step 5**, by an agent at the user's request, on 19 November 2026.
+   *Done, and its findings fixed:* a worker now remembers its last job and answers a
+   repeat without reading the disk again; two tests replace a block's version under
+   a read and a piece; a shared piece keeps the newest request id; and four docs are
+   corrected. One race is left documented (a read queued before a version
+   replacement can end `Corrupt` rather than `Unavailable`). The plan's notes, "After
+   a review of step 5", have the details.
+4. **The tidy-up** (its step 6). *Done on 19 November 2026*: `CLAUDE.md` covers step
+   5 and lists the sync-thread plan as not built; the block-services plan's
+   assumptions 11 and 12 say where the throughput plan took them up; the partition
+   plan's section 18 lists pipelined commits; and the throughput plan's section 12
+   lists what step 5 left and the sync thread.
+
+### After the request: the sync-thread plan
+
+Proposed after step 5's numbers and written in another session, which the user
+started, on 19 November 2026: `docs/sync-thread-plan.md`, a thread for each service's sync point. Every
+assumption is answered (all twelve accepted as written); nothing is built. Its build
+step 1 is a probe on both machines, with a gate.
 
 ## 4. Measuring
 
@@ -243,11 +317,14 @@ on.
   (`. ~/.cargo/env` before `cargo`). The project copy is `~/db_work/db` (copy `src`,
   `Cargo.toml` and `Cargo.lock` over with tar before building there), temporary
   clusters go in `~/db_work/tmp`, results in `~/db_work/results`. There is no sudo.
-- **Data sets kept there:** `~/db_work/cold` (the 122 GiB cold-read set, version 1
-  sealed files, larger than memory; **the code no longer reads version 1, and a block
-  server started on it would rename every file `.corrupt`**: write the set again with
-  `write-data` before the next `read-data`, section 10), `~/db_work/warm` (2 GiB of 64 KiB allocations) and
-  `~/db_work/warm4k` (256 MiB of 4 KiB allocations).
+- **Data sets kept there:** `~/db_work/cold` (the 122 GiB cold-read set, 40 GiB of
+  4 KiB allocations with three copies, larger than memory; written again as version 2
+  on 19 November 2026), `~/db_work/warm` (2 GiB of 64 KiB allocations) and
+  `~/db_work/warm4k` (256 MiB of 4 KiB allocations). Each `read-data` run adds what its
+  writers wrote to the set, a few tens of MiB.
+- **Binaries kept there:** `~/db_work/db-before`, the load tool built from `173ced2`
+  (before the read pool), for runs against the new one. `~/db_work/step5-ab.sh` runs
+  the two interleaved.
 - **Its disk varies a lot**: probe before and after each run with
   `dd if=/dev/zero of=~/db_work/tmp/dd.probe bs=4k count=500 oflag=dsync`, repeat runs,
   and check a suspected regression on the PC too.
@@ -295,9 +372,12 @@ matter to the user's choices.
   confirmed. The review of item 4 could not make it fail either: 25 runs of the suite
   with item 4 and 25 without it, run alongside each other, and 40 runs of the test
   alone.
-- **The cold-read data set on the second machine cannot be read**, not fixed: it is
-  version 1 sealed files, and the version 1 reader was removed (section 10). It has to
-  be written again before throughput step 5's gate is measured (item 5 in section 3).
+- **Reads beside writes got slower with the read pool** (item 5 in section 3): a
+  worker's answer waits for nearly a whole `fsync` on the server's thread. Section 5
+  of the throughput plan, which explains why there is no sync thread, says to revisit
+  it when the service sits in its syncs while frames queue, which is now the case.
+- **The suite takes 27 s on the development PC**, from 16 s, since the read pool:
+  hosted worker threads in the simulator cost real time at each hand-off.
 
 ## 6. The review of this work
 
@@ -554,11 +634,88 @@ versions has no priority, and asked for the two things kept for it to be removed
   `the_metadata_alone_opens_what_the_whole_file_opens` and
   `the_metadata_alone_finds_damage_outside_the_chunks` lost their version 1 parts.
   409 tests pass, with clippy and fmt.
-- **The cold-read data set on the second machine is version 1** (section 4). Do not
-  start block servers on `~/db_work/cold` with this code: write the set again first.
-  It is the set throughput step 5's gate is measured on.
+- **The cold-read data set on the second machine was version 1** (section 4). It was
+  written again as version 2 on 19 November 2026, and the old set deleted.
 - **The old 16-byte write-set format had no code to remove**: `decode_write_set`
   never read it. Its two tests checked that a write set that does not decode is a
   conflict with no detail, and are kept under names that say so
   (`a_write_set_that_does_not_decode_is_a_conflict_with_no_detail`,
   `records_rejects_a_write_set_that_does_not_decode`).
+
+## 11. What remains
+
+Written on 19 November 2026, once every item of the request was done. Nothing here is
+scheduled: each is for the user to take up or leave.
+
+### To do now
+
+- **Commit item 5.** The read workers, their review's fixes and the tidy-up are in the
+  working tree: `src/block_server/reads.rs` and `src/block_server/tests/reads.rs` are
+  new, and so is `docs/sync-thread-plan.md`. The user makes every commit.
+
+### Planned, not started
+
+- **The sync-thread plan** (`docs/sync-thread-plan.md`): a thread for each service's
+  sync point, so that a service goes on handling frames while its files are synced.
+  Every assumption is answered (all twelve accepted as written); it has not been read
+  against the code by a second reader, and nothing is built. Its build step 1 is a
+  probe on both machines, which decides how a file is synced while appends go on, and
+  is a gate: if appends wait for the sync whichever handle is used, it stops there.
+  It is aimed at what step 5 left: reads beside writers wait for the sync point's
+  `fsync` (the throughput plan's notes, "Step 5: the numbers with direct answers", have
+  the case to beat).
+
+### Waiting for the user's decision
+
+- **A failed apply inside `write` or `append` on a record handle** drops the gathered
+  bytes and reports only to that caller (a `BufWriter` dropped unflushed loses them; a
+  retried append that failed part way repeats its first pieces), as writes did before
+  the append plan. Making every such failure fail `commit` changes the client API's
+  error handling. Raised by the append plan's review (section 8), not decided.
+
+### Known issues, not scheduled
+
+From section 5 (measurements and steps' reports) and section 6 (the first review),
+which have the details:
+
+- **Performance:**
+  - reads beside writers with many readers stay far below their rate before step 5
+    (a server hands out at most `read_workers` reads in a sync cycle; the sync thread,
+    or workers holding more than one job, would lift it);
+  - the sync point's `fsync` is slower with read workers (3.4 to 6.3 ms at p50), not
+    isolated;
+  - commits run slower inside `all` than on their own, not explained;
+  - `max_batch` binds before `max_batch_bytes` (both agreed defaults);
+  - handlers that create or sync files wait on the disk under heavy writes;
+  - commits are limited by the block servers, not the primaries.
+- **Durability and robustness:**
+  - no directory is synced after a file is created or renamed, so on Linux a new
+    name may not survive a power loss;
+  - a failed scrub is not tried again, and constant seals can starve the scrub;
+  - a failed delete of an open file is retried only at the next startup;
+  - a worker that timed out can leave a temporary file until the next startup;
+  - a client's read queued before a sealed block's version is replaced can end
+    `Corrupt` rather than `Unavailable` (throughput plan, "After a review of step 5").
+- **Tests:**
+  - over 8 times its seeds the cluster model test fails on one (seed 42) with read
+    workers, from the simulator dropping frames on the link to a worker; its own 8
+    seeds pass;
+  - the suite takes about 25 to 28 s on the development PC, from 16 s, since the read
+    workers;
+  - `partition_tests::on_local_threads` failed once in 21 suite runs and was not
+    reproduced;
+  - no test of a server silent through a window of several allocations (throughput
+    step 4), nor of one put-back path of the B-tree's partial flush;
+  - several tests prove less than their names (section 6 lists them).
+
+### Ideas the plans leave for later
+
+Each plan's "Later" section: the throughput plan's section 12 (pipelined commits, real
+sockets, several service threads for one block server, batched reads in the B-tree,
+the block cache, read workers holding more than one job), the partition plan's section
+18, the client API plan's section 14, the append plan's section 12, the sync-thread
+plan's section 17, and the block-services plan's "Deferred to the networking work".
+Before any use beyond exploring, the partition plan's section 18 marks **shortening
+the commit log** as one that must be settled (every commit grows each member's memory
+and file for ever), and also lists replacing lost members and a highly available
+lookup service.

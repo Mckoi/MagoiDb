@@ -644,11 +644,17 @@ fn the_model_with_faults() {
 /// spread over the servers and sealed files gained version 2.
 #[test]
 fn a_cluster_run_matches_the_recorded_baseline() {
+    // Sealed blocks read on the servers' threads, as when the baseline was recorded:
+    // read workers add frames of their own.
+    let config = BlockServerConfig {
+        read_workers: 0,
+        ..aging()
+    };
     let mut c = SimCluster::new(
         "baseline",
         SimConfig::faulty(5),
         4,
-        aging(),
+        config,
         sim_lookup_config(),
     );
     let mut store = c.client(ClientConfig {

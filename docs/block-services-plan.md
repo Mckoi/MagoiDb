@@ -752,10 +752,16 @@ Your answers, given before coding started:
     hash for whole files is an easy later change.
 11. **`sync_writes` defaults to on**, so an acknowledged write is on disk. Tests turn it
     off for speed. Syncing each write is slow, and grouping several writes into one sync
-    is left for later.
+    is left for later. (Taken up by `docs/service-throughput-plan.md`, step 2: appends
+    are synced once at each batch's sync point, and replies that depend on them wait
+    for it.)
 12. **One thread per service, and file work is done in the handler.** Building a sealed
     block therefore holds up that server's other requests for the length of one file
-    write. Moving that work off the thread is left until it matters.
+    write. Moving that work off the thread is left until it matters. (Taken up by
+    `docs/service-throughput-plan.md`: step 3 moved building, checking and scrubbing
+    sealed files to a disk worker, and step 5 reads of sealed blocks to read workers.
+    The service itself is still one thread; `docs/sync-thread-plan.md` plans moving its
+    sync point to another.)
 13. **Limits**: 32 MiB soft, 36 MiB hard, 1 MiB per allocation, 32 KiB chunks, a block
     sealed 10 minutes after it was created. All configurable.
 14. **A server's address is its identity** for now: one `NodeId`, given to the service

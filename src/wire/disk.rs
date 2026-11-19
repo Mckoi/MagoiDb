@@ -1,10 +1,10 @@
 //! What a block server and its disk worker send each other: the rows of a build job
 //! and the chunk table of a sealed file, each sent in pieces when a list is longer
-//! than a frame holds.
+//! than a frame holds. Also what its read workers are asked and answer.
 
 use std::collections::BTreeMap;
 
-use super::{MAX_PAYLOAD, Reader, WireError, Writer, crc32c};
+use super::{MAX_PAYLOAD, NodeId, Reader, WireError, Writer, crc32c};
 
 /// One fixed-length row of a list sent in pieces.
 pub trait Row: Sized + Clone {
@@ -280,6 +280,102 @@ impl DiskOutcome {
             2 => Ok(DiskOutcome::Failed),
             3 => Ok(DiskOutcome::Scrubbed { whole: r.bool()? }),
             _ => Err(WireError::Invalid("unknown disk outcome")),
+        }
+    }
+}
+
+/// What a read worker makes of the bytes it reads from a sealed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadTask {
+    /// The bytes as they are stored, sent back to the server.
+    Stored,
+    /// A client's read of allocation `local` of the block, answered by the worker
+    /// itself to `client`, under the client's `request_id`: with the chunk read as it
+    /// is stored if `neighbours`, and otherwise with the allocation found in it, the
+    /// chunk being `raw` bytes once decompressed with `codec` and having the checksum
+    /// `checksum`.
+    Answer {
+        client: NodeId,
+        request_id: u64,
+        neighbours: bool,
+        codec: u8,
+        raw: u32,
+        checksum: u32,
+        local: u64,
+    },
+}
+
+impl ReadTask {
+    pub(super) fn encode(&self, w: &mut Writer) {
+        match self {
+            ReadTask::Stored => w.u8(0),
+            ReadTask::Answer {
+                client,
+                request_id,
+                neighbours,
+                codec,
+                raw,
+                checksum,
+                local,
+            } => {
+                w.u8(1);
+                w.u64(client.0);
+                w.u64(*request_id);
+                w.bool(*neighbours);
+                w.u8(*codec);
+                w.u32(*raw);
+                w.u32(*checksum);
+                w.u64(*local);
+            }
+        }
+    }
+
+    pub(super) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        match r.u8()? {
+            0 => Ok(ReadTask::Stored),
+            1 => Ok(ReadTask::Answer {
+                client: NodeId(r.u64()?),
+                request_id: r.u64()?,
+                neighbours: r.bool()?,
+                codec: r.u8()?,
+                raw: r.u32()?,
+                checksum: r.u32()?,
+                local: r.u64()?,
+            }),
+            _ => Err(WireError::Invalid("unknown read task")),
+        }
+    }
+}
+
+/// A read worker's answer to a job, to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadOutcome {
+    /// The bytes as they are stored, for [`ReadTask::Stored`].
+    Stored { bytes: Vec<u8> },
+    /// The worker has answered the client, for [`ReadTask::Answer`].
+    Answered,
+    /// The file could not be read, and no client was answered.
+    Failed,
+}
+
+impl ReadOutcome {
+    pub(super) fn encode(&self, w: &mut Writer) {
+        match self {
+            ReadOutcome::Stored { bytes } => {
+                w.u8(0);
+                w.bytes(bytes);
+            }
+            ReadOutcome::Answered => w.u8(1),
+            ReadOutcome::Failed => w.u8(2),
+        }
+    }
+
+    pub(super) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        match r.u8()? {
+            0 => Ok(ReadOutcome::Stored { bytes: r.bytes()? }),
+            1 => Ok(ReadOutcome::Answered),
+            2 => Ok(ReadOutcome::Failed),
+            _ => Err(WireError::Invalid("unknown read outcome")),
         }
     }
 }

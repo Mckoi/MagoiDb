@@ -114,6 +114,8 @@ pub(crate) fn tiny_server_config() -> BlockServerConfig {
         max_open_files: 2,
         disk_timeout: Duration::from_secs(1),
         scrub_rate: BlockServerConfig::default().scrub_rate,
+        // Few, so that reads from several clients at once wait for a worker.
+        read_workers: 2,
     }
 }
 

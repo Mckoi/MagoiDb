@@ -22,7 +22,8 @@
 //! Writing a sealed file, checking a copied one and scrubbing the ones found at
 //! startup are slow, so they are done by a disk worker, a thread the server starts
 //! through its [`WorkerHost`] and talks to only by messages (see `jobs`, `disk` and
-//! `scrub`).
+//! `scrub`). Reads of sealed blocks are done by read workers, started the same way
+//! (see `reads`).
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,12 +41,14 @@ use crate::wire::{
 mod disk;
 mod jobs;
 mod open;
+mod reads;
 mod scrub;
 mod seal;
 mod sealed;
 
 use jobs::Disk;
 use open::OpenBlock;
+use reads::Reads;
 use scrub::{Scrub, ToScrub};
 use seal::{BuildJob, FetchJob};
 use sealed::SealedBlock;
@@ -81,13 +84,18 @@ pub struct BlockServerConfig {
     /// The bytes a second the scrub reads, on average: after a sealed file of `n`
     /// bytes, the next starts `n / scrub_rate` seconds later.
     pub scrub_rate: u64,
+    /// The most read workers, which read sealed blocks for clients and pieces of
+    /// sealed files for other servers copying them, so that several reads are under
+    /// way at once and none keeps the server's thread waiting for the disk. At 0,
+    /// sealed blocks are read on the server's thread.
+    pub read_workers: usize,
 }
 
 impl Default for BlockServerConfig {
     /// 32 MiB soft and 36 MiB hard limits, 1 MiB allocations, 32 KiB chunks, blocks
     /// open for 10 minutes, synced writes, a heartbeat a second, a retry a second, up
-    /// to 256 sealed files open, 10 seconds for the disk worker's job and a scrub of
-    /// 16 MiB a second.
+    /// to 256 sealed files open, 10 seconds for the disk worker's job, a scrub of
+    /// 16 MiB a second and 4 read workers.
     fn default() -> Self {
         Self {
             soft_limit: 32 << 20,
@@ -101,6 +109,7 @@ impl Default for BlockServerConfig {
             max_open_files: 256,
             disk_timeout: Duration::from_secs(10),
             scrub_rate: 16 << 20,
+            read_workers: 4,
         }
     }
 }
@@ -199,6 +208,8 @@ pub struct BlockServer<H: WorkerHost> {
     host: H,
     /// The disk worker and its jobs.
     disk: Disk,
+    /// The read workers and their jobs.
+    reads: Reads,
     /// For tests that call the handlers directly: jobs are done at once, in the
     /// handler, with no worker.
     #[cfg(test)]
@@ -350,6 +361,7 @@ impl<H: WorkerHost> BlockServer<H> {
             dir,
             host,
             disk: Disk::default(),
+            reads: Reads::default(),
             #[cfg(test)]
             inline_disk: false,
             config,
@@ -681,9 +693,12 @@ impl<H: WorkerHost> std::fmt::Debug for BlockServer<H> {
 }
 
 impl<H: WorkerHost> Drop for BlockServer<H> {
-    /// Stops the disk worker.
+    /// Stops the disk worker and the read workers.
     fn drop(&mut self) {
         if let Some(worker) = self.disk.take_worker() {
+            self.host.stop(worker);
+        }
+        for worker in self.reads.take_workers() {
             self.host.stop(worker);
         }
     }
@@ -707,6 +722,17 @@ impl<H: WorkerHost> Service for BlockServer<H> {
 
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {
         self.note_start(now);
+        // Taken apart rather than matched by reference, so that the bytes are not
+        // copied.
+        if let Envelope {
+            from,
+            message: Message::ReadDone { job, outcome },
+            ..
+        } = envelope
+        {
+            self.on_read_done(from, job, outcome, now, out);
+            return;
+        }
         let from = envelope.from;
         let from_lookup = from == self.lookup;
         let reply = match &envelope.message {
@@ -720,11 +746,7 @@ impl<H: WorkerHost> Service for BlockServer<H> {
                 alloc_id,
                 neighbours,
             } => {
-                match self.read(*alloc_id, *neighbours) {
-                    Some((reply, true)) => out.reply_now(&envelope, reply),
-                    Some((reply, false)) => out.reply(&envelope, reply),
-                    None => {}
-                }
+                self.on_read(&envelope, *alloc_id, *neighbours, now, out);
                 None
             }
             Message::Ping { token } => Some(Message::Pong { token: *token }),
@@ -793,6 +815,16 @@ impl<H: WorkerHost> Service for BlockServer<H> {
                 checksum,
                 offset,
                 length,
+            } if self.config.read_workers > 0 => {
+                let piece = (*block_id, *checksum, *offset, *length);
+                self.read_sealed_on_worker(&envelope, piece, now, out);
+                None
+            }
+            Message::ReadSealed {
+                block_id,
+                checksum,
+                offset,
+                length,
             } => self.read_sealed(*block_id, *checksum, *offset, *length),
             Message::SealedPiece {
                 block_id,
@@ -846,6 +878,7 @@ impl<H: WorkerHost> Service for BlockServer<H> {
         self.request_seals(now, out);
         self.retry_jobs(now, out);
         self.tick_disk(now, out);
+        self.tick_reads(now, out);
         self.scrub_next(now, out);
     }
 }

@@ -1,6 +1,6 @@
 //! Every message the services send, with a hand-written encoding for each.
 
-use super::disk::{DiskOutcome, RowPiece, SealRow};
+use super::disk::{DiskOutcome, ReadOutcome, ReadTask, RowPiece, SealRow};
 use super::partition::{
     CommitRejection, ENTRY_LEN, HELD_LEN, HeldPartition, LogEntry, Outcome, PartitionMeta, TreeCaps,
 };
@@ -307,6 +307,24 @@ pub enum Message {
         checksum: u32,
     },
 
+    // A block server to one of its read workers, and back.
+    /// Asks a read worker to read `length` bytes of the sealed file of `block_id`,
+    /// `<block>.sealed`, from `offset`, and to make of them what `task` says, which
+    /// for a client's read means answering the client itself. Answered with
+    /// `ReadDone`.
+    ReadJob {
+        job: u64,
+        block_id: u64,
+        offset: u64,
+        length: u32,
+        task: ReadTask,
+    },
+    /// A read worker's answer to a job.
+    ReadDone {
+        job: u64,
+        outcome: ReadOutcome,
+    },
+
     // A client to the lookup service, about partitions.
     /// Creates a partition. Repeatable: one that exists with the same type and caps
     /// is answered `PartitionCreated` again.
@@ -483,6 +501,8 @@ const REJECTED: u8 = 34;
 const READ: u8 = 35;
 const ALLOCATION: u8 = 36;
 const CHUNK: u8 = 37;
+const READ_JOB: u8 = 38;
+const READ_DONE: u8 = 39;
 const REQUEST_SEAL: u8 = 40;
 const FREEZE: u8 = 41;
 const FROZEN: u8 = 42;
@@ -621,6 +641,8 @@ impl Message {
             Message::CheckSealed { .. } => CHECK_SEALED,
             Message::SealedBuilt { .. } => SEALED_BUILT,
             Message::ScrubSealed { .. } => SCRUB_SEALED,
+            Message::ReadJob { .. } => READ_JOB,
+            Message::ReadDone { .. } => READ_DONE,
             Message::CreatePartition { .. } => CREATE_PARTITION,
             Message::PartitionCreated { .. } => PARTITION_CREATED,
             Message::PartitionExists => PARTITION_EXISTS,
@@ -696,6 +718,8 @@ impl Message {
             CHECK_SEALED => "CheckSealed",
             SEALED_BUILT => "SealedBuilt",
             SCRUB_SEALED => "ScrubSealed",
+            READ_JOB => "ReadJob",
+            READ_DONE => "ReadDone",
             CREATE_PARTITION => "CreatePartition",
             PARTITION_CREATED => "PartitionCreated",
             PARTITION_EXISTS => "PartitionExists",
@@ -954,6 +978,23 @@ impl Message {
                 w.u64(*block_id);
                 w.u64(*length);
                 w.u32(*checksum);
+            }
+            Message::ReadJob {
+                job,
+                block_id,
+                offset,
+                length,
+                task,
+            } => {
+                w.u64(*job);
+                w.u64(*block_id);
+                w.u64(*offset);
+                w.u32(*length);
+                task.encode(w);
+            }
+            Message::ReadDone { job, outcome } => {
+                w.u64(*job);
+                outcome.encode(w);
             }
             Message::CreatePartition { name, kind, caps } => {
                 w.name(name);
@@ -1295,6 +1336,17 @@ impl Message {
                 length: r.u64()?,
                 checksum: r.u32()?,
             },
+            READ_JOB => Message::ReadJob {
+                job: r.u64()?,
+                block_id: r.u64()?,
+                offset: r.u64()?,
+                length: r.u32()?,
+                task: ReadTask::decode(r)?,
+            },
+            READ_DONE => Message::ReadDone {
+                job: r.u64()?,
+                outcome: ReadOutcome::decode(r)?,
+            },
             CREATE_PARTITION => Message::CreatePartition {
                 name: r.name()?,
                 kind: r.name()?,
@@ -1513,6 +1565,36 @@ mod tests {
                 job: 12,
                 outcome: DiskOutcome::Scrubbed { whole },
             });
+        }
+        for task in [
+            ReadTask::Stored,
+            ReadTask::Answer {
+                client: NodeId(7),
+                request_id: 1 << 40,
+                neighbours: true,
+                codec: 0,
+                raw: 300,
+                checksum: 79,
+                local: (3 << 32) | 4,
+            },
+        ] {
+            out.push(Message::ReadJob {
+                job: 13,
+                block_id: 5,
+                offset: 1 << 20,
+                length: 290,
+                task,
+            });
+        }
+        for outcome in [
+            ReadOutcome::Stored {
+                bytes: vec![1, 2, 3],
+            },
+            ReadOutcome::Stored { bytes: Vec::new() },
+            ReadOutcome::Answered,
+            ReadOutcome::Failed,
+        ] {
+            out.push(Message::ReadDone { job: 13, outcome });
         }
         out
     }
@@ -2002,8 +2084,8 @@ mod tests {
         let mut kinds: Vec<u8> = every_message().iter().map(Message::kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        // Every one of the 69 variants appears, some more than once.
-        assert_eq!(kinds.len(), 69);
+        // Every one of the 71 variants appears, some more than once.
+        assert_eq!(kinds.len(), 71);
     }
 
     #[test]

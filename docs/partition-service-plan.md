@@ -1024,8 +1024,13 @@ Not part of this plan:
   for each type.
 - **SQL-style and filesystem-style functions.** **(decided: not in the first version)**
 - **Commits that span partitions.** These need a two-phase commit between primaries.
-- **Evaluating the next commit before the last is committed, and committing several in
-  one entry.** One primary per partition is the limit on commit rate.
+- **Pipelined commits: evaluating the next commit before the last is committed, and
+  committing several in one entry.** One primary per partition is the limit on commit
+  rate. The next commit would be evaluated against the last entry appended, not the
+  last committed. That is sound under Raft's log rules (section 9), because an entry
+  commits only if every entry before it does, but it changes the decided rule that one
+  commit is evaluated at a time, each after the one before is committed.
+  `docs/service-throughput-plan.md`, section 12, explains it.
 - **Spreading primaries, and commits that use the cached location.** New partitions
   held by the same members all got the lowest address as primary, and every commit
   located its partition first. Both are now built, as `docs/load-findings-plan.md`

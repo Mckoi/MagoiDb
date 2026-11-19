@@ -239,6 +239,9 @@ struct State {
     waits: BTreeMap<u64, Wait>,
     /// The thread that may run.
     turn: u64,
+    /// What each thread waiting for the turn waits on, so that handing the turn on
+    /// wakes only the thread it goes to.
+    wakers: BTreeMap<u64, Arc<Condvar>>,
     next_thread: u64,
     /// A panic in a hosted thread, to raise again on the test's thread.
     panic: Option<Box<dyn Any + Send>>,
@@ -283,7 +286,6 @@ enum Request {
 
 struct Shared {
     state: Mutex<State>,
-    turn: Condvar,
     /// Not behind `state`, which is locked while a service runs.
     requests: Mutex<Vec<Request>>,
     next_address: AtomicU64,
@@ -316,6 +318,7 @@ impl SimNetwork {
                 threads: BTreeMap::new(),
                 waits: BTreeMap::from([(MAIN, Wait::Running)]),
                 turn: MAIN,
+                wakers: BTreeMap::new(),
                 next_thread: 1,
                 panic: None,
                 planned: BTreeMap::new(),
@@ -325,7 +328,6 @@ impl SimNetwork {
                 stall: None,
                 acting: None,
             }),
-            turn: Condvar::new(),
             requests: Mutex::new(Vec::new()),
             next_address: AtomicU64::new(FIRST_HOSTED_ADDRESS),
         }))
@@ -638,11 +640,10 @@ impl SimNetwork {
         let mut seen = state.progress;
         // Looks in a row that found the simulation where it was.
         let mut still = 0;
+        let waker = state.wakers.entry(me).or_default().clone();
         while state.turn != me {
             let look = (state.stall_limit / STALL_LOOKS).max(Duration::from_millis(1));
-            let (guard, timeout) = self
-                .0
-                .turn
+            let (guard, timeout) = waker
                 .wait_timeout(state, look)
                 .unwrap_or_else(|e| e.into_inner());
             state = guard;
@@ -656,7 +657,7 @@ impl SimNetwork {
             }
             still += 1;
             if state.stood_still(still) {
-                self.0.turn.notify_all();
+                state.wake();
             }
         }
         state
@@ -726,7 +727,7 @@ impl SimNetwork {
                 Some(key) => {
                     state.turn = key;
                     state.moved();
-                    self.0.turn.notify_all();
+                    state.wake();
                     state = self.wait_for_turn(state, me);
                 }
                 None => {
@@ -745,6 +746,7 @@ impl SimNetwork {
     fn finish(&self, key: u64, panic: Option<Box<dyn Any + Send>>) {
         let mut state = self.lock();
         state.waits.insert(key, Wait::Done);
+        state.wakers.remove(&key);
         state.moved();
         if state.turn != key {
             // The turn was taken from it as stalled, so it has none to hand on.
@@ -755,7 +757,7 @@ impl SimNetwork {
         if let Some(payload) = panic {
             state.panic.get_or_insert(payload);
             state.turn = MAIN;
-            self.0.turn.notify_all();
+            state.wake();
         }
     }
 
@@ -765,7 +767,7 @@ impl SimNetwork {
             if let Some(next) = state.pick() {
                 state.turn = next;
                 state.moved();
-                self.0.turn.notify_all();
+                state.wake();
                 return;
             }
             state.advance();
@@ -859,6 +861,13 @@ impl State {
 
     fn is_stopped(&self, key: u64) -> bool {
         self.threads.get(&key).is_some_and(|t| t.stopped)
+    }
+
+    /// Wakes the thread the turn is with, if it waits for it.
+    fn wake(&self) {
+        if let Some(waker) = self.wakers.get(&self.turn) {
+            waker.notify_one();
+        }
     }
 
     /// Records that the simulation moved, which clears any suspicion of a stall.

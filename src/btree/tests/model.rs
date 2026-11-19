@@ -641,7 +641,12 @@ fn flushes_write_only_blocks_they_use() {
 
 /// Block limits for running the tree on a cluster. `max_allocation` must hold the
 /// largest root the test configs produce: 24 entries, 964 bytes.
-fn cluster_server_config() -> BlockServerConfig {
+///
+/// Run `n` reads sealed blocks through two read workers if it is a multiple of 8, and
+/// on the servers' threads otherwise. Each read through a worker hands the turn to its
+/// thread and back, which costs real time: with workers in every run the test took
+/// four times as long.
+fn cluster_server_config(n: usize) -> BlockServerConfig {
     BlockServerConfig {
         soft_limit: 4096,
         hard_limit: 6144,
@@ -650,6 +655,7 @@ fn cluster_server_config() -> BlockServerConfig {
         sync_writes: false,
         heartbeat_interval: Duration::from_millis(100),
         retry_interval: Duration::from_millis(100),
+        read_workers: if n.is_multiple_of(8) { 2 } else { 0 },
         ..BlockServerConfig::default()
     }
 }
@@ -666,7 +672,7 @@ fn model_on_a_cluster() {
             &format!("model_cluster_{n}"),
             SimConfig::faulty(run.seed),
             3,
-            cluster_server_config(),
+            cluster_server_config(n),
             sim_lookup_config(),
         );
         let client = cluster.client(ClientConfig {

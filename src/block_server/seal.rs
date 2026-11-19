@@ -30,7 +30,7 @@ const IDS_PER_FETCH: usize = if cfg!(test) { 4 } else { 4096 };
 const ALLOCATIONS_BODY: usize = if cfg!(test) { 300 } else { MAX_PAYLOAD - 64 };
 
 /// The most bytes of a sealed file in one piece.
-const SEALED_PIECE: usize = if cfg!(test) { 200 } else { MAX_PAYLOAD - 64 };
+pub(super) const SEALED_PIECE: usize = if cfg!(test) { 200 } else { MAX_PAYLOAD - 64 };
 
 /// How many times a builder asks a silent source before trying the next one.
 const TRIES_PER_SOURCE: u32 = 3;
@@ -669,7 +669,7 @@ impl<H: WorkerHost> BlockServer<H> {
     /// incomplete block, and copies the sealed version again when asked. Any other
     /// error, such as a file held by another program or too many open files, may
     /// pass, and the file is kept. Returns whether it was kept.
-    fn check_sealed_file(&mut self, block_id: u64) -> bool {
+    pub(super) fn check_sealed_file(&mut self, block_id: u64) -> bool {
         let Some(Block::Sealed(block)) = self.blocks.get(&block_id) else {
             return false;
         };

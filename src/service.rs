@@ -75,6 +75,12 @@ impl Outbox {
         self.push(true, request.from, request.request_id, message);
     }
 
+    /// Sends a request at once, before the sync point. Only for a step of a read of
+    /// durable data, such as a block server's job for one of its read workers.
+    pub fn send_now(&mut self, to: NodeId, request_id: u64, message: Message) {
+        self.push(true, to, request_id, message);
+    }
+
     fn push(&mut self, immediate: bool, to: NodeId, request_id: u64, message: Message) {
         let message = Outgoing {
             to,

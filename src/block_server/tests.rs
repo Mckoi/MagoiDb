@@ -12,6 +12,16 @@ fn server(dir: &Path) -> BlockServer<NoHost> {
     BlockServer::open_inline(dir, tiny(), LOOKUP).unwrap()
 }
 
+/// A server whose reads of sealed blocks go through `workers` read workers, each job
+/// done at once in the handler, or with none on the server's thread.
+fn server_with_workers(dir: &Path, workers: usize) -> BlockServer<NoHost> {
+    let config = BlockServerConfig {
+        read_workers: workers,
+        ..tiny()
+    };
+    BlockServer::open_inline(dir, config, LOOKUP).unwrap()
+}
+
 /// The lookup service accepts the server's registration. Blocks with ids below
 /// `existing_below` already existed.
 fn registered(server: &mut BlockServer<NoHost>, existing_below: u64) {
@@ -876,24 +886,26 @@ fn a_sealed_file_held_by_another_program_is_kept() {
         offset: 0,
         length: 50,
     };
-    let mut s = server(dir.path());
-    // Another program holds the file with no sharing: the read fails, and so does
-    // the check, but not because of what the file holds. The file is kept, and the
-    // read is not answered, so the copier asks again rather than reporting it lacks
-    // the file.
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0)
-        .open(&path)
-        .unwrap();
-    assert_eq!(call(&mut s, read_sealed.clone()), None);
-    drop(lock);
-    assert_eq!(s.sealed_blocks(), vec![3]);
-    assert_eq!(std::fs::read(&path).unwrap(), good);
-    assert!(matches!(
-        call(&mut s, read_sealed),
-        Some(Message::SealedPiece { .. })
-    ));
+    for workers in [0, 2] {
+        let mut s = server_with_workers(dir.path(), workers);
+        // Another program holds the file with no sharing: the read fails, and so does
+        // the check, but not because of what the file holds. The file is kept, and the
+        // read is not answered, so the copier asks again rather than reporting it
+        // lacks the file.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert_eq!(call(&mut s, read_sealed.clone()), None);
+        drop(lock);
+        assert_eq!(s.sealed_blocks(), vec![3]);
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        assert!(matches!(
+            call(&mut s, read_sealed.clone()),
+            Some(Message::SealedPiece { .. })
+        ));
+    }
 }
 
 #[test]
@@ -931,6 +943,12 @@ fn a_damaged_allocation_found_for_a_builder_marks_the_block_incomplete() {
 
 #[test]
 fn an_unreadable_sealed_file_is_set_aside() {
+    for workers in [0, 2] {
+        an_unreadable_sealed_file_is_set_aside_with(workers);
+    }
+}
+
+fn an_unreadable_sealed_file_is_set_aside_with(workers: usize) {
     let dir = TempDir::new("unreadable_sealed");
     let path = dir.path().join(format!("{:016x}.sealed", 3));
     let allocations: Vec<(u64, Vec<u8>)> = (0..20).map(|n| (n, vec![n as u8; 30])).collect();
@@ -946,7 +964,7 @@ fn an_unreadable_sealed_file_is_set_aside() {
     };
 
     // A file that reads well is served.
-    let mut s = server(dir.path());
+    let mut s = server_with_workers(dir.path(), workers);
     assert!(matches!(
         call(&mut s, read_sealed.clone()),
         Some(Message::SealedPiece { .. })
@@ -955,7 +973,7 @@ fn an_unreadable_sealed_file_is_set_aside() {
 
     // Cut short on disk while the server runs, it is checked, set aside, and no
     // longer offered.
-    let mut s = server(dir.path());
+    let mut s = server_with_workers(dir.path(), workers);
     assert_eq!(s.sealed_blocks(), vec![3]);
     std::fs::OpenOptions::new()
         .write(true)
@@ -1035,7 +1053,9 @@ fn startup_tidies_the_directory() {
 }
 
 /// Reads of every kind, from more sealed blocks than may be open: each is answered,
-/// and the server never holds more than `max_open_files` sealed files open.
+/// and the server never holds more than `max_open_files` sealed files open. Clients'
+/// reads are done on the server's thread, which keeps the files it reads open: read
+/// workers hold none between jobs.
 #[test]
 fn a_server_keeps_at_most_max_open_files_sealed_files_open() {
     let dir = TempDir::new("open_files");
@@ -1052,6 +1072,7 @@ fn a_server_keeps_at_most_max_open_files_sealed_files_open() {
         dir.path(),
         BlockServerConfig {
             max_open_files: 2,
+            read_workers: 0,
             ..tiny()
         },
         LOOKUP,
@@ -1217,6 +1238,15 @@ impl PlayedHost {
 
 type Played = BlockServer<PlayedHost>;
 
+/// Reads of sealed blocks on the server's thread, for tests that play only the disk
+/// worker.
+fn inline_reads() -> BlockServerConfig {
+    BlockServerConfig {
+        read_workers: 0,
+        ..tiny()
+    }
+}
+
 /// Hands `message` to the server from `from`, then the sync point, and returns what
 /// it sends.
 fn exchange(
@@ -1303,7 +1333,7 @@ fn files_with(dir: &Path, extension: &str) -> Vec<PathBuf> {
 fn a_build_waits_for_the_worker_and_the_server_puts_the_file_in_place() {
     let dir = TempDir::new("disk_build");
     let host = PlayedHost::default();
-    let mut s = BlockServer::open(dir.path(), tiny(), LOOKUP, host.clone()).unwrap();
+    let mut s = BlockServer::open(dir.path(), inline_reads(), LOOKUP, host.clone()).unwrap();
     let out = build_three(&mut s, 1, 5, 10);
     let worker = host.started()[0];
     assert!(sent_to(&out, LOOKUP).is_empty(), "{out:?}");
@@ -1460,7 +1490,8 @@ fn a_cancelled_job_only_cleans_up_after_itself() {
 fn a_copy_is_checked_by_the_worker_before_it_is_put_in_place() {
     let dir = TempDir::new("disk_copy");
     let host = PlayedHost::default();
-    let mut s = BlockServer::open(dir.path().join("server"), tiny(), LOOKUP, host.clone()).unwrap();
+    let path = dir.path().join("server");
+    let mut s = BlockServer::open(path, inline_reads(), LOOKUP, host.clone()).unwrap();
     let source = dir.path().join(format!("{:016x}.sealed", 9));
     let allocations: Vec<(u64, Vec<u8>)> = (0..12).map(|n| (n, vec![n as u8; 30])).collect();
     write_sealed_file(&source, 9, &allocations, 128);
@@ -1964,3 +1995,5 @@ fn a_failed_sync_in_a_freeze_stops_the_service() {
     crate::test_support::failing_syncs::heal(&path);
     assert!(s.sync().is_err(), "the service stays failed");
 }
+
+mod reads;

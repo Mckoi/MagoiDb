@@ -24,6 +24,8 @@
 //!   --mib M             most MiB a data set holds (and a flushed tree, default 16)
 //!   --dir DIR           where temporary clusters go (default: the system temp dir)
 //!   --scrub-rate BYTES  bytes a second each block server scrubs (default 16 MiB)
+//!   --read-workers N    read workers on each block server (default 4; 0 reads on its
+//!                       own thread)
 //!   --no-sync           turns syncing off in every service
 //! ```
 
@@ -67,7 +69,7 @@ fn main() {
 fn usage() -> &'static str {
     "usage: db [all|writes|reads|seals|commits|flushes|write-data DIR|read-data DIR] \
      [--clients N[,N...]] [--size BYTES] [--batch N] [--seconds S] [--mib M] [--dir DIR] \
-     [--scrub-rate BYTES] [--no-sync]"
+     [--scrub-rate BYTES] [--read-workers N] [--no-sync]"
 }
 
 // ---------------------------------------------------------------------------------
@@ -96,6 +98,7 @@ struct Options {
     dir: PathBuf,
     sync: bool,
     scrub_rate: u64,
+    read_workers: usize,
 }
 
 impl Options {
@@ -110,6 +113,7 @@ impl Options {
             dir: std::env::temp_dir(),
             sync: true,
             scrub_rate: BlockServerConfig::default().scrub_rate,
+            read_workers: BlockServerConfig::default().read_workers,
         };
         let mut command: Option<Command> = None;
         while let Some(arg) = args.next() {
@@ -138,6 +142,7 @@ impl Options {
                 "--mib" => options.mib = Some(number(&value("--mib")?)?),
                 "--dir" => options.dir = PathBuf::from(value("--dir")?),
                 "--scrub-rate" => options.scrub_rate = number(&value("--scrub-rate")?)?,
+                "--read-workers" => options.read_workers = number(&value("--read-workers")?)?,
                 "--no-sync" => options.sync = false,
                 "-h" | "--help" => return Err("help".to_string()),
                 _ if command.is_some() => return Err(format!("unexpected argument {arg}")),
@@ -207,7 +212,7 @@ fn print_machine(options: &Options) {
         _ => options.dir.clone(),
     };
     println!(
-        "{} {}, {cpus} hardware threads, {} build, syncing {}, data under {}",
+        "{} {}, {cpus} hardware threads, {} build, syncing {}, {} read workers, data under {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         if cfg!(debug_assertions) {
@@ -216,6 +221,7 @@ fn print_machine(options: &Options) {
             "release"
         },
         if options.sync { "on" } else { "OFF" },
+        options.read_workers,
         dir.display()
     );
     println!("a lookup service and 3 block servers (3 copies of each block), all on that disk");
@@ -309,6 +315,7 @@ impl Cluster {
                     let config = BlockServerConfig {
                         sync_writes: sync,
                         scrub_rate: options.scrub_rate,
+                        read_workers: options.read_workers,
                         ..BlockServerConfig::default()
                     };
                     let host = host.clone();

@@ -13,7 +13,9 @@ your attention are listed in [Assumptions to confirm](#assumptions-to-confirm).
 review are in. Every assumption is answered, 9 to 11 included. Build steps 1 to 4
 are built; see [Implementation notes](#implementation-notes).
 Step 2's two checks found the random crash model too weak, and targeted crash tests
-now make them fail.
+now make them fail. Step 5's gate was decided on 19 November 2026 (answers 12 and
+13): build the read pool first, without the cache. Step 5 is built (answers 14 to 16)
+and reviewed, and the tidy-up, step 6, is done: every step of this plan is built.
 
 Five things are easy to miss:
 
@@ -206,7 +208,9 @@ durable:
 - `Allocation` and `Chunk` from a sealed block, which is always synced;
 - `Allocation` from an open block, when the allocation ends within the file's synced
   length;
-- `NotFound`.
+- `NotFound`;
+- since step 5, a block server's `ReadJob` for one of its read workers, which reads
+  only a sealed file (answer 14).
 
 These are held:
 
@@ -222,7 +226,10 @@ These are held:
 it returns, so a read does not wait behind the writes handled after it in the batch.
 Held messages leave after the sync point, in the order the handlers produced them. Only
 a read produces immediate messages, and a read produces nothing else. So in a batch of
-one, messages leave in the same order as today.
+one, messages leave in the same order as today. (Since step 5, read jobs are immediate
+too, made by a read, by a worker's answer, by another server's read of a piece or by a
+tick, and a worker's answer can also make a held piece or `NotFound`; nothing held goes
+to a worker, so the order to any one destination is unchanged.)
 
 ### The runner
 
@@ -581,8 +588,8 @@ pub max_batch_bytes: usize,     // default 8 MiB, section 4 (assumption 10)
 
 // BlockServerConfig
 pub disk_timeout: Duration,     // default 10 s, section 6 (assumption 11)
-pub cache_budget: usize,        // default 64 MiB, section 8
-pub read_workers: usize,        // default 4, section 8
+pub cache_budget: usize,        // default 64 MiB, section 8; left out of step 5 (answer 12)
+pub read_workers: usize,        // default 4, section 8; 0 reads on the service thread (answer 13)
 
 // ClientConfig
 pub max_in_flight: usize,       // default 4 MiB, section 7
@@ -644,7 +651,14 @@ Not part of this plan:
   instead of waiting for the last commit. That is sound under Raft's log rules, because
   an entry commits only if every entry before it does. It changes a decided rule of the
   partition service: one commit is evaluated at a time, each after the one before is
-  committed. That plan's section 18 does not list it yet (build step 6 adds it).
+  committed. That plan's section 18 lists it (added in build step 6).
+- **A sync thread** (section 5): planned in `docs/sync-thread-plan.md`, after step 5's
+  numbers showed reads beside writers waiting for the sync point's `fsync`.
+- **The block cache of section 8**, left out of step 5 (answer 12): it would answer
+  its hits on the server's thread with no job.
+- **Read workers that hold more than one job**, so that a server hands out more than
+  `read_workers` reads in a sync cycle (step 5's notes); it departs from section 8,
+  where waiting jobs stay in the service.
 - **Real sockets.** Threads that read whole frames from many connections and pass them
   into a service's channel, so the service stays one thread that never blocks.
 - **Several service threads for one block server**, each holding the blocks of some
@@ -708,6 +722,39 @@ Three choices in those fixes were mine. You accepted all three:
   lookup service giving up on the builder would happen together. It runs from when a
   job is handed to the worker, and the worker is handed one job at a time, so a job
   that waits behind another is not timed out.
+
+At step 5's gate, on 19 November 2026. The evidence put to you: on the second machine
+a read that misses the page cache keeps a block server's only thread waiting about
+0.5 ms, so a server tops out near 2,100 such reads a second and writes wait behind
+them, while its SSD gives 2,339 random 32 KiB reads a second one at a time and about
+17,000 with 12 or more under way. A 64 MiB cache would almost never hit on the
+cold-read set, whose keys are read once each at random over 122 GiB.
+
+- **12, the gate:** build step 5, the read pool first. Reads of sealed blocks go to
+  `read_workers` workers; reads of open blocks stay on the service thread. The cache
+  (`cache_budget`) is left out, and is to be added only if the before-and-after runs
+  on the data sets the page cache holds show that the pool made those reads slower.
+  This departs from section 8, which has the cache and the pool come together.
+- **13, the cluster baseline:** `read_workers: 0` keeps today's reads on the service
+  thread, and `a_cluster_run_matches_the_recorded_baseline` sets it, so its recorded
+  numbers stay as they are. The other tests use the pool.
+- The old cold-read set, version 1 sealed files that the code no longer reads, was
+  deleted once the set written again as version 2 was checked.
+
+After step 5 was built, on 19 November 2026:
+
+- **14, read jobs leave at once:** accepted. A block server's job for a read worker
+  goes out with `Outbox::send_now`, before the sync point, since it reads only sealed
+  files, which are durable. Section 4's list of immediate messages gains it.
+- **15, clients' reads first:** accepted. With one worker a server, a server that
+  several others copied from after a power loss queued their pieces ahead of a
+  client's read, which timed out (`the_model_with_faults`, seed 6). Clients' reads now
+  go ahead of pieces, a piece that has waited `retry_interval` goes ahead of them, and
+  a repeated request for a piece shares the job already reading it. (Built as: once a
+  piece has waited, pieces and clients' reads take turns.)
+- **16, workers answer clients directly:** accepted, after the numbers showed reads
+  beside writers 2.2 to 4 times slower. A worker sends a client's reply itself and
+  tells the server only that the job is done.
 
 ## Implementation notes
 
@@ -942,11 +989,11 @@ The gate on step 5 (section 8) asks whether read misses wait behind the disk. Th
 do: every miss blocks its server's only thread for about half a millisecond. The
 decision is still meant to use the numbers taken again after steps 2 to 4, which
 change what reads wait behind. The data set is kept in `~/db_work/cold` on the second
-machine, so `read-data` can be run against it again then. (No longer as it is: the
-set is version 1 sealed files, and on 19 November 2026 the version 1 reader was
-removed. It must be written again with `write-data` first; a block server started on
-it now would rename every sealed file `.corrupt`. Not done yet: `docs/handoff.md`,
-section 10.)
+machine, so `read-data` can be run against it again then. (The set was version 1
+sealed files, and on 19 November 2026 the version 1 reader was removed. The same day
+it was written again as version 2, with the same settings, in 375 s rather than
+780 s, and the old set deleted: the same 10,485,760 allocations in 1,285 blocks,
+1,283 of them sealed.)
 
 ### Step 3: seal work on a disk worker
 
@@ -1258,6 +1305,397 @@ notes have the numbers. For section 8's gate, on the second machine:
 - **With the scrub at its default of 16 MiB a second** on each of the three servers,
   48 MiB a second from the one disk, reads alone fell from 4,505 to 4,207 a second,
   and the writes' p99 rose from 27 ms to 72 ms. That is one pair of runs.
+
+### Step 5: read workers
+
+Built on 19 November 2026, after the gate (answers 12 and 13): the read pool, without
+the cache.
+
+- **`BlockServerConfig::read_workers`**, 4 by default and 2 in the tests' tiny config.
+  At 0 a server reads sealed blocks on its own thread, by the code that did so before.
+- **`block_server/reads.rs`**: the pool's state in the server, the worker's loop
+  (`run`) and the job itself (`read_job`). Workers start through the server's
+  `WorkerHost` as they are needed, up to `read_workers`; each has one job at a time,
+  and the jobs beyond wait in the service, as section 8 says, in the order below. A
+  job not answered is sent again every `retry_interval`, and a worker that has not
+  answered within `disk_timeout` of being handed its job is stopped and replaced, as
+  the disk worker is. A worker opens the file for each job and holds none between
+  jobs.
+- **Two messages**, `ReadJob` and `ReadDone` (tags 38 and 39, 71 variants), with
+  `ReadTask` and `ReadOutcome` in `wire/disk.rs`. A job names the file by block id and
+  a range of it, and says what to make of the bytes: either the bytes as stored, sent
+  back to the server, or the answer to a client's read, which the worker sends the
+  client itself (answer 16, below): the chunk as stored, or the allocation found in
+  it, which the worker checks, decompresses and searches, so that the chunk's
+  checksum is taken off the server's thread too.
+- **What goes to the pool**: a client's `Read` of a sealed block, and another server's
+  `ReadSealed`, a piece of a sealed file it copies. Section 8 speaks only of clients'
+  reads; pieces are reads of the same files, and took 517 µs each on the server's
+  thread during the `write-data` run (14,926 of them on one server). Reads of open
+  blocks stay on the server's thread: they are of data written lately, so they are
+  likely in the page cache, and an answer may have to wait for the sync point. So do
+  `FetchAllocations` and the check of a sealed file that a failed piece makes.
+- **Answers**: a client's comes from the worker (answer 16), a piece's from the server
+  at the sync point, as before. An allocation id before a sealed block's first chunk
+  is answered `NotFound` at once, with no job.
+
+#### Workers answer clients directly (answer 16)
+
+Built after the first numbers below showed reads beside writers 2.2 to 4 times
+slower. A worker sends its reply to a client's read straight to the client, from its
+own address, under the client's request id, and then tells the server only that the
+job is done (`ReadOutcome::Answered`), so the reply no longer waits for the server's
+thread. The client needed no change: it takes a reply by its request id from
+whichever address sends it, and so do the test helpers that read from one server.
+A read that fails still goes back to the server, which decides as before: no answer
+if the block is unchanged, the read done again if it changed. Pieces still go
+through the server, which checks the version. A job sent again may be answered
+twice, and the client takes the first answer. The worker still gets its next job only
+once the server has heard it is done, which beside writers waits for the sync; so a
+server hands out at most `read_workers` reads in a sync cycle. With real sockets, a
+worker would write to the client's connection.
+
+#### The order jobs wait in (answer 15)
+
+Clients' reads go ahead of pieces, each kind in the order it came. Once the first
+piece waiting has waited `retry_interval`, after which its copier asks again, pieces
+and clients' reads take turns, one each, so that a copy is not starved by constant
+reads and a backlog of pieces holds a client's read up by one piece at most. A server
+that asks again for a
+piece a job already reads for it, waiting or with a worker, gets no second job: that
+job answers once, under the latest request's id, which is the one the copier matches
+a `NotFound` to (it matches a piece by block and offset).
+
+At first all jobs waited in one queue in arrival order. With one worker a server, the
+cluster model test failed on seed 6 with a read `Unavailable`: a server back from a
+power loss copied many blocks from one source at once, one piece of each at a time,
+and asked again for those not answered, so 29 pieces queued ahead of a client's read
+on the source, whose 50 ms request timeout ran out on every server it tried. In the
+simulator a job costs two frame latencies of 1 to 6 ms, so a worker does far fewer
+jobs a second than a real one, but a copy holding up clients' reads is a real risk.
+The first version of this order sent every piece that had waited `retry_interval`
+ahead of clients' reads. With the whole suite run once with one worker a server it
+passed, but with both model tests run over 8 times their seeds (64 for the cluster's,
+24 for the partition's) it failed on seed 28: about nine pieces had all waited, and
+all went ahead of a client's read. Taking turns fixed that seed. Seed 6 then failed
+for another reason: the simulator drops one frame in 40 on every link, the link
+between a server and its worker included, and a lost job waits `retry_interval`
+(100 ms in the tests) for its resend while the test client gives a server 50 ms. With
+one worker the server has none other to give the client's read to. In the real system
+that link is a channel in one process and loses nothing; making the simulator's
+lossless would change the frames the cluster baseline counts. With the tests' two
+workers both model tests passed over the 64 and 24 seeds, and the whole suite passed
+ten runs in a row.
+
+After answer 16 the cluster model test fails over the wide seeds on one, seed 42,
+with two workers; with none it passes all 64. A read through a worker crosses one
+more of the simulator's lossy links than a read on the server's thread (the job), and
+in seed 42 the one holder up lost a frame of each of the client's two tries, each
+then waiting `retry_interval` for its resend, while the other holders did not answer
+within the client's 50 ms either. Tried and not kept: making the simulator's links
+between a service and its own workers lossless, as channels in one process are. With
+it two workers pass all the wide seeds, but one still fails (seed 9), and the cluster
+baseline counts different frames, `(5705, 889, 22, 26, 847)` against the recorded
+`(5854, 902, 23, 27, 859)`. The test's own 8 seeds pass, and the suite passed ten runs
+in a row.
+
+#### Wait or abandon (section 8's open question)
+
+The server does not wait for the reads under way before it renames, replaces or
+deletes a sealed file. The standard library opens files with `FILE_SHARE_DELETE` on
+Windows, so a set-aside, a copy put in place over another version and a delete all
+work while a worker holds the file, and the worker goes on reading the version it
+opened, on Linux as on Windows: `a_sealed_file_can_be_set_aside_replaced_and_deleted_while_a_reader_holds_it`
+checks both and passes on the development PC and the second machine. Section 8's worry
+came from the server's own handles, which it still closes first. What a worker reads
+after a change is still safe to send: an allocation's bytes never change, and a chunk
+goes to the client with the checksum it is checked against, so a chunk read from
+another version at an old offset is found damaged and the client asks another server.
+Two cases are answered differently from a worker's outcome:
+
+- a client's read that **fails** after its block changed is done again as a new read,
+  so it is answered `NotFound` once the block is gone, from the open block after a
+  set-aside, or by a job on the new version. Silence would cost the client its whole
+  `request_timeout`. A failed read of a block unchanged gets no answer, as on the
+  server's thread.
+- a **piece** is sent only if the version it was asked from is still held when the
+  worker answers, and is otherwise answered `NotFound`. A piece whose worker timed out
+  gets no answer while the version is held, and the file is not checked, since a slow
+  disk is not damage.
+
+#### Read jobs leave at once (answer 14)
+
+`Outbox::send_now` is new, and a read job goes out with it rather than waiting for
+the batch's sync point. At first jobs were held like every other request, and each
+read then waited for the sync point before its worker saw it: under writes that sync
+is an `fsync`, so reads waited behind the disk exactly as before. On the development
+PC, with 4 readers and 4 writers, reads went from 1,542 to 2,454 a second with the
+jobs sent at once. A job reads only sealed files, which are durable, so it breaks
+nothing the hold rule protects; but section 4's list of immediate messages, marked
+agreed, names only replies to reads. This adds the step of a read that goes to a
+worker. Built before asking; you accepted it once built (answer 14).
+
+#### The simulator: a waker for each thread
+
+The pool made the B-tree's `model_on_a_cluster` take 107 s rather than 14 s on the
+development PC. Every read of a sealed block now passes the turn to a worker's thread
+and back, and the simulator woke every waiting thread (`notify_all` on one condition
+variable) each time the turn changed hands, with five more threads for each block
+server. Each thread now waits on a condition variable of its own, and handing the turn
+on wakes only the thread it goes to. Which thread gets the turn is decided as before,
+so seeded runs are unchanged, and both baseline tests pass unchanged. That took the
+test to 64 s. The rest is the hand-offs themselves, two for each read, which cost real
+time on the development PC: 49 s with one worker a server.
+
+#### Tests
+
+New, in `block_server/tests/reads.rs`: the platform check above; jobs one to a worker,
+at most `read_workers`, the rest waiting and handed out in order as workers answer,
+answers in the order workers give them; reads of open blocks and before a sealed
+block's first chunk answered at once with no worker, and all reads with
+`read_workers` at 0; every kind of read (allocation, chunk with its neighbours, an id
+missing inside a chunk's range, a damaged chunk) answered the same through a worker
+as on the server's thread; a silent worker sent its job again and replaced, with late
+answers, answers from another address and answers for another job ignored; a read
+whose block is dropped meanwhile; a worker on its own thread answering and ending
+when closed; a piece cut at the file's end, held for the sync point and sent only
+while its version is held; a piece whose worker times out; clients' reads ahead of
+pieces until a piece has waited; a backlog of pieces taking turns with clients'
+reads; and a repeated request for a piece read once. With answer 16 the tests that
+play workers take a client's reply from the worker, check that the server then sends
+the client nothing, and check a worker on its own thread replying to the client from
+its own address under the client's request id.
+
+Tests that call the handlers directly (`open_inline`) do each read job at once in the
+handler, as they do disk jobs, so they now go through the pool's answers. The
+simulated clusters use hosted worker threads.
+
+**Tests changed**, none weakened, no expectation changed:
+
+- `a_cluster_run_matches_the_recorded_baseline` sets `read_workers: 0` (answer 13);
+  its recorded numbers are unchanged, and it passes.
+- `model_on_a_cluster` reads through two workers in one run in 8, and on the servers'
+  threads in the others, as all its runs did before: with workers in every run it took
+  64 s. It now takes 20 s.
+- `a_build_waits_for_the_worker_and_the_server_puts_the_file_in_place` and
+  `a_copy_is_checked_by_the_worker_before_it_is_put_in_place` set `read_workers: 0`:
+  they play the disk worker by hand, and their reads of the sealed block would go to
+  a read worker nobody plays.
+- `a_server_keeps_at_most_max_open_files_sealed_files_open` sets `read_workers: 0`:
+  through workers, clients' reads hold no file, so the bound would be checked only for
+  the other reads.
+- `a_sealed_file_held_by_another_program_is_kept` (Windows) and
+  `an_unreadable_sealed_file_is_set_aside` now run with no workers and with two.
+
+**Mutations**, each caught (and for the turns, six more: never a piece's turn, the
+turn kept after a piece, waited pieces always first, pieces first, no ageing, ageing at
+once, all by the turn tests; and for answer 16, eight: the worker sending the client
+nothing, the reply under the job's id rather than the client's, an answered read
+taken for a failed one, neighbours ignored, a damaged chunk reported missing, the
+reply sent to the wrong address, a failed read after a change not done again, and a
+job held for the sync point): an answer accepted for a job the worker does not have, or
+from an address that is no worker; a failed read after a change not done again; a
+piece sent whatever the version; a timed-out piece's file checked; no resend; no
+timeout; one worker more than `read_workers`; a busy worker handed a job; a damaged
+chunk reported missing; a client's answer held for the sync point (before answer 16); a job held for the
+sync point; a piece not cut at the file's end; waiting jobs not handed out at a tick;
+pieces ahead of clients' reads, no ageing, ageing at once, no sharing of a repeated
+piece, sharing under the old id, and sharing across servers (all by the new tests);
+and a worker sending a byte short (by 8 of the cluster tests, so the simulated
+clusters do read through workers).
+
+The suite takes 25 to 28 s on the development PC, from 16.8 s at `173ced2`. The time
+goes to the two model tests on simulated clusters: `model_on_a_cluster` from 13.6 to
+20.3 s, and `the_model_with_faults` from 4.0 to 8.3 s; no other test changed. Each
+read through a worker hands the simulator's turn to the worker's thread and back, and
+each hand-off wakes an OS thread: counted in `the_model_with_faults`, 35,244 jobs
+added about 64,000 hand-offs and 4.1 s, about 65 µs each on the development PC.
+434 unit tests and 3 doc tests pass (433 on the second machine, where one Windows test
+does not run), ten runs in a row on the development PC, and clippy and fmt are
+clean.
+
+The load tool has `--read-workers N` (4 by default), and prints the count with the
+machine.
+
+#### Step 5: the numbers
+
+Taken on the second machine on 19 November 2026 with `~/db_work/step5-ab.sh`: the
+load tool built from `173ced2` (kept as `~/db_work/db-before`) against the read pool
+with its default 4 workers a server, interleaved, twice, with each data set's pages
+dropped before a "missed" run and read whole before a "cached" one, and the scrub held
+back. The binary measured predates answer 15: the pass with writers seals blocks, so
+it read some pieces (17 to 34 for each server and pass), in arrival order with
+clients' reads. Each pass reads for up to 60 s; the writers are 4 clients writing
+4 KiB allocations one at a time. Both rounds are shown, before → after. The `dd` probe
+gave 1.1 to 2.3 MB/s over the runs.
+
+Reads alone, a second, and their p50:
+
+| Data set | Readers | Before | After |
+| --- | ---: | ---: | ---: |
+| Cold, 122 GiB of 4 KiB, missed | 4 | 4,363 / 4,381 (839 µs) | 7,251 / 7,278 (550 µs) |
+| | 12 | 5,517 / 5,522 (1.95 ms) | 14,128 / 14,126 (818 µs) |
+| | 32 | 5,995 / 5,958 (4.7 ms) | 15,629 / 15,604 (1.87 ms) |
+| 256 MiB of 4 KiB, missed | 4 | 4,984 / 4,919 | 8,802 / 8,838 |
+| 256 MiB of 4 KiB, cached | 4 | 21,150 / 20,916 (173 µs) | 25,135 / 25,042 (154 µs) |
+| 2 GiB of 64 KiB, missed | 4 | 975 / 1,037 | 1,943 / 2,086 |
+| 2 GiB of 64 KiB, cached | 4 | 1,076 / 1,152 | 2,912 / 2,028 |
+
+- **Reads that miss the cache** go 1.7 to 2.6 times as fast. With 32 readers the
+  three servers read about 15,600 a second from the one disk, near the 17,000 the
+  `pread` probe found it gives, with the machine 42% busy and 46% waiting for I/O, so
+  the disk is the limit. A read on the server's thread took 492 µs at p50 before (918
+  µs beside writers); it now takes 7 µs there, and 8 µs for the worker's answer.
+- **Reads alone in the page cache got faster too**, by 19% for 4 KiB, since the
+  chunk's checksum and unpacking left the server's thread. Beside writers they got
+  slower, below, which is answer 12's condition for the cache in that case.
+
+Reads beside 4 writers, a second (reads; writes):
+
+| Data set | Readers | Before | After |
+| --- | ---: | ---: | ---: |
+| Cold, missed | 4 | 1,086; 361 / 1,012; 320 | 376; 330 / 375; 330 |
+| | 12 | 4,532; 96 / 4,592; 96 | 1,176; 357 / 1,010; 311 |
+| | 32 | 5,633; 35 / 5,600; 35 | 1,437; 290 / 1,406; 282 |
+| 256 MiB of 4 KiB, missed | 4 | 1,357; 438 / 1,119; 354 | 380; 325 / 408; 345 |
+| 256 MiB of 4 KiB, cached | 4 | 1,132; 365 / 1,066; 337 | 411; 345 / 413; 352 |
+| 2 GiB of 64 KiB, missed | 4 | 531; 145 / 546; 152 | 255; 203 / 248; 200 |
+| 2 GiB of 64 KiB, cached | 4 | 589; 148 / 574; 149 | 265; 205 / 247; 198 |
+
+- **Writes beside many readers are no longer starved**: with 12 and 32 readers they
+  rose from 96 and 35 a second to about 300.
+- **Reads beside writes got slower**, by a factor of 2.2 to 4, whether they miss
+  the page cache or not: with 4 readers on the cold set, from about 1,050 a second at
+  3.0 to 3.3 ms p50 to 375 at 9 to 10 ms, and on the 256 MiB set in the cache from
+  about 1,100 to 410. The servers are 99.6% busy, against 95.6%, nearly all of it in
+  the sync point's `fsync`, which took 6.29 ms at p50 against 3.41 ms.
+
+With the final code, the cold set, 4 readers, by `--read-workers` (one run each;
+reads a second alone, and reads; writes beside 4 writers; block-1's sync at p50 beside
+the writers):
+
+| Read workers | Alone | Beside writers | Sync p50 |
+| ---: | ---: | ---: | ---: |
+| 0 | 4,336 (844 µs) | 1,046; 335 | 3.41 ms |
+| 1 | 4,389 (828 µs) | 343; 389 | 5.24 ms |
+| 4 | 7,291 (546 µs) | 391; 341 | 5.24 ms |
+
+(The final binary differs from the code here only in the order pieces wait: it sent
+pieces that had waited ahead of clients' reads.)
+
+- **0 workers gives the old numbers**, so `--read-workers 0` is a fallback for a mix
+  of reads and writes today.
+- **The slowdown beside writes is not the disk doing more at once**: one worker reads
+  no more at once than the server's thread did, and gives the same rates as four. It
+  is in how a read crosses the server's thread. On the thread a read waited for the
+  sync under way, then was answered. Through a worker it crosses twice: its job leaves
+  at once, the worker answers in well under a millisecond, and the answer then waits
+  for nearly the whole `fsync` of the batch that handed the job out. The `fsync` is
+  also slower with any worker, one included: a server's reads now run during its own
+  sync, which on its thread they never did. Why that slows it by half is not isolated.
+- **Section 5's condition to revisit a sync thread is met**: it says to revisit it if
+  the service sits in its syncs while frames queue, and beside writers the servers are
+  nearly always in an `fsync` while workers' answers wait.
+
+Ways on, then: workers answering clients themselves, which was built (answer 16);
+the cache, which answers its hits on the thread with no job, for the reads that hit
+it (64 MiB a server); a sync thread (section 5); or `--read-workers 0` where writes
+and reads mix.
+
+#### Step 5: the numbers with direct answers
+
+The same interleaved runs (`~/db_work/step5-ab2.sh`, results in
+`~/db_work/results/step5-ab2.txt`), the old binary against the final code with
+answer 16, twice. The `dd` probe gave 1.0 to 1.8 MB/s.
+
+Reads alone, a second:
+
+| Data set | Readers | Before | After |
+| --- | ---: | ---: | ---: |
+| Cold, missed | 4 | 4,349 / 4,368 | 7,394 / 7,411 |
+| | 12 | 5,573 / 5,603 | 14,216 / 14,227 |
+| | 32 | 5,960 / 5,910 | 15,661 / 15,654 |
+| 256 MiB of 4 KiB, missed | 4 | 4,936 / 4,900 | 9,373 / 9,244 |
+| 256 MiB of 4 KiB, cached | 4 | 20,955 / 10,222 | 23,197 / 15,910 |
+| 2 GiB of 64 KiB, missed | 4 | 1,003 / 1,040 | 2,110 / 2,094 |
+| 2 GiB of 64 KiB, cached | 4 | 1,008 / 1,073 | 2,569 / 2,575 |
+
+(The cached 256 MiB runs varied between rounds on both sides.)
+
+Beside 4 writers, a second (reads; writes), with the first numbers, whose answers went
+through the server, for comparison:
+
+| Data set | Readers | Before | Through the server | Direct |
+| --- | ---: | ---: | ---: | ---: |
+| Cold, missed | 4 | 1,069; 346 / 1,011; 321 | 376; 330 / 375; 330 | 764; 327 / 746; 320 |
+| | 12 | 4,569; 97 / 4,623; 99 | 1,176; 357 / 1,010; 311 | 1,387; 303 / 1,509; 327 |
+| | 32 | 5,649; 35 / 5,548; 35 | 1,437; 290 / 1,406; 282 | 1,661; 322 / 1,581; 310 |
+| 256 MiB, missed | 4 | 1,119; 354 / 1,160; 369 | 380; 325 / 408; 345 | 797; 335 / 809; 343 |
+| 256 MiB, cached | 4 | 1,075; 341 / 1,071; 338 | 411; 345 / 413; 352 | 818; 341 / 806; 336 |
+| 2 GiB, missed | 4 | 540; 151 / 561; 153 | 255; 203 / 248; 200 | 422; 201 / 427; 203 |
+| 2 GiB, cached | 4 | 526; 146 / 561; 153 | 265; 205 / 247; 198 | 407; 192 / 428; 204 |
+
+- **Reads alone keep the pool's gains**, and are a little faster again.
+- **With 4 readers beside writers, reads are back to 70 to 80% of the old rate**
+  (about 750 a second on the cold set, against about 1,040 before and 375 with
+  answers through the server), at 5.0 ms p50 against 3.1 ms before, and writes are as
+  before or faster (by a third on the 64 KiB set).
+- **With many readers beside writers the old rate is far off** (about 1,500 a second
+  against 4,600 to 5,600), though writes are no longer starved (about 320 a second
+  against 35 to 99). Here the server hands out at most `read_workers` reads in a sync
+  cycle: block-1's sync took 6.8 ms at p50, so three servers with 4 workers each
+  reach about 1,700 a second, which is what they did.
+- **The sync point's `fsync` stays slower with workers**: 6.3 to 6.8 ms at p50 beside
+  4 readers, against 2.9 to 3.4 ms before.
+
+What would close the rest: letting a worker hold more than one job, so that the cap
+per sync cycle rises (it departs from section 8, where waiting jobs stay in the
+service); and the sync thread of section 5, which takes the sync off the server's
+thread and so the cap with it.
+
+#### After a review of step 5
+
+An agent reviewed the whole step on 19 November 2026, with the code and the plan but
+not these notes' conclusions. It found no severe bug, found the simulator's wakers,
+the hold rule, `read_workers: 0`, the queues and the direct answers sound, and found:
+
+- **A worker redid every resent job.** The server sends a job again every
+  `retry_interval` until it hears it is done, and a worker remembered nothing, so
+  with a disk slower than that, each repeat waiting in its inbox was another full
+  read and another reply to the client, ahead of the next job, whose own repeats then
+  grew, until the worker passed `disk_timeout` and was replaced (with reads of 1.5 s
+  and the defaults, at about the fifth job). Fixed: a worker remembers its last job
+  and what it sent (`ReadWorker`), as the disk worker does, and answers a repeat from
+  that without reading.
+- **No test replaced a block's version**, so three version checks could be dropped
+  with every test passing. Two tests now do: a failed read of a replaced version is
+  done again on the new one, and a piece of the old version is answered `NotFound`
+  while a request for the new version's piece at the same offset gets a job of its
+  own.
+- **A shared piece took the request that arrived last**, so a late repeat of an older
+  request could leave the job answering a `NotFound` under an id the copier no longer
+  matches. Fixed: it keeps the newest request id.
+- **Left as documented:** a client's read queued before a version replacement can
+  read the new file at the old chunk's offset; the client finds the chunk damaged and
+  asks another server, but if that pass fails too, its read ends `Corrupt` rather than
+  `Unavailable`. It needs a replacement and every other holder failing; checking each
+  chunk's checksum on the worker would cost every read with its neighbours.
+- **Docs:** a doc comment in the simulator moved onto the new function, the `Order`
+  paragraph of section 4 (read jobs are immediate too), the doc of `read_workers`
+  (workers also read pieces) and a test's doc. `CLAUDE.md` waited for the tidy-up.
+
+Each fix has a test that fails without it (mutations run: the version check of a
+failed read, of a piece and of a shared piece dropped, the latest request kept, the
+worker's memory dropped).
+
+### Step 6: tidy-up
+
+Done on 19 November 2026: `CLAUDE.md`'s Architecture section covers step 5 (the read
+workers, `send_now`, the simulator's wakers, the tests, the load tool's
+`--read-workers`) and lists `docs/sync-thread-plan.md` as the plan not built yet; the
+block-services plan's assumptions 11 and 12 say where this plan took them up; the
+partition plan's section 18 lists pipelined commits; and section 12 here lists what
+step 5 left (the block cache, workers holding more than one job) and the sync thread.
 
 ### After the review of steps 1 to 4: fixes
 

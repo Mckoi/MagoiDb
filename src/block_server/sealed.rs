@@ -289,15 +289,7 @@ impl SealedBlock {
 
     /// The allocations in a chunk, after checking its checksum.
     pub(crate) fn unpack(&self, row: ChunkRow, stored: &[u8]) -> io::Result<Vec<(u64, Vec<u8>)>> {
-        let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
-        if crc32c(stored) != row.checksum {
-            return Err(bad("a chunk fails its checksum"));
-        }
-        let raw = self
-            .codec
-            .decompress(stored, row.raw as usize)
-            .map_err(|_| bad("a chunk does not decompress"))?;
-        chunk::decode(&raw).map_err(|_| bad("a chunk does not decode"))
+        unpack(self.codec, row.raw, row.checksum, stored)
     }
 
     /// The bytes of the allocation `local`, if the block holds it.
@@ -326,6 +318,34 @@ impl SealedBlock {
         file.read_exact(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+/// The allocations in a chunk stored as `stored`, which is `raw` bytes once
+/// decompressed with `codec`, after checking it against `checksum`.
+pub(crate) fn unpack(
+    codec: Codec,
+    raw: u32,
+    checksum: u32,
+    stored: &[u8],
+) -> io::Result<Vec<(u64, Vec<u8>)>> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, why.to_string());
+    if crc32c(stored) != checksum {
+        return Err(bad("a chunk fails its checksum"));
+    }
+    let raw = codec
+        .decompress(stored, raw as usize)
+        .map_err(|_| bad("a chunk does not decompress"))?;
+    chunk::decode(&raw).map_err(|_| bad("a chunk does not decode"))
+}
+
+/// `len` bytes of the file at `path` from `offset`, opening the file for this read
+/// alone and closing it before returning. Fails if the file holds fewer.
+pub(crate) fn read_once(path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// Splits sorted allocations into chunks of about `chunk_size` raw bytes.
