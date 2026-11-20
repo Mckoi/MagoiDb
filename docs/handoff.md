@@ -740,6 +740,20 @@ scheduled: each is for the user to take up or leave.
   It is aimed at what step 5 left: reads beside writers wait for the sync point's
   `fsync` (the throughput plan's notes, "Step 5: the numbers with direct answers", have
   the case to beat).
+- **The data-model plan** (`docs/data-model-plan.md`), written on 20 November 2026 from
+  a design discussion with the user: a data model layer between the client and the
+  tree transaction, a model library (`db::model`), and one reference model, `named`,
+  which replaces the `records` type (the user said `records` need not be kept, and
+  that the library should have one partition type). `magoi::Tx` loses the write set,
+  the system-key checks and `transact`. Its first sixteen assumptions are answered:
+  the user chose keyed records plus names for the reference model, accepted the rest
+  as written, and changed one (the reference model has no retry loop; the library
+  keeps the backoff parts). A second reader reviewed it against the code the same
+  day, and it was revised for what the review found: a delete in the reference model
+  that lost a conflict, the catalog made a set of names, the hash named, and smaller
+  points, all listed in its "From the review" section. The user accepted the eleven
+  assumptions that revision added (17 to 27) as written, so every assumption is
+  answered. Nothing is built. Its build step 1 is a gate.
 
 ### Waiting for the user's decision
 
