@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::pool::Lease;
-use super::{Appender, Connector, Error, LocalConnector, Partition, RECORDS, Store, check_key};
+use super::{
+    Appender, Connector, Error, LocalConnector, Partition, RECORDS, Record, Store, check_key,
+};
 use crate::btree::{BTree, RecordKey, Snapshot};
 use crate::partition::Head;
 use crate::partition::merge::{Change, is_system_key, write_write_set};
@@ -290,6 +292,15 @@ impl<C: Connector> Tx<C> {
     #[cfg(test)]
     pub(super) fn noted_kind(&self, key: RecordKey) -> Option<Noted> {
         self.write_set.as_ref()?.get(&key).copied()
+    }
+}
+
+/// Reads include the transaction's own edits so far.
+impl<C: Connector> super::Snapshot for Tx<C> {
+    type Connector = C;
+
+    fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+        Tx::record(self, key)
     }
 }
 

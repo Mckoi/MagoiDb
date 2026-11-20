@@ -75,6 +75,14 @@ impl<C: Connector> View<C> {
     }
 }
 
+impl<C: Connector> super::Snapshot for View<C> {
+    type Connector = C;
+
+    fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+        View::record(self, key)
+    }
+}
+
 impl<C: Connector> fmt::Debug for View<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("View")

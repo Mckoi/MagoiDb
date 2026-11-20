@@ -10,11 +10,14 @@ B-tree's structure, replication), which `CLAUDE.md` and the plans in `docs/` des
 | `introduction.md` (this file) | The model, why it is shaped this way, the API, choosing partitions |
 | [`transactions.md`](transactions.md) | What happens to a transaction from `begin` to the answer, every outcome and what to do about it |
 | [`merge-functions.md`](merge-functions.md) | How commits made at the same time are accepted, merged or rejected: `HeadOnly`, `records`, and writing a type of your own |
+| [`collections.md`](collections.md) | `db::collections`: lists, sets and maps, each stored in one record, built on this API |
 
 Every snippet in these files was compiled against the code as of 19 November 2026, and
 run on a local system, as was every row of the two-client table in
-`merge-functions.md`. The one exception is the `InDoubt` example, which was compiled
-only. The rustdoc in `src/magoi.rs` and `src/magoi/` is the reference for each call.
+`merge-functions.md`; the `Snapshot` snippet of section 4 and those of `collections.md`
+were added and run on 20 November 2026. The one exception is the `InDoubt` example,
+which was compiled only. The rustdoc in `src/magoi.rs` and `src/magoi/` is the
+reference for each call.
 
 ## 1. The model
 
@@ -191,6 +194,35 @@ assert_eq!(line, "line ONE\n");
 
 `get`, `len`, `record`, `keys` and `head`, on one committed entry. A view can be kept as
 long as wanted, and reads the same bytes every time.
+
+### Reading from either: `Snapshot`
+
+`Tx` and `View` both implement the trait `Snapshot`, whose one call is `record(key)`,
+a read-only handle as above. Code that only reads takes `&impl Snapshot`, and works on
+a view and on a transaction alike; from a transaction, it sees that transaction's own
+edits so far.
+
+```rust
+use std::io::Read;
+use db::magoi::Snapshot;
+
+fn first_byte(s: &impl Snapshot, key: RecordKey) -> Result<Option<u8>, Error> {
+    let mut byte = [0];
+    let n = s.record(key)?.read(&mut byte)?;
+    Ok((n == 1).then_some(byte[0]))
+}
+
+let ((), _) = db1.transact(|tx| {
+    tx.put(RecordKey::from_u128(9), b"xyz")?;
+    assert_eq!(first_byte(&*tx, RecordKey::from_u128(9))?, Some(b'x'));
+    Ok::<_, Error>(())
+})?;
+assert_eq!(first_byte(&db1.view()?, RecordKey::from_u128(9))?, Some(b'x'));
+```
+
+Inside a `transact` closure, `tx` is a `&mut Tx`; `&*tx` passes it where a
+`&impl Snapshot` is wanted. The collections library (`db::collections`) takes every
+read this way.
 
 ### Errors: `Error`
 

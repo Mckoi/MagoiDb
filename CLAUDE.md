@@ -15,7 +15,7 @@ Nothing is deployed, so compatibility between versions is not kept (the user, 19
 ## Two kinds of work
 
 - **Working on the database itself** (its services, data structures, tests and plans): this file, then the plan in `docs/` for the area.
-- **Writing application code that uses the database as a client**, through `db::magoi`: read `docs/client/introduction.md` first, then `transactions.md` and `merge-functions.md` beside it. The guide stands on its own. Of the Architecture section below and the files it points to, client work needs none; "Client API" (`.claude/rules/magoi.md`) says where each call lives in the source, and the rustdoc in `src/magoi.rs` and `src/magoi/` is the reference for each call. Where the guide and the code disagree, the code is right, and the guide is fixed (see "Client guide" below).
+- **Writing application code that uses the database as a client**, through `db::magoi`: read `docs/client/introduction.md` first, then `transactions.md` and `merge-functions.md` beside it, and `collections.md` for the collection classes of `db::collections` (lists, sets and maps, each in one record), which are built on `db::magoi`. The guide stands on its own. Of the Architecture section below and the files it points to, client work needs none; "Client API" (`.claude/rules/magoi.md`) and "Collections" (`.claude/rules/collections.md`) say where each call lives in the source, and the rustdoc in `src/magoi.rs`, `src/magoi/`, `src/collections.rs` and `src/collections/` is the reference for each call. Where the guide and the code disagree, the code is right, and the guide is fixed (see "Client guide" below).
 
 ## Tech stack
 
@@ -47,6 +47,7 @@ Each area below the index has a description in a file of its own under `.claude/
 - `.claude/rules/block-services.md`: Block services (`wire`, `transport`, `service`, `host`, `block_server`, `lookup`, `block_store/cluster.rs`, `test_support`, `cluster_tests`; `docs/block-services-plan.md`)
 - `.claude/rules/partition.md`: Partition service (`src/partition.rs`, `docs/partition-service-plan.md`)
 - `.claude/rules/magoi.md`: Client API (`src/magoi.rs`, `docs/client-api-plan.md`)
+- `.claude/rules/collections.md`: Collections (`src/collections.rs`, `docs/collections-plan.md`)
 - `.claude/rules/load-tool.md`: Load tool (`src/bin/load/`)
 
 Two rules from those files hold everywhere: the B-tree never calls `free` (every flushed root stays readable), and services never block, never read a clock and keep multi-message work as state, timed out in `tick`.
@@ -83,6 +84,7 @@ The guide for agents writing application code against the client API. Unlike the
 - `introduction.md`: the model (records, partitions, heads, transactions, merge functions); what the design is for (snapshots that cost nothing, strong consistency inside one partition, more partitions for write throughput with nothing checked across them, and the type and the number of partitions as two separate settings); a table of every call; records and keys; choosing partitions and exactly what sharding gives up; what each type guarantees; what is not there; and the rules a client keeps.
 - `transactions.md`: the pipeline from `begin` to the answer (the client's commit steps, the primary's checks in order, evaluation, the log and the majority), every outcome and rejection with what the caller does, `transact` and what it asks of its closure, a commit in doubt, commits at the same time, and reading.
 - `merge-functions.md`: what a merge function is and its three trees, `HeadOnly`, the `records` rules with a table of two-client cases, explicit appends and where they land, the `records` write set, what `records` does not do, and a type of one's own (a worked `InsertOnly` function, the contract, registering it, and the client's `put_system`).
+- `collections.md`: `db::collections`: the model (one record a collection, descriptors, every call taking a `Snapshot` or a `Tx`), the classes, the fixed-width and delimited layouts with the encodings and the entry limit, what a call costs, transactions and conflicts, the composed index of strings, and what the library does not do.
 
 It leaves out, on purpose, the block services, the tree's stored structure, replication and failover, except where one explains something a client sees (`InDoubt`, a head index that counts no-op entries). Don't add them.
 
@@ -95,6 +97,7 @@ It leaves out, on purpose, the block services, the tree's stored structure, repl
 | Something on the "what is not there" list gets built (cross-partition work, listing or deleting partitions, remote systems, async, read conflicts, reclaiming space, a `PendingCommit` that outlives the process) | `introduction.md` sections 6 and 8 |
 | `Tx::commit`'s order, what an edit notes, the primary's checks on a `Commit`, `CommitRejection`, what `PartitionClient` sends again, `transact`, `resume` | `transactions.md` |
 | The `Records` rules, the write set's format, `MergeFunction`, `Proposal`, `Decision`, the `Registry`, what the worker does with a verdict or a failure, the tree calls a function uses (`same_record_at`, `same_prefix_at`, `clone_record`, `clone_suffix`) | `merge-functions.md`, and `introduction.md` section 7 |
+| A public call of `collections` added, removed or changed; a stored layout or encoding; `collections::Error`; what a call reads | `collections.md`, and wherever the call is used in a snippet |
 | A default the guide quotes: three servers of each kind, `max_attempts` 10, waits bounded from 2 ms to 250 ms, `commit_timeout` 60 s, `max_base_age` an hour, `max_queue` 64, `evaluate_timeout` 30 s, the 1,024-byte conflict detail | Search the three files for the old value |
 
 **Checking it.** Every snippet was compiled and run on a `Magoi::local` system, and so was every row of the two-client table in `merge-functions.md`; the `InDoubt` example was compiled only, and `introduction.md` says so. To check a changed snippet or a new claim, paste it as written into a throwaway `examples/<name>.rs` (the crate keeps no examples), run `cargo run --example <name> -- <a scratch directory>`, then delete the example and its data directory. A claim that was not run says so in the guide.
@@ -107,4 +110,6 @@ Three behaviours the runs showed, which the guide states and the source's commen
 
 ### Plans not built yet
 
-`docs/sync-thread-plan.md`: a thread for each service's sync point, so that the service goes on handling frames while its files are synced (the throughput plan's section 5 said to revisit it, and its step 5 numbers show reads beside writers waiting for the `fsync`). Every assumption is answered; nothing is built, and build step 1 is a probe. The other plans are built, all their steps and tidy-ups included: `docs/service-throughput-plan.md` (its section 12 lists what it leaves for later, and its step 5 the block cache, not built), `docs/client-api-plan.md` (its section 14), `docs/append-plan.md` (its section 12), and `docs/model-test-hang-plan.md`, whose Implementation notes say what hung the test (a stopped merge worker looping in `ClusterBlockStore::next_block`) and what was built.
+`docs/sync-thread-plan.md`: a thread for each service's sync point, so that the service goes on handling frames while its files are synced (the throughput plan's section 5 said to revisit it, and its step 5 numbers show reads beside writers waiting for the `fsync`). Every assumption is answered; nothing is built, and build step 1 is a probe.
+
+The other plans are built, all their steps and tidy-ups included: `docs/service-throughput-plan.md` (its section 12 lists what it leaves for later, and its step 5 the block cache, not built), `docs/client-api-plan.md` (its section 14), `docs/append-plan.md` (its section 12), `docs/collections-plan.md` (its section 15, and its Implementation notes, which give the batch test's numbers), and `docs/model-test-hang-plan.md`, whose Implementation notes say what hung the test (a stopped merge worker looping in `ClusterBlockStore::next_block`) and what was built.

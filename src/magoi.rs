@@ -78,6 +78,20 @@ pub trait Connector: Send + Sync + 'static {
     fn release(&self, id: NodeId);
 }
 
+/// What records can be read from: a transaction, whose reads include its own edits so
+/// far, or a view. Code that only reads takes `&impl Snapshot`, so that it works on
+/// both.
+///
+/// Implemented by [`Tx`] and [`View`].
+pub trait Snapshot {
+    /// The connector of the system the snapshot belongs to.
+    type Connector: Connector;
+
+    /// A read-only handle on a record, at position 0. A missing record reads as empty.
+    /// System keys can be read.
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Self::Connector>, Error>;
+}
+
 /// Settings of the clients a [`Magoi`] makes, the same for every way in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {

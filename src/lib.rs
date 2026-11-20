@@ -3,6 +3,7 @@
 pub mod block_server;
 pub mod block_store;
 pub mod btree;
+pub mod collections;
 pub mod host;
 pub mod lookup;
 pub mod magoi;

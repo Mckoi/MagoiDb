@@ -5,8 +5,9 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-19 November 2026, after the source reorganisation (section 11), committed as
-`678373c`. Every item of the original request is done; section 12 lists what remains.
+20 November 2026, after the collections plan was built (section 12, not committed
+yet). The source reorganisation (section 11) was committed as `678373c`. Every item of
+the original request is done; section 12 lists what remains.
 Committed before it:
 throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`, the client
 API plan's steps 1 to 4 with their review's fixes (section 7) as `2fa7d76`, the append
@@ -706,6 +707,21 @@ Advised against:
 
 Written on 19 November 2026, once every item of the request was done. Nothing here is
 scheduled: each is for the user to take up or leave.
+
+### Built, not committed yet
+
+- **The collections plan** (`docs/collections-plan.md`), written and built on 20
+  November 2026: `db::collections`, a library of collection classes, each stored in
+  one record and built on the public calls of `db::magoi`, with the `Snapshot` trait
+  added to `magoi` for it. All seven build steps are done; the gate of step 1 passed
+  (the plan's section 10 example compiled as written). Its Implementation notes give
+  each step's report, where the code fills in what the plan left open, the mutations,
+  and the batch test's numbers. `docs/client/collections.md` is its guide, and
+  `.claude/rules/collections.md` describes the source. 477 tests pass (474 unit and 3
+  doc), with clippy and fmt. A second reader reviewed it the same day and found no
+  correctness bug; the test gaps and doc errors it found are fixed (the notes' "After
+  a review"). Nothing of it is committed. Its section 15 lists what it leaves for later; the batch
+  test's numbers (in the notes) bear on the first two items there.
 
 ### To do now
 

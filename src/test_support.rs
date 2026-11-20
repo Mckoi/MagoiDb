@@ -1,5 +1,5 @@
 //! Helpers shared by the tests of every module: a seeded generator, temporary
-//! directories and a simulated cluster.
+//! directories, a simulated cluster, and the client API on one.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
-use crate::magoi::{Connector, Magoi, Settings};
+use crate::magoi::{Connector, Magoi, Partition, RecordKey, Settings, TreeCaps};
 use crate::partition::{
     PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
 };
@@ -351,6 +351,61 @@ impl SimCluster {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
+
+/// Leaves of 16 bytes and branches of 4 entries, the caps the client API's tests and
+/// the collections' use: every root fits a tiny allocation, and a record of more than a
+/// few bytes spans several leaves and levels.
+pub(crate) fn client_caps() -> TreeCaps {
+    TreeCaps {
+        max_leaf_size: 16,
+        max_branch_entries: 4,
+        max_root_entries: 4,
+    }
+}
+
+pub(crate) fn rk(n: u128) -> RecordKey {
+    RecordKey::from_u128(n)
+}
+
+/// The type of the tests' partitions that take only commits built on the head.
+pub(crate) const PLAIN: &str = "plain";
+
+/// The client API's settings on a simulated network, with a write buffer of 64 bytes.
+pub(crate) fn client_settings() -> Settings {
+    Settings {
+        block_client: sim_client_config(),
+        partition_client: sim_partition_client_config(),
+        write_buffer: 64,
+        ..Settings::default()
+    }
+}
+
+/// Three block servers and three partition servers, each partition held by all of
+/// them, for the client API. `setup` runs before the partition servers start.
+pub(crate) fn client_cluster_with(name: &str, setup: impl FnOnce(&mut SimCluster)) -> SimCluster {
+    let lookup = LookupConfig {
+        partition_replication: 3,
+        ..sim_lookup_config()
+    };
+    let mut c = SimCluster::new(name, SimConfig::default(), 3, tiny_server_config(), lookup);
+    setup(&mut c);
+    c.add_partition_servers(3);
+    c
+}
+
+pub(crate) fn client_cluster(name: &str) -> SimCluster {
+    client_cluster_with(name, |_| {})
+}
+
+/// A partition of type `kind` with [`client_caps`], created and found.
+pub(crate) fn client_partition(
+    magoi: &Magoi<SimConnector>,
+    name: &str,
+    kind: &str,
+) -> Partition<SimConnector> {
+    magoi.create_partition(name, kind, client_caps()).unwrap();
+    magoi.partition(name).unwrap()
 }
 
 /// Where a [`SimConnector`]'s addresses start: above [`SimCluster::endpoint`]'s and
