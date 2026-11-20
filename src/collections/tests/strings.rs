@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use super::support::{Model, Sim, all, err, run, setup};
 use crate::collections::codec::{counter, decode_key, encode_key};
 use crate::collections::*;
-use crate::magoi::{RECORDS, RecordKey, Snapshot, Tx};
+use crate::magoi::{Edit, RecordKey, Snapshot, Store, Tx};
+use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 
 /// A short random string over a few letters of both cases and two that take more than
@@ -45,7 +46,7 @@ struct Strings {
 }
 
 impl Model for Strings {
-    fn step(&mut self, tx: &mut Tx<Sim>, rng: &mut Rng) {
+    fn step(&mut self, tx: &mut impl Edit, rng: &mut Rng) {
         let w = word(rng);
         match rng.below(12) {
             0 | 1 => {
@@ -119,7 +120,7 @@ impl Model for Strings {
         }
     }
 
-    fn check<S: Snapshot<Connector = Sim>>(&self, s: &S, rng: &mut Rng) {
+    fn check<S: Snapshot<Store = Store<Sim>>>(&self, s: &S, rng: &mut Rng) {
         let from = word(rng);
         assert_eq!(all(self.set.iter(s)), self.want_set);
         let want: Vec<_> = self
@@ -172,7 +173,7 @@ impl Model for Strings {
 
 #[test]
 fn the_string_collections_match_the_standard_ones() {
-    for (seed, kind) in [(1, PLAIN), (2, RECORDS)] {
+    for (seed, kind) in [(1, PLAIN), (2, named::KIND)] {
         let mut model = Strings {
             set: CollatedStringSet::at(rk(1), AsciiCaseInsensitive),
             want_set: Vec::new(),

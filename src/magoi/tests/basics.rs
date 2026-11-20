@@ -24,8 +24,10 @@ fn handles_and_errors_cross_threads() {
 
 #[test]
 fn an_io_error_gives_back_the_error_it_wraps() {
-    let wrapped = io::Error::from(Error::SystemKey(WRITE_SET));
-    assert!(matches!(Error::from(wrapped), Error::SystemKey(key) if key == WRITE_SET));
+    let wrapped = io::Error::from(Error::Model(Box::new(io::Error::other("a model's"))));
+    let back = Error::from(wrapped);
+    assert!(matches!(back, Error::Model(_)));
+    assert_eq!(back.to_string(), "a model's");
     let plain = io::Error::new(io::ErrorKind::UnexpectedEof, "short");
     let Error::Io(back) = Error::from(plain) else {
         panic!("an io::Error that wraps nothing stays one");
@@ -40,9 +42,9 @@ fn an_io_error_gives_back_the_error_it_wraps() {
 fn partitions_are_created_and_found() {
     let c = cluster("magoi_partitions");
     let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     assert_eq!(db.name(), "db");
-    assert_eq!(db.kind(), RECORDS);
+    assert_eq!(db.kind(), PLAIN);
     assert_eq!(db.caps(), caps());
     // The first epoch's no-op entry, on the empty tree.
     assert_eq!(
@@ -53,9 +55,9 @@ fn partitions_are_created_and_found() {
         }
     );
     // Creating it again with the same type and caps succeeds; with others it fails.
-    magoi.create_partition("db", RECORDS, caps()).unwrap();
+    magoi.create_partition("db", PLAIN, caps()).unwrap();
     assert!(matches!(
-        magoi.create_partition("db", PLAIN, caps()),
+        magoi.create_partition("db", "other", caps()),
         Err(Error::Partition(PartitionError::Exists))
     ));
     assert!(matches!(
@@ -73,7 +75,7 @@ fn the_pool_keeps_at_most_max_idle_sets_and_releases_the_rest() {
         max_idle_sets: 2,
         ..settings()
     });
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let txs: Vec<Tx<SimConnector>> = (0..4).map(|_| db.begin().unwrap()).collect();
     assert!(magoi.idle_addresses().is_empty());
     assert!(c.released().is_empty());

@@ -3,12 +3,14 @@
 use std::io;
 use std::time::Duration;
 
-use super::support::{get, put_all, rk};
+use super::support::{PLAIN, get, put_all, rk};
 use crate::block_server::BlockServerConfig;
 use crate::lookup::LookupConfig;
 use crate::magoi::*;
+use crate::model::{self, named};
 use crate::partition::PartitionServerConfig;
 use crate::test_support::TempDir;
+use crate::test_support::transact;
 
 /// Quick heartbeats and retries, and no syncing.
 fn quick() -> LocalConfig {
@@ -44,6 +46,7 @@ fn quick() -> LocalConfig {
             },
             ..Settings::default()
         },
+        registry: model::registry(),
         ..LocalConfig::default()
     }
 }
@@ -53,7 +56,7 @@ fn threads_transact_on_records_of_their_own() {
     let dir = TempDir::new("magoi_threads");
     let magoi = Magoi::local(dir.path(), quick()).unwrap();
     magoi
-        .create_partition("db", RECORDS, TreeCaps::DEFAULT)
+        .create_partition("db", named::KIND, TreeCaps::DEFAULT)
         .unwrap();
     let db = magoi.partition("db").unwrap();
     let start = db.head().unwrap();
@@ -64,7 +67,7 @@ fn threads_transact_on_records_of_their_own() {
                 for i in 0..10u128 {
                     // A record of the thread's own, and a counter it reads and writes:
                     // no two threads touch one record, so every commit merges.
-                    db.transact(|tx| {
+                    transact(&db, |tx| {
                         let count = tx.len(rk(1000 + t))?;
                         tx.insert(rk(1000 + t), count, &[i as u8])?;
                         tx.put(rk(t * 100 + i), format!("{t}-{i}").as_bytes())
@@ -97,7 +100,7 @@ fn a_restart_from_the_same_directory_recovers_the_partitions() {
     let head = {
         let magoi = Magoi::local(dir.path(), quick()).unwrap();
         magoi
-            .create_partition("db", RECORDS, TreeCaps::DEFAULT)
+            .create_partition("db", PLAIN, TreeCaps::DEFAULT)
             .unwrap();
         let db = magoi.partition("db").unwrap();
         put_all(&db, &[(1, b"before")])
@@ -169,7 +172,7 @@ fn a_start_that_fails_stops_what_it_started_and_frees_the_directory() {
     for dir in [&late, &blocked] {
         let magoi = Magoi::local(dir.path(), quick()).unwrap();
         magoi
-            .create_partition("db", RECORDS, TreeCaps::DEFAULT)
+            .create_partition("db", PLAIN, TreeCaps::DEFAULT)
             .unwrap();
         let db = magoi.partition("db").unwrap();
         put_all(&db, &[(1, b"works")]);

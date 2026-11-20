@@ -13,7 +13,6 @@ use db::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig, Clust
 use db::lookup::{LookupConfig, LookupService};
 use db::partition::{
     LocalHost, PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig,
-    Registry,
 };
 use db::service::{RunCounters, RunSettings, RunStats};
 use db::transport::{Endpoint, LocalEndpoint, LocalNetwork};
@@ -143,7 +142,7 @@ impl Cluster {
                     id,
                     NodeId::LOOKUP,
                     host.clone(),
-                    Registry::new(),
+                    db::model::registry(),
                 )
                 .map_err(|e| io(&name, e))?;
                 cluster.add(&name, id, server);

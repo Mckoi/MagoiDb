@@ -41,7 +41,9 @@ pub struct LocalConfig {
     pub lookup: LookupConfig,
     pub block_server: BlockServerConfig,
     pub partition_server: PartitionServerConfig,
-    /// The merge functions the partition servers know, by type.
+    /// The merge functions the partition servers know, by type. The default knows
+    /// none; pass [`model::registry()`](crate::model::registry) for the models of
+    /// this crate.
     pub registry: Registry<ClusterBlockStore<LocalEndpoint>>,
     /// The clients' settings.
     pub settings: Settings,
@@ -53,8 +55,8 @@ pub struct LocalConfig {
 
 impl Default for LocalConfig {
     /// Three block servers and three partition servers, each kind replicated three
-    /// ways, every service at its defaults, syncing included, the registry with
-    /// `records`, and 20 seconds to start.
+    /// ways, every service at its defaults, syncing included, an empty registry, and
+    /// 20 seconds to start.
     fn default() -> Self {
         Self {
             block_servers: 3,

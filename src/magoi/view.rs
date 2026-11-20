@@ -5,10 +5,9 @@ use std::fmt;
 use std::ops::{Bound, RangeBounds};
 
 use super::pool::Lease;
-use super::{Connector, Error, LocalConnector, Partition, Record, Store, Tx};
-use crate::btree::{BTree, RecordKey};
+use super::{BlockStore, Connector, Error, LocalConnector, Partition, Record, Store, Tx};
+use crate::btree::{self, BTree, RecordKey};
 use crate::partition::Head;
-use crate::partition::merge::is_system_key;
 
 /// A read-only tree at one committed entry. It never changes, since blocks never
 /// change and the tree never frees them, so it can be kept as long as wanted. It holds
@@ -61,13 +60,13 @@ impl<C: Connector> View<C> {
     }
 
     /// A read-only handle on a record, at position 0.
-    pub fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+    pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, Error> {
         Record::open(self.tree(), key)
     }
 
-    /// The keys of the records in `range`, in order, without system keys.
-    pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, C> {
-        Keys::new(self.tree(), range)
+    /// The keys of the records in `range`, in order.
+    pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
+        Keys::new(self.tree(), None, range)
     }
 
     fn tree(&self) -> &BTree<Store<C>> {
@@ -76,10 +75,18 @@ impl<C: Connector> View<C> {
 }
 
 impl<C: Connector> super::Snapshot for View<C> {
-    type Connector = C;
+    type Store = Store<C>;
 
-    fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, Error> {
         View::record(self, key)
+    }
+
+    fn len(&self, key: RecordKey) -> Result<u64, Error> {
+        View::len(self, key)
+    }
+
+    fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
+        View::keys(self, range)
     }
 }
 
@@ -120,25 +127,33 @@ impl<C: Connector> Partition<C> {
 
 impl<C: Connector> Tx<C> {
     /// The keys of the records in `range`, in order, this transaction's changes
-    /// included, without system keys.
-    pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, C> {
-        Keys::new(self.tree(), range)
+    /// included.
+    pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
+        Keys::new(self.tree(), None, range)
     }
 }
 
-/// The keys of the records in a range, in order. Each step is one walk of the tree,
-/// which can fail, so it yields a `Result`; after an error it ends. It ends at the
-/// first system key: those are the highest keys of all.
-pub struct Keys<'a, C: Connector = LocalConnector> {
-    tree: &'a BTree<Store<C>>,
+/// The keys of the records in a range of a [`Snapshot`](super::Snapshot), in order.
+/// Each step is one walk of the tree, which can fail, so it yields a `Result`; after
+/// an error it ends.
+pub struct Keys<'a, S: BlockStore> {
+    tree: &'a BTree<S>,
+    /// The stored version it reads, or `None` for the working tree.
+    at: Option<btree::Snapshot>,
     /// The key the next step looks above, or `None` for the lowest of all.
     after: Option<RecordKey>,
     end: Bound<RecordKey>,
     done: bool,
 }
 
-impl<'a, C: Connector> Keys<'a, C> {
-    fn new(tree: &'a BTree<Store<C>>, range: impl RangeBounds<RecordKey>) -> Self {
+impl<'a, S: BlockStore> Keys<'a, S> {
+    /// The keys in `range` of the stored version `at`, or of the working tree,
+    /// pending changes included, if `at` is `None`.
+    pub(crate) fn new(
+        tree: &'a BTree<S>,
+        at: Option<btree::Snapshot>,
+        range: impl RangeBounds<RecordKey>,
+    ) -> Self {
         let (after, done) = match range.start_bound() {
             Bound::Unbounded => (None, false),
             Bound::Included(key) => match key.as_u128().checked_sub(1) {
@@ -149,6 +164,7 @@ impl<'a, C: Connector> Keys<'a, C> {
         };
         Self {
             tree,
+            at,
             after,
             end: range.end_bound().cloned(),
             done,
@@ -156,23 +172,26 @@ impl<'a, C: Connector> Keys<'a, C> {
     }
 
     fn in_range(&self, key: RecordKey) -> bool {
-        !is_system_key(key)
-            && match self.end {
-                Bound::Unbounded => true,
-                Bound::Included(end) => key <= end,
-                Bound::Excluded(end) => key < end,
-            }
+        match self.end {
+            Bound::Unbounded => true,
+            Bound::Included(end) => key <= end,
+            Bound::Excluded(end) => key < end,
+        }
     }
 }
 
-impl<C: Connector> Iterator for Keys<'_, C> {
+impl<S: BlockStore> Iterator for Keys<'_, S> {
     type Item = Result<RecordKey, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
         }
-        match self.tree.next_key_after(self.after) {
+        let next = match self.at {
+            Some(at) => self.tree.next_key_after_at(at, self.after),
+            None => self.tree.next_key_after(self.after),
+        };
+        match next {
             Ok(Some(key)) if self.in_range(key) => {
                 self.after = Some(key);
                 Some(Ok(key))
@@ -189,11 +208,12 @@ impl<C: Connector> Iterator for Keys<'_, C> {
     }
 }
 
-impl<C: Connector> std::iter::FusedIterator for Keys<'_, C> {}
+impl<S: BlockStore> std::iter::FusedIterator for Keys<'_, S> {}
 
-impl<C: Connector> fmt::Debug for Keys<'_, C> {
+impl<S: BlockStore> fmt::Debug for Keys<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Keys")
+            .field("at", &self.at)
             .field("after", &self.after)
             .field("end", &self.end)
             .field("done", &self.done)

@@ -6,7 +6,8 @@ use super::support::{caps, rk};
 use crate::block_store::ClusterBlockStore;
 use crate::btree::BTree;
 use crate::lookup::LookupConfig;
-use crate::partition::{CommitError, PartitionClient, merge, tree_config};
+use crate::model::{self, named};
+use crate::partition::{CommitError, PartitionClient, tree_config};
 use crate::test_support::tiny_server_config;
 use crate::wire::NodeId;
 
@@ -18,7 +19,7 @@ fn on_local_threads() {
     use crate::block_store::ClientConfig;
     use crate::lookup::LookupService;
     use crate::partition::{
-        LocalHost, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
+        LocalHost, PartitionClientConfig, PartitionServer, PartitionServerConfig,
     };
     use crate::test_support::TempDir;
     use crate::transport::LocalNetwork;
@@ -69,7 +70,7 @@ fn on_local_threads() {
             id,
             NodeId::LOOKUP,
             host.clone(),
-            Registry::new(),
+            crate::model::registry(),
         )
         .unwrap();
         partitions.push(network.spawn(id, server, tick));
@@ -90,7 +91,7 @@ fn on_local_threads() {
         client_config.clone(),
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    while let Err(err) = admin.create("db", merge::RECORDS, caps()) {
+    while let Err(err) = admin.create("db", named::KIND, caps()) {
         assert!(std::time::Instant::now() < deadline, "create: {err}");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -115,8 +116,12 @@ fn on_local_threads() {
                         tree.reopen(head.root);
                         tree.write(key, 0, format!("client {n} record {k}").as_bytes())
                             .unwrap();
-                        merge::write_write_set(&mut tree, &[(key, merge::Change::Replaced)])
-                            .unwrap();
+                        named::write_metadata(
+                            &mut tree,
+                            head.index,
+                            &[(key, model::Change::Replaced)],
+                        )
+                        .unwrap();
                         let root = tree.flush().unwrap().root();
                         match partitions.commit("db", head, root) {
                             Ok(new_head) => {

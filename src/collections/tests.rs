@@ -5,6 +5,7 @@
 mod codec;
 mod delimited;
 mod fixed;
+mod merge;
 mod queue;
 mod shapes;
 mod sorted;

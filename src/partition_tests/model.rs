@@ -1,4 +1,4 @@
-//! The model test with faults: several clients commit to one `records` partition,
+//! The model test with faults: several clients commit to one `named` partition,
 //! some on hosted threads so that their transactions truly interleave, while the
 //! network drops, delays, duplicates and reorders frames, and partition servers,
 //! block servers and the lookup service stop and restart. A client resumes a commit
@@ -19,9 +19,9 @@ use std::time::Duration;
 use super::support::{cluster_setup, create, locate, rk};
 use crate::block_store::{BlockKey, BlockStoreError, ClusterBlockStore};
 use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
+use crate::model::{self, named};
 use crate::partition::{
-    CommitError, CommitRejection, Head, PartitionClient, PartitionError, merge, read_log,
-    tree_config,
+    CommitError, CommitRejection, Head, PartitionClient, PartitionError, read_log, tree_config,
 };
 use crate::test_support::{
     Rng, SimCluster, partition_server_id, sim_client_config, sim_partition_client_config,
@@ -167,7 +167,7 @@ impl Client {
                 Some(bytes) => {
                     let result = self.tree.append(rk(key), &bytes);
                     let edit = Edit::Append { bytes, from: len };
-                    (edit, merge::Change::Appended { from: len }, result)
+                    (edit, model::Change::Appended { from: len }, result)
                 }
                 None => {
                     let bytes = if self.rng.one_in(8) {
@@ -177,7 +177,7 @@ impl Client {
                         self.rng.bytes(n)
                     };
                     let result = self.tree.replace(rk(key), 0, len, &bytes);
-                    (Edit::Set(bytes), merge::Change::Replaced, result)
+                    (Edit::Set(bytes), model::Change::Replaced, result)
                 }
             };
             changes.insert(key, edit);
@@ -188,7 +188,7 @@ impl Client {
             }
         }
         let flushed = applied
-            && merge::write_write_set(&mut self.tree, &declared).is_ok()
+            && named::write_metadata(&mut self.tree, head.index, &declared).is_ok()
             && self.tree.flush().is_ok();
         if !flushed {
             self.tree.discard();
@@ -358,11 +358,11 @@ fn check(
         let ctx = format!("entry {}: {context}", entry.index);
         let declared = &changes[&entry.commit_id];
         let base = &versions[bases[&entry.commit_id] as usize];
-        let expected: Vec<(RecordKey, merge::Change)> = declared
+        let expected: Vec<(RecordKey, model::Change)> = declared
             .iter()
             .map(|(&key, edit)| {
                 let change = match edit {
-                    Edit::Set(_) => merge::Change::Replaced,
+                    Edit::Set(_) => model::Change::Replaced,
                     Edit::Append { from, .. } => {
                         let record = model.get(&key).map_or(&[][..], Vec::as_slice);
                         let kept = base.get(&key).map_or(&[][..], Vec::as_slice);
@@ -373,7 +373,7 @@ fn check(
                         );
                         let now = record.len() as u64;
                         landed_later += u64::from(now != *from);
-                        merge::Change::Appended { from: now }
+                        model::Change::Appended { from: now }
                     }
                 };
                 (rk(key), change)
@@ -383,9 +383,9 @@ fn check(
         versions.push(model.clone());
         assert_eq!(contents(&reader.tree, entry.root), model, "{ctx}");
         let at = Snapshot::at(entry.root.map(BlockKey::from_u128));
-        let len = reader.tree.record_len_at(at, merge::WRITE_SET).unwrap();
-        let bytes = reader.tree.read_at(at, merge::WRITE_SET, 0, len).unwrap();
-        assert_eq!(bytes, merge::encode_write_set(&expected), "{ctx}");
+        let len = reader.tree.record_len_at(at, named::WRITE_SET).unwrap();
+        let bytes = reader.tree.read_at(at, named::WRITE_SET, 0, len).unwrap();
+        assert_eq!(bytes, model::encode_write_set(&expected), "{ctx}");
     }
     history.lock().unwrap().counts[6] += landed_later;
     assert_eq!(
@@ -460,7 +460,7 @@ fn the_model_with_faults() {
         );
         c.start_server(3);
         c.network.run_for(Duration::from_secs(1));
-        create(&mut c, "db", merge::RECORDS);
+        create(&mut c, "db", named::KIND);
 
         let history = Arc::new(Mutex::new(History::default()));
         let hosted: Vec<NodeId> = (0..2)

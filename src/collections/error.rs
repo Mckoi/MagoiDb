@@ -7,9 +7,9 @@ use crate::magoi::{self, RecordKey};
 
 /// Why a call of a collection failed.
 ///
-/// A rejection or a commit in doubt comes back from `Partition::transact` as
-/// [`Error::Magoi`], since `transact` needs only `From<magoi::Error>` of its closure's
-/// error.
+/// A rejection or a commit in doubt comes back from a commit, or a commit loop of the
+/// caller's own, as [`Error::Magoi`], since a loop needs only `From<magoi::Error>` of
+/// its closure's error.
 #[derive(Debug)]
 pub enum Error {
     /// Anything the client API reported.

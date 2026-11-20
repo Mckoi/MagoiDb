@@ -9,7 +9,8 @@ use std::time::Duration;
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
-use crate::magoi::{Connector, Magoi, Partition, RecordKey, Settings, TreeCaps};
+use crate::magoi::{self, Connector, Head, Magoi, Partition, RecordKey, Settings, TreeCaps};
+use crate::model::{Backoff, named, worth_another_attempt};
 use crate::partition::{
     PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
 };
@@ -214,7 +215,7 @@ impl SimCluster {
             server_config,
             lookup_config,
             partition_config: sim_partition_config(),
-            registry: Registry::new(),
+            registry: crate::model::registry(),
             next_node: 1000,
             connector_addresses: Arc::new(AtomicU64::new(FIRST_CONNECTOR_ADDRESS)),
             released: Arc::new(Mutex::new(Vec::new())),
@@ -366,6 +367,48 @@ pub(crate) fn client_caps() -> TreeCaps {
 
 pub(crate) fn rk(n: u128) -> RecordKey {
     RecordKey::from_u128(n)
+}
+
+/// The commit loop the tests use, made of the model library's parts as
+/// `docs/data-model-plan.md` section 11 says a model writes one, with `transact`'s old
+/// rules: runs `f` on a new `named` transaction and commits it; a rejection worth
+/// another attempt runs `f` again on the new head after `backoff`'s wait, up to its
+/// `max_attempts`; a commit in doubt is resumed once, and if the resume answers a
+/// rejection, it was not added and is handled as any other, while one still in doubt
+/// is returned. `f` never runs again while a commit's outcome is unknown, and an error
+/// from `f` is returned as it is.
+pub(crate) fn transact_with<C: Connector, T, E: From<magoi::Error>>(
+    db: &Partition<C>,
+    backoff: &Backoff,
+    mut f: impl FnMut(&mut named::Tx<C>) -> Result<T, E>,
+) -> Result<(T, Head), E> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut tx = named::begin(db)?;
+        let value = f(&mut tx)?;
+        let result = match tx.commit() {
+            Err(magoi::Error::InDoubt(pending)) => db.resume(pending),
+            other => other,
+        };
+        match result {
+            Ok(head) => return Ok((value, head)),
+            Err(magoi::Error::Rejected { reason, .. })
+                if backoff.another_after(attempt) && worth_another_attempt(&reason) =>
+            {
+                backoff.wait(db, attempt);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// [`transact_with`] with the default backoff.
+pub(crate) fn transact<C: Connector, T, E: From<magoi::Error>>(
+    db: &Partition<C>,
+    f: impl FnMut(&mut named::Tx<C>) -> Result<T, E>,
+) -> Result<(T, Head), E> {
+    transact_with(db, &Backoff::default(), f)
 }
 
 /// The type of the tests' partitions that take only commits built on the head.
@@ -614,8 +657,8 @@ pub(crate) mod switches {
         on("DB_SKIP_SYNC_AT_OPEN", &CELL)
     }
 
-    /// `DB_BREAK_APPEND_HEAD_CHECK`: the `records` merge grafts an append without
-    /// checking that the head kept the base's first bytes.
+    /// `DB_BREAK_APPEND_HEAD_CHECK`: the record-level merge (`model::Merge::check_one`)
+    /// grafts an append without checking that the head kept the base's first bytes.
     pub(crate) fn break_append_head_check() -> bool {
         static CELL: OnceLock<bool> = OnceLock::new();
         on("DB_BREAK_APPEND_HEAD_CHECK", &CELL)

@@ -7,7 +7,8 @@ use std::ops::Bound;
 use super::support::{Model, Sim, all, probes, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{RECORDS, Snapshot, Tx};
+use crate::magoi::{Edit, Snapshot, Store, Tx};
+use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 
 struct Sorted {
@@ -43,7 +44,7 @@ fn within(key: u32, (start, end): (Bound<u32>, Bound<u32>)) -> bool {
 }
 
 impl Model for Sorted {
-    fn step(&mut self, tx: &mut Tx<Sim>, rng: &mut Rng) {
+    fn step(&mut self, tx: &mut impl Edit, rng: &mut Rng) {
         match rng.below(11) {
             0 | 1 => {
                 let v = rng.below(30) as u16;
@@ -103,7 +104,7 @@ impl Model for Sorted {
         }
     }
 
-    fn check<S: Snapshot<Connector = Sim>>(&self, s: &S, rng: &mut Rng) {
+    fn check<S: Snapshot<Store = Store<Sim>>>(&self, s: &S, rng: &mut Rng) {
         assert_eq!(all(self.list.iter(s)), self.want_list);
         assert_eq!(self.list.len(s).unwrap(), self.want_list.len() as u64);
         assert_eq!(self.list.is_empty(s).unwrap(), self.want_list.is_empty());
@@ -139,7 +140,7 @@ impl Model for Sorted {
 
 #[test]
 fn the_sorted_wrappers_match_the_standard_collections() {
-    for (seed, kind) in [(1, PLAIN), (2, RECORDS)] {
+    for (seed, kind) in [(1, PLAIN), (2, named::KIND)] {
         let mut model = Sorted {
             list: SortedList::at(rk(1)),
             want_list: Vec::new(),
@@ -195,10 +196,10 @@ fn each_call_reads_no_more_than_its_search() {
         assert_eq!((read.opens, read.edits), (1, 0));
         fits(read, 16, n);
 
-        let old = map.insert(&mut tx, &key, &7).unwrap();
+        map.insert(&mut tx, &key, &7).unwrap();
         let read = counter::take();
-        // A key that is there is overwritten through a handle: one more walk.
-        assert_eq!(read.opens, 1 + u64::from(old.is_some()));
+        // A key that is there has its value overwritten: one edit, as an insert is.
+        assert_eq!(read.opens, 1);
         assert_eq!(read.edits, 1);
         fits(read, 16, n);
         assert_eq!(map.remove(&mut tx, &key).unwrap(), Some(7));

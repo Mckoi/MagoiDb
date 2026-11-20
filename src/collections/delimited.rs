@@ -8,7 +8,7 @@ use std::iter::FusedIterator;
 use super::Error;
 use super::codec::{Reader, edit};
 use super::fixed_list::PIECE;
-use crate::magoi::{Connector, LocalConnector, RecordKey, Snapshot, Tx};
+use crate::magoi::{BlockStore, Edit, RecordKey, Snapshot};
 
 /// The entry limit a `DelimitedList` has unless it is given another.
 pub const DEFAULT_MAX_ENTRY_LEN: usize = 1024;
@@ -27,7 +27,8 @@ const NO_FINAL_END: &str = "a delimited record that does not end in 0xFF";
 /// no access by position: a place is a byte offset, the start of an entry.
 ///
 /// A descriptor, as a [`FixedList`](super::FixedList) is: it holds the record's key and
-/// the entry limit, and every call takes the transaction or view it works on. An
+/// the entry limit, and every call takes what it works on, a [`Snapshot`] to read and
+/// an [`Edit`] to edit. An
 /// offset is good until the next edit of the list.
 ///
 /// The limit, [`max_entry_len`](Self::max_entry_len), is checked when an entry is put
@@ -145,7 +146,7 @@ impl DelimitedList {
         &self,
         s: &'s S,
         offset: u64,
-    ) -> Result<Entries<'s, S::Connector>, Error> {
+    ) -> Result<Entries<'s, S::Store>, Error> {
         let mut reader = Reader::open(s, self.key)?;
         check_start(&mut reader, offset)?;
         Ok(Entries::new(reader, offset))
@@ -154,12 +155,7 @@ impl DelimitedList {
     /// Inserts `entry` at `offset`, an entry's start or the record's length: one insert
     /// of the entry and its `0xFF`. [`Error::EntryTooLong`] over the limit, and
     /// [`Error::ReservedByte`] if it holds `0xFF`.
-    pub fn insert_at<C: Connector>(
-        &self,
-        tx: &mut Tx<C>,
-        offset: u64,
-        entry: &[u8],
-    ) -> Result<(), Error> {
+    pub fn insert_at(&self, tx: &mut impl Edit, offset: u64, entry: &[u8]) -> Result<(), Error> {
         self.check_entry(entry)?;
         check_start(&mut Reader::open(&*tx, self.key)?, offset)?;
         self.insert_entry(tx, offset, entry)
@@ -167,7 +163,7 @@ impl DelimitedList {
 
     /// Removes the entry that starts at `offset`, and returns it: one read of the entry
     /// and one delete. The record is gone once its last entry is removed.
-    pub fn remove_at<C: Connector>(&self, tx: &mut Tx<C>, offset: u64) -> Result<Vec<u8>, Error> {
+    pub fn remove_at(&self, tx: &mut impl Edit, offset: u64) -> Result<Vec<u8>, Error> {
         let entry = self.entry_at(&*tx, offset)?;
         self.delete_entry(tx, offset, entry.len())?;
         Ok(entry)
@@ -176,9 +172,9 @@ impl DelimitedList {
     /// Replaces the entry that starts at `offset` with `entry`, and returns the old one:
     /// a delete and an insert. The new entry must belong at the same place: nothing
     /// checks it.
-    pub fn replace_at<C: Connector>(
+    pub fn replace_at(
         &self,
-        tx: &mut Tx<C>,
+        tx: &mut impl Edit,
         offset: u64,
         entry: &[u8],
     ) -> Result<Vec<u8>, Error> {
@@ -195,7 +191,7 @@ impl DelimitedList {
         &self,
         s: &'s S,
         cmp: impl FnMut(&[u8]) -> Result<Ordering, Error>,
-    ) -> Result<Entries<'s, S::Connector>, Error> {
+    ) -> Result<Entries<'s, S::Store>, Error> {
         let mut reader = Reader::open(s, self.key)?;
         let offset = search_in(&mut reader, cmp)?.offset();
         Ok(Entries::new(reader, offset))
@@ -226,9 +222,9 @@ impl DelimitedList {
     }
 
     /// Inserts `entry` and its `0xFF` at `offset`. The caller has checked both.
-    pub(super) fn insert_entry<C: Connector>(
+    pub(super) fn insert_entry(
         &self,
-        tx: &mut Tx<C>,
+        tx: &mut impl Edit,
         offset: u64,
         entry: &[u8],
     ) -> Result<(), Error> {
@@ -239,9 +235,9 @@ impl DelimitedList {
     }
 
     /// Deletes the entry of `len` bytes, and its `0xFF`, that starts at `offset`.
-    pub(super) fn delete_entry<C: Connector>(
+    pub(super) fn delete_entry(
         &self,
-        tx: &mut Tx<C>,
+        tx: &mut impl Edit,
         offset: u64,
         len: usize,
     ) -> Result<(), Error> {
@@ -250,8 +246,8 @@ impl DelimitedList {
 }
 
 /// A lower bound over the whole record, as [`DelimitedList::search_by`] says.
-pub(super) fn search_in<C: Connector>(
-    reader: &mut Reader<'_, C>,
+pub(super) fn search_in<B: BlockStore>(
+    reader: &mut Reader<'_, B>,
     cmp: impl FnMut(&[u8]) -> Result<Ordering, Error>,
 ) -> Result<EntrySearch, Error> {
     Ok(match bound(reader, cmp, false)? {
@@ -272,8 +268,8 @@ pub(super) type Landing = (u64, Option<(Ordering, Vec<u8>)>);
 /// `hi` is always `0xFF`, and the forward scan from `mid` finds one before `hi`. The
 /// entry compared holds `mid` and leaves the range whichever way the comparison goes,
 /// so each turn at least halves it.
-pub(super) fn bound<C: Connector>(
-    reader: &mut Reader<'_, C>,
+pub(super) fn bound<B: BlockStore>(
+    reader: &mut Reader<'_, B>,
     mut cmp: impl FnMut(&[u8]) -> Result<Ordering, Error>,
     upper: bool,
 ) -> Result<Landing, Error> {
@@ -303,8 +299,8 @@ pub(super) fn bound<C: Connector>(
 /// `b` of its `0xFF`, and its bytes. It scans back from `mid` to the last `0xFF` before
 /// it, or to `lo`, and forward from `mid` to the first `0xFF` at or after it, in pieces of
 /// 256 bytes; a `0xFF` at `mid` itself ends the entry.
-fn entry_around<C: Connector>(
-    reader: &mut Reader<'_, C>,
+fn entry_around<B: BlockStore>(
+    reader: &mut Reader<'_, B>,
     lo: u64,
     mid: u64,
     hi: u64,
@@ -343,7 +339,7 @@ fn entry_around<C: Connector>(
 }
 
 /// Fails unless the record is empty or ends in `0xFF`: one read of its last byte.
-fn check_end<C: Connector>(reader: &mut Reader<'_, C>) -> Result<(), Error> {
+fn check_end<B: BlockStore>(reader: &mut Reader<'_, B>) -> Result<(), Error> {
     let len = reader.len();
     if len > 0 && reader.read_vec(len - 1, 1)?[0] != END {
         return Err(Error::malformed(reader.key(), NO_FINAL_END));
@@ -353,7 +349,7 @@ fn check_end<C: Connector>(reader: &mut Reader<'_, C>) -> Result<(), Error> {
 
 /// Fails unless `offset` is an entry's start or the record's end: 0, or the byte before
 /// it is `0xFF` (one read).
-fn check_start<C: Connector>(reader: &mut Reader<'_, C>, offset: u64) -> Result<(), Error> {
+fn check_start<B: BlockStore>(reader: &mut Reader<'_, B>, offset: u64) -> Result<(), Error> {
     let len = reader.len();
     if offset > len {
         return Err(Error::NotAnEntry { offset });
@@ -369,7 +365,7 @@ fn check_start<C: Connector>(reader: &mut Reader<'_, C>, offset: u64) -> Result<
 }
 
 /// The entry that starts at `offset`, read forward in pieces of 256 bytes.
-fn read_entry<C: Connector>(reader: &mut Reader<'_, C>, offset: u64) -> Result<Vec<u8>, Error> {
+fn read_entry<B: BlockStore>(reader: &mut Reader<'_, B>, offset: u64) -> Result<Vec<u8>, Error> {
     let len = reader.len();
     let mut entry = Vec::new();
     let mut at = offset;
@@ -390,8 +386,8 @@ fn read_entry<C: Connector>(reader: &mut Reader<'_, C>, offset: u64) -> Result<V
 /// forward in pieces of up to 4,096 bytes. Each item is a `Result`; after an error it
 /// ends. A record that does not end in `0xFF` gives [`Error::Malformed`] where the last
 /// entry should end.
-pub struct Entries<'a, C: Connector = LocalConnector> {
-    reader: Reader<'a, C>,
+pub struct Entries<'a, B: BlockStore> {
+    reader: Reader<'a, B>,
     /// The offset of the next entry.
     next: u64,
     /// Bytes read ahead, and where the next entry starts in them.
@@ -400,8 +396,8 @@ pub struct Entries<'a, C: Connector = LocalConnector> {
     failed: bool,
 }
 
-impl<'a, C: Connector> Entries<'a, C> {
-    fn new(reader: Reader<'a, C>, offset: u64) -> Self {
+impl<'a, B: BlockStore> Entries<'a, B> {
+    fn new(reader: Reader<'a, B>, offset: u64) -> Self {
         Self {
             reader,
             next: offset,
@@ -442,7 +438,7 @@ impl<'a, C: Connector> Entries<'a, C> {
     }
 }
 
-impl<C: Connector> Iterator for Entries<'_, C> {
+impl<B: BlockStore> Iterator for Entries<'_, B> {
     type Item = Result<(u64, Vec<u8>), Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -457,9 +453,9 @@ impl<C: Connector> Iterator for Entries<'_, C> {
     }
 }
 
-impl<C: Connector> FusedIterator for Entries<'_, C> {}
+impl<B: BlockStore> FusedIterator for Entries<'_, B> {}
 
-impl<C: Connector> fmt::Debug for Entries<'_, C> {
+impl<B: BlockStore> fmt::Debug for Entries<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Entries")
             .field("key", &self.reader.key())

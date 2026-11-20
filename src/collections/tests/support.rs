@@ -2,7 +2,8 @@
 //! and the bound the searches' costs are checked against.
 
 use crate::collections::Error;
-use crate::magoi::{Magoi, Partition, Snapshot, Tx};
+use crate::magoi::{Edit, Magoi, Partition, Snapshot, Store};
+use crate::model::named;
 use crate::test_support::{
     Rng, SimCluster, SimConnector, client_cluster, client_partition, client_settings,
 };
@@ -43,11 +44,13 @@ impl PartialEq for Error {
 
 /// A model test: random calls on collections and on standard collections beside them.
 pub(super) trait Model {
-    /// One random call, on the collections in `tx` and on the models.
-    fn step(&mut self, tx: &mut Tx<Sim>, rng: &mut Rng);
+    /// One random call, on the collections in `tx` and on the models. `tx` is the
+    /// reference model's handle in a `named` partition, and a bare transaction in a
+    /// `PLAIN` one.
+    fn step(&mut self, tx: &mut impl Edit, rng: &mut Rng);
 
     /// Checks the collections against the models, whole.
-    fn check<S: Snapshot<Connector = Sim>>(&self, s: &S, rng: &mut Rng);
+    fn check<S: Snapshot<Store = Store<Sim>>>(&self, s: &S, rng: &mut Rng);
 }
 
 /// Runs `txs` transactions of `steps` random calls each, checking after every call, and
@@ -64,12 +67,27 @@ pub(super) fn run<M: Model>(
     let (_c, _magoi, db) = setup(name, kind);
     let mut rng = Rng::new(seed);
     for _ in 0..txs {
-        let mut tx = db.begin().unwrap();
-        for _ in 0..steps {
-            model.step(&mut tx, &mut rng);
-            model.check(&tx, &mut rng);
-        }
-        let head = tx.commit().unwrap();
+        let head = if kind == named::KIND {
+            let mut tx = named::begin(&db).unwrap();
+            steps_on(&mut tx, model, steps, &mut rng);
+            tx.commit().unwrap()
+        } else {
+            let mut tx = db.begin().unwrap();
+            steps_on(&mut tx, model, steps, &mut rng);
+            tx.commit().unwrap()
+        };
         model.check(&db.view_at(head.index).unwrap(), &mut rng);
+    }
+}
+
+fn steps_on<E: Edit<Store = Store<Sim>>, M: Model>(
+    tx: &mut E,
+    model: &mut M,
+    steps: usize,
+    rng: &mut Rng,
+) {
+    for _ in 0..steps {
+        model.step(tx, rng);
+        model.check(&*tx, rng);
     }
 }

@@ -7,7 +7,8 @@ use std::cmp::Ordering;
 use super::support::{Model, Sim, err, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{RECORDS, Snapshot, Tx};
+use crate::magoi::{Edit, Snapshot, Store};
+use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 
 /// The entries are ordered by their first byte alone, the empty entry first, and equal
@@ -123,7 +124,7 @@ struct Delimited {
 }
 
 impl Model for Delimited {
-    fn step(&mut self, tx: &mut Tx<Sim>, rng: &mut Rng) {
+    fn step(&mut self, tx: &mut impl Edit, rng: &mut Rng) {
         let n = self.want.len();
         match rng.below(6) {
             0 | 1 => {
@@ -188,7 +189,7 @@ impl Model for Delimited {
         }
     }
 
-    fn check<S: Snapshot<Connector = Sim>>(&self, s: &S, _: &mut Rng) {
+    fn check<S: Snapshot<Store = Store<Sim>>>(&self, s: &S, _: &mut Rng) {
         let entries: Vec<Vec<u8>> = self
             .list
             .iter_from(s, 0)
@@ -202,7 +203,7 @@ impl Model for Delimited {
 
 #[test]
 fn a_delimited_list_matches_a_sorted_vec() {
-    for (seed, kind) in [(1, PLAIN), (2, RECORDS)] {
+    for (seed, kind) in [(1, PLAIN), (2, named::KIND)] {
         let mut model = Delimited {
             list: DelimitedList::at(rk(1)),
             want: Vec::new(),

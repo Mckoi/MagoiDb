@@ -7,7 +7,7 @@ use std::ops::Bound;
 use super::support::{Sim, all, err, probes, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{Snapshot, Tx};
+use crate::magoi::{Edit, Snapshot, Tx};
 use crate::test_support::{PLAIN, Rng, rk};
 
 /// Checks both lists against their models, whole and in a random range.
@@ -35,7 +35,7 @@ fn check(
 
 /// One random call on the lists and their models.
 fn step(
-    tx: &mut Tx<Sim>,
+    tx: &mut impl Edit,
     rng: &mut Rng,
     list: FixedList<u32>,
     want: &mut Vec<u32>,
@@ -316,9 +316,9 @@ fn edits_by_index_read_one_slot_at_most() {
         );
     };
     counter::take();
-    // A length, then a handle to overwrite through: two walks.
+    // A length, then an overwrite: one walk and one edit.
     list.set(&mut tx, 1000, &7).unwrap();
-    counts(2, 0, 1);
+    counts(1, 0, 1);
     assert_eq!(list.remove_at(&mut tx, 1000).unwrap(), 7);
     counts(1, 8, 1);
     list.insert_at(&mut tx, 5, &9).unwrap();

@@ -6,7 +6,8 @@ use super::support::{
     Session, cluster, cluster_setup, create, locate, raw_commit, replies_within, tell,
 };
 use crate::block_store::BlockKey;
-use crate::partition::{CommitError, CommitRejection, Head, merge};
+use crate::model::named;
+use crate::partition::{CommitError, CommitRejection, Head};
 use crate::test_support::ask;
 use crate::transport::sim::SimConfig;
 use crate::wire::Message;
@@ -94,7 +95,7 @@ fn unknown_bases_and_a_full_queue() {
 #[test]
 fn bases_too_old_by_time_and_not_by_count() {
     let mut c = cluster("base_too_old", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut a = Session::new(&mut c, "db");
     let mut b = Session::new(&mut c, "db");
     let first = a.head;
@@ -133,7 +134,7 @@ fn bases_too_old_by_time_and_not_by_count() {
 #[test]
 fn a_base_from_before_a_change_of_primary_lives_until_max_base_age_after_it() {
     let mut c = cluster("base_age_failover", 3);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let probe = c.endpoint();
     let mut a = Session::new(&mut c, "db");
     let mut b = Session::new(&mut c, "db");

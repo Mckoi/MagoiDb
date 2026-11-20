@@ -8,9 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::support::caps;
 use crate::lookup::{LookupConfig, LookupService};
-use crate::partition::{
-    CommitRejection, PartitionServer, PartitionServerConfig, Registry, WorkerHost,
-};
+use crate::partition::{CommitRejection, PartitionServer, PartitionServerConfig, WorkerHost};
 use crate::service::{Envelope, Outbox, Outgoing, Service};
 use crate::test_support::{TempDir, partition_server_id, sim_lookup_config, sim_partition_config};
 use crate::transport::LocalEndpoint;
@@ -125,7 +123,7 @@ impl Net {
             p(i),
             NodeId::LOOKUP,
             self.host.clone(),
-            Registry::new(),
+            crate::model::registry(),
         )
         .unwrap();
         self.servers[i] = Some(server);
@@ -1106,7 +1104,7 @@ fn a_damaged_log_stops_the_server_from_starting() {
             p(2),
             NodeId::LOOKUP,
             net.host.clone(),
-            Registry::new(),
+            crate::model::registry(),
         );
         let err = opened
             .err()

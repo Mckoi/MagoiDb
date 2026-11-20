@@ -3,26 +3,32 @@
 //! (`docs/client-api-plan.md`).
 //!
 //! ```no_run
-//! use db::magoi::{Error, LocalConfig, Magoi, RECORDS, RecordKey, TreeCaps};
+//! use db::magoi::{Error, LocalConfig, Magoi, RecordKey, TreeCaps};
+//! use db::model::{self, named};
 //!
-//! let magoi = Magoi::local("data", LocalConfig::default())?;
-//! magoi.create_partition("db1", RECORDS, TreeCaps::DEFAULT)?;
+//! let config = LocalConfig {
+//!     registry: model::registry(),
+//!     ..LocalConfig::default()
+//! };
+//! let magoi = Magoi::local("data", config)?;
+//! magoi.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
 //! let db1 = magoi.partition("db1")?;
 //! let key = RecordKey::from_u128(7);
 //!
-//! // One transaction, run again from the new head if it is rejected.
-//! let ((), head) = db1.transact(|tx| {
-//!     tx.put(key, b"hello")?;
-//!     Ok::<_, Error>(())
-//! })?;
-//!
-//! // The same by hand.
-//! let mut tx = db1.begin()?;
-//! assert_eq!(tx.get(key)?, b"hello");
-//! tx.remove(key)?;
+//! // Applications go through a data model's handle, here the reference model's.
+//! let mut tx = named::begin(&db1)?;
+//! tx.put(key, b"hello")?;
 //! tx.commit()?;
+//!
+//! let view = named::view(&db1)?;
+//! assert_eq!(view.get(key)?, b"hello");
 //! # Ok::<_, Error>(())
 //! ```
+//!
+//! This layer is the tree transaction: a tree opened at a partition's head, edited in
+//! memory and committed as one entry. It knows nothing of a partition's type or of how
+//! keys are laid out, and runs nothing again: a data model ([`model`](crate::model))
+//! gives the application its API and the type its merge function.
 //!
 //! Every call blocks. No lock is held across a blocking call: each transaction takes
 //! a whole set of clients from a pool, and gives it back when it ends.
@@ -38,24 +44,23 @@ mod view;
 mod tests;
 
 use std::fmt;
+use std::ops::RangeBounds;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-pub use crate::block_store::ClientConfig;
+pub use crate::block_store::{BlockStore, ClientConfig};
 pub use crate::btree::{BTreeError, RecordKey};
 pub use crate::partition::{
-    CommitRejection, Head, PartitionClientConfig, PartitionError, PendingCommit, RECORDS, Registry,
-    SYSTEM_KEYS, TreeCaps, WRITE_SET,
+    CommitRejection, Head, PartitionClientConfig, PartitionError, PendingCommit, Registry, TreeCaps,
 };
 pub use error::Error;
 pub use local::{LocalConfig, LocalConnector};
 pub use record::{Appender, Record, RecordMut};
-pub use tx::Tx;
+pub use tx::{EditKind, Tx};
 pub use view::{Keys, View};
 
 use crate::block_store::ClusterBlockStore;
 use crate::btree::BTreeConfig;
-use crate::partition::merge::is_system_key;
 use crate::partition::{PartitionInfo, tree_config};
 use crate::transport::Endpoint;
 use crate::wire::NodeId;
@@ -79,17 +84,55 @@ pub trait Connector: Send + Sync + 'static {
 }
 
 /// What records can be read from: a transaction, whose reads include its own edits so
-/// far, or a view. Code that only reads takes `&impl Snapshot`, so that it works on
-/// both.
+/// far, a view, or a version of a tree in a merge function. Code that only reads takes
+/// `&impl Snapshot`, so that it works on all of them.
 ///
-/// Implemented by [`Tx`] and [`View`].
+/// Implemented by [`Tx`] and [`View`], and by the model library's
+/// [`At`](crate::model::At) and [`Merge`](crate::model::Merge).
 pub trait Snapshot {
-    /// The connector of the system the snapshot belongs to.
-    type Connector: Connector;
+    /// The block store the snapshot's tree reads from.
+    type Store: BlockStore;
 
     /// A read-only handle on a record, at position 0. A missing record reads as empty.
     /// System keys can be read.
-    fn record(&self, key: RecordKey) -> Result<Record<'_, Self::Connector>, Error>;
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Self::Store>, Error>;
+
+    /// The record's length. 0 for a missing record.
+    fn len(&self, key: RecordKey) -> Result<u64, Error> {
+        Ok(self.record(key)?.len())
+    }
+
+    /// The keys of the records in `range`, in order. A model's handle may leave out
+    /// keys it reserves, by ending the range early.
+    fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Self::Store>;
+}
+
+/// What records can be edited through: a transaction, or the tree a merge function
+/// builds. Code that edits takes `&mut impl Edit`, so that the same code runs on the
+/// client and in the merge. Every call is one edit of the tree.
+///
+/// Implemented by [`Tx`] and by the model library's [`Merge`](crate::model::Merge).
+pub trait Edit: Snapshot {
+    /// Replaces the whole record with `bytes`. Empty `bytes` removes it.
+    fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Inserts `bytes` at `offset`, from 0 to the record's length.
+    fn insert(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Removes `n` bytes from `offset`. They must be within the record.
+    fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), Error>;
+
+    /// Replaces the `bytes.len()` bytes from `offset` with `bytes`. They must all be
+    /// within the record: unlike a write through a [`RecordMut`], it never extends it.
+    fn overwrite(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Adds `bytes` at the record's end, creating it if it is missing, as an explicit
+    /// append.
+    fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error>;
+
+    /// Writes the record again as full leaves, with the same bytes, and returns whether
+    /// it changed anything.
+    fn compact(&mut self, key: RecordKey) -> Result<bool, Error>;
 }
 
 /// Settings of the clients a [`Magoi`] makes, the same for every way in.
@@ -105,18 +148,10 @@ pub struct Settings {
     pub write_buffer: usize,
     /// The most idle client sets the pool keeps.
     pub max_idle_sets: usize,
-    /// How many times [`Partition::transact`] runs its closure at most.
-    pub max_attempts: u32,
-    /// The bound of the first wait between two attempts of `transact`. It doubles
-    /// with each attempt.
-    pub retry_backoff: Duration,
-    /// The most the bound of a wait between attempts grows to.
-    pub max_backoff: Duration,
 }
 
 impl Default for Settings {
-    /// The default clients, a 64 MiB tree, a 64 KiB write buffer, 8 idle sets, and 10
-    /// attempts with waits bounded from 2 ms to 250 ms.
+    /// The default clients, a 64 MiB tree, a 64 KiB write buffer and 8 idle sets.
     fn default() -> Self {
         Self {
             block_client: ClientConfig::default(),
@@ -124,9 +159,6 @@ impl Default for Settings {
             tree_memory_budget: 64 << 20,
             write_buffer: 64 << 10,
             max_idle_sets: 8,
-            max_attempts: 10,
-            retry_backoff: Duration::from_millis(2),
-            max_backoff: Duration::from_millis(250),
         }
     }
 }
@@ -159,7 +191,7 @@ struct Inner<C: Connector> {
     connector: C,
     settings: Settings,
     pool: Mutex<Vec<ClientSet<C::Endpoint>>>,
-    /// The waits `transact` made, with the bound of each.
+    /// The waits `Partition::pause_up_to` made, with the bound of each.
     #[cfg(test)]
     waits: Mutex<Vec<(Duration, Duration)>>,
     /// What runs the system, if this handle started it. Dropped last, after the idle
@@ -262,7 +294,7 @@ impl<C: Connector> Magoi<C> {
             .collect()
     }
 
-    /// The waits `transact` has made so far, each with its bound.
+    /// The waits `Partition::pause_up_to` has made so far, each with its bound.
     #[cfg(test)]
     pub(crate) fn waits(&self) -> Vec<(Duration, Duration)> {
         lock(&self.inner.waits).clone()
@@ -322,44 +354,6 @@ impl<C: Connector> Partition<C> {
         Tx::begin(self.clone(), self.magoi.lease())
     }
 
-    /// Runs `f` on a new transaction and commits it, and returns `f`'s value and the
-    /// new head.
-    ///
-    /// A commit rejected as [`Stale`](CommitRejection::Stale),
-    /// [`Conflict`](CommitRejection::Conflict) or
-    /// [`BaseTooOld`](CommitRejection::BaseTooOld) runs `f` again on the new head,
-    /// after a random wait, up to `max_attempts` times in all. A commit that ends in
-    /// doubt is resumed once: if it is then rejected, it was not added, and is handled
-    /// as any other rejection; if it is still in doubt, `transact` returns
-    /// [`Error::InDoubt`]. `f` never runs again while a commit's outcome is unknown.
-    /// An error from `f` is returned as it is, and its transaction is dropped.
-    pub fn transact<T, E: From<Error>>(
-        &self,
-        mut f: impl FnMut(&mut Tx<C>) -> Result<T, E>,
-    ) -> Result<(T, Head), E> {
-        let max_attempts = self.magoi.inner.settings.max_attempts.max(1);
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            let mut tx = self.begin()?;
-            let value = f(&mut tx)?;
-            let (mut lease, result) = tx.commit_keeping_set();
-            let result = match result {
-                Err(Error::InDoubt(pending)) => lease.resume(pending),
-                other => other,
-            };
-            match result {
-                Ok(head) => return Ok((value, head)),
-                Err(Error::Rejected { reason, .. })
-                    if attempt < max_attempts && worth_another_attempt(&reason) =>
-                {
-                    self.wait_before(&mut lease, attempt);
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-
     /// Sends a commit that ended in doubt again, and returns its true answer.
     ///
     /// Once it has answered [`Error::Rejected`], the commit must not be resumed again:
@@ -373,39 +367,22 @@ impl<C: Connector> Partition<C> {
         self.magoi.lease().resume(pending)
     }
 
-    /// Waits before attempt `attempt + 1` of `transact`: a random time up to a bound
-    /// that starts at `retry_backoff` and doubles with each attempt, up to
-    /// `max_backoff`. The wait is made on the set's endpoint.
-    fn wait_before(&self, lease: &mut Lease<C>, attempt: u32) {
-        let settings = &self.magoi.inner.settings;
-        let doublings = (attempt - 1).min(31);
-        let bound = settings
-            .retry_backoff
-            .saturating_mul(1 << doublings)
-            .min(settings.max_backoff);
+    /// Waits a random time from 0 to `bound`, on the endpoint of a client set from the
+    /// pool, and returns the wait. Under the simulator the wait is in simulated time.
+    /// For a model's backoff between attempts ([`model::Backoff`]).
+    ///
+    /// [`model::Backoff`]: crate::model::Backoff
+    pub fn pause_up_to(&self, bound: Duration) -> Duration {
+        let mut lease = self.magoi.lease();
         let nanos = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
         let wait = Duration::from_nanos(lease.random() % nanos.saturating_add(1));
         #[cfg(test)]
         lock(&self.magoi.inner.waits).push((bound, wait));
         lease.partitions.pause(wait);
+        wait
     }
 }
 
-/// Whether `transact` runs its closure again after this rejection.
-fn worth_another_attempt(reason: &CommitRejection) -> bool {
-    matches!(
-        reason,
-        CommitRejection::Stale | CommitRejection::Conflict(_) | CommitRejection::BaseTooOld
-    )
-}
-
-/// Refuses a system key, which no edit but `put_system` may name.
-fn check_key(key: RecordKey) -> Result<(), Error> {
-    if is_system_key(key) {
-        return Err(Error::SystemKey(key));
-    }
-    Ok(())
-}
-
-/// The store a transaction's tree sits on.
-type Store<C> = ClusterBlockStore<<C as Connector>::Endpoint>;
+/// The block store a transaction's or a view's tree sits on: the [`Snapshot::Store`]
+/// of [`Tx<C>`] and [`View<C>`].
+pub type Store<C> = ClusterBlockStore<<C as Connector>::Endpoint>;

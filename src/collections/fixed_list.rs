@@ -8,7 +8,7 @@ use std::ops::{Bound, RangeBounds};
 
 use super::codec::{Reader, edit};
 use super::{Error, FixedWidth};
-use crate::magoi::{Connector, LocalConnector, RecordKey, Snapshot, Tx};
+use crate::magoi::{BlockStore, Edit, RecordKey, Snapshot};
 
 /// The most bytes a search leaves to finish in memory, and the most an iterator reads
 /// at once.
@@ -18,8 +18,9 @@ pub(super) const PIECE: usize = 4096;
 /// keeps duplicates. The record is the elements' bytes back to back, and nothing else.
 ///
 /// A descriptor: it holds the record's key and nothing else, costs nothing to make,
-/// and every call takes the transaction or view it works on. Reads take a
-/// [`Snapshot`], a transaction or a view; edits take the transaction.
+/// and every call takes what it works on. Reads take a [`Snapshot`]: a transaction, a
+/// view, or a version of a tree in a merge. Edits take an [`Edit`]: a transaction, or
+/// the tree a merge builds.
 ///
 /// An index is good until the next edit of the list. Nothing checks that the record
 /// holds elements of type `T`: a record whose length is not a whole number of slots is
@@ -112,7 +113,7 @@ impl<T: FixedWidth> FixedList<T> {
     /// Every element, in order. Opening the record is one walk of the tree; the
     /// iterator then reads forward in pieces of up to 4,096 bytes. It borrows the
     /// snapshot, so the list cannot be edited under it.
-    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Store>, Error> {
         let (reader, n) = self.open(s)?;
         Ok(FixedIter::new(reader, 0, n))
     }
@@ -124,7 +125,7 @@ impl<T: FixedWidth> FixedList<T> {
         &self,
         s: &'s S,
         range: impl RangeBounds<u64>,
-    ) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    ) -> Result<FixedIter<'s, T, S::Store>, Error> {
         let (reader, n) = self.open(s)?;
         let (start, end) = index_range(range, n)?;
         Ok(FixedIter::new(reader, start, end))
@@ -161,9 +162,9 @@ impl<T: FixedWidth> FixedList<T> {
         Ok(Self::bound(&mut reader, 0, n, cmp, true)?.0)
     }
 
-    /// Overwrites the element at `index`: one overwrite of its slot, through a writable
-    /// handle, after a walk for the length, so two walks of the tree.
-    pub fn set<C: Connector>(&self, tx: &mut Tx<C>, index: u64, value: &T) -> Result<(), Error> {
+    /// Overwrites the element at `index`: a walk for the length, then one overwrite of
+    /// its slot.
+    pub fn set(&self, tx: &mut impl Edit, index: u64, value: &T) -> Result<(), Error> {
         let n = self.len_in(tx)?;
         if index >= n {
             return Err(Error::OutOfRange { index, len: n });
@@ -172,12 +173,7 @@ impl<T: FixedWidth> FixedList<T> {
     }
 
     /// Inserts `value` at `index`, from 0 to the length: one insert of its slot.
-    pub fn insert_at<C: Connector>(
-        &self,
-        tx: &mut Tx<C>,
-        index: u64,
-        value: &T,
-    ) -> Result<(), Error> {
+    pub fn insert_at(&self, tx: &mut impl Edit, index: u64, value: &T) -> Result<(), Error> {
         let n = self.len_in(tx)?;
         if index > n {
             return Err(Error::OutOfRange { index, len: n });
@@ -187,7 +183,7 @@ impl<T: FixedWidth> FixedList<T> {
 
     /// Removes the element at `index`, and returns it: one read and one delete. The
     /// record is gone once its last element is removed.
-    pub fn remove_at<C: Connector>(&self, tx: &mut Tx<C>, index: u64) -> Result<T, Error> {
+    pub fn remove_at(&self, tx: &mut impl Edit, index: u64) -> Result<T, Error> {
         let (mut reader, n) = self.open(&*tx)?;
         if index >= n {
             return Err(Error::OutOfRange { index, len: n });
@@ -198,10 +194,10 @@ impl<T: FixedWidth> FixedList<T> {
         Ok(value)
     }
 
-    /// Adds `value` at the end, as an ordinary insert: in a `records` partition it
+    /// Adds `value` at the end, as an ordinary insert: in a `named` partition it
     /// conflicts with another client's change to the list, as any edit does. An
     /// `AppendLog` adds by explicit appends, which merge.
-    pub fn push<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<(), Error> {
+    pub fn push(&self, tx: &mut impl Edit, value: &T) -> Result<(), Error> {
         let n = self.len_in(tx)?;
         self.insert_slot(tx, n, &encode(value))
     }
@@ -210,15 +206,15 @@ impl<T: FixedWidth> FixedList<T> {
     pub(super) fn open<'s, S: Snapshot>(
         &self,
         s: &'s S,
-    ) -> Result<(Reader<'s, S::Connector>, u64), Error> {
+    ) -> Result<(Reader<'s, S::Store>, u64), Error> {
         let reader = Reader::open(s, self.key)?;
         let n = self.slots(reader.len())?;
         Ok((reader, n))
     }
 
     /// The number of slots in the record as it is in `tx`: one walk.
-    fn len_in<C: Connector>(&self, tx: &Tx<C>) -> Result<u64, Error> {
-        self.slots(edit::len(tx, self.key)?)
+    fn len_in(&self, s: &impl Snapshot) -> Result<u64, Error> {
+        self.slots(edit::len(s, self.key)?)
     }
 
     fn slots(&self, len: u64) -> Result<u64, Error> {
@@ -231,8 +227,8 @@ impl<T: FixedWidth> FixedList<T> {
         Ok(len / Self::W)
     }
 
-    pub(super) fn read_slot<C: Connector>(
-        reader: &mut Reader<'_, C>,
+    pub(super) fn read_slot<B: BlockStore>(
+        reader: &mut Reader<'_, B>,
         index: u64,
     ) -> Result<T, Error> {
         let bytes = reader.read_vec(index * Self::W, T::WIDTH)?;
@@ -240,9 +236,9 @@ impl<T: FixedWidth> FixedList<T> {
     }
 
     /// Inserts a slot of encoded bytes at `index`, which the caller has checked.
-    pub(super) fn insert_slot<C: Connector>(
+    pub(super) fn insert_slot(
         &self,
-        tx: &mut Tx<C>,
+        tx: &mut impl Edit,
         index: u64,
         bytes: &[u8],
     ) -> Result<(), Error> {
@@ -252,9 +248,9 @@ impl<T: FixedWidth> FixedList<T> {
 
     /// Overwrites `bytes` from `within` bytes into the slot at `index`, which the
     /// caller has checked.
-    pub(super) fn overwrite_slot<C: Connector>(
+    pub(super) fn overwrite_slot(
         &self,
-        tx: &mut Tx<C>,
+        tx: &mut impl Edit,
         index: u64,
         within: usize,
         bytes: &[u8],
@@ -264,17 +260,13 @@ impl<T: FixedWidth> FixedList<T> {
     }
 
     /// Deletes the slot at `index`, which the caller has checked.
-    pub(super) fn delete_slot<C: Connector>(
-        &self,
-        tx: &mut Tx<C>,
-        index: u64,
-    ) -> Result<(), Error> {
+    pub(super) fn delete_slot(&self, tx: &mut impl Edit, index: u64) -> Result<(), Error> {
         edit::delete(tx, self.key, index * Self::W, Self::W)
     }
 
     /// A lower bound over `n` slots, as [`search_by`](Self::search_by) says.
-    pub(super) fn search_in<C: Connector>(
-        reader: &mut Reader<'_, C>,
+    pub(super) fn search_in<B: BlockStore>(
+        reader: &mut Reader<'_, B>,
         n: u64,
         cmp: impl FnMut(&T) -> Result<Ordering, Error>,
     ) -> Result<Search, Error> {
@@ -290,8 +282,8 @@ impl<T: FixedWidth> FixedList<T> {
     /// `Less` (`upper` false) or that compares `Greater` (`upper` true). Also how the
     /// slot it returns compared, if it is below `hi`: the comparison that last moved
     /// the top of the range is the one at the answer, so it needs no further read.
-    pub(super) fn bound<C: Connector>(
-        reader: &mut Reader<'_, C>,
+    pub(super) fn bound<B: BlockStore>(
+        reader: &mut Reader<'_, B>,
         mut lo: u64,
         mut hi: u64,
         mut cmp: impl FnMut(&T) -> Result<Ordering, Error>,
@@ -359,8 +351,8 @@ fn index_range(range: impl RangeBounds<u64>, n: u64) -> Result<(u64, u64), Error
 
 /// The elements of a fixed-width collection, read forward in pieces of up to 4,096
 /// bytes. Each item is a `Result`; after an error it ends.
-pub struct FixedIter<'a, T, C: Connector = LocalConnector> {
-    reader: Reader<'a, C>,
+pub struct FixedIter<'a, T, B: BlockStore> {
+    reader: Reader<'a, B>,
     /// The index of the next element, and the end.
     next: u64,
     end: u64,
@@ -371,8 +363,8 @@ pub struct FixedIter<'a, T, C: Connector = LocalConnector> {
     slots: PhantomData<fn() -> T>,
 }
 
-impl<'a, T: FixedWidth, C: Connector> FixedIter<'a, T, C> {
-    pub(super) fn new(reader: Reader<'a, C>, start: u64, end: u64) -> Self {
+impl<'a, T: FixedWidth, B: BlockStore> FixedIter<'a, T, B> {
+    pub(super) fn new(reader: Reader<'a, B>, start: u64, end: u64) -> Self {
         Self {
             reader,
             next: start,
@@ -385,7 +377,7 @@ impl<'a, T: FixedWidth, C: Connector> FixedIter<'a, T, C> {
     }
 }
 
-impl<T: FixedWidth, C: Connector> Iterator for FixedIter<'_, T, C> {
+impl<T: FixedWidth, B: BlockStore> Iterator for FixedIter<'_, T, B> {
     type Item = Result<T, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -421,9 +413,9 @@ impl<T: FixedWidth, C: Connector> Iterator for FixedIter<'_, T, C> {
     }
 }
 
-impl<T: FixedWidth, C: Connector> FusedIterator for FixedIter<'_, T, C> {}
+impl<T: FixedWidth, B: BlockStore> FusedIterator for FixedIter<'_, T, B> {}
 
-impl<T, C: Connector> fmt::Debug for FixedIter<'_, T, C> {
+impl<T, B: BlockStore> fmt::Debug for FixedIter<'_, T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FixedIter")
             .field("key", &self.reader.key())

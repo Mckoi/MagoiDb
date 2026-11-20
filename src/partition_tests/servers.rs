@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use super::support::{Session, cluster, create, locate, propose, raw_commit};
 use crate::lookup::LookupConfig;
-use crate::partition::{CommitRejection, merge};
+use crate::model::named;
+use crate::partition::CommitRejection;
 use crate::test_support::{SimCluster, ask, sim_lookup_config, tiny_server_config};
 use crate::transport::sim::SimConfig;
 use crate::wire::{Message, NodeId};
@@ -13,7 +14,7 @@ use crate::wire::{Message, NodeId};
 #[test]
 fn a_worker_that_cannot_reach_the_block_servers() {
     let mut c = cluster("worker_unavailable", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let probe = c.endpoint();
     let (pid, epoch, primary) = locate(&probe, "db");
     let mut a = Session::new(&mut c, "db");
@@ -79,7 +80,7 @@ fn a_server_holds_several_partitions() {
     );
     c.add_partition_servers(4);
     create(&mut c, "a", "head-only");
-    create(&mut c, "b", merge::RECORDS);
+    create(&mut c, "b", named::KIND);
     let probe = c.endpoint();
     let members = |name: &str| match ask(
         &probe,

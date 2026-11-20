@@ -1,23 +1,24 @@
 # Client guide: introduction
 
-This guide is for agents writing application code that uses this database as a client,
-through the client API in `db::magoi`. It covers what a client needs: the model, the
-calls, and what each guarantees. It leaves out the layers below (block services, the
-B-tree's structure, replication), which `CLAUDE.md` and the plans in `docs/` describe.
+This guide is for agents writing application code that uses this database as a client.
+An application reaches a partition through a *data model*, here the reference model
+`db::model::named`, whose handle gives it transactions and views over the client API in
+`db::magoi`. The guide covers what a client needs: the model, the calls, and what each
+guarantees. It leaves out the layers below (block services, the B-tree's structure,
+replication), which `CLAUDE.md` and the plans in `docs/` describe.
 
 | File | What it covers |
 | --- | --- |
 | `introduction.md` (this file) | The model, why it is shaped this way, the API, choosing partitions |
-| [`transactions.md`](transactions.md) | What happens to a transaction from `begin` to the answer, every outcome and what to do about it |
-| [`merge-functions.md`](merge-functions.md) | How commits made at the same time are accepted, merged or rejected: `HeadOnly`, `records`, and writing a type of your own |
+| [`transactions.md`](transactions.md) | What happens to a transaction from `begin` to the answer, every outcome and what to do about it, and a commit loop |
+| [`merge-functions.md`](merge-functions.md) | How commits made at the same time are accepted, merged or rejected: `HeadOnly`, `named`, and writing a data model of your own with `db::model` |
 | [`collections.md`](collections.md) | `db::collections`: lists, sets and maps, each stored in one record, built on this API |
 
-Every snippet in these files was compiled against the code as of 19 November 2026, and
-run on a local system, as was every row of the two-client table in
-`merge-functions.md`; the `Snapshot` snippet of section 4 and those of `collections.md`
-were added and run on 20 November 2026. The one exception is the `InDoubt` example,
-which was compiled only. The rustdoc in `src/magoi.rs` and `src/magoi/` is the
-reference for each call.
+Every snippet in these files was compiled and run on a local system on 20 November
+2026, as was every row of the two-client table in `merge-functions.md`. The one
+exception is the `InDoubt` example, which was compiled only, as was the `InDoubt` arm
+of the commit loop in `transactions.md`. The rustdoc in `src/magoi.rs`, `src/magoi/`,
+`src/model.rs` and `src/model/` is the reference for each call.
 
 ## 1. The model
 
@@ -33,6 +34,11 @@ reference for each call.
   to anyone until that entry is committed, and then all of it is.
 - **A merge function**, chosen by the partition's type, decides on every commit whether
   the new root is accepted, merged with what others committed meanwhile, or rejected.
+- **A data model** owns a type. It lays out the keys, gives the client its handle (the
+  calls of a transaction and a view), and supplies the type's merge function. The
+  library has one, `named` (the type `"named"`): records by key, which merge record by
+  record, and a catalog of names over them. Applications go through a model's handle,
+  never the bare tree transaction under it (section 4).
 
 Stored data never changes in place. An edit writes new blocks and a new root, and the
 old root still names the old version. Everything below follows from that.
@@ -70,46 +76,58 @@ the one-worker limit. Only more partitions do.
 ## 3. Quick start
 
 ```rust
-use db::magoi::{Error, LocalConfig, Magoi, RECORDS, RecordKey, TreeCaps};
+use db::magoi::{LocalConfig, Magoi, RecordKey, TreeCaps};
+use db::model::{self, named};
 
-// Starts a whole system in this process, in the directory "data".
-let magoi = Magoi::local("data", LocalConfig::default())?;
-magoi.create_partition("db1", RECORDS, TreeCaps::DEFAULT)?;
+// Starts a whole system in this process, in the directory "data". The registry gives
+// the partition servers the merge functions of the library's models.
+let config = LocalConfig { registry: model::registry(), ..LocalConfig::default() };
+let magoi = Magoi::local("data", config)?;
+magoi.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
 let db1 = magoi.partition("db1")?;
 let key = RecordKey::from_u128(7);
 
-// One transaction. `transact` runs the closure again if the commit is rejected.
-let ((), head) = db1.transact(|tx| {
-    tx.put(key, b"hello")?;
-    Ok::<_, Error>(())
-})?;
+// One transaction, through the reference model's handle.
+let mut tx = named::begin(&db1)?;
+tx.put(key, b"hello")?;
+let head = tx.commit()?;
 
-// The same by hand.
-let mut tx = db1.begin()?;
+// Another, on the head that one made.
+let mut tx = named::begin(&db1)?;
 assert_eq!(tx.get(key)?, b"hello");
 tx.append(key, b" world")?;
-let head2 = tx.commit()?;
+tx.commit()?;
 
 // The earlier version is still there, and never changes.
-let old = db1.view_at(head.index)?;
+let old = named::view_at(&db1, head.index)?;
 assert_eq!(old.get(key)?, b"hello");
-assert_eq!(db1.view()?.get(key)?, b"hello world");
+assert_eq!(named::view(&db1)?.get(key)?, b"hello world");
+
+// A name for a record: its key comes from the name.
+let mut tx = named::begin(&db1)?;
+let file = tx.create("/user/bob/hello.txt")?;
+tx.append(file, b"Hello!")?;
+tx.commit()?;
+assert_eq!(named::view(&db1)?.lookup("/user/bob/hello.txt")?, Some(file));
 ```
 
-Prefer `transact` to `begin` and `commit`. It handles the rejections that mean "start
-again from the new head" and the commit whose outcome is unknown; by hand, the caller
-must handle both ([`transactions.md`](transactions.md), sections 6 to 8).
+A commit can be rejected, when another client committed first and the type cannot put
+the two together, and it can end with its outcome unknown. Nothing runs a transaction
+again by itself: the caller decides. [`transactions.md`](transactions.md) says what to
+do with each answer, gives a loop that runs a transaction again (section 7), and says
+how to resume a commit in doubt (section 8).
 
 ## 4. The API
 
-Everything is in `db::magoi`. Every call blocks.
+The system, partitions, record handles, the traits and the errors are in `db::magoi`.
+The reference model's handle is in `db::model::named`. Every call blocks.
 
 ### The system: `Magoi`
 
 | Call | What it does |
 | --- | --- |
 | `Magoi::local(dir, LocalConfig)` | Starts a lookup service, block servers and partition servers (three of each by default) on threads in this process, in subdirectories of `dir`. It is the only public way in. Starting again from the same directory recovers the data. |
-| `create_partition(name, kind, caps)` | Creates a partition. `kind` is the type, a string; `caps` is the tree's shape, normally `TreeCaps::DEFAULT`. Creating one that exists with the same type and caps succeeds; with another type or other caps it fails `PartitionError::Exists`. All three are fixed for good. |
+| `create_partition(name, kind, caps)` | Creates a partition. `kind` is the type, a string such as `named::KIND`; `caps` is the tree's shape, normally `TreeCaps::DEFAULT`. Creating one that exists with the same type and caps succeeds; with another type or other caps it fails `PartitionError::Exists`. All three are fixed for good. |
 | `partition(name)` | Finds a partition. `PartitionError::NotFound` if there is none. |
 
 - `Magoi` is `Clone + Send + Sync`. Clone it freely and use it from any thread.
@@ -117,45 +135,56 @@ Everything is in `db::magoi`. Every call blocks.
   of them is dropped.
 - `dir` is locked while the system runs. A second `Magoi::local` on it fails, in this
   process or another.
-- `LocalConfig::settings` (`Settings`) holds the clients' settings: `max_attempts`,
-  `retry_backoff`, `max_backoff`, `write_buffer`, `tree_memory_budget`, and the two
-  clients' timeouts.
+- `LocalConfig::registry` holds the merge functions the partition servers know, by
+  type. `LocalConfig::default()` has none, so every type would get `HeadOnly`
+  ([`merge-functions.md`](merge-functions.md), section 2). Pass
+  `db::model::registry()`, which has `named`, as the quick start does.
+- `LocalConfig::settings` (`Settings`) holds the clients' settings: `write_buffer`,
+  `tree_memory_budget`, `max_idle_sets`, and the two clients' configs with their
+  timeouts, `commit_timeout` among them.
 
 ### A partition: `Partition`
 
 | Call | What it does |
 | --- | --- |
-| `begin()` | A transaction on the head. |
-| `transact(f)` | Runs `f` on a new transaction, commits it, and returns `f`'s value and the new head. Runs `f` again when the commit is rejected for a reason another attempt can cure. |
 | `head()` | The last committed entry. |
-| `view()` | A read-only view at the head. |
-| `view_at(index)` | A read-only view at an earlier entry. `PartitionError::NotFound` if the log has no such entry. |
 | `resume(pending)` | Finds the true answer of a commit that ended in doubt. |
+| `pause_up_to(bound)` | Waits a random time up to `bound`, and returns the wait: the wait between the attempts of a commit loop. |
 | `name()`, `kind()`, `caps()` | What the partition was created with. |
+| `begin()`, `view()`, `view_at(index)` | The bare tree transaction and views of the bare tree, for code that writes a data model. Applications use the model's: `named::begin`, `named::view`, `named::view_at`. |
 
 `Partition` is cheap to clone, and can be sent to another thread.
 
-### A transaction: `Tx`
+### A transaction: `named::Tx`
 
-Reads see the base version plus this transaction's own edits. They do not see commits
-others make after `begin`.
+`named::begin(&partition)` begins a transaction on the head of a `named` partition. It
+refuses a partition of another type (`named::Error::WrongType`). Reads see the base
+version plus this transaction's own edits. They do not see commits others make after
+`begin`.
 
 | Call | What it does |
 | --- | --- |
 | `get(key)`, `len(key)` | The whole record, or its length. A missing record reads as empty, with length 0. |
 | `put(key, bytes)`, `remove(key)` | Replaces or removes the whole record. `put` with empty bytes removes it. |
 | `insert(key, offset, bytes)`, `delete(key, offset, n)` | Inserts or removes bytes inside the record. Offsets past the end fail. |
-| `append(key, bytes)` | Adds bytes at the end as an *explicit append*, which merges with other clients' appends in a `records` partition. |
+| `overwrite(key, offset, bytes)` | Replaces bytes inside the record, which must all be there: unlike a `RecordMut`'s write, it never extends the record. |
+| `append(key, bytes)` | Adds bytes at the end as an *explicit append*, which merges with other clients' appends to the record. |
 | `appender(key)` | A `Write` handle whose writes are explicit appends, for `io::copy` and `BufWriter`. |
 | `compact(key)` | Packs a record that many small appends built up. The bytes stay the same. |
 | `record(key)`, `record_mut(key)` | A handle with a position, for reading, or for reading and writing. |
-| `keys(range)` | The record keys in a range, in order. Each item is a `Result`. |
-| `put_system(key, bytes)` | Writes a system record, for a type of your own ([`merge-functions.md`](merge-functions.md), section 4). |
+| `keys(range)` | The record keys in a range, in order, without the system keys (section 5). Each item is a `Result`. |
+| `create(name)` | Adds a name to the catalog, and returns its record's key. Refused if the name is there, or its key holds a record. |
+| `open(name)` | The name's key, and the transaction relies on the name: its commit is rejected if another commit deleted the name first. Refused if the name is not there. |
+| `lookup(name)` | The name's key if the name is there, `None` if not. The transaction does not rely on it. |
+| `delete_name(name)` | Removes the name and its record. Refused if the name is not there. |
+| `names(from)` | The names in byte order, from `from` on. Each item is a `Result`. |
 | `base()` | The entry the transaction started from. |
 | `commit()` | Asks for the changes to be added as one entry, and returns the new head. |
 
+- Every edit refuses a system key (section 5).
 - Dropping a transaction discards it. Nothing is sent.
-- `Tx` is `Send`. A record handle borrows its transaction, so it stays on one thread.
+- `named::Tx` is `Send`. A record handle borrows its transaction, so it stays on one
+  thread.
 - A transaction holds a set of clients from a pool until it ends. So does a view. Do
   not keep many of them open for no reason.
 
@@ -164,47 +193,50 @@ others make after `begin`.
 They implement the `std::io` traits, so the standard readers and writers work on them.
 
 ```rust
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 
-let ((), _) = db1.transact(|tx| {
-    let mut rec = tx.record_mut(RecordKey::from_u128(8))?;
-    rec.write_all(b"line one\nline two\n")?;   // an io::Error converts into Error
-    rec.seek(SeekFrom::Start(5))?;
-    rec.write_all(b"ONE")?;                     // overwrites, as in a file
-    rec.finish()?;                              // applies what is gathered, reports errors
-    Ok::<_, Error>(())
-})?;
+let mut tx = named::begin(&db1)?;
+let mut rec = tx.record_mut(RecordKey::from_u128(8))?;
+rec.write_all(b"line one\nline two\n")?;   // an io::Error converts into Error
+rec.seek(SeekFrom::Start(5))?;
+rec.write_all(b"ONE")?;                     // overwrites, as in a file
+rec.finish()?;                              // applies what is gathered, reports errors
+tx.commit()?;
 
-let view = db1.view()?;
+let view = named::view(&db1)?;
 let mut line = String::new();
 BufReader::new(view.record(RecordKey::from_u128(8))?).read_line(&mut line)?;
 assert_eq!(line, "line ONE\n");
 ```
 
-- `Record` (from a `Tx` or a `View`): `Read`, `Seek`, `len`, `seek_data`, `seek_hole`.
-- `RecordMut` (from a `Tx`): also `Write`, which overwrites and extends at the end, and
-  `insert`, `delete`, `insert_zeros`, `truncate`, `append`.
+- `Record` (from a transaction or a view): `Read`, `Seek`, `len`, `seek_data`,
+  `seek_hole`.
+- `RecordMut` (from a transaction): also `Write`, which overwrites and extends at the
+  end, and `insert`, `delete`, `insert_zeros`, `truncate`, `append`.
 - Call `finish()` when done with a `RecordMut` or an `Appender`. A handle that is
   dropped still applies its gathered bytes, but a failure then shows up only at
   `commit`.
 - A seek past the end is allowed. A write there first opens a *hole*, which reads as
   zeros and takes no space.
 
-### Views: `View`
+### Views: `named::View`
 
-`get`, `len`, `record`, `keys` and `head`, on one committed entry. A view can be kept as
-long as wanted, and reads the same bytes every time.
+`named::view(&partition)` gives a view at the head, and `named::view_at(&partition,
+index)` one at an earlier entry (`PartitionError::NotFound` if the log has no such
+entry). A view has `get`, `len`, `record`, `keys` (without the system keys), `lookup`,
+`names` and `head`, on one committed entry. It can be kept as long as wanted, and reads
+the same bytes every time.
 
-### Reading from either: `Snapshot`
+### Reading and editing through traits: `Snapshot` and `Edit`
 
-`Tx` and `View` both implement the trait `Snapshot`, whose one call is `record(key)`,
-a read-only handle as above. Code that only reads takes `&impl Snapshot`, and works on
-a view and on a transaction alike; from a transaction, it sees that transaction's own
-edits so far.
+`named::Tx` and `named::View` both implement the trait `Snapshot`: `record(key)`, a
+read-only handle as above, `len(key)` and `keys(range)`. Code that only reads takes
+`&impl Snapshot`, and works on a view and on a transaction alike; from a transaction,
+it sees that transaction's own edits so far.
 
 ```rust
 use std::io::Read;
-use db::magoi::Snapshot;
+use db::magoi::{Error, Snapshot};
 
 fn first_byte(s: &impl Snapshot, key: RecordKey) -> Result<Option<u8>, Error> {
     let mut byte = [0];
@@ -212,17 +244,32 @@ fn first_byte(s: &impl Snapshot, key: RecordKey) -> Result<Option<u8>, Error> {
     Ok((n == 1).then_some(byte[0]))
 }
 
-let ((), _) = db1.transact(|tx| {
-    tx.put(RecordKey::from_u128(9), b"xyz")?;
-    assert_eq!(first_byte(&*tx, RecordKey::from_u128(9))?, Some(b'x'));
-    Ok::<_, Error>(())
-})?;
-assert_eq!(first_byte(&db1.view()?, RecordKey::from_u128(9))?, Some(b'x'));
+let mut tx = named::begin(&db1)?;
+tx.put(RecordKey::from_u128(9), b"xyz")?;
+assert_eq!(first_byte(&tx, RecordKey::from_u128(9))?, Some(b'x'));  // its own edit
+tx.commit()?;
+assert_eq!(first_byte(&named::view(&db1)?, RecordKey::from_u128(9))?, Some(b'x'));
 ```
 
-Inside a `transact` closure, `tx` is a `&mut Tx`; `&*tx` passes it where a
-`&impl Snapshot` is wanted. The collections library (`db::collections`) takes every
-read this way.
+`named::Tx` also implements the trait `Edit`, of its six edits by key: `put`, `insert`,
+`delete`, `overwrite`, `append` and `compact`, each with the handle's own rules. Code
+that edits takes `&mut impl Edit`. The collections library (`db::collections`) takes
+every read and edit this way, and a data model's merge function makes the same calls
+on the tree it merges ([`merge-functions.md`](merge-functions.md), section 4).
+
+### The tree transaction: `magoi::Tx`
+
+`Partition::begin` gives the transaction that `named::Tx` wraps. It has the record
+calls of the table above, but not the names, takes any key, and has three more for a
+model's commit: `edits()` (each key edited, with its kind), `has_pending()` and
+`base_len(key)`. It writes no model's metadata. It is for code that writes a data
+model.
+
+**Do not use it on a `named` partition.** It writes no metadata of its own, and its tree
+still holds the base entry's write set and log, which the merge would take as this
+commit's. So `named` refuses its commit, on the head and off it, as a `Conflict` with no
+detail: the handle stamps each commit with the index of the entry it was built on
+(`named::STAMP`), and the merge refuses a proposal whose stamp is not its base's.
 
 ### Errors: `Error`
 
@@ -232,20 +279,49 @@ read this way.
 | `InDoubt(pending)` | No answer in time. The commit may or may not have been added. |
 | `Tree(_)` | A block could not be read or written, or an edit was out of bounds. |
 | `Partition(_)` | The partition service could not be reached, or refused: `NotFound`, `Exists`, `NoServers`, `InvalidName`, `InvalidCaps`, `Unavailable`. |
-| `SystemKey(key)` | An edit named a system key. |
+| `Model(_)` | A data model's own refusal. For `named`, a `named::Error`, below. |
 | `Io(_)` | Starting the system failed, or a foreign `io::Error` came through a handle. |
 
+`named`'s refusals are a `named::Error` inside `Error::Model`, which
+`named::Error::of(&err)` finds:
+
+| `named::Error` | Meaning |
+| --- | --- |
+| `SystemKey(key)` | An edit named a system key. |
+| `WrongType(kind)` | `begin`, `view` or `view_at` was given a partition of another type. |
+| `Exists(name)` | `create`: the name is there, or its key holds a record. |
+| `Missing(name)` | `open` or `delete_name`: the name is not there. |
+| `NameTooLong { len, limit }` | A name over 1,023 bytes, given to `create`, `open`, `lookup` or `delete_name`. (`names(from)` takes a starting point, which may be any string.) |
+| `Catalog(_)` | The catalog does not read as a set of names. |
+| `Interrupted` | `commit`: a name call of the transaction failed part way (a block could not be read or written while it edited the catalog), so the transaction may hold half of it, and is not committed. Drop it and start again. |
+
+```rust
+let mut tx = named::begin(&db1)?;
+let err = tx.create("/user/bob/hello.txt").unwrap_err();   // made in the quick start
+assert!(matches!(named::Error::of(&err), Some(named::Error::Exists(_))));
+```
+
 `Error` converts to and from `io::Error` without losing the error inside, so `?` works
-on handle calls in a closure that returns `Error`.
+on handle calls in a function that returns `Error`.
 
 ## 5. Records and keys
 
 - A key is any `u128`: `RecordKey::from_u128(n)`, and `as_u128()` back. Keys are ordered
   as numbers, and `keys(range)` walks them in that order. How an application maps its
   own names (tables, rows, paths) onto keys is its own choice.
-- **The top 65,536 keys are system keys** (`SYSTEM_KEYS`, from `u128::MAX - 0xFFFF`).
-  Never use them for data. Every ordinary edit refuses one with `Error::SystemKey`.
-  They can be read, and `keys` leaves them out.
+- **The top 65,536 keys are system keys** (`db::model::SYSTEM_KEYS`, from
+  `u128::MAX - 0xFFFF`), where a data model keeps its metadata. Never use them for
+  data. The `named` handle refuses an edit of one with `named::Error::SystemKey`, and
+  its `keys` leaves them out; they can be read. `named` uses three: its write set at
+  `u128::MAX` (`named::WRITE_SET`), its log at `u128::MAX - 1` (`named::LOG`), its
+  catalog of names at `u128::MAX - 2` (`named::CATALOG`) and each commit's stamp at
+  `u128::MAX - 3` (`named::STAMP`).
+- **A name's key is a hash of the name**, `named::key_of(name)` (FNV-1a at 128 bits,
+  moved off the system keys), so every client finds the same key for a name with no
+  coordination. A name is a `&str` of at most 1,023 bytes (`named::MAX_NAME`). A record
+  needs no name: any key outside the system keys can be edited without one, and the
+  catalog says only which names exist. `create` refuses a name whose key already holds
+  a record.
 - A record with no bytes does not exist. Removing the last byte removes the record, and
   a missing record reads as empty. There is no "empty but present".
 - A record can be very large and sparse. Reading or changing a part of it costs a walk
@@ -272,25 +348,24 @@ fn shard_name(key: RecordKey) -> String {
 }
 
 for shard in 0..SHARDS {
-    magoi.create_partition(&format!("users-{shard}"), RECORDS, TreeCaps::DEFAULT)?;
+    magoi.create_partition(&format!("users-{shard}"), named::KIND, TreeCaps::DEFAULT)?;
 }
 
 // Writers on any threads, each committing to its key's shard.
 let key = RecordKey::from_u128(1005);
 let shard = magoi.partition(&shard_name(key))?;
-shard.transact(|tx| {
-    tx.put(key, b"user 1005")?;
-    Ok::<_, Error>(())
-})?;
+let mut tx = named::begin(&shard)?;
+tx.put(key, b"user 1005")?;
+tx.commit()?;
 ```
 
 What sharding gives up, exactly:
 
-- **No transaction spans partitions.** A `Tx` belongs to one partition. A change to two
-  shards is two commits. Either can be rejected, or end in doubt, while the other is
-  added, and a crash between them leaves one done.
+- **No transaction spans partitions.** A transaction belongs to one partition. A change
+  to two shards is two commits. Either can be rejected, or end in doubt, while the other
+  is added, and a crash between them leaves one done.
 - **No rule spans partitions.** A merge function sees one partition only. Uniqueness,
-  references and totals hold within a shard and not across shards.
+  references and totals hold within a shard and not across shards; so do names.
 - **No read spans partitions.** Views of two partitions are two separate versions, not
   one moment across both. A reader can see the first commit of a two-shard change
   without the second.
@@ -304,26 +379,29 @@ reference), make each step safe to do twice, and expect to find and finish half-
 changes.
 
 Partitions can also differ in type. One whose records depend on each other can be
-strict, while one of logs that many clients append to uses `records`.
+strict, while one of logs that many clients append to uses `named`.
 
 ## 7. What each type guarantees
 
 | Type | A commit is added when | Use it for |
 | --- | --- | --- |
 | Any type with no function registered (`HeadOnly`) | It was built on the head: nobody else committed since its `begin`. Otherwise `Stale`. | Data where every transaction must see everything before it. Commits are fully serial. Writers at the same time each lose some rounds and run again. |
-| `"records"` (`RECORDS`) | No record it changed was changed by another commit since its `begin`. Appends to the same record are the exception: they merge, landing in commit order. Otherwise `Conflict`. | Data where records are independent of each other, and append-only records that many clients add to. |
+| `"named"` (`named::KIND`) | No record it changed was changed by another commit since its `begin`; appends to the same record are the exception, and merge, landing in commit order. Every name it created is still free on the head, and every name it deleted or opened is still there. Otherwise `Conflict`. | Data where records are independent of each other, append-only records that many clients add to, and names that are created once and deleted once. |
 | A type of your own | Whatever its function decides. | Rules the two above cannot express. |
 
-`records` checks writes only. It does not know what a transaction read. Two transactions
-can each read a record the other changes, each write a different record, and both be
-added (write skew). If a decision depends on a record, either change that record in the
-same transaction, or use a stricter type.
+`named` checks writes, and the names a transaction opened. It does not know what else a
+transaction read. Two transactions can each read a record the other changes, each write
+a different record, and both be added (write skew). If a decision depends on a record,
+either change that record in the same transaction, or use a stricter type. If it
+depends on a name being there, `open` the name.
 
 **A type string with no function registered gets `HeadOnly`, with no error.** A typing
-mistake in the type (`"record"` for `"records"`) makes a stricter partition, not a
-failure. Use the constant `RECORDS`.
+mistake in the type (`"name"` for `"named"`), or a `LocalConfig` without
+`model::registry()`, makes a stricter partition, not a failure: every commit built off
+the head is `Stale`. Use the constant `named::KIND`, and pass the registry.
 
-[`merge-functions.md`](merge-functions.md) gives the rules in full.
+[`merge-functions.md`](merge-functions.md) gives the rules in full, and says how to
+write a type of your own.
 
 ## 8. What is not there
 
@@ -336,7 +414,12 @@ Do not look for these, and do not write code that assumes them:
 - Joining a system in another process or on another machine. `Magoi::local` runs
   everything in this process.
 - Async calls. Every call blocks; use threads.
-- Conflicts on records a transaction only read.
+- A commit run again for you. No layer runs a transaction again: a rejected commit
+  comes back to the caller, who writes a loop if it wants one
+  ([`transactions.md`](transactions.md), section 7).
+- Conflicts on records a transaction only read. A name relied on with `open` is the one
+  read that is checked.
+- Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their
   blocks behind.
 - A `PendingCommit` that survives the process. If the process dies while a commit is in
@@ -344,18 +427,27 @@ Do not look for these, and do not write code that assumes them:
 
 ## 9. Rules to keep
 
-1. Use `transact` unless there is a reason not to.
-2. The closure given to `transact` can run several times. It must read everything again
-   from the `tx` it is given each time, keep nothing from an earlier run, and do nothing
-   outside the transaction that cannot be done twice.
-3. Never redo a commit that returned `InDoubt`. Resume it
+1. Pass `db::model::registry()` in `LocalConfig`, and create partitions with a model's
+   type constant (`named::KIND`).
+2. Go through the model's handle: `named::begin`, `named::view`, `named::view_at`. Never
+   use `Partition::begin` on a `named` partition (section 4).
+3. A rejected commit has lost its changes. To try again, begin a new transaction on the
+   new head and read everything again from it. Keep nothing from the attempt before,
+   and do nothing outside the transaction that cannot be done twice
+   ([`transactions.md`](transactions.md), section 7).
+4. Never redo a commit that returned `InDoubt`. Resume it
    ([`transactions.md`](transactions.md), section 8).
-4. To add to a record that others add to, use `append` or an `Appender`. A write at the
+5. To add to a record that others add to, use `append` or an `Appender`. A write at the
    end made any other way (`insert` at the length, `Write` on a `RecordMut`) conflicts
    with theirs.
-5. After a commit, read from the head it returned (`view_at(head.index)`), not from
-   what the transaction held. A merge may have placed appended bytes later than the
-   transaction saw them.
-6. Keep transactions short. A longer one is more likely to meet a conflict, and one
+6. After a commit, read from the head it returned (`named::view_at(&partition,
+   head.index)`), not from what the transaction held. A merge may have placed appended
+   bytes later than the transaction saw them.
+7. Keep transactions short. A longer one is more likely to meet a conflict, and one
    whose base has been out of date for an hour is rejected `BaseTooOld`.
-7. Never use a system key for data.
+8. Never use a system key for data.
+9. To rely on a name that another client may delete, `open` it. `lookup` relies on
+   nothing: an append made through it, to the record of a name that another client
+   deleted while the record was empty, is merged, and leaves a record with no name,
+   whose name `create` refuses until the record is removed by key: `remove(key_of(name))`
+   and then `create(name)`, in one transaction.

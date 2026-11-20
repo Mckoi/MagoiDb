@@ -12,7 +12,7 @@ function, has a file of its own: [`merge-functions.md`](merge-functions.md).
  ------                                   -------------------            ----------------
  begin      read the head  ------------>  answers (index, root)
  edit       in memory only
- commit     write the write set
+ commit     write the model's metadata
             flush: new blocks stored
             Commit(base, new root) ---->  checks the request
                                           queues it
@@ -31,8 +31,9 @@ stored but nothing names them, so nobody can see them.
 
 ## 2. Begin
 
-`Partition::begin` asks the partition's primary for the head and opens a tree at its
-root. That head is the transaction's *base* (`Tx::base`).
+`named::begin` checks that the partition is of the type `named`, then asks the
+partition's primary for the head and opens a tree at its root. That head is the
+transaction's *base* (`base()`).
 
 - The transaction reads the base version, plus its own edits. A commit that others make
   after `begin` is not seen, so every read in one transaction is of one version.
@@ -43,34 +44,44 @@ root. That head is the transaction's *base* (`Tx::base`).
 Edits change a tree in the transaction's memory. Nothing is sent to the partition, and
 dropping the transaction discards everything.
 
-In a `records` partition the transaction also notes, for each record it edits, what
-kind of change it made. This becomes the *write set*, which the merge function reads:
+Under the handle, the tree transaction notes each record it edits, with the kind of
+edit: its *edit log*, held in memory only. At commit, `named` turns it into its *write
+set*, which its merge function reads:
 
-| Edit | Noted as |
-| --- | --- |
-| `Tx::append`, `RecordMut::append`, writes to an `Appender` | Appended |
-| `Tx::compact` (when it changed something) | Compacted |
-| Everything else: `put`, `remove`, `insert`, `delete`, `Write` on a `RecordMut`, and its `insert`, `delete`, `insert_zeros`, `truncate` | Replaced |
-| Two different kinds on one record in one transaction | Replaced |
-| An edit of no bytes, and any read | Nothing |
+| Edit | Noted as | In the write set |
+| --- | --- | --- |
+| `append`, `RecordMut::append`, writes to an `Appender` | `Appended` | `Appended` |
+| `compact` (when it changed something) | `Compacted` | `Compacted` |
+| Everything else: `put`, `remove`, `insert`, `delete`, `overwrite`, `Write` on a `RecordMut`, and its `insert`, `delete`, `insert_zeros`, `truncate` | `Changed` | `Replaced` |
+| Two different kinds on one record in one transaction | `Changed` | `Replaced` |
+| An edit of no bytes, removing a missing record, and any read | Nothing | Nothing |
+
+An edit that fails is still noted, since it may have changed part of the record.
 
 The kind matters when another client commits first: an appended record can still merge
 with a change to the same record, a replaced one cannot
 ([`merge-functions.md`](merge-functions.md), section 3). A write at the record's end
 that is not one of the explicit appends counts as Replaced.
 
-In a partition of any other type the transaction notes nothing. A type of your own
-writes its write set itself with `put_system`.
+The names go in a second record, `named`'s *operation log*: `create`, `delete_name` and
+`open` each add an entry to it, which the merge function replays on the head.
+`delete_name` also puts the name's record in the write set as Replaced, even when the
+record was empty.
 
 ## 4. Commit, on the client
 
-`Tx::commit` does these in order:
+`named::Tx::commit` does these in order:
 
-1. If a record handle was dropped with bytes it could not apply, it returns that error.
-2. If nothing is pending, it returns the base and sends nothing. A transaction that only
+1. If anything is pending, it writes `named`'s metadata into the tree: the operation
+   log at the system key `named::LOG` (or it removes that record, if nothing was
+   logged), then the write set at `named::WRITE_SET`: a change for each record the
+   transaction edited, from its edit log, the model's four metadata keys left out,
+   and the key of each name it deleted declared as replaced, even if that record was
+   empty; then the stamp at `named::STAMP`, the index of the base, without which the
+   merge refuses the commit.
+2. If a record handle was dropped with bytes it could not apply, it returns that error.
+3. If nothing is pending, it returns the base and sends nothing. A transaction that only
    read is free.
-3. In a `records` partition it writes the write set into the tree, at the system key
-   `WRITE_SET`.
 4. It flushes the tree. The new blocks go to the block servers. An error here is
    `Error::Tree`, and the commit was never sent.
 5. It sends `Commit` with the base and the new root to the primary, under a `commit_id`
@@ -129,11 +140,24 @@ Rejection reasons:
 
 | Reason | Meaning | What to do |
 | --- | --- | --- |
-| `Stale` | The type takes only commits built on the head, and someone committed first. | Start again from the new head. `transact` does. |
-| `Conflict(detail)` | The type's merge function refused. For `records`, `detail` is the key of a record that both sides changed, 16 bytes little-endian. | Start again from the new head. `transact` does. If the function refuses for a reason another attempt cannot cure, stop instead. |
-| `BaseTooOld` | The base has been out of date for longer than `max_base_age`. | Start again from the new head. `transact` does. |
+| `Stale` | The type takes only commits built on the head, and someone committed first. | Start again from the new head (section 7). |
+| `Conflict(detail)` | The type's merge function refused. For `named`, the detail is below. | Start again from the new head (section 7). If the function refuses for a reason another attempt cannot cure, stop instead. |
+| `BaseTooOld` | The base has been out of date for longer than `max_base_age`. | Start again from the new head (section 7). |
 | `UnknownBase` | The base is not in this partition's log. A base read from the head never gets this. | A fault. Do not repeat it. |
 | `Superseded` | The commit was not added, and a later commit under the same client id has been answered. This API retires a client id once a commit of its ends in doubt, so it should not arise here. | Treat as not added, and do not resume it again. |
+
+A `named` conflict's detail is one of:
+
+- the key of a record that both sides changed, 16 bytes little-endian;
+- a name the merge refused, `[kind u8][name]`: kind 0 for a `create` of a name another
+  commit created first, 1 for a `delete_name` of a name another commit deleted first, 2
+  for an `open` of a name another commit deleted first;
+- nothing, for metadata that does not decode or a catalog that does not read as a set
+  of names, which a transaction made through the handle does not cause.
+
+A refused name is reported ahead of a record's conflict. The two forms can have the
+same length: a name of 15 bytes gives a detail of 16 bytes, and so does a key. A
+transaction that logged no name gets only keys.
 
 Two more reasons exist, `Busy` and `Unavailable` (the merge worker failed or ran out of
 time). The client sends such a commit again by itself, with the same `commit_id`, so
@@ -146,10 +170,10 @@ Usually that makes no difference, but explicitly appended bytes may sit further 
 the record than the transaction saw them. Read the result from the new head:
 
 ```rust
-let mut tx = db1.begin()?;
+let mut tx = named::begin(&db1)?;
 tx.append(key, b"[entry]")?;
 let head = tx.commit()?;
-let after = db1.view_at(head.index)?;      // the version this commit produced
+let after = named::view_at(&db1, head.index)?;      // the version this commit produced
 ```
 
 [`merge-functions.md`](merge-functions.md), section 3, shows how to find where the
@@ -160,31 +184,80 @@ take indexes, and each time a new primary takes over it adds an entry that repea
 root before it. A new partition's head is such an entry, at index 1, with an empty
 tree. Use an index only to name a version.
 
-## 7. `transact`
+## 7. A commit loop
+
+Nothing runs a transaction again. `named::Tx::commit` returns a rejection, with the new
+head, to its caller, and so does every layer below it. A client that wants another
+attempt writes a loop, from the parts in `db::model`:
+
+| Part | What it is |
+| --- | --- |
+| `Backoff { max_attempts, first, max }` | How many attempts at most, and the bounds of the waits between them. `Backoff::default()` is 10 attempts, with waits bounded from 2 ms to 250 ms. |
+| `backoff.another_after(attempt)` | Whether attempt `attempt`, counted from 1, may be followed by another. |
+| `backoff.bound(attempt)` | The bound of the wait after attempt `attempt`: `first` doubled `attempt - 1` times, at most `max`. |
+| `backoff.wait(&partition, attempt)` | Waits a random time up to that bound, through `Partition::pause_up_to`, and returns the wait. |
+| `worth_another_attempt(&reason)` | True for `Stale`, `Conflict` and `BaseTooOld`, the rejections an attempt from the new head can cure. |
+
+A loop made of them:
 
 ```rust
-let (value, head) = db1.transact(|tx| {
+use db::magoi::Head;
+use db::model::{Backoff, worth_another_attempt};
+
+/// Runs `f` on a new transaction and commits it. A rejection worth another attempt
+/// runs `f` again on the new head, after a wait; a commit in doubt is resumed once.
+fn with_retries<T, E: From<Error>>(
+    db: &Partition,
+    backoff: &Backoff,
+    mut f: impl FnMut(&mut named::Tx) -> Result<T, E>,
+) -> Result<(T, Head), E> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut tx = named::begin(db)?;
+        let value = f(&mut tx)?;
+        let result = match tx.commit() {
+            // Never run `f` again while the outcome is unknown.
+            Err(Error::InDoubt(pending)) => db.resume(pending),
+            other => other,
+        };
+        match result {
+            Ok(head) => return Ok((value, head)),
+            Err(Error::Rejected { reason, .. })
+                if backoff.another_after(attempt) && worth_another_attempt(&reason) =>
+            {
+                backoff.wait(db, attempt);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+```
+
+```rust
+let (n, head) = with_retries(&db1, &Backoff::default(), |tx| {
     let n = tx.len(key)?;
     tx.append(key, b"more")?;
     Ok::<_, Error>(n)
 })?;
 ```
 
-`Partition::transact(f)` begins a transaction, runs `f` on it, commits, and returns
-`f`'s value with the new head.
+It was run with a conflicting commit made while its first attempt was open, and took
+two attempts; its `InDoubt` arm was compiled only. What it does:
 
 - **On `Stale`, `Conflict` or `BaseTooOld`** it begins a new transaction on the new
-  head and runs `f` again, up to `max_attempts` times in all (10 by default). After the
-  last attempt it returns the rejection.
-- **Between attempts** it waits a random time, up to a bound that starts at
-  `retry_backoff` (2 ms) and doubles each time up to `max_backoff` (250 ms). Without the
-  wait, writers that keep meeting on the same data can lose many rounds in a row.
-- **On `InDoubt`** it resumes the commit once. If that answers, it carries on as for any
-  answer. If the commit is still in doubt, it returns `InDoubt`. It never runs `f` again
+  head and runs `f` again, up to `max_attempts` times in all. After the last attempt it
+  returns the rejection.
+- **Between attempts** it waits a random time, up to a bound that starts at `first` and
+  doubles each time up to `max`. Without the wait, writers that keep meeting on the
+  same data can lose many rounds in a row.
+- **On `InDoubt`** it resumes the commit once. If that answers, it carries on as for
+  any answer: a rejection then means the commit was not added, so another attempt is
+  safe. If the commit is still in doubt, it returns `InDoubt`. It never runs `f` again
   while an outcome is unknown.
 - **Any other rejection, and any other error**, is returned.
-- **An error from `f`** is returned as it is, and nothing is committed. `f`'s error type
-  only needs `From<Error>`.
+- **An error from `f`** is returned as it is, and nothing is committed: the transaction
+  is dropped. `f`'s error type only needs `From<Error>`.
 
 What this asks of `f`:
 
@@ -192,15 +265,19 @@ What this asks of `f`:
   everything again from the `tx` given; carry nothing over from an earlier run.
 - **No effects outside the transaction** that cannot be repeated: no messages sent, no
   counters bumped, no commits to another partition.
-- **Give up by returning an error.** `transact` cannot tell a conflict that will pass
-  next time from a rule that will never pass, and tries all its attempts on both. If `f`
-  can see that the change is not allowed (the key exists, the balance is too low), it
-  should check and return its own error.
+- **Give up by returning an error.** The loop cannot tell a conflict that will pass
+  next time from a rule that will never pass, and tries all its attempts on both. The
+  handle does this for names: a `create` of a name that another commit created first
+  is a `Conflict`, and on the next attempt `create` itself refuses the name
+  (`named::Error::Exists`), which `f` returns. For a rule of the application's own (the
+  balance is too low), `f` should check and return its own error.
 
 How long it can take: each attempt can wait `commit_timeout` for an answer and as long
 again for the resume, so the worst case is `max_attempts` times two `commit_timeout`s,
 plus the closure's own time and the waits. With a healthy system an attempt takes
 milliseconds.
+
+A data model may run such a loop inside its own calls. `named` does not.
 
 ## 8. A commit in doubt
 
@@ -235,7 +312,7 @@ The rules:
    can be learned only by reading the data. Where that matters, make the change one
    whose presence can be checked, or one that is safe to make twice.
 
-`transact` follows rules 1 to 3 by itself.
+The loop of section 7 follows rules 1 to 3.
 
 ## 9. Commits at the same time
 
@@ -243,9 +320,9 @@ The rules:
   commit before it.
 - When two transactions with the same base both commit, the first is built on the head
   and is accepted. The second is no longer on the head, and the merge function decides:
-  `Stale` under `HeadOnly`; merged or `Conflict` under `records`.
-- A rejected transaction loses nothing but time. It runs again on the new head, where
-  it sees what beat it.
+  `Stale` under `HeadOnly`; merged or `Conflict` under `named`.
+- A rejected transaction loses nothing but time. Run again on the new head, it sees
+  what beat it.
 - Many writers on one partition queue for its one worker. If they keep conflicting,
   each attempt costs a flush and a round trip that is thrown away. Lower the conflicts
   (smaller transactions, appends instead of rewrites, a type that merges) or spread the
@@ -255,8 +332,8 @@ The rules:
 
 A read needs no commit and takes no part in any of this.
 
-- `Partition::view()` is the head's version, and `view_at(index)` an earlier one. Each
-  is fixed: no later commit changes what it reads.
+- `named::view(&partition)` is the head's version, and `named::view_at(&partition,
+  index)` an earlier one. Each is fixed: no later commit changes what it reads.
 - A transaction that only reads is the same as a view at its base, and its `commit`
   sends nothing.
 - To read several records as of one moment, read them all from one view.

@@ -1,12 +1,49 @@
-//! `transact`: merges and rejections, retries, errors from the closure, and commits
-//! in doubt.
+//! The backoff parts (`docs/data-model-plan.md`, section 11), and the commit loop the
+//! tests write from them (`test_support::transact`), which keeps the rules
+//! `Partition::transact` had: these were its tests, moved in build step 4 when it went.
 
 use std::time::Duration;
 
-use super::support::{PLAIN, cluster, get, partition, put_all, rk, settings};
+use super::support::{cluster, get, partition, put_all, rk, settings};
 use crate::magoi::*;
-use crate::test_support::{SimCluster, SimConnector, ask};
-use crate::wire::Message;
+use crate::model::named::{self, WRITE_SET};
+use crate::model::{Backoff, worth_another_attempt};
+use crate::test_support::{SimCluster, SimConnector, ask, transact, transact_with};
+use crate::wire::{Message, NodeId};
+
+#[test]
+fn the_defaults_and_the_bounds() {
+    let backoff = Backoff::default();
+    assert_eq!(
+        backoff,
+        Backoff {
+            max_attempts: 10,
+            first: Duration::from_millis(2),
+            max: Duration::from_millis(250),
+        }
+    );
+    let bounds: Vec<u64> = (1..=9)
+        .map(|a| backoff.bound(a).as_millis() as u64)
+        .collect();
+    assert_eq!(bounds, [2, 4, 8, 16, 32, 64, 128, 250, 250]);
+    assert!(backoff.another_after(9));
+    assert!(!backoff.another_after(10));
+    // A loop of no attempts still makes one.
+    let none = Backoff {
+        max_attempts: 0,
+        ..backoff
+    };
+    assert!(!none.another_after(1));
+    assert_eq!(backoff.bound(u32::MAX), Duration::from_millis(250));
+    for reason in [
+        CommitRejection::Stale,
+        CommitRejection::Conflict(vec![1]),
+        CommitRejection::BaseTooOld,
+    ] {
+        assert!(worth_another_attempt(&reason), "{reason:?}");
+    }
+    assert!(!worth_another_attempt(&CommitRejection::Unavailable));
+}
 
 fn primary(c: &mut SimCluster, name: &str) -> NodeId {
     let probe = c.endpoint();
@@ -23,73 +60,21 @@ fn primary(c: &mut SimCluster, name: &str) -> NodeId {
 }
 
 #[test]
-fn two_transactions_on_one_base_merge_or_are_rejected_as_the_type_says() {
-    let c = cluster("magoi_two");
-    let magoi = c.magoi(settings());
-    let records = partition(&magoi, "records", RECORDS);
-    let plain = partition(&magoi, "plain", PLAIN);
-
-    // Different records merge.
-    let mut a = records.begin().unwrap();
-    let mut b = records.begin().unwrap();
-    a.put(rk(1), b"one").unwrap();
-    b.put(rk(2), b"two").unwrap();
-    let ha = a.commit().unwrap();
-    let hb = b.commit().unwrap();
-    assert_eq!(hb.index, ha.index + 1);
-    assert_eq!(get(&records, 1), b"one");
-    assert_eq!(get(&records, 2), b"two");
-
-    // The same record conflicts, with its key as the detail.
-    let mut a = records.begin().unwrap();
-    let mut b = records.begin().unwrap();
-    a.put(rk(1), b"a").unwrap();
-    b.put(rk(1), b"b").unwrap();
-    let ha = a.commit().unwrap();
-    match b.commit() {
-        Err(Error::Rejected {
-            reason: CommitRejection::Conflict(detail),
-            head,
-        }) => {
-            assert_eq!(detail, 1u128.to_le_bytes());
-            assert_eq!(head, ha);
-        }
-        other => panic!("unexpected {other:?}"),
-    }
-    assert_eq!(get(&records, 1), b"a");
-
-    // A type that does not merge takes only the first.
-    let mut a = plain.begin().unwrap();
-    let mut b = plain.begin().unwrap();
-    a.put(rk(1), b"a").unwrap();
-    b.put(rk(2), b"b").unwrap();
-    a.commit().unwrap();
-    assert!(matches!(
-        b.commit(),
-        Err(Error::Rejected {
-            reason: CommitRejection::Stale,
-            ..
-        })
-    ));
-    assert_eq!(get(&plain, 2), b"");
-}
-
-#[test]
-fn transact_retries_a_conflict_waits_between_attempts_and_gives_up() {
+fn the_loop_retries_a_conflict_waits_between_attempts_and_gives_up() {
     let c = cluster("magoi_transact");
-    let magoi = c.magoi(Settings {
+    let magoi = c.magoi(settings());
+    let backoff = Backoff {
         max_attempts: 3,
-        retry_backoff: Duration::from_millis(100),
-        max_backoff: Duration::from_millis(150),
-        ..settings()
-    });
-    let db = partition(&magoi, "db", RECORDS);
+        first: Duration::from_millis(100),
+        max: Duration::from_millis(150),
+    };
+    let db = partition(&magoi, "db", named::KIND);
     let other = db.clone();
     let network = c.network.clone();
 
     // Each attempt, another writer changes the record first.
     let mut starts = Vec::new();
-    let result = db.transact(|tx| {
+    let result = transact_with(&db, &backoff, |tx| {
         starts.push(network.now());
         put_all(&other, &[(1, b"theirs")]);
         tx.put(rk(1), b"mine")?;
@@ -122,16 +107,15 @@ fn transact_retries_a_conflict_waits_between_attempts_and_gives_up() {
 
     // A conflict on the first attempt only: the second commits.
     let mut attempts = 0;
-    let ((), head) = db
-        .transact(|tx| {
-            attempts += 1;
-            if attempts == 1 {
-                put_all(&other, &[(1, b"theirs again")]);
-            }
-            tx.put(rk(1), b"mine")?;
-            Ok::<_, Error>(())
-        })
-        .unwrap();
+    let ((), head) = transact_with(&db, &backoff, |tx| {
+        attempts += 1;
+        if attempts == 1 {
+            put_all(&other, &[(1, b"theirs again")]);
+        }
+        tx.put(rk(1), b"mine")?;
+        Ok::<_, Error>(())
+    })
+    .unwrap();
     assert_eq!(attempts, 2);
     assert_eq!(db.head().unwrap(), head);
     assert_eq!(get(&db, 1), b"mine");
@@ -152,16 +136,16 @@ fn an_error_from_the_closure_is_returned_and_nothing_is_sent() {
     }
     let c = cluster("magoi_closure_error");
     let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", named::KIND);
     let start = db.head().unwrap();
-    let result: Result<((), Head), Mine> = db.transact(|tx| {
+    let result: Result<((), Head), Mine> = transact(&db, |tx| {
         tx.put(rk(1), b"lost")?;
         Err(Mine::Gave)
     });
     assert!(matches!(result, Err(Mine::Gave)));
     assert_eq!(db.head().unwrap(), start);
     // A system key refused inside the closure comes back through `From`.
-    let result: Result<((), Head), Mine> = db.transact(|tx| Ok(tx.put(WRITE_SET, b"x")?));
+    let result: Result<((), Head), Mine> = transact(&db, |tx| Ok(tx.put(WRITE_SET, b"x")?));
     assert!(matches!(result, Err(Mine::Api)));
     assert_eq!(magoi.idle_addresses().len(), 1);
 }
@@ -179,9 +163,9 @@ fn in_doubt_cluster(name: &str) -> (SimCluster, Magoi<SimConnector>) {
 const AN_HOUR: Duration = Duration::from_secs(3600);
 
 #[test]
-fn transact_resumes_a_commit_in_doubt_that_was_added() {
+fn the_loop_resumes_a_commit_in_doubt_that_was_added() {
     let (mut c, magoi) = in_doubt_cluster("magoi_doubt_added");
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", named::KIND);
     let primary = primary(&mut c, "db");
     let start = db.head().unwrap();
     let before = magoi.idle_addresses();
@@ -189,15 +173,14 @@ fn transact_resumes_a_commit_in_doubt_that_was_added() {
 
     // The primary adds the commit, but its answer is lost to this client.
     let mut attempts = 0;
-    let ((), head) = db
-        .transact(|tx| {
-            attempts += 1;
-            c.network
-                .set_link_delay(primary, tx.partition_client_address(), AN_HOUR);
-            tx.put(rk(1), b"once")?;
-            Ok::<_, Error>(())
-        })
-        .unwrap();
+    let ((), head) = transact(&db, |tx| {
+        attempts += 1;
+        c.network
+            .set_link_delay(primary, tx.partition_client_address(), AN_HOUR);
+        tx.put(rk(1), b"once")?;
+        Ok::<_, Error>(())
+    })
+    .unwrap();
     assert_eq!(attempts, 1);
     assert_eq!(head.index, start.index + 1);
     assert_eq!(db.head().unwrap(), head);
@@ -212,9 +195,9 @@ fn transact_resumes_a_commit_in_doubt_that_was_added() {
 }
 
 #[test]
-fn transact_runs_again_when_a_resumed_commit_is_rejected() {
+fn the_loop_runs_again_when_a_resumed_commit_is_rejected() {
     let (mut c, magoi) = in_doubt_cluster("magoi_doubt_rejected");
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", named::KIND);
     let other = db.clone();
     let primary = primary(&mut c, "db");
 
@@ -222,19 +205,18 @@ fn transact_runs_again_when_a_resumed_commit_is_rejected() {
     // record: the resumed commit is the first the primary sees, and conflicts.
     let mut attempts = 0;
     let mut held_up = None;
-    let ((), _) = db
-        .transact(|tx| {
-            attempts += 1;
-            if attempts == 1 {
-                held_up = Some(tx.partition_client_address());
-                c.network
-                    .set_link_delay(tx.partition_client_address(), primary, AN_HOUR);
-                put_all(&other, &[(1, b"theirs")]);
-            }
-            tx.put(rk(1), b"mine")?;
-            Ok::<_, Error>(())
-        })
-        .unwrap();
+    let ((), _) = transact(&db, |tx| {
+        attempts += 1;
+        if attempts == 1 {
+            held_up = Some(tx.partition_client_address());
+            c.network
+                .set_link_delay(tx.partition_client_address(), primary, AN_HOUR);
+            put_all(&other, &[(1, b"theirs")]);
+        }
+        tx.put(rk(1), b"mine")?;
+        Ok::<_, Error>(())
+    })
+    .unwrap();
     assert_eq!(attempts, 2);
     assert_eq!(get(&db, 1), b"mine");
     assert_eq!(magoi.waits().len(), 1);
@@ -244,15 +226,15 @@ fn transact_runs_again_when_a_resumed_commit_is_rejected() {
 }
 
 #[test]
-fn transact_returns_a_commit_still_in_doubt_and_resume_finishes_it() {
+fn the_loop_returns_a_commit_still_in_doubt_and_resume_finishes_it() {
     let (c, magoi) = in_doubt_cluster("magoi_doubt_still");
-    let db = partition(&magoi, "db", RECORDS);
-    let elsewhere = partition(&magoi, "elsewhere", RECORDS);
+    let db = partition(&magoi, "db", named::KIND);
+    let elsewhere = partition(&magoi, "elsewhere", named::KIND);
 
     // Every partition server stops before the commit is sent.
     let mut attempts = 0;
     let mut sent_by = None;
-    let result = db.transact(|tx| {
+    let result = transact(&db, |tx| {
         attempts += 1;
         sent_by = Some(tx.partition_client_address());
         for i in 0..3 {

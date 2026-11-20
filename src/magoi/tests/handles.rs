@@ -4,9 +4,8 @@ use std::io;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
-use super::support::{cluster, get, partition, put_all, rk, settings};
+use super::support::{PLAIN, cluster, get, partition, put_all, rk, settings};
 use crate::magoi::*;
-use crate::partition::merge;
 use crate::test_support::{Rng, SimCluster, SimConnector, sim_client_config};
 
 /// A record as a file holds it, with a position.
@@ -106,7 +105,7 @@ fn handles_cluster(name: &str, write_buffer: usize) -> (SimCluster, Magoi<SimCon
 fn read_write_and_seek_against_a_model() {
     for (n, write_buffer) in [0, 5, 64].into_iter().enumerate() {
         let (_c, magoi) = handles_cluster(&format!("magoi_handles_{n}"), write_buffer);
-        let db = partition(&magoi, "db", RECORDS);
+        let db = partition(&magoi, "db", PLAIN);
         let mut rng = Rng::new(11 + n as u64);
         let first = rng.bytes(70);
         put_all(&db, &[(1, &first)]);
@@ -192,7 +191,7 @@ fn read_write_and_seek_against_a_model() {
 #[test]
 fn buf_reader_buf_writer_and_io_copy() {
     let (_c, magoi) = handles_cluster("magoi_bufread", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut bytes = b"line one\nline two\n".to_vec();
     bytes.extend(Rng::new(3).bytes(500));
     put_all(&db, &[(1, &bytes)]);
@@ -232,7 +231,7 @@ fn buf_reader_buf_writer_and_io_copy() {
 #[test]
 fn the_write_buffer_applies_runs_in_order_with_edits_by_method() {
     let (_c, magoi) = handles_cluster("magoi_runs", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.write_all(b"hello").unwrap();
@@ -259,7 +258,7 @@ fn the_write_buffer_applies_runs_in_order_with_edits_by_method() {
 #[test]
 fn a_seek_between_two_writes_that_continue_each_other_keeps_one_run() {
     let (_c, magoi) = handles_cluster("magoi_one_run", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.write_all(b"ab").unwrap();
@@ -288,7 +287,7 @@ fn a_seek_between_two_writes_that_continue_each_other_keeps_one_run() {
 #[test]
 fn seeks_before_the_start_fail_and_reads_past_the_end_return_nothing() {
     let (_c, magoi) = handles_cluster("magoi_seeks", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     put_all(&db, &[(1, b"abc")]);
     let tx = db.begin().unwrap();
     let mut record = tx.record(rk(1)).unwrap();
@@ -308,32 +307,29 @@ fn seeks_before_the_start_fail_and_reads_past_the_end_return_nothing() {
 }
 
 #[test]
-fn a_record_cut_to_nothing_is_gone_and_system_keys_open_for_reading_only() {
+fn a_record_cut_to_nothing_is_gone_and_a_system_key_opens_for_writing() {
     let (_c, magoi) = handles_cluster("magoi_cut", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     put_all(&db, &[(1, b"abc")]);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.truncate(0).unwrap();
     handle.finish().unwrap();
     assert_eq!(tx.len(rk(1)).unwrap(), 0);
-    assert!(matches!(
-        tx.record_mut(WRITE_SET),
-        Err(Error::SystemKey(key)) if key == WRITE_SET
-    ));
-    // The write set of the commit before, one entry, which `record` can read.
-    assert_eq!(
-        tx.record(WRITE_SET).unwrap().len(),
-        merge::WRITE_SET_ENTRY_BYTES as u64
-    );
+    // The tree transaction knows no system key: the last key opens for writing.
+    let last = rk(u128::MAX);
+    let mut handle = tx.record_mut(last).unwrap();
+    handle.write_all(b"mine").unwrap();
+    handle.finish().unwrap();
     tx.commit().unwrap();
     assert_eq!(get(&db, 1), b"");
+    assert_eq!(db.view().unwrap().get(last).unwrap(), b"mine");
 }
 
 #[test]
 fn a_handle_that_only_reads_notes_nothing() {
     let (_c, magoi) = handles_cluster("magoi_reader", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     put_all(&db, &[(1, b"abc")]);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -342,7 +338,8 @@ fn a_handle_that_only_reads_notes_nothing() {
     handle.seek(SeekFrom::Start(1)).unwrap();
     handle.finish().unwrap();
     assert_eq!(all, b"abc");
-    assert_eq!(tx.noted().unwrap(), []);
+    assert_eq!(tx.edits().count(), 0);
+    assert!(!tx.has_pending());
 }
 
 /// A transaction whose block client has never read the leaves of record 1: the
@@ -397,7 +394,7 @@ fn start_block_servers(c: &SimCluster) {
 #[test]
 fn a_dropped_handles_failure_is_returned_by_commit() {
     let (c, magoi) = cold_cluster("magoi_dropped_handle");
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     // Opening reads branches only.
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -418,7 +415,7 @@ fn a_dropped_handles_failure_is_returned_by_commit() {
 #[test]
 fn finish_reports_a_failure_itself() {
     let (c, magoi) = cold_cluster("magoi_finish_fails");
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let base = tx.base();
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -444,7 +441,7 @@ fn failed_edits_by_method_leave_the_handle_as_it_was() {
     ];
     for (name, edit) in edits {
         let (c, magoi) = cold_cluster(&format!("magoi_failed_{name}"));
-        let db = partition(&magoi, "db", RECORDS);
+        let db = partition(&magoi, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let mut handle = tx.record_mut(rk(1)).unwrap();
         handle.seek(SeekFrom::Start(40)).unwrap();
@@ -473,7 +470,7 @@ fn a_failed_insert_in_pieces_leaves_the_length_the_tree_has() {
         let (c, magoi) = cold_cluster_with(&format!("magoi_pieces_{large_write}"), |s| {
             s.tree_memory_budget = 64;
         });
-        let db = partition(&magoi, "db", RECORDS);
+        let db = partition(&magoi, "db", PLAIN);
         let mut tx = db.begin().unwrap();
         let mut handle = tx.record_mut(rk(1)).unwrap();
         stop_block_servers(&c);
@@ -505,7 +502,7 @@ fn a_failed_insert_in_pieces_leaves_the_length_the_tree_has() {
 #[test]
 fn a_length_that_cannot_be_read_again_is_read_at_the_next_operation() {
     let (c, magoi) = cold_cluster_with("magoi_stale_length", |s| s.block_client.cache_budget = 0);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.seek(SeekFrom::Start(40)).unwrap();
@@ -531,7 +528,7 @@ fn a_length_that_cannot_be_read_again_is_read_at_the_next_operation() {
 fn a_dropped_run_takes_the_position_back_to_its_start() {
     for by_flush in [false, true] {
         let (c, magoi) = cold_cluster(&format!("magoi_dropped_run_{by_flush}"));
-        let db = partition(&magoi, "db", RECORDS);
+        let db = partition(&magoi, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let mut handle = tx.record_mut(rk(1)).unwrap();
         handle.seek(SeekFrom::Start(40)).unwrap();
@@ -566,7 +563,7 @@ fn a_failed_append_leaves_the_handle_as_it_was() {
     for gathered in [false, true] {
         let name = format!("magoi_failed_append_{gathered}");
         let (c, magoi) = cold_cluster_with(&name, |s| s.block_client.cache_budget = 0);
-        let db = partition(&magoi, "db", RECORDS);
+        let db = partition(&magoi, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let mut handle = tx.record_mut(rk(1)).unwrap();
         handle.seek(SeekFrom::Start(40)).unwrap();
@@ -592,7 +589,7 @@ fn a_failed_append_leaves_the_handle_as_it_was() {
     let (c, magoi) = cold_cluster_with("magoi_dropped_appender", |s| {
         s.block_client.cache_budget = 0
     });
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let mut appender = tx.appender(rk(1)).unwrap();
     stop_block_servers(&c);
@@ -608,23 +605,27 @@ fn a_failed_append_leaves_the_handle_as_it_was() {
 /// way and leave some of them.
 #[test]
 fn a_failed_append_or_compaction_is_noted_as_one() {
-    use crate::magoi::tx::Noted;
     let (c, magoi) = cold_cluster_with("magoi_failed_kinds", |s| s.block_client.cache_budget = 0);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     // Small appends, committed one at a time, so record 1 has fragments.
     for i in 0..4u8 {
-        db.transact(|tx| tx.append(rk(1), &[i; 5])).unwrap();
+        let mut tx = db.begin().unwrap();
+        tx.append(rk(1), &[i; 5]).unwrap();
+        tx.commit().unwrap();
     }
     let mut tx = db.begin().unwrap();
     stop_block_servers(&c);
     assert!(matches!(tx.append(rk(2), b"new"), Err(Error::Tree(_))));
     assert!(matches!(tx.compact(rk(1)), Err(Error::Tree(_))));
-    assert_eq!(tx.noted_kind(rk(2)), Some(Noted::Appended));
-    assert_eq!(tx.noted_kind(rk(1)), Some(Noted::Compacted));
+    let kinds: Vec<_> = tx.edits().collect();
+    assert_eq!(
+        kinds,
+        [(rk(1), EditKind::Compacted), (rk(2), EditKind::Appended)]
+    );
     start_block_servers(&c);
     // With the servers back, the compaction runs, and the key stays compacted.
     assert!(tx.compact(rk(1)).unwrap());
-    assert_eq!(tx.noted_kind(rk(1)), Some(Noted::Compacted));
+    assert_eq!(tx.edits().next(), Some((rk(1), EditKind::Compacted)));
 }
 
 /// Which bytes of a record are holes, kept beside a [`FileModel`] within one
@@ -689,7 +690,7 @@ impl HoleMap {
 fn seek_data_and_seek_hole_against_a_model() {
     for (n, write_buffer) in [0, 64].into_iter().enumerate() {
         let (_c, magoi) = handles_cluster(&format!("magoi_holes_{n}"), write_buffer);
-        let db = partition(&magoi, "db", RECORDS);
+        let db = partition(&magoi, "db", PLAIN);
         let mut rng = Rng::new(31 + n as u64);
         let first = rng.bytes(40);
         put_all(&db, &[(1, &first)]);
@@ -788,7 +789,7 @@ fn seek_data_and_seek_hole_against_a_model() {
 #[test]
 fn a_record_finds_its_holes_in_a_view_and_a_transaction() {
     let (_c, magoi) = handles_cluster("magoi_view_holes", 64);
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     let mut rec = tx.record_mut(rk(1)).unwrap();
     rec.write_all(&[7; 20]).unwrap();

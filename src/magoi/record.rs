@@ -4,9 +4,9 @@
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use super::tx::Noted;
-use super::{Connector, Error, LocalConnector, Store, Tx, check_key};
-use crate::btree::{BTree, Cursor, RecordKey};
+use super::tx::EditKind;
+use super::{BlockStore, Connector, Error, LocalConnector, Store, Tx};
+use crate::btree::{self, BTree, Cursor, RecordKey};
 
 /// Where a seek lands, or `InvalidInput` for a position before the start or past
 /// `u64::MAX`. The position is left alone when it fails.
@@ -32,24 +32,40 @@ fn moved(position: &mut u64, found: Option<u64>) -> Option<u64> {
     found
 }
 
-/// A read-only handle on one record of a transaction or a view.
+/// A read-only handle on one record of a [`Snapshot`](super::Snapshot): a transaction,
+/// a view, or a version of a tree in a merge function. `S` is the block store the tree
+/// reads from.
 ///
 /// It learns the record's length when it opens, and nothing can change the record
 /// while it is open, so seeking from the end costs no walk. A read past the end
 /// returns `Ok(0)`. It reads through a [`Cursor`], so reads that go on from one another
 /// read each branch and leaf once, and [`seek_data`](Self::seek_data) and
 /// [`seek_hole`](Self::seek_hole) find the record's holes without reading a leaf.
-pub struct Record<'a, C: Connector = LocalConnector> {
-    tree: &'a BTree<Store<C>>,
+pub struct Record<'a, S: BlockStore> {
+    tree: &'a BTree<S>,
     cursor: Cursor,
     position: u64,
 }
 
-impl<'a, C: Connector> Record<'a, C> {
-    pub(super) fn open(tree: &'a BTree<Store<C>>, key: RecordKey) -> Result<Self, Error> {
+impl<'a, S: BlockStore> Record<'a, S> {
+    /// A handle on the record in `tree`'s working tree, pending changes included.
+    pub(crate) fn open(tree: &'a BTree<S>, key: RecordKey) -> Result<Self, Error> {
         Ok(Self {
             tree,
             cursor: tree.cursor(key)?,
+            position: 0,
+        })
+    }
+
+    /// A handle on the record as of the stored version `at`.
+    pub(crate) fn open_at(
+        tree: &'a BTree<S>,
+        at: btree::Snapshot,
+        key: RecordKey,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            tree,
+            cursor: tree.cursor_at(at, key)?,
             position: 0,
         })
     }
@@ -88,7 +104,7 @@ impl<'a, C: Connector> Record<'a, C> {
     }
 }
 
-impl<C: Connector> fmt::Debug for Record<'_, C> {
+impl<S: BlockStore> fmt::Debug for Record<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Record")
             .field("key", &self.key())
@@ -98,7 +114,7 @@ impl<C: Connector> fmt::Debug for Record<'_, C> {
     }
 }
 
-impl<C: Connector> Read for Record<'_, C> {
+impl<S: BlockStore> Read for Record<'_, S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self
             .cursor
@@ -109,7 +125,7 @@ impl<C: Connector> Read for Record<'_, C> {
     }
 }
 
-impl<C: Connector> Seek for Record<'_, C> {
+impl<S: BlockStore> Seek for Record<'_, S> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         self.position = seek_target(from, self.position, self.len())?;
         Ok(self.position)
@@ -165,7 +181,6 @@ pub struct RecordMut<'a, C: Connector = LocalConnector> {
 
 impl<'a, C: Connector> RecordMut<'a, C> {
     pub(super) fn open(tx: &'a mut Tx<C>, key: RecordKey) -> Result<Self, Error> {
-        check_key(key)?;
         let cursor = tx.tree().cursor(key)?;
         let applied = cursor.len();
         let capacity = tx.partition().magoi.inner.settings.write_buffer;
@@ -262,7 +277,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     }
 
     /// Adds `bytes` at the record's end, wherever the position is, as an explicit
-    /// append: in a `records` partition it merges with other clients' appends, as
+    /// append, which a model may merge with other clients' appends, as
     /// [`Tx::append`] does. It first applies gathered writes, so a write at the end
     /// followed by an append is an ordinary change. Appended bytes are gathered as
     /// writes are, up to `write_buffer`, and applied as one append; `len` counts them.
@@ -379,7 +394,9 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     /// Applies `bytes` as one explicit append.
     fn append_now(&mut self, bytes: &[u8]) -> Result<(), Error> {
         let end = self.applied;
-        self.edit_as(Noted::Appended, end, |tree, key, _| tree.append(key, bytes))?;
+        self.edit_as(EditKind::Appended, end, |tree, key, _| {
+            tree.append(key, bytes)
+        })?;
         self.applied += bytes.len() as u64;
         Ok(())
     }
@@ -410,7 +427,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         self.edit_at(self.position, f)
     }
 
-    /// Notes the key in the write set, then applies one edit at `at`. A handle that
+    /// Notes the key in the edit log, then applies one edit at `at`. A handle that
     /// only reads notes nothing. After a failure it reads the length again, since an
     /// edit applied in pieces, a large insert, may have left some of them; if that
     /// fails too, the next operation reads it first.
@@ -419,13 +436,13 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         at: u64,
         f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
     ) -> Result<(), Error> {
-        self.edit_as(Noted::Replaced, at, f)
+        self.edit_as(EditKind::Changed, at, f)
     }
 
     /// [`edit_at`](Self::edit_at), noting the key as `kind`.
     fn edit_as(
         &mut self,
-        kind: Noted,
+        kind: EditKind,
         at: u64,
         f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
     ) -> Result<(), Error> {
@@ -594,13 +611,12 @@ impl<C: Connector> Write for Appender<'_, C> {
 
 impl<C: Connector> Tx<C> {
     /// A read-only handle on a record, at position 0. A missing record reads as empty.
-    /// System keys can be read.
-    pub fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+    pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, Error> {
         Record::open(self.tree(), key)
     }
 
     /// A handle that reads and writes a record, at position 0. A missing record is
-    /// fine: it exists once something is written. It refuses a system key.
+    /// fine: it exists once something is written.
     pub fn record_mut(&mut self, key: RecordKey) -> Result<RecordMut<'_, C>, Error> {
         RecordMut::open(self, key)
     }

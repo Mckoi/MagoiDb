@@ -4,7 +4,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use super::Error;
-use crate::magoi::{Connector, Record, RecordKey, Snapshot};
+use crate::magoi::{BlockStore, Record, RecordKey, Snapshot};
 
 /// An element of a fixed-width collection: always `WIDTH` bytes.
 ///
@@ -179,16 +179,13 @@ pub(super) fn decode_key<K: SevenBitKey>(bytes: &[u8]) -> Option<K> {
 /// A record opened for reading: the one way the library reads. It knows the record's
 /// length from when it was opened, and refuses to read past it, so a call that checks
 /// lengths first never meets an unexpected end.
-pub(super) struct Reader<'a, C: Connector> {
-    record: Record<'a, C>,
+pub(super) struct Reader<'a, B: BlockStore> {
+    record: Record<'a, B>,
 }
 
-impl<'a, C: Connector> Reader<'a, C> {
+impl<'a, B: BlockStore> Reader<'a, B> {
     /// Opens the record: one walk of the tree.
-    pub(super) fn open<S: Snapshot<Connector = C>>(
-        s: &'a S,
-        key: RecordKey,
-    ) -> Result<Self, Error> {
+    pub(super) fn open<S: Snapshot<Store = B>>(s: &'a S, key: RecordKey) -> Result<Self, Error> {
         #[cfg(test)]
         counter::add(|c| c.opens += 1);
         Ok(Self {
@@ -230,11 +227,13 @@ impl<'a, C: Connector> Reader<'a, C> {
     }
 }
 
-/// The calls that change a transaction's records, and its length, which every edit
-/// goes through, so that the tests can count them. Each is a walk of the tree.
+/// The calls that change records, and the length a call reads before it edits, which
+/// every edit goes through, so that the tests can count them. Each is a walk of the
+/// tree. They take an [`Edit`](crate::magoi::Edit): a transaction, a model's handle or
+/// a merge.
 pub(super) mod edit {
     use super::Error;
-    use crate::magoi::{Connector, RecordKey, Tx};
+    use crate::magoi::{Edit, RecordKey, Snapshot};
 
     fn count() {
         #[cfg(test)]
@@ -242,69 +241,62 @@ pub(super) mod edit {
     }
 
     /// The record's length: one walk, counted as an open.
-    pub(in super::super) fn len<C: Connector>(tx: &Tx<C>, key: RecordKey) -> Result<u64, Error> {
+    pub(in super::super) fn len(s: &impl Snapshot, key: RecordKey) -> Result<u64, Error> {
         #[cfg(test)]
         super::counter::add(|c| c.opens += 1);
-        Ok(tx.len(key)?)
+        Ok(s.len(key)?)
     }
 
-    pub(in super::super) fn insert<C: Connector>(
-        tx: &mut Tx<C>,
+    pub(in super::super) fn insert(
+        e: &mut impl Edit,
         key: RecordKey,
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), Error> {
         count();
-        Ok(tx.insert(key, offset, bytes)?)
+        Ok(e.insert(key, offset, bytes)?)
     }
 
-    pub(in super::super) fn delete<C: Connector>(
-        tx: &mut Tx<C>,
+    pub(in super::super) fn delete(
+        e: &mut impl Edit,
         key: RecordKey,
         offset: u64,
         n: u64,
     ) -> Result<(), Error> {
         count();
-        Ok(tx.delete(key, offset, n)?)
+        Ok(e.delete(key, offset, n)?)
     }
 
     /// An explicit append.
-    pub(in super::super) fn append<C: Connector>(
-        tx: &mut Tx<C>,
+    pub(in super::super) fn append(
+        e: &mut impl Edit,
         key: RecordKey,
         bytes: &[u8],
     ) -> Result<(), Error> {
         count();
-        Ok(tx.append(key, bytes)?)
+        Ok(e.append(key, bytes)?)
     }
 
-    /// Overwrites `bytes` at `offset`, which with `bytes` is within the record, through
-    /// a writable handle: one walk to open it and one edit.
-    pub(in super::super) fn overwrite<C: Connector>(
-        tx: &mut Tx<C>,
+    /// Overwrites `bytes` at `offset`, which with `bytes` is within the record: one
+    /// edit.
+    pub(in super::super) fn overwrite(
+        e: &mut impl Edit,
         key: RecordKey,
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        use std::io::{Seek, SeekFrom, Write};
-        #[cfg(test)]
-        super::counter::add(|c| c.opens += 1);
         count();
-        let mut handle = tx.record_mut(key)?;
-        handle.seek(SeekFrom::Start(offset))?;
-        handle.write_all(bytes)?;
-        handle.finish()?;
-        Ok(())
+        Ok(e.overwrite(key, offset, bytes)?)
     }
 
     /// Replaces the whole record.
-    pub(in super::super) fn put<C: Connector>(
-        tx: &mut Tx<C>,
+    pub(in super::super) fn put(
+        e: &mut impl Edit,
         key: RecordKey,
         bytes: &[u8],
     ) -> Result<(), Error> {
         count();
-        Ok(tx.put(key, bytes)?)
+        Ok(e.put(key, bytes)?)
     }
 }
 
@@ -321,7 +313,7 @@ pub(crate) mod counter {
         pub(crate) reads: u64,
         /// Bytes those reads asked for.
         pub(crate) bytes: u64,
-        /// Edits of a transaction's records.
+        /// Edits of records.
         pub(crate) edits: u64,
     }
 

@@ -6,7 +6,8 @@ use std::collections::VecDeque;
 use super::support::{Model, Sim, all, err, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{RECORDS, Snapshot, Tx};
+use crate::magoi::{Edit, Snapshot, Store};
+use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 
 struct Arrivals {
@@ -19,7 +20,7 @@ struct Arrivals {
 }
 
 impl Model for Arrivals {
-    fn step(&mut self, tx: &mut Tx<Sim>, rng: &mut Rng) {
+    fn step(&mut self, tx: &mut impl Edit, rng: &mut Rng) {
         match rng.below(8) {
             0 | 1 => {
                 let v = rng.next();
@@ -48,7 +49,7 @@ impl Model for Arrivals {
         }
     }
 
-    fn check<S: Snapshot<Connector = Sim>>(&self, s: &S, rng: &mut Rng) {
+    fn check<S: Snapshot<Store = Store<Sim>>>(&self, s: &S, rng: &mut Rng) {
         // A queue has no `iter`: its record read as the list it is.
         let whole: FixedList<u64> = FixedList::at(self.queue.key());
         assert_eq!(all(whole.iter(s)), Vec::from(self.want_queue.clone()));
@@ -75,7 +76,7 @@ impl Model for Arrivals {
 
 #[test]
 fn the_arrival_classes_match_the_standard_collections() {
-    for (seed, kind) in [(1, PLAIN), (2, RECORDS)] {
+    for (seed, kind) in [(1, PLAIN), (2, named::KIND)] {
         let mut model = Arrivals {
             queue: Queue::at(rk(1)),
             want_queue: VecDeque::new(),

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use super::support::{Session, cluster_setup, create, locate};
-use crate::partition::merge;
+use crate::model::named;
 use crate::test_support::partition_server_id;
 use crate::transport::sim::SimConfig;
 use crate::wire::Message;
@@ -17,7 +17,7 @@ use crate::wire::Message;
 fn a_member_losing_power_while_appending_has_told_no_client() {
     use crate::transport::sim::Crash;
     let mut c = cluster_setup("crash_commit_one_member", SimConfig::default(), 1, |_| {});
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut a = Session::new(&mut c, "db");
     a.commit(&[(1, b"one")]).unwrap();
     let member = c.partition_servers[0];
@@ -45,7 +45,7 @@ fn a_member_losing_power_while_appending_has_told_no_client() {
 fn a_replica_restarted_with_an_unsynced_tail_keeps_the_entries_it_then_acknowledges() {
     use crate::transport::sim::Crash;
     let mut c = cluster_setup("crash_replica_open", SimConfig::default(), 3, |_| {});
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut a = Session::new(&mut c, "db");
     a.commit(&[(1, b"one")]).unwrap();
     let probe = c.endpoint();

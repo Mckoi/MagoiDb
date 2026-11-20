@@ -6,7 +6,7 @@ use std::ops::RangeBounds;
 use super::codec::{Reader, edit};
 use super::fixed_list::encode;
 use super::{Error, FixedIter, FixedList, FixedWidth};
-use crate::magoi::{Connector, RecordKey, Snapshot, Tx};
+use crate::magoi::{Edit, RecordKey, Snapshot};
 
 /// A queue of fixed-width elements: pushed at the end, popped at the front. Each call
 /// is one walk of the tree, and an edit adds one edit; popping deletes the front slot,
@@ -16,9 +16,9 @@ pub struct Queue<T> {
 }
 
 /// A log of fixed-width elements, added at the end by explicit appends
-/// (`Tx::append`): in a `records` partition, appends by two clients merge, and the
+/// (`Edit::append`): in a `named` partition, appends by two clients merge, and the
 /// later commit's elements land after the earlier's. The tree stores each commit's
-/// appends as leaves of their own, which `Tx::compact` on the record's key packs; the
+/// appends as leaves of their own, which `Edit::compact` on the record's key packs; the
 /// log has no call for that, since its cost grows with the part of the record it
 /// rewrites.
 ///
@@ -65,12 +65,12 @@ descriptor!(AppendLog);
 
 impl<T: FixedWidth> Queue<T> {
     /// Adds `value` at the end, as an ordinary insert.
-    pub fn push<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<(), Error> {
+    pub fn push(&self, tx: &mut impl Edit, value: &T) -> Result<(), Error> {
         self.list.push(tx, value)
     }
 
     /// Removes the element at the front and returns it, or `None` if the queue is empty.
-    pub fn pop<C: Connector>(&self, tx: &mut Tx<C>) -> Result<Option<T>, Error> {
+    pub fn pop(&self, tx: &mut impl Edit) -> Result<Option<T>, Error> {
         let (mut reader, n) = self.list.open(&*tx)?;
         if n == 0 {
             return Ok(None);
@@ -97,7 +97,7 @@ impl<T: FixedWidth> Queue<T> {
 
 impl<T: FixedWidth> AppendLog<T> {
     /// Adds `value` at the end as an explicit append. It reads nothing.
-    pub fn append<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<(), Error> {
+    pub fn append(&self, tx: &mut impl Edit, value: &T) -> Result<(), Error> {
         edit::append(tx, self.list.key(), &encode(value))
     }
 
@@ -115,7 +115,7 @@ impl<T: FixedWidth> AppendLog<T> {
     }
 
     /// Every element, in order, as [`FixedList::iter`] reads them.
-    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Store>, Error> {
         self.list.iter(s)
     }
 
@@ -124,7 +124,7 @@ impl<T: FixedWidth> AppendLog<T> {
         &self,
         s: &'s S,
         range: impl RangeBounds<u64>,
-    ) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    ) -> Result<FixedIter<'s, T, S::Store>, Error> {
         self.list.range(s, range)
     }
 }
@@ -132,8 +132,8 @@ impl<T: FixedWidth> AppendLog<T> {
 /// A counter in a record of 8 bytes, a big-endian `u64`. A missing record counts as 0,
 /// so the first number `next` returns is 1.
 ///
-/// In a `records` partition two transactions that take a number from one sequence
-/// conflict, and `transact` runs the second again: numbers are never given twice.
+/// In a `named` partition two transactions that take a number from one sequence
+/// conflict, and the second is rejected, to run again: numbers are never given twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sequence {
     key: RecordKey,
@@ -150,7 +150,7 @@ impl Sequence {
 
     /// Adds 1 to the number, stores it and returns it. [`Error::Overflow`] at
     /// `u64::MAX`.
-    pub fn next<C: Connector>(&self, tx: &mut Tx<C>) -> Result<u64, Error> {
+    pub fn next(&self, tx: &mut impl Edit) -> Result<u64, Error> {
         let next = self.current(&*tx)?.checked_add(1).ok_or(Error::Overflow)?;
         edit::put(tx, self.key, &next.to_be_bytes())?;
         Ok(next)

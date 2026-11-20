@@ -6,7 +6,7 @@ use std::ops::{Bound, RangeBounds};
 
 use super::fixed_list::encode;
 use super::{Error, FixedIter, FixedList, FixedWidth, Search};
-use crate::magoi::{Connector, RecordKey, Snapshot, Tx};
+use crate::magoi::{Edit, RecordKey, Snapshot};
 
 /// A list of fixed-width elements kept in `T`'s order. It keeps duplicates, in the
 /// order they came.
@@ -27,9 +27,8 @@ pub struct SortedSet<T> {
 
 /// A map of fixed-width keys to fixed-width values, kept in `K`'s order: slots of a
 /// key and then its value, one slot a key. Its calls cost what [`SortedList`]'s do,
-/// but for two: an `insert` of a key that is there overwrites the value through a
-/// writable handle, which is one more walk of the tree, and `range` makes two
-/// searches.
+/// but for one: `range` makes two searches. An `insert` of a key that is there
+/// overwrites the value, one edit, as an insert of a new key inserts its slot.
 pub struct SortedMap<K, V> {
     list: FixedList<(K, V)>,
 }
@@ -73,13 +72,13 @@ descriptor!(SortedMap<K, V>);
 impl<T: FixedWidth + Ord> SortedList<T> {
     /// Inserts `value` after any equal ones (at an upper bound), so equal values stay
     /// in the order they came.
-    pub fn insert<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<(), Error> {
+    pub fn insert(&self, tx: &mut impl Edit, value: &T) -> Result<(), Error> {
         let at = self.list.upper_bound_by(&*tx, by(value))?;
         self.list.insert_slot(tx, at, &encode(value))
     }
 
     /// Removes the first element equal to `value`, and returns whether there was one.
-    pub fn remove<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<bool, Error> {
+    pub fn remove(&self, tx: &mut impl Edit, value: &T) -> Result<bool, Error> {
         remove(self.list, tx, value)
     }
 
@@ -106,7 +105,7 @@ impl<T: FixedWidth + Ord> SortedList<T> {
     }
 
     /// Every element, in order, as [`FixedList::iter`] reads them.
-    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Store>, Error> {
         self.list.iter(s)
     }
 
@@ -115,14 +114,14 @@ impl<T: FixedWidth + Ord> SortedList<T> {
         &self,
         s: &'s S,
         range: impl RangeBounds<u64>,
-    ) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    ) -> Result<FixedIter<'s, T, S::Store>, Error> {
         self.list.range(s, range)
     }
 }
 
 impl<T: FixedWidth + Ord> SortedSet<T> {
     /// Inserts `value` unless an equal one is there, and returns whether it did.
-    pub fn insert<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<bool, Error> {
+    pub fn insert(&self, tx: &mut impl Edit, value: &T) -> Result<bool, Error> {
         match self.list.search_by(&*tx, by(value))? {
             Search::Found(_) => Ok(false),
             Search::Missing(at) => {
@@ -133,7 +132,7 @@ impl<T: FixedWidth + Ord> SortedSet<T> {
     }
 
     /// Removes the element equal to `value`, and returns whether there was one.
-    pub fn remove<C: Connector>(&self, tx: &mut Tx<C>, value: &T) -> Result<bool, Error> {
+    pub fn remove(&self, tx: &mut impl Edit, value: &T) -> Result<bool, Error> {
         remove(self.list, tx, value)
     }
 
@@ -160,7 +159,7 @@ impl<T: FixedWidth + Ord> SortedSet<T> {
     }
 
     /// Every element, in order, as [`FixedList::iter`] reads them.
-    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    pub fn iter<'s, S: Snapshot>(&self, s: &'s S) -> Result<FixedIter<'s, T, S::Store>, Error> {
         self.list.iter(s)
     }
 
@@ -169,7 +168,7 @@ impl<T: FixedWidth + Ord> SortedSet<T> {
         &self,
         s: &'s S,
         range: impl RangeBounds<u64>,
-    ) -> Result<FixedIter<'s, T, S::Connector>, Error> {
+    ) -> Result<FixedIter<'s, T, S::Store>, Error> {
         self.list.range(s, range)
     }
 }
@@ -177,12 +176,7 @@ impl<T: FixedWidth + Ord> SortedSet<T> {
 impl<K: FixedWidth + Ord, V: FixedWidth> SortedMap<K, V> {
     /// Sets `key`'s value, and returns the old one. A key that is there has its value
     /// overwritten in place; a new key's slot is inserted where it belongs.
-    pub fn insert<C: Connector>(
-        &self,
-        tx: &mut Tx<C>,
-        key: &K,
-        value: &V,
-    ) -> Result<Option<V>, Error> {
+    pub fn insert(&self, tx: &mut impl Edit, key: &K, value: &V) -> Result<Option<V>, Error> {
         match self.find(&*tx, key)? {
             (Search::Found(at), old) => {
                 self.list.overwrite_slot(tx, at, K::WIDTH, &encode(value))?;
@@ -202,7 +196,7 @@ impl<K: FixedWidth + Ord, V: FixedWidth> SortedMap<K, V> {
     }
 
     /// Removes `key`, and returns its value.
-    pub fn remove<C: Connector>(&self, tx: &mut Tx<C>, key: &K) -> Result<Option<V>, Error> {
+    pub fn remove(&self, tx: &mut impl Edit, key: &K) -> Result<Option<V>, Error> {
         match self.find(&*tx, key)? {
             (Search::Found(at), old) => {
                 self.list.delete_slot(tx, at)?;
@@ -230,7 +224,7 @@ impl<K: FixedWidth + Ord, V: FixedWidth> SortedMap<K, V> {
     pub fn iter<'s, S: Snapshot>(
         &self,
         s: &'s S,
-    ) -> Result<FixedIter<'s, (K, V), S::Connector>, Error> {
+    ) -> Result<FixedIter<'s, (K, V), S::Store>, Error> {
         self.list.iter(s)
     }
 
@@ -240,7 +234,7 @@ impl<K: FixedWidth + Ord, V: FixedWidth> SortedMap<K, V> {
         &self,
         s: &'s S,
         range: impl RangeBounds<K>,
-    ) -> Result<FixedIter<'s, (K, V), S::Connector>, Error> {
+    ) -> Result<FixedIter<'s, (K, V), S::Store>, Error> {
         let (mut reader, n) = self.list.open(s)?;
         let mut bound = |key: &K, upper: bool| {
             let cmp = |(k, _): &(K, V)| Ok(k.cmp(key));
@@ -281,9 +275,9 @@ fn by<T: Ord>(value: &T) -> impl FnMut(&T) -> Result<Ordering, Error> {
 }
 
 /// Removes the first element equal to `value`, and returns whether there was one.
-fn remove<T: FixedWidth + Ord, C: Connector>(
+fn remove<T: FixedWidth + Ord>(
     list: FixedList<T>,
-    tx: &mut Tx<C>,
+    tx: &mut impl Edit,
     value: &T,
 ) -> Result<bool, Error> {
     match list.search_by(&*tx, by(value))? {

@@ -5,8 +5,9 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-20 November 2026, after the collections plan was built (section 12, not committed
-yet). The source reorganisation (section 11) was committed as `678373c`. Every item of
+20 November 2026, after the data-model plan was built (section 12, not committed yet).
+The collections plan was committed as `d07caff`, and the data-model plan, written,
+as `93b3731`. The source reorganisation (section 11) was committed as `678373c`. Every item of
 the original request is done; section 12 lists what remains.
 Committed before it:
 throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`, the client
@@ -710,18 +711,30 @@ scheduled: each is for the user to take up or leave.
 
 ### Built, not committed yet
 
-- **The collections plan** (`docs/collections-plan.md`), written and built on 20
-  November 2026: `db::collections`, a library of collection classes, each stored in
-  one record and built on the public calls of `db::magoi`, with the `Snapshot` trait
-  added to `magoi` for it. All seven build steps are done; the gate of step 1 passed
-  (the plan's section 10 example compiled as written). Its Implementation notes give
-  each step's report, where the code fills in what the plan left open, the mutations,
-  and the batch test's numbers. `docs/client/collections.md` is its guide, and
-  `.claude/rules/collections.md` describes the source. 477 tests pass (474 unit and 3
-  doc), with clippy and fmt. A second reader reviewed it the same day and found no
-  correctness bug; the test gaps and doc errors it found are fixed (the notes' "After
-  a review"). Nothing of it is committed. Its section 15 lists what it leaves for later; the batch
-  test's numbers (in the notes) bear on the first two items there.
+- **The data-model plan** (`docs/data-model-plan.md`), written on 20 November 2026
+  from a design discussion with the user (committed as `93b3731`), and built the same
+  day, all six steps: a data model layer between the client and the tree transaction,
+  the model library `db::model`, and one reference model, `named` (records by key, as
+  `records` had them, and a catalog of names kept with an operation log that the merge
+  replays), which replaced the `records` type. `magoi::Tx` lost the write set, the
+  system-key checks, `put_system` and `transact`; `LocalConfig::default()` has an
+  empty registry, so an application passes `model::registry()`. The user passed step
+  1's gate ("Yes, build step 2"), then said to build steps 3 to 6 straight through.
+  The plan's Implementation notes give each step's report: what was built, where the
+  code departs from the plan (among them `Stop` brought into step 3, the catalog's
+  delete named `delete_name`, `named::Error::WrongType`, `At`'s own reads, and the
+  defaults dropped from the readers' type parameters), the tests moved and the
+  deliberate breaks each caught. `.claude/rules/model.md` describes the source, and
+  the client guide was rewritten on the handle. 510 unit tests and 5 doc tests pass,
+  with clippy and fmt; the load tool's `all` ran on the development PC. Nothing of it
+  is committed. The plan's section 20
+  lists what it leaves for later. A review by a second reader (a Fable agent) the same day
+  found three merge defects and a partial-failure risk; two were fixed with tests
+  (the plan's notes, "After the review"), and at the user's word the third: a bare
+  `magoi::Tx` on a `named` partition, which could publish half a transaction off the
+  head, is now refused (each handle commit carries a stamp of its base's index). Left
+  as a known limit, stated in the guide: a raw write of a name's key after the name
+  was created merges (finding 3).
 
 ### To do now
 
@@ -740,20 +753,6 @@ scheduled: each is for the user to take up or leave.
   It is aimed at what step 5 left: reads beside writers wait for the sync point's
   `fsync` (the throughput plan's notes, "Step 5: the numbers with direct answers", have
   the case to beat).
-- **The data-model plan** (`docs/data-model-plan.md`), written on 20 November 2026 from
-  a design discussion with the user: a data model layer between the client and the
-  tree transaction, a model library (`db::model`), and one reference model, `named`,
-  which replaces the `records` type (the user said `records` need not be kept, and
-  that the library should have one partition type). `magoi::Tx` loses the write set,
-  the system-key checks and `transact`. Its first sixteen assumptions are answered:
-  the user chose keyed records plus names for the reference model, accepted the rest
-  as written, and changed one (the reference model has no retry loop; the library
-  keeps the backoff parts). A second reader reviewed it against the code the same
-  day, and it was revised for what the review found: a delete in the reference model
-  that lost a conflict, the catalog made a set of names, the hash named, and smaller
-  points, all listed in its "From the review" section. The user accepted the eleven
-  assumptions that revision added (17 to 27) as written, so every assumption is
-  answered. Nothing is built. Its build step 1 is a gate.
 
 ### Waiting for the user's decision
 

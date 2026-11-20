@@ -7,14 +7,15 @@ use super::support::{PLAIN, cluster, cluster_with, get, partition, put_all, rk, 
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError};
 use crate::magoi::*;
-use crate::partition::merge::{self, Decision, MergeFunction, Proposal};
+use crate::model::named;
+use crate::partition::merge::{Decision, MergeFunction, Proposal};
 use crate::test_support::Rng;
 
 #[test]
 fn edits_by_offset_against_a_model() {
     let c = cluster("magoi_model");
     let magoi = c.magoi(settings());
-    for (kind, seed) in [(RECORDS, 7), (PLAIN, 7), (RECORDS, 13), (PLAIN, 13)] {
+    for (kind, seed) in [(PLAIN, 7), (PLAIN, 13)] {
         let db = partition(&magoi, &format!("{kind}-{seed}"), kind);
         let mut rng = Rng::new(seed);
         let mut model: BTreeMap<u128, Vec<u8>> = BTreeMap::new();
@@ -95,32 +96,31 @@ fn edits_by_offset_against_a_model() {
 }
 
 #[test]
-fn system_keys_are_refused_by_every_edit() {
-    let c = cluster("magoi_system_keys");
+fn any_key_can_be_edited() {
+    let c = cluster("magoi_any_key");
     let magoi = c.magoi(settings());
-    let first_system_key = rk(*SYSTEM_KEYS.start());
-    for kind in [RECORDS, PLAIN] {
-        let db = partition(&magoi, kind, kind);
-        let mut tx = db.begin().unwrap();
-        for key in [first_system_key, WRITE_SET] {
-            let refused = |r: Result<(), Error>| matches!(r, Err(Error::SystemKey(k)) if k == key);
-            assert!(refused(tx.put(key, b"x")), "{kind}");
-            assert!(refused(tx.remove(key)), "{kind}");
-            assert!(refused(tx.insert(key, 0, b"x")), "{kind}");
-            assert!(refused(tx.delete(key, 0, 0)), "{kind}");
-        }
-        // `put_system` refuses a key that is not a system key, and every key in a
-        // `records` partition.
-        let refused = |r: Result<(), Error>| matches!(r, Err(Error::SystemKey(_)));
-        assert!(refused(tx.put_system(rk(1), b"x")), "{kind}");
-        assert_eq!(
-            refused(tx.put_system(first_system_key, b"x")),
-            kind == RECORDS,
-            "{kind}"
-        );
-        // Reads of system keys are allowed.
-        assert_eq!(tx.len(WRITE_SET).unwrap(), 0);
+    let db = partition(&magoi, "db", PLAIN);
+    let (first, last) = (rk(u128::MAX - 0xFFFF), rk(u128::MAX));
+    let mut tx = db.begin().unwrap();
+    for key in [first, last] {
+        tx.put(key, b"abc").unwrap();
+        tx.insert(key, 3, b"de").unwrap();
+        tx.overwrite(key, 0, b"A").unwrap();
+        tx.delete(key, 1, 1).unwrap();
+        tx.append(key, b"!").unwrap();
+        tx.compact(key).unwrap();
+        let mut handle = tx.record_mut(key).unwrap();
+        handle.append(b"?").unwrap();
+        handle.finish().unwrap();
     }
+    tx.commit().unwrap();
+    let view = db.view().unwrap();
+    for key in [first, last] {
+        assert_eq!(view.get(key).unwrap(), b"Acde!?");
+    }
+    // And `keys` yields them, the top 65,536 included.
+    let keys: Vec<_> = view.keys(..).collect::<Result<_, _>>().unwrap();
+    assert_eq!(keys, [first, last]);
 }
 
 /// The system key a [`Gated`] commit names its gate in.
@@ -143,7 +143,7 @@ impl<S: BlockStore> MergeFunction<S> for Gated {
 }
 
 #[test]
-fn put_system_writes_what_a_type_of_the_applications_own_reads() {
+fn a_type_of_the_applications_own_reads_a_key_the_client_put() {
     let c = cluster_with("magoi_put_system", |c| {
         c.registry.register("gated", || Box::new(Gated));
     });
@@ -151,7 +151,7 @@ fn put_system_writes_what_a_type_of_the_applications_own_reads() {
     let db = partition(&magoi, "db", "gated");
     let mut tx = db.begin().unwrap();
     tx.put(rk(1), b"one").unwrap();
-    tx.put_system(GATE, b"shut").unwrap();
+    tx.put(GATE, b"shut").unwrap();
     match tx.commit() {
         Err(Error::Rejected {
             reason: CommitRejection::Conflict(detail),
@@ -161,31 +161,40 @@ fn put_system_writes_what_a_type_of_the_applications_own_reads() {
     }
     let mut tx = db.begin().unwrap();
     tx.put(rk(1), b"one").unwrap();
-    tx.put_system(GATE, b"open").unwrap();
+    tx.put(GATE, b"open").unwrap();
     tx.commit().unwrap();
     let tx = db.begin().unwrap();
     assert_eq!(tx.get(rk(1)).unwrap(), b"one");
     assert_eq!(tx.get(GATE).unwrap(), b"open");
-    // The transaction wrote no write set for this type.
-    assert_eq!(tx.len(WRITE_SET).unwrap(), 0);
+    // The transaction wrote no write set: that is a model's.
+    assert_eq!(tx.len(named::WRITE_SET).unwrap(), 0);
 }
 
 #[test]
-fn the_write_set_holds_exactly_the_keys_edited() {
-    let c = cluster("magoi_write_set");
+fn the_edit_log_holds_exactly_the_keys_edited_with_their_kinds() {
+    use EditKind::{Appended, Changed};
+    let c = cluster("magoi_edit_log");
     let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", PLAIN);
     put_all(&db, &[(3, b"three"), (9, b"nine")]);
     let mut tx = db.begin().unwrap();
+    assert!(!tx.has_pending());
     tx.put(rk(5), b"five").unwrap();
     tx.insert(rk(1), 0, b"one").unwrap();
     tx.delete(rk(3), 0, 2).unwrap();
-    // An append alone is an append, from the base's length; after another edit of the
-    // record it is an ordinary change (`tests/appends.rs` has the other order too).
+    // An append alone is an append; after another edit of the record it is an
+    // ordinary change, and so is one before it (`model/tests/appends.rs`).
     tx.append(rk(9), b"!").unwrap();
     tx.append(rk(2), b"two").unwrap();
     tx.append(rk(3), b"!").unwrap();
     tx.append(rk(5), b"!").unwrap();
+    // Through the handles, with bytes: a write is a change, an append an append.
+    let mut handle = tx.record_mut(rk(11)).unwrap();
+    io::Write::write_all(&mut handle, b"x").unwrap();
+    handle.finish().unwrap();
+    let mut appender = tx.appender(rk(12)).unwrap();
+    io::Write::write_all(&mut appender, b"y").unwrap();
+    appender.finish().unwrap();
     // Reads note nothing. An edit that fails is still noted: keys are noted before
     // their edits are applied, and an edit applied in pieces can fail part way.
     tx.get(rk(9)).unwrap();
@@ -204,33 +213,62 @@ fn the_write_set_holds_exactly_the_keys_edited() {
     io::Write::write_all(&mut handle, b"").unwrap();
     handle.append(b"").unwrap();
     handle.finish().unwrap();
+    let edits: Vec<_> = tx.edits().collect();
     assert_eq!(
-        tx.noted().unwrap(),
-        [rk(1), rk(2), rk(3), rk(5), rk(8), rk(9)]
-    );
-    tx.commit().unwrap();
-    let written = db.begin().unwrap().get(WRITE_SET).unwrap();
-    let changes = merge::decode_write_set(&written).unwrap();
-    let replaced = |k| (rk(k), merge::Change::Replaced);
-    let appended = |k, from| (rk(k), merge::Change::Appended { from });
-    assert_eq!(
-        changes,
+        edits,
         [
-            replaced(1),
-            appended(2, 0),
-            replaced(3),
-            replaced(5),
-            replaced(8),
-            appended(9, 4)
+            (rk(1), Changed),
+            (rk(2), Appended),
+            (rk(3), Changed),
+            (rk(5), Changed),
+            (rk(8), Changed),
+            (rk(9), Appended),
+            (rk(11), Changed),
+            (rk(12), Appended),
         ]
     );
+    assert!(tx.has_pending());
+    // The base's lengths, which an append's write set entry needs.
+    assert_eq!(tx.base_len(rk(9)).unwrap(), 4);
+    assert_eq!(tx.base_len(rk(2)).unwrap(), 0);
+    assert_eq!(tx.len(rk(9)).unwrap(), 5);
+}
+
+/// An overwrite is an ordinary change: after an append it makes the record changed,
+/// one of no bytes notes nothing, and one that fails, past the end, is still noted.
+#[test]
+fn an_overwrite_is_an_ordinary_change() {
+    let c = cluster("magoi_overwrite_noted");
+    let magoi = c.magoi(settings());
+    let db = partition(&magoi, "db", PLAIN);
+    put_all(&db, &[(4, b"four"), (7, b"seven"), (9, b"nine")]);
+    let mut tx = db.begin().unwrap();
+    tx.append(rk(4), b"!").unwrap();
+    assert_eq!(tx.edits().next(), Some((rk(4), EditKind::Appended)));
+    tx.overwrite(rk(4), 0, b"F").unwrap();
+    tx.overwrite(rk(9), 2, b"").unwrap();
+    let past = tx.overwrite(rk(7), 4, b"xy");
+    assert!(
+        matches!(past, Err(Error::Tree(BTreeError::OutOfBounds { .. }))),
+        "{past:?}"
+    );
+    let edits: Vec<_> = tx.edits().collect();
+    assert_eq!(
+        edits,
+        [(rk(4), EditKind::Changed), (rk(7), EditKind::Changed)]
+    );
+    tx.commit().unwrap();
+    let tx = db.begin().unwrap();
+    assert_eq!(tx.get(rk(4)).unwrap(), b"Four!");
+    assert_eq!(tx.get(rk(7)).unwrap(), b"seven");
 }
 
 #[test]
 fn a_transaction_that_changed_nothing_sends_nothing() {
     let c = cluster("magoi_nothing");
     let magoi = c.magoi(settings());
-    for kind in [RECORDS, PLAIN] {
+    {
+        let kind = PLAIN;
         let db = partition(&magoi, kind, kind);
         let head = put_all(&db, &[(1, b"one")]);
         let mut tx = db.begin().unwrap();
@@ -242,4 +280,54 @@ fn a_transaction_that_changed_nothing_sends_nothing() {
         assert_eq!(c.network.stats().sent, sent, "{kind}");
         assert_eq!(db.head().unwrap(), head, "{kind}");
     }
+}
+
+/// Each edit through a record handle is in the edit log with its kind, a run applied
+/// when the handle is dropped included.
+#[test]
+fn every_handle_edit_is_in_the_edit_log() {
+    use EditKind::{Appended, Changed};
+    let c = cluster("magoi_handle_edits");
+    let magoi = c.magoi(settings());
+    let db = partition(&magoi, "db", PLAIN);
+    let records: Vec<(u128, &[u8])> = (1..=7).map(|k| (k, &b"abcdef"[..])).collect();
+    put_all(&db, &records);
+    let mut tx = db.begin().unwrap();
+    let mut h = tx.record_mut(rk(1)).unwrap();
+    h.insert(b"x").unwrap();
+    h.finish().unwrap();
+    let mut h = tx.record_mut(rk(2)).unwrap();
+    h.delete(2).unwrap();
+    h.finish().unwrap();
+    let mut h = tx.record_mut(rk(3)).unwrap();
+    h.insert_zeros(4).unwrap();
+    h.finish().unwrap();
+    let mut h = tx.record_mut(rk(4)).unwrap();
+    h.truncate(2).unwrap();
+    h.finish().unwrap();
+    let mut h = tx.record_mut(rk(5)).unwrap();
+    h.append(b"!").unwrap();
+    h.finish().unwrap();
+    let mut h = tx.record_mut(rk(6)).unwrap();
+    h.truncate(9).unwrap();
+    h.finish().unwrap();
+    // Gathered bytes, applied when the handle is dropped.
+    let mut h = tx.record_mut(rk(7)).unwrap();
+    io::Write::write_all(&mut h, b"zz").unwrap();
+    drop(h);
+    let edits: Vec<_> = tx.edits().collect();
+    assert_eq!(
+        edits,
+        [
+            (rk(1), Changed),
+            (rk(2), Changed),
+            (rk(3), Changed),
+            (rk(4), Changed),
+            (rk(5), Appended),
+            (rk(6), Changed),
+            (rk(7), Changed),
+        ]
+    );
+    tx.commit().unwrap();
+    assert_eq!(get(&db, 7), b"zzcdef");
 }

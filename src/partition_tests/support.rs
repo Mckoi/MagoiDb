@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::block_store::{BlockKey, ClusterBlockStore};
 use crate::btree::{BTree, RecordKey};
 use crate::lookup::LookupConfig;
-use crate::partition::{CommitError, Head, PartitionClient, TreeCaps, merge, tree_config};
+use crate::model::{self, named};
+use crate::partition::{CommitError, Head, PartitionClient, TreeCaps, tree_config};
 use crate::test_support::{
     SimCluster, ask, sim_client_config, sim_lookup_config, tiny_server_config,
 };
@@ -88,7 +89,7 @@ impl Session {
             let len = self.tree.record_len(rk(*key)).unwrap();
             self.tree.replace(rk(*key), 0, len, bytes).unwrap();
         }
-        merge::write_write_set(&mut self.tree, &replaced(records)).unwrap();
+        named::write_metadata(&mut self.tree, self.head.index, &replaced(records)).unwrap();
         let root = self.tree.flush().unwrap().root();
         let result = self.partitions.commit(&self.name, self.head, root);
         match &result {
@@ -108,10 +109,10 @@ impl Session {
 }
 
 /// A write set that declares each record replaced.
-pub(super) fn replaced(records: &[(u128, &[u8])]) -> Vec<(RecordKey, merge::Change)> {
+pub(super) fn replaced(records: &[(u128, &[u8])]) -> Vec<(RecordKey, model::Change)> {
     records
         .iter()
-        .map(|(k, _)| (rk(*k), merge::Change::Replaced))
+        .map(|(k, _)| (rk(*k), model::Change::Replaced))
         .collect()
 }
 
@@ -127,7 +128,7 @@ pub(super) fn propose(s: &mut Session, records: &[(u128, &[u8])]) -> Option<Bloc
         let len = s.tree.record_len(rk(*key)).unwrap();
         s.tree.replace(rk(*key), 0, len, bytes).unwrap();
     }
-    merge::write_write_set(&mut s.tree, &replaced(records)).unwrap();
+    named::write_metadata(&mut s.tree, s.head.index, &replaced(records)).unwrap();
     s.tree.flush().unwrap().root()
 }
 

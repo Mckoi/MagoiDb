@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use db::block_store::BlockKey;
 use db::btree::{BTree, BTreeConfig, RecordKey};
-use db::partition::{CommitError, PartitionError, RECORDS, TreeCaps, merge, tree_config};
+use db::model::{Change, named};
+use db::partition::{CommitError, PartitionError, TreeCaps, tree_config};
 
 use crate::Result;
 use crate::clients::{Op, Rng, Sample, reader, reader_once, timed, unlimited, writer};
@@ -310,7 +311,7 @@ pub(crate) fn commits(options: &Options) -> Result<()> {
         for p in 0..partitions {
             let name = format!("p{p}");
             loop {
-                match admin.create(&name, RECORDS, caps) {
+                match admin.create(&name, named::KIND, caps) {
                     Ok(()) => break,
                     Err(PartitionError::NoServers | PartitionError::Unavailable)
                         if Instant::now() < deadline =>
@@ -379,7 +380,7 @@ fn committer(cluster: &Cluster, name: String, client: usize, rejected: Arc<Atomi
             tree.reopen(base.root);
             tree.write(key, 0, &bytes)
                 .map_err(|e| format!("edit: {e}"))?;
-            merge::write_write_set(tree, &[(key, merge::Change::Replaced)])
+            named::write_metadata(tree, base.index, &[(key, Change::Replaced)])
                 .map_err(|e| format!("edit: {e}"))?;
             let root = tree.flush().map_err(|e| format!("flush: {e}"))?.root();
             match partitions.commit(&name, base, root) {

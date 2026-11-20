@@ -44,9 +44,7 @@ pub use client::{
     CommitError, Head, PartitionClient, PartitionClientConfig, PartitionError, PartitionInfo,
     PendingCommit,
 };
-pub use merge::{
-    Decision, HeadOnly, MergeFunction, Proposal, RECORDS, Records, Registry, SYSTEM_KEYS, WRITE_SET,
-};
+pub use merge::{Decision, HeadOnly, MergeFunction, Proposal, Registry};
 
 pub use crate::wire::{CommitRejection, TreeCaps};
 

@@ -1,6 +1,6 @@
 //! Collections together: several in one transaction, the composed index of the plan's
 //! section 10 against a model, a batch of edits in one commit, two clients in a
-//! `records` partition, and a view at an old head.
+//! `named` partition, and a view at an old head.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
@@ -9,27 +9,27 @@ use super::shapes::composed_index;
 use super::support::{Model, Sim, all, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{self, CommitRejection, RECORDS, Snapshot, Tx};
-use crate::test_support::{PLAIN, Rng, rk};
+use crate::magoi::{self, CommitRejection, Edit, Snapshot, Store};
+use crate::model::named;
+use crate::test_support::{PLAIN, Rng, rk, transact};
 
 #[test]
 fn several_collections_in_one_transaction() {
-    let (_c, _magoi, db) = setup("coll_together_several", PLAIN);
+    let (_c, _magoi, db) = setup("coll_together_several", named::KIND);
     let ids = Sequence::at(rk(1));
     let names = CollatedStringSet::at(rk(2), Bytewise);
     let ages: SortedMap<u64, u32> = SortedMap::at(rk(3));
     let log: AppendLog<u64> = AppendLog::at(rk(4));
-    let ((), head) = db
-        .transact(|tx| {
-            for (name, age) in [("cy", 40), ("ann", 31), ("bob", 27)] {
-                let id = ids.next(tx)?;
-                names.insert(tx, name)?;
-                ages.insert(tx, &id, &age)?;
-                log.append(tx, &id)?;
-            }
-            Ok::<_, Error>(())
-        })
-        .unwrap();
+    let ((), head) = transact(&db, |tx| {
+        for (name, age) in [("cy", 40), ("ann", 31), ("bob", 27)] {
+            let id = ids.next(tx)?;
+            names.insert(tx, name)?;
+            ages.insert(tx, &id, &age)?;
+            log.append(tx, &id)?;
+        }
+        Ok::<_, Error>(())
+    })
+    .unwrap();
     let view = db.view_at(head.index).unwrap();
     assert_eq!(ids.current(&view).unwrap(), 3);
     assert_eq!(all(names.iter(&view)), ["ann", "bob", "cy"]);
@@ -39,7 +39,7 @@ fn several_collections_in_one_transaction() {
 
 #[test]
 fn the_plan_example_runs() {
-    let (_c, _magoi, db) = setup("coll_together_example", PLAIN);
+    let (_c, _magoi, db) = setup("coll_together_example", named::KIND);
     composed_index(&db, rk(1), rk(2)).unwrap();
     let view = db.view().unwrap();
     let rows: FixedKeyStringMap<u64> = FixedKeyStringMap::at(rk(1));
@@ -85,7 +85,7 @@ impl Index {
     }
 
     /// Takes the row's id out of the index.
-    fn unindex(&self, tx: &mut Tx<Sim>, id: u64, name: &str) {
+    fn unindex(&self, tx: &mut impl Edit, id: u64, name: &str) {
         let Search::Found(i) = self.place(&*tx, name, id) else {
             panic!("row {id} is indexed");
         };
@@ -93,7 +93,7 @@ impl Index {
     }
 
     /// Puts the row's id in the index: its row is in the map already.
-    fn index(&self, tx: &mut Tx<Sim>, id: u64, name: &str) {
+    fn index(&self, tx: &mut impl Edit, id: u64, name: &str) {
         let place = self.place(&*tx, name, id);
         assert!(!place.is_found());
         self.by_name.insert_at(tx, place.index(), &id).unwrap();
@@ -101,7 +101,7 @@ impl Index {
 }
 
 impl Model for Index {
-    fn step(&mut self, tx: &mut Tx<Sim>, rng: &mut Rng) {
+    fn step(&mut self, tx: &mut impl Edit, rng: &mut Rng) {
         let name = NAMES[rng.below(4) as usize];
         match (rng.below(5), self.some_row(rng)) {
             (0 | 1, _) | (_, None) => {
@@ -130,7 +130,7 @@ impl Model for Index {
         }
     }
 
-    fn check<S: Snapshot<Connector = Sim>>(&self, s: &S, rng: &mut Rng) {
+    fn check<S: Snapshot<Store = Store<Sim>>>(&self, s: &S, rng: &mut Rng) {
         let ordered = self.ordered();
         assert_eq!(all(self.by_name.iter(s)), ordered);
         assert_eq!(self.by_name.len(s).unwrap(), ordered.len() as u64);
@@ -146,7 +146,7 @@ impl Model for Index {
 
 #[test]
 fn the_composed_index_matches_a_model() {
-    for (seed, kind) in [(1, PLAIN), (2, RECORDS)] {
+    for (seed, kind) in [(1, PLAIN), (2, named::KIND)] {
         let mut model = Index {
             ids: Sequence::at(rk(1)),
             rows: FixedKeyStringMap::at(rk(2)),
@@ -174,7 +174,7 @@ const READS: usize = 500;
 
 #[test]
 fn a_batch_of_edits_in_one_commit() {
-    let (_c, _magoi, db) = setup("coll_together_batch", RECORDS);
+    let (_c, _magoi, db) = setup("coll_together_batch", named::KIND);
     let set: SortedSet<u64> = SortedSet::at(rk(1));
     let map: SortedMap<u32, u64> = SortedMap::at(rk(2));
     let words = CollatedStringSet::at(rk(3), Bytewise);
@@ -187,7 +187,7 @@ fn a_batch_of_edits_in_one_commit() {
 
     let start = Instant::now();
     counter::take();
-    let mut tx = db.begin().unwrap();
+    let mut tx = named::begin(&db).unwrap();
     for _ in 0..BATCH {
         let n = rng.next();
         match rng.below(6) {
@@ -306,33 +306,33 @@ fn conflict<T: std::fmt::Debug>(result: Result<T, magoi::Error>) {
 }
 
 #[test]
-fn two_clients_in_a_records_partition() {
-    let (_c, _magoi, db) = setup("coll_together_records", RECORDS);
+fn two_clients_in_a_named_partition() {
+    let (_c, _magoi, db) = setup("coll_together_named", named::KIND);
     let set: SortedSet<u32> = SortedSet::at(rk(1));
     let other: SortedSet<u32> = SortedSet::at(rk(2));
     let log: AppendLog<u32> = AppendLog::at(rk(3));
-    let mut tx = db.begin().unwrap();
+    let mut tx = named::begin(&db).unwrap();
     set.insert(&mut tx, &10).unwrap();
     other.insert(&mut tx, &10).unwrap();
     log.append(&mut tx, &0).unwrap();
     tx.commit().unwrap();
 
     // One collection: the second commit is a conflict.
-    let (mut a, mut b) = (db.begin().unwrap(), db.begin().unwrap());
+    let (mut a, mut b) = (named::begin(&db).unwrap(), named::begin(&db).unwrap());
     set.insert(&mut a, &1).unwrap();
     set.insert(&mut b, &2).unwrap();
     a.commit().unwrap();
     conflict(b.commit());
 
     // Two collections: both are merged.
-    let (mut a, mut b) = (db.begin().unwrap(), db.begin().unwrap());
+    let (mut a, mut b) = (named::begin(&db).unwrap(), named::begin(&db).unwrap());
     set.insert(&mut a, &3).unwrap();
     other.insert(&mut b, &4).unwrap();
     a.commit().unwrap();
     b.commit().unwrap();
 
     // Appends to one log: merged, in commit order, not in the order they began.
-    let (mut a, mut b) = (db.begin().unwrap(), db.begin().unwrap());
+    let (mut a, mut b) = (named::begin(&db).unwrap(), named::begin(&db).unwrap());
     log.append(&mut a, &1).unwrap();
     log.append(&mut a, &2).unwrap();
     log.append(&mut b, &3).unwrap();
@@ -347,26 +347,25 @@ fn two_clients_in_a_records_partition() {
 
 #[test]
 fn a_closure_run_twice_gives_what_one_run_gives() {
-    let (_c, _magoi, db) = setup("coll_together_transact", RECORDS);
+    let (_c, _magoi, db) = setup("coll_together_transact", named::KIND);
     let ids = Sequence::at(rk(1));
     let names: FixedKeyStringMap<u64> = FixedKeyStringMap::at(rk(2));
     let mut attempts = 0;
-    let (id, head) = db
-        .transact(|tx| {
-            attempts += 1;
-            if attempts == 1 {
-                // Another client takes a number meanwhile, so this commit conflicts.
-                db.transact(|other| {
-                    let id = ids.next(other)?;
-                    names.insert(other, id, "other")?;
-                    Ok::<_, Error>(())
-                })?;
-            }
-            let id = ids.next(tx)?;
-            names.insert(tx, id, "mine")?;
-            Ok::<_, Error>(id)
-        })
-        .unwrap();
+    let (id, head) = transact(&db, |tx| {
+        attempts += 1;
+        if attempts == 1 {
+            // Another client takes a number meanwhile, so this commit conflicts.
+            transact(&db, |other| {
+                let id = ids.next(other)?;
+                names.insert(other, id, "other")?;
+                Ok::<_, Error>(())
+            })?;
+        }
+        let id = ids.next(tx)?;
+        names.insert(tx, id, "mine")?;
+        Ok::<_, Error>(id)
+    })
+    .unwrap();
     assert_eq!((attempts, id), (2, 2));
     let view = db.view_at(head.index).unwrap();
     assert_eq!(ids.current(&view).unwrap(), 2);

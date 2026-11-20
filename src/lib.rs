@@ -7,6 +7,7 @@ pub mod collections;
 pub mod host;
 pub mod lookup;
 pub mod magoi;
+pub mod model;
 pub mod partition;
 pub mod service;
 pub mod transport;

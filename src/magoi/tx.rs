@@ -3,31 +3,37 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::RangeBounds;
 
 use super::pool::Lease;
-use super::{
-    Appender, Connector, Error, LocalConnector, Partition, RECORDS, Record, Store, check_key,
-};
+use super::{Appender, Connector, Error, Keys, LocalConnector, Partition, Record, Store};
 use crate::btree::{BTree, RecordKey, Snapshot};
 use crate::partition::Head;
-use crate::partition::merge::{Change, is_system_key, write_write_set};
 
-/// What the transaction has done to one record, as its write set will say.
+/// What a transaction has done to one record, as its edit log
+/// ([`Tx::edits`]) says: the kind of tree call that edited it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Noted {
-    /// Any edit other than the two below.
-    Replaced,
-    /// Only explicit appends.
+pub enum EditKind {
+    /// Any edit other than the two below, or edits of more than one kind.
+    Changed,
+    /// Only explicit appends: [`Tx::append`], [`RecordMut::append`] and the
+    /// [`Appender`].
+    ///
+    /// [`RecordMut::append`]: super::RecordMut::append
     Appended,
-    /// Only compactions.
+    /// Only compactions ([`Tx::compact`]).
     Compacted,
 }
 
-impl Noted {
+impl EditKind {
     /// The kind after one more edit of kind `then`: the same kind stays, and two kinds
     /// make an ordinary change.
-    fn and(self, then: Noted) -> Noted {
-        if self == then { self } else { Noted::Replaced }
+    fn and(self, then: EditKind) -> EditKind {
+        if self == then {
+            self
+        } else {
+            EditKind::Changed
+        }
     }
 }
 
@@ -41,8 +47,8 @@ pub struct Tx<C: Connector = LocalConnector> {
     /// The client set, without its block client, which is in `tree`.
     lease: Option<Lease<C>>,
     tree: Option<BTree<Store<C>>>,
-    /// In a `records` partition, every key an edit has named, with what was done to it.
-    write_set: Option<BTreeMap<RecordKey, Noted>>,
+    /// The edit log: every key an edit has named, with the kind of edit.
+    edits: BTreeMap<RecordKey, EditKind>,
     /// The first error a dropped record handle could not report. `commit` returns it.
     pub(super) error: Option<Error>,
 }
@@ -59,13 +65,12 @@ impl<C: Connector> Tx<C> {
             .expect("an idle set has its block client");
         let tree = BTree::open(store, base.root, partition.tree.clone())
             .expect("the partition's tree config was checked when it was found");
-        let write_set = (partition.kind() == RECORDS).then(BTreeMap::new);
         Ok(Self {
             partition,
             base,
             lease: Some(lease),
             tree: Some(tree),
-            write_set,
+            edits: BTreeMap::new(),
             error: None,
         })
     }
@@ -80,14 +85,39 @@ impl<C: Connector> Tx<C> {
         &self.partition
     }
 
+    /// The record's length in the base, without this transaction's changes. 0 for a
+    /// missing record. A write set's `from` and `upto` are this length.
+    pub fn base_len(&self, key: RecordKey) -> Result<u64, Error> {
+        Ok(self
+            .tree()
+            .record_len_at(Snapshot::at(self.base.root), key)?)
+    }
+
+    /// Whether the transaction has changed anything: whether its commit would send
+    /// anything.
+    pub fn has_pending(&self) -> bool {
+        self.tree().has_pending()
+    }
+
+    /// The edit log: each key the transaction edited, in key order, with the kind of
+    /// edit. It is held in memory only, never stored or sent, for a model's commit to
+    /// process.
+    ///
+    /// The kind is decided before the edit runs, so an edit that fails still counts as
+    /// one of its kind; two kinds on one key make [`EditKind::Changed`]; an edit of no
+    /// bytes, and the removal of a missing record, note nothing; a compaction that
+    /// changes nothing notes nothing, and one that fails is noted, since it may have
+    /// rewritten part of the record.
+    pub fn edits(&self) -> impl Iterator<Item = (RecordKey, EditKind)> + '_ {
+        self.edits.iter().map(|(&key, &kind)| (key, kind))
+    }
+
     /// The record's length, with this transaction's changes. 0 for a missing record.
-    /// System keys can be read.
     pub fn len(&self, key: RecordKey) -> Result<u64, Error> {
         Ok(self.tree().record_len(key)?)
     }
 
     /// The whole record, with this transaction's changes. Empty for a missing record.
-    /// System keys can be read.
     pub fn get(&self, key: RecordKey) -> Result<Vec<u8>, Error> {
         let tree = self.tree();
         let len = tree.record_len(key)?;
@@ -96,7 +126,6 @@ impl<C: Connector> Tx<C> {
 
     /// Replaces the whole record with `bytes`. Empty `bytes` removes it.
     pub fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
-        check_key(key)?;
         let len = self.tree().record_len(key)?;
         // Removing a missing record changes nothing, and notes nothing.
         if len > 0 || !bytes.is_empty() {
@@ -112,31 +141,40 @@ impl<C: Connector> Tx<C> {
 
     /// Inserts `bytes` at `offset`, from 0 to the record's length.
     ///
-    /// An insert at the record's length is an ordinary change, like any other: in a
-    /// `records` partition it conflicts with another client's change to the record.
-    /// To add bytes that merge with other clients' appends, use
-    /// [`append`](Self::append).
+    /// An insert at the record's length is an ordinary change, like any other, which
+    /// the edit log notes as [`EditKind::Changed`]. To add bytes that a model may merge
+    /// with other clients' appends, use [`append`](Self::append).
     pub fn insert(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.note_if(key, !bytes.is_empty(), Noted::Replaced)?;
+        self.note_if(key, !bytes.is_empty(), EditKind::Changed)?;
         Ok(self.tree_mut().write(key, offset, bytes)?)
     }
 
     /// Removes `n` bytes from `offset`. They must be within the record.
     pub fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), Error> {
-        self.note_if(key, n > 0, Noted::Replaced)?;
+        self.note_if(key, n > 0, EditKind::Changed)?;
         Ok(self.tree_mut().replace(key, offset, n, &[])?)
+    }
+
+    /// Replaces the `bytes.len()` bytes from `offset` with `bytes`. They must all be
+    /// within the record, or it is [`OutOfBounds`](crate::btree::BTreeError::OutOfBounds):
+    /// unlike a write through a [`RecordMut`](super::RecordMut), it never extends the
+    /// record. It is an ordinary change, and an overwrite of no bytes changes nothing.
+    pub fn overwrite(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.note_if(key, !bytes.is_empty(), EditKind::Changed)?;
+        let n = bytes.len() as u64;
+        Ok(self.tree_mut().replace(key, offset, n, bytes)?)
     }
 
     /// Adds `bytes` at the record's end, creating it if it is missing, and reads none
     /// of the leaves already stored for it.
     ///
-    /// In a `records` partition this is an explicit append, which merges with other
-    /// clients' appends to the record: if another commit appended to it first, these
-    /// bytes land after that commit's. So where they land is known only from the new
-    /// head, or from the write set of the entry committed. A record that this
-    /// transaction also changes in any other way is an ordinary change.
+    /// It is an explicit append, [`EditKind::Appended`] in the edit log, which a model
+    /// may merge with other clients' appends to the record, as the reference model
+    /// does: then, if another commit appended to it first, these bytes land after that
+    /// commit's. A record that this transaction also changes in any other way is an
+    /// ordinary change.
     pub fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
-        self.note_if(key, !bytes.is_empty(), Noted::Appended)?;
+        self.note_if(key, !bytes.is_empty(), EditKind::Appended)?;
         Ok(self.tree_mut().append(key, bytes)?)
     }
 
@@ -145,16 +183,15 @@ impl<C: Connector> Tx<C> {
     /// anything. Records that many small appends built up have many small leaves,
     /// which this packs.
     ///
-    /// In a `records` partition a compaction merges with appends other clients
-    /// committed meanwhile: their bytes follow the compacted ones. A record this
-    /// transaction also changes in any other way is an ordinary change. A compaction
-    /// that changes nothing notes nothing; one that fails is noted, since it may have
-    /// rewritten part of the record.
+    /// It is [`EditKind::Compacted`] in the edit log, which a model may merge with
+    /// appends other clients committed meanwhile, as the reference model does. A
+    /// record this transaction also changes in any other way is an ordinary change. A
+    /// compaction that changes nothing notes nothing; one that fails is noted, since it
+    /// may have rewritten part of the record.
     pub fn compact(&mut self, key: RecordKey) -> Result<bool, Error> {
-        check_key(key)?;
         let result = self.tree_mut().compact(key);
         if !matches!(result, Ok(false)) {
-            self.note_as(key, Noted::Compacted)?;
+            self.note_as(key, EditKind::Compacted)?;
         }
         Ok(result?)
     }
@@ -162,22 +199,9 @@ impl<C: Connector> Tx<C> {
     /// A handle whose `Write` makes explicit appends to the record, as
     /// [`append`](Self::append) does, so that `io::copy` and `BufWriter` can append.
     /// It gathers what is written, up to `write_buffer` bytes, and applies it as one
-    /// append. It refuses a system key.
+    /// append.
     pub fn appender(&mut self, key: RecordKey) -> Result<Appender<'_, C>, Error> {
         Appender::open(self, key)
-    }
-
-    /// Replaces a whole system record, for a type of the application's own whose merge
-    /// function reads a write set from system keys. It refuses a key that is not a
-    /// system key, and every key in a `records` partition, where the transaction
-    /// writes the write set itself.
-    pub fn put_system(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
-        if !is_system_key(key) || self.write_set.is_some() {
-            return Err(Error::SystemKey(key));
-        }
-        let tree = self.tree_mut();
-        let len = tree.record_len(key)?;
-        Ok(tree.replace(key, 0, len, bytes)?)
     }
 
     /// Commits the transaction as one entry, and returns the new head. Its root may be
@@ -190,9 +214,9 @@ impl<C: Connector> Tx<C> {
         self.commit_keeping_set().1
     }
 
-    /// [`commit`](Self::commit), keeping the client set for what the caller does next.
-    /// After a commit in doubt, the set has a new partition client.
-    pub(super) fn commit_keeping_set(mut self) -> (Lease<C>, Result<Head, Error>) {
+    /// [`commit`](Self::commit), keeping the client set. After a commit in doubt, the
+    /// set has a new partition client.
+    fn commit_keeping_set(mut self) -> (Lease<C>, Result<Head, Error>) {
         let result = self.send();
         let tree = self.tree.take().expect(HELD);
         let mut lease = self.lease.take().expect(HELD);
@@ -208,28 +232,8 @@ impl<C: Connector> Tx<C> {
             return Err(err);
         }
         let tree = self.tree.as_mut().expect(HELD);
-        // Before the write set: writing it changes the root.
         if !tree.has_pending() {
             return Ok(self.base);
-        }
-        if let Some(noted) = &self.write_set {
-            // The base's length of each appended or compacted record, which the edits
-            // did not need: an append walks to the end only.
-            let base = Snapshot::at(self.base.root);
-            let mut changes = Vec::with_capacity(noted.len());
-            for (&key, &kind) in noted {
-                let change = match kind {
-                    Noted::Replaced => Change::Replaced,
-                    Noted::Appended => Change::Appended {
-                        from: tree.record_len_at(base, key)?,
-                    },
-                    Noted::Compacted => Change::Compacted {
-                        upto: tree.record_len_at(base, key)?,
-                    },
-                };
-                changes.push((key, change));
-            }
-            write_write_set(tree, &changes)?;
         }
         let root = tree.flush()?.root();
         let lease = self.lease.as_mut().expect(HELD);
@@ -238,33 +242,29 @@ impl<C: Connector> Tx<C> {
             .commit(self.partition.name(), self.base, root)?)
     }
 
-    /// Refuses a system key, and notes the key in the write set as replaced before its
-    /// edit is applied: an edit applied in pieces can fail part way and leave some of
+    /// Notes the key in the edit log as changed before its edit is applied: an edit applied in pieces can fail part way and leave some of
     /// them.
     pub(super) fn note(&mut self, key: RecordKey) -> Result<(), Error> {
-        self.note_as(key, Noted::Replaced)
+        self.note_as(key, EditKind::Changed)
     }
 
     /// [`note`](Self::note), with what the edit does. The kind is decided here, before
     /// the edit runs, so an edit that fails still counts as a change of its kind.
-    pub(super) fn note_as(&mut self, key: RecordKey, kind: Noted) -> Result<(), Error> {
-        check_key(key)?;
-        if let Some(noted) = &mut self.write_set {
-            noted
-                .entry(key)
-                .and_modify(|was| *was = was.and(kind))
-                .or_insert(kind);
-        }
+    pub(super) fn note_as(&mut self, key: RecordKey, kind: EditKind) -> Result<(), Error> {
+        self.edits
+            .entry(key)
+            .and_modify(|was| *was = was.and(kind))
+            .or_insert(kind);
         Ok(())
     }
 
-    /// Refuses a system key, and notes the key only for an edit of some bytes: an edit
+    /// Notes the key only for an edit of some bytes: an edit
     /// of none changes nothing, and must not make an append an ordinary change.
-    fn note_if(&mut self, key: RecordKey, changes: bool, kind: Noted) -> Result<(), Error> {
+    fn note_if(&mut self, key: RecordKey, changes: bool, kind: EditKind) -> Result<(), Error> {
         if changes {
             self.note_as(key, kind)
         } else {
-            check_key(key)
+            Ok(())
         }
     }
 
@@ -281,26 +281,49 @@ impl<C: Connector> Tx<C> {
     pub(crate) fn partition_client_address(&self) -> crate::wire::NodeId {
         self.lease.as_ref().expect(HELD).partitions_at
     }
-
-    /// The keys the write set holds so far, for the tests.
-    #[cfg(test)]
-    pub(crate) fn noted(&self) -> Option<Vec<RecordKey>> {
-        self.write_set.as_ref().map(|k| k.keys().copied().collect())
-    }
-
-    /// What the write set holds for `key` so far, for the tests.
-    #[cfg(test)]
-    pub(super) fn noted_kind(&self, key: RecordKey) -> Option<Noted> {
-        self.write_set.as_ref()?.get(&key).copied()
-    }
 }
 
 /// Reads include the transaction's own edits so far.
 impl<C: Connector> super::Snapshot for Tx<C> {
-    type Connector = C;
+    type Store = Store<C>;
 
-    fn record(&self, key: RecordKey) -> Result<Record<'_, C>, Error> {
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, Error> {
         Tx::record(self, key)
+    }
+
+    fn len(&self, key: RecordKey) -> Result<u64, Error> {
+        Tx::len(self, key)
+    }
+
+    fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
+        Tx::keys(self, range)
+    }
+}
+
+/// Each call is the transaction's own: any key, and the edit noted in the edit log.
+impl<C: Connector> super::Edit for Tx<C> {
+    fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
+        Tx::put(self, key, bytes)
+    }
+
+    fn insert(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        Tx::insert(self, key, offset, bytes)
+    }
+
+    fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), Error> {
+        Tx::delete(self, key, offset, n)
+    }
+
+    fn overwrite(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error> {
+        Tx::overwrite(self, key, offset, bytes)
+    }
+
+    fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
+        Tx::append(self, key, bytes)
+    }
+
+    fn compact(&mut self, key: RecordKey) -> Result<bool, Error> {
+        Tx::compact(self, key)
     }
 }
 

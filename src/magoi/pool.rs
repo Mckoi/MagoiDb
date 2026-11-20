@@ -17,7 +17,7 @@ pub(super) struct ClientSet<E: Endpoint> {
     /// back when it ends.
     pub(super) store: Option<ClusterBlockStore<E>>,
     pub(super) store_at: NodeId,
-    /// The state of the generator for `transact`'s waits, seeded with the partition
+    /// The state of the generator for `Partition::pause_up_to`'s waits, seeded with the partition
     /// client's first address.
     rng: u64,
 }

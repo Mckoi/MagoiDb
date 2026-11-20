@@ -1,15 +1,18 @@
-//! Appends through the client API: which edits are explicit appends, what each key's
-//! write set entry says, and that appends keep the leaves already stored and merge
-//! with other transactions' appends. And compactions, which merge with them too.
+//! Appends through the reference model's handle: which edits are explicit appends,
+//! what each key's write set entry says, and that appends keep the leaves already
+//! stored and merge with other transactions' appends. And compactions, which merge
+//! with them too. Moved from the client API's tests in build step 4, when the write
+//! set became the model's.
 
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
 use super::support::{caps, cluster, get, partition, put_all, rk, settings};
 use crate::btree::{BTree, Snapshot};
-use crate::magoi::*;
-use crate::partition::merge::{self, Change};
+use crate::magoi::{CommitRejection, Connector, Error, Head, Magoi, Partition, RecordKey};
+use crate::model::named::{self, Tx, WRITE_SET};
+use crate::model::{self, Change};
 use crate::partition::tree_config;
-use crate::test_support::{Rng, SimCluster, SimConnector, sim_client_config};
+use crate::test_support::{Rng, SimCluster, SimConnector, sim_client_config, transact};
 
 /// An edit that a test makes to record 1 with some bytes.
 type Edit = fn(&mut Tx<SimConnector>, &[u8]);
@@ -17,7 +20,7 @@ type Edit = fn(&mut Tx<SimConnector>, &[u8]);
 /// The write set of the entry at `head`.
 fn write_set_at<C: Connector>(db: &Partition<C>, head: Head) -> Vec<(RecordKey, Change)> {
     let written = db.view_at(head.index).unwrap().get(WRITE_SET).unwrap();
-    merge::decode_write_set(&written).unwrap()
+    model::decode_write_set(&written).unwrap()
 }
 
 fn appended(key: u128, from: u64) -> (RecordKey, Change) {
@@ -48,7 +51,7 @@ fn short_record(
 ) {
     let c = cluster(name);
     let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", named::KIND);
     let head = put_all(&db, &[(1, b"abc")]);
     (c, magoi, db, head)
 }
@@ -78,7 +81,7 @@ fn writes_at_the_end_are_ordinary_changes_and_join_the_last_leaf() {
     ];
     for (i, edit) in edits.into_iter().enumerate() {
         let before = want.len() as u64;
-        let mut tx = db.begin().unwrap();
+        let mut tx = named::begin(&db).unwrap();
         edit(&mut tx, b"xy");
         let next = tx.commit().unwrap();
         want.extend_from_slice(b"xy");
@@ -89,8 +92,8 @@ fn writes_at_the_end_are_ordinary_changes_and_join_the_last_leaf() {
     }
 
     // Two transactions that each create a record by writing it conflict.
-    let mut a = db.begin().unwrap();
-    let mut b = db.begin().unwrap();
+    let mut a = named::begin(&db).unwrap();
+    let mut b = named::begin(&db).unwrap();
     a.record_mut(rk(5)).unwrap().write_all(b"from a").unwrap();
     b.record_mut(rk(5)).unwrap().write_all(b"from b").unwrap();
     a.commit().unwrap();
@@ -134,7 +137,7 @@ fn explicit_appends_are_appended_and_keep_the_leaves_before() {
     ];
     for (i, edit) in edits.into_iter().enumerate() {
         let before = want.len() as u64;
-        let mut tx = db.begin().unwrap();
+        let mut tx = named::begin(&db).unwrap();
         edit(&mut tx, &more);
         let next = tx.commit().unwrap();
         want.extend_from_slice(&more);
@@ -148,8 +151,8 @@ fn explicit_appends_are_appended_and_keep_the_leaves_before() {
 #[test]
 fn appends_from_two_transactions_on_one_base_both_land() {
     let (_c, _magoi, db, _) = short_record("magoi_append_merge");
-    let mut a = db.begin().unwrap();
-    let mut b = db.begin().unwrap();
+    let mut a = named::begin(&db).unwrap();
+    let mut b = named::begin(&db).unwrap();
     a.append(rk(1), b" one").unwrap();
     b.append(rk(1), b" two").unwrap();
     // And a record each creates by appending.
@@ -162,9 +165,9 @@ fn appends_from_two_transactions_on_one_base_both_land() {
     // The write set says where the second transaction's bytes landed.
     assert_eq!(write_set_at(&db, head), [appended(1, 7), appended(2, 1)]);
 
-    // Through `transact` too. (Nothing competes here, so it neither retries nor
+    // Through the tests' commit loop too. (Nothing competes here, so it neither retries nor
     // merges.)
-    db.transact(|tx| tx.append(rk(1), b" three")).unwrap();
+    transact(&db, |tx| tx.append(rk(1), b" three")).unwrap();
     assert_eq!(get(&db, 1), b"abc one two three");
 }
 
@@ -202,7 +205,7 @@ fn mixing_writes_and_appends_makes_an_ordinary_change() {
         },
     ];
     for (i, edit) in edits.into_iter().enumerate() {
-        let mut tx = db.begin().unwrap();
+        let mut tx = named::begin(&db).unwrap();
         edit(&mut tx);
         let head = tx.commit().unwrap();
         assert_eq!(write_set_at(&db, head), [replaced(1)], "edit {i}");
@@ -212,7 +215,7 @@ fn mixing_writes_and_appends_makes_an_ordinary_change() {
 
     // Appends in two ways, in one transaction, are still an append.
     let before = get(&db, 1).len() as u64;
-    let mut tx = db.begin().unwrap();
+    let mut tx = named::begin(&db).unwrap();
     tx.append(rk(1), b"1").unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.append(b"2").unwrap();
@@ -227,10 +230,10 @@ fn mixing_writes_and_appends_makes_an_ordinary_change() {
 fn appended_record(name: &str, n: usize) -> (SimCluster, Partition<SimConnector>, Head) {
     let c = cluster(name);
     let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", RECORDS);
+    let db = partition(&magoi, "db", named::KIND);
     let mut head = put_all(&db, &[(2, b"other")]);
     for i in 0..n {
-        let mut tx = db.begin().unwrap();
+        let mut tx = named::begin(&db).unwrap();
         tx.append(rk(1), format!("<{i}>").as_bytes()).unwrap();
         head = tx.commit().unwrap();
     }
@@ -243,8 +246,8 @@ fn a_compaction_is_declared_compacted_and_merges_with_an_append() {
     let bytes = get(&db, 1);
     let len = bytes.len() as u64;
     // A compaction and an append, from the same base.
-    let mut compacting = db.begin().unwrap();
-    let mut appending = db.begin().unwrap();
+    let mut compacting = named::begin(&db).unwrap();
+    let mut appending = named::begin(&db).unwrap();
     assert!(compacting.compact(rk(1)).unwrap());
     assert_eq!(compacting.get(rk(1)).unwrap(), bytes);
     appending.append(rk(1), b"<late>").unwrap();
@@ -263,18 +266,20 @@ fn a_compaction_is_declared_compacted_and_merges_with_an_append() {
     // The compacted run's short last leaf is followed by the appended one now, so a
     // compaction has that much to do. After it, it has nothing: it changes nothing,
     // notes nothing and sends nothing.
-    db.transact(|tx| tx.compact(rk(1)).map(|changed| assert!(changed)))
-        .unwrap();
+    transact(&db, |tx| tx.compact(rk(1)).map(|changed| assert!(changed))).unwrap();
     let head = db.head().unwrap();
     assert_eq!(get(&db, 1), want);
-    let mut tx = db.begin().unwrap();
+    let mut tx = named::begin(&db).unwrap();
     assert!(!tx.compact(rk(1)).unwrap());
     assert!(!tx.compact(rk(9)).unwrap());
-    assert_eq!(tx.noted().unwrap(), []);
     assert_eq!(tx.commit().unwrap(), head);
     // And a system key is refused.
-    let mut tx = db.begin().unwrap();
-    assert!(matches!(tx.compact(WRITE_SET), Err(Error::SystemKey(_))));
+    let mut tx = named::begin(&db).unwrap();
+    let err = tx.compact(WRITE_SET).unwrap_err();
+    assert!(matches!(
+        named::Error::of(&err),
+        Some(named::Error::SystemKey(key)) if *key == WRITE_SET
+    ));
 }
 
 #[test]
@@ -293,9 +298,9 @@ fn a_compaction_and_another_edit_of_the_record_make_an_ordinary_change() {
     for (i, edit) in edits.into_iter().enumerate() {
         // Each time from a record with small leaves again.
         for _ in 0..3 {
-            db.transact(|tx| tx.append(rk(1), b"..")).unwrap();
+            transact(&db, |tx| tx.append(rk(1), b"..")).unwrap();
         }
-        let mut tx = db.begin().unwrap();
+        let mut tx = named::begin(&db).unwrap();
         edit(&mut tx);
         let head = tx.commit().unwrap();
         assert_eq!(write_set_at(&db, head), [replaced(1)], "edit {i}");

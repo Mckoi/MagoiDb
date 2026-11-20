@@ -1,11 +1,11 @@
-//! The `records` type's merges and rejections, and a panicking merge function.
+//! The reference model's merges and rejections (the type `named`, with write sets
+//! built by hand), and a panicking merge function.
 
 use super::support::{Session, cluster, cluster_setup, create, propose, rk};
 use crate::block_store::{BlockKey, BlockStore};
 use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
-use crate::partition::{
-    CommitError, CommitRejection, Decision, Head, MergeFunction, Proposal, merge,
-};
+use crate::model::{self, named};
+use crate::partition::{CommitError, CommitRejection, Decision, Head, MergeFunction, Proposal};
 use crate::transport::sim::SimConfig;
 
 /// The plan's example: two tables as two records. A changes `Users` and B changes
@@ -16,7 +16,7 @@ fn records_merges_changes_to_different_records() {
     const USERS: u128 = 1;
     const NOTES: u128 = 2;
     let mut c = cluster("records_merge", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut setup = Session::new(&mut c, "db");
     setup
         .commit(&[(USERS, b"ann, bob"), (NOTES, b"buy milk; call ann")])
@@ -49,7 +49,7 @@ fn records_merges_changes_to_different_records() {
     // The head's write set is B's.
     assert!(
         b.tree
-            .same_record_at(at(b_root), at(b_head.root), merge::WRITE_SET)
+            .same_record_at(at(b_root), at(b_head.root), named::WRITE_SET)
             .unwrap()
     );
 }
@@ -57,7 +57,7 @@ fn records_merges_changes_to_different_records() {
 #[test]
 fn records_rejects_two_changes_to_one_record_with_its_key() {
     let mut c = cluster("records_conflict", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut a = Session::new(&mut c, "db");
     let mut b = Session::new(&mut c, "db");
     a.commit(&[(5, b"first")]).unwrap();
@@ -75,7 +75,7 @@ fn records_rejects_two_changes_to_one_record_with_its_key() {
 #[test]
 fn records_rejects_a_commit_that_declares_a_system_key() {
     let mut c = cluster("records_system_key", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut a = Session::new(&mut c, "db");
     let system = u128::MAX - 7;
     let rejected = a.commit(&[(1, b"data"), (system, b"not data")]);
@@ -93,17 +93,17 @@ fn records_rejects_a_commit_that_declares_a_system_key() {
 fn propose_append(s: &mut Session, key: u128, bytes: &[u8]) -> Option<BlockKey> {
     let from = s.tree.record_len(rk(key)).unwrap();
     s.tree.append(rk(key), bytes).unwrap();
-    let declared = [(rk(key), merge::Change::Appended { from })];
-    merge::write_write_set(&mut s.tree, &declared).unwrap();
+    let declared = [(rk(key), model::Change::Appended { from })];
+    named::write_metadata(&mut s.tree, s.head.index, &declared).unwrap();
     s.tree.flush().unwrap().root()
 }
 
 /// The write set of the entry `head` names.
-fn write_set_at(s: &Session, head: Head) -> Vec<(RecordKey, merge::Change)> {
+fn write_set_at(s: &Session, head: Head) -> Vec<(RecordKey, model::Change)> {
     let at = Snapshot::at(head.root);
-    let len = s.tree.record_len_at(at, merge::WRITE_SET).unwrap();
-    let bytes = s.tree.read_at(at, merge::WRITE_SET, 0, len).unwrap();
-    merge::decode_write_set(&bytes).unwrap()
+    let len = s.tree.record_len_at(at, named::WRITE_SET).unwrap();
+    let bytes = s.tree.read_at(at, named::WRITE_SET, 0, len).unwrap();
+    model::decode_write_set(&bytes).unwrap()
 }
 
 /// Two clients append to one record from the same head. Both are committed, in commit
@@ -113,7 +113,7 @@ fn write_set_at(s: &Session, head: Head) -> Vec<(RecordKey, merge::Change)> {
 fn records_merges_appends_to_one_record_in_commit_order() {
     const LOG: u128 = 7;
     let mut c = cluster("records_appends", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut setup = Session::new(&mut c, "db");
     setup.commit(&[(LOG, b"log:"), (8, b"other")]).unwrap();
     let mut a = Session::new(&mut c, "db");
@@ -129,7 +129,7 @@ fn records_merges_appends_to_one_record_in_commit_order() {
     b.refresh();
     assert_eq!(b.read(LOG), b"log: one from a one from b");
     assert_eq!(b.read(8), b"other");
-    let from = |from| vec![(rk(LOG), merge::Change::Appended { from })];
+    let from = |from| vec![(rk(LOG), model::Change::Appended { from })];
     assert_eq!(write_set_at(&b, a_head), from(4));
     assert_eq!(write_set_at(&b, b_head), from(15));
 
@@ -153,13 +153,13 @@ fn records_merges_appends_to_one_record_in_commit_order() {
 #[test]
 fn records_rejects_a_write_set_that_does_not_decode() {
     let mut c = cluster("records_bad_write_set", 1);
-    create(&mut c, "db", merge::RECORDS);
+    create(&mut c, "db", named::KIND);
     let mut a = Session::new(&mut c, "db");
     let mut b = Session::new(&mut c, "db");
     a.commit(&[(1, b"first")]).unwrap();
     b.tree.write(rk(2), 0, b"second").unwrap();
     b.tree
-        .write(merge::WRITE_SET, 0, &2u128.to_le_bytes())
+        .write(named::WRITE_SET, 0, &2u128.to_le_bytes())
         .unwrap();
     let root = b.tree.flush().unwrap().root();
     let rejected = b.partitions.commit("db", b.head, root);

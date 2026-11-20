@@ -11,7 +11,8 @@ transaction:
 ```
 
 Beside the models it plans a *model library*: the parts every model author would
-otherwise write again. It is design only: nothing here is built.
+otherwise write again. The build steps' reports are under
+[Implementation notes](#implementation-notes).
 
 Decisions that came from you are marked **(decided)**. Points you accepted when I
 proposed them are marked **(agreed)**. Everything else is my choice, and the ones that
@@ -27,7 +28,9 @@ then reviewed the plan against the code, the same day, and you asked for it to b
 revised for what the review found. Those changes are listed under
 [From the review](#from-the-review), with eleven more assumptions (17 to 27), which
 you accepted as written, also on 20 November 2026. Every assumption is answered.
-Nothing is built.
+Build step 1 was built on 20 November 2026, and you said to build step 2 the same
+day, and then steps 3 to 6. Their reports are under
+[Implementation notes](#implementation-notes).
 
 Ten things are easy to miss:
 
@@ -1027,4 +1030,530 @@ that leaves the limit on a log's length in "Later":
 
 ## Implementation notes
 
-None yet.
+### Step 1: the shared interface
+
+Built on 20 November 2026, against `93b3731`. `cargo test` (477 tests and 4 doc
+tests, both simulator baselines among them), `cargo clippy --all-targets -- -D
+warnings` and `cargo fmt --check` pass. Nothing behaves differently: `Tx` keeps its
+write set, its key checks, `put_system` and `transact`, and `Keys` still ends at the
+first system key, on every side.
+
+**What was built.**
+
+- `magoi::Snapshot` over the block store: `type Store: BlockStore`, `record`, `len`
+  (provided, by opening a `Record`; every implementation gives its own, one walk) and
+  `keys`. `magoi::Edit: Snapshot` with the six calls of section 6.
+- `Tx` implements both through its own calls, so its rules hold: system keys refused,
+  edits noted in a `records` partition. `Tx::overwrite` is new as a call:
+  `BTree::replace` of `bytes.len()` bytes, `OutOfBounds` past the end, noted as
+  replaced (after an append too), still noted when it fails, and nothing noted for no
+  bytes; a system key is refused. `magoi/tests/edits.rs` tests each of these
+  (`an_overwrite_is_an_ordinary_change`, and `overwrite` in
+  `system_keys_are_refused_by_every_edit`). `View` implements `Snapshot`.
+- `Record<'a, S>` and `Keys<'a, S>` over the store. `Record::open_at` reads a stored
+  version through `BTree::cursor_at`, and `Keys::new` takes the version it reads
+  (`None` for the working tree), stepping with `next_key_after_at`. Both are
+  `pub(crate)`, for the library.
+- `db::model` (`src/model.rs`, `src/model/merge.rs`): `Merge::new(job, tree)`, with
+  `job`, `base`, `head`, `proposal` and `tree`. `Merge` is a `Snapshot` (the merged
+  tree so far) and an `Edit` with no key rules. `At` is a `Snapshot` of one stored
+  version.
+- Collections, as far as they must change to compile: `Reader`, `Entries`,
+  `FixedIter` and `StringEntries` are generic over the store (`B: BlockStore`) in
+  place of the connector, and `S::Connector` became `S::Store`. Their edits still take
+  `&mut Tx<C>`, and their overwrite still goes through a `RecordMut`: both are step 2.
+  The tests' bounds `Snapshot<Connector = Sim>` became `Snapshot<Store = Store<Sim>>`.
+  No test's expectation changed; two tests were added beside the gate's, above.
+
+**Where the code departs from the plan, or fills in what it leaves open.**
+
+- `magoi::Store<C>`, the alias `ClusterBlockStore<C::Endpoint>`, was private and is
+  public: it is the `Store` of `Tx<C>` and `View<C>`, and names the type in
+  `Record<'_, Store<C>>`.
+- `magoi` re-exports `BlockStore`, so that the collections, which use nothing below
+  `magoi`, can bound a store.
+- `Record`, `Keys`, `Entries`, `FixedIter` and `StringEntries` lose their default type
+  parameter (`= LocalConnector`). A default would have had to name
+  `ClusterBlockStore<LocalEndpoint>`, and nothing in the source or the guide wrote
+  these types without it.
+- `Merge::job()` and `At::snapshot()`, which the plan does not name. `unchanged`,
+  `same_prefix`, `take` and `graft` wait for step 3, where `check` and `apply` use
+  them. Section 7 leaves open which two versions `same_prefix(key, len)` compares;
+  step 3 will settle it from `check`'s two uses (the base with the head, and the base
+  with the proposal).
+- `At` has its own `record`, `len` and `keys`, the `Snapshot` calls with results that
+  borrow the `Merge` for the `At`'s whole lifetime rather than the `At` itself (see
+  below). The trait's calls go through them.
+- The client guide's section 4 gained `Tx::overwrite`, `Snapshot`'s `len` and `keys`,
+  and `Edit`, as `CLAUDE.md` asks of a changed public call; its `Snapshot` snippet was
+  run again, unchanged, on a `Magoi::local` system. The `magoi` and `collections`
+  rules files say what changed. The rest of the guide, `.claude/rules/model.md` and the
+  rest of `CLAUDE.md` wait for step 6.
+
+**The gate** (`src/model/tests/gate.rs`). `gate<E: Edit>` reads a record with the
+three calls of `Snapshot`, makes one edit of each of the six kinds (an overwrite past
+the end must be `OutOfBounds`), and reads again. The one function runs on a `Tx` in a
+`PLAIN` partition on a `SimCluster`, and on a `Merge` over a `MemoryBlockStore` tree
+reopened at a head that differs from the base and the proposal; its read half runs on
+a `View` before the commit and after it, and on the view opened before, which must
+still read its own version. After the merge's edits, `merge.base()`, `merge.head()`
+and `merge.proposal()` must each still read their stored version: the bytes, the keys,
+and lengths that differ from the merged tree's (a record only the merge made, one
+only the head has). A system record in the head is there to read but outside `keys`,
+on the head and on the merged tree. Both tests pass, and each of three wrong forms,
+made on purpose, fails the merge's test: `Record::open_at` with `cursor` for
+`cursor_at`, `Keys` with `next_key_after` for its `_at` form, and `At::len` with
+`record_len` for `record_len_at`.
+
+**What the borrow rule took.** Little. A read of a version and an edit are separate
+statements: `let theirs = ...merge.proposal().record(key)?...; merge.put(key,
+&theirs)?;`. An `At`, or a `Record` or `Keys` from one, must be let go before the next
+edit, which the compiler enforces. One thing needed changing: through the trait, a
+`Record` borrows the `At` it came from, and `merge.proposal()` is a temporary, so
+`let mut record = merge.proposal().record(key)?;` did not compile (E0716, checked on a
+small copy of the types) and had to be written as one expression or with the `At`
+in a variable. `At`'s own `record`, `len` and `keys` return results that borrow the
+`Merge` instead, so that line compiles, and the gate is written that way. Generic code
+over `S: Snapshot` keeps the trait's signature, which ties the result to the
+snapshot, and there the snapshot is always a variable already.
+
+You answered "Yes, build step 2" on 20 November 2026. You did not comment on the
+choices above, so they stand as built, and are still open to change.
+
+### Step 2: collections on `Edit`
+
+Built on 20 November 2026. `cargo test` (478 tests and 4 doc tests), `cargo clippy
+--all-targets -- -D warnings` and `cargo fmt --check` pass, and `cargo doc` warns of
+nothing in `magoi`, `model` or `collections`.
+
+- Every edit of every class takes `&mut impl Edit` in place of `&mut Tx<C>`, and no
+  signature of the library names a connector or `Tx` any more, and the class docs
+  that named `Tx::append` and `Tx::compact` name `Edit`'s. The parameter keeps the
+  name `tx`. The `edit` module's calls take `&mut impl Edit`, and its `len`, which an
+  edit reads first, `&impl Snapshot`.
+- The overwrite is `Edit::overwrite`: one edit, where it was a `RecordMut` opened,
+  sought, written and finished. So `FixedList::set`, and a `SortedMap::insert` of a key
+  that is there, open their record once, not twice. Two tests' expected counts change,
+  and only in opens: `fixed::edits_by_index_read_one_slot_at_most` (`set`: 2 opens to
+  1) and `sorted::each_call_reads_no_more_than_its_search` (a `SortedMap::insert` of a
+  key that is there: 2 opens to 1). Their edits and bytes read are as before, and no
+  other expectation changed.
+- One class runs on a `Merge` (`collections/tests/merge.rs`): a `CollatedStringSet`
+  (the reference model's catalog will be one) and a `SortedMap` are built into a base,
+  a head and a proposal, and the proposal's calls are made again on the head through a
+  `Merge`, as a replay will make them. The merged tree has both sides' changes, the
+  overwrite of the map's value included; an insert of a name the head already has
+  returns `false`, which is what a model's replay will check; and each version, read
+  through its `At`, is as it was stored.
+- That test builds its versions through a `Merge` whose base, head and proposal are
+  one version, as a way to edit a bare tree through `Edit`. Any tree can be edited so;
+  step 3's tests, which build proposals on bare trees, may use the same helper.
+- The guide's `collections.md` (sections 1 and 5) says that edits take
+  `&mut impl Edit`, which a `Tx` is, and gives the new costs; its snippets did not
+  change, and the costs it states are the two tests above. The `collections` rules file
+  and the guide's line in `CLAUDE.md` say the same. The class docs that said edits take
+  the transaction now say an `Edit`.
+- The batch test (`together::a_batch_of_edits_in_one_commit`), run three times on the
+  development PC: 15.6 to 20.4 ms before the commit, where the collections plan
+  recorded 14.6 ms, so the guide's "about 15 ms" stands. It opens 1,000 records where
+  it opened 1,009, the nine overwrites of a map's value; its reads (4,402), bytes read
+  (744,397) and edits (987) are as recorded.
+
+### Step 3: record-level merges in the library
+
+Built on 20 November 2026. `cargo test` (483 tests and 4 doc tests), clippy and fmt
+pass.
+
+**What was built.**
+
+- `src/model.rs`: `SYSTEM_KEYS` and `is_system_key`, `Model` (`KIND` and
+  `merge_function`), `register::<M>(&mut registry)` and `registry()`.
+- `src/model/merge.rs`: `Change`; `Merge::unchanged`, `take`, `graft`, `check`,
+  `check_one` and `apply`; `Step` (opaque, what `apply` does with one record);
+  `Landed` (the changes as they landed, and whether anything was grafted); and
+  `Stop`. The `DB_BREAK_APPEND_HEAD_CHECK` switch is read in `check_one`.
+- `src/model/write_set.rs`: the codec, unchanged, and `write_write_set(tree, key,
+  changes)`.
+- `src/model/named.rs`: `KIND` (`"named"`), `WRITE_SET` (`u128::MAX`) and `Named`, the
+  model and its merge function: today's `Records` rebuilt on `check` and `apply`.
+- `partition/merge.rs` lost `Records`, `RECORDS`, `Change`, the codec,
+  `write_write_set`, the switch and the key constants. `Registry::new()` is empty and
+  `Registry::empty()` is gone.
+- Callers: `test_support`, the load tool, `partition_tests/by_hand.rs` (twice) and
+  `local.rs`, and `magoi/tests/local.rs` take `model::registry()`.
+  `LocalConfig::default()` has an empty registry. `magoi::Tx` writes the write set in
+  a `named` partition, with the codec from `model` and the key from `named`, until
+  step 4; `magoi` re-exports `model::SYSTEM_KEYS` and `named::WRITE_SET` until then.
+  `RECORDS` is gone; every test that made a `records` partition makes a `named` one
+  (a rename only), and the tests below the models that pass the string `"records"`
+  keep it.
+
+**Where the code departs from the plan, or fills in what it leaves open.**
+
+- **`Stop` came in this step, not step 5**, with `into_decision` and its `From`s
+  (`BTreeError`, `magoi::Error`, `io::Error` and `collections::Error`), since `check`,
+  `apply` and the merge function return it. So the one answer the plan says changes
+  changed here: a tree error that is not a store failure in the `named` merge is now
+  a `Conflict` with no detail, where `records` answered `Unavailable`.
+- `check` and `check_one` return `Result<_, Stop>`: a record in conflict is
+  `Stop::conflict(key)`, a violation whose detail is the key, 16 bytes little-endian,
+  so a merge function passes it on with `?`. `apply` gives a `Landed`, whose `grafted`
+  keeps today's rule for the merged write set: written again after any graft, a
+  compaction's included, and taken from the proposal otherwise.
+- **`same_prefix` names its two versions**: it is `At::same_prefix(&other, key,
+  len)`, beside `At::same_record(&other, key)`, since `check` compares the base with
+  the head and with the proposal. `Merge::unchanged(key)` is as section 7 has it.
+  `graft(from, key, offset)` takes the version as a `btree::Snapshot`
+  (`merge.head().snapshot()`), since an `At` borrows the `Merge` that `graft` edits.
+- `Model` and `register` require `'static`, and `Named` is both the model and its
+  merge function.
+- The `magoi.rs` doc test (compiled, not run) passes `model::registry()` and
+  `named::KIND`; step 4 rewrites it on the handle.
+
+**Tests.** The `Records` cases of `partition/merge/tests.rs` moved to
+`model/tests/records.rs` with only the imports, the write set's key (a local
+`write_write_set` that passes `WRITE_SET`), a local `conflict` helper and the function
+under test (`Named` for `Records`) changed; the registry test there now takes
+`model::registry()`. `partition/merge/tests.rs` keeps `HeadOnly`'s test, and gained
+one that a new registry gives `HeadOnly` to `named`. New: `model/tests/stop.rs`
+(every `From` rule, `into_decision`, a detail of `MAX_DETAIL` bytes kept, and a
+failed store read through a `Record`'s `io::Error` and through opening one, both
+failures), and in `records.rs` a test that `check` leaves nothing pending, that a
+conflict is the key's, and what `apply` says landed. No expectation changed.
+
+- A detail over `MAX_DETAIL` is tested on `into_decision` alone: under `cargo test`
+  the debug assertion fires (the test checks that it does), and in a release build
+  the detail is dropped. The end-to-end case, a commit `Rejected` with no detail, is
+  not run.
+- With `DB_BREAK_APPEND_HEAD_CHECK=1`, `partition_tests::model::the_model_with_faults`
+  fails (at `model.rs:371`), so the switch still reaches the moved check.
+- The load tool's `commits` scenario, run for 2 seconds a size on the development PC
+  with the empty default registry replaced by `model::registry()`: 0 commits rejected
+  at 1, 4 and 4-by-4 clients, so commits from one base merge rather than come back
+  `Stale`.
+
+### Step 4: the cut
+
+Built on 20 November 2026. `cargo test` (490 tests and 5 doc tests), clippy and fmt
+pass.
+
+**What was built.**
+
+- `magoi::Tx`: the edit log (`edits()`, with `EditKind`: `Changed`, `Appended`,
+  `Compacted`), `has_pending()` and `base_len(key)`. `Partition::pause_up_to(bound)`.
+  `Error::Model(Box<dyn Error + Send + Sync>)`. `magoi` re-exports `EditKind`.
+- `magoi` lost the write set, `check_key` and `Error::SystemKey`, `put_system`,
+  `Partition::transact` and `Settings::max_attempts`, `retry_backoff` and
+  `max_backoff`, and the re-exports of `SYSTEM_KEYS` and `WRITE_SET` (`RECORDS` went in
+  step 3). `Keys` yields every key. No code of `magoi` names `model`; its docs link
+  there.
+- `model::changes(&tx)` (in `write_set.rs`), and `model/retry.rs`: `Backoff`
+  (`max_attempts`, `first`, `max`; `another_after`, `bound`, `wait`) and
+  `worth_another_attempt`.
+- `named`: `begin`, `view`, `view_at`, `Tx` (every call of `magoi::Tx`, `base_len`,
+  `edits` and `has_pending` apart, each edit and `record_mut` and `appender` refusing
+  a system key; `keys` ending before the system keys; `commit`), `View` (`head`,
+  `len`, `get`, `record`, `keys`), both a `Snapshot` and `Tx` an `Edit`, and `Error`
+  (`SystemKey`, `WrongType`) with `Error::of(&magoi::Error)`, which finds it by
+  downcast. `commit`: nothing pending goes straight to the inner commit (so a dropped
+  handle's error still comes back); otherwise `model::changes`, the write set `put`,
+  and the inner commit.
+
+**Where the code departs from the plan, or fills in what it leaves open.**
+
+- **The cut came before the tests moved, not after.** The handle cannot commit while
+  `magoi::Tx` refuses system keys and writes a write set of its own, so the edit log
+  and the handle were added, the cut made, and the tests moved, all in one go.
+- `named::Error::WrongType(kind)`, for `begin`, `view` and `view_at` given a partition
+  of another type: the plan's list had no error for it. `Error::of` finds the model's
+  error inside a `magoi::Error`.
+- `named::Tx` has no `edits`, `base_len` or `has_pending`: those are the tree
+  transaction's, for a model's commit.
+- `Backoff::another_after(attempt)` and `Backoff::bound(attempt)` are the plan's
+  rule split out, so that a loop and a test can name them. `wait` returns the wait.
+- `keys` on the handle ends the range at the key below the system keys, so a range
+  that starts inside them is empty, and `..=u128::MAX` is the same as `..`.
+
+**The hazard this step leaves, which the guide must state (step 6).** A bare
+`magoi::Tx` on a `named` partition writes no metadata of its own. Built on the head,
+its commit is accepted. Built off the head, its tree still holds the base entry's write
+set and log, which the merge reads as this commit's: it may publish the edits that
+write set names and drop the rest, or be rejected for a name it never touched, and it
+returns `Ok` when it merges. (As first written here, this said the commit merged as one
+that changed nothing; the review after step 6 found otherwise, and the stamp described
+under "After the review" now refuses such a commit.) The client and collection tests were checked
+for it: every `named` partition in them is reached through `named::begin`, or the
+partition became `PLAIN`.
+
+**Tests, and where each moved.** No expectation was weakened; these changed.
+
+- `magoi/tests/transact.rs` moved to `model/tests/backoff.rs`, onto a commit loop in
+  `test_support` (`transact_with` and `transact`), written from `Backoff::wait` and
+  `worth_another_attempt` with `transact`'s rules: no run again while a commit is in
+  doubt, one resume, and a stop at `max_attempts`. Every test kept its expectations:
+  the retry test (three attempts, two waits bounded at 100 and 150 ms, on the
+  network's clock), the closure's error (a system key refused inside it now comes back
+  as `Error::Model` through `From`), and the three tests of a commit in doubt (resumed
+  and added; resumed, rejected and run again; still in doubt and finished by
+  `resume`). New there: `Backoff::default()` pinned at 10 attempts, 2 ms and 250 ms,
+  its bounds, and `worth_another_attempt`. The test of two transactions on one base
+  moved to `model/tests/named.rs`.
+- `magoi/tests/appends.rs` moved to `model/tests/appends.rs`, through `named::begin`
+  and the loop; its expectations stand. One line changed: "a compaction that changes
+  nothing notes nothing" is now seen as a commit that sends nothing, since the handle
+  has no edit log of its own.
+- In `magoi`: the system-key refusals became `any_key_can_be_edited` (every edit, a
+  `RecordMut`, and `keys` yielding the top keys); `put_system`'s test became one that
+  a type of the application's own reads a key the client `put`; the write set test
+  became `the_edit_log_holds_exactly_the_keys_edited_with_their_kinds` (with a
+  `RecordMut` write and an `Appender`, both with bytes, and `base_len` and
+  `has_pending`); the overwrite test checks the edit log; `a_record_cut_to_nothing...`
+  now opens the last key for writing; `a_handle_that_only_reads_notes_nothing` checks
+  the edit log; the failed-append test checks the edit log; the key iterator's test
+  yields the top keys; the round trip of an `io::Error` carries an `Error::Model`. The
+  client tests run on `PLAIN` partitions, but `local.rs`'s threads, which commit
+  through the handle and the loop.
+- New in `model/tests/named.rs`: the refusals of every edit, of `record_mut`, of
+  `appender` and of `Edit::put`, with system keys readable; `WrongType`; `keys` against
+  every range of the old iterator test, on the handle and its view; the stored write
+  set, with a `RecordMut` write and an `Appender`; an edit made only through a
+  `RecordMut` conflicting with another client's change, and two clients' handles on
+  two records merging; a transaction that changed nothing sending nothing.
+- Collections: `Model::step` takes `&mut impl Edit`, and `run` drives a `named::Tx`
+  in a `named` partition and a `magoi::Tx` in a `PLAIN` one, so each random test runs
+  on both. The tests in `named` partitions go through `named::begin` or the loop
+  (`together.rs`'s several-collections test moved from `PLAIN` to `named` for that).
+  `shapes.rs`'s composed index is written on the handle.
+- The gate: `keys` on the head and the merged tree now include the system record.
+- The doc test in `magoi.rs` is on the handle, and `named.rs` has one of its own.
+
+**Checks of the tests.** Each made on purpose, then undone:
+
+- The handle leaving every replaced key out of its write set: 12 tests fail, among
+  them `named::the_write_set_holds_exactly_the_keys_edited`,
+  `named::an_edit_through_a_handle_is_declared_and_merged`, the two-transaction test
+  and `together::two_clients_in_a_named_partition`.
+- The edit log missing a `RecordMut`'s ordinary edits: 5 fail, among them
+  `edits::the_edit_log_holds_exactly_the_keys_edited_with_their_kinds` and
+  `named::an_edit_through_a_handle_is_declared_and_merged`.
+
+### Step 5: the operation log and the names
+
+Built on 20 November 2026. `cargo test` (510 tests and 5 doc tests), clippy and fmt
+pass.
+
+**What was built.**
+
+- `src/model/log.rs`: `Entry`, `Log` (`new`, `push`, `finish`), `EntryTooLong`,
+  `MAX_LOG_ENTRY` (64 KiB), `Replayed` and `replay`, as section 9 has them. (`Stop`
+  came in step 3.)
+- `named`: `LOG` (`u128::MAX - 1`), `CATALOG` (`u128::MAX - 2`), `MAX_NAME` (1,023),
+  `key_of` (FNV-1a at 128 bits; `key_of("a")` is the pinned
+  `0xd228cb696f1a8caf78912b704e4a8964`), and on the handle `create`, `open`, `lookup`,
+  `delete_name` and `names`, and `lookup` and `names` on the view; `Error` gained
+  `Exists`, `Missing`, `NameTooLong` and `Catalog`. The commit finishes the log, drops
+  exactly the three metadata keys from the changes, and declares the key of each name
+  deleted as `Replaced`. The merge function replays the log on the head's catalog
+  (`Create`, `Delete`, `Open` as section 14 has them, `Open` dropped from the stored
+  log) after the check for the head and before the record-level check.
+
+**Where the code departs from the plan, or fills in what it leaves open.**
+
+- **`delete_name`, not `delete`**: the handle's `delete(key, offset, n)` is `Edit`'s,
+  so the catalog's call needed another name. Yours to change.
+- **The name rules are written once**, as three functions over `impl Edit`
+  (`create_in`, `delete_in`, `open_in`) that answer whether the rule held. The client
+  turns a refusal into `Error::Exists` or `Error::Missing`, inside `Error::Model`; the
+  replay into a violation `[kind u8][name]`. They return `collections::Error`, so a
+  catalog that does not read is `Error::Catalog` on the client and a violation with no
+  detail in the merge, and a store failure under them is the error inside either way.
+  The one difference between the sides is `create`'s "its key holds a record": the
+  client reads its own tree; the replay reads the head, less the keys an earlier
+  `Delete` of the log removed.
+- **An entry bounds its name**: a name over 1,023 bytes, or not UTF-8, does not
+  decode, since `Partition::begin` is public and a log can hold anything. So a
+  violation's detail always fits `MAX_DETAIL`.
+- The entry's encoding is `[kind u8][name]`, kind 0 `Create`, 1 `Delete`, 2 `Open`;
+  the violation's detail is the failing entry's encoding.
+- `NameTooLong` is returned by `create`, `open`, `lookup` and `delete_name` given a
+  name over 1,023 bytes, not only by `create`; such a name cannot be in the catalog.
+  `names(from)` does not check `from`, a starting point, which may be any string.
+- `names(from)` returns `Names`, an iterator of `Result<String, magoi::Error>`.
+- `replay` reads in pieces of 64 KiB through `replay_in_pieces`, crate-private, which
+  takes the piece size, so that the tests sweep small pieces.
+- `Op` and `named::catalog()` are `pub(crate)`, for the tests.
+
+**Tests.**
+
+- `model/tests/log.rs`: entries round trip; a log of about 230 KiB is written in runs
+  and a second log replaces it; `finish` with nothing pushed removes the record; an
+  entry over `MAX_LOG_ENTRY` is refused as `EntryTooLong` and one of exactly it is
+  kept; every entry applied in order for pieces of 1 to 24 bytes, 4 KiB and 64 KiB
+  (entries of 1 to 13 bytes, so cuts fall everywhere, inside the length too); a
+  rewritten log (an entry replaced, later ones dropped) keeps the entries before as
+  the proposal had them, for several piece sizes; the first entry not kept (a cut at
+  0), the last dropped, and every one dropped (no record); no log in the proposal
+  clears the head's; a stop ends the replay; an entry the model's `decode` refuses, a
+  stored length over the limit, and a record ending inside an entry or its length are
+  violations with no detail; and a replayed edit out of bounds on the head is a
+  violation that `into_decision` rejects.
+- `model/tests/names.rs`, on a `SimCluster`: the calls and their refusals (a key that
+  holds a record, a name of 1,023 bytes, one of 1,024 refused, the empty name); every
+  row of section 14's two-client table, with each detail (the `Open` assertion
+  reported ahead of the record's conflict); the delete of a name whose record was
+  empty in both orders against an append (the second order through `open`, since an
+  append through `lookup` relies on nothing); the longest name giving a detail of
+  `MAX_DETAIL`; the stored log of an entry accepted on the head (its `Open` kept) and
+  of a merged one (dropped); no stale log, merged and on the head; the coverage rule;
+  a malformed catalog on the head rejected with no detail, and `Error::Catalog` on the
+  client; the client and the replay agreeing (30 random transactions, each committed
+  on the head, then merged by hand on its own base under a head that differs only in
+  one record, giving the entry's catalog); and a failed read at every one of a merge's
+  reads, the replay's collection calls included, giving the store's error and never a
+  rejection; and the pinned keys.
+- `model/tests/names_model.rs`: 40 rounds of 2 to 4 clients creating, deleting,
+  opening and appending to names and replacing records with none, from one head,
+  committed in a random order, checked after each round against a model to which each
+  accepted commit's calls are applied in commit order; and each entry's log, replayed
+  on the catalog of the entry before (no-op entries skipped), gives its catalog. It
+  asserts that more than 10 commits merged and more than 5 were rejected.
+- `model/tests/stop.rs`: an `Error::Model` the model did not map is a violation with no
+  detail.
+- Not tested: section 16's "a violation is `Rejected` and never sent again". The tests
+  see the rejection come back; none counts the commit messages sent, so the second
+  half rests on the partition client keeping no resend after a final answer, which its
+  own tests cover.
+
+**Checks of the tests** (section 16), each made on purpose, then undone:
+
+- `finish` not clearing an empty log: 5 fail (`log::finish_with_nothing_pushed...`,
+  `names::no_stale_log`, the table, the agreement test, the model test).
+- The replay applying a piece's entries in reverse: 6 fail (the two replay-order tests
+  of `log.rs`, the stored log, the table, the failed-read test, the model test).
+- A violation returned as an error: 22 fail.
+- The commit not declaring a deleted name's key: 2 fail
+  (`names::a_delete_of_an_empty_record_against_an_append_in_both_orders` and the model
+  test).
+- `check` changing the tree cannot be made: `check` takes `&self`, so the compiler
+  refuses it. `records::check_changes_nothing...` checks it all the same.
+- The handle leaving a key out of its write set, and the edit log missing a
+  `RecordMut` edit, were run in step 4.
+
+A note for whoever runs such checks: restoring a file from a copy can give it an
+older time than the last build, and then `cargo test` runs the broken build; touch the
+file.
+
+### Step 6: tidy-up
+
+Done on 20 November 2026.
+
+- **The client guide**, all four files rewritten (by a subagent, then checked here):
+  `introduction.md` on the reference model's handle, with `model::registry()` in every
+  setup and the bare tree transaction's hazard stated; `transactions.md` with a commit
+  loop written from `Backoff` and `worth_another_attempt` in place of `transact`;
+  `merge-functions.md` with `named` (its rules, names, replay and a two-client table of
+  24 rows) and a section on writing a data model, whose worked model (counters, with
+  a log, a replay and a violation) compiles from outside the crate; `collections.md` on
+  `Edit`, with the new costs. Every snippet was compiled and run on a `Magoi::local`
+  system, but the two `InDoubt` pieces, compiled only, as the guide says. The examples
+  were kept in the session's scratchpad and run again here after the guide came back:
+  the table, the loop under a forced conflict, a name race and three attempts in
+  conflict, the worked model with commits off the head, and the collections; and,
+  after the last edit of the guide, a check that each of its 18 snippets is in one of
+  those examples. The prose no example exercises was read against the code (the call
+  and error tables, the two-client table against the rerun, the quoted values), and
+  `transactions.md` section 4 now says what the write set holds. No `records`, `transact`, `put_system` or
+  `Error::SystemKey` is left in the guide.
+- What the runs found, now in the guide and in `CLAUDE.md`: the three behaviours
+  `CLAUDE.md` listed still hold on `named`; an append through `lookup` (no assertion),
+  after another client deleted the name of an empty record, merges and leaves a record
+  with no name, whose name `create` then refuses until the record is removed by key,
+  as the plan warned; a bare `magoi::Tx` on a `named` partition misbehaves off the
+  head (see "After the review"); and a 16-byte
+  conflict detail can be read both as a record's key and as a name entry of 15 bytes,
+  which the guide says how to tell apart.
+- **Two changes to the code** that the guide's runs called for:
+  `model::register::<M>(&mut registry)` did not compile without the block store as a
+  second type argument, so `register` now takes the registry as
+  `&mut Registry<impl BlockStore + 'static>`, and `register::<M>` works as the plan
+  wrote it; and `At::keys`'s doc no longer says it leaves out system keys.
+- `CLAUDE.md`: "Three kinds of work", writing a data model among them; the
+  architecture index names `.claude/rules/model.md`; a third rule that holds
+  everywhere (a module names only modules below it); the client guide's description,
+  its table of what to update (with rows for `named` and for the model library) and
+  the defaults it quotes (`Backoff`'s, the 1,023-byte name, the 64 KiB log entry); the
+  behaviours the runs showed, five now; and this plan moved to the built plans.
+- `.claude/rules/model.md` is new. The `magoi`, `partition`, `collections` and
+  `load-tool` rules say what changed.
+- `docs/handoff.md`: the plan is under "Built, not committed yet"; the collections
+  plan, committed as `d07caff`, is no longer listed as uncommitted.
+- The batch test, run three times by the subagent on the handle: 16.1, 15.2 and 14.0 ms
+  before the commit; the guide's "about 15 ms" stands.
+- The load tool's `all` ran on the development PC, exit 0; its `commits` scenario
+  rejected none at 1, 4 and 4-by-4 clients.
+
+### After the review
+
+A second reader, a Fable agent, reviewed the work since `93b3731` on 20 November 2026,
+read-only, running its experiments in a copy. It found the layering clean and confirmed
+the counts (510 tests and 5 doc tests). Its findings, and what was done:
+
+1. **A bare `magoi::Tx` on a `named` partition carries the base entry's metadata.**
+   Its tree opens at the base, so the base entry's write set and log are still in it,
+   and the merge takes them as the proposal's. Off the head, a commit can publish the
+   edits that write set names and drop the rest, returning `Ok`, or be rejected for a
+   name it never touched. Confirmed by the reviewer on a `SimCluster`. A cheap test of
+   "no metadata written" does not work (a commit that only creates a name writes an
+   empty write set, which looks like none). **Fixed, at your word, with a stamp:** a
+   fourth metadata key, `named::STAMP` (`u128::MAX - 3`), which the handle's commit
+   sets to its base's index (8 bytes little-endian), and which the merge checks first:
+   a proposal whose stamp is not the job's base index is a violation with no detail,
+   on the head and off it. A bare transaction's tree holds an older commit's stamp, or
+   none, so its commit is refused. A merged entry takes the proposal's stamp. The
+   partition service's tests and the load tool, which build proposals by hand, write
+   the metadata with the new `named::write_metadata(tree, base, changes)` (the write
+   set, the stamp, and no log); the two tests that commit a bare transaction on purpose
+   write the stamp themselves. Tested by `names::a_bare_transaction_is_refused` (the
+   reviewer's case off the head, refused with the records unchanged, and on the head),
+   which fails when the check is taken out. The guide, `CLAUDE.md` and the rules say
+   so; they had first said such a commit merged as one that changed nothing.
+2. **`create`'s "its key holds a record" differed between the client and the replay.**
+   The client checked its own tree; the replay, the head less the keys an earlier
+   `Delete` of the log removed. So a transaction that removed a record with no name
+   and then created its name committed on the head but was rejected off it.
+   **Fixed:** the replay also leaves out a key the proposal's write set declares when
+   the head left that record as it was in the base, so the record-level merge decides
+   it (the proposal's record, or a conflict if the head changed it). A record another
+   client wrote at the key meanwhile is still the `Create`'s violation. This changes
+   section 14's step 3 rule. Tested by
+   `names::a_record_with_no_name_removed_before_its_name_is_created`.
+3. **A raw write of a name's key after another client created the name merges**, and
+   the name then points at bytes written without it; in the other order the `create`
+   is refused. **Recorded as a known limit**, in the guide ("What `named` does not
+   do") and the rules; pinned by `names::a_record_written_at_a_names_key_by_another_client`,
+   which also tests the replay's own check in the other order.
+4. **A name call that fails part way could leave the catalog edited with no log
+   entry** (from reading). **Fixed:** `create`, `open` and `delete_name` run their
+   editing steps through `steps`, which marks the handle if one fails other than with
+   the model's own refusal; `commit` then refuses with the new
+   `named::Error::Interrupted` and sends nothing. A read that fails before a call edits
+   anything (`create`'s check of the key) leaves the transaction as it was. Tested by
+   `names::a_name_call_that_fails_refuses_the_commit`.
+
+**Test gaps closed**, each checked by its mutant failing exactly that test:
+`log::a_whole_entry_over_the_limit_does_not_decode` (the replay's length limit, with
+the entry's bytes all there); `log::a_rewritten_log_longer_than_a_run` (a rewrite
+appended in runs, each once); `named::keys_end_before_the_system_keys` now has a record
+at the first system key, written by a bare transaction on the head;
+`records::a_compaction_declared_shorter_than_the_base_conflicts` (`check_one`'s
+`base.len == upto`); `edits::every_handle_edit_is_in_the_edit_log` (a `RecordMut`'s
+`insert`, `delete`, `insert_zeros`, `truncate` both ways, `append`, and a run applied
+on drop). The replay's own "its key holds a record" is the second test of finding 3.
+The section 16 items without a cluster test (a replayed edit out of bounds, a failed
+read in a replay, a detail over `MAX_DETAIL`) stay tested on `into_decision` and a
+merge function run by hand.
+
+**Documentation corrected:** the hazard (above); "whose name can never be created
+again" (a transaction can remove the record by key and then create the name);
+`NameTooLong` and `names(from)`; two stale lines of `.claude/rules/magoi.md` and one of
+`.claude/rules/model.md`.

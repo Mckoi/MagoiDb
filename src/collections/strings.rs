@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use super::codec::{decode_key, encode_key};
 use super::{DelimitedList, Entries, EntrySearch, Error, SevenBitKey};
-use crate::magoi::{Connector, LocalConnector, RecordKey, Snapshot, Tx};
+use crate::magoi::{BlockStore, Edit, RecordKey, Snapshot};
 
 /// The byte between a `StringStringMap` entry's key and its value.
 const SEP: u8 = 0xFE;
@@ -193,7 +193,7 @@ macro_rules! collated_common {
         pub fn iter<'s, S: Snapshot>(
             &self,
             s: &'s S,
-        ) -> Result<StringEntries<'s, String, S::Connector>, Error> {
+        ) -> Result<StringEntries<'s, String, S::Store>, Error> {
             Ok(StringEntries::new(self.list.iter_from(s, 0)?, string))
         }
 
@@ -203,14 +203,14 @@ macro_rules! collated_common {
             &self,
             s: &'s S,
             from: &str,
-        ) -> Result<StringEntries<'s, String, S::Connector>, Error> {
+        ) -> Result<StringEntries<'s, String, S::Store>, Error> {
             let cmp = collated(&self.list, &self.collation, from);
             Ok(StringEntries::new(self.list.iter_by(s, cmp)?, string))
         }
 
         /// Removes the first string equal to `value`, and returns whether there was
         /// one.
-        pub fn remove<C: Connector>(&self, tx: &mut Tx<C>, value: &str) -> Result<bool, Error> {
+        pub fn remove(&self, tx: &mut impl Edit, value: &str) -> Result<bool, Error> {
             let cmp = collated(&self.list, &self.collation, value);
             match self.list.search_by(&*tx, cmp)? {
                 EntrySearch::Found { offset, entry } => {
@@ -228,7 +228,7 @@ impl<L: Collation> CollatedStringSet<L> {
 
     /// Inserts `value` unless an equal string is there, and returns whether it did.
     /// [`Error::EntryTooLong`] over the limit.
-    pub fn insert<C: Connector>(&self, tx: &mut Tx<C>, value: &str) -> Result<bool, Error> {
+    pub fn insert(&self, tx: &mut impl Edit, value: &str) -> Result<bool, Error> {
         self.list.check_entry(value.as_bytes())?;
         let cmp = collated(&self.list, &self.collation, value);
         match self.list.search_by(&*tx, cmp)? {
@@ -245,7 +245,7 @@ impl<L: Collation> CollatedStringList<L> {
     collated_common!();
 
     /// Inserts `value` after any equal strings. [`Error::EntryTooLong`] over the limit.
-    pub fn insert<C: Connector>(&self, tx: &mut Tx<C>, value: &str) -> Result<(), Error> {
+    pub fn insert(&self, tx: &mut impl Edit, value: &str) -> Result<(), Error> {
         self.list.check_entry(value.as_bytes())?;
         let cmp = collated(&self.list, &self.collation, value);
         let offset = self.list.upper_bound_by(&*tx, cmp)?;
@@ -258,9 +258,9 @@ macro_rules! map_common {
     ($key:ty, $by:ident, $value_of:ident, $entry:ident) => {
         /// Sets `key`'s value, and returns the old one. [`Error::EntryTooLong`] if the
         /// entry is over the limit.
-        pub fn insert<C: Connector>(
+        pub fn insert(
             &self,
-            tx: &mut Tx<C>,
+            tx: &mut impl Edit,
             key: $key,
             value: &str,
         ) -> Result<Option<String>, Error> {
@@ -288,11 +288,7 @@ macro_rules! map_common {
         }
 
         /// Removes `key`, and returns its value.
-        pub fn remove<C: Connector>(
-            &self,
-            tx: &mut Tx<C>,
-            key: $key,
-        ) -> Result<Option<String>, Error> {
+        pub fn remove(&self, tx: &mut impl Edit, key: $key) -> Result<Option<String>, Error> {
             match self.list.search_by(&*tx, self.$by(key))? {
                 EntrySearch::Found { offset, entry } => {
                     let value = self.$value_of(&entry)?.to_owned();
@@ -336,7 +332,7 @@ impl StringStringMap {
     pub fn iter<'s, S: Snapshot>(
         &self,
         s: &'s S,
-    ) -> Result<StringEntries<'s, (String, String), S::Connector>, Error> {
+    ) -> Result<StringEntries<'s, (String, String), S::Store>, Error> {
         Ok(StringEntries::new(self.list.iter_from(s, 0)?, string_pair))
     }
 
@@ -345,7 +341,7 @@ impl StringStringMap {
         &self,
         s: &'s S,
         from: &str,
-    ) -> Result<StringEntries<'s, (String, String), S::Connector>, Error> {
+    ) -> Result<StringEntries<'s, (String, String), S::Store>, Error> {
         Ok(StringEntries::new(
             self.list.iter_by(s, self.by_key(from))?,
             string_pair,
@@ -393,7 +389,7 @@ impl<K: SevenBitKey> FixedKeyStringMap<K> {
     pub fn iter<'s, S: Snapshot>(
         &self,
         s: &'s S,
-    ) -> Result<StringEntries<'s, (K, String), S::Connector>, Error> {
+    ) -> Result<StringEntries<'s, (K, String), S::Store>, Error> {
         Ok(StringEntries::new(
             self.list.iter_from(s, 0)?,
             keyed_string::<K>,
@@ -405,7 +401,7 @@ impl<K: SevenBitKey> FixedKeyStringMap<K> {
         &self,
         s: &'s S,
         from: K,
-    ) -> Result<StringEntries<'s, (K, String), S::Connector>, Error> {
+    ) -> Result<StringEntries<'s, (K, String), S::Store>, Error> {
         let entries = self.list.iter_by(s, self.by_key(from))?;
         Ok(StringEntries::new(entries, keyed_string::<K>))
     }
@@ -430,14 +426,14 @@ impl<K: SevenBitKey> FixedKeyStringMap<K> {
 
 /// The entries of one of the string collections, decoded: a `String`, or a pair. Each
 /// item is a `Result`; after an error it ends.
-pub struct StringEntries<'a, T, C: Connector = LocalConnector> {
-    entries: Entries<'a, C>,
+pub struct StringEntries<'a, T, B: BlockStore> {
+    entries: Entries<'a, B>,
     decode: fn(RecordKey, Vec<u8>) -> Result<T, Error>,
     failed: bool,
 }
 
-impl<'a, T, C: Connector> StringEntries<'a, T, C> {
-    fn new(entries: Entries<'a, C>, decode: fn(RecordKey, Vec<u8>) -> Result<T, Error>) -> Self {
+impl<'a, T, B: BlockStore> StringEntries<'a, T, B> {
+    fn new(entries: Entries<'a, B>, decode: fn(RecordKey, Vec<u8>) -> Result<T, Error>) -> Self {
         Self {
             entries,
             decode,
@@ -446,7 +442,7 @@ impl<'a, T, C: Connector> StringEntries<'a, T, C> {
     }
 }
 
-impl<T, C: Connector> Iterator for StringEntries<'_, T, C> {
+impl<T, B: BlockStore> Iterator for StringEntries<'_, T, B> {
     type Item = Result<T, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -463,9 +459,9 @@ impl<T, C: Connector> Iterator for StringEntries<'_, T, C> {
     }
 }
 
-impl<T, C: Connector> FusedIterator for StringEntries<'_, T, C> {}
+impl<T, B: BlockStore> FusedIterator for StringEntries<'_, T, B> {}
 
-impl<T, C: Connector> fmt::Debug for StringEntries<'_, T, C> {
+impl<T, B: BlockStore> fmt::Debug for StringEntries<'_, T, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StringEntries")
             .field("entries", &self.entries)

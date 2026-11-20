@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 
-use crate::btree::{BTreeError, RecordKey};
+use crate::btree::BTreeError;
 use crate::partition::{CommitError, CommitRejection, Head, PartitionError, PendingCommit};
 
 /// Why a call of the client API failed.
@@ -24,8 +24,6 @@ pub enum Error {
     Tree(BTreeError),
     /// The partition service could not be reached, or refused the request.
     Partition(PartitionError),
-    /// An edit named a system key, or `put_system` a key it may not write.
-    SystemKey(RecordKey),
     /// The commit was not added. Its changes are lost: start again from `head`.
     Rejected { reason: CommitRejection, head: Head },
     /// No answer in time: the commit may or may not have been added.
@@ -33,6 +31,11 @@ pub enum Error {
     /// Starting a system failed, or an [`io::Error`] that wraps no `Error` of this
     /// module came through a record handle.
     Io(io::Error),
+    /// A data model's own refusal, such as a key the model reserves, passed through
+    /// the shared interface ([`Snapshot`](super::Snapshot) and [`Edit`](super::Edit)).
+    /// This module never makes one and never looks inside one: the model's
+    /// documentation says what it holds, reached by `downcast_ref`.
+    Model(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl fmt::Display for Error {
@@ -40,12 +43,12 @@ impl fmt::Display for Error {
         match self {
             Error::Tree(err) => write!(f, "{err}"),
             Error::Partition(err) => write!(f, "{err}"),
-            Error::SystemKey(key) => write!(f, "{key} is a system key"),
             Error::Rejected { reason, head } => {
                 write!(f, "commit rejected ({reason:?}), head {}", head.index)
             }
             Error::InDoubt(_) => write!(f, "the commit's outcome is not known"),
             Error::Io(err) => write!(f, "{err}"),
+            Error::Model(err) => write!(f, "{err}"),
         }
     }
 }
@@ -56,6 +59,7 @@ impl std::error::Error for Error {
             Error::Tree(err) => Some(err),
             Error::Partition(err) => Some(err),
             Error::Io(err) => Some(err),
+            Error::Model(err) => Some(err.as_ref()),
             _ => None,
         }
     }
