@@ -12,6 +12,11 @@ An experimental project for exploring data structures suited to database storage
 
 Nothing is deployed, so compatibility between versions is not kept (the user, 19 November 2026): a file format, wire message or encoding is changed in place, with no reader for the old one and no migration.
 
+## Two kinds of work
+
+- **Working on the database itself** (its services, data structures, tests and plans): this file, then the plan in `docs/` for the area.
+- **Writing application code that uses the database as a client**, through `db::magoi`: read `docs/client/introduction.md` first, then `transactions.md` and `merge-functions.md` beside it. The guide stands on its own. Of the Architecture section below, client work needs none; "Client API" says where each call lives in the source, and the rustdoc in `src/magoi.rs` and `src/magoi/` is the reference for each call. Where the guide and the code disagree, the code is right, and the guide is fixed (see "Client guide" below).
+
 ## Tech stack
 
 - Rust, edition 2024, built and tested with Cargo
@@ -152,6 +157,35 @@ All of the plan's build steps exist, tidy-up included. The plan's "Implementatio
 - `View` and `Keys` (`magoi/view.rs`): a read-only tree at one committed entry, and the key iterator over `BTree::next_key_after`, which ends at the first system key and after an error.
 - `Error` (`magoi/error.rs`): `Tree`, `Partition`, `SystemKey`, `Rejected`, `InDoubt`, `Io`, with `io::Error` conversions both ways that keep a wrapped `Error`.
 - Tests (`magoi/tests.rs` and `magoi/tests/`) run on a `SimCluster` through `test_support::SimConnector` (`SimCluster::magoi`, addresses from `2^20`, released with `SimNetwork::close`), and on `LocalNetwork` threads in `tests/local.rs`.
+
+### Client guide (`docs/client/`)
+
+The guide for agents writing application code against the client API. Unlike the plans, which are history once built, it describes how things are and is kept current.
+
+- `introduction.md`: the model (records, partitions, heads, transactions, merge functions); what the design is for (snapshots that cost nothing, strong consistency inside one partition, more partitions for write throughput with nothing checked across them, and the type and the number of partitions as two separate settings); a table of every call; records and keys; choosing partitions and exactly what sharding gives up; what each type guarantees; what is not there; and the rules a client keeps.
+- `transactions.md`: the pipeline from `begin` to the answer (the client's commit steps, the primary's checks in order, evaluation, the log and the majority), every outcome and rejection with what the caller does, `transact` and what it asks of its closure, a commit in doubt, commits at the same time, and reading.
+- `merge-functions.md`: what a merge function is and its three trees, `HeadOnly`, the `records` rules with a table of two-client cases, explicit appends and where they land, the `records` write set, what `records` does not do, and a type of one's own (a worked `InsertOnly` function, the contract, registering it, and the client's `put_system`).
+
+It leaves out, on purpose, the block services, the tree's stored structure, replication and failover, except where one explains something a client sees (`InDoubt`, a head index that counts no-op entries). Don't add them.
+
+**Keeping it current.** A change to any of these updates the guide in the same piece of work:
+
+| Change | Update |
+| --- | --- |
+| A public call of `magoi` added, removed or changed; `Error`; `Settings` and `LocalConfig` | `introduction.md` section 4, and wherever the call is used in a snippet |
+| System keys, record semantics (missing records, holes, the size limit) | `introduction.md` section 5 |
+| Something on the "what is not there" list gets built (cross-partition work, listing or deleting partitions, remote systems, async, read conflicts, reclaiming space, a `PendingCommit` that outlives the process) | `introduction.md` sections 6 and 8 |
+| `Tx::commit`'s order, what an edit notes, the primary's checks on a `Commit`, `CommitRejection`, what `PartitionClient` sends again, `transact`, `resume` | `transactions.md` |
+| The `Records` rules, the write set's format, `MergeFunction`, `Proposal`, `Decision`, the `Registry`, what the worker does with a verdict or a failure, the tree calls a function uses (`same_record_at`, `same_prefix_at`, `clone_record`, `clone_suffix`) | `merge-functions.md`, and `introduction.md` section 7 |
+| A default the guide quotes: three servers of each kind, `max_attempts` 10, waits bounded from 2 ms to 250 ms, `commit_timeout` 60 s, `max_base_age` an hour, `max_queue` 64, `evaluate_timeout` 30 s, the 1,024-byte conflict detail | Search the three files for the old value |
+
+**Checking it.** Every snippet was compiled and run on a `Magoi::local` system, and so was every row of the two-client table in `merge-functions.md`; the `InDoubt` example was compiled only, and `introduction.md` says so. To check a changed snippet or a new claim, paste it as written into a throwaway `examples/<name>.rs` (the crate keeps no examples), run `cargo run --example <name> -- <a scratch directory>`, then delete the example and its data directory. A claim that was not run says so in the guide.
+
+Three behaviours the runs showed, which the guide states and the source's comments do not put this plainly:
+
+- A compaction merges with appends committed while it ran, but not the other way: an append open while a compaction of its record is committed is a `Conflict` (the compaction stored the bytes again, so `same_prefix_at(base, head)` fails), and goes through when run again.
+- An append to a record missing in its base merges after a `put` that created the record meanwhile: `from` is 0, and a prefix of no bytes is always the same.
+- A `records` transaction cannot guard a record's absence. A `put` of the bytes it read makes another commit's change a conflict, but removing a missing record notes nothing.
 
 ### Load tool (`src/bin/load/`)
 
