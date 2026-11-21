@@ -813,7 +813,7 @@ edit made through a `RecordMut`.
 | `src/magoi/local.rs` | the empty default registry |
 | `src/collections/` | edits through `Edit` |
 | `src/test_support.rs`, `src/partition_tests/`, `src/bin/load/` | `model::registry()`, the type string `named` (the load tool's `commits` scenario creates a `RECORDS` partition and writes a write set by hand), the write set's functions from `db::model`, and the switch's comment in `test_support` |
-| `docs/client/`, `.claude/rules/`, `CLAUDE.md`, `docs/handoff.md` | build step 6 |
+| `docs/client/`, `.claude/rules/`, `CLAUDE.md` | build step 6 |
 
 No wire message is added, and nothing a service stores changes format. What a
 partition's tree holds does change: the type string is `named`, and the log and the
@@ -865,7 +865,6 @@ answer.
      table of what to update, the defaults it quotes, and "Plans not built yet".
    - A new `.claude/rules/model.md`, and the `magoi`, `partition` and `collections`
      rules files.
-   - `docs/handoff.md`: the item.
    - The load tool's `all` run once on the development PC, as a smoke test.
 
 ## 20. Later
@@ -1485,8 +1484,6 @@ Done on 20 November 2026.
   behaviours the runs showed, five now; and this plan moved to the built plans.
 - `.claude/rules/model.md` is new. The `magoi`, `partition`, `collections` and
   `load-tool` rules say what changed.
-- `docs/handoff.md`: the plan is under "Built, not committed yet"; the collections
-  plan, committed as `d07caff`, is no longer listed as uncommitted.
 - The batch test, run three times by the subagent on the handle: 16.1, 15.2 and 14.0 ms
   before the commit; the guide's "about 15 ms" stands.
 - The load tool's `all` ran on the development PC, exit 0; its `commits` scenario

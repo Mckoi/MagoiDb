@@ -271,7 +271,7 @@ Your answers, on 18 November 2026: you accepted all six as proposed.
   Section 4's "Version 1 files are still read" and decision 5 no longer hold: a file
   of any version but 2 is refused, and so set aside at startup. The cold-read data set
   on the second machine is version 1 and must be written again before it is read
-  (`docs/handoff.md`, section 10).
+  (`CLAUDE.md`, "Project": no compatibility between versions).
 - **Section 6 needed a change after all.** The runner as throughput section 4 describes
   it ticks at the end of the batch it took, so frames that arrive while a handler of
   that batch stalls still wait behind the tick. Built with throughput step 2: when a

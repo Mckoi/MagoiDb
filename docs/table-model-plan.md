@@ -19,8 +19,7 @@ and the ones that matter are listed in
 November 2026, and each is marked **(agreed)** where the plan states it. Every name in
 this plan was my choice, and you accepted them.
 
-**Status:** written on 21 November 2026, against `52ea889` (with `docs/handoff.md`
-modified in the working tree), from a design discussion with you the same day. Built
+**Status:** written on 21 November 2026, against `52ea889`, from a design discussion with you the same day. Built
 the same day, all eight steps, the tidy-up included; from step 4's numbers you decided
 to keep the cache of probed rows and not to build the third form of index. The
 Implementation notes give each step's report. Every assumption is answered, the same day: eleven accepted as written, the
@@ -758,8 +757,7 @@ If a step finds it needs a change there, it stops and asks.
 
 ## 15. Build order
 
-One step at a time, each ending with the three checks and a report, as
-`docs/handoff.md` section 1 says.
+One step at a time, each ending with the three checks and a report.
 
 1. **The store.** `Value`, the row codec, the `Rows` layout and large values, over
    `Snapshot` and `Edit`. No partition type yet.
@@ -798,7 +796,7 @@ One step at a time, each ending with the three checks and a report, as
    on one table.
 8. **Tidy-up.** `CLAUDE.md` (the index of rules files, the guide's table of what to
    keep current, "Plans not built yet"), a rules file for the model, the client guide
-   (a `tables.md`, and `introduction.md` sections 4, 7 and 8), `docs/handoff.md`.
+   (a `tables.md`, and `introduction.md` sections 4, 7 and 8).
 
 ## 16. Later
 
@@ -997,7 +995,7 @@ Outside `src/model/`, nothing changed. Beside the code, lines that had become wr
 the registry's description in `src/model.rs`, `.claude/rules/model.md` and the client
 guide (`introduction.md` section 4 and `merge-functions.md` sections 2 and 4 now say
 the registry has `tables` too, still being built); the plan's Status line,
-`CLAUDE.md`'s "Plans not built yet" and `docs/handoff.md` section 12 say steps 1 and 2
+`CLAUDE.md`'s "Plans not built yet" says steps 1 and 2
 are built.
 
 Departures, and choices the plan left open:
@@ -1464,8 +1462,7 @@ What I read in them:
   in `tables`, no query language).
 - `CLAUDE.md`: the rules index, the client guide's description and its table of what
   to keep current, the client-work paragraph, and the plan moved from "Plans not built
-  yet" to the built plans. `docs/handoff.md` says the plan is built.
-
+  yet" to the built plans.
 Deliberate breaks (section 13), run by hand, each restored: the version check dropped
 failed two tests; passes 2 and 4 swapped failed two; a `Large` key not taken failed
 two; the whole-table path taken when the head changed the table failed eight.

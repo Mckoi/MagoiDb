@@ -2,8 +2,7 @@
 
 This is a plan for finding and fixing why `partition_tests::model::the_model_with_faults`
 can hang instead of failing. It was seen while the append plan was built
-(`docs/append-plan.md`, Implementation notes, step 3), and noted in `docs/handoff.md`
-sections 5 and 8.
+(`docs/append-plan.md`, Implementation notes, step 3).
 
 Decisions that came from you are marked **(decided)**. Points you accepted when I
 proposed them are marked **(agreed)**. Everything else is my choice, and the ones worth
@@ -137,7 +136,7 @@ first that answers:
 
 1. The label from step A says which worker it is, and what had stopped it.
 2. **Stacks of every thread.** On Linux: run the reproduction on the second machine
-   (`ssh 192.168.0.12`, see `docs/handoff.md` section 4), and attach
+   (`ssh 192.168.0.12`, see `docs/remaining_work.md` section 6), and attach
    `gdb -p PID -batch -ex "thread apply all bt"` when it stalls (check first that gdb
    is installed; there is no sudo). On Windows: a dump with `procdump -ma` or a
    debugger attach (`cdb`), if either is installed. A Linux run also tests hypothesis
@@ -191,7 +190,7 @@ What the fix is depends on step C. What can be said now:
 | `src/partition/merge.rs` | read the switch (test builds only) |
 | `src/partition_tests/model.rs` | bounds on its `recv` loops, if agreed |
 | the worker or service at fault | the fix |
-| `docs/handoff.md`, `docs/append-plan.md` | correct the account of the hang |
+| `docs/append-plan.md` | correct the account of the hang |
 | `CLAUDE.md` | the stall detector and the switch, in the simulator's description |
 
 ## 8. Build order
@@ -199,8 +198,7 @@ What the fix is depends on step C. What can be said now:
 Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` and
 `cargo fmt --check` passing, and both baseline tests unchanged.
 
-0. **Correct the account** in `docs/handoff.md` (sections 5 and 8) and
-   `docs/append-plan.md` (step 3's notes): a stall in the simulator, not an assertion
+0. **Correct the account** in `docs/append-plan.md` (step 3's notes): a stall in the simulator, not an assertion
    that fails to end the test. (After the append plan is committed, or with it.)
 1. **The stall detector**, its labels and its test (step A).
 2. **The switch** and the reproduction under it (step B).
@@ -208,7 +206,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
    this plan's Implementation notes, and stop to report before fixing.
 4. **The fix**, with the miniature reproduction (step D) and the unit tests for it.
 5. **Bounds on the test's own waits**, if assumption 5 is accepted.
-6. **Tidy-up:** `CLAUDE.md`, the handoff, and this plan's notes.
+6. **Tidy-up:** `CLAUDE.md` and this plan's notes.
 
 ## Assumptions to confirm
 
@@ -230,8 +228,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 
 ## Implementation notes
 
-- **Step 0** (19 November 2026): `docs/handoff.md` (sections 5 and 8) and
-  `docs/append-plan.md` (step 3's notes) now describe the hang as a stall in the
+- **Step 0** (19 November 2026): `docs/append-plan.md` (step 3's notes) now describe the hang as a stall in the
   simulator and point here; `CLAUDE.md` lists this plan.
 
 ### The findings (19 November 2026)
@@ -351,5 +348,4 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
   round: seed 0 round 2"). `Client::new` now returns `None` on a closed endpoint, and
   a hosted client then ends: no simulated time passes for a stopped thread, so the
   bound alone would not end that wait.
-- **Step 6:** `CLAUDE.md`, `docs/handoff.md` (sections 5, 8 and 9) and
-  `docs/append-plan.md` (step 3's notes) say what was found and built.
+- **Step 6:** `CLAUDE.md` and `docs/append-plan.md` (step 3's notes) say what was found and built.

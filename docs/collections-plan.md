@@ -625,7 +625,6 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
      row for it in "Keeping it current", and "Plans not built yet".
    - A new `.claude/rules/collections.md`, with `paths` for `src/collections.rs` and
      `src/collections/**`, and the `Snapshot` trait in `.claude/rules/magoi.md`.
-   - `docs/handoff.md`, section 12.
 
 ## 15. Later
 
@@ -877,7 +876,7 @@ example, run on a `Magoi::local` system, and the example and its data deleted.
 client guide's list and "Keeping it current", and lists this plan as built.
 `.claude/rules/collections.md` is new; `.claude/rules/magoi.md` has `Snapshot` and the
 moved test setup, which `.claude/rules/block-services.md` lists under `test_support`.
-`docs/handoff.md` section 12 has the plan as built and not committed.
+The plan was built, and committed as `d07caff`.
 
 ### After a review
 

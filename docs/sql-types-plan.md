@@ -522,7 +522,6 @@ changed, in the same piece of work, as the rules file asks.
    - `.claude/rules/sqlparse.md`: the check's counts and the list of departures,
      beside the earlier checks under "SQLite precedence".
    - `CLAUDE.md`: this plan moves from "Plans not built yet" to the built ones.
-     `docs/handoff.md`: what was built.
    - The examples and the script are deleted. Implementation notes at the end of this
      file give each step's report, and where the code departs from the plan.
    - Done when: the values agree, or each difference is reported; every statement

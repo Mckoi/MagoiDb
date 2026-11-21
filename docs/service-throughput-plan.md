@@ -1710,7 +1710,7 @@ these in this plan's steps. Each fix has a test that fails without it.
   refused, as if that were the old behaviour; it now asserts that both ways open it.
   (Since overtaken: on 19 November 2026 the user had the version 1 reader removed,
   since nothing is deployed. Where these notes say version 1 files are still read,
-  they no longer are: `docs/handoff.md`, section 10.)
+  they no longer are: `CLAUDE.md`, "Project".)
 - **Step 2: a failed sync inside a freeze was swallowed.** `freeze` syncs the block's
   file, appends included, and the handlers ignored its error. The sync point then
   synced the file again, and on Linux a second `fsync` after a write-back error can
@@ -1724,8 +1724,8 @@ these in this plan's steps. Each fix has a test that fails without it.
   disk worker's doc said it never deletes, though it deletes its own temporary file
   after a failed write; and the flush and the partial flush now assert in debug builds
   that `write_many` gave one result for each block.
-- The risks the review noted and that were not fixed are listed in `docs/handoff.md`,
-  section 6.
+- The risks the review noted and that were not fixed are listed in
+  `docs/remaining_work.md`, section 4.
 
 ### Follow-ups from step 1
 

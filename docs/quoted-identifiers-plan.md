@@ -650,8 +650,7 @@ the same piece of work, as the rules file asks. No step makes a commit.
      (`python`, 3.14). The step uses the newer and records which.
    - `.claude/rules/sqlparse.md`: the check's counts, beside the others under "SQLite
      precedence".
-   - `CLAUDE.md`: this plan among the built ones. `docs/handoff.md`: what was built.
-   - The example, the script and the scratch copy are deleted. Implementation notes
+   - `CLAUDE.md`: this plan among the built ones.   - The example, the script and the scratch copy are deleted. Implementation notes
      at the end of this file give each step's report, and where the code departs from
      the plan.
    - Done when: the results above hold, or each exception is reported; the counts and
@@ -890,7 +889,7 @@ with the results above. Judged and done:
   character) failed `lexical_errors` and the lexer's
   `words_with_letters_outside_ascii`.
 - **Fixed: wording.** "Rounded up to 64 KiB" now reads "to a multiple of 64 KiB", here,
-  in the rules file, `docs/handoff.md` and the comment on `MAX_EXPR_DEPTH`, which is
+  in the rules file and the comment on `MAX_EXPR_DEPTH`, which is
   wrapped again.
 - **Left, and written down: a long blob quoted in full** by the parser's own
   `expected ..., found` errors (`SELECT a x'00..' FROM t`), as a long string is. The

@@ -986,10 +986,10 @@ What it found, and what was done:
 - **The documents disagreed on what the user accepted about `compact`.** They now say
   that the three readings put to the user were accepted, that entering a split long
   hole again as one keeps the agreed rule rather than changing it, and that the other
-  items in `docs/handoff.md` section 8 fill in cases the plan leaves open.
+  other readings of the build fill in cases the plan leaves open.
 - **The account of the hanging partition model test was wrong** (see step 3's notes,
   corrected); `docs/model-test-hang-plan.md` planned its investigation and fix, since
-  done, and `CLAUDE.md` and the handoff list it.
+  done, and `CLAUDE.md` lists it.
 - **The tests of a write set in the old 16-byte format were renamed** (19 November
   2026): they check that a write set that does not decode is a conflict with no
   detail, and their names now say that. No code ever read the old format.

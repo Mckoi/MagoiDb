@@ -659,7 +659,7 @@ Then mutations of the build, one at a time, as in step 5.
 
 ## 13. Measuring
 
-On the second machine, as the hand-off's section 4 describes: the cold set
+On the second machine, as `docs/remaining_work.md` section 6 describes: the cold set
 (`~/db_work/cold`) with its pages dropped, `--scrub-rate 1`, the `dd` probe before
 and after each run, two rounds, and the sync thread on and off in turn within one
 script, as `~/db_work/step5-ab.sh` ran the two binaries. The load tool gains
@@ -775,8 +775,8 @@ with numbers from the second machine and waits for your answer.
      `test_support.rs`, and "Plans not built yet".
    - The throughput plan: a note in section 5 that this plan takes it up, a note in
      section 4 on the hold rule's new wording and the bounds, and its Status line.
-   - `docs/handoff.md`: the item, and "Reads beside writes got slower" in its
-     section 5.
+   - `docs/remaining_work.md`: the item, and "Reads beside writes" under its
+     performance issues.
 
 ## 17. Later
 
@@ -786,14 +786,14 @@ Not part of this plan:
   shows the file system makes appends wait for an `fsync`. Reads of open blocks would
   then have to look in memory first.
 - **File creation off the service's thread.** `NewBlock` creates and syncs a file in
-  its handler, which took up to 141 ms under heavy writes (the hand-off, section 5).
+  its handler, which took up to 141 ms under heavy writes (`docs/remaining_work.md`, section 4).
   It is not an append, so it is outside the agreed set of deferred writes.
 - **More than one sync in flight**, one for each file, on several threads. One at a
   time is simpler, and the second machine has one disk.
 - **A read worker that answers the client itself**, and **the block cache**, both
   from step 5's notes, if the numbers after this plan still call for them.
 - **Syncing directories** after a file is created or renamed, which nothing does
-  today (the hand-off, section 6).
+  today (`docs/remaining_work.md`, section 4).
 
 ## Assumptions to confirm
 
