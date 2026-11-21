@@ -137,10 +137,18 @@ pub enum SortOrder {
     Desc,
 }
 
-/// A name, spelled as it was written in the source.
+/// A name, as it was written in the source. The parser folds no case and
+/// matches no names: that is the planner's, which may treat `"Users"` and
+/// `Users` differently.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
-    pub name: String,
+    /// The name. For a quoted identifier, the text between the quotes, with
+    /// each `""` read as one `"`. Never empty.
+    pub name: Box<str>,
+    /// Whether the name was written in double quotes, as `"my table"`. A
+    /// quoted name is always a name: never a keyword, a type name or
+    /// `OFFSET`.
+    pub quoted: bool,
     pub span: Span,
 }
 
@@ -158,17 +166,23 @@ pub struct Expr {
 pub enum ExprKind {
     /// `NULL`
     Null,
-    /// `TRUE` or `FALSE`
+    /// `TRUE` or `FALSE`: a BOOLEAN value, not the integer 1 or 0.
     Boolean(bool),
     /// An integer literal. It is never negative, with one exception:
     /// `-9223372036854775808` is `i64::MIN`, because its digits alone do not
     /// fit. Any other negative number is [`UnaryOp::Negate`] applied to a
     /// literal.
     Integer(i64),
-    /// A literal with a decimal point, such as `1.5`. Its type is `REAL`, so
-    /// it is held as the nearest `f64`, which is always finite.
+    /// A REAL literal: one with a decimal point (`1.5`), an exponent (`1e3`)
+    /// or both (`1.5E-3`). An exponent makes a REAL whatever the mantissa, so
+    /// `1e3` is `1000.0` and not an integer. It is held as the nearest `f64`,
+    /// which is always finite: a literal too large is refused, and one too
+    /// small is zero.
     Decimal(f64),
     String(String),
+    /// A blob literal, `x'0aff'` or `X'0AFF'`, as its bytes. `x''` is the
+    /// empty blob.
+    Blob(Vec<u8>),
     /// A bind parameter: `?`, `?1`, `:name`, `@name` or `$name`.
     Parameter(Parameter),
     /// `name` or `table.name`, where `table` is a table name or alias.
@@ -197,8 +211,9 @@ pub enum ExprKind {
         op: LogicalOp,
         operands: Vec<Expr>,
     },
-    /// `name(args)`. The name is kept as written; it is not checked against
-    /// any list of known functions.
+    /// `name(args)`. The name is kept as written, quoted or not; it is not
+    /// checked against any list of known functions. Quoting is how to call a
+    /// function whose name is a keyword: `"left"(s, 1)`.
     Function {
         name: Ident,
         /// Whether the arguments began with `DISTINCT`, as in
@@ -250,7 +265,8 @@ pub enum ExprKind {
         high: Box<Expr>,
         negated: bool,
     },
-    /// `expr COLLATE collation`. The collation name is kept as written.
+    /// `expr COLLATE collation`. The collation name is kept as written, and
+    /// may be quoted (`COLLATE "my collation"`); a string is not a name.
     Collate {
         expr: Box<Expr>,
         collation: Ident,
@@ -289,12 +305,17 @@ pub enum Parameter {
     Named { prefix: char, name: String },
 }
 
-/// A type that `CAST` can convert to.
+/// A type that `CAST` can convert to. The five are the types of the table
+/// model, by name; this crate does not name them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
     Integer,
     Real,
     Text,
+    Blob,
+    /// A type of its own, not a name for a number: a cast to it gives a
+    /// BOOLEAN value.
+    Boolean,
 }
 
 #[derive(Debug, Clone, PartialEq)]

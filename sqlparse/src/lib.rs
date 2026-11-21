@@ -19,7 +19,7 @@ pub use span::Span;
 ///         let select = query.select;
 ///         assert_eq!(select.projection, [SelectItem::Wildcard]);
 ///         let [users] = select.from.as_slice() else { panic!("expected one table") };
-///         assert!(matches!(&users.table, TableRef::Table { name, .. } if name.name == "users"));
+///         assert!(matches!(&users.table, TableRef::Table { name, .. } if &*name.name == "users"));
 ///         assert!(users.joins.is_empty());
 ///         assert!(select.selection.is_some());
 ///     }

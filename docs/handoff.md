@@ -5,8 +5,10 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-21 November 2026, after the table model plan was built, not committed (section 12);
-the data-model plan was built and committed as `52ea889`. The collections plan was committed as `d07caff`, and the data-model plan,
+21 November 2026, after the SQL types and quoted-identifiers plans were built, not
+committed (section 12). Before them the SQL parser was moved into the workspace as the
+crate `sqlparse`, committed as `b06af0c`, the table model plan was built and committed
+as `b115fa2`, and the data-model plan was built and committed as `52ea889`. The collections plan was committed as `d07caff`, and the data-model plan,
 written, as `93b3731`. The source reorganisation (section 11) was committed as `678373c`. Every item of
 the original request is done; section 12 lists what remains.
 Committed before it:
@@ -718,9 +720,35 @@ Advised against:
 Written on 19 November 2026, once every item of the request was done. Nothing here is
 scheduled: each is for the user to take up or leave.
 
-### Built most recently (committed as `52ea889`)
+### Committed most recently
 
-- **The data-model plan** (`docs/data-model-plan.md`), written on 20 November 2026
+- **The SQL parser moved into the workspace** (committed as `b06af0c`): the crate
+  `sqlparse` (`sqlparse/`), a workspace member that `db` does not use yet, with
+  `docs/sqlparse.md` and `.claude/rules/sqlparse.md`. The two parser plans below were
+  written against it.
+- **The table model plan** (`docs/table-model-plan.md`, committed as `b115fa2`): a
+  second data model in the library, `tables`, the foundation of a relational database.
+  Written on 21 November 2026 from a design discussion with the user, who decided that
+  it lives in the library, merges by replay, fails only on a constraint violation or a
+  serialization failure, gives snapshot isolation, leases row ids, and finds a changed
+  row from a stamp in the row. Every assumption is answered (21 November 2026): eleven
+  accepted as written, the first among them (the plan stores a version in each row and
+  logs the version a transaction saw, where the user first approved a stamp holding a
+  commit index; the plan's section 7 says why); the fourth changed, so that an index on
+  a number may refuse its prefix; and the ninth kept after the user weighed merging
+  creates of different names, and decided that every change to the catalog at the same
+  time is a conflict. All eight build steps are built, the tidy-up included (the store;
+  the catalog and the handle; indexes and constraints on the client; the measurements,
+  from which the user kept the cache of probed rows and left out the third form of
+  index; the merge without rows; rows in the merge; the tests of the whole and the
+  several-writer numbers; the rules file `.claude/rules/tables.md` and the client
+  guide's `tables.md`); the plan's Implementation notes give each step's report. Then
+  reviewed twice by Fable agents and every finding fixed (the notes' "After the review"
+  and "After the second review"). Its build step 4 measured index and row lookups on
+  the second machine, and was a gate. The user also decided the index slots: each
+  holds a prefix of the value when the index's first column is INTEGER, REAL or BOOLEAN
+  (unless the index refuses it), and for strings only where the index asks.
+- **The data-model plan** (`docs/data-model-plan.md`, committed as `52ea889`), written on 20 November 2026
   from a design discussion with the user (committed as `93b3731`), and built the same
   day, all six steps: a data model layer between the client and the tree transaction,
   the model library `db::model`, and one reference model, `named` (records by key, as
@@ -747,29 +775,27 @@ scheduled: each is for the user to take up or leave.
 
 ### Built, not committed yet
 
-- **The table model plan** (`docs/table-model-plan.md`): a second data model in the
-  library, `tables`, the foundation of a relational database. Written on 21 November
-  2026 from a design discussion with the user, who decided that it lives in the
-  library, merges by replay, fails only on a constraint violation or a serialization
-  failure, gives snapshot isolation, leases row ids, and finds a changed row from a
-  stamp in the row. Every assumption is answered (21 November 2026): eleven accepted
-  as written, the first among them (the plan stores a version in each row and logs the
-  version a transaction saw, where the user first approved a stamp holding a commit
-  index; the plan's section 7 says why); the fourth changed, so that an index on a
-  number may refuse its prefix; and the ninth kept after the user weighed merging
-  creates of different names, and decided that every change to the catalog at the
-  same time is a conflict. All eight build steps are built, the tidy-up included
-  (the store; the catalog and the handle; indexes and constraints on the client; the
-  measurements, from which the user kept the cache of probed rows and left out the
-  third form of index; the merge without rows; rows in the merge; the tests of the
-  whole and the several-writer numbers; the rules file `.claude/rules/tables.md` and
-  the client guide's `tables.md`), none of them committed; the plan's Implementation
-  notes give each step's report. Then reviewed twice by Fable agents and every finding
-  fixed (the notes' "After the review" and "After the second review"). Its build step 4 measured index and row lookups on
-  the second machine, and was a gate. The user also decided the index
-  slots: each holds a prefix of the value when the index's first column is INTEGER,
-  REAL or BOOLEAN (unless the index refuses it), and for strings only where the index
-  asks.
+- **The SQL types plan** (`docs/sql-types-plan.md`) and **the quoted-identifiers plan**
+  (`docs/quoted-identifiers-plan.md`), built on 21 November 2026, one after the other,
+  all four steps of each, at the user's word ("implement the following plans"), with
+  every open question of both answered as recommended. The SQL parser (`sqlparse/`)
+  now reads blob literals (`x'0aff'`, `ExprKind::Blob`), `BLOB` and `BOOLEAN` in
+  `CAST` (BOOLEAN a type of its own), exponent literals (`1e3`, a REAL), quoted
+  identifiers (`"my table"`, always names; `Ident { name: Box<str>, quoted, span }`,
+  no case folded), and letters outside ASCII in bare names (`café`). Nothing under
+  `src/` changed. One change beyond the plans: the lexer's token holds its name as a
+  `Box<str>` too, since with a `String` the token grew by 8 bytes and the deepest
+  subqueries in `FROM` of the stack test overflowed on about one run in three at
+  448 KiB (the quoted plan's notes). On Windows the stack test's sizes are most likely
+  rounded up to a multiple of 64 KiB, so "passes on 400 KiB" means 448. Two one-off checks against
+  SQLite 3.50.4 found no value or name that differed, no statement only the parser
+  accepted but 7 with `table` (which SQLite reserves) written bare, and one new
+  departure, digit separators (`1_000`), listed in `docs/sqlparse.md`. Each plan's
+  Implementation notes give every step's report; `.claude/rules/sqlparse.md` and
+  `docs/sqlparse.md` are up to date. Then reviewed by a Fable agent, which found no
+  correctness bug; two of its findings were fixed (the Hangul fillers, invisible
+  letters, refused in bare names; a sign no longer taken into `0xe+1`) and the rest
+  judged, in each plan's "After the review". The workspace's test, clippy and fmt pass.
 
 ### To do now
 

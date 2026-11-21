@@ -27,6 +27,16 @@ fn where_clause(condition: &str) -> (String, Expr) {
     (sql, selection)
 }
 
+/// A name as a shape shows it: as written, or in double quotes, with a
+/// quote inside doubled, if it was quoted, so that `"a"` and `a` differ.
+fn show(ident: &Ident) -> String {
+    if ident.quoted {
+        format!("\"{}\"", ident.name.replace('"', "\"\""))
+    } else {
+        ident.name.to_string()
+    }
+}
+
 /// Renders the tree shape of an expression, e.g. `(Add 1 (Multiply 2 3))`.
 /// A subquery is rendered as its table and `WHERE` clause: `[t (Eq a 1)]`.
 fn render(expr: &Expr) -> String {
@@ -42,6 +52,10 @@ fn render(expr: &Expr) -> String {
         ExprKind::Integer(value) => value.to_string(),
         ExprKind::Decimal(value) => format!("{value:?}"),
         ExprKind::String(value) => format!("'{value}'"),
+        ExprKind::Blob(bytes) => {
+            let digits: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("x'{digits}'")
+        }
         ExprKind::Parameter(Parameter::Positional) => "?".to_string(),
         ExprKind::Parameter(Parameter::Numbered(number)) => format!("?{number}"),
         ExprKind::Parameter(Parameter::Named { prefix, name }) => format!("{prefix}{name}"),
@@ -94,14 +108,14 @@ fn render(expr: &Expr) -> String {
             format!("({not}Between {} {low} {high})", render(expr))
         }
         ExprKind::Collate { expr, collation } => {
-            format!("(Collate {} {})", render(expr), collation.name)
+            format!("(Collate {} {})", render(expr), show(collation))
         }
         ExprKind::Cast { expr, data_type } => format!("(Cast {} {data_type:?})", render(expr)),
-        ExprKind::Column { table: None, name } => name.name.clone(),
+        ExprKind::Column { table: None, name } => show(name),
         ExprKind::Column {
             table: Some(table),
             name,
-        } => format!("{}.{}", table.name, name.name),
+        } => format!("{}.{}", show(table), show(name)),
         ExprKind::Unary { op, operand } => format!("({op:?} {})", render(operand)),
         ExprKind::Logical { op, operands } => format!("({op:?} {})", render_all(operands, " ")),
         ExprKind::Binary { left, op, right } => {
@@ -117,7 +131,7 @@ fn render(expr: &Expr) -> String {
                 FunctionArgs::Wildcard => "*".to_string(),
                 FunctionArgs::List(args) => render_all(args, ", "),
             };
-            format!("{}({distinct}{args})", name.name)
+            format!("{}({distinct}{args})", show(name))
         }
         ExprKind::Subquery(subquery) => format!("(Subquery {})", render_subquery(subquery)),
         ExprKind::Exists(subquery) => format!("(Exists {})", render_subquery(subquery)),
@@ -162,13 +176,13 @@ fn render_subquery(subquery: &Query) -> String {
 /// `[...] AS alias`.
 fn render_table(table: &TableRef) -> String {
     match table {
-        TableRef::Table { name, alias: None } => name.name.clone(),
+        TableRef::Table { name, alias: None } => show(name),
         TableRef::Table {
             name,
             alias: Some(alias),
-        } => format!("{} AS {}", name.name, alias.name),
+        } => format!("{} AS {}", show(name), show(alias)),
         TableRef::Subquery { subquery, alias } => {
-            format!("{} AS {}", render_subquery(subquery), alias.name)
+            format!("{} AS {}", render_subquery(subquery), show(alias))
         }
     }
 }
@@ -198,12 +212,12 @@ fn only_item(select: &Select) -> &FromItem {
 fn render_projection(select: &Select) -> Vec<String> {
     let render_item = |item: &SelectItem| match item {
         SelectItem::Wildcard => "*".to_string(),
-        SelectItem::QualifiedWildcard(table) => format!("{}.*", table.name),
+        SelectItem::QualifiedWildcard(table) => format!("{}.*", show(table)),
         SelectItem::Expr { expr, alias: None } => render(expr),
         SelectItem::Expr {
             expr,
             alias: Some(alias),
-        } => format!("{} AS {}", render(expr), alias.name),
+        } => format!("{} AS {}", render(expr), show(alias)),
     };
     select.projection.iter().map(render_item).collect()
 }
@@ -288,7 +302,8 @@ fn select_star() {
     let select = query.select;
     assert_eq!(select.projection, [SelectItem::Wildcard]);
     let name = Ident {
-        name: "users".to_string(),
+        name: "users".into(),
+        quoted: false,
         span: Span::new(14, 19),
     };
     let table = TableRef::Table { name, alias: None };
@@ -497,6 +512,190 @@ fn keywords_are_reserved() {
             "SELECT left(name, 1) FROM t",
             "expected an expression, found `left`",
             "left",
+        ),
+    ]);
+}
+
+/// A quoted identifier can stand wherever a name can.
+#[test]
+fn quoted_identifiers() {
+    let select = select(
+        "SELECT \"my col\", \"t 1\".\"a\" AS \"x y\", t.\"b\" \"z\", \"t 1\".*, \"f\"(1) \
+         FROM \"my table\" AS \"t 1\" JOIN \"o\"\"k\" \"q\" ON \"q\".id = 1, \
+         (SELECT * FROM s) \"sub\" \
+         WHERE \"a\" = \"b\" COLLATE \"my collation\"",
+    );
+    assert_eq!(
+        render_projection(&select),
+        [
+            "\"my col\"",
+            "\"t 1\".\"a\" AS \"x y\"",
+            "t.\"b\" AS \"z\"",
+            "\"t 1\".*",
+            "\"f\"(1)"
+        ]
+    );
+    let from: Vec<_> = select.from.iter().map(render_from_item).collect();
+    assert_eq!(
+        from,
+        [
+            "\"my table\" AS \"t 1\" Inner \"o\"\"k\" AS \"q\" ON (Eq \"q\".id 1)",
+            "[s] AS \"sub\""
+        ]
+    );
+    assert_eq!(
+        render(select.selection.as_ref().unwrap()),
+        "(Eq \"a\" (Collate \"b\" \"my collation\"))"
+    );
+    assert_shapes(&[
+        ("\"a\" IN (\"b\", c)", "(In \"a\" (\"b\" c))"),
+        ("\"t\" . \"a\" = 1", "(Eq \"t\".\"a\" 1)"),
+        ("\"count\"(*) > 1", "(Gt \"count\"(*) 1)"),
+        ("a COLLATE \"nocase\"", "(Collate a \"nocase\")"),
+    ]);
+
+    // The name, the flag and the span of one, read from the tree.
+    let sql = "SELECT * FROM t WHERE \"a\"\"b\" = 1";
+    let (_, condition) = where_clause("\"a\"\"b\" = 1");
+    let ExprKind::Binary { left, .. } = condition.kind else {
+        panic!("expected a comparison, got {condition:?}");
+    };
+    let ExprKind::Column { table: None, name } = left.kind else {
+        panic!("expected a column, got {left:?}");
+    };
+    assert_eq!((&*name.name, name.quoted), ("a\"b", true));
+    assert_eq!(&sql[name.span.start..name.span.end], "\"a\"\"b\"");
+
+    // The same name quoted and unquoted is different source.
+    let ident = |quoted| Ident {
+        name: "a".into(),
+        quoted,
+        span: Span::new(0, 1),
+    };
+    assert_ne!(ident(true), ident(false));
+    let (_, unquoted) = where_clause("a");
+    let (_, quoted) = where_clause("\"a\"");
+    let names = [&unquoted, &quoted].map(|expr| match &expr.kind {
+        ExprKind::Column { name, .. } => (name.name.clone(), name.quoted),
+        _ => panic!("expected a column, got {expr:?}"),
+    });
+    assert_eq!(names, [("a".into(), false), ("a".into(), true)]);
+}
+
+/// A quoted word is a name, never a keyword, so quoting is the way to use a
+/// reserved word as a name.
+#[test]
+fn quoted_words_are_names() {
+    for keyword in [
+        "order", "cross", "null", "true", "cast", "is", "left", "SELECT",
+    ] {
+        let sql = format!("SELECT \"{keyword}\" AS \"{keyword}\" FROM \"{keyword}\" \"{keyword}\"");
+        let select = select(&sql);
+        let quoted = format!("\"{keyword}\"");
+        assert_eq!(
+            render_projection(&select),
+            [format!("{quoted} AS {quoted}")]
+        );
+        assert_eq!(
+            render_from_item(only_item(&select)),
+            format!("{quoted} AS {quoted}")
+        );
+    }
+    assert_shapes(&[
+        ("\"left\"(name, 1) = 'a'", "(Eq \"left\"(name, 1) 'a')"),
+        ("\"cast\"(a)", "\"cast\"(a)"),
+        ("\"exists\"(a)", "\"exists\"(a)"),
+        // Columns, not literals.
+        ("\"true\" AND \"null\"", "(And \"true\" \"null\")"),
+        // A double-quoted word is a name, never a string.
+        ("a = \"abc\"", "(Eq a \"abc\")"),
+    ]);
+    let (_, comparison) = where_clause("a = \"abc\"");
+    let ExprKind::Binary { right, .. } = comparison.kind else {
+        panic!("expected a comparison, got {comparison:?}");
+    };
+    assert!(matches!(right.kind, ExprKind::Column { .. }));
+}
+
+#[test]
+fn quoted_identifier_errors() {
+    let types = "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`";
+    assert_errors_at(&[
+        (
+            "SELECT * FROM t WHERE \"abc",
+            "unterminated quoted identifier",
+            Span::new(22, 26),
+        ),
+        (
+            "SELECT \"a FROM t WHERE b = 1",
+            "unterminated quoted identifier",
+            Span::new(7, 28),
+        ),
+        // Inside the quotes, only a quote ends it: not a string, not a comment.
+        (
+            "SELECT \"a -- 'b' FROM t",
+            "unterminated quoted identifier",
+            Span::new(7, 23),
+        ),
+        (
+            "SELECT \"\" FROM t",
+            "quoted identifier is empty",
+            Span::new(7, 9),
+        ),
+        (
+            "SELECT `a` FROM t",
+            "unexpected character ```",
+            Span::new(7, 8),
+        ),
+        (
+            "SELECT [a] FROM t",
+            "unexpected character `[`",
+            Span::new(7, 8),
+        ),
+    ]);
+    assert_errors(&[
+        (
+            "SELECT \"a\" AS \"\" FROM t",
+            "quoted identifier is empty",
+            "\"\"",
+        ),
+        (
+            "SELECT CAST(a AS \"INTEGER\") FROM t",
+            &format!("{types}, found `\"INTEGER\"`"),
+            "\"INTEGER\"",
+        ),
+        (
+            "SELECT * FROM t LIMIT 1 \"offset\" 2",
+            "expected end of input, found `\"offset\"`",
+            "\"offset\"",
+        ),
+        (
+            "SELECT * FROM t WHERE a IS \"null\"",
+            "expected `NULL`, `TRUE` or `FALSE`, found `\"null\"`",
+            "\"null\"",
+        ),
+        // No schema-qualified names.
+        (
+            "SELECT \"a\".\"b\".\"c\" FROM t",
+            "expected `FROM`, found `.`",
+            ".",
+        ),
+        (
+            "SELECT \"a\" \"b\" \"c\" FROM t",
+            "expected `FROM`, found `\"c\"`",
+            "\"c\"",
+        ),
+        // A string is never a name.
+        ("SELECT a 'x' FROM t", "expected `FROM`, found `'x'`", "'x'"),
+        (
+            "SELECT \"x\"'01' FROM t",
+            "expected `FROM`, found `'01'`",
+            "'01'",
+        ),
+        (
+            "SELECT * FROM t WHERE a = :\"a\"",
+            "expected a parameter name after `:`",
+            ":",
         ),
     ]);
 }
@@ -718,6 +917,8 @@ fn collate() {
         ("a COLLATE nocase IN ('x')", "(In (Collate a nocase) ('x'))"),
         ("f(a) COLLATE binary", "(Collate f(a) binary)"),
         ("a COLLATE nocase IS NULL", "(IsNull (Collate a nocase))"),
+        ("a COLLATE \"nocase\"", "(Collate a \"nocase\")"),
+        ("a COLLATE \"my collation\"", "(Collate a \"my collation\")"),
     ]);
 
     let sql = "SELECT a COLLATE nocase AS key FROM t ORDER BY a COLLATE nocase DESC, b";
@@ -822,6 +1023,11 @@ fn limit_and_offset() {
         ["offset", "t.offset AS offset"]
     );
     assert_eq!(describe_limit(&named), rendered("offset", Some("offset")));
+    // Quoted, it is a column: a limit, but never the word `OFFSET`.
+    assert_eq!(
+        describe_limit(&query("SELECT * FROM t LIMIT \"offset\" OFFSET \"offset\"")),
+        rendered("\"offset\"", Some("\"offset\""))
+    );
 
     // Each query has its own.
     let outer = query("SELECT * FROM (SELECT * FROM t ORDER BY a LIMIT 5 OFFSET 2) x LIMIT 1");
@@ -878,6 +1084,11 @@ fn limit_errors() {
             "expected a table name, found `limit`",
             "limit",
         ),
+        (
+            "SELECT * FROM t LIMIT 1 \"OFFSET\" 2",
+            "expected end of input, found `\"OFFSET\"`",
+            "\"OFFSET\"",
+        ),
     ]);
 }
 
@@ -902,6 +1113,10 @@ fn literals() {
             "(In a (NULL 1.5 'x' TRUE 2))",
         ),
         ("coalesce(a, null) = 2.0", "(Eq coalesce(a, NULL) 2.0)"),
+        // An exponent makes a REAL, and a sign before it is a negation.
+        ("a = 1e3", "(Eq a 1000.0)"),
+        ("-1e3 * a", "(Multiply (Negate 1000.0) a)"),
+        ("1e3 - 1", "(Subtract 1000.0 1)"),
     ]);
 
     // A decimal is the nearest f64 to what was written.
@@ -911,6 +1126,13 @@ fn literals() {
         ("007.2500", 7.25),
         ("0.0", 0.0),
         ("123456789.125", 123456789.125),
+        ("1e3", 1000.0),
+        ("1.5e-3", 0.0015),
+        ("1E+2", 100.0),
+        ("2.5e0", 2.5),
+        ("1.7976931348623157e308", f64::MAX),
+        ("5e-324", 5e-324),
+        ("1e-400", 0.0),
     ];
     for (text, value) in cases {
         let (sql, decimal) = where_clause(text);
@@ -1252,6 +1474,73 @@ fn is_errors() {
 }
 
 #[test]
+fn blob_literals() {
+    assert_shapes(&[
+        ("a = x'0102'", "(Eq a x'0102')"),
+        ("x'' = b", "(Eq x'' b)"),
+        ("a IN (x'00', X'FF')", "(In a (x'00' x'ff'))"),
+        ("f(x'01')", "f(x'01')"),
+        ("-x'01'", "(Negate x'01')"),
+        ("x'01' COLLATE c", "(Collate x'01' c)"),
+        // Beside a column called `x`.
+        ("x = x'01'", "(Eq x x'01')"),
+        ("t.x = x'01'", "(Eq t.x x'01')"),
+        ("x'01' + 1", "(Add x'01' 1)"),
+    ]);
+
+    let (sql, comparison) = where_clause("a = X'0aFf'");
+    let ExprKind::Binary { right: blob, .. } = comparison.kind else {
+        panic!("expected a comparison, got {comparison:?}");
+    };
+    assert_eq!(blob.kind, ExprKind::Blob(vec![0x0a, 0xff]));
+    assert_eq!(&sql[blob.span.start..blob.span.end], "X'0aFf'");
+
+    // A blob with the alias `x`.
+    let select = select("SELECT x'01' x, x FROM x");
+    assert_eq!(render_projection(&select), ["x'01' AS x", "x"]);
+}
+
+#[test]
+fn blob_literal_errors() {
+    let not_hex = "blob literal has a character that is not a hex digit";
+    let odd = "blob literal has an odd number of hex digits";
+    assert_condition_errors(&[
+        ("a = x'0g'", not_hex, "x'0g'"),
+        ("a = x'01 02'", not_hex, "x'01 02'"),
+        ("a = X'é0'", not_hex, "X'é0'"),
+        ("a = x'abc'", odd, "x'abc'"),
+        ("a = x'0'", odd, "x'0'"),
+        // A character that is not a hex digit is reported first.
+        ("a = x'0g0'", not_hex, "x'0g0'"),
+        ("a = x'01", "unterminated blob literal", "x'01"),
+        // It ends at the first quote, so a doubled quote starts a string.
+        (
+            "a = x'01''02'",
+            "expected end of input, found `'02'`",
+            "'02'",
+        ),
+    ]);
+    assert_errors(&[
+        (
+            "SELECT * FROM t WHERE a = x'01 AND b = 1",
+            "unterminated blob literal",
+            "x'01 AND b = 1",
+        ),
+        // A string after an unterminated blob holds its closing quote.
+        (
+            "SELECT * FROM t WHERE a = x'01 AND b = 'c'",
+            not_hex,
+            "x'01 AND b = '",
+        ),
+        (
+            "SELECT x'01''02' FROM t",
+            "expected `FROM`, found `'02'`",
+            "'02'",
+        ),
+    ]);
+}
+
+#[test]
 fn decimal_literal_errors() {
     let huge = format!("SELECT {}.0 FROM t", "9".repeat(400));
     let out_of_range = error(&huge);
@@ -1265,20 +1554,65 @@ fn decimal_literal_errors() {
             "1.5abc",
         ),
         (
-            "SELECT 1.5e3 FROM t",
-            "decimal literal `1.5e3` is not a valid number",
-            "1.5e3",
-        ),
-        (
             "SELECT 12abc.5 FROM t",
             "decimal literal `12abc.5` is not a valid number",
             "12abc.5",
         ),
+    ]);
+
+    // Exponents. A number and the letters stuck to it are one bad literal,
+    // and a sign joins it only before a digit.
+    let not_valid = |text: &str| format!("decimal literal `{text}` is not a valid number");
+    let out_of_range = |text: &str| format!("decimal literal `{text}` is out of range");
+    let cases = [
+        ("1e", not_valid("1e"), "1e"),
+        ("1e+", not_valid("1e"), "1e"),
+        ("1e+x", not_valid("1e"), "1e"),
+        ("1E-", not_valid("1E"), "1E"),
+        ("1e3x", not_valid("1e3x"), "1e3x"),
+        ("1e3_0", not_valid("1e3_0"), "1e3_0"),
+        ("1e+2x", not_valid("1e+2x"), "1e+2x"),
+        ("1e3e4", not_valid("1e3e4"), "1e3e4"),
+        ("1ee3", not_valid("1ee3"), "1ee3"),
+        ("1e3.5", not_valid("1e3.5"), "1e3.5"),
+        ("1.5e", not_valid("1.5e"), "1.5e"),
+        ("1easy", not_valid("1easy"), "1easy"),
+        ("1e999", out_of_range("1e999"), "1e999"),
+        ("1.5E+999", out_of_range("1.5E+999"), "1.5E+999"),
         (
-            "SELECT 1e3 FROM t",
-            "integer literal `1e3` is not a valid number",
-            "1e3",
+            "1e99999999999999999999",
+            out_of_range("1e99999999999999999999"),
+            "1e99999999999999999999",
         ),
+        (
+            "12abce3",
+            "integer literal `12abce3` is not a valid number".to_string(),
+            "12abce3",
+        ),
+        (
+            "0x10",
+            "integer literal `0x10` is not a valid number".to_string(),
+            "0x10",
+        ),
+        // A sign joins only the `e` of a number's digits, so it is not taken
+        // into a bad literal that merely ends in an `e`.
+        (
+            "0xe+1",
+            "integer literal `0xe` is not a valid number".to_string(),
+            "0xe",
+        ),
+        (
+            "12abce-3",
+            "integer literal `12abce` is not a valid number".to_string(),
+            "12abce",
+        ),
+    ];
+    for (literal, message, found) in cases {
+        assert_errors(&[(&format!("SELECT {literal} FROM t"), &message, found)]);
+    }
+    assert_errors(&[
+        ("SELECT 1.5e3.2 FROM t", "expected `FROM`, found `.`", "."),
+        ("SELECT 1.e3 FROM t", "expected `FROM`, found `.`", "."),
     ]);
 }
 
@@ -1314,6 +1648,14 @@ fn casts() {
             "(Cast (Or (Eq a b) c) Integer)",
         ),
         ("f(CAST(a AS TEXT), 1)", "f((Cast a Text), 1)"),
+        ("CAST(a AS BLOB)", "(Cast a Blob)"),
+        ("cast(a as boolean)", "(Cast a Boolean)"),
+        ("CAST(x'01' AS TEXT)", "(Cast x'01' Text)"),
+        (
+            "CAST(CAST(a AS BLOB) AS BOOLEAN)",
+            "(Cast (Cast a Blob) Boolean)",
+        ),
+        ("CAST(1 AS Boolean) IS TRUE", "(IsTrue (Cast 1 Boolean))"),
     ]);
 
     let (sql, sum) = where_clause("CAST(a AS TEXT) + 1");
@@ -1340,14 +1682,46 @@ fn type_names_are_not_reserved() {
         render(select.selection.as_ref().unwrap()),
         "(Eq text.real integer(1))"
     );
+
+    let select = self::select(
+        "SELECT blob, boolean b, CAST(blob AS BLOB) blob, CAST(boolean AS BOOLEAN) boolean \
+         FROM blob AS boolean JOIN boolean blob ON blob.boolean = boolean(blob.blob)",
+    );
+    assert_eq!(
+        render_projection(&select),
+        [
+            "blob",
+            "boolean AS b",
+            "(Cast blob Blob) AS blob",
+            "(Cast boolean Boolean) AS boolean"
+        ]
+    );
+    assert_eq!(
+        render_from_item(only_item(&select)),
+        "blob AS boolean Inner boolean AS blob ON (Eq blob.boolean boolean(blob.blob))"
+    );
+
+    // Quoted, a type name is a name like any other.
+    let select = self::select("SELECT \"text\", CAST(\"text\" AS TEXT) \"integer\" FROM \"real\"");
+    assert_eq!(
+        render_projection(&select),
+        ["\"text\"", "(Cast \"text\" Text) AS \"integer\""]
+    );
+    assert_eq!(render_from_item(only_item(&select)), "\"real\"");
 }
 
 #[test]
 fn cast_errors() {
-    let types = "expected `INTEGER`, `REAL` or `TEXT`";
+    let types = "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`";
     let wrong_types = [
         ("CAST(a AS VARCHAR)", "VARCHAR"),
         ("CAST(a AS INT)", "INT"),
+        ("CAST(a AS BOOL)", "BOOL"),
+        ("CAST(a AS BINARY)", "BINARY"),
+        ("CAST(a AS x'01')", "x'01'"),
+        // A quoted word is a name, never a type name.
+        ("CAST(a AS \"INTEGER\")", "\"INTEGER\""),
+        ("CAST(a AS \"blob\")", "\"blob\""),
         ("CAST(a AS 'TEXT')", "'TEXT'"),
         ("CAST(a AS NULL)", "NULL"),
         ("CAST(a AS 1)", "1"),
@@ -1361,7 +1735,7 @@ fn cast_errors() {
     assert_condition_errors(&[
         (
             "CAST(a AS",
-            "expected `INTEGER`, `REAL` or `TEXT`, found end of input",
+            "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`, found end of input",
             "",
         ),
         ("CAST(a AS INTEGER(10))", "expected `)`, found `(`", "("),
@@ -1732,7 +2106,7 @@ fn table_aliases() {
             panic!("expected an aliased table for `{sql}`");
         };
         assert_eq!(&sql[name.span.start..name.span.end], "users");
-        assert_eq!(alias.name, "u", "for `{sql}`");
+        assert_eq!(&*alias.name, "u", "for `{sql}`");
         assert_eq!(&sql[alias.span.start..alias.span.end], "u");
     }
 
@@ -1762,7 +2136,7 @@ fn subqueries_in_from() {
         panic!("expected a subquery in FROM");
     };
     assert_eq!(render_projection(&subquery.select), ["count(*) AS n"]);
-    assert_eq!(alias.name, "d");
+    assert_eq!(&*alias.name, "d");
 
     let nested = self::select("SELECT * FROM (SELECT * FROM (SELECT * FROM t) a) b");
     assert_eq!(render_from_item(only_item(&nested)), "[[t] AS a] AS b");
@@ -2720,6 +3094,35 @@ fn subquery_errors() {
     ]);
 }
 
+/// Letters outside ASCII stand in a bare name, wherever a name can.
+#[test]
+fn names_outside_ascii() {
+    let sql = "SELECT café, größe_2 AS straße, 表.名 FROM 表 JOIN π ON π.x = längd(é) \
+               WHERE ville COLLATE français";
+    let select = select(sql);
+    assert_eq!(
+        render_projection(&select),
+        ["café", "größe_2 AS straße", "表.名"]
+    );
+    assert_eq!(
+        render_from_item(only_item(&select)),
+        "表 Inner π ON (Eq π.x längd(é))"
+    );
+    assert_eq!(
+        render(select.selection.as_ref().unwrap()),
+        "(Collate ville français)"
+    );
+
+    // Spans are in bytes.
+    let SelectItem::Expr { expr, alias } = &select.projection[1] else {
+        panic!("expected an expression, got {:?}", select.projection[1]);
+    };
+    let alias = alias.as_ref().expect("item has an alias");
+    assert_eq!((alias.span, alias.quoted), (Span::new(27, 34), false));
+    assert_eq!(&sql[alias.span.start..alias.span.end], "straße");
+    assert_eq!(expr.span, Span::new(14, 23));
+}
+
 #[test]
 fn lexical_errors() {
     assert_errors_at(&[
@@ -2739,9 +3142,62 @@ fn lexical_errors() {
             Span::new(7, 12),
         ),
         (
-            "SELECT é FROM t",
-            "unexpected character `é`",
-            Span::new(7, 9),
+            "SELECT € FROM t",
+            "unexpected character `€`",
+            Span::new(7, 10),
+        ),
+        (
+            "SELECT 12é FROM t",
+            "integer literal `12é` is not a valid number",
+            Span::new(7, 11),
+        ),
+        // Symbols, and marks and joiners that are not letters, outside ASCII.
+        (
+            "SELECT a·b FROM t",
+            "unexpected character `·`",
+            Span::new(8, 10),
+        ),
+        (
+            "SELECT cafe\u{301} FROM t",
+            "unexpected character `\u{301}`",
+            Span::new(11, 13),
+        ),
+        (
+            "SELECT नमस्ते FROM t",
+            "unexpected character `\u{94d}`",
+            Span::new(16, 19),
+        ),
+        (
+            "SELECT می\u{200c}خواهم FROM t",
+            "unexpected character `\u{200c}`",
+            Span::new(11, 14),
+        ),
+        (
+            "\u{feff}SELECT a FROM t",
+            "unexpected character `\u{feff}`",
+            Span::new(0, 3),
+        ),
+        // The Hangul fillers are letters by Rust's test but invisible, so
+        // they are no part of a bare name, at its start or inside it.
+        (
+            "SELECT a\u{3164} FROM t",
+            "unexpected character `\u{3164}`",
+            Span::new(8, 11),
+        ),
+        (
+            "SELECT \u{115F}a FROM t",
+            "unexpected character `\u{115F}`",
+            Span::new(7, 10),
+        ),
+        (
+            "SELECT a\u{1160}b FROM t",
+            "unexpected character `\u{1160}`",
+            Span::new(8, 11),
+        ),
+        (
+            "SELECT a FROM t WHERE b = \u{FFA0}",
+            "unexpected character `\u{FFA0}`",
+            Span::new(26, 29),
         ),
         (
             "SELECT a ! b FROM t",
@@ -2770,6 +3226,11 @@ fn parenthesised(depth: usize, condition: &str) -> String {
 /// `1 + 1 + ...` with the given number of operators.
 fn chain(operators: usize) -> String {
     format!("1{}", " + 1".repeat(operators))
+}
+
+/// `"t"."a" + "t"."a" + ...` with the given number of operators.
+fn quoted_chain(operators: usize) -> String {
+    format!("\"t\".\"a\"{}", " + \"t\".\"a\"".repeat(operators))
 }
 
 /// `condition` wrapped in the given number of nested `EXISTS` subqueries,
@@ -3024,6 +3485,7 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         in_where(&parenthesised(62, &chain(MAX_HEIGHT - 1))),
         in_where(&nots(63)),
         in_where(&wrapped("CAST(", " AS REAL)", 62, &chain(MAX_HEIGHT - 63))),
+        in_where(&wrapped("CAST(", " AS BLOB)", 62, "x'00ff'")),
         in_where(&calls(31, &chain(MAX_HEIGHT - 32))),
         in_where(&wrapped("1 IN (2, ", ")", 31, "1")),
         in_where(&wrapped("1 BETWEEN ", " AND 1", 63, "1")),
@@ -3060,6 +3522,7 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
             &parenthesised(14, &chain(MAX_HEIGHT - 17)),
         )),
         in_where(&nested_exists(16, &nots(15))),
+        in_where(&nested_exists(16, &parenthesised(14, "x'00' = x'00'"))),
         // The same through list clauses, which cost the parser the most
         // stack per subquery.
         in_where(&wrapped(
@@ -3095,6 +3558,20 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         // fewest of any subquery, which leaves the most for the innermost
         // query.
         nested_in_from(16, &format!("SELECT {} FROM t", nots(31))),
+        nested_in_from(16, "SELECT x'00ff' FROM t"),
+        // Quoted names, in the largest variant and in each nest.
+        in_where(&quoted_chain(MAX_HEIGHT - 1)),
+        in_where(&wrapped(
+            "\"f\"(\"a\", ",
+            ")",
+            31,
+            &quoted_chain(MAX_HEIGHT - 32),
+        )),
+        wrapped("SELECT * FROM (", ") \"x y\"", 16, "SELECT * FROM t"),
+        in_where(&nested_exists(
+            16,
+            &parenthesised(14, &quoted_chain(MAX_HEIGHT - 17)),
+        )),
         nested_in_from(
             16,
             &format!("SELECT {} FROM t", wrapped("CAST(", " AS TEXT)", 31, "1.5")),

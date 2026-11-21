@@ -75,7 +75,12 @@ fn keyword_operator_power(kind: &TokenKind) -> Option<u8> {
 ///
 /// Both values come from measuring a debug build. The deepest inputs tried
 /// (see `deepest_inputs_fit_on_a_1_mib_stack` in `tests/parse.rs`) can be
-/// parsed, cloned and printed on 400 KiB of stack, but not on 384 KiB.
+/// parsed, cloned and printed on 448 KiB of stack, but not on 384 KiB. On
+/// Windows a thread's stack is most likely rounded up to a multiple of
+/// 64 KiB, so the 400 KiB measured before was 448 in fact. The deepest
+/// subqueries in `FROM` are the case with the least room: with an 8-byte
+/// larger token they overflowed in parsing on about one run in three at
+/// 448 KiB.
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_SUBQUERY_DEPTH: usize = 16;
 
@@ -235,6 +240,11 @@ fn push_logical_operand(op: LogicalOp, operands: &mut Vec<Expr>, expr: Expr) {
         } if inner == op => operands.extend(inner_operands),
         _ => operands.push(expr),
     }
+}
+
+/// The name `name`, written at `span`, quoted or not.
+fn ident(name: Box<str>, quoted: bool, span: Span) -> Ident {
+    Ident { name, quoted, span }
 }
 
 /// The subquery that `list` consists of, if it is exactly one scalar subquery
@@ -421,10 +431,11 @@ impl<'a> Parser<'a> {
         let count = self.parse_expr(tallest)?;
         // `OFFSET` is not a reserved word, so that `offset` stays usable as a
         // column name. It is an identifier that only has a meaning here,
-        // where no name can follow.
+        // where no name can follow. Quoted, it is a name, so `"offset"` is
+        // not it.
         let has_offset = matches!(
             &self.peek().kind,
-            TokenKind::Ident(word) if word.eq_ignore_ascii_case("OFFSET")
+            TokenKind::Ident { name, quoted: false } if name.eq_ignore_ascii_case("OFFSET")
         );
         let offset = if has_offset {
             self.bump();
@@ -469,7 +480,7 @@ impl<'a> Parser<'a> {
         if self.eat(&TokenKind::Star) {
             return Ok(SelectItem::Wildcard);
         }
-        let is_qualified_wildcard = matches!(self.peek().kind, TokenKind::Ident(_))
+        let is_qualified_wildcard = matches!(self.peek().kind, TokenKind::Ident { .. })
             && *self.peek_at(1) == TokenKind::Dot
             && *self.peek_at(2) == TokenKind::Star;
         if is_qualified_wildcard {
@@ -504,7 +515,7 @@ impl<'a> Parser<'a> {
     /// that can follow one is a reserved keyword.
     fn parse_alias(&mut self, expected: &str) -> Result<Option<Ident>, ParseError> {
         let has_alias =
-            self.eat_keyword(Keyword::As) || matches!(self.peek().kind, TokenKind::Ident(_));
+            self.eat_keyword(Keyword::As) || matches!(self.peek().kind, TokenKind::Ident { .. });
         if has_alias {
             self.parse_ident(expected).map(Some)
         } else {
@@ -548,10 +559,7 @@ impl<'a> Parser<'a> {
     fn parse_ident(&mut self, expected: &str) -> Result<Ident, ParseError> {
         let token = self.bump();
         match token.kind {
-            TokenKind::Ident(name) => Ok(Ident {
-                name,
-                span: token.span,
-            }),
+            TokenKind::Ident { name, quoted } => Ok(ident(name, quoted, token.span)),
             _ => Err(self.unexpected(expected, &token)),
         }
     }
@@ -902,6 +910,7 @@ impl<'a> Parser<'a> {
             TokenKind::IntegerMinMagnitude => Err(self.integer_out_of_range(token.span)),
             TokenKind::Decimal(value) => Ok(self.boxes.leaf(ExprKind::Decimal(value), token.span)),
             TokenKind::String(value) => Ok(self.boxes.leaf(ExprKind::String(value), token.span)),
+            TokenKind::Blob(value) => Ok(self.boxes.leaf(ExprKind::Blob(value), token.span)),
             TokenKind::Parameter(parameter) => {
                 Ok(self.boxes.leaf(ExprKind::Parameter(parameter), token.span))
             }
@@ -913,10 +922,7 @@ impl<'a> Parser<'a> {
                 Ok(self.boxes.leaf(ExprKind::Boolean(false), token.span))
             }
             TokenKind::Keyword(Keyword::Cast) => self.parse_cast(token.span),
-            TokenKind::Ident(name) => {
-                let span = token.span;
-                self.parse_name(Ident { name, span })
-            }
+            TokenKind::Ident { name, quoted } => self.parse_name(ident(name, quoted, token.span)),
             TokenKind::LParen if self.at_keyword(Keyword::Select) => {
                 self.parse_subquery_expr(token.span, token.span, ExprKind::Subquery)
             }
@@ -953,15 +959,22 @@ impl<'a> Parser<'a> {
 
     /// Parses a type name. Type names are not reserved words, so that `text`
     /// and the like stay usable as column names; they are identifiers that
-    /// are only given a meaning here.
+    /// are only given a meaning here. A quoted word is a name, never a type
+    /// name, so `"INTEGER"` is refused.
     fn parse_data_type(&mut self) -> Result<DataType, ParseError> {
-        const TYPES: [(&str, DataType); 3] = [
+        const TYPES: [(&str, DataType); 5] = [
             ("INTEGER", DataType::Integer),
             ("REAL", DataType::Real),
             ("TEXT", DataType::Text),
+            ("BLOB", DataType::Blob),
+            ("BOOLEAN", DataType::Boolean),
         ];
         let token = self.bump();
-        if let TokenKind::Ident(name) = &token.kind {
+        if let TokenKind::Ident {
+            name,
+            quoted: false,
+        } = &token.kind
+        {
             let found = TYPES
                 .iter()
                 .find(|(text, _)| name.eq_ignore_ascii_case(text));
@@ -969,7 +982,7 @@ impl<'a> Parser<'a> {
                 return Ok(data_type);
             }
         }
-        Err(self.unexpected("`INTEGER`, `REAL` or `TEXT`", &token))
+        Err(self.unexpected("`INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`", &token))
     }
 
     /// Parses the rest of an expression that starts with the identifier
