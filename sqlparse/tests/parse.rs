@@ -1,0 +1,3150 @@
+//! Exercises the crate through its public API only, as the planner will.
+
+use sqlparse::ast::{
+    CompoundOp, Expr, ExprKind, FromItem, FunctionArgs, Ident, JoinKind, LogicalOp, Parameter,
+    Query, Select, SelectItem, SortOrder, Statement, TableRef,
+};
+use sqlparse::{ParseError, Span, parse};
+
+fn query(sql: &str) -> Query {
+    match parse(sql) {
+        Ok(Statement::Query(query)) => query,
+        Err(error) => panic!("`{sql}` failed to parse: {error}"),
+    }
+}
+
+/// The single `SELECT` of a query that has no `UNION`. Its `ORDER BY` and
+/// `LIMIT` belong to the query, so use [`query`] to look at those.
+fn select(sql: &str) -> Select {
+    let query = query(sql);
+    assert!(query.compounds.is_empty(), "`{sql}` is a compound query");
+    query.select
+}
+
+fn where_clause(condition: &str) -> (String, Expr) {
+    let sql = format!("SELECT * FROM t WHERE {condition}");
+    let selection = select(&sql).selection.expect("query has a WHERE clause");
+    (sql, selection)
+}
+
+/// Renders the tree shape of an expression, e.g. `(Add 1 (Multiply 2 3))`.
+/// A subquery is rendered as its table and `WHERE` clause: `[t (Eq a 1)]`.
+fn render(expr: &Expr) -> String {
+    let render_all = |exprs: &[Expr], separator: &str| {
+        let rendered: Vec<_> = exprs.iter().map(render).collect();
+        rendered.join(separator)
+    };
+    let in_operator = |negated: bool| if negated { "NotIn" } else { "In" };
+    match &expr.kind {
+        ExprKind::Null => "NULL".to_string(),
+        ExprKind::Boolean(true) => "TRUE".to_string(),
+        ExprKind::Boolean(false) => "FALSE".to_string(),
+        ExprKind::Integer(value) => value.to_string(),
+        ExprKind::Decimal(value) => format!("{value:?}"),
+        ExprKind::String(value) => format!("'{value}'"),
+        ExprKind::Parameter(Parameter::Positional) => "?".to_string(),
+        ExprKind::Parameter(Parameter::Numbered(number)) => format!("?{number}"),
+        ExprKind::Parameter(Parameter::Named { prefix, name }) => format!("{prefix}{name}"),
+        ExprKind::IsNull {
+            expr,
+            negated: false,
+        } => format!("(IsNull {})", render(expr)),
+        ExprKind::IsNull {
+            expr,
+            negated: true,
+        } => format!("(IsNotNull {})", render(expr)),
+        ExprKind::IsBoolean {
+            expr,
+            value,
+            negated,
+        } => {
+            let not = if *negated { "Not" } else { "" };
+            let value = if *value { "True" } else { "False" };
+            format!("(Is{not}{value} {})", render(expr))
+        }
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            negated,
+        } => {
+            let not = if *negated { "Not" } else { "" };
+            let escape = match escape {
+                Some(escape) => format!(" Escape {}", render(escape)),
+                None => String::new(),
+            };
+            format!("({not}Like {} {}{escape})", render(expr), render(pattern))
+        }
+        ExprKind::Regexp {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let not = if *negated { "Not" } else { "" };
+            format!("({not}Regexp {} {})", render(expr), render(pattern))
+        }
+        ExprKind::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let not = if *negated { "Not" } else { "" };
+            let (low, high) = (render(low), render(high));
+            format!("({not}Between {} {low} {high})", render(expr))
+        }
+        ExprKind::Collate { expr, collation } => {
+            format!("(Collate {} {})", render(expr), collation.name)
+        }
+        ExprKind::Cast { expr, data_type } => format!("(Cast {} {data_type:?})", render(expr)),
+        ExprKind::Column { table: None, name } => name.name.clone(),
+        ExprKind::Column {
+            table: Some(table),
+            name,
+        } => format!("{}.{}", table.name, name.name),
+        ExprKind::Unary { op, operand } => format!("({op:?} {})", render(operand)),
+        ExprKind::Logical { op, operands } => format!("({op:?} {})", render_all(operands, " ")),
+        ExprKind::Binary { left, op, right } => {
+            format!("({op:?} {} {})", render(left), render(right))
+        }
+        ExprKind::Function {
+            name,
+            distinct,
+            args,
+        } => {
+            let distinct = if *distinct { "DISTINCT " } else { "" };
+            let args = match args {
+                FunctionArgs::Wildcard => "*".to_string(),
+                FunctionArgs::List(args) => render_all(args, ", "),
+            };
+            format!("{}({distinct}{args})", name.name)
+        }
+        ExprKind::Subquery(subquery) => format!("(Subquery {})", render_subquery(subquery)),
+        ExprKind::Exists(subquery) => format!("(Exists {})", render_subquery(subquery)),
+        ExprKind::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let op = in_operator(*negated);
+            format!("({op} {} ({}))", render(expr), render_all(list, " "))
+        }
+        ExprKind::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } => {
+            let op = in_operator(*negated);
+            format!("({op} {} {})", render(expr), render_subquery(subquery))
+        }
+    }
+}
+
+/// Renders a query as the tables and `WHERE` clause of each of its
+/// `SELECT`s: `[t (Eq a 1)]`, or `[t] Union [s]` for a compound query.
+fn render_subquery(subquery: &Query) -> String {
+    let render_select = |select: &Select| {
+        let tables: Vec<_> = select.from.iter().map(render_from_item).collect();
+        let table = tables.join(", ");
+        match &select.selection {
+            Some(condition) => format!("[{table} {}]", render(condition)),
+            None => format!("[{table}]"),
+        }
+    };
+    let mut rendered = render_select(&subquery.select);
+    for compound in &subquery.compounds {
+        rendered += &format!(" {:?} {}", compound.op, render_select(&compound.select));
+    }
+    rendered
+}
+
+/// Renders a table reference as `name`, `name AS alias` or, for a subquery,
+/// `[...] AS alias`.
+fn render_table(table: &TableRef) -> String {
+    match table {
+        TableRef::Table { name, alias: None } => name.name.clone(),
+        TableRef::Table {
+            name,
+            alias: Some(alias),
+        } => format!("{} AS {}", name.name, alias.name),
+        TableRef::Subquery { subquery, alias } => {
+            format!("{} AS {}", render_subquery(subquery), alias.name)
+        }
+    }
+}
+
+/// Renders one item of a `FROM` clause as its table followed by its joins,
+/// e.g. `a AS x Left b ON (Eq x.id b.id) Cross c`.
+fn render_from_item(item: &FromItem) -> String {
+    let mut rendered = render_table(&item.table);
+    for join in &item.joins {
+        rendered += &format!(" {:?} {}", join.kind, render_table(&join.table));
+        if let Some(on) = &join.on {
+            rendered += &format!(" ON {}", render(on));
+        }
+    }
+    rendered
+}
+
+/// The single item of a `FROM` clause that has no commas.
+fn only_item(select: &Select) -> &FromItem {
+    match select.from.as_slice() {
+        [item] => item,
+        items => panic!("expected one FROM item, got {items:?}"),
+    }
+}
+
+/// Renders the select list, e.g. `["*", "u.*", "(Add a 1) AS total"]`.
+fn render_projection(select: &Select) -> Vec<String> {
+    let render_item = |item: &SelectItem| match item {
+        SelectItem::Wildcard => "*".to_string(),
+        SelectItem::QualifiedWildcard(table) => format!("{}.*", table.name),
+        SelectItem::Expr { expr, alias: None } => render(expr),
+        SelectItem::Expr {
+            expr,
+            alias: Some(alias),
+        } => format!("{} AS {}", render(expr), alias.name),
+    };
+    select.projection.iter().map(render_item).collect()
+}
+
+/// The first operand of an `AND` or `OR` list.
+fn first_operand(expr: Expr) -> Expr {
+    match expr.kind {
+        ExprKind::Logical { mut operands, .. } => operands.swap_remove(0),
+        _ => panic!("expected a logical list, got {expr:?}"),
+    }
+}
+
+/// Renders the tree shape of `condition` parsed as a `WHERE` clause.
+fn shape(condition: &str) -> String {
+    render(&where_clause(condition).1)
+}
+
+fn assert_shapes(cases: &[(&str, &str)]) {
+    for &(condition, expected) in cases {
+        assert_eq!(shape(condition), expected, "for `{condition}`");
+    }
+}
+
+fn error(sql: &str) -> ParseError {
+    match parse(sql) {
+        Ok(statement) => panic!("`{sql}` should not parse, got {statement:?}"),
+        Err(error) => error,
+    }
+}
+
+/// Checks each `(sql, message, span)` case.
+fn assert_errors_at(cases: &[(&str, &str, Span)]) {
+    for &(sql, message, span) in cases {
+        let error = error(sql);
+        assert_eq!(
+            (error.message.as_str(), error.span),
+            (message, span),
+            "for `{sql}`"
+        );
+    }
+}
+
+/// Checks each `(sql, message, found)` case, where `found` is the source text
+/// the error's span must cover. An empty `found` means end of input. If the
+/// text occurs more than once in `sql`, the error must be at the last
+/// occurrence; use [`assert_errors_at`] when it is at another.
+fn assert_errors(cases: &[(&str, &str, &str)]) {
+    for &(sql, message, found) in cases {
+        let error = error(sql);
+        let covered = &sql[error.span.start..error.span.end];
+        assert_eq!(
+            (error.message.as_str(), covered),
+            (message, found),
+            "for `{sql}`"
+        );
+        // The text alone does not say where the error is when it occurs more
+        // than once, so the span must be its last occurrence. For an empty
+        // `found` that is the end of the input.
+        assert_eq!(
+            Some(error.span.start),
+            sql.rfind(found),
+            "the error is not at the last `{found}` in `{sql}`"
+        );
+    }
+}
+
+/// Like [`assert_errors`], with each `condition` placed in a `WHERE` clause.
+fn assert_condition_errors(cases: &[(&str, &str, &str)]) {
+    for &(condition, message, found) in cases {
+        let sql = format!("SELECT * FROM t WHERE {condition}");
+        assert_errors(&[(&sql, message, found)]);
+    }
+}
+
+#[test]
+fn select_star() {
+    let query = query("SELECT * FROM users");
+    assert!(query.compounds.is_empty());
+    assert!(query.order_by.is_empty());
+    assert_eq!(query.limit, None);
+
+    let select = query.select;
+    assert_eq!(select.projection, [SelectItem::Wildcard]);
+    let name = Ident {
+        name: "users".to_string(),
+        span: Span::new(14, 19),
+    };
+    let table = TableRef::Table { name, alias: None };
+    let joins = Vec::new();
+    assert_eq!(select.from, [FromItem { table, joins }]);
+    assert!(!select.distinct);
+    assert_eq!(select.selection, None);
+    assert!(select.group_by.is_empty());
+    assert_eq!(select.having, None);
+}
+
+#[test]
+fn projection_list() {
+    let select = select("SELECT id, price * 2, 'n/a' FROM items");
+    assert_eq!(
+        render_projection(&select),
+        ["id", "(Multiply price 2)", "'n/a'"]
+    );
+}
+
+#[test]
+fn column_aliases() {
+    let sql = "SELECT a AS x, b y, c + 1 AS total, count(*) n, d FROM t";
+    let select = select(sql);
+    assert_eq!(
+        render_projection(&select),
+        [
+            "a AS x",
+            "b AS y",
+            "(Add c 1) AS total",
+            "count(*) AS n",
+            "d"
+        ]
+    );
+
+    let SelectItem::Expr { expr, alias } = &select.projection[2] else {
+        panic!("expected an expression, got {:?}", select.projection[2]);
+    };
+    let alias = alias.as_ref().expect("item has an alias");
+    assert_eq!(&sql[expr.span.start..expr.span.end], "c + 1");
+    assert_eq!(&sql[alias.span.start..alias.span.end], "total");
+}
+
+#[test]
+fn column_alias_errors() {
+    assert_errors(&[
+        (
+            "SELECT a AS FROM t",
+            "expected a column alias, found `FROM`",
+            "FROM",
+        ),
+        (
+            "SELECT a AS 'x' FROM t",
+            "expected a column alias, found `'x'`",
+            "'x'",
+        ),
+        ("SELECT a b c FROM t", "expected `FROM`, found `c`", "c"),
+        // Only select-list expressions take an alias.
+        ("SELECT * x FROM t", "expected `FROM`, found `x`", "x"),
+        ("SELECT u.* x FROM u", "expected `FROM`, found `x`", "x"),
+        (
+            "SELECT * FROM t ORDER BY a b",
+            "expected end of input, found `b`",
+            "b",
+        ),
+        (
+            "SELECT * FROM t GROUP BY a AS b",
+            "expected end of input, found `AS`",
+            "AS",
+        ),
+        (
+            "SELECT * FROM t WHERE f(a b)",
+            "expected `)`, found `b`",
+            "b",
+        ),
+    ]);
+}
+
+#[test]
+fn qualified_wildcards() {
+    let sql = "SELECT u.*, o.id, * FROM users u JOIN orders o ON o.user_id = u.id";
+    let select = select(sql);
+    assert_eq!(render_projection(&select), ["u.*", "o.id", "*"]);
+    let SelectItem::QualifiedWildcard(table) = &select.projection[0] else {
+        panic!("expected a wildcard, got {:?}", select.projection[0]);
+    };
+    assert_eq!(table.span, Span::new(7, 8));
+
+    // `table.*` is a select item, not an expression.
+    assert_errors(&[
+        ("SELECT u.* + 1 FROM u", "expected `FROM`, found `+`", "+"),
+        (
+            "SELECT count(u.*) FROM u",
+            "expected a column name, found `*`",
+            "*",
+        ),
+        (
+            "SELECT * FROM u WHERE u.*",
+            "expected a column name, found `*`",
+            "*",
+        ),
+        (
+            "SELECT u. FROM users u",
+            "expected a column name, found `FROM`",
+            "FROM",
+        ),
+        (
+            "SELECT u.",
+            "expected a column name, found end of input",
+            "",
+        ),
+    ]);
+}
+
+#[test]
+fn select_distinct() {
+    let select = select("SELECT DISTINCT a, b FROM t");
+    assert!(select.distinct);
+    assert_eq!(render_projection(&select), ["a", "b"]);
+
+    assert!(self::select("select distinct * from t").distinct);
+    assert!(self::select("SELECT DISTINCT t.* FROM t").distinct);
+    assert!(!self::select("SELECT a FROM t").distinct);
+
+    // Each query has its own flag.
+    let outer = self::select("SELECT a FROM t WHERE EXISTS (SELECT DISTINCT b FROM s)");
+    assert!(!outer.distinct);
+    let ExprKind::Exists(subquery) = outer.selection.unwrap().kind else {
+        panic!("expected EXISTS in the WHERE clause");
+    };
+    assert!(subquery.select.distinct);
+
+    assert_errors(&[
+        (
+            "SELECT DISTINCT FROM t",
+            "expected an expression, found `FROM`",
+            "FROM",
+        ),
+        (
+            "SELECT a, DISTINCT b FROM t",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "SELECT DISTINCT DISTINCT a FROM t",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "SELECT DISTINCT ON (a) b FROM t",
+            "expected an expression, found `ON`",
+            "ON",
+        ),
+        (
+            "SELECT * FROM t ORDER BY DISTINCT a",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "SELECT * FROM distinct",
+            "expected a table name, found `distinct`",
+            "distinct",
+        ),
+    ]);
+}
+
+#[test]
+fn keywords_are_case_insensitive() {
+    assert_eq!(
+        select("select * from t where a = 1 and not b = 2 order by a desc").selection,
+        select("SELECT * FROM t WHERE a = 1 AND NOT b = 2 ORDER BY a DESC").selection,
+    );
+}
+
+#[test]
+fn keywords_are_reserved() {
+    assert_errors(&[
+        (
+            "SELECT order FROM t",
+            "expected an expression, found `order`",
+            "order",
+        ),
+        (
+            "SELECT * FROM cross",
+            "expected a table name, found `cross`",
+            "cross",
+        ),
+        (
+            "SELECT * FROM null",
+            "expected a table name, found `null`",
+            "null",
+        ),
+        (
+            "SELECT a AS true FROM t",
+            "expected a column alias, found `true`",
+            "true",
+        ),
+        ("SELECT cast FROM t", "expected `(`, found `FROM`", "FROM"),
+        (
+            "SELECT is FROM t",
+            "expected an expression, found `is`",
+            "is",
+        ),
+        // Which also rules them out as function names.
+        (
+            "SELECT left(name, 1) FROM t",
+            "expected an expression, found `left`",
+            "left",
+        ),
+    ]);
+}
+
+#[test]
+fn trailing_semicolon_is_optional() {
+    assert_eq!(select("SELECT * FROM t;"), select("SELECT * FROM t"));
+}
+
+#[test]
+fn doubled_quote_escapes_a_quote() {
+    assert_eq!(shape("name = 'it''s'"), "(Eq name 'it's')");
+}
+
+#[test]
+fn operator_precedence() {
+    assert_shapes(&[
+        ("1 + 2 * 3", "(Add 1 (Multiply 2 3))"),
+        ("1 * 2 + 3", "(Add (Multiply 1 2) 3)"),
+        ("a + 1 < b - 2", "(Lt (Add a 1) (Subtract b 2))"),
+        (
+            "a = 1 OR b = 2 AND c = 3",
+            "(Or (Eq a 1) (And (Eq b 2) (Eq c 3)))",
+        ),
+        ("NOT a = 1 AND b = 2", "(And (Not (Eq a 1)) (Eq b 2))"),
+        ("NOT NOT a", "(Not (Not a))"),
+        ("-a * b", "(Multiply (Negate a) b)"),
+        ("a - -b", "(Subtract a (Negate b))"),
+        ("(1 + 2) * 3", "(Multiply (Add 1 2) 3)"),
+        ("a <> 1 AND b != 2", "(And (NotEq a 1) (NotEq b 2))"),
+        ("a <= 1 OR b >= 2", "(Or (LtEq a 1) (GtEq b 2))"),
+        ("u.id = o.user_id + 1", "(Eq u.id (Add o.user_id 1))"),
+    ]);
+}
+
+/// As in SQLite, `<`, `<=`, `>` and `>=` bind tighter than `=` and `<>`.
+#[test]
+fn inequalities_bind_tighter_than_equality() {
+    assert_shapes(&[
+        ("a = b < c", "(Eq a (Lt b c))"),
+        ("a < b = c", "(Eq (Lt a b) c)"),
+        ("a <> b >= c", "(NotEq a (GtEq b c))"),
+        ("a <= b != c > d", "(NotEq (LtEq a b) (Gt c d))"),
+        ("a = b + 1 < c * 2", "(Eq a (Lt (Add b 1) (Multiply c 2)))"),
+        ("NOT a = b < c", "(Not (Eq a (Lt b c)))"),
+        // Each level still groups from the left.
+        ("a < b < c", "(Lt (Lt a b) c)"),
+        ("a = b = c", "(Eq (Eq a b) c)"),
+        ("a = b <> c", "(NotEq (Eq a b) c)"),
+        // IN, IS, LIKE and BETWEEN are on the level of `=`.
+        ("a < b IN (1, 2)", "(In (Lt a b) (1 2))"),
+        ("a IN (1, 2) < b", "(Lt (In a (1 2)) b)"),
+        ("a = b IN (1, 2)", "(In (Eq a b) (1 2))"),
+        ("a < b IS NULL", "(IsNull (Lt a b))"),
+    ]);
+}
+
+#[test]
+fn like_and_regexp() {
+    assert_shapes(&[
+        ("a LIKE 'x%'", "(Like a 'x%')"),
+        ("a NOT LIKE b", "(NotLike a b)"),
+        ("a like b escape '!'", "(Like a b Escape '!')"),
+        ("a not like b ESCAPE c", "(NotLike a b Escape c)"),
+        ("a REGEXP '^x'", "(Regexp a '^x')"),
+        ("a NOT REGEXP b", "(NotRegexp a b)"),
+        // The pattern and the escape take operators tighter than `=`.
+        ("a LIKE b < c", "(Like a (Lt b c))"),
+        ("a LIKE b + 'x'", "(Like a (Add b 'x'))"),
+        ("a LIKE b ESCAPE c < d", "(Like a b Escape (Lt c d))"),
+        ("a REGEXP b < c", "(Regexp a (Lt b c))"),
+        // An operator on the level of `=` applies to the whole test.
+        ("a LIKE b = c", "(Eq (Like a b) c)"),
+        ("a LIKE b ESCAPE c = d", "(Eq (Like a b Escape c) d)"),
+        ("a LIKE b LIKE c", "(Like (Like a b) c)"),
+        ("a LIKE b IS NULL", "(IsNull (Like a b))"),
+        ("a = b LIKE c", "(Like (Eq a b) c)"),
+        ("a < b LIKE c", "(Like (Lt a b) c)"),
+        ("a + 1 LIKE b", "(Like (Add a 1) b)"),
+        ("NOT a LIKE b", "(Not (Like a b))"),
+        ("a LIKE b AND c REGEXP d", "(And (Like a b) (Regexp c d))"),
+        ("lower(a) LIKE lower(b)", "(Like lower(a) lower(b))"),
+    ]);
+
+    let (sql, conjunction) = where_clause("t.a not like 'x' escape '!' AND b");
+    let like = first_operand(conjunction);
+    assert_eq!(
+        &sql[like.span.start..like.span.end],
+        "t.a not like 'x' escape '!'"
+    );
+
+    assert_condition_errors(&[
+        ("a LIKE", "expected an expression, found end of input", ""),
+        (
+            "a NOT LIKE",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "a LIKE b ESCAPE",
+            "expected an expression, found end of input",
+            "",
+        ),
+        ("LIKE b", "expected an expression, found `LIKE`", "LIKE"),
+        (
+            "a LIKE LIKE b",
+            "expected an expression, found `LIKE`",
+            "LIKE",
+        ),
+        (
+            "a LIKE b ESCAPE c ESCAPE d",
+            "expected end of input, found `ESCAPE`",
+            "ESCAPE",
+        ),
+        // ESCAPE belongs to LIKE only.
+        (
+            "a REGEXP b ESCAPE c",
+            "expected end of input, found `ESCAPE`",
+            "ESCAPE",
+        ),
+        (
+            "a = b ESCAPE c",
+            "expected end of input, found `ESCAPE`",
+            "ESCAPE",
+        ),
+    ]);
+}
+
+#[test]
+fn between() {
+    assert_shapes(&[
+        ("a BETWEEN 1 AND 10", "(Between a 1 10)"),
+        ("a NOT BETWEEN b AND c", "(NotBetween a b c)"),
+        ("a between 1 and 10", "(Between a 1 10)"),
+        // The AND of a BETWEEN is not a logical AND.
+        ("a BETWEEN 1 AND 10 AND b", "(And (Between a 1 10) b)"),
+        (
+            "a BETWEEN 1 AND 10 OR b BETWEEN 2 AND 3",
+            "(Or (Between a 1 10) (Between b 2 3))",
+        ),
+        ("x AND a BETWEEN 1 AND 2 AND y", "(And x (Between a 1 2) y)"),
+        // The low bound runs up to that AND, so it takes anything tighter.
+        (
+            "a BETWEEN b + 1 AND c * 2",
+            "(Between a (Add b 1) (Multiply c 2))",
+        ),
+        ("a BETWEEN b = c AND d", "(Between a (Eq b c) d)"),
+        ("a BETWEEN b < c AND d", "(Between a (Lt b c) d)"),
+        ("a BETWEEN NOT b AND c", "(Between a (Not b) c)"),
+        (
+            "a BETWEEN b BETWEEN 1 AND 4 AND 9",
+            "(Between a (Between b 1 4) 9)",
+        ),
+        // The high bound takes only operators tighter than `=`.
+        ("a BETWEEN 1 AND 2 < 3", "(Between a 1 (Lt 2 3))"),
+        ("a BETWEEN 1 AND 9 = b", "(Eq (Between a 1 9) b)"),
+        ("a BETWEEN 1 AND 9 IS NULL", "(IsNull (Between a 1 9))"),
+        (
+            "a BETWEEN 1 AND 2 BETWEEN 3 AND 4",
+            "(Between (Between a 1 2) 3 4)",
+        ),
+        ("NOT a BETWEEN 1 AND 2", "(Not (Between a 1 2))"),
+        ("a = b BETWEEN 1 AND 2", "(Between (Eq a b) 1 2)"),
+        ("a + 1 BETWEEN 1 AND 2", "(Between (Add a 1) 1 2)"),
+        (
+            "-a BETWEEN -3 AND -1",
+            "(Between (Negate a) (Negate 3) (Negate 1))",
+        ),
+    ]);
+
+    let (sql, conjunction) = where_clause("t.a not between 1 and b + 2 AND c");
+    let between = first_operand(conjunction);
+    assert_eq!(
+        &sql[between.span.start..between.span.end],
+        "t.a not between 1 and b + 2"
+    );
+
+    assert_condition_errors(&[
+        ("a BETWEEN 1", "expected `AND`, found end of input", ""),
+        ("a BETWEEN 1, 2", "expected `AND`, found `,`", ","),
+        ("a BETWEEN 1 OR 2 AND 3", "expected `AND`, found `OR`", "OR"),
+        (
+            "a BETWEEN AND 3",
+            "expected an expression, found `AND`",
+            "AND",
+        ),
+        (
+            "a BETWEEN 1 AND",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "a BETWEEN",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "BETWEEN 1 AND 2",
+            "expected an expression, found `BETWEEN`",
+            "BETWEEN",
+        ),
+    ]);
+}
+
+#[test]
+fn collate() {
+    assert_shapes(&[
+        ("a COLLATE nocase = 'x'", "(Eq (Collate a nocase) 'x')"),
+        ("a = b COLLATE nocase", "(Eq a (Collate b nocase))"),
+        ("a collate NOCASE", "(Collate a NOCASE)"),
+        // It binds tighter than every binary operator, but not unary minus.
+        ("a * b COLLATE nocase", "(Multiply a (Collate b nocase))"),
+        ("a + b COLLATE nocase", "(Add a (Collate b nocase))"),
+        ("-a COLLATE nocase", "(Collate (Negate a) nocase)"),
+        ("NOT a COLLATE nocase", "(Not (Collate a nocase))"),
+        ("(a + b) COLLATE nocase", "(Collate (Add a b) nocase)"),
+        ("a COLLATE x COLLATE y", "(Collate (Collate a x) y)"),
+        ("a LIKE b COLLATE nocase", "(Like a (Collate b nocase))"),
+        ("a COLLATE nocase IN ('x')", "(In (Collate a nocase) ('x'))"),
+        ("f(a) COLLATE binary", "(Collate f(a) binary)"),
+        ("a COLLATE nocase IS NULL", "(IsNull (Collate a nocase))"),
+    ]);
+
+    let sql = "SELECT a COLLATE nocase AS key FROM t ORDER BY a COLLATE nocase DESC, b";
+    let query = query(sql);
+    assert_eq!(
+        render_projection(&query.select),
+        ["(Collate a nocase) AS key"]
+    );
+    assert_eq!(
+        describe_order_by(&query),
+        [
+            ("(Collate a nocase)".to_string(), SortOrder::Desc),
+            ("b".to_string(), SortOrder::Asc),
+        ]
+    );
+    let collated = &query.order_by[0].expr;
+    assert_eq!(
+        &sql[collated.span.start..collated.span.end],
+        "a COLLATE nocase"
+    );
+    let ExprKind::Collate { collation, .. } = &collated.kind else {
+        panic!("expected a collation, got {collated:?}");
+    };
+    assert_eq!(&sql[collation.span.start..collation.span.end], "nocase");
+
+    assert_condition_errors(&[
+        (
+            "a COLLATE",
+            "expected a collation name, found end of input",
+            "",
+        ),
+        (
+            "a COLLATE 'nocase'",
+            "expected a collation name, found `'nocase'`",
+            "'nocase'",
+        ),
+        ("a COLLATE 1", "expected a collation name, found `1`", "1"),
+        (
+            "a COLLATE (nocase)",
+            "expected a collation name, found `(`",
+            "(",
+        ),
+        (
+            "COLLATE nocase",
+            "expected an expression, found `COLLATE`",
+            "COLLATE",
+        ),
+    ]);
+}
+
+#[test]
+fn empty_in_list() {
+    assert_shapes(&[
+        ("a IN ()", "(In a ())"),
+        ("a NOT IN ()", "(NotIn a ())"),
+        ("a IN ( ) AND b", "(And (In a ()) b)"),
+    ]);
+    let (sql, empty) = where_clause("a IN ()");
+    assert_eq!(&sql[empty.span.start..empty.span.end], "a IN ()");
+    let ExprKind::InList { list, .. } = empty.kind else {
+        panic!("expected an IN list, got {empty:?}");
+    };
+    assert!(list.is_empty());
+}
+
+/// Renders the LIMIT clause as its count and optional offset.
+fn describe_limit(query: &Query) -> Option<(String, Option<String>)> {
+    let limit = query.limit.as_ref()?;
+    Some((render(&limit.count), limit.offset.as_ref().map(render)))
+}
+
+#[test]
+fn limit_and_offset() {
+    let rendered =
+        |count: &str, offset: Option<&str>| Some((count.to_string(), offset.map(str::to_string)));
+
+    assert_eq!(describe_limit(&query("SELECT * FROM t")), None);
+    assert_eq!(
+        describe_limit(&query("SELECT * FROM t LIMIT 10")),
+        rendered("10", None)
+    );
+    assert_eq!(
+        describe_limit(&query("SELECT * FROM t ORDER BY a LIMIT 10 OFFSET 20;")),
+        rendered("10", Some("20"))
+    );
+    assert_eq!(
+        describe_limit(&query("select * from t limit 5 offset 1")),
+        rendered("5", Some("1"))
+    );
+    assert_eq!(
+        describe_limit(&query("SELECT * FROM t LIMIT n + 1 OFFSET (p - 1) * n")),
+        rendered("(Add n 1)", Some("(Multiply (Subtract p 1) n)"))
+    );
+
+    // OFFSET is not reserved: `offset` is still an ordinary name.
+    let named = query(
+        "SELECT offset, t.offset AS offset FROM t WHERE offset > 1 \
+         ORDER BY offset LIMIT offset OFFSET offset",
+    );
+    assert_eq!(
+        render_projection(&named.select),
+        ["offset", "t.offset AS offset"]
+    );
+    assert_eq!(describe_limit(&named), rendered("offset", Some("offset")));
+
+    // Each query has its own.
+    let outer = query("SELECT * FROM (SELECT * FROM t ORDER BY a LIMIT 5 OFFSET 2) x LIMIT 1");
+    assert_eq!(describe_limit(&outer), rendered("1", None));
+    let TableRef::Subquery { subquery, .. } = &only_item(&outer.select).table else {
+        panic!("expected a subquery in FROM");
+    };
+    assert_eq!(describe_limit(subquery), rendered("5", Some("2")));
+}
+
+#[test]
+fn limit_errors() {
+    assert_errors(&[
+        (
+            "SELECT * FROM t LIMIT",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM t LIMIT 10 OFFSET",
+            "expected an expression, found end of input",
+            "",
+        ),
+        // SQLite's `LIMIT offset, count` form is not supported.
+        (
+            "SELECT * FROM t LIMIT 1, 2",
+            "expected end of input, found `,`",
+            ",",
+        ),
+        // LIMIT comes last, once, and OFFSET only after it.
+        (
+            "SELECT * FROM t LIMIT 1 ORDER BY a",
+            "expected end of input, found `ORDER`",
+            "ORDER",
+        ),
+        (
+            "SELECT * FROM t LIMIT 1 LIMIT 2",
+            "expected end of input, found `LIMIT`",
+            "LIMIT",
+        ),
+        (
+            "SELECT * FROM t LIMIT 1 OFFSET 2 OFFSET 3",
+            "expected end of input, found `OFFSET`",
+            "OFFSET",
+        ),
+        // Without LIMIT, the unreserved word OFFSET is read as a table alias.
+        (
+            "SELECT * FROM t OFFSET 5",
+            "expected end of input, found `5`",
+            "5",
+        ),
+        (
+            "SELECT * FROM limit",
+            "expected a table name, found `limit`",
+            "limit",
+        ),
+    ]);
+}
+
+#[test]
+fn binary_operators_are_left_associative() {
+    assert_shapes(&[
+        ("1 - 2 - 3", "(Subtract (Subtract 1 2) 3)"),
+        ("8 / 4 / 2", "(Divide (Divide 8 4) 2)"),
+    ]);
+}
+
+#[test]
+fn literals() {
+    assert_shapes(&[
+        ("a = NULL", "(Eq a NULL)"),
+        ("NOT TRUE OR false", "(Or (Not TRUE) FALSE)"),
+        ("t.a = 1.5", "(Eq t.a 1.5)"),
+        ("x = 1.5 + 2", "(Eq x (Add 1.5 2))"),
+        ("-0.25 * a", "(Multiply (Negate 0.25) a)"),
+        (
+            "a IN (NULL, 1.5, 'x', True, 2)",
+            "(In a (NULL 1.5 'x' TRUE 2))",
+        ),
+        ("coalesce(a, null) = 2.0", "(Eq coalesce(a, NULL) 2.0)"),
+    ]);
+
+    // A decimal is the nearest f64 to what was written.
+    let cases = [
+        ("1.5", 1.5),
+        ("0.1", 0.1),
+        ("007.2500", 7.25),
+        ("0.0", 0.0),
+        ("123456789.125", 123456789.125),
+    ];
+    for (text, value) in cases {
+        let (sql, decimal) = where_clause(text);
+        assert_eq!(decimal.kind, ExprKind::Decimal(value), "for `{text}`");
+        assert_eq!(&sql[decimal.span.start..decimal.span.end], text);
+    }
+
+    let (sql, null) = where_clause("a = null");
+    let ExprKind::Binary { right: null, .. } = null.kind else {
+        panic!("expected a comparison, got {null:?}");
+    };
+    assert_eq!(null.kind, ExprKind::Null);
+    assert_eq!(&sql[null.span.start..null.span.end], "null");
+}
+
+#[test]
+fn is_null() {
+    assert_shapes(&[
+        ("a IS NULL", "(IsNull a)"),
+        ("a IS NOT NULL", "(IsNotNull a)"),
+        ("a is not null AND b", "(And (IsNotNull a) b)"),
+        (
+            "a IS NULL OR b IS NOT NULL",
+            "(Or (IsNull a) (IsNotNull b))",
+        ),
+        ("NOT a IS NULL", "(Not (IsNull a))"),
+        ("a + 1 IS NULL", "(IsNull (Add a 1))"),
+        ("-a IS NULL", "(IsNull (Negate a))"),
+        // It sits with the comparisons, which group from the left.
+        ("a = b IS NULL", "(IsNull (Eq a b))"),
+        ("a IS NULL = b", "(Eq (IsNull a) b)"),
+        ("a IN (1, 2) IS NULL", "(IsNull (In a (1 2)))"),
+        ("a IS NULL IN (TRUE)", "(In (IsNull a) (TRUE))"),
+        ("a IS NULL IS NOT NULL", "(IsNotNull (IsNull a))"),
+        ("NULL IS NULL", "(IsNull NULL)"),
+        ("CAST(a AS TEXT) IS NULL", "(IsNull (Cast a Text))"),
+        ("(SELECT max(b) FROM s) IS NULL", "(IsNull (Subquery [s]))"),
+        ("f(a IS NULL, b)", "f((IsNull a), b)"),
+    ]);
+
+    let (sql, conjunction) = where_clause("t.a is not null AND b");
+    let test = first_operand(conjunction);
+    assert_eq!(&sql[test.span.start..test.span.end], "t.a is not null");
+
+    let select = select("SELECT a IS NULL AS missing FROM t JOIN s ON s.x IS NOT NULL");
+    assert_eq!(render_projection(&select), ["(IsNull a) AS missing"]);
+    assert_eq!(
+        render_from_item(only_item(&select)),
+        "t Inner s ON (IsNotNull s.x)"
+    );
+}
+
+/// `ISNULL` and `NOTNULL` are SQLite's postfix spellings of `IS NULL` and
+/// `IS NOT NULL`. They sit on the level of `=`.
+#[test]
+fn isnull_and_notnull() {
+    assert_shapes(&[
+        ("a ISNULL", "(IsNull a)"),
+        ("a NOTNULL", "(IsNotNull a)"),
+        ("a isnull OR b NotNull", "(Or (IsNull a) (IsNotNull b))"),
+        ("NOT a ISNULL", "(Not (IsNull a))"),
+        ("a + 1 NOTNULL", "(IsNotNull (Add a 1))"),
+        ("-a ISNULL", "(IsNull (Negate a))"),
+        ("a = 1 ISNULL", "(IsNull (Eq a 1))"),
+        ("a ISNULL = b", "(Eq (IsNull a) b)"),
+        ("1 < a ISNULL", "(IsNull (Lt 1 a))"),
+        ("a ISNULL < 1", "(Lt (IsNull a) 1)"),
+        ("a LIKE b ISNULL", "(IsNull (Like a b))"),
+        ("a BETWEEN 1 AND 2 NOTNULL", "(IsNotNull (Between a 1 2))"),
+        ("a IN (1) ISNULL", "(IsNull (In a (1)))"),
+        ("a ISNULL IN (1)", "(In (IsNull a) (1))"),
+        ("a COLLATE nocase ISNULL", "(IsNull (Collate a nocase))"),
+        ("a ISNULL ISNULL", "(IsNull (IsNull a))"),
+        ("a NOTNULL NOTNULL", "(IsNotNull (IsNotNull a))"),
+        ("a IS NULL ISNULL", "(IsNull (IsNull a))"),
+        ("a ISNULL IS NOT TRUE", "(IsNotTrue (IsNull a))"),
+        ("f(a ISNULL, b)", "f((IsNull a), b)"),
+    ]);
+
+    let (sql, conjunction) = where_clause("t.a notnull AND b");
+    let test = first_operand(conjunction);
+    assert_eq!(&sql[test.span.start..test.span.end], "t.a notnull");
+
+    // Neither is an alias: both words are reserved.
+    let select = select("SELECT a ISNULL, b NOTNULL n FROM t");
+    assert_eq!(
+        render_projection(&select),
+        ["(IsNull a)", "(IsNotNull b) AS n"]
+    );
+
+    assert_errors(&[
+        (
+            "SELECT isnull FROM t",
+            "expected an expression, found `isnull`",
+            "isnull",
+        ),
+        (
+            "SELECT a AS notnull FROM t",
+            "expected a column alias, found `notnull`",
+            "notnull",
+        ),
+        (
+            "SELECT a FROM t isnull",
+            "expected end of input, found `isnull`",
+            "isnull",
+        ),
+    ]);
+    assert_condition_errors(&[
+        ("ISNULL", "expected an expression, found `ISNULL`", "ISNULL"),
+        (
+            "a NOT ISNULL",
+            "expected `IN`, `LIKE`, `REGEXP` or `BETWEEN`, found `ISNULL`",
+            "ISNULL",
+        ),
+        ("a ISNULL b", "expected end of input, found `b`", "b"),
+    ]);
+}
+
+/// `-9223372036854775808` is the smallest `i64`. Its digits alone are out of
+/// range, so the minus sign and the digits make one literal.
+#[test]
+fn the_smallest_integer() {
+    assert_shapes(&[
+        ("9223372036854775807", "9223372036854775807"),
+        ("-9223372036854775807", "(Negate 9223372036854775807)"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("- 9223372036854775808", "-9223372036854775808"),
+        ("-09223372036854775808", "-9223372036854775808"),
+        (
+            "a - -9223372036854775808",
+            "(Subtract a -9223372036854775808)",
+        ),
+        ("- -9223372036854775808", "(Negate -9223372036854775808)"),
+        ("-9223372036854775808 + 1", "(Add -9223372036854775808 1)"),
+        (
+            "-9223372036854775808 COLLATE x",
+            "(Collate -9223372036854775808 x)",
+        ),
+        ("NOT -9223372036854775808", "(Not -9223372036854775808)"),
+    ]);
+
+    let (sql, sum) = where_clause("1 + - 9223372036854775808");
+    let ExprKind::Binary { right, .. } = sum.kind else {
+        panic!("expected a binary operator");
+    };
+    assert_eq!(right.kind, ExprKind::Integer(i64::MIN));
+    assert_eq!(
+        &sql[right.span.start..right.span.end],
+        "- 9223372036854775808"
+    );
+
+    // Without a minus sign directly before them the digits are out of range.
+    let message = "integer literal `9223372036854775808` is out of range";
+    for condition in [
+        "9223372036854775808",
+        "a - 9223372036854775808",
+        "-(9223372036854775808)",
+        "NOT 9223372036854775808",
+    ] {
+        assert_condition_errors(&[(condition, message, "9223372036854775808")]);
+    }
+    assert_condition_errors(&[(
+        "-9223372036854775809",
+        "integer literal `9223372036854775809` is out of range",
+        "9223372036854775809",
+    )]);
+    assert_errors(&[(
+        "SELECT a FROM t LIMIT 1 OFFSET 9223372036854775808",
+        message,
+        "9223372036854775808",
+    )]);
+}
+
+#[test]
+fn comments_are_skipped() {
+    // What used to parse as `a > 0 - (-positive)`.
+    assert_shapes(&[
+        ("a > 0 --positive\nAND b = 1", "(And (Gt a 0) (Eq b 1))"),
+        ("a > 0 /* positive */ AND b = 1", "(And (Gt a 0) (Eq b 1))"),
+        ("a - -b", "(Subtract a (Negate b))"),
+        ("a -/**/- b", "(Subtract a (Negate b))"),
+        ("a --b\n- b", "(Subtract a b)"),
+        ("a /* / 2 */ * 3", "(Multiply a 3)"),
+        ("a = '--' OR a = '/* */'", "(Or (Eq a '--') (Eq a '/* */'))"),
+    ]);
+
+    let commented = "-- every user\n\
+        SELECT a, --b,\n\
+        c /* not d */ FROM /* the table */ t -- no filter\n\
+        ORDER BY a; -- done";
+    let parsed = query(commented);
+    assert_eq!(render_projection(&parsed.select), ["a", "c"]);
+    assert_eq!(render_subquery(&parsed), "[t]");
+    assert_eq!(
+        describe_order_by(&parsed),
+        [("a".to_string(), SortOrder::Asc)]
+    );
+
+    // A block comment left open runs to the end of the input.
+    assert_eq!(shape("a = 1 /* and so on"), "(Eq a 1)");
+    assert_eq!(shape("a = 1 /* AND b = 2"), "(Eq a 1)");
+
+    // Spans are still offsets into the commented text.
+    let (sql, sum) = where_clause("/* é */ a /* plus */ + b -- end");
+    assert_eq!(&sql[sum.span.start..sum.span.end], "a /* plus */ + b");
+
+    assert_errors(&[
+        ("-- nothing", "expected `SELECT`, found end of input", ""),
+        ("/* nothing */", "expected `SELECT`, found end of input", ""),
+        (
+            "SELECT a FROM t WHERE a = -- 1",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "SELECT a FROM t /* x */ */",
+            "expected end of input, found `*`",
+            "*",
+        ),
+        (
+            "SELECT a FROM t - 1",
+            "expected end of input, found `-`",
+            "-",
+        ),
+    ]);
+}
+
+#[test]
+fn is_true_and_is_false() {
+    assert_shapes(&[
+        ("a IS TRUE", "(IsTrue a)"),
+        ("a IS NOT TRUE", "(IsNotTrue a)"),
+        ("a IS FALSE", "(IsFalse a)"),
+        ("a is not false", "(IsNotFalse a)"),
+        ("a IS TRUE AND b", "(And (IsTrue a) b)"),
+        (
+            "a IS TRUE OR b IS NOT FALSE",
+            "(Or (IsTrue a) (IsNotFalse b))",
+        ),
+        ("NOT a IS TRUE", "(Not (IsTrue a))"),
+        ("a + 1 IS FALSE", "(IsFalse (Add a 1))"),
+        // It sits on the level of `=`, which groups from the left.
+        ("a = b IS TRUE", "(IsTrue (Eq a b))"),
+        ("a IS TRUE = b", "(Eq (IsTrue a) b)"),
+        ("a < b IS TRUE", "(IsTrue (Lt a b))"),
+        // Parentheses around the keyword leave no node.
+        ("a IS (TRUE)", "(IsTrue a)"),
+        ("a IS NOT (NULL)", "(IsNotNull a)"),
+        ("a IS NULL IS NOT TRUE", "(IsNotTrue (IsNull a))"),
+        ("a IS TRUE IS NOT NULL", "(IsNotNull (IsTrue a))"),
+        ("a IN (1, 2) IS FALSE", "(IsFalse (In a (1 2)))"),
+        (
+            "EXISTS (SELECT * FROM s) IS NOT TRUE",
+            "(IsNotTrue (Exists [s]))",
+        ),
+        ("f(a IS TRUE, b)", "f((IsTrue a), b)"),
+    ]);
+
+    // `IS NOT TRUE` and `IS FALSE` differ when the operand is null, so they
+    // must stay distinct in the tree.
+    let (_, not_true) = where_clause("a IS NOT TRUE");
+    let (_, is_false) = where_clause("a IS FALSE");
+    assert!(matches!(
+        not_true.kind,
+        ExprKind::IsBoolean {
+            value: true,
+            negated: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        is_false.kind,
+        ExprKind::IsBoolean {
+            value: false,
+            negated: false,
+            ..
+        }
+    ));
+
+    let (sql, conjunction) = where_clause("t.a is not false AND b");
+    let test = first_operand(conjunction);
+    assert_eq!(&sql[test.span.start..test.span.end], "t.a is not false");
+
+    let select = select("SELECT a IS TRUE AS yes FROM t GROUP BY a HAVING max(b) IS NOT FALSE");
+    assert_eq!(render_projection(&select), ["(IsTrue a) AS yes"]);
+    assert_eq!(
+        render(select.having.as_ref().unwrap()),
+        "(IsNotFalse max(b))"
+    );
+}
+
+#[test]
+fn is_errors() {
+    // What follows `IS [NOT]` is read as an operand that binds tighter than
+    // `=`, as in SQLite, and must then be exactly NULL, TRUE or FALSE. The
+    // error covers the whole operand.
+    let expected = "expected `NULL`, `TRUE` or `FALSE`";
+    let wrong_tests = [
+        ("a IS UNKNOWN", "UNKNOWN"),
+        ("a IS b", "b"),
+        ("a IS 1", "1"),
+        ("a IS NOT NOT NULL", "NOT NULL"),
+        ("a IS NOT NOT TRUE", "NOT TRUE"),
+        // SQLite reads these as `a IS (TRUE < b)` and `a IS (NULL + 1)`,
+        // which this parser cannot represent, so it rejects them.
+        ("a IS TRUE < b", "TRUE < b"),
+        ("FALSE IS TRUE < FALSE", "TRUE < FALSE"),
+        ("a IS NULL + 1", "NULL + 1"),
+        ("a IS NOT NULL COLLATE x", "NULL COLLATE x"),
+        ("a IS (b)", "(b)"),
+    ];
+    for (condition, found) in wrong_tests {
+        let message = format!("{expected}, found `{found}`");
+        assert_condition_errors(&[(condition, &message, found)]);
+    }
+
+    assert_condition_errors(&[
+        ("a IS", "expected an expression, found end of input", ""),
+        ("a IS NOT", "expected an expression, found end of input", ""),
+        (
+            "a IS NOT DISTINCT FROM b",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "a IS NULL NULL",
+            "expected end of input, found `NULL`",
+            "NULL",
+        ),
+        (
+            "a IS TRUE TRUE",
+            "expected end of input, found `TRUE`",
+            "TRUE",
+        ),
+        ("IS TRUE", "expected an expression, found `IS`", "IS"),
+        ("IS NULL", "expected an expression, found `IS`", "IS"),
+        ("a = IS NULL", "expected an expression, found `IS`", "IS"),
+    ]);
+}
+
+#[test]
+fn decimal_literal_errors() {
+    let huge = format!("SELECT {}.0 FROM t", "9".repeat(400));
+    let out_of_range = error(&huge);
+    assert!(out_of_range.message.ends_with("is out of range"));
+    assert_eq!(out_of_range.span, Span::new(7, 7 + 402));
+
+    assert_errors(&[
+        (
+            "SELECT 1.5abc FROM t",
+            "decimal literal `1.5abc` is not a valid number",
+            "1.5abc",
+        ),
+        (
+            "SELECT 1.5e3 FROM t",
+            "decimal literal `1.5e3` is not a valid number",
+            "1.5e3",
+        ),
+        (
+            "SELECT 12abc.5 FROM t",
+            "decimal literal `12abc.5` is not a valid number",
+            "12abc.5",
+        ),
+        (
+            "SELECT 1e3 FROM t",
+            "integer literal `1e3` is not a valid number",
+            "1e3",
+        ),
+    ]);
+}
+
+#[test]
+fn casts() {
+    assert_shapes(&[
+        ("CAST(a AS INTEGER) = 1", "(Eq (Cast a Integer) 1)"),
+        (
+            "cast(a + 1 as real) * 2",
+            "(Multiply (Cast (Add a 1) Real) 2)",
+        ),
+        ("CAST('12' AS Integer)", "(Cast '12' Integer)"),
+        ("CAST(NULL AS TEXT)", "(Cast NULL Text)"),
+        ("CAST(TRUE AS INTEGER)", "(Cast TRUE Integer)"),
+        ("CAST(1.5 AS INTEGER)", "(Cast 1.5 Integer)"),
+        ("CAST(7 AS REAL)", "(Cast 7 Real)"),
+        ("CAST(CAST(a AS TEXT) AS REAL)", "(Cast (Cast a Text) Real)"),
+        ("-CAST(a AS REAL)", "(Negate (Cast a Real))"),
+        (
+            "NOT CAST(a AS INTEGER) = 1",
+            "(Not (Eq (Cast a Integer) 1))",
+        ),
+        (
+            "CAST(a AS TEXT) IN ('x', 'y')",
+            "(In (Cast a Text) ('x' 'y'))",
+        ),
+        (
+            "CAST((SELECT max(b) FROM s) AS integer)",
+            "(Cast (Subquery [s]) Integer)",
+        ),
+        (
+            "CAST(a = b OR c AS INTEGER)",
+            "(Cast (Or (Eq a b) c) Integer)",
+        ),
+        ("f(CAST(a AS TEXT), 1)", "f((Cast a Text), 1)"),
+    ]);
+
+    let (sql, sum) = where_clause("CAST(a AS TEXT) + 1");
+    let ExprKind::Binary { left: cast, .. } = sum.kind else {
+        panic!("expected a binary expression, got {sum:?}");
+    };
+    assert_eq!(&sql[cast.span.start..cast.span.end], "CAST(a AS TEXT)");
+}
+
+/// The type names are ordinary identifiers everywhere but after `AS` in a
+/// `CAST`.
+#[test]
+fn type_names_are_not_reserved() {
+    let select = select(
+        "SELECT text, real, integer, CAST(text AS TEXT) text FROM text \
+         WHERE text.real = integer(1)",
+    );
+    assert_eq!(
+        render_projection(&select),
+        ["text", "real", "integer", "(Cast text Text) AS text"]
+    );
+    assert_eq!(render_from_item(only_item(&select)), "text");
+    assert_eq!(
+        render(select.selection.as_ref().unwrap()),
+        "(Eq text.real integer(1))"
+    );
+}
+
+#[test]
+fn cast_errors() {
+    let types = "expected `INTEGER`, `REAL` or `TEXT`";
+    let wrong_types = [
+        ("CAST(a AS VARCHAR)", "VARCHAR"),
+        ("CAST(a AS INT)", "INT"),
+        ("CAST(a AS 'TEXT')", "'TEXT'"),
+        ("CAST(a AS NULL)", "NULL"),
+        ("CAST(a AS 1)", "1"),
+        ("CAST(a AS)", ")"),
+    ];
+    for (condition, found) in wrong_types {
+        let message = format!("{types}, found `{found}`");
+        assert_condition_errors(&[(condition, &message, found)]);
+    }
+
+    assert_condition_errors(&[
+        (
+            "CAST(a AS",
+            "expected `INTEGER`, `REAL` or `TEXT`, found end of input",
+            "",
+        ),
+        ("CAST(a AS INTEGER(10))", "expected `)`, found `(`", "("),
+        ("CAST(a AS TEXT, 1)", "expected `)`, found `,`", ","),
+        ("CAST(a AS TEXT", "expected `)`, found end of input", ""),
+        ("CAST(a)", "expected `AS`, found `)`", ")"),
+        ("CAST(a, TEXT)", "expected `AS`, found `,`", ","),
+        ("CAST(a b AS TEXT)", "expected `AS`, found `b`", "b"),
+        ("CAST a AS TEXT", "expected `(`, found `a`", "a"),
+        ("CAST", "expected `(`, found end of input", ""),
+        ("CAST()", "expected an expression, found `)`", ")"),
+        ("CAST(AS TEXT)", "expected an expression, found `AS`", "AS"),
+        ("CAST(* AS TEXT)", "expected an expression, found `*`", "*"),
+    ]);
+}
+
+/// A chain of `AND`s or of `ORs` is one flat list, not a nest of pairs.
+#[test]
+fn and_or_chains_are_flat_lists() {
+    assert_shapes(&[
+        ("a AND b", "(And a b)"),
+        ("a AND b AND c", "(And a b c)"),
+        ("a OR b OR c OR d", "(Or a b c d)"),
+        ("a OR b AND c", "(Or a (And b c))"),
+        ("a AND b OR c AND d OR e", "(Or (And a b) (And c d) e)"),
+        ("a AND (b OR c) AND d", "(And a (Or b c) d)"),
+        ("(a OR b) AND c", "(And (Or a b) c)"),
+        ("NOT a AND NOT b AND c", "(And (Not a) (Not b) c)"),
+        (
+            "a = 1 AND b IS NULL AND c IN (1, 2)",
+            "(And (Eq a 1) (IsNull b) (In c (1 2)))",
+        ),
+        // Parenthesised groups of the same operator merge into the list...
+        ("(a AND b) AND c", "(And a b c)"),
+        ("a AND (b AND c)", "(And a b c)"),
+        ("(a AND b) AND (c AND d)", "(And a b c d)"),
+        ("a OR (b OR (c OR d))", "(Or a b c d)"),
+        ("((a OR b)) OR c", "(Or a b c)"),
+        // ...but only when nothing stands between them.
+        ("NOT (a AND b) AND c", "(And (Not (And a b)) c)"),
+        ("(a AND b) = c AND d", "(And (Eq (And a b) c) d)"),
+        ("f(a AND b) AND c", "(And f((And a b)) c)"),
+    ]);
+
+    let (sql, chain) = where_clause("a = 1 AND (b OR c) AND d");
+    let text = |span: Span| &sql[span.start..span.end];
+    assert_eq!(text(chain.span), "a = 1 AND (b OR c) AND d");
+    let ExprKind::Logical { op, operands } = &chain.kind else {
+        panic!("expected a logical list, got {chain:?}");
+    };
+    assert_eq!(*op, LogicalOp::And);
+    let spans: Vec<_> = operands.iter().map(|operand| text(operand.span)).collect();
+    assert_eq!(spans, ["a = 1", "(b OR c)", "d"]);
+
+    // A merged group keeps its parentheses in the span of the whole list.
+    let (sql, merged) = where_clause("(a AND b) AND c");
+    assert_eq!(&sql[merged.span.start..merged.span.end], "(a AND b) AND c");
+}
+
+/// A chain of `AND`s or `OR`s can be any length: it adds one level to the
+/// tree, not one per operator.
+#[test]
+fn and_or_chains_are_not_limited_in_length() {
+    for (keyword, expected_op) in [("AND", LogicalOp::And), ("OR", LogicalOp::Or)] {
+        let terms: Vec<_> = (0..100_000).map(|number| format!("a = {number}")).collect();
+        let (_, chain) = where_clause(&terms.join(&format!(" {keyword} ")));
+        let ExprKind::Logical { op, operands } = chain.kind else {
+            panic!("expected a logical list for {keyword}");
+        };
+        assert_eq!(op, expected_op);
+        assert_eq!(operands.len(), 100_000);
+        // The operands are in source order.
+        for number in [0, 1, 49_999, 99_999] {
+            assert_eq!(render(&operands[number]), format!("(Eq a {number})"));
+        }
+    }
+
+    // The list is one taller than its tallest operand, which is still
+    // limited: here each operand is a `+` chain.
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("{0} AND {0} AND {0}", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("a OR ({}) OR b", chain(operators)))
+    });
+
+    // Parentheses still take expression depth, even though the groups merge
+    // into one list: `(((a OR b) OR b) OR b)` and `a OR (a OR (a OR b))`.
+    assert_limit(62, TOO_DEEP, |groups| {
+        in_where(&format!(
+            "{}a{}",
+            "(".repeat(groups),
+            " OR b)".repeat(groups)
+        ))
+    });
+    assert_limit(31, TOO_DEEP, |groups| {
+        in_where(&wrapped("a OR (", ")", groups, "b"))
+    });
+    let merged = shape(&format!("{}a{}", "(".repeat(62), " OR b)".repeat(62)));
+    assert_eq!(merged, format!("(Or a{})", " b".repeat(62)));
+}
+
+#[test]
+fn function_calls() {
+    assert_shapes(&[
+        ("count(*) > 1", "(Gt count(*) 1)"),
+        ("now() = a", "(Eq now() a)"),
+        ("lower(name) = 'x'", "(Eq lower(name) 'x')"),
+        ("coalesce(a, t.b + 1, 'x')", "coalesce(a, (Add t.b 1), 'x')"),
+        ("f(g(a), h())", "f(g(a), h())"),
+        ("f(a, b + 1) * 2", "(Multiply f(a, (Add b 1)) 2)"),
+        ("-f(a) + 1", "(Add (Negate f(a)) 1)"),
+        ("NOT f(a) = 1", "(Not (Eq f(a) 1))"),
+        ("f((a))", "f(a)"),
+        ("f(a IN (1, 2), NOT b)", "f((In a (1 2)), (Not b))"),
+        ("count(DISTINCT a) > 1", "(Gt count(DISTINCT a) 1)"),
+        ("count(distinct a, b + 1)", "count(DISTINCT a, (Add b 1))"),
+        ("sum(DISTINCT (a))", "sum(DISTINCT a)"),
+        // The name is kept exactly as written.
+        ("COUNT ( * ) > Sum(x)", "(Gt COUNT(*) Sum(x))"),
+    ]);
+
+    let (sql, sum) = where_clause("f(a, 1) + 2");
+    let ExprKind::Binary { left: call, .. } = sum.kind else {
+        panic!("expected a binary expression, got {sum:?}");
+    };
+    assert_eq!(&sql[call.span.start..call.span.end], "f(a, 1)");
+    let ExprKind::Function { name, .. } = call.kind else {
+        panic!("expected a function call, got {call:?}");
+    };
+    assert_eq!(&sql[name.span.start..name.span.end], "f");
+}
+
+#[test]
+fn function_call_errors() {
+    assert_condition_errors(&[
+        ("f(1,)", "expected an expression, found `)`", ")"),
+        ("f(,1)", "expected an expression, found `,`", ","),
+        ("f(1", "expected `)`, found end of input", ""),
+        ("f(", "expected an expression, found end of input", ""),
+        ("f(*, 1)", "expected `)`, found `,`", ","),
+        ("f(1, *)", "expected an expression, found `*`", "*"),
+        ("f(*", "expected `)`, found end of input", ""),
+        (
+            "f(SELECT a FROM s)",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+        // DISTINCT comes first and needs at least one expression.
+        (
+            "count(DISTINCT *)",
+            "expected an expression, found `*`",
+            "*",
+        ),
+        ("count(DISTINCT)", "expected an expression, found `)`", ")"),
+        (
+            "f(a, DISTINCT b)",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "f(DISTINCT DISTINCT a)",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        // Only a bare name can be called.
+        ("t.f(1)", "expected end of input, found `(`", "("),
+        ("f(1)(2)", "expected end of input, found `(`", "("),
+    ]);
+}
+
+#[test]
+fn in_lists() {
+    assert_shapes(&[
+        ("a IN (1, 2, 3)", "(In a (1 2 3))"),
+        ("a IN (1)", "(In a (1))"),
+        (
+            "a NOT IN ('x', b + 1) AND c",
+            "(And (NotIn a ('x' (Add b 1))) c)",
+        ),
+        ("a + 1 IN (2, 3)", "(In (Add a 1) (2 3))"),
+        ("NOT a IN (1, 2)", "(Not (In a (1 2)))"),
+        ("a IN (1) IN (2)", "(In (In a (1)) (2))"),
+        ("a IN (1, b IN (2, 3))", "(In a (1 (In b (2 3))))"),
+        // As in SQLite, a list that is only a parenthesised subquery is that
+        // subquery, not a list of one value.
+        ("a IN ((SELECT x FROM s))", "(In a [s])"),
+        ("a IN (((SELECT x FROM s)))", "(In a [s])"),
+        ("a NOT IN ((SELECT x FROM s))", "(NotIn a [s])"),
+        (
+            "a IN ((SELECT x FROM s UNION SELECT y FROM r))",
+            "(In a [s] Union [r])",
+        ),
+        // Anything more makes it a list holding a scalar subquery.
+        ("a IN ((SELECT x FROM s), 2)", "(In a ((Subquery [s]) 2))"),
+        ("a IN (2, (SELECT x FROM s))", "(In a (2 (Subquery [s])))"),
+        (
+            "a IN ((SELECT x FROM s) + 0)",
+            "(In a ((Add (Subquery [s]) 0)))",
+        ),
+        (
+            "a IN (-(SELECT x FROM s))",
+            "(In a ((Negate (Subquery [s]))))",
+        ),
+        (
+            "a IN ((SELECT x FROM s) COLLATE nocase)",
+            "(In a ((Collate (Subquery [s]) nocase)))",
+        ),
+        ("a IN ((1 + 2), 3)", "(In a ((Add 1 2) 3))"),
+    ]);
+
+    let (sql, conjunction) = where_clause("a not in (1, 2) AND b");
+    let list = first_operand(conjunction);
+    assert_eq!(&sql[list.span.start..list.span.end], "a not in (1, 2)");
+
+    let (sql, conjunction) = where_clause("a IN ((SELECT x FROM s)) AND b");
+    let test = first_operand(conjunction);
+    assert_eq!(
+        &sql[test.span.start..test.span.end],
+        "a IN ((SELECT x FROM s))"
+    );
+
+    let numbers: Vec<_> = (0..10_000).map(|number| number.to_string()).collect();
+    let (_, long) = where_clause(&format!("a IN ({})", numbers.join(", ")));
+    let ExprKind::InList { list, negated, .. } = long.kind else {
+        panic!("expected an IN list");
+    };
+    assert_eq!((list.len(), negated), (10_000, false));
+}
+
+#[test]
+fn in_list_errors() {
+    assert_condition_errors(&[
+        ("a IN (,)", "expected an expression, found `,`", ","),
+        ("a IN (1,)", "expected an expression, found `)`", ")"),
+        ("a IN (1, 2", "expected `)`, found end of input", ""),
+        ("a IN (1 2)", "expected `)`, found `2`", "2"),
+        ("a IN 1", "expected `(`, found `1`", "1"),
+        ("a IN", "expected `(`, found end of input", ""),
+    ]);
+}
+
+/// After an operand, `NOT` must start `NOT IN`, `NOT LIKE`, `NOT REGEXP` or
+/// `NOT BETWEEN`.
+#[test]
+fn infix_not_errors() {
+    let expected = "expected `IN`, `LIKE`, `REGEXP` or `BETWEEN`";
+    for (condition, found) in [
+        ("a NOT b", "b"),
+        ("a NOT", ""),
+        ("-a NOT = b", "="),
+        ("a NOT NULL", "NULL"),
+        ("a NOT NOT IN (1)", "NOT"),
+        ("a NOT IS NULL", "IS"),
+        ("a NOT COLLATE x", "COLLATE"),
+    ] {
+        let found_text = match found {
+            "" => "end of input".to_string(),
+            found => format!("`{found}`"),
+        };
+        let message = format!("{expected}, found {found_text}");
+        assert_condition_errors(&[(condition, &message, found)]);
+    }
+}
+
+#[test]
+fn subquery_operator_precedence() {
+    assert_shapes(&[
+        ("a + 1 IN (SELECT x FROM s)", "(In (Add a 1) [s])"),
+        ("-a IN (SELECT x FROM s)", "(In (Negate a) [s])"),
+        ("NOT a IN (SELECT x FROM s)", "(Not (In a [s]))"),
+        ("a NOT IN (SELECT x FROM s) AND b", "(And (NotIn a [s]) b)"),
+        ("a IN (SELECT x FROM s) = b", "(Eq (In a [s]) b)"),
+        ("a = b IN (SELECT x FROM s)", "(In (Eq a b) [s])"),
+        (
+            "a IN (SELECT x FROM s) NOT IN (SELECT y FROM r)",
+            "(NotIn (In a [s]) [r])",
+        ),
+        ("NOT EXISTS (SELECT * FROM s)", "(Not (Exists [s]))"),
+        (
+            "a = 1 OR EXISTS (SELECT * FROM s) AND b",
+            "(Or (Eq a 1) (And (Exists [s]) b))",
+        ),
+        (
+            "EXISTS (SELECT * FROM s WHERE x IN (SELECT y FROM r WHERE z = 1))",
+            "(Exists [s (In x [r (Eq z 1)])])",
+        ),
+    ]);
+}
+
+#[test]
+fn scalar_subqueries() {
+    assert_shapes(&[
+        (
+            "a = (SELECT max(b) FROM s) + 1",
+            "(Eq a (Add (Subquery [s]) 1))",
+        ),
+        ("-(SELECT a FROM s)", "(Negate (Subquery [s]))"),
+        ("((SELECT a FROM s))", "(Subquery [s])"),
+        (
+            "(SELECT a FROM s) IN (SELECT b FROM r)",
+            "(In (Subquery [s]) [r])",
+        ),
+        ("f((SELECT a FROM s), 1)", "f((Subquery [s]), 1)"),
+        (
+            "(SELECT a FROM s WHERE b = (SELECT c FROM r)) > 0",
+            "(Gt (Subquery [s (Eq b (Subquery [r]))]) 0)",
+        ),
+    ]);
+
+    let (sql, comparison) = where_clause("a = (SELECT max(b) FROM s) + 1");
+    let ExprKind::Binary { right: sum, .. } = comparison.kind else {
+        panic!("expected a comparison, got {comparison:?}");
+    };
+    let ExprKind::Binary { left: subquery, .. } = sum.kind else {
+        panic!("expected a sum, got {sum:?}");
+    };
+    let text = &sql[subquery.span.start..subquery.span.end];
+    assert_eq!(text, "(SELECT max(b) FROM s)");
+    let ExprKind::Subquery(subquery) = subquery.kind else {
+        panic!("expected a subquery, got {subquery:?}");
+    };
+    assert_eq!(render_projection(&subquery.select), ["max(b)"]);
+
+    let select = select("SELECT (SELECT count(*) FROM o WHERE o.uid = u.id) AS n FROM users u");
+    assert_eq!(
+        render_projection(&select),
+        ["(Subquery [o (Eq o.uid u.id)]) AS n"]
+    );
+}
+
+#[test]
+fn expression_spans_cover_their_source_text() {
+    let (sql, product) = where_clause("(a + 1) * -t.b");
+    let text = |span: Span| &sql[span.start..span.end];
+    assert_eq!(text(product.span), "(a + 1) * -t.b");
+
+    let ExprKind::Binary { left, right, .. } = &product.kind else {
+        panic!("expected a binary expression, got {product:?}");
+    };
+    assert_eq!(text(left.span), "(a + 1)");
+    assert_eq!(text(right.span), "-t.b");
+
+    let ExprKind::Unary { operand, .. } = &right.kind else {
+        panic!("expected a unary expression, got {right:?}");
+    };
+    let ExprKind::Column {
+        table: Some(table),
+        name,
+    } = &operand.kind
+    else {
+        panic!("expected a qualified column, got {operand:?}");
+    };
+    assert_eq!(text(operand.span), "t.b");
+    assert_eq!(text(table.span), "t");
+    assert_eq!(text(name.span), "b");
+}
+
+#[test]
+fn table_aliases() {
+    for sql in ["SELECT * FROM users u", "SELECT * FROM users AS u"] {
+        let select = select(sql);
+        let TableRef::Table {
+            name,
+            alias: Some(alias),
+        } = &only_item(&select).table
+        else {
+            panic!("expected an aliased table for `{sql}`");
+        };
+        assert_eq!(&sql[name.span.start..name.span.end], "users");
+        assert_eq!(alias.name, "u", "for `{sql}`");
+        assert_eq!(&sql[alias.span.start..alias.span.end], "u");
+    }
+
+    // The alias does not swallow the clause that follows the table.
+    let select = select("SELECT u.id FROM users u WHERE u.id = 1");
+    assert_eq!(
+        select.selection.as_ref().map(render).as_deref(),
+        Some("(Eq u.id 1)")
+    );
+}
+
+#[test]
+fn subqueries_in_from() {
+    let select = select(
+        "SELECT d.n, e.id FROM (SELECT count(*) AS n FROM t WHERE a = 1) AS d \
+         JOIN (SELECT * FROM s) e ON d.n = e.id \
+         WHERE d.n > 0",
+    );
+    let item = only_item(&select);
+    assert_eq!(
+        render_from_item(item),
+        "[t (Eq a 1)] AS d Inner [s] AS e ON (Eq d.n e.id)"
+    );
+    assert_eq!(render(select.selection.as_ref().unwrap()), "(Gt d.n 0)");
+
+    let TableRef::Subquery { subquery, alias } = &item.table else {
+        panic!("expected a subquery in FROM");
+    };
+    assert_eq!(render_projection(&subquery.select), ["count(*) AS n"]);
+    assert_eq!(alias.name, "d");
+
+    let nested = self::select("SELECT * FROM (SELECT * FROM (SELECT * FROM t) a) b");
+    assert_eq!(render_from_item(only_item(&nested)), "[[t] AS a] AS b");
+}
+
+#[test]
+fn subquery_in_from_errors() {
+    assert_errors(&[
+        (
+            "SELECT * FROM (SELECT * FROM t)",
+            "expected a subquery alias, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM t) WHERE a = 1",
+            "expected a subquery alias, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM t) AS",
+            "expected a subquery alias, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM t JOIN (SELECT * FROM s) ON t.a = 1",
+            "expected a subquery alias, found `ON`",
+            "ON",
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM t",
+            "expected `)`, found end of input",
+            "",
+        ),
+        ("SELECT * FROM (t)", "expected `SELECT`, found `t`", "t"),
+        (
+            "SELECT * FROM ((SELECT * FROM t)) x",
+            "expected `SELECT`, found `(`",
+            "(",
+        ),
+        ("SELECT * FROM ()", "expected `SELECT`, found `)`", ")"),
+    ]);
+}
+
+#[test]
+fn joins() {
+    let kinds = [
+        ("JOIN", JoinKind::Inner),
+        ("INNER JOIN", JoinKind::Inner),
+        ("LEFT JOIN", JoinKind::Left),
+        ("LEFT OUTER JOIN", JoinKind::Left),
+        ("RIGHT JOIN", JoinKind::Right),
+        ("RIGHT OUTER JOIN", JoinKind::Right),
+        ("FULL JOIN", JoinKind::Full),
+        ("full outer join", JoinKind::Full),
+    ];
+    for (keywords, kind) in kinds {
+        let sql = format!("SELECT * FROM a {keywords} b ON a.id = b.id");
+        let select = select(&sql);
+        let [join] = only_item(&select).joins.as_slice() else {
+            panic!("expected one join for `{sql}`, got {:?}", select.from);
+        };
+        assert_eq!(join.kind, kind, "for `{sql}`");
+        assert_eq!(render_table(&join.table), "b", "for `{sql}`");
+        let on = join.on.as_ref().expect("join has a condition");
+        assert_eq!(render(on), "(Eq a.id b.id)", "for `{sql}`");
+    }
+}
+
+/// Describes each join as its kind, its table and its rendered condition.
+fn describe_joins(select: &Select) -> Vec<(JoinKind, String, Option<String>)> {
+    let item = only_item(select);
+    let describe = |join: &sqlparse::ast::Join| {
+        let on = join.on.as_ref().map(render);
+        (join.kind, render_table(&join.table), on)
+    };
+    item.joins.iter().map(describe).collect()
+}
+
+#[test]
+fn cross_joins() {
+    let select = select("SELECT * FROM a CROSS JOIN b x LEFT JOIN c ON c.id = x.id cross join d");
+    assert_eq!(
+        describe_joins(&select),
+        [
+            (JoinKind::Cross, "b AS x".to_string(), None),
+            (
+                JoinKind::Left,
+                "c".to_string(),
+                Some("(Eq c.id x.id)".to_string())
+            ),
+            (JoinKind::Cross, "d".to_string(), None),
+        ]
+    );
+}
+
+#[test]
+fn comma_joins() {
+    let select = select("SELECT * FROM a, b AS x, c WHERE a.id = x.id");
+    let from: Vec<_> = select.from.iter().map(render_from_item).collect();
+    assert_eq!(from, ["a", "b AS x", "c"]);
+    assert_eq!(render(select.selection.as_ref().unwrap()), "(Eq a.id x.id)");
+
+    assert_errors(&[
+        (
+            "SELECT * FROM a,",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM a, WHERE a.id = 1",
+            "expected a table name, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "SELECT * FROM a,, b",
+            "expected a table name, found `,`",
+            ",",
+        ),
+        (
+            "SELECT * FROM a, b ON a.id = b.id",
+            "expected end of input, found `ON`",
+            "ON",
+        ),
+        (
+            "SELECT * FROM a JOIN b, c ON a.id = b.id",
+            "expected `ON`, found `,`",
+            ",",
+        ),
+    ]);
+}
+
+/// A join belongs to the comma-separated item it is written in: in
+/// `FROM a, b RIGHT JOIN c` the join applies to `b` alone.
+#[test]
+fn joins_bind_tighter_than_commas() {
+    let select = select(
+        "SELECT * FROM a, b x RIGHT JOIN c ON x.id = c.id CROSS JOIN d, \
+         (SELECT * FROM e) f LEFT JOIN g ON g.id = f.id \
+         WHERE a.id = x.id",
+    );
+    let from: Vec<_> = select.from.iter().map(render_from_item).collect();
+    assert_eq!(
+        from,
+        [
+            "a",
+            "b AS x Right c ON (Eq x.id c.id) Cross d",
+            "[e] AS f Left g ON (Eq g.id f.id)",
+        ]
+    );
+    assert_eq!(render(select.selection.as_ref().unwrap()), "(Eq a.id x.id)");
+}
+
+#[test]
+fn joins_are_kept_in_source_order() {
+    let select = select(
+        "SELECT * FROM a \
+         LEFT JOIN b AS x ON a.id = x.id \
+         FULL OUTER JOIN c y ON x.id = y.id AND y.n > 0 \
+         WHERE a.id > 1",
+    );
+    assert_eq!(
+        describe_joins(&select),
+        [
+            (
+                JoinKind::Left,
+                "b AS x".to_string(),
+                Some("(Eq a.id x.id)".to_string())
+            ),
+            (
+                JoinKind::Full,
+                "c AS y".to_string(),
+                Some("(And (Eq x.id y.id) (Gt y.n 0))".to_string())
+            ),
+        ]
+    );
+    assert_eq!(render(&select.selection.unwrap()), "(Gt a.id 1)");
+}
+
+/// Renders each `ORDER BY` item with its direction.
+fn describe_order_by(query: &Query) -> Vec<(String, SortOrder)> {
+    let describe = |item: &sqlparse::ast::OrderByItem| (render(&item.expr), item.order);
+    query.order_by.iter().map(describe).collect()
+}
+
+#[test]
+fn group_by_and_order_by() {
+    let select = select("SELECT dept, count(*) FROM emp GROUP BY dept, lower(emp.region)");
+    let group_by: Vec<_> = select.group_by.iter().map(render).collect();
+    assert_eq!(group_by, ["dept", "lower(emp.region)"]);
+
+    let ordered = query("SELECT * FROM t ORDER BY a, b DESC, c + 1 ASC");
+    assert_eq!(
+        describe_order_by(&ordered),
+        [
+            ("a".to_string(), SortOrder::Asc),
+            ("b".to_string(), SortOrder::Desc),
+            ("(Add c 1)".to_string(), SortOrder::Asc),
+        ]
+    );
+    assert!(ordered.select.group_by.is_empty());
+}
+
+#[test]
+fn having() {
+    let grouped = query(
+        "SELECT dept, count(*) FROM emp WHERE active = TRUE \
+         GROUP BY dept HAVING count(*) > 1 AND max(salary) IS NOT NULL ORDER BY dept",
+    );
+    let select = &grouped.select;
+    assert_eq!(
+        render(select.having.as_ref().unwrap()),
+        "(And (Gt count(*) 1) (IsNotNull max(salary)))"
+    );
+    assert_eq!(
+        render(select.selection.as_ref().unwrap()),
+        "(Eq active TRUE)"
+    );
+    assert_eq!(select.group_by.len(), 1);
+    // ORDER BY belongs to the query, after HAVING.
+    assert_eq!(grouped.order_by.len(), 1);
+
+    // HAVING does not need a GROUP BY: all the rows then form one group.
+    let ungrouped = query("SELECT count(*) FROM emp HAVING count(*) > 10 ORDER BY 1");
+    assert_eq!(
+        render(ungrouped.select.having.as_ref().unwrap()),
+        "(Gt count(*) 10)"
+    );
+    assert!(ungrouped.select.group_by.is_empty());
+    assert_eq!(ungrouped.order_by.len(), 1);
+
+    // Each query has its own.
+    let outer = self::select(
+        "SELECT * FROM t WHERE a IN (SELECT b FROM s GROUP BY b HAVING sum(c) > 0) \
+         GROUP BY a",
+    );
+    assert_eq!(outer.having, None);
+    let ExprKind::InSubquery { subquery, .. } = outer.selection.unwrap().kind else {
+        panic!("expected IN in the WHERE clause");
+    };
+    assert_eq!(
+        render(subquery.select.having.as_ref().unwrap()),
+        "(Gt sum(c) 0)"
+    );
+}
+
+#[test]
+fn having_errors() {
+    assert_errors(&[
+        (
+            "SELECT * FROM t HAVING",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM t GROUP BY a HAVING ORDER BY a",
+            "expected an expression, found `ORDER`",
+            "ORDER",
+        ),
+        // HAVING comes after GROUP BY and before ORDER BY, once.
+        (
+            "SELECT * FROM t HAVING a > 1 GROUP BY a",
+            "expected end of input, found `GROUP`",
+            "GROUP",
+        ),
+        (
+            "SELECT * FROM t ORDER BY a HAVING a > 1",
+            "expected end of input, found `HAVING`",
+            "HAVING",
+        ),
+        (
+            "SELECT * FROM t HAVING a > 1 WHERE b = 1",
+            "expected end of input, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "SELECT * FROM t HAVING a > 1 HAVING b > 1",
+            "expected end of input, found `HAVING`",
+            "HAVING",
+        ),
+        // It is a reserved word, so it is never taken for a name.
+        (
+            "SELECT * FROM having",
+            "expected a table name, found `having`",
+            "having",
+        ),
+        (
+            "SELECT a having FROM t",
+            "expected `FROM`, found `having`",
+            "having",
+        ),
+    ]);
+}
+
+#[test]
+fn bind_parameters() {
+    assert_shapes(&[
+        ("id = ?", "(Eq id ?)"),
+        (
+            "a = ?1 OR b = ?1 AND c = ?2",
+            "(Or (Eq a ?1) (And (Eq b ?1) (Eq c ?2)))",
+        ),
+        (
+            "age >= :min_age AND name LIKE :pattern",
+            "(And (GtEq age :min_age) (Like name :pattern))",
+        ),
+        ("a = @a AND b = $b", "(And (Eq a @a) (Eq b $b))"),
+        ("a IN (?, ?, ?)", "(In a (? ? ?))"),
+        ("a BETWEEN ? AND ?", "(Between a ? ?)"),
+        ("-? * ?2", "(Multiply (Negate ?) ?2)"),
+        ("f(?, :x) IS NULL", "(IsNull f(?, :x))"),
+        ("CAST(? AS INTEGER) = ?007", "(Eq (Cast ? Integer) ?7)"),
+        // A name is any run of letters, digits and underscores.
+        (
+            ":1x = ?32766 AND :_ = $A_1",
+            "(And (Eq :1x ?32766) (Eq :_ $A_1))",
+        ),
+    ]);
+
+    let (sql, comparison) = where_clause("id = :user_id");
+    let ExprKind::Binary {
+        right: parameter, ..
+    } = comparison.kind
+    else {
+        panic!("expected a comparison, got {comparison:?}");
+    };
+    assert_eq!(&sql[parameter.span.start..parameter.span.end], ":user_id");
+    let named = |prefix: char, name: &str| {
+        let name = name.to_string();
+        ExprKind::Parameter(Parameter::Named { prefix, name })
+    };
+    assert_eq!(parameter.kind, named(':', "user_id"));
+
+    // The prefix is part of which parameter it is.
+    assert_eq!(where_clause("@a").1.kind, named('@', "a"));
+    assert_eq!(where_clause("$a").1.kind, named('$', "a"));
+    assert_eq!(
+        where_clause("?").1.kind,
+        ExprKind::Parameter(Parameter::Positional)
+    );
+    assert_eq!(
+        where_clause("?12").1.kind,
+        ExprKind::Parameter(Parameter::Numbered(12))
+    );
+
+    // They are expressions like any other. As in SQLite, only the digits
+    // belong to a numbered parameter, so `?1abc` is `?1` with the alias `abc`.
+    let query = query("SELECT ?, ?1abc, :name AS n FROM t ORDER BY ?2 LIMIT ? OFFSET :skip");
+    assert_eq!(
+        render_projection(&query.select),
+        ["?", "?1 AS abc", ":name AS n"]
+    );
+    assert_eq!(
+        describe_order_by(&query),
+        [("?2".to_string(), SortOrder::Asc)]
+    );
+    let limit = Some(("?".to_string(), Some(":skip".to_string())));
+    assert_eq!(describe_limit(&query), limit);
+}
+
+#[test]
+fn bind_parameter_errors() {
+    let out_of_range = "parameter number must be between ?1 and ?32766";
+    assert_errors(&[
+        ("SELECT ?0 FROM t", out_of_range, "?0"),
+        ("SELECT ?32767 FROM t", out_of_range, "?32767"),
+        (
+            "SELECT ?99999999999999999999 FROM t",
+            out_of_range,
+            "?99999999999999999999",
+        ),
+        (
+            "SELECT : FROM t",
+            "expected a parameter name after `:`",
+            ":",
+        ),
+        (
+            "SELECT @ FROM t",
+            "expected a parameter name after `@`",
+            "@",
+        ),
+        (
+            "SELECT $ FROM t",
+            "expected a parameter name after `$`",
+            "$",
+        ),
+        (
+            "SELECT : a FROM t",
+            "expected a parameter name after `:`",
+            ":",
+        ),
+        ("SELECT :a:b FROM t", "expected `FROM`, found `:b`", ":b"),
+        ("SELECT ? 1 FROM t", "expected `FROM`, found `1`", "1"),
+        // A parameter stands for a value, not for a name.
+        ("SELECT * FROM ?", "expected a table name, found `?`", "?"),
+        (
+            "SELECT * FROM t AS :a",
+            "expected a table alias, found `:a`",
+            ":a",
+        ),
+        (
+            "SELECT a AS ?1 FROM t",
+            "expected a column alias, found `?1`",
+            "?1",
+        ),
+        (
+            "SELECT * FROM t WHERE a COLLATE ?",
+            "expected a collation name, found `?`",
+            "?",
+        ),
+    ]);
+}
+
+/// The operators of a compound query, in order.
+fn compound_ops(query: &Query) -> Vec<CompoundOp> {
+    query.compounds.iter().map(|compound| compound.op).collect()
+}
+
+#[test]
+fn union() {
+    let two = query("SELECT a FROM t UNION SELECT b FROM s");
+    assert_eq!(render_subquery(&two), "[t] Union [s]");
+    assert_eq!(compound_ops(&two), [CompoundOp::Union]);
+    assert_eq!(render_projection(&two.select), ["a"]);
+    assert_eq!(render_projection(&two.compounds[0].select), ["b"]);
+    assert!(two.order_by.is_empty());
+    assert_eq!(two.limit, None);
+
+    // ORDER BY and LIMIT belong to the whole query, not to the last SELECT.
+    let three = query(
+        "select a from t where a > 1 union all select b from s \
+         UNION SELECT c FROM r WHERE c IS NULL ORDER BY 1 DESC LIMIT 10 OFFSET 5;",
+    );
+    assert_eq!(
+        render_subquery(&three),
+        "[t (Gt a 1)] UnionAll [s] Union [r (IsNull c)]"
+    );
+    assert_eq!(
+        compound_ops(&three),
+        [CompoundOp::UnionAll, CompoundOp::Union]
+    );
+    assert_eq!(
+        describe_order_by(&three),
+        [("1".to_string(), SortOrder::Desc)]
+    );
+    let limit = Some(("10".to_string(), Some("5".to_string())));
+    assert_eq!(describe_limit(&three), limit);
+
+    // Each SELECT keeps its own clauses up to HAVING.
+    let clauses = query(
+        "SELECT DISTINCT a FROM t JOIN u ON u.id = t.id GROUP BY a HAVING count(*) > 1 \
+         UNION SELECT ALL b FROM s, r WHERE b = ? GROUP BY b",
+    );
+    let first = &clauses.select;
+    assert!(first.distinct);
+    assert_eq!(
+        render_from_item(only_item(first)),
+        "t Inner u ON (Eq u.id t.id)"
+    );
+    assert_eq!(first.group_by.len(), 1);
+    assert_eq!(render(first.having.as_ref().unwrap()), "(Gt count(*) 1)");
+    let second = &clauses.compounds[0].select;
+    assert!(!second.distinct);
+    assert_eq!(second.from.len(), 2);
+    assert_eq!(render(second.selection.as_ref().unwrap()), "(Eq b ?)");
+    assert_eq!(second.having, None);
+}
+
+#[test]
+fn union_in_subqueries() {
+    assert_shapes(&[
+        (
+            "a IN (SELECT x FROM s UNION SELECT y FROM r)",
+            "(In a [s] Union [r])",
+        ),
+        (
+            "EXISTS (SELECT * FROM s UNION ALL SELECT * FROM r WHERE z = 1)",
+            "(Exists [s] UnionAll [r (Eq z 1)])",
+        ),
+        (
+            "(SELECT a FROM s UNION SELECT b FROM r ORDER BY 1 LIMIT 1) > 0",
+            "(Gt (Subquery [s] Union [r]) 0)",
+        ),
+    ]);
+
+    let outer = query(
+        "SELECT * FROM (SELECT a FROM t UNION ALL SELECT a FROM s ORDER BY a LIMIT 3) x \
+         ORDER BY a DESC",
+    );
+    assert!(outer.compounds.is_empty());
+    assert_eq!(outer.order_by[0].order, SortOrder::Desc);
+    let item = only_item(&outer.select);
+    assert_eq!(render_from_item(item), "[t] UnionAll [s] AS x");
+    let TableRef::Subquery { subquery, .. } = &item.table else {
+        panic!("expected a subquery in FROM");
+    };
+    assert_eq!(subquery.order_by[0].order, SortOrder::Asc);
+    assert_eq!(describe_limit(subquery), Some(("3".to_string(), None)));
+}
+
+/// A chain of UNIONs is a flat list, so it can be any length.
+#[test]
+fn union_chains_are_not_limited_in_length() {
+    let members: Vec<_> = (0..10_000)
+        .map(|number| format!("SELECT {number} FROM t"))
+        .collect();
+    let query = query(&members.join(" UNION ALL "));
+    assert_eq!(query.compounds.len(), 9_999);
+    assert_eq!(render_projection(&query.select), ["0"]);
+    for number in [0, 4_999, 9_998] {
+        let compound = &query.compounds[number];
+        assert_eq!(compound.op, CompoundOp::UnionAll);
+        let projection = render_projection(&compound.select);
+        assert_eq!(projection, [(number + 1).to_string()]);
+    }
+}
+
+#[test]
+fn union_errors() {
+    assert_errors(&[
+        (
+            "SELECT a FROM t UNION",
+            "expected `SELECT`, found end of input",
+            "",
+        ),
+        (
+            "SELECT a FROM t UNION ALL",
+            "expected `SELECT`, found end of input",
+            "",
+        ),
+        (
+            "SELECT a FROM t UNION ALL ALL SELECT a FROM s",
+            "expected `SELECT`, found `ALL`",
+            "ALL",
+        ),
+        (
+            "SELECT a FROM t UNION DISTINCT SELECT a FROM s",
+            "expected `SELECT`, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "UNION SELECT a FROM t",
+            "expected `SELECT`, found `UNION`",
+            "UNION",
+        ),
+        // The SELECTs of a compound query cannot be parenthesised.
+        (
+            "SELECT a FROM t UNION (SELECT a FROM s)",
+            "expected `SELECT`, found `(`",
+            "(",
+        ),
+        (
+            "(SELECT a FROM t) UNION SELECT a FROM s",
+            "expected `SELECT`, found `(`",
+            "(",
+        ),
+        // ORDER BY and LIMIT come once, after the last SELECT.
+        (
+            "SELECT a FROM t ORDER BY a UNION SELECT a FROM s",
+            "expected end of input, found `UNION`",
+            "UNION",
+        ),
+        (
+            "SELECT a FROM t LIMIT 1 UNION SELECT a FROM s",
+            "expected end of input, found `UNION`",
+            "UNION",
+        ),
+        (
+            "SELECT a FROM t UNION SELECT a FROM s ORDER BY a ORDER BY b",
+            "expected end of input, found `ORDER`",
+            "ORDER",
+        ),
+        // The other compound operators are not supported. INTERSECT is not a
+        // reserved word, so it is read as a table alias.
+        (
+            "SELECT a FROM t INTERSECT SELECT a FROM s",
+            "expected end of input, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "SELECT * FROM union",
+            "expected a table name, found `union`",
+            "union",
+        ),
+    ]);
+}
+
+#[test]
+fn select_all() {
+    let select = select("SELECT ALL a, b FROM t");
+    assert!(!select.distinct);
+    assert_eq!(render_projection(&select), ["a", "b"]);
+
+    assert_errors(&[
+        (
+            "SELECT ALL DISTINCT a FROM t",
+            "expected an expression, found `DISTINCT`",
+            "DISTINCT",
+        ),
+        (
+            "SELECT DISTINCT ALL a FROM t",
+            "expected an expression, found `ALL`",
+            "ALL",
+        ),
+        (
+            "SELECT all FROM t",
+            "expected an expression, found `FROM`",
+            "FROM",
+        ),
+    ]);
+}
+
+#[test]
+fn all_clauses_together() {
+    let query = query(
+        "SELECT u.name AS customer, sum(o.total) total, r.* FROM users u \
+         LEFT JOIN orders o ON o.user_id = u.id \
+         CROSS JOIN (SELECT max(rate) AS rate FROM rates) r \
+         WHERE o.total > 100 AND u.id NOT IN (SELECT user_id FROM banned) \
+           AND u.country IN ('NZ', 'AU') \
+         GROUP BY u.name, r.rate \
+         HAVING sum(o.total) > 1000.5 \
+         ORDER BY sum(o.total) DESC, u.name \
+         LIMIT 20 OFFSET 40;",
+    );
+    assert!(query.compounds.is_empty());
+    let select = &query.select;
+    assert_eq!(
+        render_projection(select),
+        ["u.name AS customer", "sum(o.total) AS total", "r.*"]
+    );
+    assert_eq!(render_table(&only_item(select).table), "users AS u");
+    assert_eq!(
+        describe_joins(select),
+        [
+            (
+                JoinKind::Left,
+                "orders AS o".to_string(),
+                Some("(Eq o.user_id u.id)".to_string())
+            ),
+            (JoinKind::Cross, "[rates] AS r".to_string(), None),
+        ]
+    );
+    assert_eq!(
+        render(select.selection.as_ref().unwrap()),
+        "(And (Gt o.total 100) (NotIn u.id [banned]) (In u.country ('NZ' 'AU')))"
+    );
+    let group_by: Vec<_> = select.group_by.iter().map(render).collect();
+    assert_eq!(group_by, ["u.name", "r.rate"]);
+    assert_eq!(
+        render(select.having.as_ref().unwrap()),
+        "(Gt sum(o.total) 1000.5)"
+    );
+    assert_eq!(
+        describe_order_by(&query),
+        [
+            ("sum(o.total)".to_string(), SortOrder::Desc),
+            ("u.name".to_string(), SortOrder::Asc),
+        ]
+    );
+    let limit = Some(("20".to_string(), Some("40".to_string())));
+    assert_eq!(describe_limit(&query), limit);
+}
+
+#[test]
+fn correlated_exists_subquery() {
+    let (sql, exists) =
+        where_clause("EXISTS (SELECT * FROM orders o WHERE o.user_id = t.id) AND t.id > 0");
+    let exists = first_operand(exists);
+    assert_eq!(
+        &sql[exists.span.start..exists.span.end],
+        "EXISTS (SELECT * FROM orders o WHERE o.user_id = t.id)"
+    );
+    let ExprKind::Exists(subquery) = exists.kind else {
+        panic!("expected EXISTS, got {exists:?}");
+    };
+    let select = &subquery.select;
+    assert_eq!(select.projection, [SelectItem::Wildcard]);
+    assert_eq!(render_from_item(only_item(select)), "orders AS o");
+    assert_eq!(
+        render(select.selection.as_ref().unwrap()),
+        "(Eq o.user_id t.id)"
+    );
+}
+
+#[test]
+fn in_subquery() {
+    for (operator, expected_negated) in [("IN", false), ("NOT IN", true), ("not in", true)] {
+        let condition = format!("id {operator} (SELECT user_id FROM banned)");
+        let (sql, membership) = where_clause(&condition);
+        assert_eq!(&sql[membership.span.start..membership.span.end], condition);
+        let ExprKind::InSubquery {
+            expr,
+            subquery,
+            negated,
+        } = membership.kind
+        else {
+            panic!("expected IN, got {membership:?}");
+        };
+        assert_eq!(render(&expr), "id");
+        assert_eq!(negated, expected_negated, "for `{operator}`");
+        assert_eq!(render_projection(&subquery.select), ["user_id"]);
+    }
+}
+
+#[test]
+fn subqueries_have_their_own_clauses() {
+    let query = query(
+        "SELECT EXISTS (SELECT * FROM s) FROM t \
+         JOIN r ON r.id IN (SELECT id FROM q) \
+         WHERE a IN (SELECT b FROM s JOIN p ON p.id = s.id GROUP BY b ORDER BY b DESC) \
+         ORDER BY a",
+    );
+    assert_eq!(render_projection(&query.select), ["(Exists [s])"]);
+    assert_eq!(
+        render_from_item(only_item(&query.select)),
+        "t Inner r ON (In r.id [q])"
+    );
+    assert_eq!(query.order_by.len(), 1);
+    assert!(query.select.group_by.is_empty());
+
+    let ExprKind::InSubquery { subquery, .. } = query.select.selection.unwrap().kind else {
+        panic!("expected IN in the WHERE clause");
+    };
+    assert_eq!(only_item(&subquery.select).joins.len(), 1);
+    assert_eq!(subquery.select.group_by.len(), 1);
+    assert_eq!(subquery.order_by[0].order, SortOrder::Desc);
+}
+
+#[test]
+fn syntax_errors() {
+    assert_errors_at(&[
+        ("", "expected `SELECT`, found end of input", Span::new(0, 0)),
+        (
+            "UPDATE t",
+            "expected `SELECT`, found `UPDATE`",
+            Span::new(0, 6),
+        ),
+        (
+            "SELECT FROM t",
+            "expected an expression, found `FROM`",
+            Span::new(7, 11),
+        ),
+        (
+            "SELECT a, FROM t",
+            "expected an expression, found `FROM`",
+            Span::new(10, 14),
+        ),
+        (
+            "SELECT a",
+            "expected `FROM`, found end of input",
+            Span::new(8, 8),
+        ),
+        (
+            "SELECT * FROM",
+            "expected a table name, found end of input",
+            Span::new(13, 13),
+        ),
+        (
+            "SELECT * FROM 'users'",
+            "expected a table name, found `'users'`",
+            Span::new(14, 21),
+        ),
+        (
+            "SELECT a FROM t u garbage",
+            "expected end of input, found `garbage`",
+            Span::new(18, 25),
+        ),
+        (
+            "SELECT * FROM t; SELECT * FROM t",
+            "expected end of input, found `SELECT`",
+            Span::new(17, 23),
+        ),
+        (
+            "SELECT * FROM t WHERE",
+            "expected an expression, found end of input",
+            Span::new(21, 21),
+        ),
+        (
+            "SELECT * FROM t WHERE a +",
+            "expected an expression, found end of input",
+            Span::new(25, 25),
+        ),
+        (
+            "SELECT * FROM t WHERE (a + 1",
+            "expected `)`, found end of input",
+            Span::new(28, 28),
+        ),
+        (
+            "SELECT * FROM t WHERE a 1",
+            "expected end of input, found `1`",
+            Span::new(24, 25),
+        ),
+    ]);
+}
+
+#[test]
+fn table_and_column_reference_errors() {
+    assert_errors(&[
+        (
+            "SELECT * FROM users AS",
+            "expected a table alias, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM users AS WHERE a = 1",
+            "expected a table alias, found `WHERE`",
+            "WHERE",
+        ),
+        ("SELECT a.b.c FROM t", "expected `FROM`, found `.`", "."),
+        ("SELECT 1. FROM t", "expected `FROM`, found `.`", "."),
+        ("SELECT .5 FROM t", "expected an expression, found `.`", "."),
+        ("SELECT 1.5.2 FROM t", "expected `FROM`, found `.`", "."),
+    ]);
+}
+
+#[test]
+fn join_errors() {
+    assert_errors(&[
+        (
+            "SELECT * FROM a LEFT JOIN b",
+            "expected `ON`, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM a LEFT JOIN b WHERE a.id = 1",
+            "expected `ON`, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "SELECT * FROM a LEFT b ON a.id = 1",
+            "expected `JOIN`, found `b`",
+            "b",
+        ),
+        (
+            "SELECT * FROM a INNER OUTER JOIN b ON a.id = b.id",
+            "expected `JOIN`, found `OUTER`",
+            "OUTER",
+        ),
+        (
+            "SELECT * FROM a OUTER JOIN b ON a.id = b.id",
+            "expected end of input, found `OUTER`",
+            "OUTER",
+        ),
+        (
+            "SELECT * FROM a JOIN ON a.id = 1",
+            "expected a table name, found `ON`",
+            "ON",
+        ),
+        (
+            "SELECT * FROM a JOIN b ON",
+            "expected an expression, found end of input",
+            "",
+        ),
+        // A cross join takes no condition and no OUTER.
+        (
+            "SELECT * FROM a CROSS JOIN b ON a.id = b.id",
+            "expected end of input, found `ON`",
+            "ON",
+        ),
+        (
+            "SELECT * FROM a CROSS OUTER JOIN b",
+            "expected `JOIN`, found `OUTER`",
+            "OUTER",
+        ),
+        ("SELECT * FROM a CROSS b", "expected `JOIN`, found `b`", "b"),
+        (
+            "SELECT * FROM a CROSS JOIN",
+            "expected a table name, found end of input",
+            "",
+        ),
+    ]);
+}
+
+#[test]
+fn clause_errors() {
+    assert_errors(&[
+        ("SELECT * FROM t ORDER a", "expected `BY`, found `a`", "a"),
+        (
+            "SELECT * FROM t GROUP BY",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM t ORDER BY a,",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM t ORDER BY a DESC ASC",
+            "expected end of input, found `ASC`",
+            "ASC",
+        ),
+        // Clauses must come in the order JOIN, WHERE, GROUP BY, HAVING,
+        // ORDER BY, LIMIT.
+        (
+            "SELECT * FROM t ORDER BY a GROUP BY a",
+            "expected end of input, found `GROUP`",
+            "GROUP",
+        ),
+        (
+            "SELECT * FROM t GROUP BY a WHERE a = 1",
+            "expected end of input, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "SELECT * FROM t WHERE a = 1 JOIN s ON s.a = t.a",
+            "expected end of input, found `JOIN`",
+            "JOIN",
+        ),
+    ]);
+}
+
+#[test]
+fn subquery_errors() {
+    assert_condition_errors(&[
+        (
+            "EXISTS (SELECT * FROM s",
+            "expected `)`, found end of input",
+            "",
+        ),
+        ("EXISTS (SELECT * FROM s;)", "expected `)`, found `;`", ";"),
+        ("EXISTS s", "expected `(`, found `s`", "s"),
+        ("EXISTS ()", "expected `SELECT`, found `)`", ")"),
+        ("EXISTS (1)", "expected `SELECT`, found `1`", "1"),
+        (
+            "EXISTS ((SELECT * FROM s))",
+            "expected `SELECT`, found `(`",
+            "(",
+        ),
+        (
+            "a IN SELECT b FROM s",
+            "expected `(`, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "a IN (SELECT b FROM s, 2)",
+            "expected a table name, found `2`",
+            "2",
+        ),
+        (
+            "a = (SELECT b FROM s",
+            "expected `)`, found end of input",
+            "",
+        ),
+        (
+            "a = (SELECT b FROM s) x",
+            "expected end of input, found `x`",
+            "x",
+        ),
+        (
+            "a = SELECT b FROM s",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+    ]);
+}
+
+#[test]
+fn lexical_errors() {
+    assert_errors_at(&[
+        (
+            "SELECT * FROM t WHERE a = 'abc",
+            "unterminated string literal",
+            Span::new(26, 30),
+        ),
+        (
+            "SELECT 99999999999999999999 FROM t",
+            "integer literal `99999999999999999999` is out of range",
+            Span::new(7, 27),
+        ),
+        (
+            "SELECT 12abc FROM t",
+            "integer literal `12abc` is not a valid number",
+            Span::new(7, 12),
+        ),
+        (
+            "SELECT é FROM t",
+            "unexpected character `é`",
+            Span::new(7, 9),
+        ),
+        (
+            "SELECT a ! b FROM t",
+            "unexpected character `!`",
+            Span::new(9, 10),
+        ),
+    ]);
+}
+
+const TOO_DEEP: &str = "expression is nested too deeply";
+
+/// The parser's limit on the height of an expression tree. A chain of binary
+/// operators one shorter than this is the longest that parses.
+const MAX_HEIGHT: usize = 128;
+const SUBQUERIES_TOO_DEEP: &str = "subqueries are nested too deeply";
+
+/// `inner` wrapped in `depth` layers of `open` ... `close`.
+fn wrapped(open: &str, close: &str, depth: usize, inner: &str) -> String {
+    format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
+}
+
+fn parenthesised(depth: usize, condition: &str) -> String {
+    wrapped("(", ")", depth, condition)
+}
+
+/// `1 + 1 + ...` with the given number of operators.
+fn chain(operators: usize) -> String {
+    format!("1{}", " + 1".repeat(operators))
+}
+
+/// `condition` wrapped in the given number of nested `EXISTS` subqueries,
+/// each of which holds the next in a join condition.
+fn nested_exists(levels: usize, condition: &str) -> String {
+    wrapped("EXISTS (SELECT * FROM a JOIN b ON ", ")", levels, condition)
+}
+
+/// `innermost` wrapped in the given number of subqueries in `FROM`.
+fn nested_in_from(levels: usize, innermost: &str) -> String {
+    let open = "SELECT * FROM (".repeat(levels);
+    format!("{open}{innermost}{}", ") x".repeat(levels))
+}
+
+fn in_where(condition: &str) -> String {
+    format!("SELECT * FROM t WHERE {condition}")
+}
+
+/// Checks that `sql(limit)` parses, that `sql(limit + 1)` fails with
+/// `message`, and that far past the limit fails the same way instead of
+/// overflowing the stack.
+fn assert_limit(limit: usize, message: &str, sql: impl Fn(usize) -> String) {
+    let at_limit = sql(limit);
+    if let Err(error) = parse(&at_limit) {
+        panic!("{limit} levels should parse, got: {error}\n{at_limit}");
+    }
+    let over_limit = sql(limit + 1);
+    assert_eq!(error(&over_limit).message, message, "for {over_limit}");
+    assert_eq!(error(&sql(20_000)).message, message);
+}
+
+#[test]
+fn expression_depth_is_limited() {
+    assert_limit(63, TOO_DEEP, |depth| in_where(&parenthesised(depth, "1")));
+    assert_limit(63, TOO_DEEP, |depth| {
+        in_where(&format!("{}1", "NOT ".repeat(depth)))
+    });
+    assert_limit(63, TOO_DEEP, |depth| {
+        format!("SELECT {}1 FROM t", "- ".repeat(depth))
+    });
+
+    // The limit counts levels of parser recursion, not parentheses. A
+    // parenthesised right operand takes two: the operand, then its inside.
+    assert_limit(31, TOO_DEEP, |depth| {
+        in_where(&wrapped("1 + (", ")", depth, "1"))
+    });
+    assert_limit(63, TOO_DEEP, |depth| {
+        in_where(&wrapped("CAST(", " AS TEXT)", depth, "1"))
+    });
+    // A BETWEEN nested in the low bound of a BETWEEN takes one level.
+    assert_limit(63, TOO_DEEP, |depth| {
+        in_where(&wrapped("1 BETWEEN ", " AND 1", depth, "1"))
+    });
+    // So does a function call or an IN list: the list, then each element.
+    assert_limit(31, TOO_DEEP, |depth| {
+        in_where(&wrapped("f(", ")", depth, "1"))
+    });
+    assert_limit(31, TOO_DEEP, |depth| {
+        in_where(&wrapped("1 IN (2, ", ")", depth, "1"))
+    });
+}
+
+#[test]
+fn subquery_depth_is_limited() {
+    let kinds: [&dyn Fn(usize) -> String; 6] = [
+        &|levels| in_where(&nested_exists(levels, "1")),
+        &|levels| in_where(&wrapped("1 IN (SELECT a FROM s WHERE ", ")", levels, "1")),
+        &|levels| in_where(&wrapped("(SELECT ", " FROM s)", levels, "1")),
+        &|levels| nested_in_from(levels, "SELECT * FROM t"),
+        &|levels| wrapped("SELECT * FROM t, (", ") x", levels, "SELECT * FROM t"),
+        &|levels| {
+            let joined = nested_in_from(levels - 1, "SELECT * FROM t");
+            format!("SELECT * FROM t JOIN ({joined}) x ON 1 = 1")
+        },
+    ];
+    for sql in kinds {
+        assert_limit(16, SUBQUERIES_TOO_DEEP, sql);
+    }
+
+    let sql = in_where(&nested_exists(17, "1"));
+    let too_deep = error(&sql);
+    assert_eq!(&sql[too_deep.span.start..too_deep.span.end], "(");
+
+    // A subquery reached through more nesting runs out of expression depth
+    // first. Here each level is an IN list, an element, a subquery (which
+    // takes two) and a select item: five levels of expression depth.
+    assert_limit(12, TOO_DEEP, |levels| {
+        in_where(&wrapped("1 IN ((SELECT ", " FROM s))", levels, "1"))
+    });
+
+    // A subquery in FROM does not pass through an expression, but it still
+    // takes two levels of expression depth, like any subquery.
+    assert_limit(31, TOO_DEEP, |depth| {
+        let innermost = format!("SELECT {}1 FROM t", "NOT ".repeat(depth));
+        nested_in_from(16, &innermost)
+    });
+}
+
+#[test]
+fn long_operator_chains_are_an_error_not_a_stack_overflow() {
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
+        in_where(&chain(operators))
+    });
+
+    let sql = in_where(&chain(MAX_HEIGHT));
+    let too_tall = error(&sql);
+    assert_eq!(&sql[too_tall.span.start..too_tall.span.end], "+");
+    assert_eq!(too_tall.span.end, sql.len() - " 1".len());
+
+    // Height is counted across nesting, not per parenthesised group.
+    let nested = format!("({}) * ({})", chain(100), chain(100));
+    assert!(shape(&nested).starts_with("(Multiply (Add "));
+    let nested = format!("({}) + {}", chain(100), chain(100));
+    assert_eq!(error(&in_where(&nested)).message, TOO_DEEP);
+
+    // A chain of IN operators grows like any other chain.
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " IN (SELECT a FROM s)".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " IN (2, 3)".repeat(count)))
+    });
+    // A doubly parenthesised subquery is as tall as a singly parenthesised
+    // one, in a chain and around a tall expression.
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " IN ((SELECT a FROM s))".repeat(count)))
+    });
+    for (open, close) in [("(", ")"), ("((", "))")] {
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            let tall = chain(operators);
+            in_where(&format!("1 IN {open}SELECT {tall} FROM s{close}"))
+        });
+    }
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " ISNULL".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " NOTNULL".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " IS NOT NULL".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " IS TRUE".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " LIKE 1".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " NOT REGEXP 1".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("1{}", " BETWEEN 1 AND 1".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("a{}", " COLLATE nocase".repeat(count)))
+    });
+}
+
+#[test]
+fn lists_are_as_tall_as_their_tallest_element() {
+    // Elements side by side do not add up.
+    let side_by_side = format!("f({0}, {0}, {0})", chain(100));
+    assert!(parse(&in_where(&side_by_side)).is_ok());
+    let side_by_side = format!("1 IN ({0}, {0}, {0})", chain(100));
+    assert!(parse(&in_where(&side_by_side)).is_ok());
+
+    // The call or the IN is one taller than its tallest element.
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("f(1, {}, 2)", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("1 IN (1, {}, 2)", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("{} IN (1, 2)", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("CAST({} AS TEXT)", chain(operators)))
+    });
+    // So is each of the three-part operators.
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("a LIKE b ESCAPE {}", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("a BETWEEN {} AND 1", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("a BETWEEN 1 AND {}", chain(operators)))
+    });
+}
+
+#[test]
+fn height_is_counted_through_subqueries() {
+    // A chain inside a subquery and a chain outside it add up.
+    assert_limit(MAX_HEIGHT - 102, TOO_DEEP, |outside| {
+        let subquery = format!("EXISTS (SELECT * FROM s WHERE {})", chain(100));
+        in_where(&format!("{subquery}{}", " + 1".repeat(outside)))
+    });
+
+    // Every clause of a subquery counts, whichever kind of subquery it is.
+    let clauses: [&dyn Fn(usize) -> String; 11] = [
+        &|operators| format!("SELECT {} AS x FROM s", chain(operators)),
+        &|operators| format!("SELECT * FROM s JOIN r ON {}", chain(operators)),
+        &|operators| format!("SELECT * FROM s WHERE {}", chain(operators)),
+        &|operators| format!("SELECT * FROM s GROUP BY {}", chain(operators)),
+        &|operators| format!("SELECT * FROM s GROUP BY a HAVING {}", chain(operators)),
+        &|operators| format!("SELECT * FROM s ORDER BY a, {} DESC", chain(operators)),
+        &|operators| format!("SELECT * FROM s LIMIT {}", chain(operators)),
+        &|operators| format!("SELECT * FROM s LIMIT 1 OFFSET {}", chain(operators)),
+        &|operators| format!("SELECT {} FROM s UNION SELECT 1 FROM r", chain(operators)),
+        &|operators| {
+            format!(
+                "SELECT 1 FROM r UNION ALL SELECT {} FROM s",
+                chain(operators)
+            )
+        },
+        &|operators| format!("SELECT * FROM (SELECT {} FROM r) s", chain(operators - 1)),
+    ];
+    for subquery in clauses {
+        assert!(parse(&subquery(MAX_HEIGHT - 1)).is_ok());
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            in_where(&format!("EXISTS ({})", subquery(operators)))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            in_where(&format!("1 IN ({})", subquery(operators)))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            in_where(&format!("({})", subquery(operators)))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            format!("SELECT * FROM ({}) x", subquery(operators))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            format!("SELECT * FROM t CROSS JOIN ({}) x", subquery(operators))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            format!("SELECT * FROM t, ({}) x", subquery(operators))
+        });
+    }
+}
+
+/// The deepest inputs the limits allow must be safe to parse and to walk on
+/// the stack size the limits were measured against. Each case runs on its own
+/// 1 MiB thread; an overflow aborts the test process.
+#[test]
+fn deepest_inputs_fit_on_a_1_mib_stack() {
+    let nots = |count: usize| format!("{}1", "NOT ".repeat(count));
+    let calls = |depth: usize, innermost: &str| wrapped("f(a, ", ")", depth, innermost);
+    let cases = [
+        // Expression depth alone, by each construct that nests.
+        in_where(&parenthesised(62, &chain(MAX_HEIGHT - 1))),
+        in_where(&nots(63)),
+        in_where(&wrapped("CAST(", " AS REAL)", 62, &chain(MAX_HEIGHT - 63))),
+        in_where(&calls(31, &chain(MAX_HEIGHT - 32))),
+        in_where(&wrapped("1 IN (2, ", ")", 31, "1")),
+        in_where(&wrapped("1 BETWEEN ", " AND 1", 63, "1")),
+        in_where(&wrapped("a LIKE (", ") ESCAPE c", 31, "b")),
+        in_where(&wrapped("a LIKE b ESCAPE (", ")", 31, "c")),
+        in_where(&wrapped("a BETWEEN 1 AND (", ")", 31, "2")),
+        in_where(&format!("a IS NOT {}", parenthesised(62, "NULL"))),
+        // Height alone.
+        in_where(&chain(MAX_HEIGHT - 1)),
+        in_where(&format!("1{}", " IS NULL".repeat(MAX_HEIGHT - 1))),
+        // A long AND chain is one wide level.
+        in_where(&format!("a{}", " AND a".repeat(100_000))),
+        // Lists nested as deeply as the expression depth allows, alternating
+        // AND and OR so that they cannot merge.
+        in_where(&format!(
+            "{}a{}",
+            "((".repeat(31),
+            " AND b) OR c)".repeat(31)
+        )),
+        in_where(&wrapped("a AND (b OR (", "))", 15, "c AND d")),
+        // Two lists to each parenthesis, as deep as the parentheses can go.
+        in_where(&format!(
+            "{}a{} AND c OR d",
+            "(".repeat(62),
+            " AND c OR d)".repeat(62)
+        )),
+        in_where(&format!("1{}", " NOTNULL".repeat(MAX_HEIGHT - 1))),
+        in_where(&wrapped("1 IN ((SELECT ", " FROM s))", 12, "1")),
+        in_where(&format!("1{}", " IS NOT FALSE".repeat(MAX_HEIGHT - 1))),
+        // Every limit at once: subquery depth, then expression depth, then
+        // a chain up to the height limit.
+        in_where(&nested_exists(
+            16,
+            &parenthesised(14, &chain(MAX_HEIGHT - 17)),
+        )),
+        in_where(&nested_exists(16, &nots(15))),
+        // The same through list clauses, which cost the parser the most
+        // stack per subquery.
+        in_where(&wrapped(
+            "EXISTS (SELECT * FROM s ORDER BY a, ",
+            " DESC)",
+            16,
+            &nots(15),
+        )),
+        in_where(&wrapped("1 IN (SELECT a, ", " FROM s)", 16, &nots(15))),
+        // The same with each subquery as the second SELECT of a UNION.
+        in_where(&wrapped(
+            "1 IN (SELECT 1 FROM r UNION ALL SELECT a, ",
+            " FROM s)",
+            16,
+            &nots(15),
+        )),
+        // A long UNION chain is one wide level.
+        format!("SELECT 1 FROM t{}", " UNION SELECT ? FROM t".repeat(10_000)),
+        in_where(&wrapped(
+            "(SELECT a FROM s LIMIT 1 OFFSET ",
+            ")",
+            16,
+            &nots(15),
+        )),
+        in_where(&wrapped(
+            "EXISTS (SELECT * FROM s GROUP BY a HAVING ",
+            ")",
+            16,
+            &nots(15),
+        )),
+        in_where(&wrapped("(SELECT a, ", " FROM s)", 16, &calls(7, "1"))),
+        // Subqueries in FROM take two levels of expression depth each, the
+        // fewest of any subquery, which leaves the most for the innermost
+        // query.
+        nested_in_from(16, &format!("SELECT {} FROM t", nots(31))),
+        nested_in_from(
+            16,
+            &format!("SELECT {} FROM t", wrapped("CAST(", " AS TEXT)", 31, "1.5")),
+        ),
+        nested_in_from(16, &format!("SELECT {} FROM t", calls(15, "1"))),
+        nested_in_from(
+            16,
+            &format!("SELECT {} FROM t", wrapped("1 BETWEEN ", " AND 1", 31, "1")),
+        ),
+        // The same with each subquery after a comma and a join.
+        wrapped(
+            "SELECT * FROM t, r CROSS JOIN (",
+            ") x",
+            16,
+            &format!("SELECT {} FROM t", nots(31)),
+        ),
+        nested_in_from(
+            8,
+            &format!(
+                "SELECT {} FROM t",
+                wrapped("(SELECT a, ", " FROM s)", 8, &calls(11, "1"))
+            ),
+        ),
+    ];
+    // Each case gets its own 1 MiB thread. They run side by side because
+    // pretty-printing a tall tree is slow in a debug build.
+    let spawn = |sql: String| {
+        let walk = move || {
+            let statement = match parse(&sql) {
+                Ok(statement) => statement,
+                Err(error) => panic!("should be within the limits: {error}\n{sql}"),
+            };
+            let copy = statement.clone();
+            assert_eq!(copy, statement);
+            assert!(!format!("{statement:?}").is_empty());
+            assert!(!format!("{statement:#?}").is_empty());
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(walk);
+        thread.unwrap()
+    };
+    let threads: Vec<_> = cases.into_iter().map(spawn).collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn error_display_includes_the_position() {
+    assert_eq!(
+        error("SELECT a FROM t u garbage").to_string(),
+        "expected end of input, found `garbage` at byte 18"
+    );
+}

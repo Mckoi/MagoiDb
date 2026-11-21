@@ -1,0 +1,335 @@
+//! The syntax tree produced by [`parse`](crate::parse).
+//!
+//! These types are the crate's public contract with the query planner.
+
+use crate::Span;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Statement {
+    Query(Query),
+}
+
+/// `select (UNION [ALL] select)* [ORDER BY order_by] [LIMIT limit]`
+///
+/// The statement itself and every subquery is a `Query`. `ORDER BY` and
+/// `LIMIT` belong to the whole query, not to its last `SELECT`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Query {
+    /// The first, and usually only, `SELECT`.
+    pub select: Select,
+    /// The `SELECT`s joined on with `UNION` or `UNION ALL`, in source order.
+    /// They apply from left to right. A chain of any length is one flat
+    /// list.
+    pub compounds: Vec<CompoundSelect>,
+    /// Empty when there is no `ORDER BY` clause.
+    pub order_by: Vec<OrderByItem>,
+    pub limit: Option<Limit>,
+}
+
+/// `op select`: one further `SELECT` of a compound query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompoundSelect {
+    pub op: CompoundOp,
+    pub select: Select,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOp {
+    /// `UNION`: duplicate rows are removed.
+    Union,
+    /// `UNION ALL`: duplicate rows are kept.
+    UnionAll,
+}
+
+/// `SELECT [DISTINCT | ALL] projection FROM from [WHERE selection]
+/// [GROUP BY group_by] [HAVING having]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Select {
+    /// Whether `SELECT DISTINCT` was written. `SELECT ALL` is the default
+    /// spelled out, and leaves this unset.
+    pub distinct: bool,
+    pub projection: Vec<SelectItem>,
+    /// The comma-separated items of the `FROM` clause, at least one. Their
+    /// rows are combined as a cross product.
+    pub from: Vec<FromItem>,
+    pub selection: Option<Expr>,
+    /// Empty when there is no `GROUP BY` clause.
+    pub group_by: Vec<Expr>,
+    /// The `HAVING` condition. It may be present without a `GROUP BY`, in
+    /// which case all the rows form one group.
+    pub having: Option<Expr>,
+}
+
+/// `LIMIT count [OFFSET offset]`. An offset cannot be written without a
+/// limit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limit {
+    pub count: Expr,
+    pub offset: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectItem {
+    /// `*`
+    Wildcard,
+    /// `table.*`, where `table` is a table name or alias.
+    QualifiedWildcard(Ident),
+    /// `expr [[AS] alias]`
+    Expr { expr: Expr, alias: Option<Ident> },
+}
+
+/// `table join*`: one comma-separated item of a `FROM` clause.
+///
+/// Joins belong to the item they are written in. In `FROM a, b JOIN c ON ...`
+/// the join applies to `b` alone, not to the product of `a` and `b`, which is
+/// why this is not a flat list of cross joins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FromItem {
+    pub table: TableRef,
+    /// In source order; each joins onto everything to its left in this item.
+    pub joins: Vec<Join>,
+}
+
+/// A source of rows in `FROM` or `JOIN`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableRef {
+    /// `name [[AS] alias]`
+    Table { name: Ident, alias: Option<Ident> },
+    /// `(subquery) [AS] alias`. The alias is required.
+    Subquery { subquery: Box<Query>, alias: Ident },
+}
+
+/// `kind JOIN table [ON on]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Join {
+    pub kind: JoinKind,
+    pub table: TableRef,
+    /// `None` for a `CROSS` join, which takes no condition, and `Some` for
+    /// every other kind.
+    pub on: Option<Expr>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    /// `JOIN` or `INNER JOIN`
+    Inner,
+    /// `LEFT [OUTER] JOIN`
+    Left,
+    /// `RIGHT [OUTER] JOIN`
+    Right,
+    /// `FULL [OUTER] JOIN`
+    Full,
+    /// `CROSS JOIN`
+    Cross,
+}
+
+/// `expr [ASC | DESC]`
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderByItem {
+    pub expr: Expr,
+    /// `Asc` when the direction is not written.
+    pub order: SortOrder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Asc,
+    Desc,
+}
+
+/// A name, spelled as it was written in the source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+/// An expression and the source range it was parsed from.
+///
+/// Parentheses leave no node of their own; they only widen the span of the
+/// expression they enclose.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    /// `NULL`
+    Null,
+    /// `TRUE` or `FALSE`
+    Boolean(bool),
+    /// An integer literal. It is never negative, with one exception:
+    /// `-9223372036854775808` is `i64::MIN`, because its digits alone do not
+    /// fit. Any other negative number is [`UnaryOp::Negate`] applied to a
+    /// literal.
+    Integer(i64),
+    /// A literal with a decimal point, such as `1.5`. Its type is `REAL`, so
+    /// it is held as the nearest `f64`, which is always finite.
+    Decimal(f64),
+    String(String),
+    /// A bind parameter: `?`, `?1`, `:name`, `@name` or `$name`.
+    Parameter(Parameter),
+    /// `name` or `table.name`, where `table` is a table name or alias.
+    Column {
+        table: Option<Ident>,
+        name: Ident,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        left: Box<Expr>,
+        op: BinaryOp,
+        right: Box<Expr>,
+    },
+    /// `a AND b AND ...` or `a OR b OR ...`: two or more operands joined by
+    /// one logical operator, in source order.
+    ///
+    /// A chain is one flat list however long it is, so that it does not make
+    /// the tree deeper. Parenthesised groups of the same operator are merged
+    /// into the list, which is safe because `AND` and `OR` are associative:
+    /// `(a AND b) AND c` and `a AND (b AND c)` both give the operands
+    /// `[a, b, c]`. So an operand is never itself a list of the same operator.
+    Logical {
+        op: LogicalOp,
+        operands: Vec<Expr>,
+    },
+    /// `name(args)`. The name is kept as written; it is not checked against
+    /// any list of known functions.
+    Function {
+        name: Ident,
+        /// Whether the arguments began with `DISTINCT`, as in
+        /// `COUNT(DISTINCT x)`. Never set with [`FunctionArgs::Wildcard`] or
+        /// an empty list.
+        distinct: bool,
+        args: FunctionArgs,
+    },
+    /// `CAST(expr AS data_type)`
+    Cast {
+        expr: Box<Expr>,
+        data_type: DataType,
+    },
+    /// `(subquery)` used as a value.
+    Subquery(Box<Query>),
+    /// `EXISTS (subquery)`. `NOT EXISTS` is this wrapped in [`UnaryOp::Not`].
+    Exists(Box<Query>),
+    /// `expr [NOT] IN (list)`. The list may be empty: `a IN ()`. It is never
+    /// just one [`ExprKind::Subquery`]; that is an [`ExprKind::InSubquery`].
+    InList {
+        expr: Box<Expr>,
+        list: Vec<Expr>,
+        negated: bool,
+    },
+    /// `expr [NOT] IN (subquery)`. As in SQLite, extra parentheses around the
+    /// subquery change nothing: `a IN ((SELECT ...))` is this too.
+    InSubquery {
+        expr: Box<Expr>,
+        subquery: Box<Query>,
+        negated: bool,
+    },
+    /// `expr [NOT] LIKE pattern [ESCAPE escape]`
+    Like {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        escape: Option<Box<Expr>>,
+        negated: bool,
+    },
+    /// `expr [NOT] REGEXP pattern`
+    Regexp {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+    },
+    /// `expr [NOT] BETWEEN low AND high`
+    Between {
+        expr: Box<Expr>,
+        low: Box<Expr>,
+        high: Box<Expr>,
+        negated: bool,
+    },
+    /// `expr COLLATE collation`. The collation name is kept as written.
+    Collate {
+        expr: Box<Expr>,
+        collation: Ident,
+    },
+    /// `expr IS [NOT] NULL`, or SQLite's postfix spellings `expr ISNULL` and
+    /// `expr NOTNULL`.
+    IsNull {
+        expr: Box<Expr>,
+        negated: bool,
+    },
+    /// `expr IS [NOT] TRUE` or `expr IS [NOT] FALSE`, with `value` saying
+    /// which was written.
+    ///
+    /// Unlike `expr = TRUE`, this test is never null, so `value` and
+    /// `negated` cannot be folded together: when `expr` is null,
+    /// `expr IS NOT TRUE` holds and `expr IS FALSE` does not.
+    IsBoolean {
+        expr: Box<Expr>,
+        value: bool,
+        negated: bool,
+    },
+}
+
+/// A bind parameter: a placeholder whose value is supplied when the query
+/// runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parameter {
+    /// `?`. The parser does not number these. In SQLite each one takes the
+    /// number after the largest assigned so far.
+    Positional,
+    /// `?NNN`, from 1 to 32766.
+    Numbered(u32),
+    /// `:name`, `@name` or `$name`. `prefix` is the character that was
+    /// written, which is part of the parameter's identity: `:a` and `@a` are
+    /// different parameters.
+    Named { prefix: char, name: String },
+}
+
+/// A type that `CAST` can convert to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataType {
+    Integer,
+    Real,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FunctionArgs {
+    /// `*`, as in `COUNT(*)`.
+    Wildcard,
+    /// Zero or more expressions.
+    List(Vec<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Negate,
+}
+
+/// The operator of an [`ExprKind::Logical`] list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalOp {
+    And,
+    Or,
+}
+
+/// The operator of an [`ExprKind::Binary`] node. `AND` and `OR` are not
+/// here; see [`ExprKind::Logical`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+}

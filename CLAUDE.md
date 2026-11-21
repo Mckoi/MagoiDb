@@ -20,7 +20,8 @@ Nothing is deployed, so compatibility between versions is not kept (the user, 19
 
 ## Tech stack
 
-- One package, `db`, with no dependencies: a library and a binary, `load` (the load tool)
+- A Cargo workspace whose root package is `db`: a library and a binary, `load` (the load tool). Its other member is `sqlparse` (`sqlparse/`), the SQL parser, which `db` does not use yet.
+- Dependencies are local: workspace members, each with no dependencies of its own. Nothing comes from crates.io.
 - The data structures belong in the library and are exercised mainly through tests (`cargo test`); `cargo run --release` runs the load tool
 
 ## Test layout
@@ -32,6 +33,8 @@ Nothing is deployed, so compatibility between versions is not kept (the user, 19
 - Moving a test into a topic file changes its path (for example, `block_server::tests::writes::writes_read_back`), so filter by test name or module name, not by the full old path.
 
 ## Commands
+
+The root `Cargo.toml` lists both members as `default-members`, so `cargo test` and `cargo clippy` run both crates. Add `-p db` or `-p sqlparse` for one.
 
 ```bash
 cargo run --release -- all          # the load tool: every scenario on a real cluster (--help lists them)
@@ -52,6 +55,7 @@ Each area below the index has a description in a file of its own under `.claude/
 - `.claude/rules/tables.md`: The table model (`src/model/tables.rs`, `docs/table-model-plan.md`)
 - `.claude/rules/collections.md`: Collections (`src/collections.rs`, `docs/collections-plan.md`)
 - `.claude/rules/load-tool.md`: Load tool (`src/bin/load/`)
+- `.claude/rules/sqlparse.md`: SQL parser, a crate of its own (`sqlparse/`, `docs/sqlparse.md`). It names nothing in `db`; the query planner that would consume its AST is not built.
 
 Three rules from those files hold everywhere: the B-tree never calls `free` (every flushed root stays readable); services never block, never read a clock and keep multi-message work as state, timed out in `tick`; and a module names only modules below it (application → `model` → `collections` → `magoi` → `partition` → `btree`), so nothing below a model checks a key or runs a transaction again.
 

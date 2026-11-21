@@ -1,3 +1,7 @@
+[workspace]
+members = ["sqlparse"]
+default-members = [".", "sqlparse"]
+
 [package]
 name = "db"
 version = "0.1.0"
