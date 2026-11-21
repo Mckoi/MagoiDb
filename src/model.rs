@@ -11,13 +11,15 @@
 //!
 //! Beside that interface it has the record-level merge of a list of [`Change`]s
 //! ([`Merge::check`] and [`Merge::apply`]) and its write set's encoding, and [`Stop`],
-//! which turns what model code returns into a merge function's answer. The one model
-//! in the library is [`named`].
+//! which turns what model code returns into a merge function's answer. The models in
+//! the library are [`named`], the reference model, and [`tables`], tables of typed rows
+//! with indexes, merged row by row (`docs/table-model-plan.md`).
 
 mod log;
 mod merge;
 pub mod named;
 mod retry;
+pub mod tables;
 mod write_set;
 
 #[cfg(test)]
@@ -62,9 +64,11 @@ pub fn register<M: Model + 'static>(registry: &mut Registry<impl BlockStore + 's
     registry.register(M::KIND, M::merge_function);
 }
 
-/// A registry with every model of this crate: [`named`].
+/// A registry with every model of this crate: [`named`], and [`tables`] with the
+/// library's collations.
 pub fn registry<S: BlockStore + 'static>() -> Registry<S> {
     let mut registry = Registry::new();
     register::<named::Named>(&mut registry);
+    register::<tables::Tables>(&mut registry);
     registry
 }

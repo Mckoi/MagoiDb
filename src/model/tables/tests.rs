@@ -1,0 +1,17 @@
+//! Tests of the table model, on a simulated cluster with the caps of the client API's
+//! tests, so that a rows record of more than a few rows spans several leaves and
+//! levels.
+
+mod catalog;
+mod codec;
+mod faults;
+mod indexes;
+mod keys;
+mod leases;
+mod merge;
+mod replay;
+mod rows;
+mod rows_merge;
+mod schema;
+mod store;
+mod support;

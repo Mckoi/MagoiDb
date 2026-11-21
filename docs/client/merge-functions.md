@@ -51,7 +51,7 @@ Accept if the base is the head. Otherwise reject `Stale`.
   their first attempt, whatever they touch. The loser runs again on the new head.
 - It reads no metadata.
 - Any type string that is not registered gets it. With `db::model::registry()` that
-  means every type other than `"named"`; with the empty registry of
+  means every type other than `"named"` and `"tables"`; with the empty registry of
   `LocalConfig::default()`, every type, `"named"` included.
 
 Use it where rules span the whole partition and commits are not frequent, or as the
@@ -463,7 +463,8 @@ Each partition gets its own instance, made by the factory in the registry. It mu
 The trait `Model` names a type string (`KIND`) and its merge function
 (`merge_function::<S>()`). `model::register::<M>(&mut registry)` registers it, for
 whatever block store the registry is over. `model::registry()` is a registry with every
-model of the library, which is `named`.
+model of the library: `named`, and `tables` ([`tables.md`](tables.md)), whose
+function is `tables::Tables`.
 
 The registry is part of the system's configuration, set before the system starts.
 Every start of the system must register the same functions. A partition whose type is

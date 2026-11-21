@@ -5,9 +5,9 @@ original request asked for, what is done, and how to do the rest. Read `CLAUDE.m
 first for the architecture, then this, then each plan before you build from it.
 
 Written on 18 November 2026, and kept up to date as the work goes on; last updated on
-20 November 2026, after the data-model plan was built (section 12, not committed yet).
-The collections plan was committed as `d07caff`, and the data-model plan, written,
-as `93b3731`. The source reorganisation (section 11) was committed as `678373c`. Every item of
+21 November 2026, after the table model plan was built, not committed (section 12);
+the data-model plan was built and committed as `52ea889`. The collections plan was committed as `d07caff`, and the data-model plan,
+written, as `93b3731`. The source reorganisation (section 11) was committed as `678373c`. Every item of
 the original request is done; section 12 lists what remains.
 Committed before it:
 throughput steps 1 to 4 and their review's fixes (section 6) as `046278b`, the client
@@ -342,6 +342,15 @@ on.
   end, and wait for that file. A `pgrep -f` check matches itself and never finishes.
 - The Linux open-file limit there is 1024; the `max_open_files` bound keeps the tool
   under it.
+- **`~/db_work/db/src/main.rs` there is stale** (from before the source
+  reorganisation), so `cargo build --release` fails there; build with
+  `cargo build --release --bin load`. Left from the table model's runs:
+  `~/db_work/tables-step4.sh` and `~/db_work/tables-writers.sh`, and in
+  `~/db_work/results/` `tables-all.txt` (step 4's numbers), `tables-writers.txt`
+  (step 7's) and `tables-small.txt` (a first run of step 4, put aside: it timed every
+  table without the cache before every table with it), and `tables-fair.txt` (the
+  rerun after the review, with a warm-up and a run without the cache after the one
+  with it).
 
 ## 5. Things found and not yet acted on
 
@@ -709,7 +718,7 @@ Advised against:
 Written on 19 November 2026, once every item of the request was done. Nothing here is
 scheduled: each is for the user to take up or leave.
 
-### Built, not committed yet
+### Built most recently (committed as `52ea889`)
 
 - **The data-model plan** (`docs/data-model-plan.md`), written on 20 November 2026
   from a design discussion with the user (committed as `93b3731`), and built the same
@@ -725,16 +734,42 @@ scheduled: each is for the user to take up or leave.
   delete named `delete_name`, `named::Error::WrongType`, `At`'s own reads, and the
   defaults dropped from the readers' type parameters), the tests moved and the
   deliberate breaks each caught. `.claude/rules/model.md` describes the source, and
-  the client guide was rewritten on the handle. 510 unit tests and 5 doc tests pass,
-  with clippy and fmt; the load tool's `all` ran on the development PC. Nothing of it
-  is committed. The plan's section 20
-  lists what it leaves for later. A review by a second reader (a Fable agent) the same day
-  found three merge defects and a partial-failure risk; two were fixed with tests
-  (the plan's notes, "After the review"), and at the user's word the third: a bare
+  the client guide was rewritten on the handle. 518 unit tests and 5 doc tests pass,
+  with clippy and fmt; the load tool's `all` ran on the development PC. Committed as
+  `52ea889`. The plan's section 20 lists what it leaves for later. A review by a
+  second reader (a Fable agent) the same day found three merge defects and a
+  partial-failure risk; two were fixed with tests (the plan's notes, "After the
+  review"), and at the user's word the third: a bare
   `magoi::Tx` on a `named` partition, which could publish half a transaction off the
   head, is now refused (each handle commit carries a stamp of its base's index). Left
   as a known limit, stated in the guide: a raw write of a name's key after the name
   was created merges (finding 3).
+
+### Built, not committed yet
+
+- **The table model plan** (`docs/table-model-plan.md`): a second data model in the
+  library, `tables`, the foundation of a relational database. Written on 21 November
+  2026 from a design discussion with the user, who decided that it lives in the
+  library, merges by replay, fails only on a constraint violation or a serialization
+  failure, gives snapshot isolation, leases row ids, and finds a changed row from a
+  stamp in the row. Every assumption is answered (21 November 2026): eleven accepted
+  as written, the first among them (the plan stores a version in each row and logs the
+  version a transaction saw, where the user first approved a stamp holding a commit
+  index; the plan's section 7 says why); the fourth changed, so that an index on a
+  number may refuse its prefix; and the ninth kept after the user weighed merging
+  creates of different names, and decided that every change to the catalog at the
+  same time is a conflict. All eight build steps are built, the tidy-up included
+  (the store; the catalog and the handle; indexes and constraints on the client; the
+  measurements, from which the user kept the cache of probed rows and left out the
+  third form of index; the merge without rows; rows in the merge; the tests of the
+  whole and the several-writer numbers; the rules file `.claude/rules/tables.md` and
+  the client guide's `tables.md`), none of them committed; the plan's Implementation
+  notes give each step's report. Then reviewed twice by Fable agents and every finding
+  fixed (the notes' "After the review" and "After the second review"). Its build step 4 measured index and row lookups on
+  the second machine, and was a gate. The user also decided the index
+  slots: each holds a prefix of the value when the index's first column is INTEGER,
+  REAL or BOOLEAN (unless the index refuses it), and for strings only where the index
+  asks.
 
 ### To do now
 

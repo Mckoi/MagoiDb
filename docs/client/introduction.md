@@ -13,9 +13,11 @@ replication), which `CLAUDE.md` and the plans in `docs/` describe.
 | [`transactions.md`](transactions.md) | What happens to a transaction from `begin` to the answer, every outcome and what to do about it, and a commit loop |
 | [`merge-functions.md`](merge-functions.md) | How commits made at the same time are accepted, merged or rejected: `HeadOnly`, `named`, and writing a data model of your own with `db::model` |
 | [`collections.md`](collections.md) | `db::collections`: lists, sets and maps, each stored in one record, built on this API |
+| [`tables.md`](tables.md) | `db::model::tables`: the second model, tables of typed rows with indexes and unique keys, merged row by row |
 
 Every snippet in these files was compiled and run on a local system on 20 November
-2026, as was every row of the two-client table in `merge-functions.md`. The one
+2026 (those of `tables.md` on 21 November 2026), as was every row of the two-client
+table in `merge-functions.md`. The one
 exception is the `InDoubt` example, which was compiled only, as was the `InDoubt` arm
 of the commit loop in `transactions.md`. The rustdoc in `src/magoi.rs`, `src/magoi/`,
 `src/model.rs` and `src/model/` is the reference for each call.
@@ -138,7 +140,8 @@ The reference model's handle is in `db::model::named`. Every call blocks.
 - `LocalConfig::registry` holds the merge functions the partition servers know, by
   type. `LocalConfig::default()` has none, so every type would get `HeadOnly`
   ([`merge-functions.md`](merge-functions.md), section 2). Pass
-  `db::model::registry()`, which has `named`, as the quick start does.
+  `db::model::registry()`, which has `named` and `tables`
+  ([`tables.md`](tables.md)), as the quick start does.
 - `LocalConfig::settings` (`Settings`) holds the clients' settings: `write_buffer`,
   `tree_memory_budget`, `max_idle_sets`, and the two clients' configs with their
   timeouts, `commit_timeout` among them.
@@ -387,6 +390,7 @@ strict, while one of logs that many clients append to uses `named`.
 | --- | --- | --- |
 | Any type with no function registered (`HeadOnly`) | It was built on the head: nobody else committed since its `begin`. Otherwise `Stale`. | Data where every transaction must see everything before it. Commits are fully serial. Writers at the same time each lose some rounds and run again. |
 | `"named"` (`named::KIND`) | No record it changed was changed by another commit since its `begin`; appends to the same record are the exception, and merge, landing in commit order. Every name it created is still free on the head, and every name it deleted or opened is still there. Otherwise `Conflict`. | Data where records are independent of each other, append-only records that many clients add to, and names that are created once and deleted once. |
+| `"tables"` (`tables::KIND`) | No row it wrote was written by another commit since its `begin`, every unique key it wrote is free on the head, no table it wrote was dropped (or, for a table it drops, written) meanwhile, and nobody else created or dropped a table if it did. Otherwise `Conflict`, which `tables::Rejection::of` reads as a serialization failure or a constraint violation. | Rows of typed columns, found by id or through indexes, that many clients write at once ([`tables.md`](tables.md)). |
 | A type of your own | Whatever its function decides. | Rules the two above cannot express. |
 
 `named` checks writes, and the names a transaction opened. It does not know what else a
@@ -418,7 +422,9 @@ Do not look for these, and do not write code that assumes them:
   comes back to the caller, who writes a loop if it wants one
   ([`transactions.md`](transactions.md), section 7).
 - Conflicts on records a transaction only read. A name relied on with `open` is the one
-  read that is checked.
+  read that is checked. In a `tables` partition no read is checked.
+- A query language. `tables` gives tables, rows and indexes, and calls on them, but no
+  SQL, planner or join ([`tables.md`](tables.md), section 9).
 - Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their
   blocks behind.

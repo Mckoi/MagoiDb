@@ -7,6 +7,8 @@ use db::block_server::BlockServerConfig;
 
 use crate::Result;
 use crate::scenarios::{commits, flushes, read_data, reads, seals, write_data, writes};
+use crate::tables::tables_scenario;
+use crate::writers::writers_scenario;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Command {
@@ -16,6 +18,8 @@ enum Command {
     Seals,
     Commits,
     Flushes,
+    Tables,
+    TablesWriters,
     WriteData(PathBuf),
     ReadData(PathBuf),
 }
@@ -32,6 +36,8 @@ pub(crate) struct Options {
     pub(crate) sync: bool,
     pub(crate) scrub_rate: u64,
     pub(crate) read_workers: usize,
+    pub(crate) rows: Option<Vec<u64>>,
+    pub(crate) ops: Option<usize>,
 }
 
 impl Options {
@@ -47,6 +53,8 @@ impl Options {
             sync: true,
             scrub_rate: BlockServerConfig::default().scrub_rate,
             read_workers: BlockServerConfig::default().read_workers,
+            rows: None,
+            ops: None,
         };
         let mut command: Option<Command> = None;
         while let Some(arg) = args.next() {
@@ -73,6 +81,16 @@ impl Options {
                     options.seconds = Some(seconds);
                 }
                 "--mib" => options.mib = Some(number(&value("--mib")?)?),
+                "--rows" => {
+                    let list = value("--rows")?;
+                    let counts = list
+                        .split(',')
+                        .map(|n| n.parse::<u64>().ok().filter(|&n| n > 0))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(format!("bad --rows {list}"))?;
+                    options.rows = Some(counts);
+                }
+                "--ops" => options.ops = Some(number(&value("--ops")?)?),
                 "--dir" => options.dir = PathBuf::from(value("--dir")?),
                 "--scrub-rate" => options.scrub_rate = number(&value("--scrub-rate")?)?,
                 "--read-workers" => options.read_workers = number(&value("--read-workers")?)?,
@@ -85,6 +103,8 @@ impl Options {
                 "seals" => command = Some(Command::Seals),
                 "commits" => command = Some(Command::Commits),
                 "flushes" => command = Some(Command::Flushes),
+                "tables" => command = Some(Command::Tables),
+                "tables-writers" => command = Some(Command::TablesWriters),
                 "write-data" => {
                     command = Some(Command::WriteData(PathBuf::from(value("write-data")?)))
                 }
@@ -99,6 +119,9 @@ impl Options {
         }
         if options.size == Some(0) {
             return Err("--size must be at least 1".to_string());
+        }
+        if options.ops == Some(0) {
+            return Err("--ops must be at least 1".to_string());
         }
         if options.batch == 0 {
             return Err("--batch must be at least 1".to_string());
@@ -128,6 +151,8 @@ impl Options {
             Command::Seals => seals(self),
             Command::Commits => commits(self),
             Command::Flushes => flushes(self),
+            Command::Tables => tables_scenario(self),
+            Command::TablesWriters => writers_scenario(self),
             Command::WriteData(dir) => write_data(self, dir),
             Command::ReadData(dir) => read_data(self, dir),
         }
