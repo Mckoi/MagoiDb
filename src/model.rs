@@ -27,7 +27,7 @@ mod tests;
 
 use std::ops::RangeInclusive;
 
-pub use log::{Entry, EntryTooLong, Log, MAX_LOG_ENTRY, Replayed, replay};
+pub use log::{Entry, EntryTooLong, Log, MAX_LOG_ENTRY, Replayed, read_log, replay};
 pub use merge::{At, Change, Landed, Merge, Step, Stop};
 pub use retry::{Backoff, worth_another_attempt};
 pub use write_set::{

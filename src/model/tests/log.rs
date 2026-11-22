@@ -42,6 +42,7 @@ fn only(at: Snapshot) -> Proposal {
         base: (1, at),
         head: (1, at),
         proposal: at,
+        between: None,
     }
 }
 
@@ -155,6 +156,7 @@ fn three(entries: &[Bytes]) -> (Tree, Proposal) {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     (tree, job)
 }
@@ -302,6 +304,7 @@ fn run_raw(
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     let mut merge = Merge::new(&job, &mut tree);
     let mut n = 0;
@@ -363,4 +366,100 @@ fn a_rewritten_log_longer_than_a_run() {
     let mut want = vec![Bytes(b"first".to_vec())];
     want.extend_from_slice(&entries[1..]);
     assert_eq!(merged.unwrap(), stored(&want));
+}
+
+/// The entries between a base and the head, as `Merge::between` gives them, each log
+/// read with `read_log` in every piece size: oldest first, the head last, an entry
+/// whose root is the one before left out, and none when the job carries no roots.
+#[test]
+fn the_logs_of_the_entries_between_are_read_oldest_first() {
+    use crate::model::log::read_log_in_pieces;
+    let mut tree = tree();
+    let empty = tree.snapshot();
+    let base = version(&mut tree, empty, |m| {
+        m.put(KEY, &stored(&[entry(0)])).unwrap()
+    });
+    let logs: Vec<Vec<Bytes>> = (1..=3)
+        .map(|n| (0..n * 40).map(|i| entry((n * 7 + i) % 200)).collect())
+        .collect();
+    let mut versions = Vec::new();
+    let mut at = base;
+    for log in &logs {
+        at = version(&mut tree, at, |m| m.put(KEY, &stored(log)).unwrap());
+        versions.push(at);
+    }
+    let head = *versions.last().unwrap();
+    // The entries between, with one repeated, as a no-op entry repeats its root, and a
+    // first one whose root is the base's.
+    let between = vec![base, versions[0], versions[0], versions[1]];
+    let job = Proposal {
+        base: (1, base),
+        head: (5, head),
+        proposal: base,
+        between: Some(between),
+    };
+    tree.reopen(head.root());
+    let merge = Merge::new(&job, &mut tree);
+    let ats = merge.between().unwrap();
+    assert_eq!(
+        ats.iter().map(|a| a.snapshot()).collect::<Vec<_>>(),
+        versions
+    );
+    for piece in [1, 3, 7, 64, 1 << 16] {
+        for (at, log) in ats.iter().zip(&logs) {
+            let mut read = Vec::new();
+            read_log_in_pieces(at, KEY, piece, |e: Bytes| {
+                read.push(e);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(&read, log, "piece {piece}");
+        }
+    }
+    // A stop from the reader ends the read with it.
+    let mut seen = 0;
+    let stopped = crate::model::read_log(&ats[2], KEY, |_: Bytes| {
+        seen += 1;
+        if seen == 5 {
+            Err(Stop::Violation(vec![5]))
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(stopped, Err(Stop::Violation(vec![5])));
+    assert_eq!(seen, 5);
+    // A missing log has no entries; a log cut inside an entry does not read.
+    let none = merge.base();
+    let mut count = 0;
+    crate::model::read_log(&none, RecordKey::from_u128(7), |_: Bytes| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count, 0);
+    drop(ats);
+    drop(merge);
+    let mut cut = stored(&logs[0]);
+    cut.pop();
+    let bad = version(&mut tree, head, |m| m.put(KEY, &cut).unwrap());
+    let job = Proposal {
+        base: (1, base),
+        head: (6, bad),
+        proposal: base,
+        between: Some(Vec::new()),
+    };
+    tree.reopen(bad.root());
+    let merge = Merge::new(&job, &mut tree);
+    let ats = merge.between().unwrap();
+    assert_eq!(ats.len(), 1, "the head alone");
+    let result = crate::model::read_log(&ats[0], KEY, |_: Bytes| Ok(()));
+    assert_eq!(result, Err(Stop::Violation(Vec::new())));
+    // No roots sent: no entries between.
+    let job = Proposal {
+        between: None,
+        ..job.clone()
+    };
+    drop(ats);
+    drop(merge);
+    assert!(Merge::new(&job, &mut tree).between().is_none());
 }

@@ -118,6 +118,7 @@ fn the_gate_runs_on_a_merge() {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     let mut merge = Merge::new(&job, &mut tree);
 

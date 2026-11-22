@@ -6,12 +6,20 @@
 //! 3. **The log is replayed** on the merged tree, in order, and kept as it is:
 //!    - `Lease`: the table's schema must be on the merged tree; the sequence there
 //!      gets `n` more.
-//!    - `Create`: the catalog and the table ids must be as in the base; both are taken
-//!      from the proposal, with the new table's schema and sequence.
-//!    - `Drop`: the same, and the table's schema and rows record must be as in the
-//!      base; the catalog and the table ids are taken, and every key of the table is
-//!      removed.
-//!    - `Table`: the table's schema must be as in the base.
+//!    - `Create`: the catalog, the table ids and the schema count must be as in the
+//!      base; all three are taken from the proposal, with the new table's schema and
+//!      sequence.
+//!    - `Drop`: the table's schema and rows record must be as in the base, then the
+//!      same as `Create`; the three are taken, and every key of the table is removed.
+//!    - `Alter` (`docs/schema-change-plan.md`, section 7): the schema count must be as
+//!      in the base, so no other commit changed a schema since, and it is taken. The
+//!      proposal's schema must follow from the base's by the handle's changes, or the
+//!      log does not read; it is taken. Each index it dropped loses its record; each it
+//!      added is taken from the proposal if the head left the table's rows record as in
+//!      the base, and is otherwise caught up (below).
+//!    - `Table`: the table's schema must be as in the base. A table an `Alter` of the
+//!      same log built an index on has none, or the log does not read: its rows must be
+//!      the base's for the index to be right.
 //!    - `Row` and `Large`: gathered by table. Each must follow its table's `Table`
 //!      entry, or the log does not read.
 //! 4. **Each table with row entries**: if the head left its rows record as in the base
@@ -34,12 +42,35 @@
 //! 5. **The stamp** is taken, and the answer is `Merge`.
 //!
 //! Every change to the catalog conflicts with every other: two creates at once take
-//! the same table id from their base, so the rule also keeps table ids unique.
+//! the same table id from their base, so the rule also keeps table ids unique. Every
+//! change of schema, a create, a drop or an alter, conflicts with every other, on any
+//! table, through the schema count.
 //!
 //! The merge reads a row from the proposal, and the values of indexed columns, large
 //! ones included, from the proposal and the merged tree; it trusts the types and
 //! NULLs the handle checked. A collation an index uses that the function's set does
 //! not have is a violation with no detail.
+//!
+//! **The catch-up** (`docs/schema-change-plan.md`, section 8). A new index's record in
+//! the proposal is in the order of the base's rows; the merged tree has the head's.
+//!
+//! 1. *The changed rows*: the row ids of the table's `Row` entries in the log of each
+//!    entry between and of the head ([`Merge::between`]), each once, read once a merge
+//!    for every table. A job with no roots, logs longer than the function reads, or
+//!    more changed rows than the merge's budget has left, is a serialization failure of
+//!    the table, before the table's catch-up edits anything. The budget is the whole
+//!    merge's: each index caught up spends its changed rows over its form's limit.
+//! 2. Each changed row is read from the proposal, as the build saw it, and from the
+//!    merged tree, and its key in the index worked out on each side. A row whose key is
+//!    the same on both sides, or that is on neither, needs nothing.
+//! 3. *Out*: each row the proposal has, and whose key changed or which went, is found
+//!    by a search of the proposal's index that reads the proposal's rows, where the
+//!    index and the rows agree.
+//! 4. The index's record is taken, and those slots removed by position, the highest
+//!    first.
+//! 5. *In*: each row the merged tree has, and whose key changed or which is new, is put
+//!    in with its key there; a unique index that holds the key for another row is a
+//!    constraint violation of the index and the row.
 //!
 //! **A rejection's detail** begins with its kind: 1 for a serialization failure,
 //! followed by `[table u32][row u64]` (row 0 for the table itself, table 0 for the
@@ -47,24 +78,24 @@
 //! `[table u32][index u16][row u64]`, the numbers big-endian. An empty detail means the
 //! commit was not made through the handle, or its log does not read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::sync::Arc;
 
 use super::handle::LogEntry;
 use super::index::{Ix, Probes};
-use super::schema::Collations;
+use super::schema::{Collations, Schema};
 use super::store::{Shape, Stored};
 use super::value::Cell;
 use super::{
-    CATALOG, KIND, LOG, STAMP, TABLE_IDS, Value, catalog, index_key, large_key, rows_key,
-    schema_key, sequence_key, table_keys,
+    CATALOG, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog, index_key, large_key,
+    rows_key, schema_key, sequence_key, table_keys,
 };
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
 use crate::collections::Sequence;
 use crate::magoi::{self, Edit, Snapshot};
-use crate::model::{Merge, Model, Replayed, Stop, replay};
+use crate::model::{Merge, Model, Replayed, Stop, read_log, replay};
 use crate::partition::CommitRejection;
 use crate::partition::merge::{Decision, MergeFunction, Proposal, Registry};
 
@@ -154,6 +185,21 @@ pub fn worth_another_attempt(reason: &CommitRejection) -> bool {
     }
 }
 
+/// The most changed rows a catch-up fixes in an index with a prefix in its slots: on
+/// the second machine at a million rows, about 8.5 ms of the worker's time each, so
+/// about 4.4 seconds in all (`docs/schema-change-plan.md`, step 1).
+pub const CATCH_UP_ROWS: usize = 512;
+
+/// The most changed rows a catch-up fixes in an index without a prefix, whose
+/// searches read a row at each comparison: about 145 ms each there, so about 4.6
+/// seconds in all.
+pub const CATCH_UP_ROWS_PLAIN: usize = 32;
+
+/// The most bytes of logs a merge reads to find the changed rows: as many as 4,096
+/// logs of a leaf each. A commit between that wrote many rows has a long log, which
+/// the catch-up reads whole whatever table it wrote.
+pub const CATCH_UP_LOG_BYTES: u64 = 16 << 20;
+
 /// The model, and its merge function, with the collations its indexes are kept in.
 #[derive(Debug, Clone)]
 pub struct Tables {
@@ -163,6 +209,11 @@ pub struct Tables {
     whole_table: bool,
     /// Whether each merge keeps a cache of the rows its index searches read.
     probe_cache: bool,
+    /// The most changed rows a catch-up fixes in an index with a prefix in its slots,
+    /// and in one without.
+    catch_up: (usize, usize),
+    /// The most bytes of logs a merge reads to find the changed rows.
+    catch_up_log_bytes: u64,
     /// How often each path was taken, for the tests.
     #[cfg(test)]
     paths: Option<Arc<Paths>>,
@@ -199,8 +250,36 @@ impl Tables {
             collations,
             whole_table: true,
             probe_cache: false,
+            catch_up: (CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN),
+            catch_up_log_bytes: CATCH_UP_LOG_BYTES,
             #[cfg(test)]
             paths: None,
+        }
+    }
+
+    /// The same function, whose catch-up reads at most `bytes` of the logs of the
+    /// entries between to find the changed rows, and is otherwise a serialization
+    /// failure. The default is [`CATCH_UP_LOG_BYTES`].
+    pub fn with_catch_up_log_bytes(self, bytes: u64) -> Self {
+        Self {
+            catch_up_log_bytes: bytes,
+            ..self
+        }
+    }
+
+    /// The same function, whose catch-up of an index built beside other writers fixes
+    /// at most `prefixed` changed rows in an index with a prefix in its slots and
+    /// `plain` in one without, and is otherwise a serialization failure
+    /// (`docs/schema-change-plan.md`, section 8). The limits are of one merge's work,
+    /// however many indexes and tables it builds: each index caught up spends its
+    /// changed rows over its form's limit, and the merge may spend one whole. The
+    /// defaults are [`CATCH_UP_ROWS`] and [`CATCH_UP_ROWS_PLAIN`]. Each must be at
+    /// least 1.
+    pub fn with_catch_up_limits(self, prefixed: usize, plain: usize) -> Self {
+        assert!(prefixed > 0 && plain > 0, "a limit of at least one row");
+        Self {
+            catch_up: (prefixed, plain),
+            ..self
         }
     }
 
@@ -238,6 +317,8 @@ impl Tables {
             collations,
             whole_table: false,
             probe_cache: false,
+            catch_up: (CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN),
+            catch_up_log_bytes: CATCH_UP_LOG_BYTES,
             #[cfg(test)]
             paths: None,
         }
@@ -290,6 +371,9 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>, function: &Tables) -> Result<D
         return Ok(Decision::Accept);
     }
     let mut tables: BTreeMap<u32, Rows> = BTreeMap::new();
+    // The tables an `Alter` built an index on, which the log writes no rows of.
+    let mut built: BTreeSet<u32> = BTreeSet::new();
+    let mut budget = Budget::default();
     let mut current = None;
     replay(merge, LOG, |merge, entry: LogEntry| {
         match entry {
@@ -318,7 +402,19 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>, function: &Tables) -> Result<D
                     merge.put(key, &[])?;
                 }
             }
+            LogEntry::Alter { table } => {
+                // The handle writes every `Alter` before the first `Table`.
+                if current.is_some() {
+                    return Err(unreadable());
+                }
+                if replay_alter(merge, function, &mut budget, table)? {
+                    built.insert(table);
+                }
+            }
             LogEntry::Table { table } => {
+                if built.contains(&table) {
+                    return Err(unreadable());
+                }
                 if !merge.unchanged(schema_key(table))? {
                     return Err(serialization(table, 0));
                 }
@@ -357,15 +453,252 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>, function: &Tables) -> Result<D
     Ok(Decision::Merge)
 }
 
-/// Takes the catalog and the table ids from the proposal, if the head left both as in
-/// the base: every change to the catalog conflicts with every other.
+/// Takes the catalog, the table ids and the schema count from the proposal, if the
+/// head left all three as in the base: every change to the catalog conflicts with
+/// every other, and every change of schema with every other.
 fn take_catalog<S: BlockStore>(merge: &mut Merge<'_, S>) -> Result<(), Stop> {
     if !merge.unchanged(CATALOG)? || !merge.unchanged(TABLE_IDS)? {
         return Err(serialization(0, 0));
     }
+    take_schema_count(merge)?;
     merge.take(CATALOG)?;
     merge.take(TABLE_IDS)?;
     Ok(())
+}
+
+/// Takes the schema count from the proposal, if the head left it as in the base: no
+/// other commit changed a schema since. Otherwise a serialization failure with table 0,
+/// as a clash on the catalog is.
+fn take_schema_count<S: BlockStore>(merge: &mut Merge<'_, S>) -> Result<(), Stop> {
+    if !merge.unchanged(SCHEMA_CHANGES)? {
+        return Err(serialization(0, 0));
+    }
+    merge.take(SCHEMA_CHANGES)?;
+    Ok(())
+}
+
+/// Replays `Alter(table)`, as the module's documentation gives it, and returns whether
+/// it built an index.
+fn replay_alter<S: BlockStore>(
+    merge: &mut Merge<'_, S>,
+    function: &Tables,
+    budget: &mut Budget,
+    table: u32,
+) -> Result<bool, Stop> {
+    take_schema_count(merge)?;
+    // The count is as in the base, so the head's schema is the base's.
+    let old = catalog::schema(&merge.base(), table)?;
+    let new = catalog::schema(&merge.proposal(), table)?;
+    let (Some(old), Some(new)) = (old, new) else {
+        return Err(unreadable());
+    };
+    if !new.follows_from(&old) {
+        return Err(unreadable());
+    }
+    merge.take(schema_key(table))?;
+    for index in &old.indexes {
+        if !new.indexes.iter().any(|i| i.id == index.id) {
+            merge.put(index_key(table, index.id), &[])?;
+        }
+    }
+    let added: Vec<u16> = new
+        .indexes
+        .iter()
+        .filter(|i| i.id >= old.next_index)
+        .map(|i| i.id)
+        .collect();
+    if added.is_empty() {
+        return Ok(false);
+    }
+    // Each new index ready to use: a collation the function lacks is a violation with
+    // no detail, as it would be at the table's next row merge.
+    let indexes = added
+        .iter()
+        .map(|&id| {
+            let stored = new
+                .indexes
+                .iter()
+                .find(|i| i.id == id)
+                .expect("listed above");
+            Ix::of(table, &new, stored, &function.collations).map_err(magoi::Error::from)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // The proposal's index is in the order of the base's rows: right as it is if the
+    // head left them alone.
+    if merge.unchanged(rows_key(table))? {
+        for ix in &indexes {
+            merge.take(ix.key())?;
+        }
+        return Ok(true);
+    }
+    let changed = budget.changed(merge, function, table)?.clone();
+    for ix in &indexes {
+        budget.spend(function, ix, changed.len(), table)?;
+    }
+    for ix in &indexes {
+        catch_up(merge, &new, table, ix, &changed)?;
+    }
+    Ok(true)
+}
+
+/// What one merge's catch-ups may spend (`docs/schema-change-plan.md`, section 8):
+/// the logs of the entries between are read once, for every table, up to the
+/// function's bytes; and each index caught up spends its changed rows over its form's
+/// limit, the merge one whole at most, however many indexes and tables it builds.
+#[derive(Debug, Default)]
+struct Budget {
+    /// For each table, the rows the `Row` entries of the entries between and the head
+    /// name, or `None` once there are more than any limit; `None` until first read.
+    changed: Option<BTreeMap<u32, Option<BTreeSet<u64>>>>,
+    /// The work spent, in units of which one row of an index with a prefix costs the
+    /// limit without one, and one row of an index without the limit with one: so the
+    /// merge may spend the product of the two.
+    spent: u128,
+}
+
+impl Budget {
+    /// Step 1 of the catch-up: the rows of `table` that the entries between and the
+    /// head wrote, each once. A serialization failure of the table if the job carried
+    /// no roots, the logs are longer than the function reads, or the rows are more than
+    /// any limit allows.
+    fn changed<S: BlockStore>(
+        &mut self,
+        merge: &Merge<'_, S>,
+        function: &Tables,
+        table: u32,
+    ) -> Result<&BTreeSet<u64>, Stop> {
+        if self.changed.is_none() {
+            let Some(between) = merge.between() else {
+                return Err(serialization(table, 0));
+            };
+            let most = function.catch_up.0.max(function.catch_up.1);
+            let mut changed: BTreeMap<u32, Option<BTreeSet<u64>>> = BTreeMap::new();
+            let mut bytes = 0u64;
+            for at in &between {
+                bytes = bytes.saturating_add(at.len(LOG)?);
+                if bytes > function.catch_up_log_bytes {
+                    return Err(serialization(table, 0));
+                }
+                read_log(at, LOG, |entry: LogEntry| {
+                    if let LogEntry::Row { table: t, row, .. } = entry {
+                        let rows = changed.entry(t).or_insert_with(|| Some(BTreeSet::new()));
+                        if let Some(set) = rows
+                            && set.insert(row)
+                            && set.len() > most
+                        {
+                            *rows = None;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            self.changed = Some(changed);
+        }
+        let changed = self.changed.as_ref().expect("read above");
+        match changed.get(&table) {
+            Some(Some(rows)) => Ok(rows),
+            Some(None) => Err(serialization(table, 0)),
+            None => Ok(&EMPTY),
+        }
+    }
+
+    /// Spends the catch-up of `rows` changed rows in `ix`, or refuses with a
+    /// serialization failure of the table if the merge has not that much left.
+    fn spend(&mut self, function: &Tables, ix: &Ix, rows: usize, table: u32) -> Result<(), Stop> {
+        let (prefixed, plain) = (function.catch_up.0 as u128, function.catch_up.1 as u128);
+        let each = if ix.prefixed() { plain } else { prefixed };
+        let spent = self.spent + rows as u128 * each;
+        if spent > prefixed * plain {
+            return Err(serialization(table, 0));
+        }
+        self.spent = spent;
+        Ok(())
+    }
+}
+
+/// No rows.
+static EMPTY: BTreeSet<u64> = BTreeSet::new();
+
+/// Steps 2 to 5 of the catch-up of the new index `ix` of `table`, whose schema is
+/// `schema`, for the rows `changed`.
+fn catch_up<S: BlockStore>(
+    merge: &mut Merge<'_, S>,
+    schema: &Schema,
+    table: u32,
+    ix: &Ix,
+    changed: &BTreeSet<u64>,
+) -> Result<(), Stop> {
+    let shape = schema.shape(table);
+    // 2. Each changed row's key as the build saw it and as the merged tree has it.
+    let mut out = Vec::new();
+    let mut put = Vec::new();
+    for &row in changed {
+        let before = {
+            let proposal = merge.proposal();
+            key_in(&proposal, &shape, ix, row)?
+        };
+        let after = key_in(&*merge, &shape, ix, row)?;
+        if before == after {
+            continue;
+        }
+        if let Some(key) = before {
+            out.push((row, key));
+        }
+        if let Some(key) = after {
+            put.push((row, key));
+        }
+    }
+    // 3. Each slot to take out, found in the proposal, where the index and the rows
+    // agree. A changed row has other values on the merged tree, where the search could
+    // miss it.
+    let mut positions = Vec::with_capacity(out.len());
+    {
+        let proposal = merge.proposal();
+        for (row, key) in &out {
+            match ix.position_of(&proposal, &shape, *row, key)? {
+                Some(at) => positions.push(at),
+                // The build left out a row its tree had.
+                None => return Err(unreadable()),
+            }
+        }
+    }
+    // 4. The record, and the slots removed by position, the highest first, so that
+    // each removal leaves the positions below it as they were.
+    merge.take(ix.key())?;
+    positions.sort_unstable();
+    for &at in positions.iter().rev() {
+        ix.remove_at(merge, at)?;
+    }
+    // 5. Each row put in with the merged tree's key. Every slot left is a row the head
+    // did not change or one already put in, so the index and the rows agree. No cache
+    // of probed rows: a changed row has other values here than in the proposal.
+    for (row, key) in &put {
+        if ix.holder(&*merge, &shape, key, Some(*row))?.is_some() {
+            return Err(constraint(table, ix.id, *row));
+        }
+        ix.put_in(merge, &shape, *row, key)?;
+    }
+    Ok(())
+}
+
+/// The key of `row` in `ix`, each large value read from `s`, or `None` if `s` has no
+/// such row.
+fn key_in<S: Snapshot>(
+    s: &S,
+    shape: &Shape,
+    ix: &Ix,
+    row: u64,
+) -> Result<Option<Vec<Value>>, magoi::Error> {
+    let Some(stored) = shape.get(s, row)? else {
+        return Ok(None);
+    };
+    ix.positions()
+        .map(|p| match &stored.cells[p] {
+            Cell::Value(value) => Ok(value.clone()),
+            Cell::Large => shape.load(s, row, p),
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 /// Merges one table's rows: by the whole-table path if the head left its rows record

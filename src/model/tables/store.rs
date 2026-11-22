@@ -44,32 +44,43 @@ impl Layout {
     }
 }
 
-/// A row as the store holds it: its version, and a cell for each column, in column
-/// order.
+/// A row as the store holds it: its version, and a cell for each slot, in slot order,
+/// dropped columns' included; a slot the stored row lacks holds the column's fill
+/// value, or NULL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stored {
     pub(crate) version: u32,
     pub(crate) cells: Vec<Cell>,
 }
 
-/// What the store needs of a table: its id, its layout, and its columns' ids and
-/// types, in column order.
+/// What the store needs of a table: its id, its layout, and its slots' column ids,
+/// types and fill values, in slot order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shape {
     table: u32,
     layout: Layout,
     ids: Vec<u16>,
     types: Vec<Type>,
+    /// Each slot's fill value: what a row written with fewer slots reads there.
+    fills: Vec<Option<Value>>,
 }
 
 impl Shape {
+    /// The shape of slots of these ids and types, with no fill values.
     pub(crate) fn new(table: u32, layout: Layout, columns: &[(u16, Type)]) -> Self {
         Self {
             table,
             layout,
             ids: columns.iter().map(|&(id, _)| id).collect(),
             types: columns.iter().map(|&(_, ty)| ty).collect(),
+            fills: Vec::new(),
         }
+    }
+
+    /// The same shape with a fill value, or none, for each slot.
+    pub(crate) fn with_fills(self, fills: Vec<Option<Value>>) -> Self {
+        debug_assert_eq!(fills.len(), self.types.len());
+        Self { fills, ..self }
     }
 
     pub(crate) fn table(&self) -> u32 {
@@ -86,8 +97,10 @@ impl Shape {
         }
     }
 
-    /// The row's values, each large value read whole from its record, or `None` if the
-    /// table has no such row.
+    /// The row's values, one for each slot, each large value read whole from its
+    /// record, or `None` if the table has no such row. For the tests: the handle shows
+    /// the live columns alone.
+    #[cfg(test)]
     pub(crate) fn values<S: Snapshot>(
         &self,
         s: &S,
@@ -99,7 +112,9 @@ impl Shape {
         Ok(Some(self.load_all(s, row, stored)?))
     }
 
-    /// `stored`'s values, each large value read whole from its record.
+    /// `stored`'s values, one for each slot, each large value read whole from its
+    /// record. For the tests.
+    #[cfg(test)]
     pub(crate) fn load_all<S: Snapshot>(
         &self,
         s: &S,
@@ -422,7 +437,7 @@ impl Shape {
     fn decode_any(&self, entry: &[u8]) -> Result<(u64, Stored), magoi::Error> {
         let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
         let (row, body) = decode_entry(entry).ok_or_else(bad)?;
-        let (version, cells) = decode_body(&body, &self.types).ok_or_else(bad)?;
+        let (version, cells) = decode_body(&body, &self.types, &self.fills).ok_or_else(bad)?;
         Ok((row, Stored { version, cells }))
     }
 }

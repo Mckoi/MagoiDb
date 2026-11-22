@@ -74,7 +74,7 @@ impl Form for Prefixed {
     }
 }
 
-/// A column of an index: its position in the table, its type and, for TEXT, its
+/// A column of an index: its slot in the table, its type and, for TEXT, its
 /// collation's order.
 struct Col {
     position: usize,
@@ -198,7 +198,7 @@ impl Ix {
     ) -> Result<Self, Error> {
         let mut cols = Vec::new();
         for &position in &stored.positions {
-            let column = &schema.columns[position];
+            let column = &schema.slots[position].column;
             let order = match column.collation() {
                 Some(name) => Some(
                     collations
@@ -210,13 +210,13 @@ impl Ix {
             };
             cols.push(Col {
                 position,
-                id: schema.ids[position],
+                id: schema.id_of(position),
                 ty: column.ty(),
                 order,
             });
         }
         let prefixed = stored.prefixed();
-        let first = &schema.columns[stored.positions[0]];
+        let first = &schema.slots[stored.positions[0]].column;
         let text_prefix = match (prefixed, first.collation()) {
             (true, Some(name)) => Some(
                 collations
@@ -251,12 +251,12 @@ impl Ix {
             .collect()
     }
 
-    /// The positions of the index's columns in the table.
+    /// The slots of the index's columns in the table.
     pub(crate) fn positions(&self) -> impl Iterator<Item = usize> + '_ {
         self.cols.iter().map(|c| c.position)
     }
 
-    /// The index's values of a row, from all of the row's values.
+    /// The index's values of a row, from the row's values for every slot.
     pub(crate) fn key_of(&self, row: &[Value]) -> Vec<Value> {
         self.cols.iter().map(|c| row[c.position].clone()).collect()
     }
@@ -279,6 +279,16 @@ impl Ix {
             }
         }
         Ok(())
+    }
+
+    /// The index's record's key.
+    pub(crate) fn key(&self) -> RecordKey {
+        self.key
+    }
+
+    /// Whether the slots hold a prefix.
+    pub(crate) fn prefixed(&self) -> bool {
+        self.prefixed
     }
 
     /// The prefix of a value of the first column.
@@ -512,6 +522,40 @@ impl Ix {
                 "an index that does not hold the row",
             )),
         }
+    }
+
+    /// The position of `row`, whose values in the index's columns are `key`, in the
+    /// index as `s` holds it, reading the rows of `s`: `None` if the index does not
+    /// hold it there.
+    pub(crate) fn position_of<S: Snapshot>(
+        &self,
+        s: &S,
+        shape: &Shape,
+        row: u64,
+        key: &[Value],
+    ) -> Result<Option<u64>, magoi::Error> {
+        let target = self.target(key, Some(row));
+        let search = if self.prefixed {
+            self.search::<_, Prefixed>(s, shape, &target, false)?
+        } else {
+            self.search::<_, u64>(s, shape, &target, false)?
+        };
+        Ok(match search {
+            Search::Found(at) => Some(at),
+            Search::Missing(_) => None,
+        })
+    }
+
+    /// Removes the slot at `position`, reading no row.
+    pub(crate) fn remove_at(&self, e: &mut impl Edit, position: u64) -> Result<(), magoi::Error> {
+        if self.prefixed {
+            self.list::<Prefixed>()
+                .remove_at(e, position)
+                .map_err(stored)?;
+        } else {
+            self.list::<u64>().remove_at(e, position).map_err(stored)?;
+        }
+        Ok(())
     }
 
     /// The row other than `except` that holds `key` in a unique index, if there is

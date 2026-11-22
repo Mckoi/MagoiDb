@@ -45,26 +45,26 @@ fn definitions_that_are_not_one_are_refused() {
         define("t", &not_text),
         Err(Error::BadDefinition(_))
     ));
-    // A row of NULLs must fit, its null bits escaped: 10 + 5 + 2 * 504 bytes is the
-    // most.
-    let many: Vec<Column> = (0..4032)
+    // A row of NULLs must fit, its null bits escaped: 10 + 5 + 2 + 2 * 503 bytes is
+    // the most.
+    let many: Vec<Column> = (0..4024)
         .map(|i| Column::new(format!("c{i}"), Type::Boolean))
         .collect();
     assert!(define("t", &many).is_ok());
-    let more: Vec<Column> = (0..4033)
+    let more: Vec<Column> = (0..4025)
         .map(|i| Column::new(format!("c{i}"), Type::Boolean))
         .collect();
     assert!(matches!(define("t", &more), Err(Error::BadDefinition(_))));
     // The smallest row the columns allow must fit too: NOT NULL BOOLEANs take a byte
-    // each beside their null bits, 10 + 5 + 112 + 896 = 1,023 bytes at most.
+    // each beside their null bits, 10 + 5 + 2 + 112 + 895 = 1,024 bytes at most.
     let flags = |n: usize| -> Vec<Column> {
         (0..n)
             .map(|i| Column::new(format!("c{i}"), Type::Boolean).not_null())
             .collect()
     };
-    assert!(define("t", &flags(896)).is_ok());
+    assert!(define("t", &flags(895)).is_ok());
     assert!(matches!(
-        define("t", &flags(897)),
+        define("t", &flags(896)),
         Err(Error::BadDefinition(_))
     ));
     // A collation's name is 1 to 255 bytes, like every other name.
@@ -110,10 +110,11 @@ fn a_schema_reads_back_as_written() {
             })
             .collect();
         let schema = define(&format!("table {}", rng.next()), &columns).unwrap();
-        assert_eq!(schema.ids, (1..=n as u16).collect::<Vec<_>>());
+        let ids: Vec<u16> = (0..n).map(|i| schema.id_of(i)).collect();
+        assert_eq!(ids, (1..=n as u16).collect::<Vec<_>>());
         assert_eq!(usize::from(schema.next_column), n + 1);
         assert_eq!(schema.next_index, 1);
-        for (given, stored) in columns.iter().zip(&schema.columns) {
+        for (given, stored) in columns.iter().zip(&schema.live) {
             assert_eq!(given.name(), stored.name());
             assert_eq!(given.is_nullable(), stored.is_nullable());
             let expected = match (given.ty(), given.collation()) {
@@ -150,9 +151,10 @@ fn schemas_that_do_not_read_are_refused() {
     let mut ty = bytes.clone();
     ty[11] = 9;
     assert_eq!(Schema::decode(&ty), None);
-    let mut nullable = bytes.clone();
-    nullable[12] = 2;
-    assert_eq!(Schema::decode(&nullable), None);
+    // A flag no column has.
+    let mut flags = bytes.clone();
+    flags[12] = 8;
+    assert_eq!(Schema::decode(&flags), None);
     // An INTEGER column with a collation; a name that is not UTF-8.
     let mut collated = bytes.clone();
     collated[11] = 0;
@@ -234,4 +236,141 @@ fn collations_are_found_by_name() {
     );
     assert!(schema.is_ok());
     assert_eq!(format!("{set:?}"), r#"{"binary", "nocase", "reverse"}"#);
+}
+
+/// A schema with dropped columns and fill values of every type reads back as written:
+/// the flags, the fill values and the live columns worked out again.
+#[test]
+fn slots_and_fill_values_read_back_as_written() {
+    let set = Collations::new();
+    let mut rng = Rng::new(31);
+    let types = [
+        Type::Integer,
+        Type::Real,
+        Type::Text,
+        Type::Blob,
+        Type::Boolean,
+    ];
+    for _ in 0..100 {
+        let mut schema = define("t", &[Column::new("first", Type::Integer)]).unwrap();
+        for i in 0..1 + rng.below(12) {
+            let ty = types[rng.below(5) as usize];
+            let mut column = Column::new(format!("c{i}"), ty);
+            let fill = if rng.one_in(3) {
+                Value::Null
+            } else {
+                super::support::value(&mut rng, ty, false)
+            };
+            let fill = match fill.string_bytes() {
+                Some(b) if b.len() > 255 => Value::Null,
+                _ => fill,
+            };
+            if !fill.is_null() && rng.one_in(2) {
+                column = column.not_null();
+            }
+            schema = schema.with_column(&column, &fill, &set).unwrap();
+            if rng.one_in(3) {
+                schema = schema.without_column(&format!("c{i}")).unwrap();
+            }
+        }
+        let bytes = schema.encode();
+        let read = Schema::decode(&bytes).unwrap();
+        assert_eq!(read, schema);
+        assert_eq!(
+            read.live.len(),
+            read.slots.iter().filter(|s| !s.dropped).count()
+        );
+        for (column, &slot) in read.live.iter().zip(&read.live_slots) {
+            assert_eq!(*column, read.slots[slot].column);
+            assert!(!read.slots[slot].dropped);
+        }
+        assert_eq!(usize::from(read.next_column), read.slots.len() + 1);
+    }
+}
+
+/// What `decode` refuses of slots: a column whose id is not its slot's, a next column id
+/// that is not one past the last slot, a fill value that does not read as its column's
+/// type or is large, and an index that names a dropped column.
+#[test]
+fn slots_that_do_not_read_are_refused() {
+    let set = Collations::new();
+    let schema = define("t", &[Column::new("a", Type::Integer)])
+        .unwrap()
+        .with_column(
+            &Column::new("b", Type::Boolean).not_null(),
+            &Value::Boolean(true),
+            &set,
+        )
+        .unwrap();
+    let bytes = schema.encode();
+    assert_eq!(Schema::decode(&bytes), Some(schema.clone()));
+    // [layout][next column 2][next index 2][1 "t"][count 2], column a at 9:
+    // [id 2][type][flags][1 "a"][0], then column b at 16: [id 2][type][flags][1 "b"][0]
+    // [fill].
+    assert_eq!(&bytes[16..18], &[0, 2]);
+    let mut id = bytes.clone();
+    id[17] = 3;
+    assert_eq!(Schema::decode(&id), None);
+    let mut next = bytes.clone();
+    next[2] = 4;
+    assert_eq!(Schema::decode(&next), None);
+    // The fill value of b, a BOOLEAN, is the last byte before the index count.
+    let at = bytes.len() - 3;
+    assert_eq!(bytes[at], 1);
+    let mut boolean = bytes.clone();
+    boolean[at] = 2;
+    assert_eq!(Schema::decode(&boolean), None);
+    // A TEXT fill value that is the large mark.
+    let text = define("t", &[Column::new("a", Type::Integer)])
+        .unwrap()
+        .with_column(&Column::new("s", Type::Text), &Value::text("x"), &set)
+        .unwrap()
+        .encode();
+    let at = text.len() - 4;
+    assert_eq!(&text[at..at + 2], &[0x82, b'x']);
+    let mut large = text[..at].to_vec();
+    large.push(0x80);
+    large.extend_from_slice(&[0, 0]);
+    assert_eq!(Schema::decode(&large), None);
+    // An index naming a dropped column: the schema with the column dropped, and the
+    // index's bytes of the schema before.
+    let indexed = Schema::define(
+        &TableDef {
+            name: "t",
+            columns: &[
+                Column::new("a", Type::Integer),
+                Column::new("b", Type::Integer),
+            ],
+            indexes: &[crate::model::tables::Index::new("ix", &["b"])],
+        },
+        &set,
+    )
+    .unwrap();
+    let mut dropped = indexed.clone();
+    dropped.slots[1].dropped = true;
+    assert!(Schema::decode(&dropped.encode()).is_none());
+}
+
+/// A table has 4,024 slots over its life, dropped ones counted, and a dropped column's
+/// name can be given to a new column, which gets a new slot.
+#[test]
+fn slots_are_never_given_back_and_names_are() {
+    let set = Collations::new();
+    let mut schema = define("t", &[Column::new("keep", Type::Integer)]).unwrap();
+    for i in 1..4024 {
+        schema = schema
+            .with_column(&Column::new("c", Type::Boolean), &Value::Null, &set)
+            .unwrap();
+        assert_eq!(schema.position("c"), Some(i));
+        if i < 4023 {
+            schema = schema.without_column("c").unwrap();
+        }
+    }
+    assert_eq!(schema.slots.len(), 4024);
+    assert_eq!(schema.live.len(), 2);
+    assert!(matches!(
+        schema.with_column(&Column::new("d", Type::Boolean), &Value::Null, &set),
+        Err(Error::BadDefinition(_))
+    ));
+    assert!(Schema::decode(&schema.encode()).is_some());
 }

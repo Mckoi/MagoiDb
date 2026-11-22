@@ -142,7 +142,10 @@ fn rows_of_every_type_round_trip() {
             .collect();
         let version = rng.next() as u32;
         let body = encode_body(version, &cells, &types, &ids).unwrap();
-        assert_eq!(decode_body(&body, &types), Some((version, cells.clone())));
+        assert_eq!(
+            decode_body(&body, &types, &[]),
+            Some((version, cells.clone()))
+        );
         let row = rng.next() >> rng.below(64);
         let entry = encode_entry(row, &body);
         assert!(!entry.contains(&0xFF));
@@ -167,8 +170,8 @@ fn null_and_empty_differ_and_nan_round_trips() {
     let a = encode_body(1, &empty, &types, &ids).unwrap();
     let b = encode_body(1, &nulls, &types, &ids).unwrap();
     assert_ne!(a, b);
-    assert_eq!(decode_body(&a, &types).unwrap().1, empty);
-    assert_eq!(decode_body(&b, &types).unwrap().1, nulls);
+    assert_eq!(decode_body(&a, &types, &[]).unwrap().1, empty);
+    assert_eq!(decode_body(&b, &types, &[]).unwrap().1, nulls);
     assert_ne!(Value::Real(0.0), Value::Real(-0.0));
     assert_eq!(Value::Real(f64::NAN), Value::Real(f64::NAN));
 }
@@ -186,34 +189,34 @@ fn bodies_that_do_not_read_are_refused() {
     // Bytes left over, and every cut short.
     let mut long = body.clone();
     long.push(0);
-    assert_eq!(decode_body(&long, &types), None);
+    assert_eq!(decode_body(&long, &types, &[]), None);
     for cut in 0..body.len() {
-        assert_eq!(decode_body(&body[..cut], &types), None, "cut at {cut}");
+        assert_eq!(decode_body(&body[..cut], &types, &[]), None, "cut at {cut}");
     }
     // A null bit past the last column; a BOOLEAN that is not 0 or 1; TEXT that is not
     // UTF-8.
     let mut stray = body.clone();
-    stray[5] |= 0x80;
-    assert_eq!(decode_body(&stray, &types), None);
+    stray[7] |= 0x80;
+    assert_eq!(decode_body(&stray, &types, &[]), None);
     let mut boolean = body.clone();
     let at = body.len() - 4;
     assert_eq!(boolean[at], 1);
     boolean[at] = 2;
-    assert_eq!(decode_body(&boolean, &types), None);
+    assert_eq!(decode_body(&boolean, &types, &[]), None);
     let mut utf8 = body.clone();
     let last = utf8.len() - 1;
     utf8[last] = 0xC0;
-    assert_eq!(decode_body(&utf8, &types), None);
+    assert_eq!(decode_body(&utf8, &types, &[]), None);
     // A version of more than 32 bits, or with a byte of 0x80 or more.
     let mut big = body.clone();
     big[0] = 0x10;
-    assert_eq!(decode_body(&big, &types), None);
+    assert_eq!(decode_body(&big, &types, &[]), None);
     let mut high = body.clone();
     high[2] = 0x80;
-    assert_eq!(decode_body(&high, &types), None);
+    assert_eq!(decode_body(&high, &types, &[]), None);
     // A large mark in a column that cannot be large.
     assert_eq!(
-        decode_body(&body, &[Type::Integer, Type::Boolean, Type::Integer]),
+        decode_body(&body, &[Type::Integer, Type::Boolean, Type::Integer], &[]),
         None
     );
 }
@@ -255,4 +258,97 @@ fn a_value_of_the_wrong_type_is_refused() {
             expected: 2
         }
     ));
+}
+
+/// A row written with fewer slots than its table now has reads, in each slot it lacks,
+/// the fill value given, or NULL; its own slots read as written.
+#[test]
+fn a_row_with_fewer_slots_reads_the_fill_values() {
+    let mut rng = Rng::new(11);
+    for _ in 0..300 {
+        let n = 1 + rng.below(20) as usize;
+        let types: Vec<Type> = (0..n).map(|_| TYPES[rng.below(5) as usize]).collect();
+        let ids: Vec<u16> = (1..=n as u16).collect();
+        let written = rng.below(n as u64 + 1) as usize;
+        let cells: Vec<Cell> = types[..written]
+            .iter()
+            .map(|&ty| Cell::Value(value(&mut rng, ty, true)))
+            .collect();
+        let fills: Vec<Option<Value>> = types
+            .iter()
+            .map(|&ty| (!rng.one_in(3)).then(|| value(&mut rng, ty, false)))
+            .collect();
+        let body = encode_body(7, &cells, &types[..written], &ids[..written]).unwrap();
+        let (version, read) = decode_body(&body, &types, &fills).unwrap();
+        assert_eq!(version, 7);
+        assert_eq!(read[..written], cells[..]);
+        for i in written..n {
+            let expected = fills[i].clone().unwrap_or(Value::Null);
+            assert_eq!(read[i], Cell::Value(expected), "slot {i}");
+        }
+        // With no fill values, NULL.
+        let (_, bare) = decode_body(&body, &types, &[]).unwrap();
+        assert!(
+            bare[written..]
+                .iter()
+                .all(|c| *c == Cell::Value(Value::Null))
+        );
+        // A row with more slots than the table is malformed.
+        if written > 0 {
+            assert_eq!(decode_body(&body, &types[..written - 1], &[]), None);
+        }
+    }
+}
+
+/// The count of slots is two bytes, seven bits to a byte, so the escape never lengthens
+/// it; a count with a byte of `0x80` or more does not read, nor one that names null
+/// bits the body lacks.
+#[test]
+fn the_count_of_slots_round_trips_beside_escaped_bytes() {
+    let mut rng = Rng::new(12);
+    for n in [0usize, 1, 7, 8, 9, 126, 127, 128, 254, 255, 256, 4024] {
+        let types = vec![Type::Blob; n];
+        let ids: Vec<u16> = (1..=n as u16).collect();
+        let cells: Vec<Cell> = (0..n)
+            .map(|_| Cell::Value(Value::blob(escapy_bytes(&mut rng, 3))))
+            .collect();
+        let body = encode_body(0xFEFF, &cells, &types, &ids).unwrap();
+        assert_eq!(usize::from(body[5]) << 7 | usize::from(body[6]), n);
+        assert!(body[5] < 0x80 && body[6] < 0x80);
+        assert_eq!(
+            decode_body(&body, &types, &[]),
+            Some((0xFEFF, cells.clone()))
+        );
+        let entry = encode_entry(9, &body);
+        assert_eq!(decode_entry(&entry), Some((9, body.clone())));
+        // The escaped count is the count's own bytes.
+        assert_eq!(entry[10 + escaped_len(&body[..5])..][..2], body[5..7]);
+    }
+    let types = [Type::Integer; 3];
+    let five = || Cell::Value(Value::Integer(5));
+    let body = encode_body(1, &[five(), five(), five()], &types, &[1, 2, 3]).unwrap();
+    let mut high = body.clone();
+    high[6] |= 0x80;
+    assert_eq!(decode_body(&high, &types, &[]), None);
+    let mut more = body.clone();
+    more[5] = 1;
+    assert_eq!(decode_body(&more, &types, &[]), None);
+}
+
+/// A slot of every type, dropped from the table's live columns, is stepped over by the
+/// codec as any other: the store reads every slot, and the handle hides the dropped.
+#[test]
+fn a_value_of_every_type_is_stepped_over_to_the_next_slot() {
+    let mut rng = Rng::new(13);
+    for &ty in &TYPES {
+        for _ in 0..20 {
+            let types = [ty, Type::Integer];
+            let cells = [
+                Cell::Value(value(&mut rng, ty, false)),
+                Cell::Value(Value::Integer(rng.next() as i64)),
+            ];
+            let body = encode_body(3, &cells, &types, &[1, 2]).unwrap();
+            assert_eq!(decode_body(&body, &types, &[]).unwrap().1, cells);
+        }
+    }
 }

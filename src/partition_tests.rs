@@ -2,6 +2,7 @@
 //! protocol, merging, replication and failover, and the model test with faults.
 
 mod bases;
+mod between;
 mod by_hand;
 mod commits;
 mod crashes;

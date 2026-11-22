@@ -184,7 +184,7 @@ fn a_row_too_long_is_refused_and_the_transaction_still_commits() {
 #[test]
 fn the_widest_table_of_not_null_columns_takes_a_row() {
     let (_c, _magoi, db) = setup_tables("tables_rows_widest");
-    let cols: Vec<Column> = (0..896)
+    let cols: Vec<Column> = (0..895)
         .map(|i| Column::new(format!("c{i}"), Type::Boolean).not_null())
         .collect();
     let mut tx = db.begin().unwrap();
@@ -196,7 +196,7 @@ fn the_widest_table_of_not_null_columns_takes_a_row() {
         })
         .unwrap();
     for value in [false, true] {
-        let row = vec![Value::Boolean(value); 896];
+        let row = vec![Value::Boolean(value); 895];
         let id = tx.insert(&t, &row).unwrap();
         assert_eq!(tx.get(&t, id).unwrap(), Some(row));
     }

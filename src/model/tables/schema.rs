@@ -5,23 +5,35 @@
 //! ```text
 //! schema = [layout u8][next column id u16][next index id u16][name]
 //!          [column count u16][column]* [index count u16][index]*
-//! column = [id u16][type u8][nullable u8][name][collation]
+//! column = [id u16][type u8][flags u8][name][collation][fill value]
 //! index  = [id u16][flags u8][name][column count u8][column id u16]*
 //! name   = [length u8][UTF-8 bytes]
 //! ```
 //!
 //! The numbers are big-endian. A collation is a name as a table's name is, empty for a
 //! column that is not TEXT. Types are 0 INTEGER, 1 REAL, 2 TEXT, 3 BLOB, 4 BOOLEAN;
-//! layouts are 0 for rows. An index's flags are 1 unique, 2 primary and 4 a prefix in
-//! each slot, and its columns are named by id, in the index's order.
+//! layouts are 0 for rows. A column's flags are 1 nullable, 2 dropped and 4 a fill
+//! value, which follows the collation only with its flag, encoded as a row holds a
+//! value of the column's type, never large. An index's flags are 1 unique, 2 primary
+//! and 4 a prefix in each slot, and its columns are named by id, in the index's order.
+//!
+//! **Slots** (`docs/schema-change-plan.md`, section 4). The columns are the table's
+//! slots, every column made, in the order made: slot `i` (from 0 here) holds the
+//! column of id `i + 1`, so the next column id is always one past the last slot. A
+//! dropped column keeps its slot, with its type, name and fill value, so that rows
+//! written before the drop still read; nothing else of it is used, and no index names
+//! it. The live columns, those not dropped, are what the handle shows, in slot order.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use super::store::{Layout, Shape};
-use super::value::{Cell, ROW_ID_BYTES, VERSION_BYTES, encode_body, escaped_len};
-use super::{Error, MAX_ROW, Type, Value};
+use super::value::{
+    Cell, ROW_ID_BYTES, SLOTS_BYTES, VERSION_BYTES, decode_cell, encode_body, encode_value,
+    escaped_len,
+};
+use super::{Error, INLINE_MAX, MAX_ROW, Type, Value};
 use crate::collections::{AsciiCaseInsensitive, Bytewise, Collation};
 
 /// The longest name of a table, a column, an index or a collation, in bytes.
@@ -29,6 +41,11 @@ pub const MAX_NAME: usize = 255;
 
 /// The collation a TEXT column has unless it names another.
 pub const DEFAULT_COLLATION: &str = "binary";
+
+/// The most slots a table has over its life, dropped columns counted: a row of NULLs
+/// must fit in [`MAX_ROW`] with its row id, version, count and null bits, each byte of
+/// the null bits taking two once escaped.
+pub(crate) const MAX_SLOTS: usize = (MAX_ROW - ROW_ID_BYTES - VERSION_BYTES - SLOTS_BYTES) / 2 * 8;
 
 /// A column of a table being defined: a name, a type, whether it may hold NULL, and for
 /// TEXT a collation's name.
@@ -191,7 +208,7 @@ pub(crate) struct StoredIndex {
     pub(crate) id: u16,
     /// Its definition, with `prefix` decided.
     pub(crate) def: Index,
-    /// Its columns' positions in the table, in the index's order.
+    /// Its columns' slots, in the index's order.
     pub(crate) positions: Vec<usize>,
 }
 
@@ -201,6 +218,16 @@ impl StoredIndex {
     }
 }
 
+/// A column's place in a stored row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Slot {
+    /// The column, a TEXT column's collation filled in.
+    pub(crate) column: Column,
+    pub(crate) dropped: bool,
+    /// What the column holds in a row written before it was added.
+    pub(crate) fill: Option<Value>,
+}
+
 /// A table's schema as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Schema {
@@ -208,10 +235,12 @@ pub(crate) struct Schema {
     pub(crate) layout: Layout,
     pub(crate) next_column: u16,
     pub(crate) next_index: u16,
-    /// The columns' ids, in column order.
-    pub(crate) ids: Vec<u16>,
-    /// The columns, in column order, a TEXT column's collation filled in.
-    pub(crate) columns: Vec<Column>,
+    /// Every slot, in slot order: slot `i` holds the column of id `i + 1`.
+    pub(crate) slots: Vec<Slot>,
+    /// The live columns, in slot order: what the handle shows.
+    pub(crate) live: Vec<Column>,
+    /// The slot of each live column, in slot order.
+    pub(crate) live_slots: Vec<usize>,
     /// The indexes, in the order defined.
     pub(crate) indexes: Vec<StoredIndex>,
 }
@@ -224,66 +253,23 @@ impl Schema {
         if def.columns.is_empty() {
             return Err(Error::BadDefinition("a table has at least one column"));
         }
-        // A row of NULLs must fit: the row id, the version and the null bits, each byte
-        // of which may take two once escaped.
-        if ROW_ID_BYTES + VERSION_BYTES + 2 * def.columns.len().div_ceil(8) > MAX_ROW {
+        if def.columns.len() > MAX_SLOTS {
             return Err(Error::BadDefinition("too many columns for a row to fit"));
         }
-        let mut columns = Vec::with_capacity(def.columns.len());
+        let mut slots = Vec::with_capacity(def.columns.len());
         for (i, column) in def.columns.iter().enumerate() {
             check_name(&column.name, "a column's name is 1 to 255 bytes")?;
             if def.columns[..i].iter().any(|c| c.name == column.name) {
                 return Err(Error::DuplicateColumn(column.name.clone()));
             }
-            let mut column = column.clone();
-            match (column.ty, &column.collation) {
-                (Type::Text, None) => column.collation = Some(DEFAULT_COLLATION.to_string()),
-                (Type::Text, Some(name)) => {
-                    check_name(name, "a collation's name is 1 to 255 bytes")?;
-                    if !collations.contains(name) {
-                        return Err(Error::NoCollation(name.clone()));
-                    }
-                }
-                (_, Some(_)) => {
-                    return Err(Error::BadDefinition("a collation is for TEXT columns"));
-                }
-                (_, None) => {}
-            }
-            columns.push(column);
+            slots.push(Slot {
+                column: checked_column(column, collations)?,
+                dropped: false,
+                fill: None,
+            });
         }
-        let n = u16::try_from(columns.len()).expect("checked against the row's length");
-        // The smallest row the columns can hold must fit too: NULL where a column allows
-        // it, otherwise the shortest value of its type.
-        let smallest: Vec<Cell> = columns
-            .iter()
-            .map(|c| {
-                Cell::Value(match (c.nullable, c.ty) {
-                    (true, _) => Value::Null,
-                    (false, Type::Integer) => Value::Integer(0),
-                    (false, Type::Real) => Value::Real(0.0),
-                    (false, Type::Boolean) => Value::Boolean(false),
-                    (false, Type::Text) => Value::Text(String::new()),
-                    (false, Type::Blob) => Value::Blob(Vec::new()),
-                })
-            })
-            .collect();
-        let types: Vec<Type> = columns.iter().map(|c| c.ty).collect();
-        let ids: Vec<u16> = (1..=n).collect();
-        let body = encode_body(1, &smallest, &types, &ids)?;
-        if ROW_ID_BYTES + escaped_len(&body) > MAX_ROW {
-            return Err(Error::BadDefinition(
-                "the smallest row of these columns does not fit",
-            ));
-        }
-        let mut schema = Self {
-            name: def.name.to_string(),
-            layout: Layout::Rows,
-            next_column: n + 1,
-            next_index: 1,
-            ids,
-            columns,
-            indexes: Vec::new(),
-        };
+        let mut schema = Self::of_slots(def.name.to_string(), Layout::Rows, slots, 1, Vec::new());
+        schema.check_smallest()?;
         if def.indexes.len() >= usize::from(u16::MAX) {
             return Err(Error::BadDefinition("too many indexes"));
         }
@@ -293,11 +279,73 @@ impl Schema {
         Ok(schema)
     }
 
-    /// Adds an index to a schema being defined, with the next index id.
-    fn add_index(&mut self, index: &Index, collations: &Collations) -> Result<(), Error> {
+    /// A schema of these slots and indexes, with its live columns worked out and the
+    /// next column id one past the last slot.
+    fn of_slots(
+        name: String,
+        layout: Layout,
+        slots: Vec<Slot>,
+        next_index: u16,
+        indexes: Vec<StoredIndex>,
+    ) -> Self {
+        let live_slots: Vec<usize> = (0..slots.len()).filter(|&i| !slots[i].dropped).collect();
+        let live = live_slots
+            .iter()
+            .map(|&i| slots[i].column.clone())
+            .collect();
+        Self {
+            name,
+            layout,
+            next_column: id_of(slots.len()),
+            next_index,
+            slots,
+            live,
+            live_slots,
+            indexes,
+        }
+    }
+
+    /// Refuses a schema whose smallest row does not fit: NULL in a dropped slot and
+    /// wherever a column allows it, otherwise the shortest value of its type.
+    fn check_smallest(&self) -> Result<(), Error> {
+        let smallest: Vec<Cell> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let c = &slot.column;
+                Cell::Value(match (slot.dropped || c.nullable, c.ty) {
+                    (true, _) => Value::Null,
+                    (false, Type::Integer) => Value::Integer(0),
+                    (false, Type::Real) => Value::Real(0.0),
+                    (false, Type::Boolean) => Value::Boolean(false),
+                    (false, Type::Text) => Value::Text(String::new()),
+                    (false, Type::Blob) => Value::Blob(Vec::new()),
+                })
+            })
+            .collect();
+        let types: Vec<Type> = self.slots.iter().map(|s| s.column.ty).collect();
+        let ids: Vec<u16> = (0..self.slots.len()).map(id_of).collect();
+        let body = encode_body(1, &smallest, &types, &ids)?;
+        if ROW_ID_BYTES + escaped_len(&body) > MAX_ROW {
+            return Err(Error::BadDefinition(
+                "the smallest row of these columns does not fit",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds an index, with the next index id, checked as `create_table` checks one.
+    pub(crate) fn add_index(
+        &mut self,
+        index: &Index,
+        collations: &Collations,
+    ) -> Result<(), Error> {
         check_name(&index.name, "an index's name is 1 to 255 bytes")?;
         if self.indexes.iter().any(|i| i.def.name == index.name) {
             return Err(Error::BadDefinition("two indexes of one name"));
+        }
+        if self.next_index == u16::MAX {
+            return Err(Error::BadDefinition("too many indexes"));
         }
         if index.columns.is_empty() || index.columns.len() > usize::from(u8::MAX) {
             return Err(Error::BadDefinition("an index has 1 to 255 columns"));
@@ -310,7 +358,7 @@ impl Schema {
             if index.columns[..i].contains(name) {
                 return Err(Error::BadDefinition("an index names a column twice"));
             }
-            if index.primary && self.columns[position].nullable {
+            if index.primary && self.slots[position].column.nullable {
                 return Err(Error::BadDefinition(
                     "a primary key's columns are not nullable",
                 ));
@@ -320,7 +368,7 @@ impl Schema {
         if index.primary && self.indexes.iter().any(|i| i.def.primary) {
             return Err(Error::BadDefinition("a table has at most one primary key"));
         }
-        let first = &self.columns[positions[0]];
+        let first = &self.slots[positions[0]].column;
         let prefix = match (first.ty, index.prefix) {
             (Type::Integer | Type::Real | Type::Boolean, asked) => asked.unwrap_or(true),
             (Type::Blob, asked) => asked.unwrap_or(false),
@@ -345,20 +393,186 @@ impl Schema {
         Ok(())
     }
 
+    /// The schema with `column` added in the next slot, holding `fill` in every row
+    /// written before it (`Value::Null` gives none). Refused, as `add_column` documents
+    /// it: a name a live column has ([`Error::DuplicateColumn`]), a fill value of
+    /// another type ([`Error::WrongValue`]), NULL for a NOT NULL column
+    /// ([`Error::NotNull`]), a TEXT or BLOB fill value over [`INLINE_MAX`] bytes, no
+    /// slot left, or a smallest row that no longer fits ([`Error::BadDefinition`]), and
+    /// a collation as `create_table` refuses one.
+    pub(crate) fn with_column(
+        &self,
+        column: &Column,
+        fill: &Value,
+        collations: &Collations,
+    ) -> Result<Self, Error> {
+        check_name(&column.name, "a column's name is 1 to 255 bytes")?;
+        if self.position(&column.name).is_some() {
+            return Err(Error::DuplicateColumn(column.name.clone()));
+        }
+        let column = checked_column(column, collations)?;
+        if self.slots.len() >= MAX_SLOTS {
+            return Err(Error::BadDefinition("no slot left in the table"));
+        }
+        let id = id_of(self.slots.len());
+        let fill = match fill.type_of() {
+            None if !column.nullable => return Err(Error::NotNull(column.name.clone())),
+            None => None,
+            Some(ty) if ty != column.ty => {
+                return Err(Error::WrongValue {
+                    column: id,
+                    expected: column.ty,
+                });
+            }
+            Some(_) => Some(fill.clone()),
+        };
+        if fill
+            .as_ref()
+            .and_then(Value::string_bytes)
+            .is_some_and(|b| b.len() > INLINE_MAX)
+        {
+            return Err(Error::BadDefinition("a fill value is at most 255 bytes"));
+        }
+        let mut slots = self.slots.clone();
+        slots.push(Slot {
+            column,
+            dropped: false,
+            fill,
+        });
+        let schema = Self::of_slots(
+            self.name.clone(),
+            self.layout,
+            slots,
+            self.next_index,
+            self.indexes.clone(),
+        );
+        schema.check_smallest()?;
+        Ok(schema)
+    }
+
+    /// The schema with the live column `name` dropped: its slot kept and marked.
+    /// Refused if there is no such column ([`Error::NoColumn`]), an index names it
+    /// ([`Error::ColumnInUse`]), or it is the last live column
+    /// ([`Error::BadDefinition`]).
+    pub(crate) fn without_column(&self, name: &str) -> Result<Self, Error> {
+        let Some(slot) = self.position(name) else {
+            return Err(Error::NoColumn(name.to_string()));
+        };
+        if let Some(index) = self.indexes.iter().find(|i| i.positions.contains(&slot)) {
+            return Err(Error::ColumnInUse {
+                column: name.to_string(),
+                index: index.def.name.clone(),
+            });
+        }
+        if self.live.len() == 1 {
+            return Err(Error::BadDefinition("a table has at least one column"));
+        }
+        let mut slots = self.slots.clone();
+        slots[slot].dropped = true;
+        Ok(Self::of_slots(
+            self.name.clone(),
+            self.layout,
+            slots,
+            self.next_index,
+            self.indexes.clone(),
+        ))
+    }
+
+    /// The schema with `index` added, checked as `create_table` checks one, and the new
+    /// index's id.
+    pub(crate) fn with_index(
+        &self,
+        index: &Index,
+        collations: &Collations,
+    ) -> Result<(Self, u16), Error> {
+        let mut schema = self.clone();
+        schema.add_index(index, collations)?;
+        let id = schema.indexes.last().expect("just added").id;
+        Ok((schema, id))
+    }
+
+    /// The schema without the index named `name`, and that index's id. Refused if there
+    /// is none ([`Error::NoIndex`]).
+    pub(crate) fn without_index(&self, name: &str) -> Result<(Self, u16), Error> {
+        let Some(at) = self.indexes.iter().position(|i| i.def.name == name) else {
+            return Err(Error::NoIndex(name.to_string()));
+        };
+        let mut schema = self.clone();
+        let index = schema.indexes.remove(at);
+        Ok((schema, index.id))
+    }
+
+    /// Whether this schema follows from `old` by the changes the handle makes
+    /// (`docs/schema-change-plan.md`, section 7, step 2): the same name and layout;
+    /// every old slot there with the same column and fill value, a dropped mark added or
+    /// kept; new slots after them, each nullable or with a fill value; the live
+    /// columns' names distinct; every old index as it was or gone; and new indexes with
+    /// ids from the old schema's next, their names distinct.
+    pub(crate) fn follows_from(&self, old: &Schema) -> bool {
+        if self.name != old.name
+            || self.layout != old.layout
+            || self.slots.len() < old.slots.len()
+            || self.next_index < old.next_index
+        {
+            return false;
+        }
+        for (o, n) in old.slots.iter().zip(&self.slots) {
+            if o.column != n.column || o.fill != n.fill || (o.dropped && !n.dropped) {
+                return false;
+            }
+        }
+        if self.slots[old.slots.len()..]
+            .iter()
+            .any(|n| !n.column.nullable && n.fill.is_none())
+        {
+            return false;
+        }
+        for (i, column) in self.live.iter().enumerate() {
+            if self.live[..i].iter().any(|c| c.name == column.name) {
+                return false;
+            }
+        }
+        for (i, index) in self.indexes.iter().enumerate() {
+            if self.indexes[..i]
+                .iter()
+                .any(|j| j.def.name == index.def.name)
+            {
+                return false;
+            }
+            let kept = match old.indexes.iter().find(|o| o.id == index.id) {
+                Some(o) => o == index,
+                None => index.id >= old.next_index && index.id < self.next_index,
+            };
+            if !kept {
+                return false;
+            }
+        }
+        true
+    }
+
     /// What the store needs of the table `table`.
     pub(crate) fn shape(&self, table: u32) -> Shape {
         let columns: Vec<(u16, Type)> = self
-            .ids
+            .slots
             .iter()
-            .zip(&self.columns)
-            .map(|(&id, c)| (id, c.ty))
+            .enumerate()
+            .map(|(i, s)| (id_of(i), s.column.ty))
             .collect();
-        Shape::new(table, self.layout, &columns)
+        let fills = self.slots.iter().map(|s| s.fill.clone()).collect();
+        Shape::new(table, self.layout, &columns).with_fills(fills)
     }
 
-    /// The position of the column named `name`.
+    /// The column id of slot `slot`.
+    pub(crate) fn id_of(&self, slot: usize) -> u16 {
+        id_of(slot)
+    }
+
+    /// The slot of the live column named `name`.
     pub(crate) fn position(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == name)
+        self.live_slots
+            .iter()
+            .copied()
+            .find(|&i| self.slots[i].column.name == name)
     }
 
     /// The index named `name`.
@@ -366,33 +580,44 @@ impl Schema {
         self.indexes.iter().find(|i| i.def.name == name)
     }
 
-    /// Refuses a value of another type than its column's, or a NULL in a column that
-    /// is not nullable.
-    pub(crate) fn check_value(&self, position: usize, value: &Value) -> Result<(), Error> {
-        let column = &self.columns[position];
+    /// Refuses a value of another type than the column's in slot `slot`, or a NULL in
+    /// a column that is not nullable.
+    pub(crate) fn check_value(&self, slot: usize, value: &Value) -> Result<(), Error> {
+        let column = &self.slots[slot].column;
         match value.type_of() {
             None if !column.nullable => Err(Error::NotNull(column.name.clone())),
             Some(ty) if ty != column.ty => Err(Error::WrongValue {
-                column: self.ids[position],
+                column: id_of(slot),
                 expected: column.ty,
             }),
             _ => Ok(()),
         }
     }
 
-    /// Refuses a whole row: the number of values, then each as
-    /// [`check_value`](Self::check_value) does.
+    /// Refuses a whole row, a value for each live column: the number of values, then
+    /// each as [`check_value`](Self::check_value) does.
     pub(crate) fn check_row(&self, values: &[Value]) -> Result<(), Error> {
-        if values.len() != self.columns.len() {
+        if values.len() != self.live.len() {
             return Err(Error::ColumnCount {
                 given: values.len(),
-                expected: self.columns.len(),
+                expected: self.live.len(),
             });
         }
-        for (i, value) in values.iter().enumerate() {
-            self.check_value(i, value)?;
+        for (&slot, value) in self.live_slots.iter().zip(values) {
+            self.check_value(slot, value)?;
         }
         Ok(())
+    }
+
+    /// A row's values for every slot, from its values for the live columns: NULL in
+    /// each dropped slot.
+    pub(crate) fn expand(&self, values: &[Value]) -> Vec<Value> {
+        debug_assert_eq!(values.len(), self.live.len());
+        let mut out = vec![Value::Null; self.slots.len()];
+        for (&slot, value) in self.live_slots.iter().zip(values) {
+            out[slot] = value.clone();
+        }
+        out
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -400,14 +625,22 @@ impl Schema {
         out.extend_from_slice(&self.next_column.to_be_bytes());
         out.extend_from_slice(&self.next_index.to_be_bytes());
         put_name(&self.name, &mut out);
-        let n = u16::try_from(self.columns.len()).expect("at most u16::MAX columns");
+        let n = u16::try_from(self.slots.len()).expect("at most MAX_SLOTS slots");
         out.extend_from_slice(&n.to_be_bytes());
-        for (&id, column) in self.ids.iter().zip(&self.columns) {
-            out.extend_from_slice(&id.to_be_bytes());
+        for (i, slot) in self.slots.iter().enumerate() {
+            let column = &slot.column;
+            out.extend_from_slice(&id_of(i).to_be_bytes());
             out.push(type_code(column.ty));
-            out.push(u8::from(column.nullable));
+            out.push(
+                u8::from(column.nullable)
+                    | u8::from(slot.dropped) << 1
+                    | u8::from(slot.fill.is_some()) << 2,
+            );
             put_name(&column.name, &mut out);
             put_name(column.collation.as_deref().unwrap_or(""), &mut out);
+            if let Some(fill) = &slot.fill {
+                encode_value(fill, &mut out);
+            }
         }
         let n = u16::try_from(self.indexes.len()).expect("at most u16::MAX indexes");
         out.extend_from_slice(&n.to_be_bytes());
@@ -421,31 +654,36 @@ impl Schema {
             put_name(&index.def.name, &mut out);
             out.push(u8::try_from(index.positions.len()).expect("checked"));
             for &position in &index.positions {
-                out.extend_from_slice(&self.ids[position].to_be_bytes());
+                out.extend_from_slice(&id_of(position).to_be_bytes());
             }
         }
         out
     }
 
     /// The schema `bytes` hold: `None` if they do not read as one, or have bytes left
-    /// over.
+    /// over. A column whose id is not its slot's, a fill value that is not of its
+    /// column's type, a next column id that is not one past the last slot, and an index
+    /// that names a dropped column, are refused.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = bytes;
         let layout = Layout::from_code(take_u8(&mut r)?)?;
         let next_column = take_u16(&mut r)?;
         let next_index = take_u16(&mut r)?;
         let name = take_name(&mut r)?;
-        let n = take_u16(&mut r)?;
-        let mut ids = Vec::new();
-        let mut columns = Vec::new();
-        for _ in 0..n {
-            ids.push(take_u16(&mut r)?);
+        let n = usize::from(take_u16(&mut r)?);
+        if n > MAX_SLOTS || next_column != id_of(n) {
+            return None;
+        }
+        let mut slots = Vec::new();
+        for i in 0..n {
+            if take_u16(&mut r)? != id_of(i) {
+                return None;
+            }
             let ty = type_from_code(take_u8(&mut r)?)?;
-            let nullable = match take_u8(&mut r)? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            };
+            let flags = take_u8(&mut r)?;
+            if flags >> 3 != 0 {
+                return None;
+            }
             let name = take_name(&mut r)?;
             let collation = take_name(&mut r)?;
             let collation = match (ty, collation.is_empty()) {
@@ -453,11 +691,27 @@ impl Schema {
                 (_, true) if ty != Type::Text => None,
                 _ => return None,
             };
-            columns.push(Column {
-                name,
-                ty,
-                nullable,
-                collation,
+            let fill = if flags & 4 != 0 {
+                match decode_cell(ty, &mut r)? {
+                    Cell::Value(value)
+                        if value.string_bytes().is_none_or(|b| b.len() <= INLINE_MAX) =>
+                    {
+                        Some(value)
+                    }
+                    _ => return None,
+                }
+            } else {
+                None
+            };
+            slots.push(Slot {
+                column: Column {
+                    name,
+                    ty,
+                    nullable: flags & 1 != 0,
+                    collation,
+                },
+                dropped: flags & 2 != 0,
+                fill,
             });
         }
         let n = take_u16(&mut r)?;
@@ -473,10 +727,13 @@ impl Schema {
             let mut positions = Vec::new();
             let mut names = Vec::new();
             for _ in 0..count {
-                let column = take_u16(&mut r)?;
-                let position = ids.iter().position(|&id| id == column)?;
-                positions.push(position);
-                names.push(columns[position].name.clone());
+                let slot = usize::from(take_u16(&mut r)?).checked_sub(1)?;
+                let column = slots.get(slot)?;
+                if column.dropped {
+                    return None;
+                }
+                positions.push(slot);
+                names.push(column.column.name.clone());
             }
             if positions.is_empty() {
                 return None;
@@ -493,16 +750,35 @@ impl Schema {
                 positions,
             });
         }
-        r.is_empty().then_some(Self {
-            name,
-            layout,
-            next_column,
-            next_index,
-            ids,
-            columns,
-            indexes,
-        })
+        r.is_empty()
+            .then(|| Self::of_slots(name, layout, slots, next_index, indexes))
     }
+}
+
+/// The column id of slot `slot`, from 0: the slot's number from 1.
+fn id_of(slot: usize) -> u16 {
+    u16::try_from(slot + 1).expect("at most MAX_SLOTS slots")
+}
+
+/// A column checked as `create_table` checks one, its collation filled in: a
+/// collation on TEXT only, of 1 to 255 bytes, known to `collations`. The caller checks
+/// the name.
+fn checked_column(column: &Column, collations: &Collations) -> Result<Column, Error> {
+    let mut column = column.clone();
+    match (column.ty, &column.collation) {
+        (Type::Text, None) => column.collation = Some(DEFAULT_COLLATION.to_string()),
+        (Type::Text, Some(name)) => {
+            check_name(name, "a collation's name is 1 to 255 bytes")?;
+            if !collations.contains(name) {
+                return Err(Error::NoCollation(name.clone()));
+            }
+        }
+        (_, Some(_)) => {
+            return Err(Error::BadDefinition("a collation is for TEXT columns"));
+        }
+        (_, None) => {}
+    }
+    Ok(column)
 }
 
 fn check_name(name: &str, why: &'static str) -> Result<(), Error> {

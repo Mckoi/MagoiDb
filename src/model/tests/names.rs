@@ -409,6 +409,7 @@ fn the_client_and_the_replay_agree() {
             base: (index, base),
             head: (index + 1, head),
             proposal,
+            between: None,
         };
         tree.reopen(head.root());
         assert_eq!(
@@ -422,6 +423,7 @@ fn the_client_and_the_replay_agree() {
                 base: (1, at),
                 head: (1, at),
                 proposal: at,
+                between: None,
             };
             let merge = Merge::new(&job, tree);
             set.iter(&merge.head())
@@ -487,6 +489,7 @@ fn a_failed_read_in_the_merge_is_a_failure() {
             base: (1, from),
             head: (1, from),
             proposal: from,
+            between: None,
         };
         f(&mut Merge::new(&job, tree));
         // The write set and the stamp, keeping the log `f` wrote.
@@ -533,6 +536,7 @@ fn a_failed_read_in_the_merge_is_a_failure() {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     // How many reads a merge makes.
     tree.reopen(head.root());
@@ -557,6 +561,7 @@ fn a_failed_read_in_the_merge_is_a_failure() {
         base: (1, merged),
         head: (1, merged),
         proposal: merged,
+        between: None,
     };
     let merge = Merge::new(&job, &mut tree);
     let all: BTreeSet<String> = set

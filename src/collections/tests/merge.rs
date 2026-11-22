@@ -19,6 +19,7 @@ fn only(at: Snapshot) -> Proposal {
         base: (1, at),
         head: (1, at),
         proposal: at,
+        between: None,
     }
 }
 
@@ -60,6 +61,7 @@ fn a_string_set_and_a_sorted_map_run_on_a_merge() {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     let mut merge = Merge::new(&job, &mut tree);
     replay(&mut merge);

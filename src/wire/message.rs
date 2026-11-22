@@ -463,6 +463,9 @@ pub enum Message {
     NotReady,
 
     // A partition's primary and its merge worker.
+    /// `between` holds the root of each entry after the base and before the head,
+    /// oldest first, leaving out an entry whose root is the root before it, or `None`
+    /// when there were more than the server sends.
     Evaluate {
         job: u64,
         base_index: u64,
@@ -470,6 +473,7 @@ pub enum Message {
         head_index: u64,
         head_root: Option<u128>,
         proposal: Option<u128>,
+        between: Option<Vec<Option<u128>>>,
     },
     Verdict {
         job: u64,
@@ -1154,6 +1158,7 @@ impl Message {
                 head_index,
                 head_root,
                 proposal,
+                between,
             } => {
                 w.u64(*job);
                 w.u64(*base_index);
@@ -1161,6 +1166,16 @@ impl Message {
                 w.u64(*head_index);
                 w.option_u128(*head_root);
                 w.option_u128(*proposal);
+                match between {
+                    None => w.u8(0),
+                    Some(roots) => {
+                        w.u8(1);
+                        w.u32(u32::try_from(roots.len()).expect("a frame's worth"));
+                        for root in roots {
+                            w.option_u128(*root);
+                        }
+                    }
+                }
             }
             Message::Verdict { job, outcome } => {
                 w.u64(*job);
@@ -1477,6 +1492,24 @@ impl Message {
                 head_index: r.u64()?,
                 head_root: r.option_u128()?,
                 proposal: r.option_u128()?,
+                between: match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let n = r.u32()? as usize;
+                        // Each root takes at least a byte: a count past what is left
+                        // cannot be one.
+                        if n > r.remaining() {
+                            return Err(WireError::Invalid("more roots than bytes"));
+                        }
+                        // Grown as it reads: a count is not trusted with an allocation.
+                        let mut roots = Vec::with_capacity(n.min(4096));
+                        for _ in 0..n {
+                            roots.push(r.option_u128()?);
+                        }
+                        Some(roots)
+                    }
+                    _ => return Err(WireError::Invalid("an option tag is neither 0 nor 1")),
+                },
             },
             VERDICT => Message::Verdict {
                 job: r.u64()?,

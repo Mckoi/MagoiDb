@@ -18,8 +18,11 @@ the library `db::model`. Read [`introduction.md`](introduction.md) and
   - the **base**: the version the client's transaction started from;
   - the **head**: the last committed version, which may be later than the base;
   - the **proposal**: the version the client built.
-- **It never reads the commits between the base and the head.** It compares the three
-  trees directly, so its cost does not grow with how many commits went by.
+- **It compares the three trees directly**, so its cost does not grow with how many
+  commits went by. It may also read the entries between the base and the head, whose
+  roots the job carries, up to the partition server's `max_between` (4,096 by
+  default); most functions never do. `tables` reads their logs to bring an index built
+  beside other writers in line with the rows they wrote.
 - **It answers one of three things:**
 
 | Answer | Effect | When |
@@ -305,8 +308,17 @@ A merge function wraps what it is given, `Merge::new(job, tree)`:
 - As a `Snapshot`, `Merge` reads the merged tree so far: the head, with the edits made
   through it. That is what a rule must be checked against. As an `Edit`, it takes any
   key.
-- `merge.job()` gives the base, the head and the proposal; `job().base_is_head()` tells
-  whether anything was committed since the base.
+- `merge.job()` gives the job, a `Proposal`: `base` and `head` (each an index and a
+  version), `proposal`, and `between`, the version of each entry after the base and
+  before the head, oldest first, leaving out an entry whose root is the one before it
+  (a no-op entry is one), or `None` when there were more than the partition server
+  sends. `job().base_is_head()` tells whether anything was committed since the base.
+- `merge.between()` gives an `At` for each entry between and then the head, oldest
+  first, or `None` when the job carried no roots. `model::read_log(&at, key, f)` reads
+  a log at one of them, calling `f` with each entry, in pieces of 64 KiB as `replay`
+  reads the proposal's; a log that does not decode is a violation with no detail. A
+  merge that reads many has its cost grow with them: it must count, and stop with an
+  answer, well before `evaluate_timeout`, since it has no clock.
 - `merge.unchanged(key)`: whether the head left the record as the base had it.
   `merge.take(key)`: makes the merged record the proposal's, by graft, removing it if
   the proposal has none. `merge.graft(from, key, offset)`: puts version `from`'s

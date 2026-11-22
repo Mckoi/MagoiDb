@@ -48,9 +48,12 @@
 //! ([`Db`], [`Tx`], [`View`]), with each row's version, the log and the commit stamp;
 //! indexes and unique keys, kept by the client ([`Index`]); and a merge function
 //! ([`Tables`]) that accepts a commit built on the head and, off it, replays its
-//! leases, creates, drops and schema assertions, takes each table it wrote whole if
-//! the head left the table alone, and otherwise replays its rows, checking each row's
-//! version and the unique keys on the head. A refusal is a serialization failure, to
+//! leases, creates, drops, alters and schema assertions, takes each table it wrote
+//! whole if the head left the table alone, and otherwise replays its rows, checking
+//! each row's version and the unique keys on the head. A table's schema can change
+//! after it is created (`docs/schema-change-plan.md`): [`Tx::add_column`],
+//! [`Tx::drop_column`], [`Tx::create_index`] and [`Tx::drop_index`], which write no
+//! row; an index built beside other writers is caught up in the merge. A refusal is a serialization failure, to
 //! run again, or a constraint violation; [`Rejection::of`] tells them apart, and
 //! [`worth_another_attempt`] says which a commit loop runs again.
 //!
@@ -86,7 +89,7 @@
 //!
 //! Table ids run from 1 to `u32::MAX - 1`. The model's own records are at the system
 //! keys, inside table `u32::MAX`, which is never issued: [`STAMP`], [`LOG`],
-//! [`CATALOG`] and [`TABLE_IDS`].
+//! [`CATALOG`], [`TABLE_IDS`] and [`SCHEMA_CHANGES`].
 
 mod catalog;
 mod handle;
@@ -107,7 +110,10 @@ use std::sync::Arc;
 pub use handle::{Db, Rows, Tx, View};
 pub use index::IndexRows;
 pub use lease::LEASE_IDS;
-pub use merge::{Rejection, Tables, worth_another_attempt};
+pub use merge::{
+    CATCH_UP_LOG_BYTES, CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN, Rejection, Tables,
+    worth_another_attempt,
+};
 pub use schema::{Collations, Column, DEFAULT_COLLATION, Index, MAX_NAME, TableDef};
 pub use value::{Type, Value};
 
@@ -132,8 +138,9 @@ pub fn register_with<S: BlockStore + 'static>(registry: &mut Registry<S>, collat
 }
 
 /// A table's handle: its id and its schema, as read from one version of the partition.
-/// Cheap to clone. A transaction's first edit of a table checks that the table is in
-/// its tree as the handle has it.
+/// Cheap to clone. Every call on a table, read or write, checks that the table is in
+/// the transaction's or view's tree as the handle has it; a change of schema returns a
+/// new handle, and the old one is refused from then on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     id: u32,
@@ -152,9 +159,9 @@ impl Table {
         &self.schema.name
     }
 
-    /// The columns, in order.
+    /// The columns, in order: the live ones, those not dropped.
     pub fn columns(&self) -> &[Column] {
-        &self.schema.columns
+        &self.schema.live
     }
 
     /// The indexes, in the order defined, each with its slots' form decided.
@@ -162,9 +169,9 @@ impl Table {
         self.schema.indexes.iter().map(|i| &i.def)
     }
 
-    /// The id of the column named `name`.
+    /// The id of the live column named `name`.
     pub fn column_id(&self, name: &str) -> Option<u16> {
-        self.schema.position(name).map(|i| self.schema.ids[i])
+        self.schema.position(name).map(|i| self.schema.id_of(i))
     }
 
     fn shape(&self) -> Shape {
@@ -183,6 +190,12 @@ pub const CATALOG: RecordKey = RecordKey::from_u128(u128::MAX - 2);
 
 /// The sequence table ids are taken from.
 pub const TABLE_IDS: RecordKey = RecordKey::from_u128(u128::MAX - 3);
+
+/// The schema count: a `Sequence` that every commit which changes a schema adds 1 to,
+/// once (`create_table`, `load_table`, `drop_table`, and the four calls that alter a
+/// table). The merge refuses a change of schema made beside another, on any table, by
+/// it.
+pub const SCHEMA_CHANGES: RecordKey = RecordKey::from_u128(u128::MAX - 4);
 
 /// The longest row entry, in bytes, without the `0xFF` that ends it: the row id, the
 /// version, the null bits and the values, escaped. It is `DelimitedList`'s default
@@ -273,8 +286,15 @@ pub enum Error {
     DuplicateColumn(String),
     /// A collation the handle's set does not have.
     NoCollation(String),
-    /// No column of this name: in `update`, or in an index's definition.
+    /// No column of this name: in `update`, in an index's definition, or given to
+    /// `drop_column`.
     NoColumn(String),
+    /// `drop_column`: the index named here names the column.
+    ColumnInUse { column: String, index: String },
+    /// A transaction that built an index on this table, a table of its base, writes no
+    /// rows of it, before the build or after: `create_index` after a row's write, or a
+    /// write after `create_index`.
+    BuildWithRows(String),
     /// No index of this name.
     NoIndex(String),
     /// A unique index already holds the key for the row named here.
@@ -341,6 +361,13 @@ impl fmt::Display for Error {
             Error::DuplicateColumn(name) => write!(f, "two columns named {name:?}"),
             Error::NoCollation(name) => write!(f, "no collation {name:?}"),
             Error::NoColumn(name) => write!(f, "no column {name:?}"),
+            Error::ColumnInUse { column, index } => {
+                write!(f, "the index {index:?} names the column {column:?}")
+            }
+            Error::BuildWithRows(name) => write!(
+                f,
+                "a transaction that builds an index on {name:?} writes no rows of it"
+            ),
             Error::NoIndex(name) => write!(f, "no index {name:?}"),
             Error::Duplicate { index, row } => {
                 write!(f, "the unique index {index:?} holds the key for row {row}")

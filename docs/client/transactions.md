@@ -196,7 +196,7 @@ attempt writes a loop, from the parts in `db::model`:
 | `backoff.another_after(attempt)` | Whether attempt `attempt`, counted from 1, may be followed by another. |
 | `backoff.bound(attempt)` | The bound of the wait after attempt `attempt`: `first` doubled `attempt - 1` times, at most `max`. |
 | `backoff.wait(&partition, attempt)` | Waits a random time up to that bound, through `Partition::pause_up_to`, and returns the wait. |
-| `worth_another_attempt(&reason)` | True for `Stale`, `Conflict` and `BaseTooOld`, the rejections an attempt from the new head can cure. On a `tables` partition use `tables::worth_another_attempt` instead, which says no to a constraint violation ([`tables.md`](tables.md), section 7). |
+| `worth_another_attempt(&reason)` | True for `Stale`, `Conflict` and `BaseTooOld`, the rejections an attempt from the new head can cure. On a `tables` partition use `tables::worth_another_attempt` instead, which says no to a constraint violation ([`tables.md`](tables.md), section 8). |
 
 A loop made of them:
 

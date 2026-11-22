@@ -53,6 +53,11 @@ use log::Log;
 pub(crate) use log::read as read_log;
 use replicate::Primary;
 
+/// The default of [`PartitionServerConfig::max_between`]: 4,096 entries, whose logs the
+/// table model's catch-up reads in about 3.7 seconds on the second machine
+/// (`docs/schema-change-plan.md`, step 1).
+pub const MAX_BETWEEN: usize = 4096;
+
 /// Settings of a partition server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionServerConfig {
@@ -70,6 +75,11 @@ pub struct PartitionServerConfig {
     pub max_queue: usize,
     /// How long a worker may take over one job.
     pub evaluate_timeout: Duration,
+    /// The most roots of the entries between a commit's base and the head that an
+    /// `Evaluate` carries, for a merge function that reads them
+    /// (`docs/schema-change-plan.md`, section 9). Past it, the job carries none, and says
+    /// so.
+    pub max_between: usize,
     /// The most entries in one `Append`.
     pub append_batch: usize,
     /// The memory budget of the worker's tree.
@@ -82,8 +92,9 @@ pub struct PartitionServerConfig {
 
 impl Default for PartitionServerConfig {
     /// A heartbeat and a retry a second, a synced log, bases up to an hour old, 64
-    /// queued commits, 30 seconds a job, 1024 entries an `Append`, and for the worker a
-    /// 64 MiB tree, a 16 MiB cache and a 5-second block timeout.
+    /// queued commits, 30 seconds a job, the roots of up to 4,096 entries between, 1024
+    /// entries an `Append`, and for the worker a 64 MiB tree, a 16 MiB cache and a
+    /// 5-second block timeout.
     fn default() -> Self {
         Self {
             heartbeat_interval: Duration::from_secs(1),
@@ -92,6 +103,7 @@ impl Default for PartitionServerConfig {
             max_base_age: Duration::from_secs(3600),
             max_queue: 64,
             evaluate_timeout: Duration::from_secs(30),
+            max_between: MAX_BETWEEN,
             append_batch: 1024,
             worker_memory_budget: 64 << 20,
             worker_cache_budget: 16 << 20,
@@ -112,6 +124,10 @@ impl PartitionServerConfig {
         }
         if self.max_queue == 0 {
             return Err("max_queue must be at least 1");
+        }
+        // An `Evaluate` of that many roots, each 17 bytes, must fit in a frame.
+        if self.max_between > (crate::wire::MAX_PAYLOAD - 128) / 17 {
+            return Err("max_between must fit in a frame");
         }
         Ok(())
     }
@@ -345,7 +361,7 @@ impl<H: WorkerHost> PartitionServer<H> {
                 index: primary.commit,
                 root: p.log.root_at(primary.commit),
             },
-            Err(reply) => reply,
+            Err(reply) => *reply,
         }
     }
 
@@ -356,20 +372,21 @@ impl<H: WorkerHost> PartitionServer<H> {
                 root: p.log.root_at(index),
             },
             Ok(_) => Message::NotFound,
-            Err(reply) => reply,
+            Err(reply) => *reply,
         }
     }
 
     /// The partition and its primary state, if this server is its primary and has
-    /// finished taking over. Otherwise the reply to give.
-    fn ready_primary(&self, partition_id: u64) -> Result<(&Partition, &Primary), Message> {
+    /// finished taking over. Otherwise the reply to give, boxed: a `Message` is as large
+    /// as an `Evaluate`.
+    fn ready_primary(&self, partition_id: u64) -> Result<(&Partition, &Primary), Box<Message>> {
         let p = self
             .partitions
             .get(&partition_id)
             .ok_or(Message::NotPrimary)?;
         let primary = p.primary.as_ref().ok_or(Message::NotPrimary)?;
         if !primary.is_ready() {
-            return Err(Message::NotReady);
+            return Err(Box::new(Message::NotReady));
         }
         Ok((p, primary))
     }
@@ -469,7 +486,7 @@ impl<H: WorkerHost> PartitionServer<H> {
         };
         primary.next_job += 1;
         let job = primary.next_job;
-        let evaluate = primary.evaluate_message(&p.log, &commit, job);
+        let evaluate = primary.evaluate_message(&p.log, &commit, job, self.config.max_between);
         out.send(worker, job, evaluate);
         primary.current = Some(Current::Evaluating {
             commit,
@@ -578,7 +595,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             *last_sent = now;
             let job = *job;
             let commit = commit.clone();
-            let evaluate = primary.evaluate_message(&p.log, &commit, job);
+            let evaluate = primary.evaluate_message(&p.log, &commit, job, self.config.max_between);
             if let Some(worker) = primary.worker {
                 out.send(worker, job, evaluate);
             }

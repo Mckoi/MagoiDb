@@ -59,6 +59,7 @@ fn log_entries_round_trip_and_others_do_not_decode() {
             column: 2,
             row: 9,
         },
+        LogEntry::Alter { table: 3 },
     ];
     for entry in &entries {
         let mut bytes = Vec::new();
@@ -70,7 +71,7 @@ fn log_entries_round_trip_and_others_do_not_decode() {
         }
     }
     assert_eq!(LogEntry::decode(&[]), None);
-    assert_eq!(LogEntry::decode(&[6, 0, 0, 0, 1]), None);
+    assert_eq!(LogEntry::decode(&[7, 0, 0, 0, 1]), None);
     assert_eq!(LogEntry::decode(&[1, 0, 0, 0, 1, 0xC0]), None);
     assert_eq!(LogEntry::decode(&[4, 0, 0, 0, 1]), None);
 }

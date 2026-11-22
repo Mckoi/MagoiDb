@@ -52,6 +52,7 @@ pub(crate) fn run<E: Endpoint>(jobs: E, blocks: E, setup: WorkerSetup<ClusterBlo
             head_index,
             head_root,
             proposal,
+            between,
         } = frame.message
         else {
             continue;
@@ -67,6 +68,7 @@ pub(crate) fn run<E: Endpoint>(jobs: E, blocks: E, setup: WorkerSetup<ClusterBlo
                     base: (base_index, snapshot(base_root)),
                     head: (head_index, snapshot(head_root)),
                     proposal: snapshot(proposal),
+                    between: between.map(|roots| roots.into_iter().map(snapshot).collect()),
                 };
                 let outcome = match &mut tree {
                     Some(tree) => evaluate(

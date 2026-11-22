@@ -2,10 +2,10 @@
 //! partition's type selects one.
 //!
 //! A function works from three trees: the base the client built on, the head and the
-//! proposal. It never reads the entries between the base and the head, so its cost
-//! does not depend on how many there are. The functions of the data models, and what
-//! they share, are in [`model`](crate::model): this layer knows no type but
-//! [`HeadOnly`].
+//! proposal, and may read the entries between the base and the head, whose roots the
+//! job carries up to the server's limit (`docs/schema-change-plan.md`, section 9). The
+//! functions of the data models, and what they share, are in
+//! [`model`](crate::model): this layer knows no type but [`HeadOnly`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use crate::btree::{BTree, BTreeError, Snapshot};
 use crate::wire::CommitRejection;
 
 /// One job: a proposal and the two trees it is judged against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Proposal {
     /// The entry the client built on: its index and its tree.
     pub base: (u64, Snapshot),
@@ -23,6 +23,11 @@ pub struct Proposal {
     pub head: (u64, Snapshot),
     /// The root the client asks to have added.
     pub proposal: Snapshot,
+    /// The tree of each entry after the base and before the head, oldest first,
+    /// leaving out an entry whose root is the root before it (a no-op entry is one), or
+    /// `None` if there were more than the partition server sends
+    /// ([`PartitionServerConfig::max_between`](crate::partition::PartitionServerConfig::max_between)).
+    pub between: Option<Vec<Snapshot>>,
 }
 
 impl Proposal {

@@ -25,6 +25,7 @@ fn three_trees() -> (BTree<MemoryBlockStore>, Proposal) {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     (tree, job)
 }

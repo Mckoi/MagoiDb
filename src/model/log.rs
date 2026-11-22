@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 
-use super::{Merge, Stop};
+use super::{At, Merge, Stop};
 use crate::block_store::BlockStore;
 use crate::btree::RecordKey;
 use crate::magoi::{Edit, Error};
@@ -236,6 +236,60 @@ pub(crate) fn replay_in_pieces<S: BlockStore, E: Entry>(
     match rewriting {
         None => merge.take(key)?,
         Some(out) => merge.append(key, &out)?,
+    }
+    Ok(())
+}
+
+/// Reads the log in record `key` of the version `at`, such as an entry between a
+/// commit's base and the head ([`Merge::between`]): calls `f` with each entry, in
+/// order, until it stops. The record is read in pieces of up to 64 KiB, as [`replay`]
+/// reads the proposal's. A log that does not decode, an entry whose stored length is
+/// over [`MAX_LOG_ENTRY`] or whose bytes the model's `decode` refuses, or a record that
+/// ends inside an entry, is a violation with no detail. A missing record is a log with
+/// no entries.
+pub fn read_log<S: BlockStore, E: Entry>(
+    at: &At<'_, S>,
+    key: RecordKey,
+    f: impl FnMut(E) -> Result<(), Stop>,
+) -> Result<(), Stop> {
+    read_log_in_pieces(at, key, RUN, f)
+}
+
+/// [`read_log`], reading pieces of up to `piece` bytes.
+pub(crate) fn read_log_in_pieces<S: BlockStore, E: Entry>(
+    at: &At<'_, S>,
+    key: RecordKey,
+    piece: usize,
+    mut f: impl FnMut(E) -> Result<(), Stop>,
+) -> Result<(), Stop> {
+    let len = at.len(key)?;
+    let mut record = at.record(key)?;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut read = 0u64;
+    while read < len {
+        let n = (len - read).min(piece as u64);
+        let start = carry.len();
+        carry.resize(start + n as usize, 0);
+        record.read_exact(&mut carry[start..])?;
+        read += n;
+        let mut at = 0;
+        while carry.len() - at >= 4 {
+            let size = u32::from_le_bytes(carry[at..at + 4].try_into().unwrap()) as usize;
+            if size > MAX_LOG_ENTRY {
+                return Err(Stop::Violation(Vec::new()));
+            }
+            if carry.len() - at - 4 < size {
+                break;
+            }
+            let entry =
+                E::decode(&carry[at + 4..at + 4 + size]).ok_or(Stop::Violation(Vec::new()))?;
+            f(entry)?;
+            at += 4 + size;
+        }
+        carry.drain(..at);
+    }
+    if !carry.is_empty() {
+        return Err(Stop::Violation(Vec::new()));
     }
     Ok(())
 }

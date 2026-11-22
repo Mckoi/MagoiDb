@@ -80,14 +80,15 @@ impl<C: Connector> std::fmt::Debug for Prepared<C> {
 }
 
 /// Prepares a lease of `n` ids of `table` on the head of `partition`. The table must be
-/// on the head, as `table` has it, or it is [`Error::NoTable`].
+/// on the head, under `table`'s name, or it is [`Error::NoTable`]: its schema there may
+/// differ from the handle's, which a transaction that changed it holds.
 pub(crate) fn prepare<C: Connector>(
     partition: &Partition<C>,
     table: &Table,
     n: u64,
 ) -> Result<Prepared<C>, magoi::Error> {
     let mut tx = partition.begin()?;
-    if catalog::schema(&tx, table.id)?.as_ref() != Some(&*table.schema) {
+    if catalog::schema(&tx, table.id)?.is_none_or(|schema| schema.name != table.name()) {
         return Err(Error::NoTable(table.name().to_string()).into());
     }
     let sequence = Sequence::at(sequence_key(table.id));

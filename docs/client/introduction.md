@@ -390,7 +390,7 @@ strict, while one of logs that many clients append to uses `named`.
 | --- | --- | --- |
 | Any type with no function registered (`HeadOnly`) | It was built on the head: nobody else committed since its `begin`. Otherwise `Stale`. | Data where every transaction must see everything before it. Commits are fully serial. Writers at the same time each lose some rounds and run again. |
 | `"named"` (`named::KIND`) | No record it changed was changed by another commit since its `begin`; appends to the same record are the exception, and merge, landing in commit order. Every name it created is still free on the head, and every name it deleted or opened is still there. Otherwise `Conflict`. | Data where records are independent of each other, append-only records that many clients add to, and names that are created once and deleted once. |
-| `"tables"` (`tables::KIND`) | No row it wrote was written by another commit since its `begin`, every unique key it wrote is free on the head, no table it wrote was dropped (or, for a table it drops, written) meanwhile, and nobody else created or dropped a table if it did. Otherwise `Conflict`, which `tables::Rejection::of` reads as a serialization failure or a constraint violation. | Rows of typed columns, found by id or through indexes, that many clients write at once ([`tables.md`](tables.md)). |
+| `"tables"` (`tables::KIND`) | No row it wrote was written by another commit since its `begin`, every unique key it wrote is free on the head, no table it wrote was dropped or had its schema changed (or, for a table it drops, was written) meanwhile, and, if it changed a schema (a create, a drop, a column or an index added or dropped), nobody else changed any schema meanwhile; an index it built is brought in line with rows written meanwhile, up to a limit. Otherwise `Conflict`, which `tables::Rejection::of` reads as a serialization failure or a constraint violation. | Rows of typed columns, found by id or through indexes, that many clients write at once ([`tables.md`](tables.md)). |
 | A type of your own | Whatever its function decides. | Rules the two above cannot express. |
 
 `named` checks writes, and the names a transaction opened. It does not know what else a
@@ -424,7 +424,7 @@ Do not look for these, and do not write code that assumes them:
 - Conflicts on records a transaction only read. A name relied on with `open` is the one
   read that is checked. In a `tables` partition no read is checked.
 - A query language. `tables` gives tables, rows and indexes, and calls on them, but no
-  SQL, planner or join ([`tables.md`](tables.md), section 9).
+  SQL, planner or join ([`tables.md`](tables.md), section 10).
 - Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their
   blocks behind.

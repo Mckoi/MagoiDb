@@ -488,6 +488,25 @@ fn partition_messages() -> Vec<Message> {
             head_index: 6,
             head_root: Some(20),
             proposal: Some(21),
+            between: None,
+        },
+        Message::Evaluate {
+            job: 13,
+            base_index: 4,
+            base_root: Some(19),
+            head_index: 6,
+            head_root: Some(20),
+            proposal: None,
+            between: Some(Vec::new()),
+        },
+        Message::Evaluate {
+            job: 14,
+            base_index: 1,
+            base_root: None,
+            head_index: 9,
+            head_root: Some(20),
+            proposal: Some(21),
+            between: Some(vec![None, Some(3), Some(u128::MAX)]),
         },
     ];
     let reasons = [

@@ -5,15 +5,15 @@
 
 use std::io::Read;
 
-use super::support::{Sim, conflict, serialization, setup_counting, setup_tables};
+use super::support::{Sim, conflict, model_err, serialization, setup_counting, setup_tables};
 use crate::collections::Sequence;
 use crate::magoi::Head;
 use crate::model::Entry;
 use crate::model::tables::handle::LogEntry;
 use crate::model::tables::lease::{finish, prepare};
 use crate::model::tables::{
-    Column, Db, Index, LOG, STAMP, Table, TableDef, Type, Value, index_key, large_key, rows_key,
-    sequence_key, table_keys,
+    Column, Db, Error, Index, LOG, STAMP, Table, TableDef, Type, Value, index_key, large_key,
+    rows_key, sequence_key, table_keys,
 };
 
 fn columns() -> Vec<Column> {
@@ -442,5 +442,5 @@ fn a_drop_and_a_create_of_one_name_merge_off_the_head() {
     assert_eq!(found, t2);
     assert_ne!(found.id(), t.id());
     assert_eq!(view.get(&t2, r).unwrap(), Some(row(4, Value::Null)));
-    assert_eq!(view.rows(&t, 0).unwrap().count(), 0);
+    assert!(matches!(model_err(view.rows(&t, 0)), Error::NoTable(_)));
 }

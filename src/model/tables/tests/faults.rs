@@ -10,6 +10,13 @@
 //! the model already holds for another row. After every commit the head's rows,
 //! versions and indexes are checked against the model.
 //!
+//! Some rounds have a client that alters a table instead (`docs/schema-change-plan.md`,
+//! build step 7): it builds an index of a random form, drops the one it built, or adds
+//! a column with a fill value. A build merged beside the round's row commits is caught
+//! up, and the head's index is checked against the model's rows like the others; a row
+//! client whose table an alter changed since its base is a serialization failure of the
+//! table.
+//!
 //! The merge runs with the cache of probed rows in one seed and without it in the other.
 
 use std::cmp::Ordering;
@@ -42,6 +49,17 @@ fn indexes() -> Vec<Index> {
     ]
 }
 
+/// The forms of index an altering client builds, each named `extra`: on columns of
+/// the base, by their positions, in the index's order.
+fn extra(form: u64) -> (Index, Vec<usize>) {
+    match form {
+        0 => (Index::new("extra", &["name"]).with_prefix(), vec![1]),
+        1 => (Index::new("extra", &["data"]).with_prefix(), vec![2]),
+        2 => (Index::new("extra", &["data", "k"]), vec![2, 0]),
+        _ => (Index::new("extra", &["k"]).without_prefix(), vec![0]),
+    }
+}
+
 /// A row as the model holds it.
 #[derive(Debug, Clone, PartialEq)]
 struct Row {
@@ -51,13 +69,34 @@ struct Row {
 
 type Model = Vec<BTreeMap<u64, Row>>;
 
+/// What the model knows of each table's schema besides its first columns: the columns
+/// added, and the extra index, as its columns' positions.
+#[derive(Debug, Clone, Default)]
+struct Schema {
+    added: usize,
+    extra: Option<Vec<usize>>,
+}
+
 /// What a transaction did to one row: the version it saw (`None` for an insert), and
 /// the row's values after (`None` if it is gone).
 type Touched = BTreeMap<(usize, u64), (Option<u32>, Option<Vec<Value>>)>;
 
-fn random_values(rng: &mut Rng) -> Vec<Value> {
+/// What a client did: wrote rows, or changed a table's schema.
+#[derive(Debug, Clone)]
+enum Work {
+    Rows(Touched),
+    /// Built the extra index of these columns' positions.
+    Build(usize, Vec<usize>),
+    /// Dropped the extra index.
+    DropExtra(usize),
+    /// Added a column with this fill value.
+    AddColumn(usize, Value),
+}
+
+/// The first columns' values, and one for each added column.
+fn random_values(rng: &mut Rng, added: usize) -> Vec<Value> {
     let names = ["a", "B", "b", "c", "dd", "E"];
-    vec![
+    let mut values = vec![
         if rng.one_in(6) {
             Value::Null
         } else {
@@ -69,7 +108,15 @@ fn random_values(rng: &mut Rng) -> Vec<Value> {
             1 => Value::blob(vec![rng.next() as u8; 300]),
             _ => Value::blob(vec![rng.next() as u8; 3]),
         },
-    ]
+    ];
+    values.extend((0..added).map(|_| {
+        if rng.one_in(3) {
+            Value::Null
+        } else {
+            Value::Integer(rng.below(100) as i64)
+        }
+    }));
+    values
 }
 
 /// The version `tx` sees of a row.
@@ -79,7 +126,7 @@ fn version(tx: &Tx<Sim>, table: &Table, row: u64) -> u32 {
 
 /// One to three random calls; refusals at the call (a unique key the transaction's tree
 /// holds) are left out, as an application would.
-fn client(tx: &mut Tx<Sim>, tables: &[Table], rng: &mut Rng) -> Touched {
+fn client(tx: &mut Tx<Sim>, tables: &[Table], schemas: &[Schema], rng: &mut Rng) -> Touched {
     let mut touched = Touched::new();
     for _ in 0..1 + rng.below(3) {
         let which = rng.below(tables.len() as u64) as usize;
@@ -88,7 +135,7 @@ fn client(tx: &mut Tx<Sim>, tables: &[Table], rng: &mut Rng) -> Touched {
         let pick = (!rows.is_empty()).then(|| rows[rng.below(rows.len() as u64) as usize]);
         match (rng.below(4), pick) {
             (0, _) | (_, None) => {
-                let values = random_values(rng);
+                let values = random_values(rng, schemas[which].added);
                 match tx.insert(t, &values) {
                     Ok(row) => {
                         touched.insert((which, row), (None, Some(values)));
@@ -107,7 +154,7 @@ fn client(tx: &mut Tx<Sim>, tables: &[Table], rng: &mut Rng) -> Touched {
             }
             (_, Some(row)) => {
                 let seen = version(tx, t, row);
-                let new = random_values(rng);
+                let new = random_values(rng, 0);
                 let names = ["k", "name", "data"];
                 let changes: Vec<(&str, Value)> = names
                     .iter()
@@ -130,6 +177,35 @@ fn client(tx: &mut Tx<Sim>, tables: &[Table], rng: &mut Rng) -> Touched {
         }
     }
     touched
+}
+
+/// A change of schema to one table, at random: a build of the extra index if the table
+/// has none, otherwise its drop or a column added.
+fn alter(tx: &mut Tx<Sim>, tables: &[Table], schemas: &[Schema], rng: &mut Rng) -> Work {
+    let which = rng.below(tables.len() as u64) as usize;
+    let t = &tables[which];
+    match (&schemas[which].extra, rng.below(3)) {
+        (_, 0) => {
+            let fill = if rng.one_in(2) {
+                Value::Null
+            } else {
+                Value::Integer(rng.below(100) as i64)
+            };
+            let name = format!("x{}", schemas[which].added);
+            tx.add_column(t, &Column::new(name, Type::Integer), &fill)
+                .unwrap();
+            Work::AddColumn(which, fill)
+        }
+        (None, _) => {
+            let (index, positions) = extra(rng.below(4));
+            tx.create_index(t, &index).unwrap();
+            Work::Build(which, positions)
+        }
+        (Some(_), _) => {
+            tx.drop_index(t, "extra").unwrap();
+            Work::DropExtra(which)
+        }
+    }
 }
 
 /// Whether the model holds every touched row as the transaction saw it.
@@ -175,12 +251,26 @@ fn duplicate_k(model: &Model) -> bool {
     })
 }
 
-/// Checks the head against the model: every row, its version, and both indexes in
+/// How two rows compare in an index of the columns at `positions`, `name` (position
+/// 1) by its `nocase` collation.
+fn by(positions: &[usize], a: &Row, b: &Row) -> Ordering {
+    for &p in positions {
+        let ord = reference_cmp(p == 1, &a.values[p], &b.values[p]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Checks the head against the model: every row, its version, and every index in
 /// order.
-fn check(db: &Db<Sim>, head: Head, tables: &[Table], model: &Model, context: &str) {
+fn check(db: &Db<Sim>, head: Head, model: &Model, schemas: &[Schema], context: &str) {
     let view = db.view_at(head.index).unwrap();
-    for (t, rows) in tables.iter().zip(model) {
-        let got: BTreeMap<u64, Vec<Value>> = view.rows(t, 0).unwrap().map(Result::unwrap).collect();
+    for ((name, rows), schema) in ["a", "b"].iter().zip(model).zip(schemas) {
+        let t = view.table(name).unwrap().unwrap();
+        let got: BTreeMap<u64, Vec<Value>> =
+            view.rows(&t, 0).unwrap().map(Result::unwrap).collect();
         let want: BTreeMap<u64, Vec<Value>> =
             rows.iter().map(|(&id, r)| (id, r.values.clone())).collect();
         assert_eq!(got, want, "{context}: table {}", t.name());
@@ -188,19 +278,17 @@ fn check(db: &Db<Sim>, head: Head, tables: &[Table], model: &Model, context: &st
             let v = t.shape().get(&view, id).unwrap().unwrap().version;
             assert_eq!(v, r.version, "{context}: row {id} of {}", t.name());
         }
-        let k = |a: &Row, b: &Row| reference_cmp(false, &a.values[0], &b.values[0]);
-        let name = |a: &Row, b: &Row| reference_cmp(true, &a.values[1], &b.values[1]);
-        type Order<'a> = Box<dyn Fn(&Row, &Row) -> Ordering + 'a>;
-        let orders: [(&str, Order); 3] = [
-            ("k", Box::new(k)),
-            ("name", Box::new(name)),
-            ("name_k", Box::new(move |a, b| name(a, b).then(k(a, b)))),
-        ];
-        for (index, order) in orders {
+        let mut orders: Vec<(&str, Vec<usize>)> =
+            vec![("k", vec![0]), ("name", vec![1]), ("name_k", vec![1, 0])];
+        if let Some(positions) = &schema.extra {
+            orders.push(("extra", positions.clone()));
+        }
+        assert_eq!(t.indexes().count(), orders.len(), "{context}");
+        for (index, positions) in orders {
             let mut ids: Vec<u64> = rows.keys().copied().collect();
-            ids.sort_by(|a, b| order(&rows[a], &rows[b]).then(a.cmp(b)));
+            ids.sort_by(|a, b| by(&positions, &rows[a], &rows[b]).then(a.cmp(b)));
             let found: Vec<u64> = view
-                .index_from(t, index, &[])
+                .index_from(&t, index, &[])
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
@@ -218,13 +306,18 @@ struct Counts {
     constraint: u64,
     too_old: u64,
     in_doubt: u64,
+    alters: u64,
+    builds_merged: u64,
 }
 
-/// Checks a commit's answer against the model, and applies an accepted one.
+/// Checks a row commit's answer against the model, and applies an accepted one.
+/// `altered` says which tables an alter changed since the commit's base.
+#[allow(clippy::too_many_arguments)]
 fn settle(
     model: &mut Model,
     counts: &mut Counts,
     touched: &Touched,
+    altered: &[bool],
     base: Head,
     result: Result<Head, magoi::Error>,
     context: &str,
@@ -235,15 +328,27 @@ fn settle(
                 fits(model, touched),
                 "{context}: accepted, but a row it wrote had moved"
             );
+            assert!(
+                !touched.keys().any(|&(t, _)| altered[t]),
+                "{context}: accepted beside an alter of its table"
+            );
             apply(model, touched);
             assert!(!duplicate_k(model), "{context}: accepted a duplicate key");
             counts.accepted += 1;
             counts.merged += u64::from(head.index > base.index + 1);
         }
         Err(err) => match (Rejection::of(&err), &err) {
+            (Some(Rejection::Serialization { table, row: 0 }), _) => {
+                // The table's schema, which an alter changed since.
+                let t = model_table(table);
+                assert!(
+                    altered[t] && touched.keys().any(|&(w, _)| w == t),
+                    "{context}: refused for table {table}, which no alter changed"
+                );
+                counts.serialization += 1;
+            }
             (Some(Rejection::Serialization { table, row }), _) => {
-                // A row it wrote that the model has moved since (or, for row 0, the
-                // table; neither commit here changes a schema).
+                // A row it wrote that the model has moved since.
                 let t = model_table(table);
                 assert!(
                     touched.get(&(t, row)).is_some_and(|&(seen, _)| {
@@ -293,6 +398,43 @@ fn settle(
     }
 }
 
+/// Checks an alter's answer, and applies an accepted one to the model: the round's
+/// one alter merges beside the row commits before it.
+fn settle_alter(
+    model: &mut Model,
+    schemas: &mut [Schema],
+    counts: &mut Counts,
+    work: &Work,
+    base: Head,
+    result: Result<Head, magoi::Error>,
+    context: &str,
+) {
+    match result {
+        Ok(head) => {
+            counts.alters += 1;
+            match work {
+                Work::Build(t, positions) => {
+                    schemas[*t].extra = Some(positions.clone());
+                    counts.builds_merged += u64::from(head.index > base.index + 1);
+                }
+                Work::DropExtra(t) => schemas[*t].extra = None,
+                Work::AddColumn(t, fill) => {
+                    schemas[*t].added += 1;
+                    for row in model[*t].values_mut() {
+                        row.values.push(fill.clone());
+                    }
+                }
+                Work::Rows(_) => unreachable!("an alter"),
+            }
+        }
+        Err(magoi::Error::Rejected {
+            reason: CommitRejection::BaseTooOld,
+            ..
+        }) => counts.too_old += 1,
+        Err(err) => panic!("{context}: an alter refused: {err:?}"),
+    }
+}
+
 /// The model's table of a table id: the two tables are made first, as ids 1 and 2.
 fn model_table(id: u32) -> usize {
     assert!((1..=2).contains(&id), "table {id}");
@@ -315,11 +457,11 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
     let mut tx = db.begin().unwrap();
     let mut rng = Rng::new(seed);
     let mut model: Model = vec![BTreeMap::new(), BTreeMap::new()];
-    let mut tables = Vec::new();
+    let mut schemas = vec![Schema::default(), Schema::default()];
     for (i, name) in ["a", "b"].into_iter().enumerate() {
         let rows: Vec<Vec<Value>> = (0..6)
             .map(|k| {
-                let mut v = random_values(&mut rng);
+                let mut v = random_values(&mut rng, 0);
                 v[0] = Value::Integer(k);
                 v
             })
@@ -333,36 +475,48 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
                 },
             );
         }
-        let t = tx
-            .load_table(
-                &TableDef {
-                    name,
-                    columns: &cols,
-                    indexes: &idx,
-                },
-                rows,
-            )
-            .unwrap();
-        tables.push(t);
+        tx.load_table(
+            &TableDef {
+                name,
+                columns: &cols,
+                indexes: &idx,
+            },
+            rows,
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
     let mut counts = Counts::default();
     let mut down: Option<usize> = None;
     for round in 0..25 {
-        // Ids for the round, while every partition server it needs is up.
+        // The tables as the head has them, and ids for the round, while every
+        // partition server it needs is up.
+        let view = db.view().unwrap();
+        let tables: Vec<Table> = ["a", "b"]
+            .iter()
+            .map(|name| view.table(name).unwrap().unwrap())
+            .collect();
+        drop(view);
         for t in &tables {
             db.reserve_ids(t, 12).unwrap();
         }
         let clients = 2 + rng.below(3) as usize;
-        let mut txs: Vec<(Tx<Sim>, Touched)> = (0..clients)
-            .map(|_| {
+        // One round in three has a client that alters.
+        let altering = rng.one_in(3).then(|| rng.below(clients as u64) as usize);
+        let mut txs: Vec<(Tx<Sim>, Work)> = (0..clients)
+            .map(|i| {
                 let mut tx = db.begin().unwrap();
-                let touched = client(&mut tx, &tables, &mut rng);
-                (tx, touched)
+                let work = if altering == Some(i) {
+                    alter(&mut tx, &tables, &schemas, &mut rng)
+                } else {
+                    Work::Rows(client(&mut tx, &tables, &schemas, &mut rng))
+                };
+                (tx, work)
             })
             .collect();
+        let mut altered = [false, false];
         while !txs.is_empty() {
-            let (tx, touched) = txs.swap_remove(rng.below(txs.len() as u64) as usize);
+            let (tx, work) = txs.swap_remove(rng.below(txs.len() as u64) as usize);
             let context = format!("seed {seed} round {round}");
             // A fault before the commit: a partition server stops or starts again
             // (the primary, one time in three); or the majority is lost, so that the
@@ -396,10 +550,38 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
                 c.network.run_for(Duration::from_secs(1));
                 result = db.partition().resume(pending);
             }
-            settle(&mut model, &mut counts, &touched, base, result, &context);
-            if !touched.is_empty() {
+            let wrote = match &work {
+                Work::Rows(touched) => {
+                    let wrote = !touched.is_empty();
+                    settle(
+                        &mut model,
+                        &mut counts,
+                        touched,
+                        &altered,
+                        base,
+                        result,
+                        &context,
+                    );
+                    wrote
+                }
+                Work::Build(t, _) | Work::DropExtra(t) | Work::AddColumn(t, _) => {
+                    let ok = result.is_ok();
+                    settle_alter(
+                        &mut model,
+                        &mut schemas,
+                        &mut counts,
+                        &work,
+                        base,
+                        result,
+                        &context,
+                    );
+                    altered[*t] |= ok;
+                    true
+                }
+            };
+            if wrote {
                 let head = db.view().unwrap().head();
-                check(&db, head, &tables, &model, &context);
+                check(&db, head, &model, &schemas, &context);
             }
         }
     }
@@ -420,10 +602,14 @@ fn clients_on_tables_with_faults_against_a_model() {
         totals.serialization += counts.serialization;
         totals.constraint += counts.constraint;
         totals.in_doubt += counts.in_doubt;
+        totals.alters += counts.alters;
+        totals.builds_merged += counts.builds_merged;
     }
     // The test is worth its time only if each answer came up.
     assert!(totals.merged > 10, "{totals:?}");
     assert!(totals.serialization > 3, "{totals:?}");
     assert!(totals.constraint > 0, "{totals:?}");
     assert!(totals.in_doubt > 0, "{totals:?}");
+    assert!(totals.alters > 5, "{totals:?}");
+    assert!(totals.builds_merged > 0, "{totals:?}");
 }

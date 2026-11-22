@@ -6,6 +6,8 @@ use std::time::Duration;
 use db::block_server::BlockServerConfig;
 
 use crate::Result;
+use crate::build::build_scenario;
+use crate::catch_up::catch_up_scenario;
 use crate::scenarios::{commits, flushes, read_data, reads, seals, write_data, writes};
 use crate::tables::tables_scenario;
 use crate::writers::writers_scenario;
@@ -20,6 +22,8 @@ enum Command {
     Flushes,
     Tables,
     TablesWriters,
+    CatchUpReads,
+    IndexBuild,
     WriteData(PathBuf),
     ReadData(PathBuf),
 }
@@ -105,6 +109,8 @@ impl Options {
                 "flushes" => command = Some(Command::Flushes),
                 "tables" => command = Some(Command::Tables),
                 "tables-writers" => command = Some(Command::TablesWriters),
+                "catch-up-reads" => command = Some(Command::CatchUpReads),
+                "index-build" => command = Some(Command::IndexBuild),
                 "write-data" => {
                     command = Some(Command::WriteData(PathBuf::from(value("write-data")?)))
                 }
@@ -153,6 +159,8 @@ impl Options {
             Command::Flushes => flushes(self),
             Command::Tables => tables_scenario(self),
             Command::TablesWriters => writers_scenario(self),
+            Command::CatchUpReads => catch_up_scenario(self),
+            Command::IndexBuild => build_scenario(self),
             Command::WriteData(dir) => write_data(self, dir),
             Command::ReadData(dir) => read_data(self, dir),
         }

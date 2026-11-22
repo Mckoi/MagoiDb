@@ -194,7 +194,10 @@ pub struct Merge<'a, S: BlockStore> {
 impl<'a, S: BlockStore> Merge<'a, S> {
     /// Wraps what a merge function is given: the job, and `tree`, open at the head.
     pub fn new(job: &Proposal, tree: &'a mut BTree<S>) -> Self {
-        Self { tree, job: *job }
+        Self {
+            tree,
+            job: job.clone(),
+        }
     }
 
     /// The job: the base, the head and the proposal.
@@ -215,6 +218,24 @@ impl<'a, S: BlockStore> Merge<'a, S> {
     /// The tree the client asks to have added.
     pub fn proposal(&self) -> At<'_, S> {
         self.at(self.job.proposal)
+    }
+
+    /// Each entry after the base, oldest first, the head last: the entries between,
+    /// whose roots the job carries, leaving out any whose root is the one before it,
+    /// and the head unless its root is the last one's. `None` when the partition server
+    /// sent no roots, for there were more than it sends. Reading them is a merge
+    /// function's choice (`docs/schema-change-plan.md`, section 9): most never do.
+    pub fn between(&self) -> Option<Vec<At<'_, S>>> {
+        let between = self.job.between.as_ref()?;
+        let mut last = self.job.base.1;
+        let mut out = Vec::with_capacity(between.len() + 1);
+        for &at in between.iter().chain([&self.job.head.1]) {
+            if at != last {
+                out.push(self.at(at));
+                last = at;
+            }
+        }
+        Some(out)
     }
 
     /// The tree itself, for a call the library does not wrap.

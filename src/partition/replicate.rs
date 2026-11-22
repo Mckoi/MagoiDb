@@ -121,8 +121,15 @@ impl Primary {
         self.changes.get(i).map(|&(_, at)| now.since(at))
     }
 
-    /// The `Evaluate` for `commit`, against the head.
-    pub(super) fn evaluate_message(&self, log: &Log, commit: &Commit, job: u64) -> Message {
+    /// The `Evaluate` for `commit`, against the head, with the roots of the entries
+    /// between its base and the head, up to `max_between` of them.
+    pub(super) fn evaluate_message(
+        &self,
+        log: &Log,
+        commit: &Commit,
+        job: u64,
+        max_between: usize,
+    ) -> Message {
         Message::Evaluate {
             job,
             base_index: commit.base_index,
@@ -130,6 +137,7 @@ impl Primary {
             head_index: self.commit,
             head_root: log.root_at(self.commit),
             proposal: commit.root,
+            between: roots_between(log, commit.base_index, self.commit, max_between),
         }
     }
 
@@ -149,6 +157,28 @@ impl Primary {
             entries: log.entries()[start..end].to_vec(),
         }
     }
+}
+
+/// The root of each entry after `base` and before `head`, oldest first, leaving out an
+/// entry whose root is the root before it; `None` if there are more than `limit`.
+pub(super) fn roots_between(
+    log: &Log,
+    base: u64,
+    head: u64,
+    limit: usize,
+) -> Option<Vec<Option<u128>>> {
+    let mut roots = Vec::new();
+    for index in base.saturating_add(1)..head {
+        let root = log.root_at(index);
+        if root == log.root_at(index - 1) {
+            continue;
+        }
+        if roots.len() == limit {
+            return None;
+        }
+        roots.push(root);
+    }
+    Some(roots)
 }
 
 impl<H: WorkerHost> PartitionServer<H> {

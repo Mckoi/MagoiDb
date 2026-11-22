@@ -156,6 +156,7 @@ pub(crate) fn sim_partition_config() -> PartitionServerConfig {
         max_base_age: Duration::from_secs(5),
         max_queue: 64,
         evaluate_timeout: Duration::from_secs(2),
+        max_between: crate::partition::MAX_BETWEEN,
         append_batch: 2,
         worker_memory_budget: 1 << 20,
         worker_cache_budget: 64 << 10,

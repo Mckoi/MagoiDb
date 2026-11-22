@@ -15,6 +15,8 @@
 //!   flushes          a B-tree flushed with writes in flight together, and one at a time
 //!   tables           the table model's calls at 10k, 100k and 1M rows (not in `all`)
 //!   tables-writers   several writers on one table, merged (not in `all`)
+//!   catch-up-reads   the reads of an index's catch-up, at 1M rows (not in `all`)
+//!   index-build      an index built alone and beside a writer (not in `all`)
 //!   write-data DIR   writes a data set into DIR, keeps it and exits
 //!   read-data DIR    starts the cluster from DIR and reads the data set back
 //!
@@ -25,10 +27,12 @@
 //!   --batch N           allocations each client writes together (writes, seals)
 //!   --seconds S         how long each measurement runs
 //!   --mib M             most MiB a data set holds (and a flushed tree, default 16)
-//!   --rows N[,N...]     table sizes to run (tables; default 10000,100000,1000000;
-//!                       the first for tables-writers, default 100000)
+//!   --rows N[,N...]     table sizes to run (tables, index-build; default
+//!                       10000,100000,1000000;
+//!                       the first for tables-writers, default 100000, and for
+//!                       catch-up-reads, default 1000000)
 //!   --ops N             calls each tables run times (default 400; a quarter as whole
-//!                       transactions)
+//!                       transactions); entries catch-up-reads commits (default 10000)
 //!   --dir DIR           where temporary clusters go (default: the system temp dir)
 //!   --scrub-rate BYTES  bytes a second each block server scrubs (default 16 MiB)
 //!   --read-workers N    read workers on each block server (default 4; 0 reads on its
@@ -36,6 +40,8 @@
 //!   --no-sync           turns syncing off in every service
 //! ```
 
+mod build;
+mod catch_up;
 mod clients;
 mod cluster;
 mod options;
@@ -63,7 +69,7 @@ fn main() {
 }
 
 fn usage() -> &'static str {
-    "usage: load [all|writes|reads|seals|commits|flushes|tables|tables-writers|write-data DIR|read-data DIR] \
+    "usage: load [all|writes|reads|seals|commits|flushes|tables|tables-writers|catch-up-reads|index-build|write-data DIR|read-data DIR] \
      [--clients N[,N...]] [--size BYTES] [--batch N] [--seconds S] [--mib M] [--dir DIR] \
      [--scrub-rate BYTES] [--read-workers N] [--rows N[,N...]] [--ops N] [--no-sync]"
 }

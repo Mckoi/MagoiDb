@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! entry  = [row id: 10 bytes, seven bits to a byte][escaped body] 0xFF
-//! body   = [version: 5 bytes, seven bits to a byte][null bits][values of the columns that are not null]
+//! body   = [version: 5 bytes, seven bits to a byte][slots: 2 bytes, seven bits to a byte]
+//!          [null bits][values of the slots that are not null]
 //! ```
 //!
 //! The row id is stored as `collections`' `SevenBitKey` stores a `u64`, so it holds no
@@ -10,8 +11,16 @@
 //! written `0xFE 0x00` and `0xFF` is written `0xFE 0x01`. The version, a `u32`, is stored
 //! as the row id is, seven bits to a byte in 5 bytes, so that the escape never lengthens
 //! it and a row's length does not change with its version.
-//! The null bits are one a column, in column order, the lowest bit of the first byte
-//! first; a set bit is a NULL. Each value that is not NULL follows, in column order:
+//!
+//! **Slots.** A table's columns are its slots, numbered from 1 in the order they were
+//! made, a dropped column's slot kept (`docs/schema-change-plan.md`, section 4). The
+//! count is how many slots the row was written with, the high seven bits first, so the
+//! escape never lengthens it either. A row with fewer slots than its table reads, in
+//! each slot it lacks, the column's fill value, or NULL if it has none; a row with more
+//! is malformed.
+//!
+//! The null bits are one a slot, in slot order, the lowest bit of the first byte
+//! first; a set bit is a NULL. Each value that is not NULL follows, in slot order:
 //!
 //! | Type | Stored as |
 //! | --- | --- |
@@ -190,6 +199,12 @@ fn decode_version(bytes: &[u8]) -> Option<u32> {
     Some(version)
 }
 
+/// The bytes a row's count of slots takes.
+pub(crate) const SLOTS_BYTES: usize = 2;
+
+/// The most slots a count can hold: 14 bits.
+const MAX_COUNT: usize = (1 << 14) - 1;
+
 /// The row id's 10 bytes.
 pub(crate) fn row_id_bytes(row: u64) -> [u8; ROW_ID_BYTES] {
     let mut out = Vec::with_capacity(ROW_ID_BYTES);
@@ -272,9 +287,59 @@ fn unzigzag(u: u64) -> i64 {
     ((u >> 1) as i64) ^ -((u & 1) as i64)
 }
 
-/// The unescaped body of a row: its version, then its cells. `types` has a type for each
-/// cell. A value whose type is not its column's is [`Error::WrongValue`], with the
-/// column's id from `ids`.
+/// Adds a value that is not NULL, as a row holds it. The caller has checked its type.
+pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Integer(v) => put_varint(zigzag(*v), out),
+        Value::Real(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
+        Value::Boolean(v) => out.push(u8::from(*v)),
+        Value::Text(_) | Value::Blob(_) => {
+            let bytes = value.string_bytes().expect("a string");
+            put_varint(bytes.len() as u64 + 1, out);
+            out.extend_from_slice(bytes);
+        }
+        Value::Null => unreachable!("a NULL is a null bit"),
+    }
+}
+
+/// The cell of type `ty` at the start of `rest`, which moves past it: `None` if it does
+/// not read as one. A TEXT or BLOB of length 0 is the large mark.
+pub(crate) fn decode_cell(ty: Type, rest: &mut &[u8]) -> Option<Cell> {
+    Some(match ty {
+        Type::Integer => Cell::Value(Value::Integer(unzigzag(get_varint(rest)?))),
+        Type::Real => {
+            let bytes = rest.get(..8)?;
+            *rest = &rest[8..];
+            Cell::Value(Value::Real(f64::from_bits(u64::from_be_bytes(
+                bytes.try_into().ok()?,
+            ))))
+        }
+        Type::Boolean => {
+            let (&b, tail) = rest.split_first()?;
+            *rest = tail;
+            match b {
+                0 => Cell::Value(Value::Boolean(false)),
+                1 => Cell::Value(Value::Boolean(true)),
+                _ => return None,
+            }
+        }
+        Type::Text | Type::Blob => {
+            let len = get_varint(rest)?;
+            if len == 0 {
+                Cell::Large
+            } else {
+                let len = usize::try_from(len - 1).ok()?;
+                let bytes = rest.get(..len)?.to_vec();
+                *rest = &rest[len..];
+                Cell::Value(Value::from_bytes(ty, bytes)?)
+            }
+        }
+    })
+}
+
+/// The unescaped body of a row: its version, its count of slots, then its cells, one
+/// for each slot. `types` has a type for each slot. A value whose type is not its
+/// column's is [`Error::WrongValue`], with the column's id from `ids`.
 pub(crate) fn encode_body(
     version: u32,
     cells: &[Cell],
@@ -287,8 +352,11 @@ pub(crate) fn encode_body(
             expected: types.len(),
         });
     }
+    debug_assert!(types.len() <= MAX_COUNT, "a schema's slots are checked");
     let mut out = Vec::new();
     encode_version(version, &mut out);
+    out.push((types.len() >> 7) as u8 & 0x7F);
+    out.push(types.len() as u8 & 0x7F);
     let nulls = out.len();
     out.resize(nulls + types.len().div_ceil(8), 0);
     for (i, (cell, &ty)) in cells.iter().zip(types).enumerate() {
@@ -304,73 +372,55 @@ pub(crate) fn encode_body(
                 if value.type_of() != Some(ty) {
                     return Err(wrong());
                 }
-                match value {
-                    Value::Integer(v) => put_varint(zigzag(*v), &mut out),
-                    Value::Real(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
-                    Value::Boolean(v) => out.push(u8::from(*v)),
-                    Value::Text(_) | Value::Blob(_) => {
-                        let bytes = value.string_bytes().expect("a string");
-                        put_varint(bytes.len() as u64 + 1, &mut out);
-                        out.extend_from_slice(bytes);
-                    }
-                    Value::Null => unreachable!("matched above"),
-                }
+                encode_value(value, &mut out);
             }
         }
     }
     Ok(out)
 }
 
-/// A row's version and cells from its unescaped body: `None` if it does not read as a
-/// row of `types`, or has bytes left over.
-pub(crate) fn decode_body(body: &[u8], types: &[Type]) -> Option<(u32, Vec<Cell>)> {
+/// A row's version and cells, one for each slot of `types`, from its unescaped body:
+/// `None` if it does not read as a row of `types`, has more slots, or has bytes left
+/// over. Each slot the row lacks reads its fill value from `fills`, or NULL where
+/// `fills` has none (an empty `fills` has none for any slot).
+pub(crate) fn decode_body(
+    body: &[u8],
+    types: &[Type],
+    fills: &[Option<Value>],
+) -> Option<(u32, Vec<Cell>)> {
     let version = decode_version(body)?;
-    let null_len = types.len().div_ceil(8);
-    let nulls = body.get(VERSION_BYTES..VERSION_BYTES + null_len)?;
-    // Bits past the last column are clear.
-    if !types.len().is_multiple_of(8) && nulls.last()? >> (types.len() % 8) != 0 {
+    let count = body.get(VERSION_BYTES..VERSION_BYTES + SLOTS_BYTES)?;
+    if count[0] >= 0x80 || count[1] >= 0x80 {
         return None;
     }
-    let mut rest = &body[VERSION_BYTES + null_len..];
+    let slots = usize::from(count[0]) << 7 | usize::from(count[1]);
+    if slots > types.len() {
+        return None;
+    }
+    let start = VERSION_BYTES + SLOTS_BYTES;
+    let null_len = slots.div_ceil(8);
+    let nulls = body.get(start..start + null_len)?;
+    // Bits past the row's last slot are clear.
+    if !slots.is_multiple_of(8) && nulls.last()? >> (slots % 8) != 0 {
+        return None;
+    }
+    let mut rest = &body[start + null_len..];
     let mut cells = Vec::with_capacity(types.len());
-    for (i, &ty) in types.iter().enumerate() {
+    for (i, &ty) in types[..slots].iter().enumerate() {
         if nulls[i / 8] & (1 << (i % 8)) != 0 {
             cells.push(Cell::Value(Value::Null));
-            continue;
+        } else {
+            cells.push(decode_cell(ty, &mut rest)?);
         }
-        let cell = match ty {
-            Type::Integer => Cell::Value(Value::Integer(unzigzag(get_varint(&mut rest)?))),
-            Type::Real => {
-                let bytes = rest.get(..8)?;
-                rest = &rest[8..];
-                Cell::Value(Value::Real(f64::from_bits(u64::from_be_bytes(
-                    bytes.try_into().ok()?,
-                ))))
-            }
-            Type::Boolean => {
-                let (&b, tail) = rest.split_first()?;
-                rest = tail;
-                match b {
-                    0 => Cell::Value(Value::Boolean(false)),
-                    1 => Cell::Value(Value::Boolean(true)),
-                    _ => return None,
-                }
-            }
-            Type::Text | Type::Blob => {
-                let len = get_varint(&mut rest)?;
-                if len == 0 {
-                    Cell::Large
-                } else {
-                    let len = usize::try_from(len - 1).ok()?;
-                    let bytes = rest.get(..len)?.to_vec();
-                    rest = &rest[len..];
-                    Cell::Value(Value::from_bytes(ty, bytes)?)
-                }
-            }
-        };
-        cells.push(cell);
     }
-    rest.is_empty().then_some((version, cells))
+    if !rest.is_empty() {
+        return None;
+    }
+    for i in slots..types.len() {
+        let fill = fills.get(i).cloned().flatten();
+        cells.push(Cell::Value(fill.unwrap_or(Value::Null)));
+    }
+    Some((version, cells))
 }
 
 /// A whole row entry, without its `0xFF`: the row id and the escaped body.

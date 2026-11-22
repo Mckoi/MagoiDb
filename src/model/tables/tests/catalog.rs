@@ -118,10 +118,13 @@ fn a_stale_table_handle_is_refused() {
         Error::NoTable(_)
     ));
     assert!(matches!(model_err(tx.delete(&users, 1)), Error::NoTable(_)));
-    // Reads of a table that is gone find nothing.
-    assert_eq!(tx.get(&users, 1).unwrap(), None);
-    assert_eq!(tx.rows(&users, 0).unwrap().count(), 0);
+    // Reads check the handle as writes do.
+    assert!(matches!(model_err(tx.get(&users, 1)), Error::NoTable(_)));
+    assert!(matches!(model_err(tx.rows(&users, 0)), Error::NoTable(_)));
     drop(tx);
+    let view = db.view().unwrap();
+    assert!(matches!(model_err(view.get(&users, 1)), Error::NoTable(_)));
+    drop(view);
     // And a lease is refused for it.
     assert!(matches!(
         model_err(db.reserve_ids(&users, 4)),

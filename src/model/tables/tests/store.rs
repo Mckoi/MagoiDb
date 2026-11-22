@@ -174,11 +174,11 @@ fn which_values_go_large() {
     assert_eq!(stored[2], a(0));
     assert_eq!(stored[3], blob(vec![]));
 
-    // Four values of 250 bytes fit: 10 + 4 + 1 + 4 * 252 = 1,023. With three of them a
-    // byte longer the row does not, and the first of the longest goes large.
-    let cells = [a(250), a(250), a(250), blob(vec![b'b'; 250])];
+    // Four values of 249 bytes fit: 10 + 5 + 2 + 1 + 4 * 251 = 1,022. With three of
+    // them a byte longer the row does not, and the first of the longest goes large.
+    let cells = [a(249), a(249), a(249), blob(vec![b'b'; 249])];
     assert_eq!(texts.put(&mut tx, 2, 1, &cells, None).unwrap(), []);
-    let cells = [a(250), a(251), a(251), blob(vec![b'b'; 251])];
+    let cells = [a(249), a(250), a(250), blob(vec![b'b'; 250])];
     assert_eq!(texts.put(&mut tx, 3, 1, &cells, None).unwrap(), [2]);
     let stored = get(&tx, 3);
     assert!(stored[1].is_large() && !stored[0].is_large() && !stored[2].is_large());
@@ -219,11 +219,12 @@ fn a_row_too_long_with_every_value_large_is_refused_and_changes_nothing() {
         .map(|_| Cell::Value(Value::Integer(i64::MIN)))
         .collect();
     cells.push(Cell::Value(Value::text("x".repeat(100))));
-    // The row id, the version, 16 bytes of null bits, the integers and the large mark.
-    // `i64::MIN` is ten bytes, none of which needs the escape, and the version five.
+    // The row id, the version, the count, 16 bytes of null bits, the integers and the
+    // large mark. `i64::MIN` is ten bytes, none of which needs the escape, the version
+    // five and the count two.
     let err = model_err(wide.put(&mut tx, 1, 1, &cells, None));
     assert!(
-        matches!(err, Error::RowTooLong { len, limit: MAX_ROW } if len == 10 + 5 + 16 + 120 * 10 + 1),
+        matches!(err, Error::RowTooLong { len, limit: MAX_ROW } if len == 10 + 5 + 2 + 16 + 120 * 10 + 1),
         "{err:?}"
     );
     assert_eq!(tx.len(rows_key(TABLE)).unwrap(), 0);
@@ -375,10 +376,10 @@ fn a_rows_record_that_does_not_read_is_malformed() {
 fn a_row_at_the_cap_fits_at_every_version() {
     let (_c, _magoi, db) = setup("tables_store_versions");
     let mut tx = named::begin(&db).unwrap();
-    // 10 + 5 + 112 null bytes + 895 one-byte values + one two-byte value = 1,024.
-    let columns: Vec<(u16, Type)> = (1..=896).map(|id| (id, Type::Integer)).collect();
+    // 10 + 5 + 2 + 112 null bytes + 893 one-byte values + one two-byte value = 1,024.
+    let columns: Vec<(u16, Type)> = (1..=894).map(|id| (id, Type::Integer)).collect();
     let wide = Shape::new(TABLE, Layout::Rows, &columns);
-    let mut cells: Vec<Cell> = (0..896).map(|_| Cell::Value(Value::Integer(1))).collect();
+    let mut cells: Vec<Cell> = (0..894).map(|_| Cell::Value(Value::Integer(1))).collect();
     cells[0] = Cell::Value(Value::Integer(100));
     let types: Vec<Type> = columns.iter().map(|&(_, ty)| ty).collect();
     let ids: Vec<u16> = columns.iter().map(|&(id, _)| id).collect();

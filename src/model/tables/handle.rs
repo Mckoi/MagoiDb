@@ -2,9 +2,11 @@
 //! coverage check.
 //!
 //! **The log** is written at commit from what the transaction kept in memory, in this
-//! order: each `Create`, in the order made; each `Drop`; then for each table with a
-//! row entry, in table id order, a `Table` assertion, its `Row` entries in row id
-//! order and its `Large` entries. A lease commit's log holds one `Lease`. Entries:
+//! order: each `Create`, in the order made; each `Drop`; an `Alter` for each table of
+//! the base the transaction changed the schema of and did not drop, in table id order;
+//! then for each table with a row entry, in table id order, a `Table` assertion, its
+//! `Row` entries in row id order and its `Large` entries. A lease commit's log holds one
+//! `Lease`. Entries:
 //!
 //! | Entry | Bytes |
 //! | --- | --- |
@@ -14,26 +16,35 @@
 //! | `Table` | `[3][table u32]` |
 //! | `Row` | `[4][table u32][row u64][seen u32]`, `seen` 0 for a row the transaction inserted |
 //! | `Large` | `[5][table u32][column u16][row u64]` |
+//! | `Alter` | `[6][table u32]` |
 //!
 //! The numbers are big-endian, and a name is its UTF-8 bytes to the entry's end.
 //!
 //! **Coverage.** Off the head, the merge handles only the keys the log names. So
 //! before it commits, the handle works out the keys its log covers, and refuses
 //! ([`Error::Uncovered`]) if the transaction edited any other.
+//!
+//! **Changes of schema** (`docs/schema-change-plan.md`). The first in a transaction adds
+//! 1 to the schema count ([`SCHEMA_CHANGES`]): `create_table`, `load_table`,
+//! `drop_table`, and the four calls that alter a table, each of which writes the
+//! table's schema and returns its new handle. A table of the base gets one `Alter`
+//! entry however many calls changed it; the merge finds what changed by comparing the
+//! schemas. A table the transaction created needs none: `Create` takes its schema as it
+//! ends.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::{Bound, RangeInclusive};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::index::{IndexRows, Ix, Probes};
 use super::lease::{self, Cache, LEASE_IDS};
-use super::schema::{Collations, Schema, TableDef};
-use super::store::{self, Shape};
+use super::schema::{Collations, Column, Index, Schema, TableDef};
+use super::store::{self, Shape, Stored};
 use super::value::Cell;
 use super::{
-    CATALOG, Error, KIND, LOG, STAMP, TABLE_IDS, Table, Value, catalog, index_key, index_keys,
-    large_key, rows_key, schema_key, sequence_key, stored, table_keys,
+    CATALOG, Error, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value, catalog, index_key,
+    index_keys, large_key, rows_key, schema_key, sequence_key, stored, table_keys,
 };
 
 /// The most bytes [`Tx::load_table`] writes in one edit.
@@ -63,6 +74,8 @@ pub(crate) enum LogEntry {
     },
     /// An action: the large value's record becomes what the proposal has.
     Large { table: u32, column: u16, row: u64 },
+    /// An action: the table's schema becomes what the proposal has, with its indexes.
+    Alter { table: u32 },
 }
 
 impl Entry for LogEntry {
@@ -97,6 +110,10 @@ impl Entry for LogEntry {
                 out.extend_from_slice(&table.to_be_bytes());
                 out.extend_from_slice(&column.to_be_bytes());
                 out.extend_from_slice(&row.to_be_bytes());
+            }
+            LogEntry::Alter { table } => {
+                out.push(6);
+                out.extend_from_slice(&table.to_be_bytes());
             }
         }
     }
@@ -136,6 +153,7 @@ impl Entry for LogEntry {
                 column: u16::from_be_bytes(rest[..2].try_into().ok()?),
                 row: u64::from_be_bytes(rest[2..10].try_into().ok()?),
             },
+            6 if exact(0) => LogEntry::Alter { table },
             _ => return None,
         })
     }
@@ -163,13 +181,19 @@ impl Covered {
                     covered.keys.extend([
                         CATALOG,
                         TABLE_IDS,
+                        SCHEMA_CHANGES,
                         schema_key(table),
                         sequence_key(table),
                     ]);
                 }
                 LogEntry::Drop { table, .. } => {
-                    covered.keys.extend([CATALOG, TABLE_IDS]);
+                    covered.keys.extend([CATALOG, TABLE_IDS, SCHEMA_CHANGES]);
                     covered.ranges.push(table_keys(table));
+                }
+                // The schema, and the indexes it adds and drops.
+                LogEntry::Alter { table } => {
+                    covered.keys.extend([SCHEMA_CHANGES, schema_key(table)]);
+                    covered.ranges.push(index_keys(table));
                 }
                 // Each table with row entries has one: its rows change the table's
                 // indexes.
@@ -189,6 +213,49 @@ impl Covered {
 
     pub(crate) fn contains(&self, key: RecordKey) -> bool {
         self.keys.contains(&key) || self.ranges.iter().any(|range| range.contains(&key))
+    }
+}
+
+/// The schemas a transaction or a view has checked against its tree, by table id, so
+/// that the first call on a table reads its schema record and the rest compare
+/// pointers. Every call that reads or writes a table checks its handle here.
+#[derive(Debug, Default)]
+struct Checked(Mutex<HashMap<u32, Arc<Schema>>>);
+
+impl Checked {
+    fn lock(&self) -> MutexGuard<'_, HashMap<u32, Arc<Schema>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Refuses a handle whose table is not in `s` ([`Error::NoTable`]), or is there
+    /// with another schema ([`Error::TableChanged`]).
+    fn check<S: Snapshot>(&self, s: &S, table: &Table) -> Result<(), magoi::Error> {
+        let mut checked = self.lock();
+        if let Some(schema) = checked.get(&table.id) {
+            if !Arc::ptr_eq(schema, &table.schema) && **schema != *table.schema {
+                return Err(Error::TableChanged(table.name().to_string()).into());
+            }
+            return Ok(());
+        }
+        match catalog::schema(s, table.id)? {
+            None => return Err(Error::NoTable(table.name().to_string()).into()),
+            Some(schema) if schema != *table.schema => {
+                return Err(Error::TableChanged(table.name().to_string()).into());
+            }
+            Some(_) => {}
+        }
+        checked.insert(table.id, Arc::clone(&table.schema));
+        Ok(())
+    }
+
+    /// The table's schema is `schema` from now on: the transaction made or changed it.
+    fn set(&self, table: u32, schema: Arc<Schema>) {
+        self.lock().insert(table, schema);
+    }
+
+    /// The table is gone: the transaction dropped it.
+    fn remove(&self, table: u32) {
+        self.lock().remove(&table);
     }
 }
 
@@ -298,7 +365,10 @@ impl<C: Connector> Db<C> {
             tx: self.partition.begin()?,
             created: Vec::new(),
             dropped: Vec::new(),
-            opened: HashMap::new(),
+            altered: BTreeSet::new(),
+            built: BTreeMap::new(),
+            schema_changed: false,
+            opened: Checked::default(),
             touched: BTreeMap::new(),
             large: BTreeSet::new(),
             interrupted: false,
@@ -307,6 +377,8 @@ impl<C: Connector> Db<C> {
             forget: None,
             #[cfg(test)]
             forget_large: false,
+            #[cfg(test)]
+            forget_alter: false,
         })
     }
 
@@ -316,6 +388,7 @@ impl<C: Connector> Db<C> {
             view: self.partition.view()?,
             shared: Arc::clone(&self.shared),
             probes: self.probes(),
+            checked: Checked::default(),
         })
     }
 
@@ -325,6 +398,7 @@ impl<C: Connector> Db<C> {
             view: self.partition.view_at(index)?,
             shared: Arc::clone(&self.shared),
             probes: self.probes(),
+            checked: Checked::default(),
         })
     }
 
@@ -361,8 +435,15 @@ pub struct Tx<C: Connector = LocalConnector> {
     created: Vec<(u32, String)>,
     /// The tables dropped, in the order dropped.
     dropped: Vec<(u32, String)>,
+    /// The tables of the base whose schema this transaction changed.
+    altered: BTreeSet<u32>,
+    /// The tables of the base this transaction built an index on, with the ids of the
+    /// indexes built and not dropped again: it writes no rows of them.
+    built: BTreeMap<u32, BTreeSet<u16>>,
+    /// Whether this transaction has added 1 to the schema count.
+    schema_changed: bool,
     /// The tables whose schema this transaction has checked against its tree, by id.
-    opened: HashMap<u32, Arc<Schema>>,
+    opened: Checked,
     /// Each row touched, with the version the transaction read (`None` if it inserted
     /// the row).
     touched: BTreeMap<(u32, u64), Option<u32>>,
@@ -378,6 +459,9 @@ pub struct Tx<C: Connector = LocalConnector> {
     /// Whether the log leaves out every `Large` entry, for the coverage test.
     #[cfg(test)]
     forget_large: bool,
+    /// Whether the log leaves out every `Alter` entry, for the coverage test.
+    #[cfg(test)]
+    forget_alter: bool,
 }
 
 impl<C: Connector> Tx<C> {
@@ -398,10 +482,16 @@ impl<C: Connector> Tx<C> {
         if catalog::lookup(&self.tx, def.name)?.is_some() {
             return Err(Error::TableExists(def.name.to_string()).into());
         }
-        let id = self.steps(|tx| catalog::create(tx, &schema))?;
+        let first = !self.schema_changed;
+        let id = self.steps(|tx| {
+            let id = catalog::create(tx, &schema)?;
+            count_schema_change(tx, first)?;
+            Ok(id)
+        })?;
+        self.schema_changed = true;
         let schema = Arc::new(schema);
         self.created.push((id, def.name.to_string()));
-        self.opened.insert(id, Arc::clone(&schema));
+        self.opened.set(id, Arc::clone(&schema));
         Ok(Table { id, schema })
     }
 
@@ -435,6 +525,7 @@ impl<C: Connector> Tx<C> {
         for values in rows {
             n += 1;
             schema.check_row(&values)?;
+            let values = schema.expand(&values);
             let (entry, went_large) = shape.new_entry(n, &values)?;
             entries.extend_from_slice(&entry);
             for p in went_large {
@@ -450,13 +541,15 @@ impl<C: Connector> Tx<C> {
             .zip(keys)
             .map(|(ix, keys)| Ok((ix.id, ix.record_of(keys)?)))
             .collect::<Result<Vec<_>, Error>>()?;
+        let first = !self.schema_changed;
         let id = self.steps(|tx| {
             let id = catalog::create(tx, &schema)?;
+            count_schema_change(tx, first)?;
             for piece in entries.chunks(LOAD_PIECE) {
                 tx.append(rows_key(id), piece)?;
             }
             for (row, p, bytes) in &large {
-                tx.put(large_key(id, schema.ids[*p], *row), bytes)?;
+                tx.put(large_key(id, schema.id_of(*p), *row), bytes)?;
             }
             for (index, record) in &records {
                 for piece in record.chunks(LOAD_PIECE) {
@@ -468,12 +561,13 @@ impl<C: Connector> Tx<C> {
             }
             Ok(id)
         })?;
+        self.schema_changed = true;
         let schema = Arc::new(schema);
         self.created.push((id, def.name.to_string()));
-        self.opened.insert(id, Arc::clone(&schema));
+        self.opened.set(id, Arc::clone(&schema));
         self.touched.extend((1..=n).map(|row| ((id, row), None)));
         self.large
-            .extend(large.iter().map(|(row, p, _)| (id, schema.ids[*p], *row)));
+            .extend(large.iter().map(|(row, p, _)| (id, schema.id_of(*p), *row)));
         Ok(Table { id, schema })
     }
 
@@ -483,7 +577,9 @@ impl<C: Connector> Tx<C> {
         let Some(id) = catalog::lookup(&self.tx, name)? else {
             return Err(Error::NoTable(name.to_string()).into());
         };
+        let first = !self.schema_changed;
         self.steps(|tx| {
+            count_schema_change(tx, first)?;
             catalog::remove(tx, name)?;
             let keys: Vec<RecordKey> = tx.keys(table_keys(id)).collect::<Result<_, _>>()?;
             for key in keys {
@@ -491,14 +587,162 @@ impl<C: Connector> Tx<C> {
             }
             Ok(())
         })?;
+        self.schema_changed = true;
         self.dropped.push((id, name.to_string()));
-        self.opened.remove(&id);
+        self.altered.remove(&id);
+        self.built.remove(&id);
+        self.opened.remove(id);
         if let Some(probes) = &self.probes {
             probes.forget_table(id);
         }
         // The drop covers every key of the table.
         self.touched.retain(|&(table, _), _| table != id);
         self.large.retain(|&(table, _, _)| table != id);
+        Ok(())
+    }
+
+    /// Adds `column` to the table, in the next slot, and returns the table's new
+    /// handle. `fill` is what the column holds in every row written before it, kept in
+    /// the schema and never changed: `Value::Null` gives none, and the column reads NULL
+    /// there. It is not a default: an insert still gives a value for every column.
+    ///
+    /// Refused, changing nothing, for a name a column has ([`Error::DuplicateColumn`]),
+    /// a fill value of another type than the column's ([`Error::WrongValue`]), NULL as
+    /// the fill value of a NOT NULL column ([`Error::NotNull`]), a TEXT or BLOB fill
+    /// value over 255 bytes, no slot left (a table has 4,024 over its life, dropped
+    /// columns counted) or a smallest row that no longer fits
+    /// ([`Error::BadDefinition`]), and a collation as
+    /// [`create_table`](Self::create_table) refuses one. No row is written: each says
+    /// how many columns it was written with.
+    pub fn add_column(
+        &mut self,
+        table: &Table,
+        column: &Column,
+        fill: &Value,
+    ) -> Result<Table, magoi::Error> {
+        self.open(table)?;
+        let schema = table
+            .schema
+            .with_column(column, fill, &self.db.shared.collations)?;
+        self.alter(table, schema, |_| Ok(()))
+    }
+
+    /// Drops the column named `name`, and returns the table's new handle. The column
+    /// keeps its place in the stored rows, and its values stay in each row, and its
+    /// large values' records with them, until the row is next written: this writes the
+    /// schema and nothing of the rows.
+    ///
+    /// Refused, changing nothing, if there is no such column ([`Error::NoColumn`]), an
+    /// index names it ([`Error::ColumnInUse`]; drop the index first), or it is the
+    /// table's last column ([`Error::BadDefinition`]).
+    pub fn drop_column(&mut self, table: &Table, name: &str) -> Result<Table, magoi::Error> {
+        self.open(table)?;
+        let schema = table.schema.without_column(name)?;
+        self.alter(table, schema, |_| Ok(()))
+    }
+
+    /// Builds the index `index` from the table's rows, and returns the table's new
+    /// handle. The build reads every row of this transaction's tree, holds the keys in
+    /// memory and sorts them, so its cost grows with the table; the merge takes the
+    /// record whole, and off the head brings it in line with the rows other commits
+    /// wrote meanwhile.
+    ///
+    /// Refused, changing nothing, as [`create_table`](Self::create_table) refuses an
+    /// index, for a key a unique index would hold twice ([`Error::Duplicate`], naming
+    /// the first row), and, for a table of the transaction's base, if the transaction
+    /// has written rows of it ([`Error::BuildWithRows`]): such a transaction writes no
+    /// rows of the table, before the build or after.
+    pub fn create_index(&mut self, table: &Table, index: &Index) -> Result<Table, magoi::Error> {
+        let shape = self.open(table)?;
+        let collations = &self.db.shared.collations;
+        let (schema, id) = table.schema.with_index(index, collations)?;
+        let created = self.is_created(table.id);
+        if !created
+            && self
+                .touched
+                .range((table.id, 0)..=(table.id, u64::MAX))
+                .next()
+                .is_some()
+        {
+            return Err(Error::BuildWithRows(table.name().to_string()).into());
+        }
+        let stored = schema.index(index.name()).expect("just added");
+        let ix = Ix::of(table.id, &schema, stored, collations)?;
+        let mut keys = Vec::new();
+        for item in shape.scan(&self.tx, 0)? {
+            let (row, stored) = item?;
+            keys.push((key_at(&self.tx, &shape, row, &stored.cells, &ix)?, row));
+        }
+        let record = ix.record_of(keys)?;
+        let key = index_key(table.id, id);
+        let table = self.alter(table, schema, |tx| {
+            for (i, piece) in record.chunks(LOAD_PIECE).enumerate() {
+                if i == 0 {
+                    tx.put(key, piece)?;
+                } else {
+                    tx.append(key, piece)?;
+                }
+            }
+            Ok(())
+        })?;
+        if !created {
+            self.built.entry(table.id).or_default().insert(id);
+        }
+        Ok(table)
+    }
+
+    /// Drops the index named `name` and its record, and returns the table's new handle.
+    /// Refused, changing nothing, if there is none ([`Error::NoIndex`]).
+    pub fn drop_index(&mut self, table: &Table, name: &str) -> Result<Table, magoi::Error> {
+        self.open(table)?;
+        let (schema, id) = table.schema.without_index(name)?;
+        let key = index_key(table.id, id);
+        let table = self.alter(table, schema, |tx| tx.put(key, &[]))?;
+        // An index built and dropped again is no build: the merge finds no new index.
+        if let Some(ids) = self.built.get_mut(&table.id) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.built.remove(&table.id);
+            }
+        }
+        Ok(table)
+    }
+
+    /// Writes `schema` as `table`'s, after `edit`, adding 1 to the schema count if this
+    /// is the transaction's first change of schema, and returns the new handle. The old
+    /// handle is refused from then on ([`Error::TableChanged`]).
+    fn alter(
+        &mut self,
+        table: &Table,
+        schema: Schema,
+        edit: impl FnOnce(&mut magoi::Tx<C>) -> Result<(), magoi::Error>,
+    ) -> Result<Table, magoi::Error> {
+        let first = !self.schema_changed;
+        let id = table.id;
+        let bytes = schema.encode();
+        self.steps(|tx| {
+            count_schema_change(tx, first)?;
+            edit(tx)?;
+            tx.put(schema_key(id), &bytes)?;
+            Ok(())
+        })?;
+        self.schema_changed = true;
+        let schema = Arc::new(schema);
+        self.opened.set(id, Arc::clone(&schema));
+        if !self.is_created(id) {
+            self.altered.insert(id);
+        }
+        if let Some(probes) = &self.probes {
+            probes.forget_table(id);
+        }
+        Ok(Table { id, schema })
+    }
+
+    /// Refuses a write to a table of the base this transaction built an index on.
+    fn check_not_built(&self, table: &Table) -> Result<(), magoi::Error> {
+        if self.built.contains_key(&table.id) {
+            return Err(Error::BuildWithRows(table.name().to_string()).into());
+        }
         Ok(())
     }
 
@@ -523,7 +767,9 @@ impl<C: Connector> Tx<C> {
     /// empty; a table created in this transaction takes ids from its own sequence.
     pub fn insert(&mut self, table: &Table, values: &[Value]) -> Result<u64, magoi::Error> {
         let shape = self.open(table)?;
+        self.check_not_built(table)?;
         table.schema.check_row(values)?;
+        let values = &table.schema.expand(values);
         let indexes = self.indexes(table)?;
         for ix in &indexes {
             check_unique(&self.tx, &shape, ix, &ix.key_of(values), None)?;
@@ -569,10 +815,18 @@ impl<C: Connector> Tx<C> {
         changes: &[(&str, Value)],
     ) -> Result<(), magoi::Error> {
         let shape = self.open(table)?;
+        self.check_not_built(table)?;
         let Some(old) = shape.get(&self.tx, row)? else {
             return Err(Error::NoRow(row).into());
         };
         let mut cells = old.cells.clone();
+        // A dropped column's value goes when the row is written again, and its large
+        // value's record with it.
+        for (cell, slot) in cells.iter_mut().zip(&table.schema.slots) {
+            if slot.dropped {
+                *cell = Cell::Value(Value::Null);
+            }
+        }
         let mut changed = vec![false; cells.len()];
         for (name, value) in changes {
             let Some(i) = table.schema.position(name) else {
@@ -628,6 +882,7 @@ impl<C: Connector> Tx<C> {
     /// out first.
     pub fn delete(&mut self, table: &Table, row: u64) -> Result<bool, magoi::Error> {
         let shape = self.open(table)?;
+        self.check_not_built(table)?;
         let Some(old) = shape.get(&self.tx, row)? else {
             return Ok(false);
         };
@@ -676,12 +931,14 @@ impl<C: Connector> Tx<C> {
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
     ) -> Result<IndexRows<'_>, magoi::Error> {
+        let shape = self.open(table)?;
         let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
-        ix.range(&self.tx, &table.shape(), from, to)
+        ix.range(&self.tx, &shape, from, to)
     }
 
     /// How many rows the index named `index` holds: every row of the table.
     pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, magoi::Error> {
+        self.open(table)?;
         index_in(&self.db.shared.collations, &None, table, index)?.len(&self.tx)
     }
 
@@ -692,6 +949,7 @@ impl<C: Connector> Tx<C> {
         index: &str,
         position: u64,
     ) -> Result<Option<u64>, magoi::Error> {
+        self.open(table)?;
         index_in(&self.db.shared.collations, &None, table, index)?.at(&self.tx, position)
     }
 
@@ -721,11 +979,13 @@ impl<C: Connector> Tx<C> {
 
     /// The row's values, each large value read whole, with this transaction's changes.
     pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, magoi::Error> {
-        table.shape().values(&self.tx, row)
+        self.open(table)?;
+        values_in(&self.tx, table, row)
     }
 
     /// The table's rows from row id `from` on, in row id order, each with its id.
     pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, magoi::Tx<C>>, magoi::Error> {
+        self.open(table)?;
         rows_in(&self.tx, table, from)
     }
 
@@ -737,6 +997,7 @@ impl<C: Connector> Tx<C> {
         row: u64,
         column: &str,
     ) -> Result<Record<'_, Store<C>>, magoi::Error> {
+        self.open(table)?;
         large_in(&self.tx, table, row, column)
     }
 
@@ -785,6 +1046,15 @@ impl<C: Connector> Tx<C> {
                 name: name.clone(),
             });
         }
+        #[cfg(test)]
+        let forget_alter = self.forget_alter;
+        #[cfg(not(test))]
+        let forget_alter = false;
+        if !forget_alter {
+            for &table in &self.altered {
+                entries.push(LogEntry::Alter { table });
+            }
+        }
         let mut current = None;
         let mut large = self.large.iter().peekable();
         for (&(table, row), &seen) in &self.touched {
@@ -814,21 +1084,8 @@ impl<C: Connector> Tx<C> {
     /// The table's shape, once its schema is checked against this transaction's tree:
     /// the table must be there as `table` has it ([`Error::NoTable`],
     /// [`Error::TableChanged`]). A table this transaction dropped is not.
-    fn open(&mut self, table: &Table) -> Result<Shape, magoi::Error> {
-        if let Some(schema) = self.opened.get(&table.id) {
-            if !Arc::ptr_eq(schema, &table.schema) && **schema != *table.schema {
-                return Err(Error::TableChanged(table.name().to_string()).into());
-            }
-        } else {
-            match catalog::schema(&self.tx, table.id)? {
-                None => return Err(Error::NoTable(table.name().to_string()).into()),
-                Some(schema) if schema != *table.schema => {
-                    return Err(Error::TableChanged(table.name().to_string()).into());
-                }
-                Some(_) => {}
-            }
-            self.opened.insert(table.id, Arc::clone(&table.schema));
-        }
+    fn open(&self, table: &Table) -> Result<Shape, magoi::Error> {
+        self.opened.check(&self.tx, table)?;
         Ok(table.shape())
     }
 
@@ -861,6 +1118,12 @@ impl<C: Connector> Tx<C> {
         self.forget_large = true;
     }
 
+    /// Leaves every `Alter` entry out of the log, as a bug would, for the coverage test.
+    #[cfg(test)]
+    pub(crate) fn forget_alter(&mut self) {
+        self.forget_alter = true;
+    }
+
     /// Leaves `row`'s entry out of the log, as a bug would, for the coverage test.
     #[cfg(test)]
     pub(crate) fn forget_row(&mut self, table: &Table, row: u64) {
@@ -872,6 +1135,14 @@ impl<C: Connector> Tx<C> {
     pub(crate) fn raw(&mut self) -> &mut magoi::Tx<C> {
         &mut self.tx
     }
+}
+
+/// Adds 1 to the schema count, if `first`: the transaction's first change of schema.
+fn count_schema_change(tx: &mut impl magoi::Edit, first: bool) -> Result<(), magoi::Error> {
+    if first {
+        Sequence::at(SCHEMA_CHANGES).next(tx).map_err(stored)?;
+    }
+    Ok(())
 }
 
 /// Adds the `Large` entries of `table` from the front of `large`, which is in table
@@ -936,6 +1207,8 @@ pub struct View<C: Connector = LocalConnector> {
     shared: Arc<Shared>,
     /// The cache of probed rows, if the handle keeps one.
     probes: Option<Arc<Probes>>,
+    /// The tables whose schema this view has checked, by id.
+    checked: Checked,
 }
 
 impl<C: Connector> View<C> {
@@ -956,11 +1229,13 @@ impl<C: Connector> View<C> {
 
     /// The row's values, each large value read whole.
     pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, magoi::Error> {
-        table.shape().values(&self.view, row)
+        self.checked.check(&self.view, table)?;
+        values_in(&self.view, table, row)
     }
 
     /// The table's rows from row id `from` on, in row id order, each with its id.
     pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, magoi::View<C>>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
         rows_in(&self.view, table, from)
     }
 
@@ -972,6 +1247,7 @@ impl<C: Connector> View<C> {
         row: u64,
         column: &str,
     ) -> Result<Record<'_, Store<C>>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
         large_in(&self.view, table, row, column)
     }
 
@@ -995,12 +1271,14 @@ impl<C: Connector> View<C> {
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
     ) -> Result<IndexRows<'_>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.range(&self.view, &table.shape(), from, to)
     }
 
     /// How many rows the index named `index` holds.
     pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, magoi::Error> {
+        self.checked.check(&self.view, table)?;
         index_in(&self.shared.collations, &None, table, index)?.len(&self.view)
     }
 
@@ -1011,6 +1289,7 @@ impl<C: Connector> View<C> {
         index: &str,
         position: u64,
     ) -> Result<Option<u64>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
         index_in(&self.shared.collations, &None, table, index)?.at(&self.view, position)
     }
 }
@@ -1071,6 +1350,43 @@ impl<C: Connector> fmt::Debug for View<C> {
     }
 }
 
+/// The values of `row`'s live columns, each large value read whole, or `None` if the
+/// table has no such row.
+fn values_in<S: Snapshot>(
+    s: &S,
+    table: &Table,
+    row: u64,
+) -> Result<Option<Vec<Value>>, magoi::Error> {
+    let shape = table.shape();
+    let Some(stored) = shape.get(s, row)? else {
+        return Ok(None);
+    };
+    live_values(s, &shape, table, row, stored).map(Some)
+}
+
+/// The values of the live columns of `row`, stored as `stored`, each large value read
+/// whole. A dropped column's value is not shown, and its large value not read.
+fn live_values<S: Snapshot>(
+    s: &S,
+    shape: &Shape,
+    table: &Table,
+    row: u64,
+    stored: Stored,
+) -> Result<Vec<Value>, magoi::Error> {
+    let mut cells = stored.cells;
+    table
+        .schema
+        .live_slots
+        .iter()
+        .map(
+            |&i| match std::mem::replace(&mut cells[i], Cell::Value(Value::Null)) {
+                Cell::Value(value) => Ok(value),
+                Cell::Large => shape.load(s, row, i),
+            },
+        )
+        .collect()
+}
+
 fn rows_in<'s, S: Snapshot>(
     s: &'s S,
     table: &Table,
@@ -1081,6 +1397,7 @@ fn rows_in<'s, S: Snapshot>(
         rows: shape.scan(s, from)?,
         s,
         shape,
+        table: table.clone(),
     })
 }
 
@@ -1093,7 +1410,7 @@ fn large_in<'s, S: Snapshot>(
     let Some(i) = table.schema.position(column) else {
         return Err(Error::NoColumn(column.to_string()).into());
     };
-    table.shape().large(s, row, table.schema.ids[i])
+    table.shape().large(s, row, table.schema.id_of(i))
 }
 
 /// A table's rows in row id order, each with its id and its values, large values read
@@ -1102,6 +1419,7 @@ pub struct Rows<'s, S: Snapshot> {
     rows: store::Rows<'s, S::Store>,
     s: &'s S,
     shape: Shape,
+    table: Table,
 }
 
 impl<S: Snapshot> Iterator for Rows<'_, S> {
@@ -1112,11 +1430,7 @@ impl<S: Snapshot> Iterator for Rows<'_, S> {
             Ok(item) => item,
             Err(err) => return Some(Err(err)),
         };
-        Some(
-            self.shape
-                .load_all(self.s, row, stored)
-                .map(|values| (row, values)),
-        )
+        Some(live_values(self.s, &self.shape, &self.table, row, stored).map(|values| (row, values)))
     }
 }
 

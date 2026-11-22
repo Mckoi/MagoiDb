@@ -148,6 +148,7 @@ fn a_failed_read_is_a_failure_through_a_record() {
         base: (1, at),
         head: (1, at),
         proposal: at,
+        between: None,
     };
     let merge = Merge::new(&job, &mut tree);
     let mut record = merge.proposal().record(rk(1)).unwrap();

@@ -2,7 +2,10 @@
 //! tests, so that a rows record of more than a few rows spans several leaves and
 //! levels.
 
+mod alter;
+mod alter_merge;
 mod catalog;
+mod catch_up;
 mod codec;
 mod faults;
 mod indexes;

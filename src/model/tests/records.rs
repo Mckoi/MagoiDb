@@ -104,6 +104,7 @@ fn three_trees(changed: u128) -> (BTree<MemoryBlockStore>, Proposal) {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     (tree, job)
 }
@@ -185,6 +186,7 @@ fn merge(tree: &mut Tree, base: Snapshot, head: Snapshot, proposal: Snapshot) ->
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     tree.reopen(head.root());
     Named.evaluate(&job, tree).unwrap()
@@ -485,6 +487,7 @@ fn check_changes_nothing_and_apply_says_where_appends_landed() {
         base: (1, base),
         head: (2, head),
         proposal,
+        between: None,
     };
     let mut merge = Merge::new(&job, &mut tree);
     let changes = [appended(1, 8), (rk(2), Replaced)];
