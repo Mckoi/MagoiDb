@@ -1,11 +1,12 @@
 //! Recursive descent for statements, Pratt parsing for expressions.
 
 use crate::ast::{
-    AlterAction, AlterTable, BinaryOp, ColumnConstraint, ColumnConstraintKind, ColumnDef,
-    CompoundOp, CompoundSelect, CreateIndex, CreateTable, DataType, DropIndex, DropTable, Expr,
-    ExprKind, FromItem, FunctionArgs, Ident, IndexedColumn, Join, JoinKind, Limit, LogicalOp,
-    OrderByItem, QualifiedName, Query, Reference, ReferentialAction, Select, SelectItem, SortOrder,
-    Statement, TableConstraint, TableConstraintKind, TableRef, UnaryOp,
+    AlterAction, AlterTable, Assignment, BinaryOp, ColumnConstraint, ColumnConstraintKind,
+    ColumnDef, CompoundOp, CompoundSelect, CreateIndex, CreateTable, CreateView, DataType, Delete,
+    DropIndex, DropTable, DropView, Expr, ExprKind, FromItem, FunctionArgs, Ident, IndexedColumn,
+    Insert, InsertSource, Join, JoinKind, Limit, LogicalOp, OrderByItem, QualifiedName, Query,
+    Reference, ReferentialAction, Select, SelectItem, SortOrder, Statement, TableConstraint,
+    TableConstraintKind, TableRef, UnaryOp, Update,
 };
 use crate::lexer::{self, Keyword, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -83,11 +84,12 @@ fn keyword_operator_power(kind: &TokenKind) -> Option<u8> {
 /// Both values come from measuring a debug build. The deepest inputs tried
 /// (see `deepest_inputs_fit_on_a_1_mib_stack` in `tests/parse.rs`) can be
 /// parsed, cloned and printed on 448 KiB of stack, but not on 384 KiB. On
-/// Windows a thread's stack is most likely rounded up to a multiple of
-/// 64 KiB, so the 400 KiB measured before was 448 in fact. The deepest
-/// subqueries in `FROM` are the case with the least room: with an 8-byte
-/// larger token they overflowed in parsing on about one run in three at
-/// 448 KiB.
+/// Windows a thread's stack is rounded up to a multiple of 64 KiB, so the
+/// 400 KiB measured before was 448 in fact. The deepest subqueries in `FROM`
+/// are the case with the least room: of the 427 KB or so that a 448 KiB
+/// thread can use, they take 417 KB as a statement and 419 KB as the query
+/// of a view or of an `INSERT` (22 November 2026). So a kilobyte in a frame
+/// that sits under a query matters; see `parse_statement`.
 const MAX_EXPR_DEPTH: usize = 64;
 const MAX_SUBQUERY_DEPTH: usize = 16;
 
@@ -338,63 +340,255 @@ impl<'a> Parser<'a> {
     ///
     /// The deepest recursion of a query runs below this frame, so each kind
     /// of statement is parsed by a function of its own and this one holds
-    /// little.
+    /// little. Every arm is one call that returns the `Result`, and the one
+    /// `?` comes after the `match`: in a debug build a `?` in an arm keeps
+    /// its own copies of the statement in this frame, about a kilobyte an
+    /// arm, and the deepest query has only a few to spare on 448 KiB.
     pub(crate) fn parse_statement(&mut self) -> Result<Statement, ParseError> {
-        let statement = match self.peek().kind {
-            TokenKind::Keyword(Keyword::Select) => Statement::Query(self.parse_query()?.0),
-            TokenKind::Keyword(Keyword::Create) => self.parse_create()?,
-            TokenKind::Keyword(Keyword::Drop) => self.parse_drop()?,
-            TokenKind::Keyword(Keyword::Alter) => self.parse_alter_table()?,
-            _ => {
-                let expected = "`SELECT`, `CREATE`, `DROP` or `ALTER`";
-                return Err(self.unexpected(expected, self.peek()));
+        let parsed = match self.peek().kind {
+            TokenKind::Keyword(Keyword::Select) => {
+                self.parse_query().map(|(query, _)| Statement::Query(query))
             }
+            TokenKind::Keyword(Keyword::Insert) => self.parse_insert(),
+            TokenKind::Keyword(Keyword::Update) => self.parse_update(),
+            TokenKind::Keyword(Keyword::Delete) => self.parse_delete(),
+            TokenKind::Keyword(Keyword::Create) => self.parse_create(),
+            TokenKind::Keyword(Keyword::Drop) => self.parse_drop(),
+            TokenKind::Keyword(Keyword::Alter) => self.parse_alter_table(),
+            TokenKind::Keyword(Keyword::Commit | Keyword::Rollback) => self.parse_transaction_end(),
+            _ => Err(self.unexpected("a statement", self.peek())),
         };
+        let statement = parsed?;
         self.eat(&TokenKind::Semicolon);
         self.expect(&TokenKind::Eof, "end of input")?;
         Ok(statement)
     }
 
-    /// Parses `CREATE TABLE ...` or `CREATE [UNIQUE] INDEX ...`.
+    /// Parses `INSERT INTO table [(column, ...)]` and then `VALUES row, ...`
+    /// or a query. The table takes a schema qualifier and no alias.
+    ///
+    /// After the table, `(` always starts a column list, so
+    /// `INSERT INTO t (SELECT ...)` is an error. The query is a top-level
+    /// one, as a statement's is: it takes no level of either depth limit,
+    /// and it recurses below this frame, which is why the rows of `VALUES`
+    /// are parsed elsewhere.
+    fn parse_insert(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword(Keyword::Insert)?;
+        self.expect_keyword(Keyword::Into)?;
+        let table = self.parse_qualified_name("a table name")?;
+        let columns = if self.peek().kind == TokenKind::LParen {
+            self.parse_column_names()?
+        } else {
+            Vec::new()
+        };
+        let source = if self.eat_keyword(Keyword::Values) {
+            InsertSource::Values(self.parse_values_rows()?)
+        } else if self.at_keyword(Keyword::Select) {
+            InsertSource::Query(self.parse_query()?.0)
+        } else {
+            let token = self.bump();
+            return Err(self.unexpected("`VALUES` or `SELECT`", &token));
+        };
+        Ok(Statement::Insert(Insert {
+            table,
+            columns,
+            source,
+        }))
+    }
+
+    /// Parses `row, ...` after `VALUES`, at least one row. A plain loop, so
+    /// a statement of any number of rows takes no more stack than one. The
+    /// rows need not be of one length: that is the SQL layer's to check.
+    fn parse_values_rows(&mut self) -> Result<Vec<Vec<Expr>>, ParseError> {
+        let mut rows = vec![self.parse_values_row()?];
+        while self.eat(&TokenKind::Comma) {
+            rows.push(self.parse_values_row()?);
+        }
+        Ok(rows)
+    }
+
+    /// Parses `(expr, ...)`, one row of `VALUES`, at least one value.
+    ///
+    /// A row takes no level of `MAX_EXPR_DEPTH`, unlike the argument list of
+    /// `parse_expr_list`: a row is not an expression and cannot hold another
+    /// row, so nothing nests through it. Each value is a whole expression
+    /// with the levels a `WHERE` gives it, and `parse_expr` hands its box
+    /// back for the next.
+    fn parse_values_row(&mut self) -> Result<Vec<Expr>, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut row = vec![self.parse_expr(&mut 0)?];
+        while self.eat(&TokenKind::Comma) {
+            row.push(self.parse_expr(&mut 0)?);
+        }
+        self.expect(&TokenKind::RParen, "`,` or `)`")?;
+        Ok(row)
+    }
+
+    /// Parses `UPDATE table SET column = expr, ... [WHERE expr]` and the
+    /// tail of a write. The table takes a schema qualifier and no alias.
+    fn parse_update(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword(Keyword::Update)?;
+        let table = self.parse_qualified_name("a table name")?;
+        self.expect_keyword(Keyword::Set)?;
+        let assignments = self.parse_list(Self::parse_assignment)?;
+        let selection = if self.eat_keyword(Keyword::Where) {
+            Some(self.parse_expr(&mut 0)?)
+        } else {
+            None
+        };
+        let (order_by, limit) = self.parse_write_limit()?;
+        Ok(Statement::Update(Update {
+            table,
+            assignments,
+            selection,
+            order_by,
+            limit,
+        }))
+    }
+
+    /// Parses `column = expr`, one assignment of a `SET`. The column is one
+    /// name, with no qualifier. The `=` is the token: what follows it is a
+    /// whole expression, so `a = b = c` sets `a` to the comparison.
+    fn parse_assignment(&mut self) -> Result<Assignment, ParseError> {
+        let column = self.parse_ident("a column name")?;
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let value = self.parse_expr(&mut 0)?;
+        Ok(Assignment { column, value })
+    }
+
+    /// Parses `DELETE FROM table [WHERE expr]` and the tail of a write. The
+    /// table takes a schema qualifier and no alias.
+    fn parse_delete(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword(Keyword::Delete)?;
+        self.expect_keyword(Keyword::From)?;
+        let table = self.parse_qualified_name("a table name")?;
+        let selection = if self.eat_keyword(Keyword::Where) {
+            Some(self.parse_expr(&mut 0)?)
+        } else {
+            None
+        };
+        let (order_by, limit) = self.parse_write_limit()?;
+        Ok(Statement::Delete(Delete {
+            table,
+            selection,
+            order_by,
+            limit,
+        }))
+    }
+
+    /// Parses the tail of an `UPDATE` or a `DELETE`, a query's:
+    /// `[[ORDER BY item, ...] LIMIT count [OFFSET offset]]`. An `ORDER BY`
+    /// needs a `LIMIT`: alone it changes nothing a statement can see. No
+    /// `Select` needs the heights, which `node_height` checks as each node
+    /// is built.
+    fn parse_write_limit(&mut self) -> Result<(Vec<OrderByItem>, Option<Limit>), ParseError> {
+        let order_by = if self.eat_keyword(Keyword::Order) {
+            self.expect_keyword(Keyword::By)?;
+            self.parse_list(|parser| parser.parse_order_by_item(&mut 0))?
+        } else {
+            Vec::new()
+        };
+        if !order_by.is_empty() {
+            self.expect_keyword(Keyword::Limit)?;
+            return Ok((order_by, Some(self.parse_limit(&mut 0)?)));
+        }
+        let limit = if self.eat_keyword(Keyword::Limit) {
+            Some(self.parse_limit(&mut 0)?)
+        } else {
+            None
+        };
+        Ok((order_by, limit))
+    }
+
+    /// Parses `COMMIT` or `ROLLBACK`, the bare word. The next token is one
+    /// of the two.
+    fn parse_transaction_end(&mut self) -> Result<Statement, ParseError> {
+        match self.bump().kind {
+            TokenKind::Keyword(Keyword::Commit) => Ok(Statement::Commit),
+            _ => Ok(Statement::Rollback),
+        }
+    }
+
+    /// Parses `CREATE TABLE ...`, `CREATE [UNIQUE] INDEX ...` or
+    /// `CREATE VIEW ...`. `VIEW` is a contextual word; no name can stand
+    /// after `CREATE`, so bare it is always the word.
+    ///
+    /// A view's query recurses below this frame, so each kind is handed on
+    /// with a plain `return`, which keeps no copy of the statement here.
     fn parse_create(&mut self) -> Result<Statement, ParseError> {
         self.expect_keyword(Keyword::Create)?;
         if self.eat_keyword(Keyword::Table) {
-            return Ok(Statement::CreateTable(self.parse_create_table()?));
+            return self.parse_create_table();
+        }
+        if self.eat_word("VIEW") {
+            return self.parse_create_view();
         }
         let unique = self.eat_keyword(Keyword::Unique);
         if !unique && !self.at_keyword(Keyword::Index) {
             let token = self.bump();
-            return Err(self.unexpected("`TABLE`, `UNIQUE` or `INDEX`", &token));
+            return Err(self.unexpected("`TABLE`, `UNIQUE`, `INDEX` or `VIEW`", &token));
         }
         self.expect_keyword(Keyword::Index)?;
-        Ok(Statement::CreateIndex(self.parse_create_index(unique)?))
+        self.parse_create_index(unique)
     }
 
-    /// Parses `DROP TABLE [IF EXISTS] name` or `DROP INDEX [IF EXISTS] name`.
+    /// Parses `[IF NOT EXISTS] name [(column, ...)] AS query` after
+    /// `CREATE VIEW`. The query is a top-level one, as a statement's is: it
+    /// takes no level of either depth limit. It starts with `SELECT`, so
+    /// `AS (SELECT ...)` is an error.
+    fn parse_create_view(&mut self) -> Result<Statement, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_qualified_name("a view name")?;
+        let columns = if self.peek().kind == TokenKind::LParen {
+            self.parse_column_names()?
+        } else {
+            Vec::new()
+        };
+        self.expect_keyword(Keyword::As)?;
+        let (query, _) = self.parse_query()?;
+        Ok(Statement::CreateView(CreateView {
+            if_not_exists,
+            name,
+            columns,
+            query,
+        }))
+    }
+
+    /// Parses `DROP TABLE [IF EXISTS] name`, `DROP INDEX [IF EXISTS] name`
+    /// or `DROP VIEW [IF EXISTS] name`.
     fn parse_drop(&mut self) -> Result<Statement, ParseError> {
+        enum Dropped {
+            Table,
+            Index,
+            View,
+        }
         self.expect_keyword(Keyword::Drop)?;
+        // `VIEW` is a contextual word, so it is looked for before the token
+        // is taken.
+        let view = self.at_word("VIEW");
         let token = self.bump();
-        let (table, expected) = match token.kind {
-            TokenKind::Keyword(Keyword::Table) => (true, "a table name"),
-            TokenKind::Keyword(Keyword::Index) => (false, "an index name"),
-            _ => return Err(self.unexpected("`TABLE` or `INDEX`", &token)),
+        let (dropped, expected) = match token.kind {
+            TokenKind::Keyword(Keyword::Table) => (Dropped::Table, "a table name"),
+            TokenKind::Keyword(Keyword::Index) => (Dropped::Index, "an index name"),
+            _ if view => (Dropped::View, "a view name"),
+            _ => return Err(self.unexpected("`TABLE`, `INDEX` or `VIEW`", &token)),
         };
         let if_exists = self.eat_word("IF");
         if if_exists {
             self.expect_keyword(Keyword::Exists)?;
         }
         let name = self.parse_qualified_name(expected)?;
-        Ok(if table {
-            Statement::DropTable(DropTable { if_exists, name })
-        } else {
-            Statement::DropIndex(DropIndex { if_exists, name })
+        Ok(match dropped {
+            Dropped::Table => Statement::DropTable(DropTable { if_exists, name }),
+            Dropped::Index => Statement::DropIndex(DropIndex { if_exists, name }),
+            Dropped::View => Statement::DropView(DropView { if_exists, name }),
         })
     }
 
     /// Parses `[IF NOT EXISTS] name (column, ... [, table_constraint, ...])`
     /// after `CREATE TABLE`. Every column comes before every table
     /// constraint, and there is at least one column.
-    fn parse_create_table(&mut self) -> Result<CreateTable, ParseError> {
+    fn parse_create_table(&mut self) -> Result<Statement, ParseError> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_qualified_name("a table name")?;
         self.expect(&TokenKind::LParen, "`(`")?;
@@ -425,12 +619,12 @@ impl<'a> Parser<'a> {
             return Err(self.unexpected(expected, &token));
         }
         self.bump(); // `)`
-        Ok(CreateTable {
+        Ok(Statement::CreateTable(CreateTable {
             if_not_exists,
             name,
             columns,
             constraints,
-        })
+        }))
     }
 
     /// Parses `name type constraint*`: a column of `CREATE TABLE` or of
@@ -612,9 +806,9 @@ impl<'a> Parser<'a> {
 
     /// Parses `REFERENCES`' tail after the keyword: `table [(column, ...)]`
     /// and then `ON DELETE action` and `ON UPDATE action`, in either order,
-    /// each at most once. The table takes no schema qualifier.
+    /// each at most once.
     fn parse_references(&mut self) -> Result<Reference, ParseError> {
-        let table = self.parse_ident("a table name")?;
+        let table = self.parse_qualified_name("a table name")?;
         let columns = if self.peek().kind == TokenKind::LParen {
             self.parse_column_names()?
         } else {
@@ -671,7 +865,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `(name, ...)`, at least one: the columns of a foreign key and
-    /// of the table it references.
+    /// of the table it references, of an `INSERT` and of a view.
     fn parse_column_names(&mut self) -> Result<Vec<Ident>, ParseError> {
         self.expect(&TokenKind::LParen, "`(`")?;
         let names = self.parse_list(|parser| parser.parse_ident("a column name"))?;
@@ -711,26 +905,27 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses `[IF NOT EXISTS] name ON table (column, ...) [WHERE expr]`
-    /// after `CREATE [UNIQUE] INDEX`. The table takes no qualifier.
-    fn parse_create_index(&mut self, unique: bool) -> Result<CreateIndex, ParseError> {
+    /// after `CREATE [UNIQUE] INDEX`. The index and the table each take a
+    /// schema qualifier.
+    fn parse_create_index(&mut self, unique: bool) -> Result<Statement, ParseError> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_qualified_name("an index name")?;
         self.expect_keyword(Keyword::On)?;
-        let table = self.parse_ident("a table name")?;
+        let table = self.parse_qualified_name("a table name")?;
         let columns = self.parse_indexed_columns()?;
         let selection = if self.eat_keyword(Keyword::Where) {
             Some(self.parse_expr(&mut 0)?)
         } else {
             None
         };
-        Ok(CreateIndex {
+        Ok(Statement::CreateIndex(CreateIndex {
             unique,
             if_not_exists,
             name,
             table,
             columns,
             selection,
-        })
+        }))
     }
 
     /// Parses `ALTER TABLE name action`, one action: `RENAME TO name`,
@@ -776,9 +971,10 @@ impl<'a> Parser<'a> {
         Ok(Statement::AlterTable(AlterTable { name, action }))
     }
 
-    /// Parses `[IF NOT EXISTS]`. `IF` is not a reserved word: bare, it is
-    /// always the word here, so `CREATE TABLE if (...)` is an error and a
-    /// table called `if` is written quoted.
+    /// Parses `[IF NOT EXISTS]` after `CREATE TABLE`, `CREATE [UNIQUE] INDEX`
+    /// or `CREATE VIEW`. `IF` is not a reserved word: bare, it is always the
+    /// word here, so `CREATE TABLE if (...)` is an error and a table called
+    /// `if` is written quoted.
     fn parse_if_not_exists(&mut self) -> Result<bool, ParseError> {
         let present = self.eat_word("IF");
         if present {
@@ -788,7 +984,9 @@ impl<'a> Parser<'a> {
         Ok(present)
     }
 
-    /// Parses `[schema.]name`. `expected` names what the name is of.
+    /// Parses `[schema.]name`: a table, a view or an index, wherever a
+    /// statement names one. `expected` names what the name is of. At most
+    /// two parts: a second `.` is left for the caller to refuse.
     fn parse_qualified_name(&mut self, expected: &str) -> Result<QualifiedName, ParseError> {
         let first = self.parse_ident(expected)?;
         if !self.eat(&TokenKind::Dot) {
@@ -799,7 +997,7 @@ impl<'a> Parser<'a> {
         }
         let name = self.parse_ident(expected)?;
         Ok(QualifiedName {
-            schema: Some(first),
+            schema: Some(Box::new(first)),
             name,
         })
     }
@@ -895,7 +1093,8 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses `count [OFFSET offset]` after `LIMIT`.
+    /// Parses `count [OFFSET offset]` after `LIMIT`, of a query or of a
+    /// write.
     fn parse_limit(&mut self, tallest: &mut usize) -> Result<Limit, ParseError> {
         let count = self.parse_expr(tallest)?;
         // `OFFSET` is not a reserved word, so that `offset` stays usable as a
@@ -958,12 +1157,12 @@ impl<'a> Parser<'a> {
         Ok(SelectItem::Expr { expr, alias })
     }
 
-    /// `name [[AS] alias]` or `(subquery) [AS] alias`. A subquery makes the
-    /// enclosing `SELECT` one taller than the subquery, so `tallest` is
-    /// raised to match.
+    /// `[schema.]name [[AS] alias]` or `(subquery) [AS] alias`. A subquery
+    /// makes the enclosing `SELECT` one taller than the subquery, so
+    /// `tallest` is raised to match.
     fn parse_table_ref(&mut self, tallest: &mut usize) -> Result<TableRef, ParseError> {
         if self.peek().kind != TokenKind::LParen {
-            let name = self.parse_ident("a table name")?;
+            let name = self.parse_qualified_name("a table name")?;
             let alias = self.parse_alias("a table alias")?;
             return Ok(TableRef::Table { name, alias });
         }
@@ -1451,7 +1650,10 @@ impl<'a> Parser<'a> {
 
     /// Parses the rest of an expression that starts with the identifier
     /// `first`: `(args)` if it is a function name, `.name` if it is a table
-    /// qualifier, or nothing if it is a column on its own.
+    /// qualifier, or nothing if it is a column on its own. A column's table
+    /// takes no schema: `s.t.c` is an error, and a table read as `FROM s.t`
+    /// is `t` here. A third name in `ExprKind::Column` would add 40 bytes to
+    /// every `Expr`.
     fn parse_name(&mut self, first: Ident) -> Result<Parsed, ParseError> {
         if self.peek().kind == TokenKind::LParen {
             return self.parse_function_call(first);

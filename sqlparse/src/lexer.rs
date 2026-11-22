@@ -135,9 +135,8 @@ keywords! {
     Isnull => "ISNULL",
     Notnull => "NOTNULL",
     // The words of the schema statements. `SET`, `DELETE` and `UPDATE` are
-    // used only in a foreign key's `ON DELETE SET NULL` and the like, and are
-    // reserved now so that bare names break once, not again when `UPDATE`
-    // and `DELETE` come.
+    // a foreign key's (`ON DELETE SET NULL` and the like) and the `UPDATE`
+    // and `DELETE` statements'.
     Create => "CREATE",
     Table => "TABLE",
     Index => "INDEX",
@@ -155,6 +154,12 @@ keywords! {
     Set => "SET",
     Delete => "DELETE",
     Update => "UPDATE",
+    // The words of the data statements and of a transaction's end.
+    Insert => "INSERT",
+    Into => "INTO",
+    Values => "VALUES",
+    Commit => "COMMIT",
+    Rollback => "ROLLBACK",
 }
 
 /// The most tokens `tokenize` reserves room for before it has seen them.

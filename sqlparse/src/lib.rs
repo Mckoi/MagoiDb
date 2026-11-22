@@ -9,9 +9,10 @@ mod span;
 pub use error::ParseError;
 pub use span::Span;
 
-/// Parses a single SQL statement, optionally terminated by `;`: a query, or
-/// one of `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX` and
-/// `DROP INDEX`.
+/// Parses a single SQL statement, optionally terminated by `;`: a query; a
+/// data statement (`INSERT`, `UPDATE`, `DELETE`); a schema statement
+/// (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`,
+/// `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`); or `COMMIT` or `ROLLBACK`.
 ///
 /// ```
 /// use sqlparse::ast::{SelectItem, Statement, TableRef};
@@ -21,7 +22,7 @@ pub use span::Span;
 ///         let select = query.select;
 ///         assert_eq!(select.projection, [SelectItem::Wildcard]);
 ///         let [users] = select.from.as_slice() else { panic!("expected one table") };
-///         assert!(matches!(&users.table, TableRef::Table { name, .. } if &*name.name == "users"));
+///         assert!(matches!(&users.table, TableRef::Table { name, .. } if &*name.name.name == "users"));
 ///         assert!(users.joins.is_empty());
 ///         assert!(select.selection.is_some());
 ///     }

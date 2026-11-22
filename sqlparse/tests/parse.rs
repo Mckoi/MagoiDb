@@ -2,9 +2,9 @@
 
 use sqlparse::ast::{
     AlterAction, ColumnConstraint, ColumnConstraintKind, ColumnDef, CompoundOp, Expr, ExprKind,
-    FromItem, FunctionArgs, Ident, IndexedColumn, JoinKind, LogicalOp, Parameter, QualifiedName,
-    Query, Reference, Select, SelectItem, SortOrder, Statement, TableConstraint,
-    TableConstraintKind, TableRef,
+    FromItem, FunctionArgs, Ident, IndexedColumn, InsertSource, JoinKind, Limit, LogicalOp,
+    OrderByItem, Parameter, QualifiedName, Query, Reference, Select, SelectItem, SortOrder,
+    Statement, TableConstraint, TableConstraintKind, TableRef,
 };
 use sqlparse::{ParseError, Span, parse};
 
@@ -176,14 +176,14 @@ fn render_subquery(subquery: &Query) -> String {
 }
 
 /// Renders a table reference as `name`, `name AS alias` or, for a subquery,
-/// `[...] AS alias`.
+/// `[...] AS alias`. A qualified name is `schema.name`.
 fn render_table(table: &TableRef) -> String {
     match table {
-        TableRef::Table { name, alias: None } => show(name),
+        TableRef::Table { name, alias: None } => show_qualified(name),
         TableRef::Table {
             name,
             alias: Some(alias),
-        } => format!("{} AS {}", show(name), show(alias)),
+        } => format!("{} AS {}", show_qualified(name), show(alias)),
         TableRef::Subquery { subquery, alias } => {
             format!("{} AS {}", render_subquery(subquery), show(alias))
         }
@@ -327,7 +327,7 @@ fn render_indexed_columns(columns: &[IndexedColumn]) -> String {
 
 /// `References(t(a, b) OnDelete Cascade OnUpdate SetNull)`.
 fn render_reference(reference: &Reference) -> String {
-    let mut rendered = show(&reference.table);
+    let mut rendered = show_qualified(&reference.table);
     if !reference.columns.is_empty() {
         rendered += &format!("({})", show_all(&reference.columns));
     }
@@ -392,6 +392,55 @@ fn render_table_constraint(constraint: &TableConstraint) -> String {
     format!("{}{kind}", constraint_name(&constraint.name))
 }
 
+/// ` OrderBy a Desc, b Limit 1 Offset 2`: the tail of a query or of a write,
+/// each part only when it is there. `Asc` is not shown, written or not.
+fn render_tail(order_by: &[OrderByItem], limit: &Option<Limit>) -> String {
+    let mut rendered = String::new();
+    if !order_by.is_empty() {
+        let render_item = |item: &OrderByItem| {
+            let desc = if item.order == SortOrder::Desc {
+                " Desc"
+            } else {
+                ""
+            };
+            format!("{}{desc}", render(&item.expr))
+        };
+        let items: Vec<_> = order_by.iter().map(render_item).collect();
+        rendered += &format!(" OrderBy {}", items.join(", "));
+    }
+    if let Some(limit) = limit {
+        rendered += &format!(" Limit {}", render(&limit.count));
+        if let Some(offset) = &limit.offset {
+            rendered += &format!(" Offset {}", render(offset));
+        }
+    }
+    rendered
+}
+
+/// A query that a statement holds: its `SELECT`s as [`render_subquery`]
+/// shows them, then its `ORDER BY` and `LIMIT`.
+fn render_held_query(query: &Query) -> String {
+    let tail = render_tail(&query.order_by, &query.limit);
+    format!("{}{tail}", render_subquery(query))
+}
+
+/// ` Where (Eq a 1)`, or nothing.
+fn render_selection(selection: &Option<Expr>) -> String {
+    match selection {
+        Some(selection) => format!(" Where {}", render(selection)),
+        None => String::new(),
+    }
+}
+
+/// ` (a, b)`, or nothing for an empty list.
+fn render_column_list(columns: &[Ident]) -> String {
+    if columns.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", show_all(columns))
+    }
+}
+
 /// Renders the tree shape of a statement, e.g.
 /// `CreateTable t (a Integer NotNull, b Text | PrimaryKey(a))`, where the
 /// table constraints follow the `|`.
@@ -401,6 +450,61 @@ fn render_statement(statement: &Statement) -> String {
     }
     match statement {
         Statement::Query(query) => format!("Query {}", render_subquery(query)),
+        Statement::Insert(insert) => {
+            let source = match &insert.source {
+                InsertSource::Values(rows) => {
+                    let render_row = |row: &Vec<Expr>| {
+                        let values: Vec<_> = row.iter().map(render).collect();
+                        format!("({})", values.join(", "))
+                    };
+                    let rows: Vec<_> = rows.iter().map(render_row).collect();
+                    format!("Values {}", rows.join(", "))
+                }
+                InsertSource::Query(query) => format!("Query {}", render_held_query(query)),
+            };
+            format!(
+                "Insert {}{} {source}",
+                show_qualified(&insert.table),
+                render_column_list(&insert.columns)
+            )
+        }
+        Statement::Update(update) => {
+            let assignments: Vec<_> = update
+                .assignments
+                .iter()
+                .map(|assignment| {
+                    let value = render(&assignment.value);
+                    format!("{} = {value}", show(&assignment.column))
+                })
+                .collect();
+            format!(
+                "Update {} Set {}{}{}",
+                show_qualified(&update.table),
+                assignments.join(", "),
+                render_selection(&update.selection),
+                render_tail(&update.order_by, &update.limit)
+            )
+        }
+        Statement::Delete(delete) => format!(
+            "Delete {}{}{}",
+            show_qualified(&delete.table),
+            render_selection(&delete.selection),
+            render_tail(&delete.order_by, &delete.limit)
+        ),
+        Statement::CreateView(create) => format!(
+            "CreateView {}{}{} As {}",
+            if_exists(create.if_not_exists, "IfNotExists "),
+            show_qualified(&create.name),
+            render_column_list(&create.columns),
+            render_held_query(&create.query)
+        ),
+        Statement::DropView(drop) => format!(
+            "DropView {}{}",
+            if_exists(drop.if_exists, "IfExists "),
+            show_qualified(&drop.name)
+        ),
+        Statement::Commit => "Commit".to_string(),
+        Statement::Rollback => "Rollback".to_string(),
         Statement::CreateTable(create) => {
             let columns: Vec<_> = create.columns.iter().map(render_column).collect();
             let mut rendered = format!(
@@ -441,7 +545,7 @@ fn render_statement(statement: &Statement) -> String {
                 if_exists(create.unique, "Unique "),
                 if_exists(create.if_not_exists, "IfNotExists "),
                 show_qualified(&create.name),
-                show(&create.table),
+                show_qualified(&create.table),
                 render_indexed_columns(&create.columns)
             );
             if let Some(selection) = &create.selection {
@@ -480,10 +584,13 @@ fn select_star() {
 
     let select = query.select;
     assert_eq!(select.projection, [SelectItem::Wildcard]);
-    let name = Ident {
-        name: "users".into(),
-        quoted: false,
-        span: Span::new(14, 19),
+    let name = QualifiedName {
+        schema: None,
+        name: Ident {
+            name: "users".into(),
+            quoted: false,
+            span: Span::new(14, 19),
+        },
     };
     let table = TableRef::Table { name, alias: None };
     let joins = Vec::new();
@@ -1519,14 +1626,10 @@ fn comments_are_skipped() {
     assert_eq!(&sql[sum.span.start..sum.span.end], "a /* plus */ + b");
 
     assert_errors(&[
-        (
-            "-- nothing",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found end of input",
-            "",
-        ),
+        ("-- nothing", "expected a statement, found end of input", ""),
         (
             "/* nothing */",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found end of input",
+            "expected a statement, found end of input",
             "",
         ),
         (
@@ -2292,6 +2395,8 @@ fn table_aliases() {
         else {
             panic!("expected an aliased table for `{sql}`");
         };
+        assert_eq!(name.schema, None);
+        let name = &name.name;
         assert_eq!(&sql[name.span.start..name.span.end], "users");
         assert_eq!(&*alias.name, "u", "for `{sql}`");
         assert_eq!(&sql[alias.span.start..alias.span.end], "u");
@@ -2865,7 +2970,7 @@ fn union_errors() {
         ),
         (
             "UNION SELECT a FROM t",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `UNION`",
+            "expected a statement, found `UNION`",
             "UNION",
         ),
         // The SELECTs of a compound query cannot be parenthesised.
@@ -2876,7 +2981,7 @@ fn union_errors() {
         ),
         (
             "(SELECT a FROM t) UNION SELECT a FROM s",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `(`",
+            "expected a statement, found `(`",
             "(",
         ),
         // ORDER BY and LIMIT come once, after the last SELECT.
@@ -3057,22 +3162,22 @@ fn syntax_errors() {
     assert_errors_at(&[
         (
             "",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found end of input",
+            "expected a statement, found end of input",
             Span::new(0, 0),
         ),
         (
             "UPDATE t",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `UPDATE`",
-            Span::new(0, 6),
+            "expected `SET`, found end of input",
+            Span::new(8, 8),
         ),
         (
             "INSERT INTO t",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `INSERT`",
-            Span::new(0, 6),
+            "expected `VALUES` or `SELECT`, found end of input",
+            Span::new(13, 13),
         ),
         (
             "(SELECT * FROM t)",
-            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `(`",
+            "expected a statement, found `(`",
             Span::new(0, 1),
         ),
         (
@@ -3150,8 +3255,40 @@ fn table_and_column_reference_errors() {
         ("SELECT 1. FROM t", "expected `FROM`, found `.`", "."),
         ("SELECT .5 FROM t", "expected an expression, found `.`", "."),
         ("SELECT 1.5.2 FROM t", "expected `FROM`, found `.`", "."),
-        // A schema qualifier is for the schema statements alone.
-        ("SELECT * FROM s.t", "expected end of input, found `.`", "."),
+        // A table's name has at most two parts, and a column's table none
+        // but the table.
+        (
+            "SELECT * FROM a.b.c",
+            "expected end of input, found `.`",
+            ".",
+        ),
+        ("SELECT s.t.* FROM t", "expected `FROM`, found `.`", "."),
+        (
+            "SELECT * FROM s.t WHERE s.t.c = 1",
+            "expected end of input, found `.`",
+            ".",
+        ),
+        (
+            "SELECT * FROM s.",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "SELECT * FROM s.'t'",
+            "expected a table name, found `'t'`",
+            "'t'",
+        ),
+        ("SELECT * FROM .t", "expected a table name, found `.`", "."),
+        (
+            "SELECT * FROM t JOIN a.b.c ON 1 = 1",
+            "expected `ON`, found `.`",
+            ".",
+        ),
+        (
+            "SELECT * FROM (SELECT * FROM a.b.c) x",
+            "expected `)`, found `.`",
+            ".",
+        ),
     ]);
 }
 
@@ -3798,6 +3935,32 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
                 wrapped("(SELECT a, ", " FROM s)", 8, &calls(11, "1"))
             ),
         ),
+        // Subqueries in FROM again, over qualified tables: at the bottom,
+        // and beside the subquery at every level.
+        nested_in_from(16, &format!("SELECT {} FROM s.t", nots(31))),
+        nested_in_from(
+            16,
+            &format!(
+                "SELECT {} FROM \"my schema\".\"my table\" AS x",
+                wrapped("CAST(", " AS TEXT)", 31, "1.5")
+            ),
+        ),
+        nested_in_from(16, &format!("SELECT {} FROM s.t u", calls(15, "1"))),
+        wrapped(
+            "SELECT * FROM s.t, s.r CROSS JOIN (",
+            ") x",
+            16,
+            &format!("SELECT {} FROM s.t", nots(31)),
+        ),
+        wrapped(
+            "SELECT * FROM s.t AS a JOIN (",
+            ") x ON a.id = x.id",
+            16,
+            &format!(
+                "SELECT {} FROM s.t",
+                wrapped("CAST(", " AS TEXT)", 31, "1.5")
+            ),
+        ),
     ];
     // Each case gets its own 1 MiB thread. They run side by side because
     // pretty-printing a tall tree is slow in a debug build.
@@ -3818,8 +3981,10 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
     // The deepest conditions again inside schema statements, whose frames sit
     // under the expression's: a column's `CHECK`, a table's `CHECK`, a
     // `DEFAULT (...)`, an index's `WHERE`, and the `CHECK` and `DEFAULT (...)`
-    // of a column added by `ALTER TABLE`. Each wrapper gives the expression
-    // the levels a `WHERE` of a query gives it.
+    // of a column added by `ALTER TABLE`. And inside data statements: a
+    // `SET`, the `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET` of an `UPDATE`
+    // and of a `DELETE`, and a row of `VALUES`. Each wrapper gives the
+    // expression the levels a `WHERE` of a query gives it.
     let deepest = [
         parenthesised(62, &chain(MAX_HEIGHT - 1)),
         nots(63),
@@ -3838,18 +4003,28 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         ),
         quoted_chain(MAX_HEIGHT - 1),
     ];
-    let wrappers: [fn(&str) -> String; 6] = [
-        in_check,
-        in_table_check,
-        in_default,
-        in_index,
-        in_added_check,
-        in_added_default,
-    ];
-    let schema_cases = deepest
+    let wrapped_cases = deepest.iter().flat_map(|condition| {
+        let wrappers = SCHEMA_WRAPPERS.iter().chain(&DATA_WRAPPERS);
+        wrappers.map(move |wrap| wrap(condition))
+    });
+    // Every query again as the query of a view, where two more frames
+    // (`parse_create`, `parse_create_view`) sit above it, and as the query
+    // of an `INSERT`, where one more (`parse_insert`) does.
+    let held: Vec<_> = cases
         .iter()
-        .flat_map(|condition| wrappers.map(|wrap| wrap(condition)));
-    let threads: Vec<_> = cases.into_iter().chain(schema_cases).map(spawn).collect();
+        .flat_map(|query| {
+            [
+                format!("CREATE VIEW v AS {query}"),
+                format!("INSERT INTO t (a) {query}"),
+            ]
+        })
+        .collect();
+    let threads: Vec<_> = cases
+        .into_iter()
+        .chain(held)
+        .chain(wrapped_cases)
+        .map(spawn)
+        .collect();
     for thread in threads {
         thread.join().unwrap();
     }
@@ -3888,8 +4063,8 @@ const SCHEMA_WORDS: [&str; 17] = [
 
 /// The words the schema statements give a meaning in one position only,
 /// which stay names everywhere else.
-const CONTEXTUAL_WORDS: [&str; 8] = [
-    "key", "if", "column", "rename", "no", "action", "cascade", "restrict",
+const CONTEXTUAL_WORDS: [&str; 9] = [
+    "key", "if", "column", "rename", "no", "action", "cascade", "restrict", "view",
 ];
 
 #[test]
@@ -3935,14 +4110,13 @@ fn drop_errors() {
     assert_errors(&[
         (
             "DROP",
-            "expected `TABLE` or `INDEX`, found end of input",
+            "expected `TABLE`, `INDEX` or `VIEW`, found end of input",
             "",
         ),
-        ("DROP t", "expected `TABLE` or `INDEX`, found `t`", "t"),
         (
-            "DROP VIEW v",
-            "expected `TABLE` or `INDEX`, found `VIEW`",
-            "VIEW",
+            "DROP t",
+            "expected `TABLE`, `INDEX` or `VIEW`, found `t`",
+            "t",
         ),
         (
             "DROP TABLE",
@@ -4009,7 +4183,14 @@ fn drop_errors() {
 /// a query, and is a name quoted.
 #[test]
 fn schema_words_are_reserved() {
-    for lower in SCHEMA_WORDS {
+    assert_reserved(&SCHEMA_WORDS);
+}
+
+/// Checks that each of `words`, given in lower case, is refused bare in every
+/// position a name can stand in a query, in either case, and is a name
+/// quoted.
+fn assert_reserved(words: &[&str]) {
+    for &lower in words {
         for word in [lower.to_string(), lower.to_uppercase()] {
             let word = word.as_str();
             let expression = format!("expected an expression, found `{word}`");
@@ -4252,18 +4433,13 @@ fn create_table_errors() {
     assert_errors(&[
         (
             "CREATE",
-            "expected `TABLE`, `UNIQUE` or `INDEX`, found end of input",
+            "expected `TABLE`, `UNIQUE`, `INDEX` or `VIEW`, found end of input",
             "",
         ),
         (
             "CREATE TEMP TABLE t (a INTEGER)",
-            "expected `TABLE`, `UNIQUE` or `INDEX`, found `TEMP`",
+            "expected `TABLE`, `UNIQUE`, `INDEX` or `VIEW`, found `TEMP`",
             "TEMP",
-        ),
-        (
-            "CREATE VIEW v AS SELECT * FROM t",
-            "expected `TABLE`, `UNIQUE` or `INDEX`, found `VIEW`",
-            "VIEW",
         ),
         ("CREATE TABLE t", "expected `(`, found end of input", ""),
         (
@@ -4889,16 +5065,21 @@ fn foreign_key_errors() {
             "expected `NULL`, found `DEFERRABLE`",
             "DEFERRABLE",
         ),
-        // The referenced table takes no qualifier.
+        // The referenced table's name has at most two parts.
         (
-            "CREATE TABLE t (a INTEGER REFERENCES s.r)",
+            "CREATE TABLE t (a INTEGER REFERENCES q.s.r)",
             &format!("{after_column}, found `.`"),
             ".",
         ),
         (
-            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES s.r)",
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES q.s.r)",
             "expected `,` or `)`, found `.`",
             ".",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES s.)",
+            "expected a table name, found `)`",
+            ")",
         ),
         (
             "CREATE TABLE t (a INTEGER REFERENCES r ()",
@@ -5166,20 +5347,28 @@ fn in_added_default(value: &str) -> String {
     format!("ALTER TABLE t ADD a INTEGER DEFAULT ({value})")
 }
 
+/// The places a schema statement holds an expression.
+const SCHEMA_WRAPPERS: [fn(&str) -> String; 6] = [
+    in_check,
+    in_table_check,
+    in_default,
+    in_index,
+    in_added_check,
+    in_added_default,
+];
+
 /// The limits hold in a `CHECK`, a `DEFAULT (...)` and an index's `WHERE`,
 /// and in the `CHECK` and `DEFAULT (...)` of a column added by `ALTER TABLE`,
 /// as they do in a query's `WHERE`: the expression takes the same levels in
 /// each.
 #[test]
 fn limits_in_schema_statements() {
-    let wrappers: [fn(&str) -> String; 6] = [
-        in_check,
-        in_table_check,
-        in_default,
-        in_index,
-        in_added_check,
-        in_added_default,
-    ];
+    assert_limits_in(&SCHEMA_WRAPPERS);
+}
+
+/// Checks that the three depth limits hold for an expression placed by each
+/// of `wrappers`, as they do in a query's `WHERE`.
+fn assert_limits_in(wrappers: &[fn(&str) -> String]) {
     for wrap in wrappers {
         assert_limit(63, TOO_DEEP, |depth| wrap(&parenthesised(depth, "1")));
         assert_limit(63, TOO_DEEP, |depth| {
@@ -5297,8 +5486,17 @@ fn create_index_errors() {
             "expected `(`, found end of input",
             "",
         ),
-        // The indexed table takes no qualifier.
-        ("CREATE INDEX i ON s.t (a)", "expected `(`, found `.`", "."),
+        // The indexed table's name has at most two parts.
+        (
+            "CREATE INDEX i ON q.s.t (a)",
+            "expected `(`, found `.`",
+            ".",
+        ),
+        (
+            "CREATE INDEX i ON s. (a)",
+            "expected a table name, found `(`",
+            "(",
+        ),
         (
             "CREATE INDEX i ON t ()",
             "expected a column name, found `)`",
@@ -5631,4 +5829,1371 @@ fn alter_table_errors() {
             "",
         ),
     ]);
+}
+
+// Data statements, views and transaction ends.
+
+/// The words the data statements and the ends of a transaction reserve.
+const DATA_WORDS: [&str; 5] = ["insert", "into", "values", "commit", "rollback"];
+
+#[test]
+fn data_words_are_reserved() {
+    assert_reserved(&DATA_WORDS);
+}
+
+#[test]
+fn views() {
+    assert_statements(&[
+        ("CREATE VIEW v AS SELECT * FROM t", "CreateView v As [t]"),
+        (
+            "create view if not exists s.v (a, \"b c\") as select a, b from t where a = 1;",
+            "CreateView IfNotExists s.v (a, \"b c\") As [t (Eq a 1)]",
+        ),
+        (
+            "CrEaTe ViEw v (a) AS SELECT a FROM t",
+            "CreateView v (a) As [t]",
+        ),
+        (
+            "CREATE VIEW \"my schema\".\"my view\" AS SELECT * FROM t",
+            "CreateView \"my schema\".\"my view\" As [t]",
+        ),
+        // The query is a whole query: a `UNION`, with its `ORDER BY` and
+        // `LIMIT`.
+        (
+            "CREATE VIEW v AS SELECT a FROM t UNION ALL SELECT b FROM s WHERE b > 0 \
+             ORDER BY 1 DESC, a LIMIT 10 OFFSET 2",
+            "CreateView v As [t] UnionAll [s (Gt b 0)] OrderBy 1 Desc, a Limit 10 Offset 2",
+        ),
+        (
+            "CREATE VIEW v AS SELECT a FROM t UNION SELECT b FROM s",
+            "CreateView v As [t] Union [s]",
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM (SELECT * FROM t WHERE a IN (SELECT b FROM s)) x",
+            "CreateView v As [[t (In a [s])] AS x]",
+        ),
+        // What the query may hold is not checked, nor the length of the
+        // column list against it, nor a column named twice.
+        (
+            "CREATE VIEW v AS SELECT * FROM t WHERE a = :x",
+            "CreateView v As [t (Eq a :x)]",
+        ),
+        (
+            "CREATE VIEW v (a, a, b) AS SELECT x FROM t",
+            "CreateView v (a, a, b) As [t]",
+        ),
+        // `IF` is the word bare and a name quoted, and a name is looked for
+        // after `IF NOT EXISTS` and `IF EXISTS`.
+        (
+            "CREATE VIEW \"if\" AS SELECT * FROM t",
+            "CreateView \"if\" As [t]",
+        ),
+        (
+            "CREATE VIEW IF NOT EXISTS if AS SELECT * FROM t",
+            "CreateView IfNotExists if As [t]",
+        ),
+        // `VIEW` is a name everywhere but after `CREATE` and `DROP`.
+        (
+            "CREATE VIEW view (view) AS SELECT view FROM view",
+            "CreateView view (view) As [view]",
+        ),
+        ("DROP VIEW v", "DropView v"),
+        ("drop view if exists s.v;", "DropView IfExists s.v"),
+        ("DrOp ViEw If ExIsTs v", "DropView IfExists v"),
+        (
+            "DROP VIEW \"my schema\".\"my view\"",
+            "DropView \"my schema\".\"my view\"",
+        ),
+        ("DROP VIEW \"if\"", "DropView \"if\""),
+        ("DROP VIEW IF EXISTS if", "DropView IfExists if"),
+        ("DROP VIEW view", "DropView view"),
+        ("DROP TABLE view", "DropTable view"),
+        ("DROP INDEX IF EXISTS view", "DropIndex IfExists view"),
+    ]);
+
+    // The parts of the tree a shape does not show.
+    let sql = "CREATE VIEW s . \"v\" (a, b) AS SELECT x FROM t ORDER BY x LIMIT 1";
+    let Statement::CreateView(create) = statement(sql) else {
+        panic!("expected CREATE VIEW");
+    };
+    assert!(!create.if_not_exists);
+    let schema = create.name.schema.expect("the name has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "s");
+    let name = &create.name.name;
+    assert_eq!(&sql[name.span.start..name.span.end], "\"v\"");
+    assert!(name.quoted && !schema.quoted);
+    let [a, b] = create.columns.as_slice() else {
+        panic!("expected two columns");
+    };
+    assert_eq!((&*a.name, &*b.name), ("a", "b"));
+    assert_eq!(&sql[b.span.start..b.span.end], "b");
+    assert!(create.query.compounds.is_empty());
+    assert_eq!(render_projection(&create.query.select), ["x"]);
+    assert_eq!(describe_order_by(&create.query).len(), 1);
+    assert_eq!(describe_limit(&create.query), Some(("1".to_string(), None)));
+}
+
+#[test]
+fn view_errors() {
+    let create = "expected `TABLE`, `UNIQUE`, `INDEX` or `VIEW`";
+    assert_errors(&[
+        (
+            "CREATE VIEW",
+            "expected a view name, found end of input",
+            "",
+        ),
+        ("CREATE VIEW v", "expected `AS`, found end of input", ""),
+        (
+            "CREATE VIEW v AS",
+            "expected `SELECT`, found end of input",
+            "",
+        ),
+        (
+            "CREATE VIEW v SELECT * FROM t",
+            "expected `AS`, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "CREATE VIEW 'v' AS SELECT * FROM t",
+            "expected a view name, found `'v'`",
+            "'v'",
+        ),
+        (
+            "CREATE VIEW s.v.w AS SELECT * FROM t",
+            "expected `AS`, found `.`",
+            ".",
+        ),
+        // The query starts with `SELECT`: no parentheses around it.
+        (
+            "CREATE VIEW v AS (SELECT * FROM t)",
+            "expected `SELECT`, found `(`",
+            "(",
+        ),
+        (
+            "CREATE VIEW v AS CREATE VIEW w AS SELECT * FROM t",
+            "expected `SELECT`, found `CREATE`",
+            "CREATE",
+        ),
+        // The column list holds names alone, at least one.
+        (
+            "CREATE VIEW v () AS SELECT * FROM t",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE VIEW v (a,) AS SELECT * FROM t",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE VIEW v (a b) AS SELECT * FROM t",
+            "expected `,` or `)`, found `b`",
+            "b",
+        ),
+        (
+            "CREATE VIEW v (a COLLATE nocase) AS SELECT * FROM t",
+            "expected `,` or `)`, found `COLLATE`",
+            "COLLATE",
+        ),
+        (
+            "CREATE VIEW v (a DESC) AS SELECT * FROM t",
+            "expected `,` or `)`, found `DESC`",
+            "DESC",
+        ),
+        (
+            "CREATE VIEW v ('a') AS SELECT * FROM t",
+            "expected a column name, found `'a'`",
+            "'a'",
+        ),
+        (
+            "CREATE VIEW v (t.a) AS SELECT * FROM t",
+            "expected `,` or `)`, found `.`",
+            ".",
+        ),
+        // What is left out.
+        (
+            "CREATE OR REPLACE VIEW v AS SELECT * FROM t",
+            &format!("{create}, found `OR`"),
+            "OR",
+        ),
+        (
+            "CREATE TEMP VIEW v AS SELECT * FROM t",
+            &format!("{create}, found `TEMP`"),
+            "TEMP",
+        ),
+        (
+            "CREATE UNIQUE VIEW v AS SELECT * FROM t",
+            "expected `INDEX`, found `VIEW`",
+            "VIEW",
+        ),
+        // `WITH` is no word here, so it is the table's alias.
+        (
+            "CREATE VIEW v AS SELECT * FROM t WITH CHECK OPTION",
+            "expected end of input, found `CHECK`",
+            "CHECK",
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM t; DROP VIEW v",
+            "expected end of input, found `DROP`",
+            "DROP",
+        ),
+        // `VIEW` is a contextual word: quoted, it is a name, and no name can
+        // stand there.
+        (
+            "CREATE \"view\" v AS SELECT * FROM t",
+            &format!("{create}, found `\"view\"`"),
+            "\"view\"",
+        ),
+        (
+            "DROP \"VIEW\" v",
+            "expected `TABLE`, `INDEX` or `VIEW`, found `\"VIEW\"`",
+            "\"VIEW\"",
+        ),
+        // `IF` is always the word where it can stand.
+        (
+            "CREATE VIEW if AS SELECT * FROM t",
+            "expected `NOT`, found `AS`",
+            "AS",
+        ),
+        (
+            "CREATE VIEW IF EXISTS v AS SELECT * FROM t",
+            "expected `NOT`, found `EXISTS`",
+            "EXISTS",
+        ),
+        ("DROP VIEW if", "expected `EXISTS`, found end of input", ""),
+        (
+            "DROP VIEW IF NOT EXISTS v",
+            "expected `EXISTS`, found `NOT`",
+            "NOT",
+        ),
+        (
+            "DROP VIEW \"if\" EXISTS v",
+            "expected end of input, found `EXISTS`",
+            "EXISTS",
+        ),
+        ("DROP VIEW", "expected a view name, found end of input", ""),
+        (
+            "DROP VIEW IF EXISTS",
+            "expected a view name, found end of input",
+            "",
+        ),
+        ("DROP VIEW a.b.c", "expected end of input, found `.`", "."),
+        ("DROP VIEW v, w", "expected end of input, found `,`", ","),
+        (
+            "DROP VIEW v CASCADE",
+            "expected end of input, found `CASCADE`",
+            "CASCADE",
+        ),
+    ]);
+}
+
+#[test]
+fn transaction_ends() {
+    assert_statements(&[
+        ("COMMIT", "Commit"),
+        ("commit;", "Commit"),
+        ("CoMmIt ;", "Commit"),
+        ("ROLLBACK", "Rollback"),
+        ("rollback;", "Rollback"),
+        ("  /* done */ RoLlBaCk -- all of it", "Rollback"),
+    ]);
+    assert_eq!(statement("COMMIT"), Statement::Commit);
+    assert_eq!(statement("ROLLBACK"), Statement::Rollback);
+
+    // The bare word, and no statement that opens a transaction.
+    assert_errors(&[
+        ("COMMIT WORK", "expected end of input, found `WORK`", "WORK"),
+        (
+            "COMMIT TRANSACTION",
+            "expected end of input, found `TRANSACTION`",
+            "TRANSACTION",
+        ),
+        (
+            "ROLLBACK TRANSACTION",
+            "expected end of input, found `TRANSACTION`",
+            "TRANSACTION",
+        ),
+        ("ROLLBACK TO s", "expected end of input, found `TO`", "TO"),
+        (
+            "COMMIT ROLLBACK",
+            "expected end of input, found `ROLLBACK`",
+            "ROLLBACK",
+        ),
+        (
+            "COMMIT; COMMIT",
+            "expected end of input, found `COMMIT`",
+            "COMMIT",
+        ),
+        ("COMMIT;;", "expected end of input, found `;`", ";"),
+        ("END", "expected a statement, found `END`", "END"),
+        ("BEGIN", "expected a statement, found `BEGIN`", "BEGIN"),
+        (
+            "BEGIN TRANSACTION",
+            "expected a statement, found `BEGIN`",
+            "BEGIN",
+        ),
+        (
+            "START TRANSACTION",
+            "expected a statement, found `START`",
+            "START",
+        ),
+        (
+            "SAVEPOINT s",
+            "expected a statement, found `SAVEPOINT`",
+            "SAVEPOINT",
+        ),
+        (
+            "\"commit\"",
+            "expected a statement, found `\"commit\"`",
+            "\"commit\"",
+        ),
+    ]);
+}
+
+/// A schema qualifier stands on a table in `FROM` and `JOIN`, with an alias
+/// after it as after a name. In an expression the table is still `t`.
+#[test]
+fn qualified_tables_in_queries() {
+    let cases = [
+        ("SELECT * FROM s.t", "s.t"),
+        ("SELECT * FROM s . t", "s.t"),
+        ("SELECT * FROM s.t x", "s.t AS x"),
+        ("SELECT * FROM s.t AS x", "s.t AS x"),
+        ("SELECT * FROM \"my schema\".t", "\"my schema\".t"),
+        (
+            "SELECT * FROM s.\"my table\" AS \"x y\"",
+            "s.\"my table\" AS \"x y\"",
+        ),
+        ("SELECT * FROM \"s\".\"t\" x", "\"s\".\"t\" AS x"),
+        (
+            "SELECT * FROM a.t JOIN b.u ON t.id = u.id",
+            "a.t Inner b.u ON (Eq t.id u.id)",
+        ),
+        (
+            "SELECT * FROM a.t x INNER JOIN b.u AS y ON x.id = y.id",
+            "a.t AS x Inner b.u AS y ON (Eq x.id y.id)",
+        ),
+        (
+            "SELECT * FROM a.t LEFT JOIN b.u ON 1 = 1",
+            "a.t Left b.u ON (Eq 1 1)",
+        ),
+        (
+            "SELECT * FROM t RIGHT OUTER JOIN \"b\".u y ON 1 = 1",
+            "t Right \"b\".u AS y ON (Eq 1 1)",
+        ),
+        (
+            "SELECT * FROM a.t FULL JOIN b.u ON 1 = 1",
+            "a.t Full b.u ON (Eq 1 1)",
+        ),
+        (
+            "SELECT * FROM a.t CROSS JOIN b.u AS y",
+            "a.t Cross b.u AS y",
+        ),
+        // In a subquery in `FROM`, and in one inside it.
+        (
+            "SELECT * FROM (SELECT * FROM s.t WHERE a IN (SELECT b FROM s.u)) x",
+            "[s.t (In a [s.u])] AS x",
+        ),
+        // The contextual words are names in both parts.
+        ("SELECT * FROM key.offset if", "key.offset AS if"),
+        ("SELECT * FROM view.view view", "view.view AS view"),
+    ];
+    for (sql, expected) in cases {
+        let select = select(sql);
+        assert_eq!(
+            render_from_item(only_item(&select)),
+            expected,
+            "for `{sql}`"
+        );
+    }
+
+    let select = select("SELECT * FROM a.t, b.u y, c.v JOIN d.w ON 1 = 1");
+    let items: Vec<_> = select.from.iter().map(render_from_item).collect();
+    assert_eq!(items, ["a.t", "b.u AS y", "c.v Inner d.w ON (Eq 1 1)"]);
+
+    // In each kind of subquery an expression holds.
+    assert_shapes(&[
+        (
+            "EXISTS (SELECT * FROM a.v JOIN b.w AS x ON 1 = 1)",
+            "(Exists [a.v Inner b.w AS x ON (Eq 1 1)])",
+        ),
+        ("a IN (SELECT b FROM s.u)", "(In a [s.u])"),
+        (
+            "a NOT IN (SELECT b FROM \"s\".u, s.v)",
+            "(NotIn a [\"s\".u, s.v])",
+        ),
+        (
+            "a = (SELECT max(b) FROM s.u AS x)",
+            "(Eq a (Subquery [s.u AS x]))",
+        ),
+    ]);
+
+    // The table of a column and of a `*` is the name alone, as it was.
+    let sql = "SELECT t.a, t.*, x.b FROM s.t JOIN s.u AS x ON t.id = x.id WHERE t.b = 1";
+    let select = self::select(sql);
+    assert_eq!(render_projection(&select), ["t.a", "t.*", "x.b"]);
+    assert_eq!(
+        render_from_item(only_item(&select)),
+        "s.t Inner s.u AS x ON (Eq t.id x.id)"
+    );
+    assert_eq!(render(select.selection.as_ref().unwrap()), "(Eq t.b 1)");
+
+    // The spans of the two parts.
+    let sql = "SELECT * FROM \"my s\" . t AS x";
+    let select = self::select(sql);
+    let TableRef::Table { name, alias } = &only_item(&select).table else {
+        panic!("expected a table");
+    };
+    let schema = name.schema.as_ref().expect("the name has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "\"my s\"");
+    assert_eq!(&sql[name.name.span.start..name.name.span.end], "t");
+    assert!(schema.quoted && !name.name.quoted);
+    assert_eq!(alias.as_ref().map(|alias| &*alias.name), Some("x"));
+}
+
+/// A schema qualifier stands on the table after `ON` in `CREATE INDEX` and
+/// after `REFERENCES`, in a column's constraint and in a table's.
+#[test]
+fn qualified_tables_in_schema_statements() {
+    assert_statements(&[
+        ("CREATE INDEX i ON s.t (a)", "CreateIndex i On s.t (a)"),
+        // A qualifier on each: whether they must agree is not the parser's.
+        (
+            "CREATE UNIQUE INDEX IF NOT EXISTS s1.i ON s2.t (a) WHERE a > 0",
+            "CreateIndex Unique IfNotExists s1.i On s2.t (a) Where (Gt a 0)",
+        ),
+        (
+            "CREATE INDEX i ON \"my schema\" . \"my table\" (a)",
+            "CreateIndex i On \"my schema\".\"my table\" (a)",
+        ),
+        (
+            "CREATE INDEX i ON key.view (a)",
+            "CreateIndex i On key.view (a)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES s.r)",
+            "CreateTable t (a Integer References(s.r))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES s.r (b) ON DELETE CASCADE NOT NULL)",
+            "CreateTable t (a Integer References(s.r(b) OnDelete Cascade) NotNull)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT fk REFERENCES \"s\".\"r\")",
+            "CreateTable t (a Integer fk:References(\"s\".\"r\"))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES s.r)",
+            "CreateTable t (a Integer | ForeignKey(a) References(s.r))",
+        ),
+        (
+            "CREATE TABLE s.t (a INTEGER, b INTEGER, \
+             FOREIGN KEY (a, b) REFERENCES \"my s\".r (c, d) ON UPDATE SET NULL)",
+            "CreateTable s.t (a Integer, b Integer | \
+             ForeignKey(a, b) References(\"my s\".r(c, d) OnUpdate SetNull))",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER REFERENCES s.r",
+            "AlterTable t AddColumn (a Integer References(s.r))",
+        ),
+    ]);
+
+    // The spans of the two parts.
+    let sql = "CREATE INDEX i ON s . \"t\" (a)";
+    let Statement::CreateIndex(create) = statement(sql) else {
+        panic!("expected CREATE INDEX");
+    };
+    let schema = create.table.schema.expect("the table has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "s");
+    let table = &create.table.name;
+    assert_eq!(&sql[table.span.start..table.span.end], "\"t\"");
+    assert_eq!(create.name.schema, None);
+}
+
+fn in_set(value: &str) -> String {
+    format!("UPDATE t SET a = 1, b = {value}")
+}
+
+fn in_update_where(condition: &str) -> String {
+    format!("UPDATE t SET a = 1 WHERE {condition}")
+}
+
+fn in_update_order_by(expr: &str) -> String {
+    format!("UPDATE t SET a = 1 ORDER BY a, {expr} DESC LIMIT 1")
+}
+
+fn in_update_limit(count: &str) -> String {
+    format!("UPDATE t SET a = 1 WHERE a LIMIT {count}")
+}
+
+fn in_update_offset(offset: &str) -> String {
+    format!("UPDATE t SET a = 1 LIMIT 1 OFFSET {offset}")
+}
+
+fn in_delete_where(condition: &str) -> String {
+    format!("DELETE FROM t WHERE {condition}")
+}
+
+fn in_delete_order_by(expr: &str) -> String {
+    format!("DELETE FROM t WHERE a ORDER BY {expr} LIMIT 1")
+}
+
+fn in_delete_limit(count: &str) -> String {
+    format!("DELETE FROM t LIMIT {count}")
+}
+
+fn in_delete_offset(offset: &str) -> String {
+    format!("DELETE FROM t ORDER BY a LIMIT 1 OFFSET {offset}")
+}
+
+fn in_values(value: &str) -> String {
+    format!("INSERT INTO t VALUES (1, {value})")
+}
+
+fn in_later_row(value: &str) -> String {
+    format!("INSERT INTO t (a, b) VALUES (1, 2), ({value}, 3)")
+}
+
+/// The places a data statement holds an expression.
+const DATA_WRAPPERS: [fn(&str) -> String; 11] = [
+    in_values,
+    in_later_row,
+    in_set,
+    in_update_where,
+    in_update_order_by,
+    in_update_limit,
+    in_update_offset,
+    in_delete_where,
+    in_delete_order_by,
+    in_delete_limit,
+    in_delete_offset,
+];
+
+/// The limits hold in a row of `VALUES`, in a `SET` and in the `WHERE`,
+/// `ORDER BY`, `LIMIT` and `OFFSET` of a write, as they do in a query's
+/// `WHERE`.
+#[test]
+fn limits_in_data_statements() {
+    assert_limits_in(&DATA_WRAPPERS);
+}
+
+#[test]
+fn delete_statements() {
+    assert_statements(&[
+        ("DELETE FROM t", "Delete t"),
+        ("delete from s.t where a = 1;", "Delete s.t Where (Eq a 1)"),
+        (
+            "DeLeTe FrOm \"my schema\".\"my table\"",
+            "Delete \"my schema\".\"my table\"",
+        ),
+        ("DELETE FROM t LIMIT 10", "Delete t Limit 10"),
+        (
+            "DELETE FROM t ORDER BY a LIMIT 1",
+            "Delete t OrderBy a Limit 1",
+        ),
+        (
+            "DELETE FROM t WHERE a IS NULL ORDER BY a DESC, b ASC, c + 1 LIMIT 5 OFFSET :skip",
+            "Delete t Where (IsNull a) OrderBy a Desc, b, (Add c 1) Limit 5 Offset :skip",
+        ),
+        // Any expression stands in each part.
+        (
+            "DELETE FROM t WHERE a IN (SELECT b FROM s.u) LIMIT (SELECT count(*) FROM r)",
+            "Delete t Where (In a [s.u]) Limit (Subquery [r])",
+        ),
+        (
+            "DELETE FROM t LIMIT ? OFFSET ?2",
+            "Delete t Limit ? Offset ?2",
+        ),
+        // The table's own name stands before a column, as in a query.
+        (
+            "DELETE FROM s.t WHERE t.a = 1",
+            "Delete s.t Where (Eq t.a 1)",
+        ),
+        // `OFFSET` is the word after a `LIMIT`'s count and a name elsewhere.
+        (
+            "DELETE FROM offset WHERE offset = 1 LIMIT offset OFFSET offset",
+            "Delete offset Where (Eq offset 1) Limit offset Offset offset",
+        ),
+        (
+            "DELETE FROM t LIMIT \"offset\"",
+            "Delete t Limit \"offset\"",
+        ),
+        ("DELETE FROM view", "Delete view"),
+        ("DELETE FROM \"from\"", "Delete \"from\""),
+    ]);
+
+    // The parts of the tree a shape does not show.
+    let sql = "DELETE FROM s . t WHERE a ORDER BY b DESC, c LIMIT 1";
+    let Statement::Delete(delete) = statement(sql) else {
+        panic!("expected DELETE");
+    };
+    let schema = delete.table.schema.expect("the table has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "s");
+    let table = &delete.table.name;
+    assert_eq!(&sql[table.span.start..table.span.end], "t");
+    let orders: Vec<_> = delete.order_by.iter().map(|item| item.order).collect();
+    assert_eq!(orders, [SortOrder::Desc, SortOrder::Asc]);
+    let [by_b, _] = delete.order_by.as_slice() else {
+        panic!("expected two items");
+    };
+    assert_eq!(&sql[by_b.expr.span.start..by_b.expr.span.end], "b");
+    assert_eq!(
+        delete.limit.expect("the statement has a LIMIT").offset,
+        None
+    );
+
+    let Statement::Delete(delete) = statement("DELETE FROM t") else {
+        panic!("expected DELETE");
+    };
+    assert_eq!(delete.selection, None);
+    assert!(delete.order_by.is_empty());
+    assert_eq!(delete.limit, None);
+}
+
+#[test]
+fn delete_errors() {
+    assert_errors(&[
+        ("DELETE", "expected `FROM`, found end of input", ""),
+        // `FROM` is required.
+        ("DELETE t", "expected `FROM`, found `t`", "t"),
+        ("DELETE * FROM t", "expected `FROM`, found `*`", "*"),
+        (
+            "DELETE FROM",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "DELETE FROM 't'",
+            "expected a table name, found `'t'`",
+            "'t'",
+        ),
+        (
+            "DELETE FROM (SELECT * FROM t) x",
+            "expected a table name, found `(`",
+            "(",
+        ),
+        ("DELETE FROM a.b.c", "expected end of input, found `.`", "."),
+        // The table takes no alias, and there is one table.
+        (
+            "DELETE FROM t AS x",
+            "expected end of input, found `AS`",
+            "AS",
+        ),
+        ("DELETE FROM t x", "expected end of input, found `x`", "x"),
+        ("DELETE FROM t, u", "expected end of input, found `,`", ","),
+        (
+            "DELETE FROM t WHERE",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "DELETE FROM t WHERE a = 1 WHERE b = 2",
+            "expected end of input, found `WHERE`",
+            "WHERE",
+        ),
+        // An `ORDER BY` needs a `LIMIT`, and so does an `OFFSET`.
+        (
+            "DELETE FROM t ORDER BY a",
+            "expected `LIMIT`, found end of input",
+            "",
+        ),
+        (
+            "DELETE FROM t WHERE a ORDER BY b DESC;",
+            "expected `LIMIT`, found `;`",
+            ";",
+        ),
+        (
+            "DELETE FROM t ORDER BY a OFFSET 1",
+            "expected `LIMIT`, found `OFFSET`",
+            "OFFSET",
+        ),
+        (
+            "DELETE FROM t OFFSET 1",
+            "expected end of input, found `OFFSET`",
+            "OFFSET",
+        ),
+        (
+            "DELETE FROM t ORDER a LIMIT 1",
+            "expected `BY`, found `a`",
+            "a",
+        ),
+        (
+            "DELETE FROM t ORDER BY LIMIT 1",
+            "expected an expression, found `LIMIT`",
+            "LIMIT",
+        ),
+        (
+            "DELETE FROM t ORDER BY a, LIMIT 1",
+            "expected an expression, found `LIMIT`",
+            "LIMIT",
+        ),
+        (
+            "DELETE FROM t LIMIT",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "DELETE FROM t LIMIT 1, 2",
+            "expected end of input, found `,`",
+            ",",
+        ),
+        (
+            "DELETE FROM t LIMIT 1 OFFSET",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "DELETE FROM t LIMIT 1 \"offset\" 2",
+            "expected end of input, found `\"offset\"`",
+            "\"offset\"",
+        ),
+        // The parts come in one order.
+        (
+            "DELETE FROM t LIMIT 1 WHERE a = 1",
+            "expected end of input, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "DELETE FROM t LIMIT 1 ORDER BY a",
+            "expected end of input, found `ORDER`",
+            "ORDER",
+        ),
+        // What is left out.
+        (
+            "DELETE FROM t USING s",
+            "expected end of input, found `USING`",
+            "USING",
+        ),
+        (
+            "DELETE FROM t RETURNING a",
+            "expected end of input, found `RETURNING`",
+            "RETURNING",
+        ),
+        (
+            "TRUNCATE TABLE t",
+            "expected a statement, found `TRUNCATE`",
+            "TRUNCATE",
+        ),
+        (
+            "DELETE FROM t; DELETE FROM u",
+            "expected end of input, found `DELETE`",
+            "DELETE",
+        ),
+    ]);
+}
+
+#[test]
+fn update_statements() {
+    assert_statements(&[
+        ("UPDATE t SET a = 1", "Update t Set a = 1"),
+        (
+            "update s.t set a = 1, b = b + 1, \"c d\" = NULL where id = 7;",
+            "Update s.t Set a = 1, b = (Add b 1), \"c d\" = NULL Where (Eq id 7)",
+        ),
+        (
+            "UpDaTe \"my schema\".\"my table\" SeT a = 1",
+            "Update \"my schema\".\"my table\" Set a = 1",
+        ),
+        // What follows the `=` is a whole expression.
+        ("UPDATE t SET a = b = c", "Update t Set a = (Eq b c)"),
+        (
+            "UPDATE t SET a = b AND c OR d, e = NOT f",
+            "Update t Set a = (Or (And b c) d), e = (Not f)",
+        ),
+        // A column set twice is not the parser's to refuse.
+        ("UPDATE t SET a = 1, a = 2", "Update t Set a = 1, a = 2"),
+        (
+            "UPDATE t SET a = ?, b = :b, c = (SELECT max(x) FROM s), d = f(a, 1), e = t.e",
+            "Update t Set a = ?, b = :b, c = (Subquery [s]), d = f(a, 1), e = t.e",
+        ),
+        ("UPDATE t SET a = 1 LIMIT 1", "Update t Set a = 1 Limit 1"),
+        (
+            "UPDATE t SET a = 1 ORDER BY b DESC LIMIT 1 OFFSET 2",
+            "Update t Set a = 1 OrderBy b Desc Limit 1 Offset 2",
+        ),
+        (
+            "UPDATE t SET a = 1 WHERE b ORDER BY c, d DESC, e ASC LIMIT 3",
+            "Update t Set a = 1 Where b OrderBy c, d Desc, e Limit 3",
+        ),
+        // Reserved words quoted, and contextual words bare, are names.
+        (
+            "UPDATE \"update\" SET \"set\" = \"set\" + 1",
+            "Update \"update\" Set \"set\" = (Add \"set\" 1)",
+        ),
+        (
+            "UPDATE key SET key = key, offset = offset LIMIT offset",
+            "Update key Set key = key, offset = offset Limit offset",
+        ),
+        ("UPDATE view SET view = 1", "Update view Set view = 1"),
+    ]);
+
+    // The parts of the tree a shape does not show.
+    let sql = "UPDATE s . t SET \"a\" = 1, b = 2 + 3";
+    let Statement::Update(update) = statement(sql) else {
+        panic!("expected UPDATE");
+    };
+    let schema = update.table.schema.expect("the table has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "s");
+    let [a, b] = update.assignments.as_slice() else {
+        panic!("expected two assignments");
+    };
+    assert_eq!(&sql[a.column.span.start..a.column.span.end], "\"a\"");
+    assert!(a.column.quoted && !b.column.quoted);
+    assert_eq!(&sql[b.value.span.start..b.value.span.end], "2 + 3");
+    assert_eq!(update.selection, None);
+    assert!(update.order_by.is_empty());
+    assert_eq!(update.limit, None);
+}
+
+#[test]
+fn update_errors() {
+    assert_errors(&[
+        ("UPDATE", "expected a table name, found end of input", ""),
+        ("UPDATE t", "expected `SET`, found end of input", ""),
+        (
+            "UPDATE t WHERE a = 1",
+            "expected `SET`, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "UPDATE t SET",
+            "expected a column name, found end of input",
+            "",
+        ),
+        ("UPDATE t SET a", "expected `=`, found end of input", ""),
+        (
+            "UPDATE t SET a =",
+            "expected an expression, found end of input",
+            "",
+        ),
+        // Every list has an element and no trailing comma.
+        (
+            "UPDATE t SET a = 1,",
+            "expected a column name, found end of input",
+            "",
+        ),
+        (
+            "UPDATE t SET a = 1, WHERE b",
+            "expected a column name, found `WHERE`",
+            "WHERE",
+        ),
+        (
+            "UPDATE t SET a = 1 b = 2",
+            "expected end of input, found `b`",
+            "b",
+        ),
+        (
+            "UPDATE t SET a = 1 SET b = 2",
+            "expected end of input, found `SET`",
+            "SET",
+        ),
+        // An assignment is to one name, with the token `=`.
+        ("UPDATE t SET t.a = 1", "expected `=`, found `.`", "."),
+        (
+            "UPDATE t SET 'a' = 1",
+            "expected a column name, found `'a'`",
+            "'a'",
+        ),
+        (
+            "UPDATE t SET a == 1",
+            "expected an expression, found `=`",
+            "=",
+        ),
+        (
+            "UPDATE t SET a = DEFAULT",
+            "expected an expression, found `DEFAULT`",
+            "DEFAULT",
+        ),
+        // The table takes no alias, and there is one table.
+        (
+            "UPDATE t AS x SET a = 1",
+            "expected `SET`, found `AS`",
+            "AS",
+        ),
+        ("UPDATE t x SET a = 1", "expected `SET`, found `x`", "x"),
+        ("UPDATE t, u SET a = 1", "expected `SET`, found `,`", ","),
+        ("UPDATE a.b.c SET x = 1", "expected `SET`, found `.`", "."),
+        (
+            "UPDATE (SELECT * FROM t) SET a = 1",
+            "expected a table name, found `(`",
+            "(",
+        ),
+        // The tail, as on a `DELETE`.
+        (
+            "UPDATE t SET a = 1 ORDER BY b",
+            "expected `LIMIT`, found end of input",
+            "",
+        ),
+        (
+            "UPDATE t SET a = 1 OFFSET 2",
+            "expected end of input, found `OFFSET`",
+            "OFFSET",
+        ),
+        (
+            "UPDATE t SET a = 1 LIMIT 1 WHERE b",
+            "expected end of input, found `WHERE`",
+            "WHERE",
+        ),
+        // What is left out.
+        (
+            "UPDATE OR FAIL t SET a = 1",
+            "expected a table name, found `OR`",
+            "OR",
+        ),
+        (
+            "UPDATE t INDEXED BY i SET a = 1",
+            "expected `SET`, found `INDEXED`",
+            "INDEXED",
+        ),
+        (
+            "UPDATE t SET a = 1 FROM s",
+            "expected end of input, found `FROM`",
+            "FROM",
+        ),
+        (
+            "UPDATE t SET a = 1 RETURNING a",
+            "expected end of input, found `RETURNING`",
+            "RETURNING",
+        ),
+        (
+            "UPDATE t SET a = 1; UPDATE t SET a = 2",
+            "expected end of input, found `UPDATE`",
+            "UPDATE",
+        ),
+    ]);
+    // There is no row form: the error is at the first parenthesis.
+    assert_errors_at(&[(
+        "UPDATE t SET (a, b) = (1, 2)",
+        "expected a column name, found `(`",
+        Span::new(13, 14),
+    )]);
+}
+
+/// Each of `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET` present and absent on
+/// each write, in every combination: the ten the grammar allows parse, and
+/// in the other six an `ORDER BY` or an `OFFSET` has no `LIMIT`.
+#[test]
+fn write_tails() {
+    let writes = [
+        ("DELETE FROM t", "Delete t"),
+        ("UPDATE t SET a = 1", "Update t Set a = 1"),
+    ];
+    let mut parsed = 0;
+    for (write, shape) in writes {
+        for parts in 0..16 {
+            let [selection, order, limit, offset] = [1, 2, 4, 8].map(|bit| parts & bit != 0);
+            let mut sql = write.to_string();
+            let mut expected = shape.to_string();
+            if selection {
+                sql += " WHERE b > 2";
+                expected += " Where (Gt b 2)";
+            }
+            if order {
+                sql += " ORDER BY c DESC, d";
+                expected += " OrderBy c Desc, d";
+            }
+            if limit {
+                sql += " LIMIT 3";
+                expected += " Limit 3";
+            }
+            if offset {
+                sql += " OFFSET 4";
+                expected += " Offset 4";
+            }
+            if limit {
+                assert_eq!(render_statement(&statement(&sql)), expected, "for `{sql}`");
+                parsed += 1;
+            } else if order {
+                let found = if offset { "OFFSET" } else { "" };
+                let message = if offset {
+                    "expected `LIMIT`, found `OFFSET`"
+                } else {
+                    "expected `LIMIT`, found end of input"
+                };
+                assert_errors(&[(&sql, message, found)]);
+            } else if offset {
+                assert_errors(&[(&sql, "expected end of input, found `OFFSET`", "OFFSET")]);
+            } else {
+                assert_eq!(render_statement(&statement(&sql)), expected, "for `{sql}`");
+                parsed += 1;
+            }
+        }
+    }
+    assert_eq!(parsed, 20);
+}
+
+#[test]
+fn insert_statements() {
+    assert_statements(&[
+        ("INSERT INTO t VALUES (1)", "Insert t Values (1)"),
+        (
+            "insert into s.t (a, \"b c\") values (1, 'x'), (2, NULL);",
+            "Insert s.t (a, \"b c\") Values (1, 'x'), (2, NULL)",
+        ),
+        (
+            "InSeRt InTo \"my schema\".\"my table\" VaLuEs (1, 2, 3)",
+            "Insert \"my schema\".\"my table\" Values (1, 2, 3)",
+        ),
+        // Each kind of expression as a value.
+        (
+            "INSERT INTO t (a, b, c, d, e, f) \
+             VALUES (?, :n, f(1, 2), (SELECT max(x) FROM s), -1.5, x'00ff')",
+            "Insert t (a, b, c, d, e, f) \
+             Values (?, :n, f(1, 2), (Subquery [s]), (Negate 1.5), x'00ff')",
+        ),
+        (
+            "INSERT INTO t VALUES (a + b * 2, CAST(c AS TEXT), TRUE AND FALSE, d IN (1, 2))",
+            "Insert t Values ((Add a (Multiply b 2)), (Cast c Text), (And TRUE FALSE), \
+             (In d (1 2)))",
+        ),
+        // Parentheses around a value are the value's.
+        (
+            "INSERT INTO t VALUES ((1), ((2)))",
+            "Insert t Values (1, 2)",
+        ),
+        (
+            "INSERT INTO t VALUES ((SELECT a FROM s))",
+            "Insert t Values ((Subquery [s]))",
+        ),
+        // Nothing is checked across the statement: rows of different
+        // lengths, a row longer than the column list, a column named twice,
+        // a column name in a row.
+        (
+            "INSERT INTO t (a) VALUES (1, 2), (3), (4, 5, 6)",
+            "Insert t (a) Values (1, 2), (3), (4, 5, 6)",
+        ),
+        (
+            "INSERT INTO t (a, a) VALUES (1, 2)",
+            "Insert t (a, a) Values (1, 2)",
+        ),
+        ("INSERT INTO t VALUES (a, t.b)", "Insert t Values (a, t.b)"),
+        // From a query, which is a whole query.
+        ("INSERT INTO t SELECT * FROM s", "Insert t Query [s]"),
+        (
+            "INSERT INTO t (a, b) SELECT x, y FROM s WHERE x > 0",
+            "Insert t (a, b) Query [s (Gt x 0)]",
+        ),
+        (
+            "INSERT INTO s.t SELECT a FROM u UNION ALL SELECT b FROM v \
+             ORDER BY 1 DESC, a LIMIT 10 OFFSET 2;",
+            "Insert s.t Query [u] UnionAll [v] OrderBy 1 Desc, a Limit 10 Offset 2",
+        ),
+        (
+            "INSERT INTO t SELECT * FROM (SELECT * FROM s.u) x JOIN q.r ON 1 = 1",
+            "Insert t Query [[s.u] AS x Inner q.r ON (Eq 1 1)]",
+        ),
+        // Reserved words quoted, and contextual words bare, are names.
+        (
+            "INSERT INTO \"values\" (\"into\") VALUES (\"insert\")",
+            "Insert \"values\" (\"into\") Values (\"insert\")",
+        ),
+        (
+            "INSERT INTO view (view, key) VALUES (offset, if)",
+            "Insert view (view, key) Values (offset, if)",
+        ),
+    ]);
+
+    // The parts of the tree a shape does not show.
+    let sql = "INSERT INTO s . t (a, \"b\") VALUES (1 + 2, (3)), (4, 5)";
+    let Statement::Insert(insert) = statement(sql) else {
+        panic!("expected INSERT");
+    };
+    let schema = insert.table.schema.expect("the table has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "s");
+    let [a, b] = insert.columns.as_slice() else {
+        panic!("expected two columns");
+    };
+    assert_eq!(&sql[a.span.start..a.span.end], "a");
+    assert!(b.quoted && !a.quoted);
+    let InsertSource::Values(rows) = &insert.source else {
+        panic!("expected VALUES");
+    };
+    let spans: Vec<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|value| &sql[value.span.start..value.span.end])
+                .collect()
+        })
+        .collect();
+    assert_eq!(spans, [["1 + 2", "(3)"], ["4", "5"]]);
+
+    let Statement::Insert(insert) = statement("INSERT INTO t SELECT a FROM s LIMIT 1") else {
+        panic!("expected INSERT");
+    };
+    assert!(insert.columns.is_empty());
+    let InsertSource::Query(query) = &insert.source else {
+        panic!("expected a query");
+    };
+    assert_eq!(render_projection(&query.select), ["a"]);
+    assert_eq!(describe_limit(query), Some(("1".to_string(), None)));
+}
+
+/// A `VALUES` of many rows is a plain loop: no deeper than one row.
+#[test]
+fn insert_of_many_rows() {
+    let sql = format!(
+        "INSERT INTO t (a, b) VALUES (0, 'x'){}",
+        ", (1, 'y')".repeat(99_999)
+    );
+    let Statement::Insert(insert) = statement(&sql) else {
+        panic!("expected INSERT");
+    };
+    let InsertSource::Values(rows) = insert.source else {
+        panic!("expected VALUES");
+    };
+    assert_eq!(rows.len(), 100_000);
+    assert!(rows.iter().all(|row| row.len() == 2));
+    assert_eq!(render(&rows[0][1]), "'x'");
+    assert_eq!(render(&rows[99_999][1]), "'y'");
+}
+
+#[test]
+fn insert_errors() {
+    let source = "expected `VALUES` or `SELECT`";
+    assert_errors(&[
+        ("INSERT", "expected `INTO`, found end of input", ""),
+        // `INTO` is required.
+        ("INSERT t VALUES (1)", "expected `INTO`, found `t`", "t"),
+        (
+            "INSERT INTO",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "INSERT INTO 't' VALUES (1)",
+            "expected a table name, found `'t'`",
+            "'t'",
+        ),
+        (
+            "INSERT INTO a.b.c VALUES (1)",
+            &format!("{source}, found `.`"),
+            ".",
+        ),
+        (
+            "INSERT INTO t",
+            &format!("{source}, found end of input"),
+            "",
+        ),
+        (
+            "INSERT INTO t (a)",
+            &format!("{source}, found end of input"),
+            "",
+        ),
+        // The table takes no alias.
+        (
+            "INSERT INTO t AS x VALUES (1)",
+            &format!("{source}, found `AS`"),
+            "AS",
+        ),
+        (
+            "INSERT INTO t x VALUES (1)",
+            &format!("{source}, found `x`"),
+            "x",
+        ),
+        // After the table, `(` always starts a column list.
+        (
+            "INSERT INTO t (SELECT * FROM s)",
+            "expected a column name, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "INSERT INTO t (a) (SELECT b FROM s)",
+            &format!("{source}, found `(`"),
+            "(",
+        ),
+        // The column list holds names alone, at least one.
+        (
+            "INSERT INTO t (t.a) VALUES (1)",
+            "expected `,` or `)`, found `.`",
+            ".",
+        ),
+        (
+            "INSERT INTO t ('a') VALUES (1)",
+            "expected a column name, found `'a'`",
+            "'a'",
+        ),
+        (
+            "INSERT INTO t (a b) VALUES (1)",
+            "expected `,` or `)`, found `b`",
+            "b",
+        ),
+        // A row has at least one value, and there is at least one row.
+        (
+            "INSERT INTO t VALUES",
+            "expected `(`, found end of input",
+            "",
+        ),
+        ("INSERT INTO t VALUES 1", "expected `(`, found `1`", "1"),
+        (
+            "INSERT INTO t VALUES ()",
+            "expected an expression, found `)`",
+            ")",
+        ),
+        (
+            "INSERT INTO t VALUES (1,)",
+            "expected an expression, found `)`",
+            ")",
+        ),
+        (
+            "INSERT INTO t VALUES (1 2)",
+            "expected `,` or `)`, found `2`",
+            "2",
+        ),
+        (
+            "INSERT INTO t VALUES (1",
+            "expected `,` or `)`, found end of input",
+            "",
+        ),
+        (
+            "INSERT INTO t VALUES (1),",
+            "expected `(`, found end of input",
+            "",
+        ),
+        (
+            "INSERT INTO t VALUES (1) (2)",
+            "expected end of input, found `(`",
+            "(",
+        ),
+        (
+            "INSERT INTO t VALUES (1), 2",
+            "expected `(`, found `2`",
+            "2",
+        ),
+        // `VALUES` belongs to `INSERT` alone: it is not a query.
+        (
+            "VALUES (1)",
+            "expected a statement, found `VALUES`",
+            "VALUES",
+        ),
+        (
+            "INSERT INTO t VALUES (1) UNION SELECT a FROM s",
+            "expected end of input, found `UNION`",
+            "UNION",
+        ),
+        (
+            "INSERT INTO t SELECT a FROM s UNION VALUES (1)",
+            "expected `SELECT`, found `VALUES`",
+            "VALUES",
+        ),
+        (
+            "SELECT * FROM (VALUES (1)) x",
+            "expected `SELECT`, found `VALUES`",
+            "VALUES",
+        ),
+        (
+            "CREATE VIEW v AS VALUES (1)",
+            "expected `SELECT`, found `VALUES`",
+            "VALUES",
+        ),
+        // What is left out.
+        (
+            "INSERT INTO t DEFAULT VALUES",
+            &format!("{source}, found `DEFAULT`"),
+            "DEFAULT",
+        ),
+        (
+            "INSERT INTO t VALUES (DEFAULT)",
+            "expected an expression, found `DEFAULT`",
+            "DEFAULT",
+        ),
+        (
+            "INSERT OR REPLACE INTO t VALUES (1)",
+            "expected `INTO`, found `OR`",
+            "OR",
+        ),
+        (
+            "REPLACE INTO t VALUES (1)",
+            "expected a statement, found `REPLACE`",
+            "REPLACE",
+        ),
+        (
+            "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 1",
+            "expected end of input, found `ON`",
+            "ON",
+        ),
+        (
+            "INSERT INTO t VALUES (1) RETURNING a",
+            "expected end of input, found `RETURNING`",
+            "RETURNING",
+        ),
+        (
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+            "expected end of input, found `INSERT`",
+            "INSERT",
+        ),
+    ]);
+    // An empty column list and a trailing comma: the error is at the first
+    // `)`.
+    assert_errors_at(&[
+        (
+            "INSERT INTO t () VALUES (1)",
+            "expected a column name, found `)`",
+            Span::new(15, 16),
+        ),
+        (
+            "INSERT INTO t (a,) VALUES (1)",
+            "expected a column name, found `)`",
+            Span::new(17, 18),
+        ),
+        // `ON CONFLICT` is left out, after either source.
+        (
+            "INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING",
+            "expected end of input, found `ON`",
+            Span::new(25, 27),
+        ),
+        (
+            "INSERT INTO t SELECT a FROM s ON CONFLICT DO NOTHING",
+            "expected end of input, found `ON`",
+            Span::new(30, 32),
+        ),
+    ]);
+}
+
+/// A query held by a view or an `INSERT` is a top-level one: it has the
+/// limits a statement's query has, no level taken by the statement around it,
+/// and past them it is an error and not a stack overflow.
+#[test]
+fn limits_in_held_queries() {
+    let holders = [
+        "",
+        "CREATE VIEW v AS ",
+        "CREATE VIEW IF NOT EXISTS s.v (a) AS ",
+        "INSERT INTO t ",
+        "INSERT INTO s.t (a) ",
+    ];
+    for holder in holders {
+        let held = |query: String| format!("{holder}{query}");
+        assert_limit(16, SUBQUERIES_TOO_DEEP, |levels| {
+            held(nested_in_from(levels, "SELECT * FROM t"))
+        });
+        assert_limit(16, SUBQUERIES_TOO_DEEP, |levels| {
+            held(in_where(&nested_exists(levels, "1")))
+        });
+        assert_limit(63, TOO_DEEP, |depth| {
+            held(in_where(&parenthesised(depth, "1")))
+        });
+        assert_limit(31, TOO_DEEP, |depth| {
+            held(in_where(&wrapped("f(", ")", depth, "1")))
+        });
+        assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
+            held(in_where(&chain(operators)))
+        });
+        // The tail of the held query counts too.
+        assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
+            held(format!("SELECT * FROM t ORDER BY {}", chain(operators)))
+        });
+        assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
+            held(format!(
+                "SELECT * FROM t LIMIT 1 OFFSET {}",
+                chain(operators)
+            ))
+        });
+        // A subquery in `FROM` takes two levels of expression depth, as in
+        // a statement's query.
+        assert_limit(31, TOO_DEEP, |depth| {
+            let innermost = format!("SELECT {}1 FROM t", "NOT ".repeat(depth));
+            held(nested_in_from(16, &innermost))
+        });
+    }
 }

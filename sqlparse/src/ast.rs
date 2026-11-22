@@ -1,29 +1,124 @@
 //! The syntax tree produced by [`parse`](crate::parse).
 //!
 //! These types are the crate's public contract with the SQL layer: the query
-//! planner, and what runs the schema statements against the table model.
+//! planner, and what runs the other statements against the table model.
 
 use crate::Span;
 
-/// One statement: a query, or one of the five statements that change a
-/// schema. No statement holds another.
+/// One statement: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`),
+/// a statement that changes a schema, or the end of a transaction.
+///
+/// No statement holds another, but two hold a query: an `INSERT` whose rows
+/// come from one, and `CREATE VIEW`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
-    /// Boxed: a `Query` is twice the size of the largest other statement.
+    /// Boxed: a `Query` is larger than any other statement.
     Query(Box<Query>),
+    Insert(Insert),
+    Update(Update),
+    Delete(Delete),
     CreateTable(CreateTable),
     DropTable(DropTable),
     AlterTable(AlterTable),
     CreateIndex(CreateIndex),
     DropIndex(DropIndex),
+    CreateView(CreateView),
+    DropView(DropView),
+    /// `COMMIT`, the bare word.
+    Commit,
+    /// `ROLLBACK`, the bare word. No statement opens a transaction: when
+    /// one starts is the SQL layer's.
+    Rollback,
 }
 
-/// `[schema.]name`: the name of a table or an index in a schema statement.
-/// The parser keeps the schema as written and gives it no meaning. Queries
-/// take no qualifier.
+/// `INSERT INTO table [(column, ...)] (VALUES row, ... | query)`
+///
+/// Nothing is checked across the statement: a column named twice, rows of
+/// different lengths and a row longer than the column list all parse.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Insert {
+    pub table: QualifiedName,
+    /// Empty when no list is written. A written list has at least one name.
+    pub columns: Vec<Ident>,
+    pub source: InsertSource,
+}
+
+/// Where the rows of an `INSERT` come from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InsertSource {
+    /// `VALUES (expr, ...), ...`: at least one row, each of at least one
+    /// value. The rows need not be of one length. `VALUES` belongs to
+    /// `INSERT` alone: it is not a query.
+    Values(Vec<Vec<Expr>>),
+    /// A whole query, which may be a `UNION` and have its own `ORDER BY` and
+    /// `LIMIT`.
+    Query(Box<Query>),
+}
+
+/// `UPDATE table SET column = expr, ... [WHERE selection]
+/// [[ORDER BY order_by] LIMIT limit]`. The table takes no alias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Update {
+    pub table: QualifiedName,
+    /// At least one, in source order. A column may be set twice.
+    pub assignments: Vec<Assignment>,
+    pub selection: Option<Expr>,
+    /// Empty unless `limit` is `Some`: an `ORDER BY` needs a `LIMIT`.
+    pub order_by: Vec<OrderByItem>,
+    pub limit: Option<Limit>,
+}
+
+/// `column = value`: one assignment of an `UPDATE`'s `SET`. The column takes
+/// no qualifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assignment {
+    pub column: Ident,
+    pub value: Expr,
+}
+
+/// `DELETE FROM table [WHERE selection] [[ORDER BY order_by] LIMIT limit]`.
+/// The table takes no alias.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delete {
+    pub table: QualifiedName,
+    pub selection: Option<Expr>,
+    /// Empty unless `limit` is `Some`: an `ORDER BY` needs a `LIMIT`.
+    pub order_by: Vec<OrderByItem>,
+    pub limit: Option<Limit>,
+}
+
+/// `CREATE VIEW [IF NOT EXISTS] name [(column, ...)] AS query`. The length
+/// of the column list is not checked against the query.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateView {
+    pub if_not_exists: bool,
+    pub name: QualifiedName,
+    /// Empty when no list is written. A written list has at least one name.
+    pub columns: Vec<Ident>,
+    pub query: Box<Query>,
+}
+
+/// `DROP VIEW [IF EXISTS] name`
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropView {
+    pub if_exists: bool,
+    pub name: QualifiedName,
+}
+
+/// `[schema.]name`: the name of a table, a view or an index, wherever a
+/// statement names one. The parser keeps the schema as written and gives it
+/// no meaning.
+///
+/// Two names take no qualifier: the new name after `RENAME TO`, and the
+/// table before a column or a `*` in an expression (`t.c`, `t.*`), where a
+/// table read as `FROM s.t` is named `t`, or by its alias.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QualifiedName {
-    pub schema: Option<Ident>,
+    /// Boxed, so that the usual name, with no schema, spends 8 bytes on it
+    /// and not 40: a `TableRef` holds one, and is on the parser's stack at
+    /// every level of a subquery in `FROM`. Unboxed, the deepest of those
+    /// overflowed a 448 KiB stack.
+    pub schema: Option<Box<Ident>>,
     pub name: Ident,
 }
 
@@ -112,11 +207,10 @@ pub enum TableConstraintKind {
 }
 
 /// `REFERENCES table [(column, ...)] [ON DELETE action] [ON UPDATE action]`,
-/// the two `ON` clauses in either order, each at most once. The table takes
-/// no schema qualifier.
+/// the two `ON` clauses in either order, each at most once.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reference {
-    pub table: Ident,
+    pub table: QualifiedName,
     /// Empty when no columns are written.
     pub columns: Vec<Ident>,
     pub on_delete: Option<ReferentialAction>,
@@ -175,13 +269,14 @@ pub enum AlterAction {
 }
 
 /// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (column, ...)
-/// [WHERE expr]`. The table takes no schema qualifier.
+/// [WHERE expr]`. The index and the table each take a schema qualifier;
+/// whether the two must agree is the SQL layer's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateIndex {
     pub unique: bool,
     pub if_not_exists: bool,
     pub name: QualifiedName,
-    pub table: Ident,
+    pub table: QualifiedName,
     /// At least one.
     pub columns: Vec<IndexedColumn>,
     /// The `WHERE` of a partial index.
@@ -279,8 +374,12 @@ pub struct FromItem {
 /// A source of rows in `FROM` or `JOIN`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableRef {
-    /// `name [[AS] alias]`
-    Table { name: Ident, alias: Option<Ident> },
+    /// `[schema.]name [[AS] alias]`. In an expression the table is named by
+    /// its alias, or without one by `name` alone, never with the schema.
+    Table {
+        name: QualifiedName,
+        alias: Option<Ident>,
+    },
     /// `(subquery) [AS] alias`. The alias is required.
     Subquery { subquery: Box<Query>, alias: Ident },
 }
