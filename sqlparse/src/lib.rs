@@ -9,7 +9,9 @@ mod span;
 pub use error::ParseError;
 pub use span::Span;
 
-/// Parses a single SQL statement, optionally terminated by `;`.
+/// Parses a single SQL statement, optionally terminated by `;`: a query, or
+/// one of `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX` and
+/// `DROP INDEX`.
 ///
 /// ```
 /// use sqlparse::ast::{SelectItem, Statement, TableRef};
@@ -23,7 +25,14 @@ pub use span::Span;
 ///         assert!(users.joins.is_empty());
 ///         assert!(select.selection.is_some());
 ///     }
+///     other => panic!("expected a query, got {other:?}"),
 /// }
+///
+/// let Statement::DropTable(drop) = sqlparse::parse("DROP TABLE IF EXISTS users")? else {
+///     panic!("expected DROP TABLE");
+/// };
+/// assert!(drop.if_exists);
+/// assert_eq!(&*drop.name.name.name, "users");
 /// # Ok::<(), sqlparse::ParseError>(())
 /// ```
 pub fn parse(sql: &str) -> Result<ast::Statement, ParseError> {

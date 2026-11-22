@@ -1,9 +1,11 @@
 //! Recursive descent for statements, Pratt parsing for expressions.
 
 use crate::ast::{
-    BinaryOp, CompoundOp, CompoundSelect, DataType, Expr, ExprKind, FromItem, FunctionArgs, Ident,
-    Join, JoinKind, Limit, LogicalOp, OrderByItem, Query, Select, SelectItem, SortOrder, Statement,
-    TableRef, UnaryOp,
+    AlterAction, AlterTable, BinaryOp, ColumnConstraint, ColumnConstraintKind, ColumnDef,
+    CompoundOp, CompoundSelect, CreateIndex, CreateTable, DataType, DropIndex, DropTable, Expr,
+    ExprKind, FromItem, FunctionArgs, Ident, IndexedColumn, Join, JoinKind, Limit, LogicalOp,
+    OrderByItem, QualifiedName, Query, Reference, ReferentialAction, Select, SelectItem, SortOrder,
+    Statement, TableConstraint, TableConstraintKind, TableRef, UnaryOp,
 };
 use crate::lexer::{self, Keyword, Token, TokenKind};
 use crate::{ParseError, Span};
@@ -41,6 +43,11 @@ const BETWEEN_LOW_POWER: u8 = 5;
 
 const COLLATE_BINDING_POWER: u8 = 15;
 const NEGATE_BINDING_POWER: u8 = 17;
+
+/// Tighter than every infix and postfix operator, so that parsing with it
+/// yields one prefix expression: the literal or signed number of a
+/// `DEFAULT`, without the `COLLATE` or `NOT NULL` that may follow it.
+const DEFAULT_BINDING_POWER: u8 = NEGATE_BINDING_POWER + 1;
 
 /// The binding power of a keyword operator that is not plain
 /// `expr op expr`, if `kind` starts one. An infix `NOT` starts `NOT IN`,
@@ -328,11 +335,473 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses one statement, an optional `;`, and then requires end of input.
+    ///
+    /// The deepest recursion of a query runs below this frame, so each kind
+    /// of statement is parsed by a function of its own and this one holds
+    /// little.
     pub(crate) fn parse_statement(&mut self) -> Result<Statement, ParseError> {
-        let (query, _) = self.parse_query()?;
+        let statement = match self.peek().kind {
+            TokenKind::Keyword(Keyword::Select) => Statement::Query(self.parse_query()?.0),
+            TokenKind::Keyword(Keyword::Create) => self.parse_create()?,
+            TokenKind::Keyword(Keyword::Drop) => self.parse_drop()?,
+            TokenKind::Keyword(Keyword::Alter) => self.parse_alter_table()?,
+            _ => {
+                let expected = "`SELECT`, `CREATE`, `DROP` or `ALTER`";
+                return Err(self.unexpected(expected, self.peek()));
+            }
+        };
         self.eat(&TokenKind::Semicolon);
         self.expect(&TokenKind::Eof, "end of input")?;
-        Ok(Statement::Query(*query))
+        Ok(statement)
+    }
+
+    /// Parses `CREATE TABLE ...` or `CREATE [UNIQUE] INDEX ...`.
+    fn parse_create(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword(Keyword::Create)?;
+        if self.eat_keyword(Keyword::Table) {
+            return Ok(Statement::CreateTable(self.parse_create_table()?));
+        }
+        let unique = self.eat_keyword(Keyword::Unique);
+        if !unique && !self.at_keyword(Keyword::Index) {
+            let token = self.bump();
+            return Err(self.unexpected("`TABLE`, `UNIQUE` or `INDEX`", &token));
+        }
+        self.expect_keyword(Keyword::Index)?;
+        Ok(Statement::CreateIndex(self.parse_create_index(unique)?))
+    }
+
+    /// Parses `DROP TABLE [IF EXISTS] name` or `DROP INDEX [IF EXISTS] name`.
+    fn parse_drop(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword(Keyword::Drop)?;
+        let token = self.bump();
+        let (table, expected) = match token.kind {
+            TokenKind::Keyword(Keyword::Table) => (true, "a table name"),
+            TokenKind::Keyword(Keyword::Index) => (false, "an index name"),
+            _ => return Err(self.unexpected("`TABLE` or `INDEX`", &token)),
+        };
+        let if_exists = self.eat_word("IF");
+        if if_exists {
+            self.expect_keyword(Keyword::Exists)?;
+        }
+        let name = self.parse_qualified_name(expected)?;
+        Ok(if table {
+            Statement::DropTable(DropTable { if_exists, name })
+        } else {
+            Statement::DropIndex(DropIndex { if_exists, name })
+        })
+    }
+
+    /// Parses `[IF NOT EXISTS] name (column, ... [, table_constraint, ...])`
+    /// after `CREATE TABLE`. Every column comes before every table
+    /// constraint, and there is at least one column.
+    fn parse_create_table(&mut self) -> Result<CreateTable, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_qualified_name("a table name")?;
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut columns = vec![self.parse_column_def()?];
+        let mut constraints = Vec::new();
+        while self.eat(&TokenKind::Comma) {
+            // With the words that start a table constraint reserved, the
+            // first token says which an element is: a name starts a column.
+            if self.at_table_constraint() {
+                constraints.push(self.parse_table_constraint()?);
+            } else if !constraints.is_empty() {
+                let token = self.bump();
+                return Err(self.unexpected("a table constraint", &token));
+            } else if matches!(self.peek().kind, TokenKind::Ident { .. }) {
+                columns.push(self.parse_column_def()?);
+            } else {
+                let token = self.bump();
+                return Err(self.unexpected("a column or a table constraint", &token));
+            }
+        }
+        if self.peek().kind != TokenKind::RParen {
+            let expected = if constraints.is_empty() {
+                "a column constraint, `,` or `)`"
+            } else {
+                "`,` or `)`"
+            };
+            let token = self.bump();
+            return Err(self.unexpected(expected, &token));
+        }
+        self.bump(); // `)`
+        Ok(CreateTable {
+            if_not_exists,
+            name,
+            columns,
+            constraints,
+        })
+    }
+
+    /// Parses `name type constraint*`: a column of `CREATE TABLE` or of
+    /// `ALTER TABLE ... ADD`. The constraints end at the first token that
+    /// cannot start one, which the caller then checks.
+    fn parse_column_def(&mut self) -> Result<ColumnDef, ParseError> {
+        let name = self.parse_ident("a column name")?;
+        let data_type = self.parse_data_type()?;
+        let mut constraints = Vec::new();
+        while self.at_column_constraint() {
+            constraints.push(self.parse_column_constraint()?);
+        }
+        Ok(ColumnDef {
+            name,
+            data_type,
+            constraints,
+        })
+    }
+
+    fn at_column_constraint(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Keyword(
+                Keyword::Constraint
+                    | Keyword::Not
+                    | Keyword::Primary
+                    | Keyword::Unique
+                    | Keyword::Check
+                    | Keyword::Default
+                    | Keyword::Collate
+                    | Keyword::References
+            )
+        )
+    }
+
+    fn at_table_constraint(&self) -> bool {
+        matches!(
+            self.peek().kind,
+            TokenKind::Keyword(
+                Keyword::Constraint
+                    | Keyword::Primary
+                    | Keyword::Unique
+                    | Keyword::Check
+                    | Keyword::Foreign
+            )
+        )
+    }
+
+    /// Parses `[CONSTRAINT name]` before a constraint.
+    fn parse_constraint_name(&mut self) -> Result<Option<Ident>, ParseError> {
+        if self.eat_keyword(Keyword::Constraint) {
+            self.parse_ident("a constraint name").map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Parses `[CONSTRAINT name] kind` after a column's type. The next token
+    /// is one `at_column_constraint` accepts.
+    fn parse_column_constraint(&mut self) -> Result<ColumnConstraint, ParseError> {
+        let start = self.peek().span.start;
+        let name = self.parse_constraint_name()?;
+        let token = self.bump();
+        let kind = match token.kind {
+            TokenKind::Keyword(Keyword::Not) => {
+                self.expect_keyword(Keyword::Null)?;
+                ColumnConstraintKind::NotNull
+            }
+            TokenKind::Keyword(Keyword::Primary) => {
+                self.expect_word("KEY")?;
+                ColumnConstraintKind::PrimaryKey
+            }
+            TokenKind::Keyword(Keyword::Unique) => ColumnConstraintKind::Unique,
+            TokenKind::Keyword(Keyword::Check) => {
+                ColumnConstraintKind::Check(self.parse_parenthesised_expr()?)
+            }
+            TokenKind::Keyword(Keyword::Default) => {
+                ColumnConstraintKind::Default(self.parse_default()?)
+            }
+            TokenKind::Keyword(Keyword::Collate) => {
+                ColumnConstraintKind::Collate(self.parse_ident("a collation name")?)
+            }
+            TokenKind::Keyword(Keyword::References) => {
+                ColumnConstraintKind::References(self.parse_references()?)
+            }
+            // Only after `CONSTRAINT name`, which must be followed by a
+            // constraint.
+            _ => return Err(self.unexpected("a column constraint", &token)),
+        };
+        let span = Span::new(start, self.last_end());
+        Ok(ColumnConstraint { name, kind, span })
+    }
+
+    /// Parses `[CONSTRAINT name] kind` after the columns of `CREATE TABLE`.
+    /// The next token is one `at_table_constraint` accepts.
+    fn parse_table_constraint(&mut self) -> Result<TableConstraint, ParseError> {
+        let start = self.peek().span.start;
+        let name = self.parse_constraint_name()?;
+        let token = self.bump();
+        let kind = match token.kind {
+            TokenKind::Keyword(Keyword::Primary) => {
+                self.expect_word("KEY")?;
+                TableConstraintKind::PrimaryKey(self.parse_indexed_columns()?)
+            }
+            TokenKind::Keyword(Keyword::Unique) => {
+                TableConstraintKind::Unique(self.parse_indexed_columns()?)
+            }
+            TokenKind::Keyword(Keyword::Check) => {
+                TableConstraintKind::Check(self.parse_parenthesised_expr()?)
+            }
+            TokenKind::Keyword(Keyword::Foreign) => {
+                self.expect_word("KEY")?;
+                let columns = self.parse_column_names()?;
+                self.expect_keyword(Keyword::References)?;
+                let references = self.parse_references()?;
+                TableConstraintKind::ForeignKey {
+                    columns,
+                    references,
+                }
+            }
+            // Only after `CONSTRAINT name`, which must be followed by a
+            // constraint.
+            _ => return Err(self.unexpected("a table constraint", &token)),
+        };
+        let span = Span::new(start, self.last_end());
+        Ok(TableConstraint { name, kind, span })
+    }
+
+    /// Parses `(expr)`, the condition of a `CHECK` or the value of a
+    /// `DEFAULT (...)`. The parentheses are the constraint's: a subquery
+    /// needs its own, `CHECK ((SELECT ...))`, as in SQLite.
+    fn parse_parenthesised_expr(&mut self) -> Result<Expr, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let expr = self.parse_expr(&mut 0)?;
+        self.expect(&TokenKind::RParen, "`)`")?;
+        Ok(expr)
+    }
+
+    /// Parses the value after `DEFAULT`: a literal, `-` and a number, or
+    /// `(expr)`.
+    ///
+    /// Not a whole expression, which would take what follows as its own: in
+    /// `DEFAULT 'a' COLLATE nocase`, `COLLATE` would be the operator on
+    /// `'a'`, where it is the column's collation. So the form is decided by
+    /// the tokens ahead, and a literal or a signed number is then parsed as
+    /// one prefix expression, binding tighter than every operator.
+    fn parse_default(&mut self) -> Result<Expr, ParseError> {
+        let is_number = |kind: &TokenKind| {
+            matches!(
+                kind,
+                TokenKind::Integer(_) | TokenKind::IntegerMinMagnitude | TokenKind::Decimal(_)
+            )
+        };
+        let next = &self.peek().kind;
+        let open = *next == TokenKind::LParen;
+        let minus = *next == TokenKind::Minus;
+        let literal = is_number(next)
+            || matches!(
+                next,
+                TokenKind::String(_)
+                    | TokenKind::Blob(_)
+                    | TokenKind::Keyword(Keyword::Null | Keyword::True | Keyword::False)
+            );
+        if open {
+            return self.parse_parenthesised_expr();
+        }
+        if minus && !is_number(self.peek_at(1)) {
+            self.bump(); // `-`
+            let token = self.bump();
+            return Err(self.unexpected("a number", &token));
+        }
+        if !literal && !minus {
+            let token = self.bump();
+            return Err(self.unexpected("a literal, a signed number or `(`", &token));
+        }
+        let (expr, _) = self.parse_subexpr(DEFAULT_BINDING_POWER)?;
+        Ok(self.boxes.unbox(expr))
+    }
+
+    /// Parses `REFERENCES`' tail after the keyword: `table [(column, ...)]`
+    /// and then `ON DELETE action` and `ON UPDATE action`, in either order,
+    /// each at most once. The table takes no schema qualifier.
+    fn parse_references(&mut self) -> Result<Reference, ParseError> {
+        let table = self.parse_ident("a table name")?;
+        let columns = if self.peek().kind == TokenKind::LParen {
+            self.parse_column_names()?
+        } else {
+            Vec::new()
+        };
+        let mut on_delete = None;
+        let mut on_update = None;
+        while self.at_keyword(Keyword::On) {
+            let on = self.bump().span;
+            let token = self.bump();
+            let (slot, clause) = match token.kind {
+                TokenKind::Keyword(Keyword::Delete) => (&mut on_delete, "`ON DELETE`"),
+                TokenKind::Keyword(Keyword::Update) => (&mut on_update, "`ON UPDATE`"),
+                _ => return Err(self.unexpected("`DELETE` or `UPDATE`", &token)),
+            };
+            if slot.is_some() {
+                let span = Span::new(on.start, token.span.end);
+                return Err(ParseError::new(format!("{clause} is given twice"), span));
+            }
+            *slot = Some(self.parse_referential_action()?);
+        }
+        Ok(Reference {
+            table,
+            columns,
+            on_delete,
+            on_update,
+        })
+    }
+
+    /// Parses `SET NULL`, `SET DEFAULT`, `CASCADE`, `RESTRICT` or
+    /// `NO ACTION`. All but `SET` are contextual words.
+    fn parse_referential_action(&mut self) -> Result<ReferentialAction, ParseError> {
+        if self.eat_keyword(Keyword::Set) {
+            let token = self.bump();
+            return match token.kind {
+                TokenKind::Keyword(Keyword::Null) => Ok(ReferentialAction::SetNull),
+                TokenKind::Keyword(Keyword::Default) => Ok(ReferentialAction::SetDefault),
+                _ => Err(self.unexpected("`NULL` or `DEFAULT`", &token)),
+            };
+        }
+        if self.eat_word("CASCADE") {
+            return Ok(ReferentialAction::Cascade);
+        }
+        if self.eat_word("RESTRICT") {
+            return Ok(ReferentialAction::Restrict);
+        }
+        if self.eat_word("NO") {
+            self.expect_word("ACTION")?;
+            return Ok(ReferentialAction::NoAction);
+        }
+        let token = self.bump();
+        let expected = "`SET NULL`, `SET DEFAULT`, `CASCADE`, `RESTRICT` or `NO ACTION`";
+        Err(self.unexpected(expected, &token))
+    }
+
+    /// Parses `(name, ...)`, at least one: the columns of a foreign key and
+    /// of the table it references.
+    fn parse_column_names(&mut self) -> Result<Vec<Ident>, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let names = self.parse_list(|parser| parser.parse_ident("a column name"))?;
+        self.expect(&TokenKind::RParen, "`,` or `)`")?;
+        Ok(names)
+    }
+
+    /// Parses `(indexed_column, ...)`, at least one: the columns of an
+    /// index, a `PRIMARY KEY (...)` or a `UNIQUE (...)`.
+    fn parse_indexed_columns(&mut self) -> Result<Vec<IndexedColumn>, ParseError> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let columns = self.parse_list(Self::parse_indexed_column)?;
+        self.expect(&TokenKind::RParen, "`,` or `)`")?;
+        Ok(columns)
+    }
+
+    /// Parses `name [COLLATE collation] [ASC | DESC]`. A column name, not an
+    /// expression.
+    fn parse_indexed_column(&mut self) -> Result<IndexedColumn, ParseError> {
+        let name = self.parse_ident("a column name")?;
+        let collation = if self.eat_keyword(Keyword::Collate) {
+            Some(self.parse_ident("a collation name")?)
+        } else {
+            None
+        };
+        let order = if self.eat_keyword(Keyword::Desc) {
+            SortOrder::Desc
+        } else {
+            self.eat_keyword(Keyword::Asc);
+            SortOrder::Asc
+        };
+        Ok(IndexedColumn {
+            name,
+            collation,
+            order,
+        })
+    }
+
+    /// Parses `[IF NOT EXISTS] name ON table (column, ...) [WHERE expr]`
+    /// after `CREATE [UNIQUE] INDEX`. The table takes no qualifier.
+    fn parse_create_index(&mut self, unique: bool) -> Result<CreateIndex, ParseError> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_qualified_name("an index name")?;
+        self.expect_keyword(Keyword::On)?;
+        let table = self.parse_ident("a table name")?;
+        let columns = self.parse_indexed_columns()?;
+        let selection = if self.eat_keyword(Keyword::Where) {
+            Some(self.parse_expr(&mut 0)?)
+        } else {
+            None
+        };
+        Ok(CreateIndex {
+            unique,
+            if_not_exists,
+            name,
+            table,
+            columns,
+            selection,
+        })
+    }
+
+    /// Parses `ALTER TABLE name action`, one action: `RENAME TO name`,
+    /// `RENAME [COLUMN] from TO to`, `ADD [COLUMN] column` or
+    /// `DROP [COLUMN] name`. `RENAME` and `COLUMN` are contextual words, and
+    /// a bare `column` after `ADD`, `DROP` or `RENAME` is always the word.
+    fn parse_alter_table(&mut self) -> Result<Statement, ParseError> {
+        self.expect_keyword(Keyword::Alter)?;
+        self.expect_keyword(Keyword::Table)?;
+        let name = self.parse_qualified_name("a table name")?;
+        let action = if self.eat_word("RENAME") {
+            if self.eat_keyword(Keyword::To) {
+                AlterAction::RenameTable(self.parse_ident("a table name")?)
+            } else {
+                // Before the column, `TO` and `COLUMN` could stand too.
+                let expected = if self.eat_word("COLUMN") {
+                    "a column name"
+                } else {
+                    "`TO`, `COLUMN` or a column name"
+                };
+                let from = self.parse_ident(expected)?;
+                self.expect_keyword(Keyword::To)?;
+                let to = self.parse_ident("a column name")?;
+                AlterAction::RenameColumn { from, to }
+            }
+        } else if self.eat_keyword(Keyword::Add) {
+            self.eat_word("COLUMN");
+            let column = self.parse_column_def()?;
+            // The column's constraints end at a token that cannot start one,
+            // which must then end the statement.
+            if !matches!(self.peek().kind, TokenKind::Semicolon | TokenKind::Eof) {
+                let token = self.bump();
+                return Err(self.unexpected("a column constraint or end of input", &token));
+            }
+            AlterAction::AddColumn(column)
+        } else if self.eat_keyword(Keyword::Drop) {
+            self.eat_word("COLUMN");
+            AlterAction::DropColumn(self.parse_ident("a column name")?)
+        } else {
+            let token = self.bump();
+            return Err(self.unexpected("`RENAME`, `ADD` or `DROP`", &token));
+        };
+        Ok(Statement::AlterTable(AlterTable { name, action }))
+    }
+
+    /// Parses `[IF NOT EXISTS]`. `IF` is not a reserved word: bare, it is
+    /// always the word here, so `CREATE TABLE if (...)` is an error and a
+    /// table called `if` is written quoted.
+    fn parse_if_not_exists(&mut self) -> Result<bool, ParseError> {
+        let present = self.eat_word("IF");
+        if present {
+            self.expect_keyword(Keyword::Not)?;
+            self.expect_keyword(Keyword::Exists)?;
+        }
+        Ok(present)
+    }
+
+    /// Parses `[schema.]name`. `expected` names what the name is of.
+    fn parse_qualified_name(&mut self, expected: &str) -> Result<QualifiedName, ParseError> {
+        let first = self.parse_ident(expected)?;
+        if !self.eat(&TokenKind::Dot) {
+            return Ok(QualifiedName {
+                schema: None,
+                name: first,
+            });
+        }
+        let name = self.parse_ident(expected)?;
+        Ok(QualifiedName {
+            schema: Some(first),
+            name,
+        })
     }
 
     /// Parses a query, either the statement or a subquery: one or more
@@ -433,12 +902,7 @@ impl<'a> Parser<'a> {
         // column name. It is an identifier that only has a meaning here,
         // where no name can follow. Quoted, it is a name, so `"offset"` is
         // not it.
-        let has_offset = matches!(
-            &self.peek().kind,
-            TokenKind::Ident { name, quoted: false } if name.eq_ignore_ascii_case("OFFSET")
-        );
-        let offset = if has_offset {
-            self.bump();
+        let offset = if self.eat_word("OFFSET") {
             Some(self.parse_expr(tallest)?)
         } else {
             None
@@ -1066,6 +1530,41 @@ impl<'a> Parser<'a> {
 
     fn at_keyword(&self, keyword: Keyword) -> bool {
         self.peek().kind == TokenKind::Keyword(keyword)
+    }
+
+    /// Whether the next token is the contextual word `word`: an unreserved
+    /// word that has a meaning in one position of the grammar (`OFFSET`,
+    /// `IF`, `KEY` and the like). It must be written bare, in any ASCII case;
+    /// quoted, it is a name. `word` is given in upper case.
+    fn at_word(&self, word: &str) -> bool {
+        matches!(
+            &self.peek().kind,
+            TokenKind::Ident { name, quoted: false } if name.eq_ignore_ascii_case(word)
+        )
+    }
+
+    /// Consumes the contextual word `word` if it is next.
+    fn eat_word(&mut self, word: &str) -> bool {
+        let found = self.at_word(word);
+        if found {
+            self.bump();
+        }
+        found
+    }
+
+    /// Consumes the contextual word `word`, which must be next.
+    fn expect_word(&mut self, word: &str) -> Result<Token, ParseError> {
+        if self.at_word(word) {
+            return Ok(self.bump());
+        }
+        let token = self.bump();
+        Err(self.unexpected(&format!("`{word}`"), &token))
+    }
+
+    /// The end of the last token consumed. `bump` moves a token's kind out
+    /// but leaves its span, so the span behind `pos` can still be read.
+    fn last_end(&self) -> usize {
+        self.tokens[self.pos.saturating_sub(1)].span.end
     }
 
     /// Returns the current token and moves past it. The final `Eof` token is

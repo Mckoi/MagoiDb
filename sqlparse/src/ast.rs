@@ -1,12 +1,198 @@
 //! The syntax tree produced by [`parse`](crate::parse).
 //!
-//! These types are the crate's public contract with the query planner.
+//! These types are the crate's public contract with the SQL layer: the query
+//! planner, and what runs the schema statements against the table model.
 
 use crate::Span;
 
+/// One statement: a query, or one of the five statements that change a
+/// schema. No statement holds another.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
-    Query(Query),
+    /// Boxed: a `Query` is twice the size of the largest other statement.
+    Query(Box<Query>),
+    CreateTable(CreateTable),
+    DropTable(DropTable),
+    AlterTable(AlterTable),
+    CreateIndex(CreateIndex),
+    DropIndex(DropIndex),
+}
+
+/// `[schema.]name`: the name of a table or an index in a schema statement.
+/// The parser keeps the schema as written and gives it no meaning. Queries
+/// take no qualifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QualifiedName {
+    pub schema: Option<Ident>,
+    pub name: Ident,
+}
+
+/// `CREATE TABLE [IF NOT EXISTS] name (column, ... [, table_constraint, ...])`
+///
+/// Nothing is checked across the statement: two columns of one name, two
+/// primary keys or a constraint naming a column that is not there all parse.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateTable {
+    pub if_not_exists: bool,
+    pub name: QualifiedName,
+    /// At least one. Every column comes before every table constraint.
+    pub columns: Vec<ColumnDef>,
+    /// In source order. Empty when there is none.
+    pub constraints: Vec<TableConstraint>,
+}
+
+/// `name type constraint*`: one column of `CREATE TABLE` or of
+/// `ALTER TABLE ... ADD`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnDef {
+    pub name: Ident,
+    /// Required: a column is always one of the five types.
+    pub data_type: DataType,
+    /// In source order, in any number: `NOT NULL` twice is two of them.
+    pub constraints: Vec<ColumnConstraint>,
+}
+
+/// `[CONSTRAINT name] kind`: a constraint written after a column's type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnConstraint {
+    /// The name given with `CONSTRAINT name`.
+    pub name: Option<Ident>,
+    pub kind: ColumnConstraintKind,
+    /// From `CONSTRAINT`, or the constraint's first word, to its last token.
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnConstraintKind {
+    /// `NOT NULL`
+    NotNull,
+    /// `PRIMARY KEY`, with nothing after it.
+    PrimaryKey,
+    /// `UNIQUE`
+    Unique,
+    /// `CHECK (expr)`. The parentheses belong to the constraint: the
+    /// expression's span is what is between them.
+    Check(Expr),
+    /// `DEFAULT value`: a literal, `-` and a number, or `(expr)`. A signed
+    /// number is the [`UnaryOp::Negate`] of a literal, or
+    /// [`ExprKind::Integer`] holding `i64::MIN`. For `(expr)` the
+    /// parentheses belong to the constraint, as for `CHECK`.
+    Default(Expr),
+    /// `COLLATE name`, the name kept as written.
+    Collate(Ident),
+    /// `REFERENCES table [(column, ...)] ...`
+    References(Reference),
+}
+
+/// `[CONSTRAINT name] kind`: a constraint written after the columns of
+/// `CREATE TABLE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableConstraint {
+    /// The name given with `CONSTRAINT name`.
+    pub name: Option<Ident>,
+    pub kind: TableConstraintKind,
+    /// From `CONSTRAINT`, or the constraint's first word, to its last token.
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableConstraintKind {
+    /// `PRIMARY KEY (column, ...)`, at least one.
+    PrimaryKey(Vec<IndexedColumn>),
+    /// `UNIQUE (column, ...)`, at least one.
+    Unique(Vec<IndexedColumn>),
+    /// `CHECK (expr)`. The expression's span is what is between the
+    /// parentheses.
+    Check(Expr),
+    /// `FOREIGN KEY (column, ...) REFERENCES ...`, at least one column.
+    ForeignKey {
+        columns: Vec<Ident>,
+        references: Reference,
+    },
+}
+
+/// `REFERENCES table [(column, ...)] [ON DELETE action] [ON UPDATE action]`,
+/// the two `ON` clauses in either order, each at most once. The table takes
+/// no schema qualifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reference {
+    pub table: Ident,
+    /// Empty when no columns are written.
+    pub columns: Vec<Ident>,
+    pub on_delete: Option<ReferentialAction>,
+    pub on_update: Option<ReferentialAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferentialAction {
+    /// `SET NULL`
+    SetNull,
+    /// `SET DEFAULT`
+    SetDefault,
+    /// `CASCADE`
+    Cascade,
+    /// `RESTRICT`
+    Restrict,
+    /// `NO ACTION`
+    NoAction,
+}
+
+/// `name [COLLATE collation] [ASC | DESC]`: a column of an index, a
+/// `PRIMARY KEY (...)` or a `UNIQUE (...)`. A column name, not an
+/// expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexedColumn {
+    pub name: Ident,
+    pub collation: Option<Ident>,
+    /// `Asc` when the direction is not written.
+    pub order: SortOrder,
+}
+
+/// `DROP TABLE [IF EXISTS] name`
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropTable {
+    pub if_exists: bool,
+    pub name: QualifiedName,
+}
+
+/// `ALTER TABLE name action`: one action a statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlterTable {
+    pub name: QualifiedName,
+    pub action: AlterAction,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AlterAction {
+    /// `RENAME TO name`. The new name takes no schema qualifier.
+    RenameTable(Ident),
+    /// `RENAME [COLUMN] from TO to`
+    RenameColumn { from: Ident, to: Ident },
+    /// `ADD [COLUMN] column`
+    AddColumn(ColumnDef),
+    /// `DROP [COLUMN] name`
+    DropColumn(Ident),
+}
+
+/// `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON table (column, ...)
+/// [WHERE expr]`. The table takes no schema qualifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreateIndex {
+    pub unique: bool,
+    pub if_not_exists: bool,
+    pub name: QualifiedName,
+    pub table: Ident,
+    /// At least one.
+    pub columns: Vec<IndexedColumn>,
+    /// The `WHERE` of a partial index.
+    pub selection: Option<Expr>,
+}
+
+/// `DROP INDEX [IF EXISTS] name`. It names no table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropIndex {
+    pub if_exists: bool,
+    pub name: QualifiedName,
 }
 
 /// `select (UNION [ALL] select)* [ORDER BY order_by] [LIMIT limit]`

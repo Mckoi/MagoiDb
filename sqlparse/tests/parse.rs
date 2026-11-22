@@ -1,14 +1,17 @@
 //! Exercises the crate through its public API only, as the planner will.
 
 use sqlparse::ast::{
-    CompoundOp, Expr, ExprKind, FromItem, FunctionArgs, Ident, JoinKind, LogicalOp, Parameter,
-    Query, Select, SelectItem, SortOrder, Statement, TableRef,
+    AlterAction, ColumnConstraint, ColumnConstraintKind, ColumnDef, CompoundOp, Expr, ExprKind,
+    FromItem, FunctionArgs, Ident, IndexedColumn, JoinKind, LogicalOp, Parameter, QualifiedName,
+    Query, Reference, Select, SelectItem, SortOrder, Statement, TableConstraint,
+    TableConstraintKind, TableRef,
 };
 use sqlparse::{ParseError, Span, parse};
 
 fn query(sql: &str) -> Query {
     match parse(sql) {
-        Ok(Statement::Query(query)) => query,
+        Ok(Statement::Query(query)) => *query,
+        Ok(statement) => panic!("`{sql}` is not a query: {statement:?}"),
         Err(error) => panic!("`{sql}` failed to parse: {error}"),
     }
 }
@@ -289,6 +292,182 @@ fn assert_condition_errors(cases: &[(&str, &str, &str)]) {
     for &(condition, message, found) in cases {
         let sql = format!("SELECT * FROM t WHERE {condition}");
         assert_errors(&[(&sql, message, found)]);
+    }
+}
+
+/// A qualified name as `schema.name`, or `name` when it has no schema.
+fn show_qualified(name: &QualifiedName) -> String {
+    match &name.schema {
+        Some(schema) => format!("{}.{}", show(schema), show(&name.name)),
+        None => show(&name.name),
+    }
+}
+
+fn show_all(names: &[Ident]) -> String {
+    let shown: Vec<_> = names.iter().map(show).collect();
+    shown.join(", ")
+}
+
+/// `name`, then `Collate c` and `Desc` when they are there. `Asc` is not
+/// shown, written or not.
+fn render_indexed_columns(columns: &[IndexedColumn]) -> String {
+    let render_one = |column: &IndexedColumn| {
+        let mut rendered = show(&column.name);
+        if let Some(collation) = &column.collation {
+            rendered += &format!(" Collate {}", show(collation));
+        }
+        if column.order == SortOrder::Desc {
+            rendered += " Desc";
+        }
+        rendered
+    };
+    let rendered: Vec<_> = columns.iter().map(render_one).collect();
+    rendered.join(", ")
+}
+
+/// `References(t(a, b) OnDelete Cascade OnUpdate SetNull)`.
+fn render_reference(reference: &Reference) -> String {
+    let mut rendered = show(&reference.table);
+    if !reference.columns.is_empty() {
+        rendered += &format!("({})", show_all(&reference.columns));
+    }
+    if let Some(action) = reference.on_delete {
+        rendered += &format!(" OnDelete {action:?}");
+    }
+    if let Some(action) = reference.on_update {
+        rendered += &format!(" OnUpdate {action:?}");
+    }
+    format!("References({rendered})")
+}
+
+/// `name:` for a constraint given a name with `CONSTRAINT name`.
+fn constraint_name(name: &Option<Ident>) -> String {
+    match name {
+        Some(name) => format!("{}:", show(name)),
+        None => String::new(),
+    }
+}
+
+fn render_column_constraint(constraint: &ColumnConstraint) -> String {
+    let kind = match &constraint.kind {
+        ColumnConstraintKind::NotNull => "NotNull".to_string(),
+        ColumnConstraintKind::PrimaryKey => "PrimaryKey".to_string(),
+        ColumnConstraintKind::Unique => "Unique".to_string(),
+        ColumnConstraintKind::Check(expr) => format!("Check({})", render(expr)),
+        ColumnConstraintKind::Default(expr) => format!("Default({})", render(expr)),
+        ColumnConstraintKind::Collate(collation) => format!("Collate({})", show(collation)),
+        ColumnConstraintKind::References(reference) => render_reference(reference),
+    };
+    format!("{}{kind}", constraint_name(&constraint.name))
+}
+
+/// `name Type constraint ...`, e.g. `a Integer NotNull c:Default(1)`.
+fn render_column(column: &ColumnDef) -> String {
+    let mut rendered = format!("{} {:?}", show(&column.name), column.data_type);
+    for constraint in &column.constraints {
+        rendered += " ";
+        rendered += &render_column_constraint(constraint);
+    }
+    rendered
+}
+
+fn render_table_constraint(constraint: &TableConstraint) -> String {
+    let kind = match &constraint.kind {
+        TableConstraintKind::PrimaryKey(columns) => {
+            format!("PrimaryKey({})", render_indexed_columns(columns))
+        }
+        TableConstraintKind::Unique(columns) => {
+            format!("Unique({})", render_indexed_columns(columns))
+        }
+        TableConstraintKind::Check(expr) => format!("Check({})", render(expr)),
+        TableConstraintKind::ForeignKey {
+            columns,
+            references,
+        } => format!(
+            "ForeignKey({}) {}",
+            show_all(columns),
+            render_reference(references)
+        ),
+    };
+    format!("{}{kind}", constraint_name(&constraint.name))
+}
+
+/// Renders the tree shape of a statement, e.g.
+/// `CreateTable t (a Integer NotNull, b Text | PrimaryKey(a))`, where the
+/// table constraints follow the `|`.
+fn render_statement(statement: &Statement) -> String {
+    fn if_exists(present: bool, words: &'static str) -> &'static str {
+        if present { words } else { "" }
+    }
+    match statement {
+        Statement::Query(query) => format!("Query {}", render_subquery(query)),
+        Statement::CreateTable(create) => {
+            let columns: Vec<_> = create.columns.iter().map(render_column).collect();
+            let mut rendered = format!(
+                "CreateTable {}{} ({}",
+                if_exists(create.if_not_exists, "IfNotExists "),
+                show_qualified(&create.name),
+                columns.join(", ")
+            );
+            if !create.constraints.is_empty() {
+                let constraints: Vec<_> = create
+                    .constraints
+                    .iter()
+                    .map(render_table_constraint)
+                    .collect();
+                rendered += &format!(" | {}", constraints.join(", "));
+            }
+            rendered + ")"
+        }
+        Statement::DropTable(drop) => format!(
+            "DropTable {}{}",
+            if_exists(drop.if_exists, "IfExists "),
+            show_qualified(&drop.name)
+        ),
+        Statement::AlterTable(alter) => {
+            let action = match &alter.action {
+                AlterAction::RenameTable(name) => format!("RenameTable {}", show(name)),
+                AlterAction::RenameColumn { from, to } => {
+                    format!("RenameColumn {} {}", show(from), show(to))
+                }
+                AlterAction::AddColumn(column) => format!("AddColumn ({})", render_column(column)),
+                AlterAction::DropColumn(name) => format!("DropColumn {}", show(name)),
+            };
+            format!("AlterTable {} {action}", show_qualified(&alter.name))
+        }
+        Statement::CreateIndex(create) => {
+            let mut rendered = format!(
+                "CreateIndex {}{}{} On {} ({})",
+                if_exists(create.unique, "Unique "),
+                if_exists(create.if_not_exists, "IfNotExists "),
+                show_qualified(&create.name),
+                show(&create.table),
+                render_indexed_columns(&create.columns)
+            );
+            if let Some(selection) = &create.selection {
+                rendered += &format!(" Where {}", render(selection));
+            }
+            rendered
+        }
+        Statement::DropIndex(drop) => format!(
+            "DropIndex {}{}",
+            if_exists(drop.if_exists, "IfExists "),
+            show_qualified(&drop.name)
+        ),
+    }
+}
+
+fn statement(sql: &str) -> Statement {
+    match parse(sql) {
+        Ok(statement) => statement,
+        Err(error) => panic!("`{sql}` failed to parse: {error}"),
+    }
+}
+
+/// Checks that each `(sql, rendered)` case parses to that shape.
+fn assert_statements(cases: &[(&str, &str)]) {
+    for &(sql, expected) in cases {
+        assert_eq!(render_statement(&statement(sql)), expected, "for `{sql}`");
     }
 }
 
@@ -1340,8 +1519,16 @@ fn comments_are_skipped() {
     assert_eq!(&sql[sum.span.start..sum.span.end], "a /* plus */ + b");
 
     assert_errors(&[
-        ("-- nothing", "expected `SELECT`, found end of input", ""),
-        ("/* nothing */", "expected `SELECT`, found end of input", ""),
+        (
+            "-- nothing",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found end of input",
+            "",
+        ),
+        (
+            "/* nothing */",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found end of input",
+            "",
+        ),
         (
             "SELECT a FROM t WHERE a = -- 1",
             "expected an expression, found end of input",
@@ -2678,7 +2865,7 @@ fn union_errors() {
         ),
         (
             "UNION SELECT a FROM t",
-            "expected `SELECT`, found `UNION`",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `UNION`",
             "UNION",
         ),
         // The SELECTs of a compound query cannot be parenthesised.
@@ -2689,7 +2876,7 @@ fn union_errors() {
         ),
         (
             "(SELECT a FROM t) UNION SELECT a FROM s",
-            "expected `SELECT`, found `(`",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `(`",
             "(",
         ),
         // ORDER BY and LIMIT come once, after the last SELECT.
@@ -2868,11 +3055,25 @@ fn subqueries_have_their_own_clauses() {
 #[test]
 fn syntax_errors() {
     assert_errors_at(&[
-        ("", "expected `SELECT`, found end of input", Span::new(0, 0)),
+        (
+            "",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found end of input",
+            Span::new(0, 0),
+        ),
         (
             "UPDATE t",
-            "expected `SELECT`, found `UPDATE`",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `UPDATE`",
             Span::new(0, 6),
+        ),
+        (
+            "INSERT INTO t",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `INSERT`",
+            Span::new(0, 6),
+        ),
+        (
+            "(SELECT * FROM t)",
+            "expected `SELECT`, `CREATE`, `DROP` or `ALTER`, found `(`",
+            Span::new(0, 1),
         ),
         (
             "SELECT FROM t",
@@ -2949,6 +3150,8 @@ fn table_and_column_reference_errors() {
         ("SELECT 1. FROM t", "expected `FROM`, found `.`", "."),
         ("SELECT .5 FROM t", "expected an expression, found `.`", "."),
         ("SELECT 1.5.2 FROM t", "expected `FROM`, found `.`", "."),
+        // A schema qualifier is for the schema statements alone.
+        ("SELECT * FROM s.t", "expected end of input, found `.`", "."),
     ]);
 }
 
@@ -3612,7 +3815,41 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(walk);
         thread.unwrap()
     };
-    let threads: Vec<_> = cases.into_iter().map(spawn).collect();
+    // The deepest conditions again inside schema statements, whose frames sit
+    // under the expression's: a column's `CHECK`, a table's `CHECK`, a
+    // `DEFAULT (...)`, an index's `WHERE`, and the `CHECK` and `DEFAULT (...)`
+    // of a column added by `ALTER TABLE`. Each wrapper gives the expression
+    // the levels a `WHERE` of a query gives it.
+    let deepest = [
+        parenthesised(62, &chain(MAX_HEIGHT - 1)),
+        nots(63),
+        calls(31, &chain(MAX_HEIGHT - 32)),
+        nested_exists(16, &parenthesised(14, &chain(MAX_HEIGHT - 17))),
+        nested_exists(16, &nots(15)),
+        wrapped("1 IN (SELECT a, ", " FROM s)", 16, &nots(15)),
+        wrapped("(SELECT a, ", " FROM s)", 16, &calls(7, "1")),
+        // A scalar subquery holding subqueries in FROM, sixteen in all.
+        format!(
+            "({})",
+            nested_in_from(
+                15,
+                &format!("SELECT {} FROM t", wrapped("CAST(", " AS TEXT)", 30, "1.5"))
+            )
+        ),
+        quoted_chain(MAX_HEIGHT - 1),
+    ];
+    let wrappers: [fn(&str) -> String; 6] = [
+        in_check,
+        in_table_check,
+        in_default,
+        in_index,
+        in_added_check,
+        in_added_default,
+    ];
+    let schema_cases = deepest
+        .iter()
+        .flat_map(|condition| wrappers.map(|wrap| wrap(condition)));
+    let threads: Vec<_> = cases.into_iter().chain(schema_cases).map(spawn).collect();
     for thread in threads {
         thread.join().unwrap();
     }
@@ -3624,4 +3861,1774 @@ fn error_display_includes_the_position() {
         error("SELECT a FROM t u garbage").to_string(),
         "expected end of input, found `garbage` at byte 18"
     );
+}
+
+// Schema statements.
+
+/// The words the schema statements reserve.
+const SCHEMA_WORDS: [&str; 17] = [
+    "create",
+    "table",
+    "index",
+    "drop",
+    "alter",
+    "add",
+    "primary",
+    "unique",
+    "check",
+    "foreign",
+    "references",
+    "constraint",
+    "default",
+    "to",
+    "set",
+    "delete",
+    "update",
+];
+
+/// The words the schema statements give a meaning in one position only,
+/// which stay names everywhere else.
+const CONTEXTUAL_WORDS: [&str; 8] = [
+    "key", "if", "column", "rename", "no", "action", "cascade", "restrict",
+];
+
+#[test]
+fn drop_statements() {
+    assert_statements(&[
+        ("DROP TABLE t", "DropTable t"),
+        ("DROP TABLE IF EXISTS t", "DropTable IfExists t"),
+        ("drop table if exists s.t;", "DropTable IfExists s.t"),
+        ("DrOp TaBlE iF eXiStS t", "DropTable IfExists t"),
+        (
+            "DROP TABLE \"my schema\".\"my table\"",
+            "DropTable \"my schema\".\"my table\"",
+        ),
+        ("DROP TABLE \"if\"", "DropTable \"if\""),
+        ("DROP TABLE IF EXISTS if", "DropTable IfExists if"),
+        ("DROP TABLE key", "DropTable key"),
+        (
+            "DROP TABLE \"table\".\"index\"",
+            "DropTable \"table\".\"index\"",
+        ),
+        ("DROP INDEX i", "DropIndex i"),
+        ("DROP INDEX IF EXISTS s.i;", "DropIndex IfExists s.i"),
+        ("DROP INDEX \"if\"", "DropIndex \"if\""),
+        ("DROP INDEX column", "DropIndex column"),
+    ]);
+
+    // The spans of the two names, read from the tree.
+    let sql = "DROP TABLE s . \"t\"";
+    let Statement::DropTable(drop) = statement(sql) else {
+        panic!("expected DROP TABLE");
+    };
+    let schema = drop.name.schema.expect("the name has a schema");
+    assert_eq!(&sql[schema.span.start..schema.span.end], "s");
+    assert_eq!(
+        &sql[drop.name.name.span.start..drop.name.name.span.end],
+        "\"t\""
+    );
+    assert!(drop.name.name.quoted && !schema.quoted);
+}
+
+#[test]
+fn drop_errors() {
+    assert_errors(&[
+        (
+            "DROP",
+            "expected `TABLE` or `INDEX`, found end of input",
+            "",
+        ),
+        ("DROP t", "expected `TABLE` or `INDEX`, found `t`", "t"),
+        (
+            "DROP VIEW v",
+            "expected `TABLE` or `INDEX`, found `VIEW`",
+            "VIEW",
+        ),
+        (
+            "DROP TABLE",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "DROP INDEX",
+            "expected an index name, found end of input",
+            "",
+        ),
+        (
+            "DROP TABLE 't'",
+            "expected a table name, found `'t'`",
+            "'t'",
+        ),
+        (
+            "DROP TABLE table",
+            "expected a table name, found `table`",
+            "table",
+        ),
+        // `IF` is always the word where it can stand, so a bare `if` there
+        // is not a name.
+        ("DROP TABLE if", "expected `EXISTS`, found end of input", ""),
+        ("DROP INDEX if", "expected `EXISTS`, found end of input", ""),
+        ("DROP TABLE IF t", "expected `EXISTS`, found `t`", "t"),
+        (
+            "DROP TABLE IF NOT EXISTS t",
+            "expected `EXISTS`, found `NOT`",
+            "NOT",
+        ),
+        // Quoted, it is a name.
+        (
+            "DROP TABLE \"if\" EXISTS t",
+            "expected end of input, found `EXISTS`",
+            "EXISTS",
+        ),
+        (
+            "DROP TABLE IF EXISTS",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "DROP TABLE s.",
+            "expected a table name, found end of input",
+            "",
+        ),
+        ("DROP TABLE a.b.c", "expected end of input, found `.`", "."),
+        ("DROP TABLE t, u", "expected end of input, found `,`", ","),
+        (
+            "DROP TABLE t; DROP TABLE u",
+            "expected end of input, found `DROP`",
+            "DROP",
+        ),
+        (
+            "DROP TABLE t CASCADE",
+            "expected end of input, found `CASCADE`",
+            "CASCADE",
+        ),
+    ]);
+}
+
+/// Each reserved word is refused bare in every position a name can stand in
+/// a query, and is a name quoted.
+#[test]
+fn schema_words_are_reserved() {
+    for lower in SCHEMA_WORDS {
+        for word in [lower.to_string(), lower.to_uppercase()] {
+            let word = word.as_str();
+            let expression = format!("expected an expression, found `{word}`");
+            let cases = [
+                (format!("SELECT {word} FROM t"), expression.clone()),
+                (format!("SELECT {word}(1) FROM t"), expression.clone()),
+                (format!("SELECT * FROM t WHERE {word} = 1"), expression),
+                (
+                    format!("SELECT t.{word} FROM t"),
+                    format!("expected a column name, found `{word}`"),
+                ),
+                (
+                    format!("SELECT a AS {word} FROM t"),
+                    format!("expected a column alias, found `{word}`"),
+                ),
+                (
+                    format!("SELECT a {word} FROM t"),
+                    format!("expected `FROM`, found `{word}`"),
+                ),
+                (
+                    format!("SELECT * FROM {word}"),
+                    format!("expected a table name, found `{word}`"),
+                ),
+                (
+                    format!("SELECT * FROM t AS {word}"),
+                    format!("expected a table alias, found `{word}`"),
+                ),
+                (
+                    format!("SELECT * FROM t {word}"),
+                    format!("expected end of input, found `{word}`"),
+                ),
+            ];
+            for (sql, message) in &cases {
+                assert_errors(&[(sql, message, word)]);
+            }
+        }
+
+        let sql = format!(
+            "SELECT \"{lower}\".\"{lower}\" AS \"{lower}\", \"{lower}\"(1) \"{lower}\" \
+             FROM \"{lower}\" \"{lower}\""
+        );
+        let select = select(&sql);
+        let quoted = format!("\"{lower}\"");
+        assert_eq!(
+            render_projection(&select),
+            [
+                format!("{quoted}.{quoted} AS {quoted}"),
+                format!("{quoted}(1) AS {quoted}")
+            ]
+        );
+        assert_eq!(
+            render_from_item(only_item(&select)),
+            format!("{quoted} AS {quoted}")
+        );
+    }
+}
+
+/// The contextual words are names, bare, everywhere in a query.
+#[test]
+fn contextual_words_are_names_in_queries() {
+    for word in CONTEXTUAL_WORDS {
+        let sql = format!(
+            "SELECT {word}, {word}.{word} AS {word}, {word}({word}) {word} \
+             FROM {word} {word} JOIN {word} AS {word} ON {word} = 1 \
+             WHERE {word} IS NULL ORDER BY {word} LIMIT {word}"
+        );
+        let query = query(&sql);
+        assert_eq!(
+            render_projection(&query.select),
+            [
+                word.to_string(),
+                format!("{word}.{word} AS {word}"),
+                format!("{word}({word}) AS {word}"),
+            ]
+        );
+        assert_eq!(
+            render_from_item(only_item(&query.select)),
+            format!("{word} AS {word} Inner {word} AS {word} ON (Eq {word} 1)")
+        );
+        let selection = query.select.selection.as_ref().unwrap();
+        assert_eq!(render(selection), format!("(IsNull {word})"));
+    }
+}
+
+#[test]
+fn create_table() {
+    assert_statements(&[
+        ("CREATE TABLE t (a INTEGER)", "CreateTable t (a Integer)"),
+        (
+            "create table if not exists s.t (a integer, b real, c text, d blob, e boolean);",
+            "CreateTable IfNotExists s.t (a Integer, b Real, c Text, d Blob, e Boolean)",
+        ),
+        (
+            "CREATE TABLE \"my schema\".\"my table\" (\"my col\" TEXT, \"PRIMARY\" INTEGER)",
+            "CreateTable \"my schema\".\"my table\" (\"my col\" Text, \"PRIMARY\" Integer)",
+        ),
+        (
+            "CREATE TABLE \"if\" (a INTEGER)",
+            "CreateTable \"if\" (a Integer)",
+        ),
+        // After `IF NOT EXISTS` a name is looked for, and a bare `if` is one.
+        (
+            "CREATE TABLE IF NOT EXISTS if (a INTEGER)",
+            "CreateTable IfNotExists if (a Integer)",
+        ),
+        // Each column constraint alone, then named.
+        (
+            "CREATE TABLE t (a INTEGER NOT NULL)",
+            "CreateTable t (a Integer NotNull)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY KEY)",
+            "CreateTable t (a Integer PrimaryKey)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER UNIQUE)",
+            "CreateTable t (a Integer Unique)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CHECK (a > 0))",
+            "CreateTable t (a Integer Check((Gt a 0)))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER DEFAULT 0)",
+            "CreateTable t (a Integer Default(0))",
+        ),
+        (
+            "CREATE TABLE t (a TEXT COLLATE nocase)",
+            "CreateTable t (a Text Collate(nocase))",
+        ),
+        (
+            "CREATE TABLE t (a TEXT COLLATE \"my collation\")",
+            "CreateTable t (a Text Collate(\"my collation\"))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r)",
+            "CreateTable t (a Integer References(r))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r (b))",
+            "CreateTable t (a Integer References(r(b)))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c NOT NULL)",
+            "CreateTable t (a Integer c:NotNull)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c PRIMARY KEY)",
+            "CreateTable t (a Integer c:PrimaryKey)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c UNIQUE)",
+            "CreateTable t (a Integer c:Unique)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c CHECK (a))",
+            "CreateTable t (a Integer c:Check(a))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c DEFAULT 0)",
+            "CreateTable t (a Integer c:Default(0))",
+        ),
+        (
+            "CREATE TABLE t (a TEXT CONSTRAINT c COLLATE nocase)",
+            "CreateTable t (a Text c:Collate(nocase))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT \"my fk\" REFERENCES r)",
+            "CreateTable t (a Integer \"my fk\":References(r))",
+        ),
+        // All of them, in two orders.
+        (
+            "CREATE TABLE t (a INTEGER NOT NULL PRIMARY KEY UNIQUE CHECK (a > 0) DEFAULT 1 \
+             COLLATE binary REFERENCES r (b))",
+            "CreateTable t (a Integer NotNull PrimaryKey Unique Check((Gt a 0)) Default(1) \
+             Collate(binary) References(r(b)))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r (b) COLLATE binary DEFAULT 1 \
+             CHECK (a > 0) UNIQUE PRIMARY KEY NOT NULL)",
+            "CreateTable t (a Integer References(r(b)) Collate(binary) Default(1) \
+             Check((Gt a 0)) Unique PrimaryKey NotNull)",
+        ),
+        // Nothing is checked across the statement.
+        (
+            "CREATE TABLE t (a INTEGER NOT NULL NOT NULL PRIMARY KEY, a TEXT PRIMARY KEY, \
+             PRIMARY KEY (z), PRIMARY KEY (z))",
+            "CreateTable t (a Integer NotNull NotNull PrimaryKey, a Text PrimaryKey \
+             | PrimaryKey(z), PrimaryKey(z))",
+        ),
+        // Each table constraint, with one column and several.
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a))",
+            "CreateTable t (a Integer | PrimaryKey(a))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a ASC, b COLLATE nocase DESC))",
+            "CreateTable t (a Integer, b Text | PrimaryKey(a, b Collate nocase Desc))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, UNIQUE (a))",
+            "CreateTable t (a Integer | Unique(a))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, UNIQUE (a DESC, b COLLATE \"c\", c ASC))",
+            "CreateTable t (a Integer | Unique(a Desc, b Collate \"c\", c))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, CHECK (a > 0 AND a < 10))",
+            "CreateTable t (a Integer | Check((And (Gt a 0) (Lt a 10))))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES r)",
+            "CreateTable t (a Integer | ForeignKey(a) References(r))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES r (x, y))",
+            "CreateTable t (a Integer, b Integer | ForeignKey(a, b) References(r(x, y)))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, CONSTRAINT pk PRIMARY KEY (a), CONSTRAINT u UNIQUE (a), \
+             CONSTRAINT c CHECK (a), CONSTRAINT \"f k\" FOREIGN KEY (a) REFERENCES r)",
+            "CreateTable t (a Integer | pk:PrimaryKey(a), u:Unique(a), c:Check(a), \
+             \"f k\":ForeignKey(a) References(r))",
+        ),
+        // A `CHECK` holds any expression; what it may hold is not the
+        // parser's to say. A subquery takes parentheses of its own.
+        (
+            "CREATE TABLE t (a INTEGER CHECK (a IN (SELECT b FROM s) AND ? AND s.c), \
+             CHECK ((SELECT 1 FROM s)))",
+            "CreateTable t (a Integer Check((And (In a [s]) ? s.c)) | Check((Subquery [s])))",
+        ),
+    ]);
+}
+
+#[test]
+fn create_table_errors() {
+    let types = "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`";
+    let after_column = "expected a column constraint, `,` or `)`";
+    assert_errors(&[
+        (
+            "CREATE",
+            "expected `TABLE`, `UNIQUE` or `INDEX`, found end of input",
+            "",
+        ),
+        (
+            "CREATE TEMP TABLE t (a INTEGER)",
+            "expected `TABLE`, `UNIQUE` or `INDEX`, found `TEMP`",
+            "TEMP",
+        ),
+        (
+            "CREATE VIEW v AS SELECT * FROM t",
+            "expected `TABLE`, `UNIQUE` or `INDEX`, found `VIEW`",
+            "VIEW",
+        ),
+        ("CREATE TABLE t", "expected `(`, found end of input", ""),
+        (
+            "CREATE TABLE t AS SELECT * FROM s",
+            "expected `(`, found `AS`",
+            "AS",
+        ),
+        (
+            "CREATE TABLE s.t.u (a INTEGER)",
+            "expected `(`, found `.`",
+            ".",
+        ),
+        // `IF` is always the word after `CREATE TABLE`.
+        (
+            "CREATE TABLE if (a INTEGER)",
+            "expected `NOT`, found `(`",
+            "(",
+        ),
+        (
+            "CREATE TABLE IF EXISTS t (a INTEGER)",
+            "expected `NOT`, found `EXISTS`",
+            "EXISTS",
+        ),
+        (
+            "CREATE TABLE IF NOT t (a INTEGER)",
+            "expected `EXISTS`, found `t`",
+            "t",
+        ),
+        // Lists: at least one element, no trailing comma, columns first.
+        (
+            "CREATE TABLE t ()",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER,)",
+            "expected a column or a table constraint, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (PRIMARY KEY (a))",
+            "expected a column name, found `PRIMARY`",
+            "PRIMARY",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a), b INTEGER)",
+            "expected a table constraint, found `b`",
+            "b",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, CHECK (a), \"b\" INTEGER)",
+            "expected a table constraint, found `\"b\"`",
+            "\"b\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a),)",
+            "expected a table constraint, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a) UNIQUE (a))",
+            "expected `,` or `)`, found `UNIQUE`",
+            "UNIQUE",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, table INTEGER)",
+            "expected a column or a table constraint, found `table`",
+            "table",
+        ),
+        (
+            "CREATE TABLE t (default INTEGER)",
+            "expected a column name, found `default`",
+            "default",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER",
+            &format!("{after_column}, found end of input"),
+            "",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, CHECK (a)",
+            "expected `,` or `)`, found end of input",
+            "",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER) WITHOUT ROWID",
+            "expected end of input, found `WITHOUT`",
+            "WITHOUT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER) STRICT",
+            "expected end of input, found `STRICT`",
+            "STRICT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER); CREATE TABLE u (a INTEGER)",
+            "expected end of input, found `CREATE`",
+            "CREATE",
+        ),
+        // A type is one of the five, and is required.
+        ("CREATE TABLE t (a)", &format!("{types}, found `)`"), ")"),
+        (
+            "CREATE TABLE t (a, b INTEGER)",
+            &format!("{types}, found `,`"),
+            ",",
+        ),
+        (
+            "CREATE TABLE t (a NOT NULL)",
+            &format!("{types}, found `NOT`"),
+            "NOT",
+        ),
+        (
+            "CREATE TABLE t (a INT)",
+            &format!("{types}, found `INT`"),
+            "INT",
+        ),
+        (
+            "CREATE TABLE t (a VARCHAR(10))",
+            &format!("{types}, found `VARCHAR`"),
+            "VARCHAR",
+        ),
+        (
+            "CREATE TABLE t (a \"INTEGER\")",
+            &format!("{types}, found `\"INTEGER\"`"),
+            "\"INTEGER\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER(10))",
+            &format!("{after_column}, found `(`"),
+            "(",
+        ),
+        (
+            "CREATE TABLE t (a UNSIGNED INTEGER)",
+            &format!("{types}, found `UNSIGNED`"),
+            "UNSIGNED",
+        ),
+        // SQLite takes `INTEGER KEY` as a type of two words.
+        (
+            "CREATE TABLE t (a INTEGER KEY)",
+            &format!("{after_column}, found `KEY`"),
+            "KEY",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER DEFERRABLE)",
+            &format!("{after_column}, found `DEFERRABLE`"),
+            "DEFERRABLE",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER NOT DEFERRABLE)",
+            "expected `NULL`, found `DEFERRABLE`",
+            "DEFERRABLE",
+        ),
+        // Column constraints.
+        (
+            "CREATE TABLE t (a INTEGER NOT)",
+            "expected `NULL`, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER NULL)",
+            &format!("{after_column}, found `NULL`"),
+            "NULL",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER NOTNULL)",
+            &format!("{after_column}, found `NOTNULL`"),
+            "NOTNULL",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY)",
+            "expected `KEY`, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY \"key\")",
+            "expected `KEY`, found `\"key\"`",
+            "\"key\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY KEY ASC)",
+            &format!("{after_column}, found `ASC`"),
+            "ASC",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY KEY DESC)",
+            &format!("{after_column}, found `DESC`"),
+            "DESC",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY KEY AUTOINCREMENT)",
+            &format!("{after_column}, found `AUTOINCREMENT`"),
+            "AUTOINCREMENT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY KEY (a))",
+            &format!("{after_column}, found `(`"),
+            "(",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER GENERATED ALWAYS AS (1))",
+            &format!("{after_column}, found `GENERATED`"),
+            "GENERATED",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER AS (1))",
+            &format!("{after_column}, found `AS`"),
+            "AS",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT)",
+            "expected a constraint name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c)",
+            "expected a column constraint, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT c, b INTEGER)",
+            "expected a column constraint, found `,`",
+            ",",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CONSTRAINT 'c' NOT NULL)",
+            "expected a constraint name, found `'c'`",
+            "'c'",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CHECK a > 0)",
+            "expected `(`, found `a`",
+            "a",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CHECK (a > 0)",
+            &format!("{after_column}, found end of input"),
+            "",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CHECK (SELECT 1 FROM s))",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER CHECK ()",
+            "expected an expression, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER COLLATE 'nocase')",
+            "expected a collation name, found `'nocase'`",
+            "'nocase'",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER COLLATE)",
+            "expected a collation name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES)",
+            "expected a table name, found `)`",
+            ")",
+        ),
+        // Table constraints.
+        (
+            "CREATE TABLE t (a INTEGER, CONSTRAINT c)",
+            "expected a table constraint, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, CONSTRAINT c NOT NULL)",
+            "expected a table constraint, found `NOT`",
+            "NOT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY (a))",
+            "expected `KEY`, found `(`",
+            "(",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY a)",
+            "expected `(`, found `a`",
+            "a",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY ()",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a,)",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a + 1))",
+            "expected `,` or `)`, found `+`",
+            "+",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, UNIQUE a)",
+            "expected `(`, found `a`",
+            "a",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, UNIQUE (a COLLATE)",
+            "expected a collation name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, UNIQUE (a DESC ASC))",
+            "expected `,` or `)`, found `ASC`",
+            "ASC",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, UNIQUE ('a'))",
+            "expected a column name, found `'a'`",
+            "'a'",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY ((a)))",
+            "expected a column name, found `(`",
+            "(",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a AUTOINCREMENT))",
+            "expected `,` or `)`, found `AUTOINCREMENT`",
+            "AUTOINCREMENT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, b TEXT, PRIMARY KEY (a, b NULLS LAST))",
+            "expected `,` or `)`, found `NULLS`",
+            "NULLS",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, CHECK a)",
+            "expected `(`, found `a`",
+            "a",
+        ),
+    ]);
+
+    // No conflict clause. (`ON` is in `CONFLICT` too, so the span is given.)
+    for (sql, message) in [
+        (
+            "CREATE TABLE t (a INTEGER UNIQUE ON CONFLICT REPLACE)",
+            format!("{after_column}, found `ON`"),
+        ),
+        (
+            "CREATE TABLE t (a INTEGER NOT NULL ON CONFLICT ABORT)",
+            format!("{after_column}, found `ON`"),
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, PRIMARY KEY (a) ON CONFLICT FAIL)",
+            "expected `,` or `)`, found `ON`".to_string(),
+        ),
+    ] {
+        let on = sql.find(" ON ").unwrap() + 1;
+        assert_errors_at(&[(sql, &message, Span::new(on, on + 2))]);
+    }
+}
+
+/// Each value a `DEFAULT` takes, as the tree holds it.
+#[test]
+fn defaults() {
+    for (value, expected) in [
+        ("NULL", "NULL"),
+        ("TRUE", "TRUE"),
+        ("false", "FALSE"),
+        ("5", "5"),
+        ("1.5", "1.5"),
+        ("1e3", "1000.0"),
+        ("'a'", "'a'"),
+        ("''", "''"),
+        ("x'01ff'", "x'01ff'"),
+        ("x''", "x''"),
+        ("-5", "(Negate 5)"),
+        ("- 5", "(Negate 5)"),
+        ("-1.5", "(Negate 1.5)"),
+        ("-1e-3", "(Negate 0.001)"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("9223372036854775807", "9223372036854775807"),
+        ("(1 + 1)", "(Add 1 1)"),
+        ("(abs(-1))", "abs((Negate 1))"),
+        ("(b)", "b"),
+        ("(?)", "?"),
+        ("('a' COLLATE nocase)", "(Collate 'a' nocase)"),
+        ("((SELECT 1 FROM s))", "(Subquery [s])"),
+        ("(-(5))", "(Negate 5)"),
+    ] {
+        let sql = format!("CREATE TABLE t (a INTEGER DEFAULT {value})");
+        assert_eq!(
+            render_statement(&statement(&sql)),
+            format!("CreateTable t (a Integer Default({expected}))"),
+            "for `{sql}`"
+        );
+    }
+
+    // What follows a default is the column's, not the default's.
+    assert_statements(&[
+        (
+            "CREATE TABLE t (a TEXT DEFAULT 'a' COLLATE nocase NOT NULL)",
+            "CreateTable t (a Text Default('a') Collate(nocase) NotNull)",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER DEFAULT -5 NOT NULL, b INTEGER DEFAULT 1)",
+            "CreateTable t (a Integer Default((Negate 5)) NotNull, b Integer Default(1))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER DEFAULT -9223372036854775808 COLLATE c)",
+            "CreateTable t (a Integer Default(-9223372036854775808) Collate(c))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER DEFAULT NULL CHECK (a > 0) DEFAULT TRUE)",
+            "CreateTable t (a Integer Default(NULL) Check((Gt a 0)) Default(TRUE))",
+        ),
+    ]);
+}
+
+#[test]
+fn default_errors() {
+    let not_a_default = "expected a literal, a signed number or `(`";
+    let after_column = "expected a column constraint, `,` or `)`";
+    for (value, message, found) in [
+        ("1 + 1", format!("{after_column}, found `+`"), "+"),
+        ("1 IS NULL", format!("{after_column}, found `IS`"), "IS"),
+        ("abs(1)", format!("{not_a_default}, found `abs`"), "abs"),
+        ("b", format!("{not_a_default}, found `b`"), "b"),
+        ("\"b\"", format!("{not_a_default}, found `\"b\"`"), "\"b\""),
+        ("?", format!("{not_a_default}, found `?`"), "?"),
+        ("+5", format!("{not_a_default}, found `+`"), "+"),
+        (
+            "CURRENT_TIMESTAMP",
+            format!("{not_a_default}, found `CURRENT_TIMESTAMP`"),
+            "CURRENT_TIMESTAMP",
+        ),
+        ("NOT 1", format!("{not_a_default}, found `NOT`"), "NOT"),
+        (
+            "CAST(1 AS TEXT)",
+            format!("{not_a_default}, found `CAST`"),
+            "CAST",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM s)",
+            format!("{not_a_default}, found `EXISTS`"),
+            "EXISTS",
+        ),
+        ("", format!("{not_a_default}, found `)`"), ")"),
+        ("-b", "expected a number, found `b`".to_string(), "b"),
+        ("-'a'", "expected a number, found `'a'`".to_string(), "'a'"),
+        (
+            "-x'01'",
+            "expected a number, found `x'01'`".to_string(),
+            "x'01'",
+        ),
+        (
+            "-TRUE",
+            "expected a number, found `TRUE`".to_string(),
+            "TRUE",
+        ),
+        (
+            "-NULL",
+            "expected a number, found `NULL`".to_string(),
+            "NULL",
+        ),
+        ("-(5)", "expected a number, found `(`".to_string(), "("),
+        ("- -5", "expected a number, found `-`".to_string(), "-"),
+        ("-", "expected a number, found `)`".to_string(), ")"),
+        (
+            "9223372036854775808",
+            "integer literal `9223372036854775808` is out of range".to_string(),
+            "9223372036854775808",
+        ),
+        (
+            "(SELECT 1 FROM s)",
+            "expected an expression, found `SELECT`".to_string(),
+            "SELECT",
+        ),
+        (
+            "1 COLLATE",
+            "expected a collation name, found `)`".to_string(),
+            ")",
+        ),
+        ("'a' NOT 5", "expected `NULL`, found `5`".to_string(), "5"),
+    ] {
+        let sql = format!("CREATE TABLE t (a INTEGER DEFAULT {value})");
+        assert_errors(&[(&sql, &message, found)]);
+    }
+    assert_errors(&[
+        (
+            "CREATE TABLE t (a INTEGER DEFAULT (1 + 1",
+            "expected `)`, found end of input",
+            "",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER DEFAULT ()",
+            "expected an expression, found `)`",
+            ")",
+        ),
+    ]);
+}
+
+#[test]
+fn foreign_keys() {
+    let actions = [
+        ("SET NULL", "SetNull"),
+        ("SET DEFAULT", "SetDefault"),
+        ("CASCADE", "Cascade"),
+        ("RESTRICT", "Restrict"),
+        ("NO ACTION", "NoAction"),
+        ("set null", "SetNull"),
+        ("no action", "NoAction"),
+        ("Cascade", "Cascade"),
+    ];
+    for (written, action) in actions {
+        for (sql, expected) in [
+            (
+                format!("CREATE TABLE t (a INTEGER REFERENCES r ON DELETE {written})"),
+                format!("CreateTable t (a Integer References(r OnDelete {action}))"),
+            ),
+            (
+                format!("CREATE TABLE t (a INTEGER REFERENCES r (b) ON UPDATE {written})"),
+                format!("CreateTable t (a Integer References(r(b) OnUpdate {action}))"),
+            ),
+            (
+                format!(
+                    "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES r \
+                     ON DELETE {written} ON UPDATE RESTRICT)"
+                ),
+                format!(
+                    "CreateTable t (a Integer | ForeignKey(a) \
+                     References(r OnDelete {action} OnUpdate Restrict))"
+                ),
+            ),
+            (
+                format!(
+                    "CREATE TABLE t (a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES r (c, d) \
+                     ON UPDATE {written} ON DELETE CASCADE)"
+                ),
+                format!(
+                    "CreateTable t (a Integer, b Integer | ForeignKey(a, b) \
+                     References(r(c, d) OnDelete Cascade OnUpdate {action}))"
+                ),
+            ),
+        ] {
+            assert_eq!(render_statement(&statement(&sql)), expected, "for `{sql}`");
+        }
+    }
+    // Both in a column, and the column's constraints going on after them.
+    assert_statements(&[(
+        "CREATE TABLE t (a INTEGER REFERENCES r ON UPDATE SET NULL ON DELETE NO ACTION NOT NULL)",
+        "CreateTable t (a Integer References(r OnDelete NoAction OnUpdate SetNull) NotNull)",
+    )]);
+}
+
+#[test]
+fn foreign_key_errors() {
+    let action = "expected `SET NULL`, `SET DEFAULT`, `CASCADE`, `RESTRICT` or `NO ACTION`";
+    let after_column = "expected a column constraint, `,` or `)`";
+    assert_errors(&[
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE CASCADE ON DELETE CASCADE)",
+            "`ON DELETE` is given twice",
+            "ON DELETE",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES r \
+             ON UPDATE CASCADE ON DELETE CASCADE ON UPDATE RESTRICT)",
+            "`ON UPDATE` is given twice",
+            "ON UPDATE",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON INSERT CASCADE)",
+            "expected `DELETE` or `UPDATE`, found `INSERT`",
+            "INSERT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON CONFLICT ABORT)",
+            "expected `DELETE` or `UPDATE`, found `CONFLICT`",
+            "CONFLICT",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE)",
+            &format!("{action}, found `)`"),
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE SET)",
+            "expected `NULL` or `DEFAULT`, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE NO)",
+            "expected `ACTION`, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE \"cascade\")",
+            &format!("{action}, found `\"cascade\"`"),
+            "\"cascade\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE NO \"action\")",
+            "expected `ACTION`, found `\"action\"`",
+            "\"action\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE IGNORE)",
+            &format!("{action}, found `IGNORE`"),
+            "IGNORE",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r MATCH FULL)",
+            &format!("{after_column}, found `MATCH`"),
+            "MATCH",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r DEFERRABLE INITIALLY DEFERRED)",
+            &format!("{after_column}, found `DEFERRABLE`"),
+            "DEFERRABLE",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r NOT DEFERRABLE)",
+            "expected `NULL`, found `DEFERRABLE`",
+            "DEFERRABLE",
+        ),
+        // The referenced table takes no qualifier.
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES s.r)",
+            &format!("{after_column}, found `.`"),
+            ".",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES s.r)",
+            "expected `,` or `)`, found `.`",
+            ".",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ()",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r (b,)",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r (b DESC))",
+            "expected `,` or `)`, found `DESC`",
+            "DESC",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN (a) REFERENCES r)",
+            "expected `KEY`, found `(`",
+            "(",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN \"key\" (a) REFERENCES r)",
+            "expected `KEY`, found `\"key\"`",
+            "\"key\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY a REFERENCES r)",
+            "expected `(`, found `a`",
+            "a",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY ()",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a) r)",
+            "expected `REFERENCES`, found `r`",
+            "r",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN KEY (a))",
+            "expected `REFERENCES`, found `)`",
+            ")",
+        ),
+    ]);
+}
+
+/// A constraint's span runs from its `CONSTRAINT`, or its first word, to its
+/// last token; the expression of a `CHECK` or a `DEFAULT (...)` is what is
+/// between the parentheses.
+#[test]
+fn constraint_spans() {
+    let sql = "CREATE TABLE t (a INTEGER NOT NULL CONSTRAINT c DEFAULT -5 CHECK (a > 0) \
+               REFERENCES r (b) ON DELETE NO ACTION COLLATE x PRIMARY KEY UNIQUE \
+               DEFAULT (1 + 1) DEFAULT -9223372036854775808, \
+               CONSTRAINT pk PRIMARY KEY (a DESC), CHECK ((a)), FOREIGN KEY (a) REFERENCES r, \
+               UNIQUE (a COLLATE c))";
+    let text = |span: Span| &sql[span.start..span.end];
+    let Statement::CreateTable(create) = statement(sql) else {
+        panic!("expected CREATE TABLE");
+    };
+    let column = &create.columns[0];
+    let spans: Vec<_> = column.constraints.iter().map(|c| text(c.span)).collect();
+    assert_eq!(
+        spans,
+        [
+            "NOT NULL",
+            "CONSTRAINT c DEFAULT -5",
+            "CHECK (a > 0)",
+            "REFERENCES r (b) ON DELETE NO ACTION",
+            "COLLATE x",
+            "PRIMARY KEY",
+            "UNIQUE",
+            "DEFAULT (1 + 1)",
+            "DEFAULT -9223372036854775808",
+        ]
+    );
+    let spans: Vec<_> = create.constraints.iter().map(|c| text(c.span)).collect();
+    assert_eq!(
+        spans,
+        [
+            "CONSTRAINT pk PRIMARY KEY (a DESC)",
+            "CHECK ((a))",
+            "FOREIGN KEY (a) REFERENCES r",
+            "UNIQUE (a COLLATE c)",
+        ]
+    );
+
+    // The expressions, and the names.
+    let expression = |kind: &ColumnConstraintKind| match kind {
+        ColumnConstraintKind::Check(expr) | ColumnConstraintKind::Default(expr) => text(expr.span),
+        _ => panic!("expected an expression, got {kind:?}"),
+    };
+    let constraints = &column.constraints;
+    assert_eq!(expression(&constraints[1].kind), "-5");
+    assert_eq!(expression(&constraints[2].kind), "a > 0");
+    assert_eq!(expression(&constraints[7].kind), "1 + 1");
+    assert_eq!(expression(&constraints[8].kind), "-9223372036854775808");
+    assert_eq!(text(constraints[1].name.as_ref().unwrap().span), "c");
+    assert_eq!(
+        text(create.constraints[0].name.as_ref().unwrap().span),
+        "pk"
+    );
+    let TableConstraintKind::Check(check) = &create.constraints[1].kind else {
+        panic!("expected a CHECK");
+    };
+    assert_eq!(text(check.span), "(a)");
+}
+
+/// The contextual words are names in `CREATE TABLE` everywhere but their own
+/// positions. `contextual_words_by_case_and_quoting` has them in their
+/// positions.
+#[test]
+fn contextual_words_in_create_table() {
+    for word in CONTEXTUAL_WORDS {
+        let table = if word == "if" { "\"if\"" } else { word };
+        let sql = format!(
+            "CREATE TABLE {table} ({word} INTEGER PRIMARY KEY REFERENCES {word} ({word}) \
+             ON DELETE CASCADE COLLATE {word}, \
+             CONSTRAINT {word} UNIQUE ({word} COLLATE {word}), \
+             FOREIGN KEY ({word}) REFERENCES {word} ({word}) ON UPDATE NO ACTION)"
+        );
+        assert_eq!(
+            render_statement(&statement(&sql)),
+            format!(
+                "CreateTable {table} ({word} Integer PrimaryKey References({word}({word}) \
+                 OnDelete Cascade) Collate({word}) | {word}:Unique({word} Collate {word}), \
+                 ForeignKey({word}) References({word}({word}) OnUpdate NoAction))"
+            ),
+            "for `{sql}`"
+        );
+        let sql = format!("CREATE TABLE IF NOT EXISTS {word}.{word} ({word} TEXT)");
+        assert_eq!(
+            render_statement(&statement(&sql)),
+            format!("CreateTable IfNotExists {word}.{word} ({word} Text)")
+        );
+    }
+}
+
+/// In its position a contextual word is the word in any ASCII case. Quoted it
+/// is a name: an error where only the word can stand, and a name where a name
+/// can stand too.
+#[test]
+fn contextual_words_by_case_and_quoting() {
+    assert_statements(&[
+        (
+            "CREATE TABLE t (a INTEGER PrImArY kEy, FoReIgN KeY (a) REFERENCES r \
+             ON DELETE nO AcTiOn ON UPDATE CaScAdE)",
+            "CreateTable t (a Integer PrimaryKey | ForeignKey(a) \
+             References(r OnDelete NoAction OnUpdate Cascade))",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE ReStRiCt)",
+            "CreateTable t (a Integer References(r OnDelete Restrict))",
+        ),
+        (
+            "CREATE TABLE iF nOt ExIsTs t (a INTEGER)",
+            "CreateTable IfNotExists t (a Integer)",
+        ),
+        ("DROP INDEX If ExIsTs i", "DropIndex IfExists i"),
+        ("ALTER TABLE t ReNaMe To u", "AlterTable t RenameTable u"),
+        (
+            "ALTER TABLE t rEnAmE CoLuMn a TO b",
+            "AlterTable t RenameColumn a b",
+        ),
+        (
+            "ALTER TABLE t ADD cOlUmN a INTEGER",
+            "AlterTable t AddColumn (a Integer)",
+        ),
+        ("ALTER TABLE t DROP COLUMN a", "AlterTable t DropColumn a"),
+        // Quoted where a name can stand, it is a name.
+        (
+            "CREATE TABLE \"IF\" (a INTEGER)",
+            "CreateTable \"IF\" (a Integer)",
+        ),
+        ("DROP INDEX \"if\"", "DropIndex \"if\""),
+        (
+            "ALTER TABLE t RENAME \"COLUMN\" TO b",
+            "AlterTable t RenameColumn \"COLUMN\" b",
+        ),
+        (
+            "ALTER TABLE t ADD \"column\" INTEGER",
+            "AlterTable t AddColumn (\"column\" Integer)",
+        ),
+        (
+            "ALTER TABLE t DROP \"Column\"",
+            "AlterTable t DropColumn \"Column\"",
+        ),
+    ]);
+
+    // Quoted where only the word can stand, it is an error.
+    let action = "expected `SET NULL`, `SET DEFAULT`, `CASCADE`, `RESTRICT` or `NO ACTION`";
+    assert_errors(&[
+        (
+            "CREATE TABLE t (a INTEGER PRIMARY \"KEY\")",
+            "expected `KEY`, found `\"KEY\"`",
+            "\"KEY\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER, FOREIGN \"Key\" (a) REFERENCES r)",
+            "expected `KEY`, found `\"Key\"`",
+            "\"Key\"",
+        ),
+        (
+            "ALTER TABLE t \"RENAME\" TO u",
+            "expected `RENAME`, `ADD` or `DROP`, found `\"RENAME\"`",
+            "\"RENAME\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE \"NO\" ACTION)",
+            &format!("{action}, found `\"NO\"`"),
+            "\"NO\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON DELETE no \"ACTION\")",
+            "expected `ACTION`, found `\"ACTION\"`",
+            "\"ACTION\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON UPDATE \"CASCADE\")",
+            &format!("{action}, found `\"CASCADE\"`"),
+            "\"CASCADE\"",
+        ),
+        (
+            "CREATE TABLE t (a INTEGER REFERENCES r ON UPDATE \"restrict\")",
+            &format!("{action}, found `\"restrict\"`"),
+            "\"restrict\"",
+        ),
+        (
+            "CREATE TABLE \"IF\" NOT EXISTS t (a INTEGER)",
+            "expected `(`, found `NOT`",
+            "NOT",
+        ),
+        (
+            "DROP TABLE \"IF\" EXISTS t",
+            "expected end of input, found `EXISTS`",
+            "EXISTS",
+        ),
+    ]);
+}
+
+fn in_check(condition: &str) -> String {
+    format!("CREATE TABLE t (a INTEGER CHECK ({condition}))")
+}
+
+fn in_table_check(condition: &str) -> String {
+    format!("CREATE TABLE t (a INTEGER, CHECK ({condition}))")
+}
+
+fn in_default(value: &str) -> String {
+    format!("CREATE TABLE t (a INTEGER DEFAULT ({value}))")
+}
+
+fn in_index(condition: &str) -> String {
+    format!("CREATE INDEX i ON t (a) WHERE {condition}")
+}
+
+fn in_added_check(condition: &str) -> String {
+    format!("ALTER TABLE t ADD COLUMN a INTEGER CHECK ({condition})")
+}
+
+fn in_added_default(value: &str) -> String {
+    format!("ALTER TABLE t ADD a INTEGER DEFAULT ({value})")
+}
+
+/// The limits hold in a `CHECK`, a `DEFAULT (...)` and an index's `WHERE`,
+/// and in the `CHECK` and `DEFAULT (...)` of a column added by `ALTER TABLE`,
+/// as they do in a query's `WHERE`: the expression takes the same levels in
+/// each.
+#[test]
+fn limits_in_schema_statements() {
+    let wrappers: [fn(&str) -> String; 6] = [
+        in_check,
+        in_table_check,
+        in_default,
+        in_index,
+        in_added_check,
+        in_added_default,
+    ];
+    for wrap in wrappers {
+        assert_limit(63, TOO_DEEP, |depth| wrap(&parenthesised(depth, "1")));
+        assert_limit(63, TOO_DEEP, |depth| {
+            wrap(&format!("{}1", "NOT ".repeat(depth)))
+        });
+        assert_limit(31, TOO_DEEP, |depth| wrap(&wrapped("f(", ")", depth, "1")));
+        assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
+            wrap(&chain(operators))
+        });
+        assert_limit(16, SUBQUERIES_TOO_DEEP, |levels| {
+            wrap(&nested_exists(levels, "1"))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            wrap(&format!(
+                "EXISTS (SELECT * FROM s WHERE {})",
+                chain(operators)
+            ))
+        });
+        // A scalar subquery and fifteen in FROM below it leave room for 30
+        // nested casts, a case of the stack test.
+        assert_limit(30, TOO_DEEP, |depth| {
+            let innermost = wrapped("CAST(", " AS TEXT)", depth, "1.5");
+            let nest = nested_in_from(15, &format!("SELECT {innermost} FROM t"));
+            wrap(&format!("({nest})"))
+        });
+    }
+}
+
+#[test]
+fn create_index() {
+    assert_statements(&[
+        ("CREATE INDEX i ON t (a)", "CreateIndex i On t (a)"),
+        (
+            "CREATE UNIQUE INDEX IF NOT EXISTS s.i ON t (a COLLATE nocase DESC, b ASC, c) \
+             WHERE a > 0 AND b IS NOT NULL;",
+            "CreateIndex Unique IfNotExists s.i On t (a Collate nocase Desc, b, c) \
+             Where (And (Gt a 0) (IsNotNull b))",
+        ),
+        (
+            "create unique index i on t (a)",
+            "CreateIndex Unique i On t (a)",
+        ),
+        (
+            "CREATE INDEX \"my schema\".\"my index\" ON \"my table\" (\"my col\" COLLATE \"c\")",
+            "CreateIndex \"my schema\".\"my index\" On \"my table\" (\"my col\" Collate \"c\")",
+        ),
+        (
+            "CREATE INDEX \"if\" ON t (a)",
+            "CreateIndex \"if\" On t (a)",
+        ),
+        (
+            "CREATE INDEX IF NOT EXISTS if ON t (a)",
+            "CreateIndex IfNotExists if On t (a)",
+        ),
+        // What a partial index's condition may hold is not the parser's to
+        // say.
+        (
+            "CREATE INDEX i ON t (a) WHERE a IN (SELECT b FROM s) OR ?",
+            "CreateIndex i On t (a) Where (Or (In a [s]) ?)",
+        ),
+    ]);
+    for word in CONTEXTUAL_WORDS {
+        let index = if word == "if" { "\"if\"" } else { word };
+        let sql = format!(
+            "CREATE INDEX {index} ON {word} ({word} COLLATE {word} DESC, {word}) WHERE {word}"
+        );
+        assert_eq!(
+            render_statement(&statement(&sql)),
+            format!(
+                "CreateIndex {index} On {word} ({word} Collate {word} Desc, {word}) Where {word}"
+            ),
+            "for `{sql}`"
+        );
+    }
+}
+
+#[test]
+fn create_index_errors() {
+    assert_errors(&[
+        (
+            "CREATE UNIQUE TABLE t (a INTEGER)",
+            "expected `INDEX`, found `TABLE`",
+            "TABLE",
+        ),
+        ("CREATE UNIQUE", "expected `INDEX`, found end of input", ""),
+        (
+            "CREATE INDEX",
+            "expected an index name, found end of input",
+            "",
+        ),
+        (
+            "CREATE INDEX ON t (a)",
+            "expected an index name, found `ON`",
+            "ON",
+        ),
+        // `IF` is always the word after `CREATE [UNIQUE] INDEX`.
+        (
+            "CREATE INDEX if ON t (a)",
+            "expected `NOT`, found `ON`",
+            "ON",
+        ),
+        (
+            "CREATE UNIQUE INDEX if ON t (a)",
+            "expected `NOT`, found `ON`",
+            "ON",
+        ),
+        ("CREATE INDEX i t (a)", "expected `ON`, found `t`", "t"),
+        (
+            "CREATE INDEX s.i.j ON t (a)",
+            "expected `ON`, found `.`",
+            ".",
+        ),
+        (
+            "CREATE INDEX i ON t",
+            "expected `(`, found end of input",
+            "",
+        ),
+        // The indexed table takes no qualifier.
+        ("CREATE INDEX i ON s.t (a)", "expected `(`, found `.`", "."),
+        (
+            "CREATE INDEX i ON t ()",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "CREATE INDEX i ON t (a,)",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        // An indexed column is a name, not an expression.
+        (
+            "CREATE INDEX i ON t (a + 1)",
+            "expected `,` or `)`, found `+`",
+            "+",
+        ),
+        (
+            "CREATE INDEX i ON t (lower(a))",
+            "expected `,` or `)`, found `(`",
+            "(",
+        ),
+        (
+            "CREATE INDEX i ON t ('a')",
+            "expected a column name, found `'a'`",
+            "'a'",
+        ),
+        (
+            "CREATE INDEX i ON t ((a))",
+            "expected a column name, found `(`",
+            "(",
+        ),
+        (
+            "CREATE INDEX i ON t (a NULLS FIRST)",
+            "expected `,` or `)`, found `NULLS`",
+            "NULLS",
+        ),
+        (
+            "CREATE INDEX i ON t (a DESC NULLS LAST)",
+            "expected `,` or `)`, found `NULLS`",
+            "NULLS",
+        ),
+        (
+            "CREATE INDEX i ON t (a COLLATE 'nocase')",
+            "expected a collation name, found `'nocase'`",
+            "'nocase'",
+        ),
+        (
+            "CREATE INDEX i ON t (a) WHERE",
+            "expected an expression, found end of input",
+            "",
+        ),
+        (
+            "CREATE INDEX i ON t (a) WHERE a b",
+            "expected end of input, found `b`",
+            "b",
+        ),
+        (
+            "CREATE INDEX i ON t (a) USING btree",
+            "expected end of input, found `USING`",
+            "USING",
+        ),
+        (
+            "CREATE INDEX i ON t (a) WHERE a; DROP INDEX i",
+            "expected end of input, found `DROP`",
+            "DROP",
+        ),
+    ]);
+}
+
+#[test]
+fn alter_table() {
+    assert_statements(&[
+        ("ALTER TABLE t RENAME TO u", "AlterTable t RenameTable u"),
+        (
+            "alter table s.t rename to \"u v\";",
+            "AlterTable s.t RenameTable \"u v\"",
+        ),
+        (
+            "ALTER TABLE t RENAME a TO b",
+            "AlterTable t RenameColumn a b",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "AlterTable t RenameColumn a b",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER",
+            "AlterTable t AddColumn (a Integer)",
+        ),
+        (
+            "ALTER TABLE t ADD COLUMN a TEXT NOT NULL DEFAULT 'x' COLLATE nocase \
+             REFERENCES r (b) ON DELETE SET NULL",
+            "AlterTable t AddColumn (a Text NotNull Default('x') Collate(nocase) \
+             References(r(b) OnDelete SetNull))",
+        ),
+        ("ALTER TABLE t DROP a", "AlterTable t DropColumn a"),
+        ("ALTER TABLE t DROP COLUMN a", "AlterTable t DropColumn a"),
+        (
+            "ALTER TABLE \"if\".\"t\" DROP COLUMN \"column\"",
+            "AlterTable \"if\".\"t\" DropColumn \"column\"",
+        ),
+        // Quoted, `column` is a name.
+        (
+            "ALTER TABLE t RENAME \"column\" TO a",
+            "AlterTable t RenameColumn \"column\" a",
+        ),
+        (
+            "ALTER TABLE t ADD \"column\" INTEGER",
+            "AlterTable t AddColumn (\"column\" Integer)",
+        ),
+        (
+            "ALTER TABLE t DROP \"column\"",
+            "AlterTable t DropColumn \"column\"",
+        ),
+    ]);
+    for word in CONTEXTUAL_WORDS {
+        for (sql, expected) in [
+            (
+                format!("ALTER TABLE {word}.{word} RENAME TO {word}"),
+                format!("AlterTable {word}.{word} RenameTable {word}"),
+            ),
+            (
+                format!("ALTER TABLE {word} RENAME COLUMN {word} TO {word}"),
+                format!("AlterTable {word} RenameColumn {word} {word}"),
+            ),
+            (
+                format!("ALTER TABLE {word} ADD COLUMN {word} BLOB COLLATE {word}"),
+                format!("AlterTable {word} AddColumn ({word} Blob Collate({word}))"),
+            ),
+            (
+                format!("ALTER TABLE {word} DROP COLUMN {word}"),
+                format!("AlterTable {word} DropColumn {word}"),
+            ),
+        ] {
+            assert_eq!(render_statement(&statement(&sql)), expected, "for `{sql}`");
+        }
+        if word != "column" {
+            for (sql, expected) in [
+                (
+                    format!("ALTER TABLE t RENAME {word} TO {word}"),
+                    format!("AlterTable t RenameColumn {word} {word}"),
+                ),
+                (
+                    format!("ALTER TABLE t ADD {word} REAL"),
+                    format!("AlterTable t AddColumn ({word} Real)"),
+                ),
+                (
+                    format!("ALTER TABLE t DROP {word}"),
+                    format!("AlterTable t DropColumn {word}"),
+                ),
+            ] {
+                assert_eq!(render_statement(&statement(&sql)), expected, "for `{sql}`");
+            }
+        }
+    }
+
+    // A constraint that ends the input ends with its last token.
+    let sql = "ALTER TABLE t ADD a INTEGER NOT NULL";
+    let Statement::AlterTable(alter) = statement(sql) else {
+        panic!("expected ALTER TABLE");
+    };
+    let AlterAction::AddColumn(column) = alter.action else {
+        panic!("expected ADD");
+    };
+    let span = column.constraints[0].span;
+    assert_eq!(&sql[span.start..span.end], "NOT NULL");
+}
+
+#[test]
+fn alter_table_errors() {
+    let types = "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`";
+    let action = "expected `RENAME`, `ADD` or `DROP`";
+    assert_errors(&[
+        ("ALTER", "expected `TABLE`, found end of input", ""),
+        (
+            "ALTER INDEX i RENAME TO j",
+            "expected `TABLE`, found `INDEX`",
+            "INDEX",
+        ),
+        (
+            "ALTER TABLE",
+            "expected a table name, found end of input",
+            "",
+        ),
+        (
+            "ALTER TABLE t",
+            &format!("{action}, found end of input"),
+            "",
+        ),
+        (
+            "ALTER TABLE s.t.u RENAME TO v",
+            &format!("{action}, found `.`"),
+            ".",
+        ),
+        // Quoted, `rename` is a name.
+        (
+            "ALTER TABLE t \"rename\" TO u",
+            &format!("{action}, found `\"rename\"`"),
+            "\"rename\"",
+        ),
+        // One action, of the four.
+        (
+            "ALTER TABLE t ALTER COLUMN a TEXT",
+            &format!("{action}, found `ALTER`"),
+            "ALTER",
+        ),
+        (
+            "ALTER TABLE t RENAME TO u, ADD a INTEGER",
+            "expected end of input, found `,`",
+            ",",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER, b INTEGER",
+            "expected a column constraint or end of input, found `,`",
+            ",",
+        ),
+        (
+            "ALTER TABLE t DROP a, b",
+            "expected end of input, found `,`",
+            ",",
+        ),
+        (
+            "ALTER TABLE t ADD CONSTRAINT c UNIQUE (a)",
+            "expected a column name, found `CONSTRAINT`",
+            "CONSTRAINT",
+        ),
+        (
+            "ALTER TABLE t ADD PRIMARY KEY (a)",
+            "expected a column name, found `PRIMARY`",
+            "PRIMARY",
+        ),
+        (
+            "ALTER TABLE t DROP CONSTRAINT c",
+            "expected a column name, found `CONSTRAINT`",
+            "CONSTRAINT",
+        ),
+        // RENAME.
+        (
+            "ALTER TABLE t RENAME",
+            "expected `TO`, `COLUMN` or a column name, found end of input",
+            "",
+        ),
+        (
+            "ALTER TABLE t RENAME 5 TO b",
+            "expected `TO`, `COLUMN` or a column name, found `5`",
+            "5",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN 5 TO b",
+            "expected a column name, found `5`",
+            "5",
+        ),
+        (
+            "ALTER TABLE t RENAME TO",
+            "expected a table name, found end of input",
+            "",
+        ),
+        // The new name takes no qualifier.
+        (
+            "ALTER TABLE t RENAME TO s.u",
+            "expected end of input, found `.`",
+            ".",
+        ),
+        (
+            "ALTER TABLE t RENAME a",
+            "expected `TO`, found end of input",
+            "",
+        ),
+        ("ALTER TABLE t RENAME a b", "expected `TO`, found `b`", "b"),
+        (
+            "ALTER TABLE t RENAME a TO",
+            "expected a column name, found end of input",
+            "",
+        ),
+        (
+            "ALTER TABLE t RENAME COLUMN TO b",
+            "expected a column name, found `TO`",
+            "TO",
+        ),
+        // A bare `column` after `RENAME`, `ADD` or `DROP` is always the word.
+        (
+            "ALTER TABLE t RENAME column TO b",
+            "expected a column name, found `TO`",
+            "TO",
+        ),
+        (
+            "ALTER TABLE t ADD column INTEGER",
+            &format!("{types}, found end of input"),
+            "",
+        ),
+        (
+            "ALTER TABLE t DROP column",
+            "expected a column name, found end of input",
+            "",
+        ),
+        // ADD.
+        (
+            "ALTER TABLE t ADD",
+            "expected a column name, found end of input",
+            "",
+        ),
+        (
+            "ALTER TABLE t ADD a",
+            &format!("{types}, found end of input"),
+            "",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER NOT",
+            "expected `NULL`, found end of input",
+            "",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER PRIMARY KEY (a)",
+            "expected a column constraint or end of input, found `(`",
+            "(",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER NULL",
+            "expected a column constraint or end of input, found `NULL`",
+            "NULL",
+        ),
+        (
+            "ALTER TABLE t ADD a INTEGER NOT NULL; DROP TABLE t",
+            "expected end of input, found `DROP`",
+            "DROP",
+        ),
+        (
+            "ALTER TABLE t DROP",
+            "expected a column name, found end of input",
+            "",
+        ),
+    ]);
 }
