@@ -1,0 +1,202 @@
+# A comparison of two values of one type is the order an index of `tables` keeps:
+# INTEGERs as numbers, REALs by `f64::total_cmp` (so `-0.0 < 0.0` and a NaN equals
+# itself), BOOLEAN false first, BLOBs as bytes, TEXT by a collation. Comparing two
+# other types is a type error.
+
+setup integers {
+    CREATE TABLE i (a INTEGER);
+    @insert i {
+        -9223372036854775808
+        -1
+        0
+        1
+        9223372036854775807
+        NULL
+    }
+}
+
+setup reals {
+    CREATE TABLE r (a REAL);
+    @insert r {
+        -NaN
+        -inf
+        -1.5
+        -0.0
+        0.0
+        2.5
+        inf
+        NaN
+        NULL
+    }
+}
+
+setup others {
+    CREATE TABLE o (b BOOLEAN, x BLOB);
+    @insert o {
+        FALSE, x''
+        TRUE, x'00'
+        NULL, x'0001'
+        FALSE, x'01'
+        TRUE, x'ff'
+        NULL, NULL
+    }
+}
+
+setup texts {
+    CREATE TABLE s (t TEXT, n TEXT COLLATE nocase);
+    @insert s {
+        '', ''
+        'B', 'B'
+        'a', 'a'
+        'ab', 'ab'
+        'b', 'b'
+        NULL, NULL
+    }
+}
+
+@setup integers
+test integers {
+    SELECT a FROM i WHERE a < 0;
+    @rows {
+        -9223372036854775808
+        -1
+    }
+    SELECT a FROM i WHERE a >= 1;
+    @rows {
+        1
+        9223372036854775807
+    }
+    SELECT a FROM i WHERE a <> 0;
+    @count 4
+    SELECT a FROM i WHERE a = 0 OR a = -9223372036854775808;
+    @rows {
+        0
+        -9223372036854775808
+    }
+    SELECT a FROM i WHERE a <= -1 AND a > -9223372036854775808;
+    @rows {
+        -1
+    }
+}
+
+@setup reals
+test reals-in-the-index-order {
+    SELECT a FROM r WHERE a < 0.0;
+    @rows {
+        -NaN
+        -inf
+        -1.5
+        -0.0
+    }
+    SELECT a FROM r WHERE a = 0.0;
+    @rows {
+        0.0
+    }
+    SELECT a FROM r WHERE a = -0.0;
+    @rows {
+        -0.0
+    }
+    SELECT a FROM r WHERE a > 2.5;
+    @rows {
+        inf
+        NaN
+    }
+    SELECT a FROM r WHERE a = a;
+    @count 8
+    SELECT a FROM r WHERE a <> a;
+    @rows {}
+    SELECT a FROM r WHERE a >= -0.0 AND a <= 0.0;
+    @rows {
+        -0.0
+        0.0
+    }
+    SELECT -0.0 = 0.0, -0.0 < 0.0, 0.0 > -0.0 FROM r WHERE a = 2.5;
+    @rows {
+        FALSE, TRUE, TRUE
+    }
+}
+
+@setup others
+test booleans-and-blobs {
+    SELECT b FROM o WHERE b < TRUE;
+    @rows {
+        FALSE
+        FALSE
+    }
+    SELECT b FROM o WHERE b >= FALSE;
+    @count 4
+    SELECT x FROM o WHERE x < x'01';
+    @rows {
+        x''
+        x'00'
+        x'0001'
+    }
+    SELECT x FROM o WHERE x > x'00' AND x <= x'ff';
+    @rows {
+        x'0001'
+        x'01'
+        x'ff'
+    }
+}
+
+@setup texts
+test texts-by-their-collations {
+    SELECT t FROM s WHERE t < 'a';
+    @rows {
+        ''
+        'B'
+    }
+    SELECT n FROM s WHERE n < 'a';
+    @rows {
+        ''
+    }
+    SELECT n FROM s WHERE n = 'B';
+    @rows {
+        'B'
+        'b'
+    }
+    SELECT t FROM s WHERE t = 'B';
+    @rows {
+        'B'
+    }
+    SELECT n FROM s WHERE n > 'A' AND n < 'AC';
+    @rows {
+        'ab'
+    }
+}
+
+@setup others
+test two-types-are-refused {
+    SELECT b FROM o WHERE b = 1;
+                          ^^^^^
+    @error Type "`=` takes two values of one type" BOOLEAN, INTEGER
+    SELECT b FROM o WHERE TRUE = 1;
+                          ^^^^^^^^
+    @error Type "`=` takes two values of one type" BOOLEAN, INTEGER
+    SELECT b FROM o WHERE x <> 'a';
+                          ^^^^^^^^
+    @error Type "`<>` takes two values of one type" BLOB, TEXT
+    SELECT b FROM o WHERE '12' < 12;
+                          ^^^^^^^^^
+    @error Type "`<` takes two values of one type" TEXT, INTEGER
+    SELECT b FROM o WHERE 1.5 >= TRUE;
+                          ^^^^^^^^^^^
+    @error Type "`>=` takes two values of one type" REAL, BOOLEAN
+    SELECT b FROM o WHERE x'00' > 0;
+                          ^^^^^^^^^
+    @error Type "`>` takes two values of one type" BLOB, INTEGER
+    SELECT b FROM o WHERE 'a' <= x'00';
+                          ^^^^^^^^^^^^
+    @error Type "`<=` takes two values of one type" TEXT, BLOB
+}
+
+@setup others
+test with-a-null {
+    SELECT b = NULL, NULL = x, NULL < NULL, NULL <> 1 FROM o WHERE x = x'00';
+    @columns "b = NULL" BOOLEAN, "NULL = x" BOOLEAN, "NULL < NULL" BOOLEAN, "NULL <> 1" BOOLEAN
+    @rows {
+        NULL, NULL, NULL, NULL
+    }
+    SELECT b FROM o WHERE b = NULL OR x = NULL;
+    @rows {}
+}

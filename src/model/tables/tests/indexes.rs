@@ -138,6 +138,80 @@ fn a_prefix_never_orders_two_values_against_the_index_order() {
     assert_ne!(prefix(&Value::Boolean(false), None), [0; 8]);
 }
 
+/// `Collations::compare`, the public order the SQL layer compares by, is the
+/// reference order over random values of each type and both collations; `None` for
+/// two types, and for TEXT under a collation the set lacks.
+#[test]
+fn the_public_comparison_is_the_index_order() {
+    let collations = Collations::new();
+    let mut rng = Rng::new(42);
+    let types = [
+        Type::Integer,
+        Type::Real,
+        Type::Boolean,
+        Type::Blob,
+        Type::Text,
+    ];
+    for ty in types {
+        let mut values: Vec<Value> = (0..200).map(|_| pick(&mut rng, ty)).collect();
+        values.extend((0..100).map(|_| match ty {
+            Type::Integer => Value::Integer(rng.next() as i64),
+            Type::Real => Value::Real(f64::from_bits(rng.next())),
+            _ => pick(&mut rng, ty),
+        }));
+        let names: &[Option<&str>] = match ty {
+            Type::Text => &[None, Some("binary"), Some("nocase")],
+            // A name given for values that are not TEXT is not looked up.
+            _ => &[None, Some("binary"), Some("missing")],
+        };
+        for &name in names {
+            for a in &values {
+                for b in &values {
+                    let want = reference_cmp(name == Some("nocase"), a, b);
+                    assert_eq!(collations.compare(name, a, b), Some(want), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+    // Two values of two types, NULL aside, have no order.
+    let one = [
+        Value::Integer(1),
+        Value::Real(1.0),
+        Value::Boolean(true),
+        Value::text("1"),
+        Value::blob(*b"1"),
+    ];
+    for (i, a) in one.iter().enumerate() {
+        for (j, b) in one.iter().enumerate() {
+            let got = collations.compare(Some("binary"), a, b);
+            assert_eq!(got.is_some(), i == j, "{a:?} {b:?}");
+        }
+        assert_eq!(
+            collations.compare(None, &Value::Null, a),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            collations.compare(None, a, &Value::Null),
+            Some(Ordering::Greater)
+        );
+    }
+    let null = Value::Null;
+    assert_eq!(
+        collations.compare(None, &null, &null),
+        Some(Ordering::Equal)
+    );
+    // TEXT under a collation the set lacks, NULL beside it included.
+    let (a, b) = (Value::text("a"), Value::text("B"));
+    assert_eq!(collations.compare(Some("missing"), &a, &b), None);
+    let without = Collations::new().without("nocase");
+    assert_eq!(without.compare(Some("nocase"), &a, &b), None);
+    assert_eq!(
+        collations.compare(Some("nocase"), &a, &b),
+        Some(Ordering::Less)
+    );
+    assert_eq!(collations.compare(None, &a, &b), Some(Ordering::Greater));
+}
+
 fn columns() -> Vec<Column> {
     vec![
         Column::new("i", Type::Integer),

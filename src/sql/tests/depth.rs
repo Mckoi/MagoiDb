@@ -1,0 +1,144 @@
+//! The stack (`docs/sql-expressions-plan.md`, sections 12 and 15, `depth`): the
+//! tallest trees the parser gives that pass the types, each planned, run, formatted
+//! with `{:?}` and `{:#?}`, cloned, compared and dropped, on a thread of 1 MiB. The
+//! binder, the evaluator and the derived traits of `Bound` all recurse on the
+//! expression, whose height the parser bounds at 128.
+//!
+//! The margin, as measured (the plan's Implementation notes, step 7), is in
+//! `.claude/rules/sql.md`.
+
+use super::support::{Sim, setup_tables};
+use crate::model::tables::{Tx, Value};
+use crate::sql::{self, Params};
+
+/// The stack the test runs on, in KiB: 1,024, or `SQL_DEPTH_STACK_KIB` to measure
+/// the margin (`SQL_DEPTH_STACK_KIB=448 cargo test -p db the_tallest_trees`).
+fn stack() -> usize {
+    let kib = std::env::var("SQL_DEPTH_STACK_KIB")
+        .ok()
+        .and_then(|k| k.parse().ok())
+        .unwrap_or(1024);
+    kib * 1024
+}
+
+/// The largest `n` up to `max` for which `make(n)` parses, and its text.
+fn tallest(max: usize, make: impl Fn(usize) -> String) -> (usize, String) {
+    (1..=max)
+        .rev()
+        .map(|n| (n, make(n)))
+        .find(|(_, text)| sqlparse::parse(text).is_ok())
+        .expect("one parses")
+}
+
+/// The statements: each shape at the tallest the parser takes.
+fn statements() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| format!("SELECT i{} FROM t", " + i".repeat(n)));
+    out.push(("a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT o FROM t WHERE o{}", " BETWEEN o AND o".repeat(n))
+    });
+    out.push(("a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT o FROM t WHERE {}o", "NOT ".repeat(n))
+    });
+    out.push(("NOT nested", n, text));
+    let (n, text) = tallest(200, |n| format!("SELECT {}i FROM t", "- ".repeat(n)));
+    out.push(("unary `-` nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT {}i{} FROM t",
+            "CAST(".repeat(n),
+            " AS INTEGER)".repeat(n)
+        )
+    });
+    out.push(("CAST nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT o FROM t WHERE o{}", " = o".repeat(n))
+    });
+    out.push(("a chain of `=`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT o FROM t WHERE o{}", " IN (o)".repeat(n))
+    });
+    out.push(("a chain of IN", n, text));
+    let (n, text) = tallest(200, |n| format!("SELECT o{} FROM t", " IS NULL".repeat(n)));
+    out.push(("a chain of IS NULL", n, text));
+    let (n, text) = tallest(200, |n| format!("SELECT o{} FROM t", " IS TRUE".repeat(n)));
+    out.push(("a chain of IS TRUE", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT s{} FROM t", " COLLATE nocase".repeat(n))
+    });
+    out.push(("a chain of COLLATE", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t WHERE o{}", " AND o".repeat(n))
+    });
+    // A flat list: as long as asked for, one level tall.
+    out.push(("a chain of AND", n, text));
+    out
+}
+
+/// Plans, formats, clones, compares, drops and runs each statement in `tx`.
+fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    for (what, n, text) in statements {
+        let (what, n) = (*what, *n);
+        let prepared = sql::prepare(text).unwrap();
+        let plan = sql::create_plan(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        let short = format!("{plan:?}");
+        let pretty = format!("{plan:#?}");
+        assert!(short.len() > n && pretty.len() > short.len(), "{what}");
+        let copy = plan.0.clone();
+        assert!(copy == plan.0, "{what}");
+        drop(copy);
+        drop(plan);
+        let result = sql::execute(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        // NOT nested an odd number of times keeps no row.
+        assert!(result.len() <= 1, "{what}");
+    }
+}
+
+#[test]
+fn the_tallest_trees_fit_on_a_1_mib_stack() {
+    let statements = statements();
+    let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
+    // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
+    // binary or keyword operators, and 63 nested prefixes. Each chain goes through
+    // another function of the binder and the evaluator; `COLLATE` through the binder
+    // alone.
+    assert_eq!(
+        shapes,
+        [
+            ("a chain of `+`", 127),
+            ("a chain of BETWEEN", 127),
+            ("NOT nested", 63),
+            ("unary `-` nested", 63),
+            ("CAST nested", 63),
+            ("a chain of `=`", 127),
+            ("a chain of IN", 127),
+            ("a chain of IS NULL", 127),
+            ("a chain of IS TRUE", 127),
+            ("a chain of COLLATE", 127),
+            ("a chain of AND", 200),
+        ]
+    );
+    // The table, on the test's own thread: only the statements run on the small one.
+    let (_c, _magoi, db) = setup_tables("sql_depth");
+    let mut tx = db.begin().unwrap();
+    let create = sql::prepare("CREATE TABLE t (i INTEGER, o BOOLEAN, s TEXT)").unwrap();
+    sql::execute(&mut tx, &create, &Params::new()).unwrap();
+    let table = tx.table("t").unwrap().unwrap();
+    tx.insert(
+        &table,
+        &[Value::Integer(0), Value::Boolean(true), Value::text("a")],
+    )
+    .unwrap();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(stack())
+            .spawn_scoped(scope, || run_all(&mut tx, &statements))
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}

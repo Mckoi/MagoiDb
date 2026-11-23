@@ -122,7 +122,7 @@ under it with no statement, which is an error of the file.
 | `@rows { ... }` | It returns exactly these rows, in any order, each as many times as written |
 | `@rows ordered { ... }` | The same, in this order |
 | `@count <n>` | It returns this many rows |
-| `@columns <name>, ...` | With `@rows` or `@count`: the result's columns have these names, in order |
+| `@columns <name> [<type>], ...` | With `@rows` or `@count`: the result's columns have these names, in order, and these types if given |
 | `@error <Variant> [<detail>]` | It fails with this error (section 5) |
 | `@bless` | Never, until a run that blesses writes one of the above in its place (section 8) |
 
@@ -134,8 +134,8 @@ under it with no statement, which is an error of the file.
   `_` and does not start with a digit, else in double quotes, `""` for a quote:
   `"a + 1"`.
 - **Types in `@columns`** (`@columns id INTEGER, name TEXT`, `NULL` for a column with
-  none, all given or none) are read, and a test that writes them fails as not built
-  until `ResultSet` has types (`docs/sql-expressions-plan.md`, step 3).
+  no type, such as `SELECT NULL`) are given for all the columns or for none. Given,
+  they are compared with `ResultSet::types`; left out, only the names are.
 
 ## 5. Values
 
@@ -177,9 +177,10 @@ variant is checked.
 | Variant | Detail |
 | --- | --- |
 | `Parse` | The message in double quotes, `""` for a quote |
-| `Unsupported`, `Invalid` | The `what` in double quotes |
+| `Unsupported`, `Invalid`, `Evaluation` | The `what` in double quotes |
 | `Name` | The `NameError` (`NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `Ambiguous`), then the name as written in double quotes; or the `NameError` alone, which is then all that is checked |
-| `Parameters` | `expected <n> given <n>` |
+| `Type` | The `what` in double quotes, then the types found, separated by commas, `NULL` for an untyped NULL: `@error Type "`=` takes two values of one type" INTEGER, TEXT` |
+| `Parameter` | The `ParameterError` (`NoValue`, `Unused`), then the parameter as numbered or named, bare: `@error Parameter Unused ?2`, `@error Parameter NoValue :a`; or the kind alone |
 | `Db` | The rest of the line: the `Debug` form of the `tables::Error` inside (`BuildWithRows("t")`), or of a rejection, or else the error's text |
 
 **The span.** A line of carets directly under a line of the statement, a caret under
@@ -195,8 +196,9 @@ name with letters outside ASCII has fewer carets than bytes.
   character) is written `@span <start>..<end>`, in bytes of the statement's text, on a
   line after `@error`. `@span none` is an error with no span, such as a whole
   statement `Unsupported`.
-- `Parameters` and `Db` errors never have a span: they take no carets, and no `@span`
-  but `@span none`.
+- `Db` errors never have a span: they take no carets, and no `@span` but `@span
+  none`. A `Parameter` error has one for `NoValue`, the parameter's, and none for
+  `Unused`.
 - A detail stands on one line. A message or a name that holds a line break cannot be
   written: leave the detail out (for `Name`, write the kind alone), as a blessing
   does.
@@ -217,9 +219,8 @@ name with letters outside ASCII has fewer carets than bytes.
   would run in. It is how a table gets rows while SQL has no `INSERT`, and after that
   how it gets a value SQL cannot write. A row `tables` refuses, or a table that is not
   there, fails the step.
-- **No statement reads a table of the partition yet**: `SELECT * FROM t` is refused
-  until the expressions plan's step 2, so results come from the system tables
-  (`docs/client/sql.md`, section 6).
+- **A query reads the rows a test's transaction sees**: those of its setups, and
+  those its own `@insert`s and statements wrote before it.
 - **Named transactions** (`@begin <name>`, `@in <name>`, `@commit <name> [rejected
   ...]`, `@rollback <name>`), for commits at the same time, are read and not run: a
   test that uses them fails as not built (`docs/sql-test-suite-plan.md`, section 6 and
@@ -232,7 +233,7 @@ someone read it. `SQLTEST_BLESS=1` has the runner write it:
 
 - **`@bless` is replaced** by what the step gave, and so is **an expectation that
   failed**: an error in full (its detail, and its carets, or its `@span`); or
-  `@columns` and `@rows`, the rows sorted by their text, so that a change in the order a
+  `@columns`, with the types, and `@rows`, the rows sorted by their text, so that a change in the order a
   query returns them changes no file. `@rows ordered` keeps the order given, a `@count`
   stays a count, and the expectation of a statement that now succeeds with no columns
   is removed.
@@ -281,10 +282,13 @@ the file are.
 | `grammar/` | `@parse` steps, a file a kind of statement: its forms, and the errors a writer of SQL most often meets, each with its message and span. A sample, not a copy of the parser's tests |
 | `schema/` | `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`: what each makes, read back through the system tables; the rule of names; invented names; each refusal |
 | `system/` | The four system tables, on an empty database and after schema statements |
-| `refused/` | Every statement and every part of a query the layer does not run |
-
-The expressions plan adds a folder for each of its topics as its steps are built
-(`docs/sql-test-suite-plan.md`, section 9).
+| `refused/` | Every statement, every part of a query and every form of expression the layer does not run, and the order they are refused in |
+| `select/` | The form of a query: `*`, `t.*`, columns and expressions as items, the names and types of the result's columns, an alias on the table, the rule of names over columns and qualifiers, a system table with a column list and a `WHERE` |
+| `logic/` | Three-valued logic: `NOT`, `AND`, `OR`, the `IS` forms, `WHERE` keeping TRUE alone, `BETWEEN` and `IN` with NULLs in every place and the empty list |
+| `compare/` | Each type's order, the REAL order (the zeros, NaNs, infinities), an INTEGER against a REAL, the collation rule, and comparisons of two types refused |
+| `params/` | Parameters: the numbering, named ones, a value of each type, `NoValue`, `Unused`, a gap, the order of refusals |
+| `arithmetic/` | The four operators and unary `-` on each pair of types, overflow at each end, division and its rounding, REAL results that are an infinity or a NaN, an error only where a row reaches it |
+| `cast/` | Every cell of the cast table, and text that is nearly a number |
 
 **What a test costs.** Each file has a cluster of its own and each test a partition of
 its own on it; a test grows dearer as partitions gather on one cluster, so keep a file

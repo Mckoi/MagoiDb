@@ -1,0 +1,124 @@
+# The collation of a TEXT comparison: a written one (`COLLATE`), two of which must be
+# the same; otherwise a column's, two of which must be the same; otherwise `binary`.
+# BETWEEN is two comparisons and IN one for each element, each by the rule. Outside a
+# comparison a COLLATE changes nothing.
+
+setup c {
+    CREATE TABLE c (b TEXT, n TEXT COLLATE nocase, m TEXT COLLATE nocase);
+    @insert c {
+        'a', 'A', 'a'
+        'B', 'b', 'B'
+        'c', 'x', 'X'
+    }
+}
+
+@setup c
+test written-collations {
+    SELECT b FROM c WHERE b COLLATE nocase = 'A';
+    @rows {
+        'a'
+    }
+    SELECT b FROM c WHERE 'b' = b COLLATE nocase;
+    @rows {
+        'B'
+    }
+    SELECT b FROM c WHERE n COLLATE binary = 'b';
+    @rows {
+        'B'
+    }
+    SELECT b FROM c WHERE b = n COLLATE binary;
+    @rows {}
+    SELECT b FROM c WHERE b COLLATE nocase = n COLLATE NOCASE;
+    @rows {
+        'a'
+        'B'
+    }
+    SELECT b FROM c WHERE (b COLLATE binary) COLLATE nocase = 'A';
+    @rows {
+        'a'
+    }
+    SELECT b FROM c WHERE b COLLATE nocase = n COLLATE binary;
+                                                       ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT b FROM c WHERE b COLLATE klingon = 'a';
+                                    ^^^^^^^
+    @error Name NoCollation "klingon"
+}
+
+@setup c
+test the-columns-collation {
+    SELECT b FROM c WHERE n = 'a';
+    @rows {
+        'a'
+    }
+    SELECT b FROM c WHERE 'X' = n;
+    @rows {
+        'c'
+    }
+    SELECT b FROM c WHERE b = 'A';
+    @rows {}
+    SELECT b FROM c WHERE n = m;
+    @rows {
+        'a'
+        'B'
+        'c'
+    }
+    SELECT b FROM c WHERE b = n;
+                          ^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT b FROM c WHERE b = n COLLATE nocase;
+    @rows {
+        'a'
+        'B'
+    }
+}
+
+@setup c
+test binary-otherwise {
+    SELECT 'a' = 'A', 'a' COLLATE nocase = 'A', 'B' < 'a', CAST(n AS TEXT) = 'a' FROM c WHERE b = 'a';
+    @rows {
+        FALSE, TRUE, TRUE, FALSE
+    }
+}
+
+@setup c
+test between-and-in-by-the-rule {
+    SELECT b FROM c WHERE n BETWEEN 'a' AND 'B';
+    @rows {
+        'a'
+        'B'
+    }
+    SELECT b FROM c WHERE b BETWEEN 'A' AND 'b';
+    @rows {
+        'a'
+        'B'
+    }
+    SELECT b FROM c WHERE n IN ('B', 'X');
+    @rows {
+        'B'
+        'c'
+    }
+    SELECT b FROM c WHERE b IN ('A', n);
+                          ^^^^^^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT b FROM c WHERE b BETWEEN n AND 'z';
+                          ^^^^^^^^^^^^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT b FROM c WHERE b COLLATE nocase IN ('A', n);
+    @rows {
+        'a'
+        'B'
+    }
+}
+
+@setup c
+test collate-outside-a-comparison {
+    SELECT b COLLATE nocase, NULL COLLATE nocase FROM c WHERE b = 'a';
+    @columns "b COLLATE nocase" TEXT, "NULL COLLATE nocase" TEXT
+    @rows {
+        'a', NULL
+    }
+    SELECT b FROM c WHERE 1 COLLATE nocase = 1;
+                          ^
+    @error Type "`COLLATE` takes TEXT" INTEGER
+}

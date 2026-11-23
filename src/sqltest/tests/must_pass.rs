@@ -176,11 +176,31 @@ test a-skipped-test {
 test params-where-none-are-taken {
     @params 1, :a = 'x'
     SELECT * FROM system.tables;
-    @error Parameters expected 0 given 2
+    @error Parameter Unused ?1
+    @params :a = 'x'
+    SELECT * FROM system.tables;
+    @error Parameter Unused :a
+    @span none
     @params 1
     SELECT * FROM system.tables;
-    @error Parameters
+    @error Parameter
     @span none
+    @params 1
+    SELECT * FROM system.tables;
+    @error Parameter Unused
+    @span none
+    SELECT ?2 FROM system.tables;
+           ^^
+    @error Parameter NoValue
+}
+
+test types-in-columns {
+    SELECT * FROM system.tables;
+    @columns schema TEXT, name TEXT
+    @count 4
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @count 4
 }
 
 setup filled {
@@ -214,7 +234,7 @@ lines'
 fn every_case_written_right_passes() {
     let mut env = Env::new("sqltest-must-pass");
     let run = run_in(&mut env, PASSES, &Options::default());
-    assert_passed(&run, 23);
+    assert_passed(&run, 24);
     assert_eq!(
         run.skipped,
         [("a-skipped-test".to_string(), "a reason".to_string())]

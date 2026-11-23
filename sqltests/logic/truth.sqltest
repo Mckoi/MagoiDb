@@ -1,0 +1,149 @@
+# Three-valued logic: NOT, AND and OR over TRUE, FALSE and NULL; the six IS forms,
+# never NULL; and a WHERE that keeps a row only when its value is TRUE.
+
+setup pairs {
+    CREATE TABLE v (p BOOLEAN, q BOOLEAN);
+    @insert v {
+        TRUE, TRUE
+        TRUE, FALSE
+        TRUE, NULL
+        FALSE, TRUE
+        FALSE, FALSE
+        FALSE, NULL
+        NULL, TRUE
+        NULL, FALSE
+        NULL, NULL
+    }
+}
+
+setup three {
+    CREATE TABLE b3 (b BOOLEAN);
+    @insert b3 {
+        TRUE
+        FALSE
+        NULL
+    }
+}
+
+@setup pairs
+test not-and-or {
+    SELECT p, q, NOT p, p AND q, p OR q FROM v;
+    @columns p BOOLEAN, q BOOLEAN, "NOT p" BOOLEAN, "p AND q" BOOLEAN, "p OR q" BOOLEAN
+    @rows {
+        TRUE, TRUE, FALSE, TRUE, TRUE
+        TRUE, FALSE, FALSE, FALSE, TRUE
+        TRUE, NULL, FALSE, NULL, TRUE
+        FALSE, TRUE, TRUE, FALSE, TRUE
+        FALSE, FALSE, TRUE, FALSE, FALSE
+        FALSE, NULL, TRUE, FALSE, NULL
+        NULL, TRUE, NULL, NULL, TRUE
+        NULL, FALSE, NULL, FALSE, NULL
+        NULL, NULL, NULL, NULL, NULL
+    }
+}
+
+@setup pairs
+test three-and-four-operands {
+    SELECT p, q, p AND q AND NULL, p OR q OR NULL, TRUE AND p AND q AND TRUE, FALSE OR p OR q OR FALSE FROM v;
+    @columns p BOOLEAN, q BOOLEAN, "p AND q AND NULL" BOOLEAN, "p OR q OR NULL" BOOLEAN, "TRUE AND p AND q AND TRUE" BOOLEAN, "FALSE OR p OR q OR FALSE" BOOLEAN
+    @rows {
+        TRUE, TRUE, NULL, TRUE, TRUE, TRUE
+        TRUE, FALSE, FALSE, TRUE, FALSE, TRUE
+        TRUE, NULL, NULL, TRUE, NULL, TRUE
+        FALSE, TRUE, FALSE, TRUE, FALSE, TRUE
+        FALSE, FALSE, FALSE, NULL, FALSE, FALSE
+        FALSE, NULL, FALSE, NULL, FALSE, NULL
+        NULL, TRUE, NULL, TRUE, NULL, TRUE
+        NULL, FALSE, FALSE, NULL, FALSE, NULL
+        NULL, NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT p, q FROM v WHERE p AND (q OR NULL) AND NOT FALSE;
+    @rows {
+        TRUE, TRUE
+    }
+    SELECT p, q FROM v WHERE NOT (p OR q);
+    @rows {
+        FALSE, FALSE
+    }
+}
+
+@setup three
+test the-is-forms {
+    SELECT b, b IS NULL, b IS NOT NULL, b IS TRUE, b IS NOT TRUE, b IS FALSE, b IS NOT FALSE FROM b3;
+    @columns b BOOLEAN, "b IS NULL" BOOLEAN, "b IS NOT NULL" BOOLEAN, "b IS TRUE" BOOLEAN, "b IS NOT TRUE" BOOLEAN, "b IS FALSE" BOOLEAN, "b IS NOT FALSE" BOOLEAN
+    @rows {
+        TRUE, FALSE, TRUE, TRUE, FALSE, FALSE, TRUE
+        FALSE, FALSE, TRUE, FALSE, TRUE, TRUE, FALSE
+        NULL, TRUE, FALSE, FALSE, TRUE, FALSE, TRUE
+    }
+    SELECT b, b ISNULL, b NOTNULL FROM b3;
+    @columns b BOOLEAN, "b ISNULL" BOOLEAN, "b NOTNULL" BOOLEAN
+    @rows {
+        TRUE, FALSE, TRUE
+        FALSE, FALSE, TRUE
+        NULL, TRUE, FALSE
+    }
+    SELECT NULL IS NULL, NULL IS NOT TRUE, NULL IS FALSE, 1 IS NULL, 'a' IS NOT NULL FROM b3 WHERE b;
+    @columns "NULL IS NULL" BOOLEAN, "NULL IS NOT TRUE" BOOLEAN, "NULL IS FALSE" BOOLEAN, "1 IS NULL" BOOLEAN, "'a' IS NOT NULL" BOOLEAN
+    @rows {
+        TRUE, TRUE, FALSE, FALSE, TRUE
+    }
+}
+
+@setup three
+test where-keeps-true-alone {
+    SELECT b FROM b3 WHERE b;
+    @rows {
+        TRUE
+    }
+    SELECT b FROM b3 WHERE NOT b;
+    @rows {
+        FALSE
+    }
+    SELECT b FROM b3 WHERE b IS NOT TRUE;
+    @rows {
+        FALSE
+        NULL
+    }
+    SELECT b FROM b3 WHERE NULL;
+    @rows {}
+    SELECT b FROM b3 WHERE NOT NULL;
+    @rows {}
+    SELECT b FROM b3 WHERE TRUE;
+    @count 3
+    SELECT b FROM b3 WHERE b OR NOT b;
+    @rows {
+        TRUE
+        FALSE
+    }
+}
+
+@setup three
+test logic-takes-booleans {
+    SELECT b FROM b3 WHERE 1;
+                           ^
+    @error Type "`WHERE` takes a BOOLEAN" INTEGER
+    SELECT b FROM b3 WHERE 'true';
+                           ^^^^^^
+    @error Type "`WHERE` takes a BOOLEAN" TEXT
+    SELECT b AND 1 FROM b3;
+                 ^
+    @error Type "`AND` takes BOOLEANs" INTEGER
+    SELECT b OR x'00' FROM b3;
+                ^^^^^
+    @error Type "`OR` takes BOOLEANs" BLOB
+    SELECT NOT 1.5 FROM b3;
+               ^^^
+    @error Type "`NOT` takes a BOOLEAN" REAL
+    SELECT 1 IS TRUE FROM b3;
+           ^
+    @error Type "`IS TRUE` and `IS FALSE` take a BOOLEAN" INTEGER
+    SELECT b FROM b3 WHERE 'x' IS NOT FALSE;
+                           ^^^
+    @error Type "`IS TRUE` and `IS FALSE` take a BOOLEAN" TEXT
+    SELECT NULL AND NULL, NOT NULL, NULL IS TRUE FROM b3 WHERE b;
+    @columns "NULL AND NULL" BOOLEAN, "NOT NULL" BOOLEAN, "NULL IS TRUE" BOOLEAN
+    @rows {
+        NULL, NULL, FALSE
+    }
+}

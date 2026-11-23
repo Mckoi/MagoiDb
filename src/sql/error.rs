@@ -5,6 +5,7 @@ use std::fmt;
 use sqlparse::{ParseError, Span};
 
 use crate::magoi;
+use crate::model::tables::Type;
 
 /// Why a statement was refused, or failed.
 #[derive(Debug)]
@@ -27,8 +28,29 @@ pub enum Error {
     },
     /// A statement that contradicts itself, or asks for what the layer refuses to do.
     Invalid { what: &'static str, span: Span },
-    /// Values given for parameters the statement does not have.
-    Parameters { expected: usize, given: usize },
+    /// An expression of the wrong type, found when the plan is made. `what` says what
+    /// was wanted (`` `WHERE` takes a BOOLEAN ``, `` `=` takes two values of one type
+    /// ``, `a cast of BLOB to INTEGER`). `found` is the types of the operands the
+    /// check looked at, in order, `None` for an untyped NULL: the one operand that is
+    /// wrong, at its span, or the two that disagree, at the whole form's.
+    Type {
+        what: &'static str,
+        found: Vec<Option<Type>>,
+        span: Span,
+    },
+    /// A value that cannot be computed, found when a row reaches it: `integer
+    /// overflow`, `division by zero`, a cast whose value does not convert. The span
+    /// is the form's.
+    Evaluation { what: &'static str, span: Span },
+    /// A parameter of the statement with no value, or a value no parameter used.
+    /// `name` is the parameter as numbered or named (`?2`, `:a`); `span` is the
+    /// parameter's for [`ParameterError::NoValue`], and `None` for
+    /// [`ParameterError::Unused`].
+    Parameter {
+        kind: ParameterError,
+        name: String,
+        span: Option<Span>,
+    },
     /// What `tables` or the layers below it returned. `tables::Error::of` finds the
     /// model's own error inside.
     Db(magoi::Error),
@@ -49,6 +71,17 @@ pub enum NameError {
     /// case, none of them spelled as written: only names made through the Rust API can
     /// be so.
     Ambiguous,
+}
+
+/// What is wrong with a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterError {
+    /// A parameter of the statement that no value is given for.
+    NoValue,
+    /// A value given that no parameter of the statement uses: the first such, by
+    /// number and then named ones in the order given. A gap in the numbers is one:
+    /// with `?1` and `?3` and three values, `?2` is unused.
+    Unused,
 }
 
 impl Error {
@@ -96,12 +129,42 @@ impl fmt::Display for Error {
                 write!(f, " at byte {}", span.start)
             }
             Error::Invalid { what, span } => write!(f, "{what} at byte {}", span.start),
-            Error::Parameters { expected, given } => write!(
-                f,
-                "{given} values given for a statement of {expected} parameters"
-            ),
+            Error::Type { what, found, span } => {
+                let found: Vec<&str> = found.iter().map(|t| type_name(*t)).collect();
+                write!(
+                    f,
+                    "{what}, found {} at byte {}",
+                    found.join(" and "),
+                    span.start
+                )
+            }
+            Error::Evaluation { what, span } => write!(f, "{what} at byte {}", span.start),
+            Error::Parameter { kind, name, span } => {
+                match kind {
+                    ParameterError::NoValue => write!(f, "no value for the parameter {name}"),
+                    ParameterError::Unused => {
+                        write!(f, "a value for {name}, which the statement does not use")
+                    }
+                }?;
+                if let Some(span) = span {
+                    write!(f, " at byte {}", span.start)?;
+                }
+                Ok(())
+            }
             Error::Db(err) => write!(f, "{err}"),
         }
+    }
+}
+
+/// A type's name as SQL writes it, or `NULL` for an untyped NULL.
+fn type_name(ty: Option<Type>) -> &'static str {
+    match ty {
+        None => "NULL",
+        Some(Type::Integer) => "INTEGER",
+        Some(Type::Real) => "REAL",
+        Some(Type::Text) => "TEXT",
+        Some(Type::Blob) => "BLOB",
+        Some(Type::Boolean) => "BOOLEAN",
     }
 }
 

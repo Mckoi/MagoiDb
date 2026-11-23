@@ -1,18 +1,18 @@
 # Client guide: SQL
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
-It is the first piece of a SQL layer: it runs four schema statements, `CREATE TABLE`,
-`DROP TABLE`, `CREATE INDEX` and `DROP INDEX`, and one form of query,
-`SELECT * FROM system.<name>`, which reads the schema as rows. Every other statement
-parses and is refused. Rows are still read and written through the calls of
-`tables.md`, in the same transaction if you wish.
+It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
+`DROP INDEX`, and queries on one table: `SELECT <items> FROM <table> [WHERE
+<expression>]`, on a table of the partition or a system table, which reads the schema
+as rows. Every other statement parses and is refused. Rows are still written through
+the calls of `tables.md`, in the same transaction if you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
-`docs/sql-layer-plan.md` is the design. The dialect the parser takes is in
-`docs/sqlparse.md`.
+`docs/sql-layer-plan.md` and `docs/sql-expressions-plan.md` are the design. The dialect
+the parser takes is in `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 23 November
-2026. The rows of the two-client table in section 7 are run by the tests in
+2026. The rows of the two-client table in section 8 are run by the tests in
 `src/sql/tests/concurrent.rs`, on a simulated cluster.
 
 ## 1. The model
@@ -31,15 +31,21 @@ Every snippet here was compiled and run as written on a local system on 23 Novem
 - **A schema statement is one call on `tables`**: `create_table`, `drop_table`,
   `create_index`, `drop_index`. Their costs, their limits and their conflicts are
   those of `tables.md`, sections 6 and 9.
+- **A query reads its table whole.** It reads every row with `tables::Tx::rows`, keeps
+  those its `WHERE` makes TRUE, and makes a result row of each from the select items.
+  It uses no index, whatever the `WHERE` says.
+- **Types are strict and settled when the plan is made** (section 5). Nothing
+  converts by itself: `int_col = '12'` and `WHERE 1` are refused before any row is
+  read, and `CAST` is the one conversion.
 - **The system tables** of the schema `system` show the transaction's schemas as
-  rows (section 6). Nothing is stored for them, and none can be written.
+  rows (section 7). Nothing is stored for them, and none can be written.
 
 ## 2. Quick start
 
 ```rust
 use db::magoi::{LocalConfig, Magoi, TreeCaps};
 use db::model::{self, tables};
-use db::model::tables::Value;
+use db::model::tables::{Type, Value};
 use db::sql::{self, Params};
 
 let config = LocalConfig {
@@ -60,15 +66,26 @@ let result = sql::execute(&mut tx, &create, &params)?;
 assert!(result.is_empty()); // A schema statement returns no rows.
 let users = tx.table("users")?.expect("made above");
 tx.insert(&users, &[Value::Integer(1), Value::text("Ann")])?; // The Rust API, in the same transaction.
+tx.insert(&users, &[Value::Integer(2), Value::text("Bob")])?;
 tx.commit()?;
 
 let mut tx = db.begin()?;
-let indexes = sql::execute(&mut tx, &sql::prepare("SELECT * FROM system.indexes")?, &params)?;
-assert_eq!(indexes.columns()[1], "name");
-assert_eq!(indexes.rows()[0][1], Value::text("users_pkey"));
-assert_eq!(indexes.rows()[1][1], Value::text("users_name_key"));
+let query = sql::prepare("SELECT id, name, id * 10 AS score FROM users WHERE name = ?")?;
+let result = sql::execute(&mut tx, &query, &Params::positional([Value::text("ANN")]))?;
+assert_eq!(result.columns(), ["id", "name", "score"]);
+assert_eq!(result.types(), [Some(Type::Integer), Some(Type::Text), Some(Type::Integer)]);
+assert_eq!(result.rows(), [[Value::Integer(1), Value::text("Ann"), Value::Integer(10)]]);
+
+let indexes = sql::execute(
+    &mut tx,
+    &sql::prepare("SELECT name FROM system.indexes WHERE table_name = 'users'")?,
+    &params,
+)?;
+assert_eq!(indexes.rows(), [[Value::text("users_pkey")], [Value::text("users_name_key")]]);
 # Ok::<_, Box<dyn std::error::Error>>(())
 ```
+
+`name = ?` compares by the column's collation, `nocase`, so `'ANN'` finds `Ann`.
 
 ## 3. The calls
 
@@ -76,10 +93,10 @@ assert_eq!(indexes.rows()[1][1], Value::text("users_name_key"));
 | --- | --- |
 | `sql::prepare(text)` | Parses one statement, optionally ended by `;`, and returns a `Prepared`. `Error::Parse` if it does not parse; nothing else. |
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
-| `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). No statement the layer runs yet can hold a parameter, so values given are refused (`Error::Parameters`). |
+| `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, and nothing edited. A plan has a `Debug` form and no other call yet. |
-| `ResultSet` | `columns()` (the names), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything. |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. A plan has a `Debug` form and no other call yet. |
+| `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
 
@@ -88,10 +105,12 @@ assert_eq!(indexes.rows()[1][1], Value::text("users_name_key"));
 | Variant | When |
 | --- | --- |
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
-| `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`DISTINCT`, `UNION`, `SELECT *, *`). |
+| `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`DISTINCT`, `UNION`). |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system`, `DROP INDEX` of a constraint's index. |
-| `Parameters { expected, given }` | Values given for parameters the statement does not have. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system`, `DROP INDEX` of a constraint's index, two collations in one comparison. |
+| `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
+| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it: `integer overflow`, `division by zero`, a cast whose value does not convert. The span is the form's. |
+| `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
 | `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read. `tables::Error::of(&err)` finds the model's own. |
 
 A span is a byte range of the text (`sql::Span`, the parser's). An error prints as the
@@ -108,11 +127,58 @@ match sql::execute(&mut tx, &sql::prepare("DROP TABLE nope")?, &params) {
     }
     other => panic!("{other:?}"),
 }
+match sql::execute(&mut tx, &sql::prepare("SELECT name FROM users WHERE id = '1'")?, &params) {
+    Err(Error::Type { what, found, span }) => {
+        assert_eq!(what, "`=` takes two values of one type");
+        assert_eq!(found, [Some(Type::Integer), Some(Type::Text)]);
+        assert_eq!(span.start, 29);
+    }
+    other => panic!("{other:?}"),
+}
+match sql::execute(&mut tx, &sql::prepare("SELECT 10 / (id - 1) FROM users")?, &params) {
+    Err(Error::Evaluation { what, .. }) => assert_eq!(what, "division by zero"),
+    other => panic!("{other:?}"),
+}
 ```
 
 ## 4. The statements
 
 What is not listed is refused, `Unsupported`, with its span.
+
+**`SELECT item, ... FROM [system.]table [[AS] alias] [WHERE expression]`**
+
+| Part | What it does |
+| --- | --- |
+| `*` | Every column of the table, in order. |
+| `t.*` | The same, `t` being the name the table goes by. |
+| `expression [[AS] alias]` | A result column. Expressions are section 5's. |
+| `FROM table` | A table of the partition. With the qualifier `system`, a system table (section 7); any other qualifier is `NoSchema`. A name with no qualifier never finds a system table. |
+| `AS alias` | The name the table goes by in expressions, in place of its own: after `FROM users u`, `users.id` is `NoTable`. Without one it goes by its stored name (`tables` for `system.tables`). |
+| `WHERE expression` | Keeps a row whose value is TRUE: not one whose value is FALSE or NULL. A BOOLEAN, or `Type`. |
+
+- **A column** is found by the rule of names (section 6) among the table's columns,
+  and `t.c` checks `t` against the name the table goes by first. A select item's alias
+  names the result's column and nothing else: the `WHERE` cannot use it.
+- **The result's columns** are named: a column by its stored name (`SELECT NAME` gives
+  `name`), an item with `AS` by its alias as written, any other expression by its text
+  in the statement, parentheses included (`age + 1`, `(age + 1)`, `CAST(id AS TEXT)`).
+  Two columns can have one name. Each has the type of its expression, or none for an
+  untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
+- **Refused**, `Unsupported`: `DISTINCT`, a second table in `FROM`, a join, a subquery
+  in `FROM`, `GROUP BY`, `HAVING`, `UNION`, `ORDER BY` and `LIMIT`; a function call
+  of any name (`count(*)` included), `LIKE`, `REGEXP`, a scalar subquery, `EXISTS` and
+  `IN (subquery)`.
+- **The order of refusals**: the parts of the query in the order written, then the
+  forms of its expressions in the order written, all before any name is looked up;
+  then the table; then the select items and the `WHERE`, from left to right, the first
+  name that finds nothing, parameter with no value or wrong type; and last a value no
+  parameter used.
+- **What a query costs**: one read of the table's schema, then the whole rows record
+  and the record of every large value in it, whether or not the query names its
+  column. A system table costs what section 7 says. The result is held in memory,
+  every row of it.
+- **No order is promised.** There is no `ORDER BY`; the rows come in row id order only
+  because this build scans.
 
 **`CREATE TABLE [IF NOT EXISTS] name (column, ... [, constraint, ...])`**
 
@@ -153,15 +219,181 @@ constraint, short of dropping its table. One that `CREATE UNIQUE INDEX` made is
 dropped like any other. The Rust API drops them all.
 
 **Every other statement** is `Unsupported` with no span: `INSERT`, `UPDATE`, `DELETE`,
-`ALTER TABLE`, `CREATE VIEW`, `DROP VIEW`, `COMMIT` and `ROLLBACK`. A query of another
-form than section 6's is `Unsupported` too, with the span of the first part it does not
-take (a `WHERE`, a column list, a table of the partition), where the part has one.
+`ALTER TABLE`, `CREATE VIEW`, `DROP VIEW`, `COMMIT` and `ROLLBACK`. A value given to a
+statement with no parameters is `Parameter`, `Unused`, after anything else is refused.
 
-Each statement is checked whole before its name is: `IF NOT EXISTS` does nothing
-exactly where the statement without it would be refused `TableExists` or
+Each schema statement is checked whole before its name is: `IF NOT EXISTS` does
+nothing exactly where the statement without it would be refused `TableExists` or
 `IndexExists`, and a refused part is refused with it too.
 
-## 5. Names
+## 5. Expressions
+
+### 5.1 Types
+
+Every expression has one of the five types of `tables`, INTEGER, REAL, TEXT, BLOB or
+BOOLEAN, or is an **untyped NULL** (the literal `NULL`, or a parameter given
+`Value::Null`), which is taken wherever a value of any type is. The type is settled
+when the plan is made, and **nothing converts by itself**: `CAST` is the one
+conversion, and an INTEGER against a REAL the one comparison of two types.
+
+| Form | Operands | Gives |
+| --- | --- | --- |
+| `NULL` | | No type |
+| `TRUE`, `FALSE` | | BOOLEAN |
+| An integer, a REAL, a string, a blob (`x'0aff'`) | | INTEGER, REAL, TEXT, BLOB |
+| A parameter | | Its value's type |
+| A column | | The column's type |
+| `=` `<>` `<` `<=` `>` `>=` | Two of one type, or an INTEGER and a REAL | BOOLEAN |
+| `AND`, `OR`, `NOT` | BOOLEAN | BOOLEAN |
+| `IS [NOT] NULL` | Any | BOOLEAN, never NULL |
+| `IS [NOT] TRUE`, `IS [NOT] FALSE` | BOOLEAN | BOOLEAN, never NULL |
+| `[NOT] BETWEEN low AND high` | As `<=` takes them, the operand with each bound | BOOLEAN |
+| `[NOT] IN (list)` | As `=` takes them, the operand with each element | BOOLEAN |
+| `+` `-` `*` `/` | INTEGER or REAL, each | INTEGER if both are, else REAL |
+| Unary `-` | INTEGER or REAL | The same |
+| `COLLATE name` | TEXT | TEXT |
+| `CAST(.. AS type)` | Section 5.5's table | The type |
+| `WHERE` | BOOLEAN | |
+
+- **BOOLEAN is a type of its own**: `WHERE 1`, `TRUE = 1` and `NOT 0` are `Type`
+  errors, and a BOOLEAN takes no arithmetic. `<` on a BOOLEAN or a BLOB is allowed,
+  in an index's order: false before true, and bytes.
+- **With an untyped NULL**, a comparison, `AND`, `OR` and `NOT` give a BOOLEAN;
+  arithmetic gives the other operand's type, or none if both are untyped; a cast and
+  `COLLATE` give their type.
+- **The operands are bound and checked from left to right**: an operand that is
+  wrong alone (`'a' + 1`) is refused at its span before the next is looked at; two
+  that disagree (`id = 'a'`) at the whole form's span.
+
+### 5.2 NULL and logic
+
+Three values: TRUE, FALSE and NULL.
+
+- A comparison or an arithmetic operator with a NULL operand gives NULL, and so does
+  a cast of one. `NOT NULL` is NULL.
+- `AND` is FALSE if any operand is FALSE, else NULL if any is NULL, else TRUE. `OR` is
+  TRUE if any operand is TRUE, else NULL if any is NULL, else FALSE.
+- `IS NULL`, `IS TRUE` and `IS FALSE` and their `NOT` forms are never NULL: `NULL IS
+  NOT TRUE` is TRUE and `NULL IS FALSE` is FALSE.
+- `x BETWEEN low AND high` is `x >= low AND x <= high`, and `NOT BETWEEN` its `NOT`.
+- `x IN (a, b, ...)` is TRUE if `x = e` is TRUE for an element, else NULL if `x` or an
+  element is NULL, else FALSE; `NOT IN` is its `NOT`. **`x IN ()` is FALSE and `x NOT
+  IN ()` TRUE**, whatever `x` is, a NULL included.
+- `WHERE` keeps a row whose value is TRUE.
+
+### 5.3 Comparison
+
+**Two values of one type compare as an index of `tables` on a column of that type
+orders them**, by `tables::Collations::compare`: INTEGERs as numbers, REALs by
+`f64::total_cmp`, BOOLEAN false first, BLOBs as bytes, TEXT by a collation. So:
+
+- **`-0.0 = 0.0` is FALSE** and `-0.0 < 0.0` TRUE, as a unique index holds the two as
+  two keys.
+- **A NaN equals a NaN of the same bits.** One with its sign clear is above every
+  number, the infinity included, and one with its sign set below every number. A NaN
+  that arithmetic makes has the sign the processor gives it (section 5.4).
+
+**An INTEGER against a REAL** is compared exactly, as numbers, never by converting
+one to the other: `9007199254740993 = 9007199254740992.0` is FALSE. The INTEGER stands
+where the REAL of its exact value would in the REAL order, 0 as the positive zero: `0
+= 0.0` is TRUE, `0 = -0.0` FALSE and `0 > -0.0` TRUE. An INTEGER is below a NaN with its
+sign clear and above one with it set.
+
+**The collation of a TEXT comparison.** Each TEXT operand has a collation from one of
+three places: written, if it is `expr COLLATE name`; its column's, if it is a column;
+or none (a string, a parameter, a cast). Then:
+
+1. A written collation is used. Two written ones must be the same, else `Invalid` at
+   the second.
+2. Otherwise a column's. Two columns of different collations are `Invalid`, at the
+   comparison: write `COLLATE`.
+3. Otherwise `binary`.
+
+`BETWEEN` is two comparisons and `IN` one for each element, each by the rule. A system
+table's TEXT columns have the collation `binary`. A `COLLATE` on an operand that is
+not TEXT is a `Type` error, and outside a comparison it changes nothing: `SELECT name
+COLLATE nocase` gives `name`.
+
+### 5.4 Arithmetic
+
+`+`, `-`, `*`, `/` and unary `-`, on INTEGER and REAL.
+
+- **Two INTEGERs give an INTEGER.** A result outside `i64` is an `Evaluation` error,
+  `integer overflow`, and so is a division by zero, `division by zero`. `/` drops the
+  fraction, toward zero: `7 / 2` is 3 and `-7 / 2` is -3.
+- **With a REAL**, the INTEGER becomes the nearest REAL and the result is a REAL.
+- **REAL arithmetic never fails**: `1.0 / 0.0` is the infinity and `0.0 / 0.0` a NaN,
+  which a REAL column can hold. **The sign of a NaN that arithmetic makes is the
+  processor's**: on x86-64, `0.0 / 0.0` and `inf - inf` have it set, so they sort below
+  every number (`0.0 / 0.0 < 1.0` is TRUE); on a processor whose default NaN has it
+  clear, such as an ARM one, they sort above. To find one, test its text,
+  `CAST(x AS TEXT) = 'NaN'`, which drops the sign, rather than where it sorts; `x <> x`
+  finds nothing, since a NaN equals itself here.
+- **Unary `-`** of an INTEGER fails only for the smallest (`- -9223372036854775808`);
+  of a REAL it changes the sign, so `-0.0` is the negative zero.
+
+### 5.5 `CAST`
+
+A cast of NULL is NULL, of the cast's type. "Type error" is refused when the plan is
+made; "or an error" is an `Evaluation` error when a row reaches it.
+
+| From | To INTEGER | To REAL | To TEXT | To BLOB | To BOOLEAN |
+| --- | --- | --- | --- | --- | --- |
+| INTEGER | Itself | The nearest REAL | Its digits, with `-` if negative | Type error | Zero is false, anything else true |
+| REAL | The fraction dropped, toward zero; a NaN, an infinity or a value outside `i64` is an error | Itself | The shortest text that reads back as the same REAL (`1.0`, `1e300`, `-0.0`); `NaN`, `inf`, `-inf` | Type error | Zero of either sign is false, anything else true, a NaN included |
+| TEXT | An optional `+` or `-` and digits, the whole text, inside `i64`, or an error | An optional sign and a number as the dialect writes one (`1`, `1.5`, `1e3`), the whole text, finite, or an error | Itself | Its UTF-8 bytes | `true` or `false` in any ASCII case, or an error |
+| BLOB | Type error | Type error | Its bytes if they are UTF-8, or an error | Itself | Type error |
+| BOOLEAN | 1 or 0 | Type error | `true` or `false` | Type error | Itself |
+
+Text with a space before or after is not a number: `CAST(' 1' AS INTEGER)` is an
+error, and so are `'.5'`, `'5.'`, `'0x10'`, `'1e999'` and `'NaN'` as a REAL. A REAL
+too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
+(`'99999999999999999999'` is `1e20`).
+
+### 5.6 When an error is raised
+
+- **An error is raised only if the operand that fails is evaluated**, and which
+  operands are is not promised by the dialect. This build goes from left to right, and
+  `AND`, `OR`, `BETWEEN` and `IN` stop when their result is decided: `x <> 0 AND 10 /
+  x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row where `x` is
+  0. A later build that reads by an index evaluates fewer rows, so a query that fails
+  here may give rows there.
+- **A query that fails gives no rows**: the error is the result.
+- **The select items are evaluated only for a row the `WHERE` kept.**
+- **Constants are folded when the plan is made**, and one that fails is left to fail
+  when a row reaches it: `WHERE 1 / 0 = 1` on a table with no rows gives no rows and no
+  error. So `create_plan` never gives an `Evaluation` error.
+
+### 5.7 Parameters
+
+- **Numbering.** `?N` is parameter N. A bare `?` takes the number after the largest so
+  far in the statement's text, the first being 1: `?, ?5, ?` are 1, 5 and 6.
+- **Values.** `Params::positional` gives the values of 1, 2 and on; `.named` gives a
+  named parameter's, by its whole name: `:a`, `@a` and `$a` are three.
+- **A parameter is a constant of its value's type**, taken when the plan is made, and
+  `Value::Null` an untyped NULL. So a value of the wrong type is a `Type` error: `WHERE
+  id = ?` given a TEXT value.
+- **A parameter with no value** is `Parameter`, `NoValue`, at its span. **A value no
+  parameter uses** is `Parameter`, `Unused`, found after everything else: the first by
+  number, then named ones in the order given. A gap is one: with `?1` and `?3` and
+  three values, `?2` is unused.
+
+```rust
+let mut tx = db.begin()?;
+let query = sql::prepare("SELECT id FROM users WHERE name = :name OR id > ?")?;
+let ann = Params::positional([Value::Integer(5)]).named(":name", Value::text("ann"));
+let rows = sql::execute(&mut tx, &query, &ann)?;
+assert_eq!(rows.rows(), [[Value::Integer(1)]]);
+let after = Params::positional([Value::Integer(1)]).named(":name", Value::Null);
+let rows = sql::execute(&mut tx, &query, &after)?;
+assert_eq!(rows.rows(), [[Value::Integer(2)]]);
+match sql::execute(&mut tx, &query, &Params::positional([Value::Integer(1)])) {
+    Err(Error::Parameter { kind: sql::ParameterError::NoValue, name, .. }) => assert_eq!(name, ":name"),
+    other => panic!("{other:?}"),
+}
+```
+
+## 6. Names
 
 - **A quoted name matches exactly.** `"Users"` finds `Users`, and `"users"` does not.
 - **An unquoted name matches without regard to ASCII case**, the name spelled exactly
@@ -175,18 +407,19 @@ exactly where the statement without it would be refused `TableExists` or
   before it, an index against every index of the database. A table and an index can
   share a name.
 - The rule holds for tables, columns, indexes, collations, the schema `system` and its
-  tables. `system` is the only schema: any other qualifier is `NoSchema`, and
-  `system` on a schema statement is `Invalid`. A name with no qualifier never finds a
-  system table, so a table can be called `tables`.
+  tables, and for the qualifier of `t.c` and `t.*` against the name the table goes by.
+  `system` is the only schema: any other qualifier is `NoSchema`, and `system` on a
+  schema statement is `Invalid`. A name with no qualifier never finds a system table,
+  so a table can be called `tables`, and `SELECT * FROM tables` reads it.
 - **An index's name is unique in the database**, not only in its table, for the Rust
   API as for SQL: `tables` keeps a record of index names.
 
-## 6. The system tables
+## 7. The system tables
 
-`SELECT * FROM system.<name>`, exactly: one `SELECT`, `*` alone, one table in `FROM`
-qualified `system`. A `WHERE`, a column list, an alias, `DISTINCT`, a join, `GROUP BY`,
-`HAVING`, `UNION`, `ORDER BY` and `LIMIT` are refused, and so is a query on a table of
-the partition (`SELECT * FROM users`).
+`system.tables`, `system.columns`, `system.indexes` and `system.index_columns`, read
+by a query as a table of the partition is, with a column list, an alias and a `WHERE`:
+`SELECT name FROM system.tables WHERE schema = ''` lists the partition's tables. Their
+TEXT columns have the collation `binary`.
 
 **`system.tables`**, a row a table, by schema and then name, in byte order:
 
@@ -235,18 +468,18 @@ the partition (`SELECT * FROM users`).
 - **They are the transaction's own view**: a table it created is there before the
   commit, and one it dropped is gone.
 - **They list themselves**: `system.tables` has a row for each of the four,
-  `system.columns` one for each of their columns (each TEXT one with the collation
-  `binary`). A database with no tables still gives rows.
+  `system.columns` one for each of their columns. A database with no tables still
+  gives rows.
 - **A read is not guarded.** Its rows are not checked at the commit: a transaction that
   read `system.indexes` and then wrote rows commits beside a change of schema it did
   not see. A transaction that reads a system table and then changes a schema is
   covered, since every change of schema conflicts with every other.
 - **What a read costs**: `system.tables` reads the catalog; the other three read every
-  table's schema record, at each read.
-- **The order of the rows** is this build's. A query with no `ORDER BY` will promise
+  table's schema record, at each read. A `WHERE` is applied to rows already made.
+- **The order of the rows** is this build's. A query with no `ORDER BY` promises
   none.
 
-## 7. Transactions
+## 8. Transactions
 
 - **A rejected commit is yours to run again**, from `begin`, every statement again,
   with `tables::worth_another_attempt`, as with the Rust API ([`tables.md`](tables.md),
@@ -255,8 +488,10 @@ the partition (`SELECT * FROM users`).
   transaction began, on any table: a serialization failure of the catalog
   (`tables::Rejection::Serialization { table: 0, .. }`). So an index's name checked
   against the transaction's base holds on the head.
-- **A schema statement is seen by the statements after it** in the transaction, and by
-  nobody else until the commit.
+- **A statement sees the statements before it** in the transaction, and the rows the
+  transaction wrote through the Rust API, and nobody sees them until the commit.
+- **A query is not guarded at the commit**, as no read of `tables` is: a transaction
+  that ran a query and then wrote commits beside a change it did not see.
 - **A failure inside `tables`' own edits** (a block that could not be read) marks the
   transaction, and its commit is refused `Interrupted`, as with the Rust API.
 
@@ -272,24 +507,33 @@ Both begin from the same head; A commits first, then B:
 | `CREATE INDEX i ON t (a)` | Rows of `u` through the Rust API | Merged |
 | `CREATE INDEX i ON t (a)` | `SELECT * FROM system.indexes`, then rows of `u` through the Rust API | Merged: B read no `i`, and its read is not guarded |
 
-## 8. What it does not do
+## 9. What it does not do
 
-- Queries on the partition's tables, `INSERT`, `UPDATE`, `DELETE`: read and write rows
-  through `tables::Tx`.
+- `INSERT`, `UPDATE`, `DELETE`: write rows through `tables::Tx`.
+- Using an index for a query: every query reads its whole table. `ORDER BY`, `LIMIT`,
+  `DISTINCT`, `GROUP BY` and aggregates, joins, subqueries, `UNION`, functions and
+  `LIKE`.
+- Reading only the columns a query names: a large value is read whether or not it is
+  used.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
 - Dropping a constraint: nothing drops a primary key's or a unique key's index short of
   dropping the table, and so a column a key names cannot be dropped through SQL.
-- Parameters in any statement it runs.
+- A plan made without values and kept across them: a parameter takes its value's
+  type when the plan is made.
 - Running on a `tables::View`, a session that owns its transaction, `EXPLAIN`, or a
-  plan kept across calls.
+  result read as you go: a result is held whole in memory.
 - Choosing an index's form of slots.
 
-## 9. Rules to keep
+## 10. Rules to keep
 
 1. Begin and commit the transaction yourself; drop it to roll back.
 2. Run a rejected commit again from `begin`, with `tables::worth_another_attempt`.
-3. Give `Params::new()` to every statement: none takes a parameter yet.
+3. Give each parameter a value of the type it is compared or computed with, and no
+   value that no parameter uses: a `Value::Null` for a NULL.
 4. Read the schema through the system tables or `tables::Tx::table`, not through a
    `Plan`: a plan's contents are not part of the API.
 5. Name a key with `CONSTRAINT` when its invented name would be long, or when you will
    look it up by name.
+6. Write `COLLATE` to compare two TEXT columns of different collations, and `CAST` to
+   compare values of two types other than an INTEGER and a REAL.
+7. Do not rely on the order of rows, nor on which operand's error a query raises.

@@ -1,5 +1,6 @@
-//! The SQL layer (`docs/sql-layer-plan.md`): a statement is parsed by [`prepare`],
-//! planned against a transaction of a `tables` partition, and run on it by [`execute`].
+//! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`): a statement
+//! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
+//! run on it by [`execute`].
 //!
 //! ```no_run
 //! use db::magoi::{LocalConfig, Magoi, TreeCaps};
@@ -48,12 +49,22 @@
 //! `system.indexes` and `system.index_columns`. They list themselves, and none can be
 //! written.
 //!
-//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, and one
-//! form of query, `SELECT * FROM system.<name>`.
-//! Every other statement parses and is refused ([`Error::Unsupported`]).
+//! **Queries.** `SELECT <items> FROM [system.]<table> [[AS] alias] [WHERE <expression>]`:
+//! one table, read whole by a scan, with no index picked. Every expression is given a
+//! type when the plan is made, and nothing converts by itself ([`Error::Type`]); NULL is
+//! three-valued, and `WHERE` keeps a row whose value is TRUE; two values of one type
+//! compare as an index of `tables` orders them (`tables::Collations::compare`), an
+//! INTEGER and a REAL exactly as numbers. A value that cannot be computed is an error
+//! when a row reaches it ([`Error::Evaluation`]). A parameter takes its value, and its
+//! value's type, when the plan is made ([`Params`]).
+//!
+//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, and a
+//! query on one table. Every other statement parses and is refused
+//! ([`Error::Unsupported`]).
 
 mod error;
 mod exec;
+mod expr;
 mod names;
 mod params;
 mod plan;
@@ -63,7 +74,7 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-pub use error::{Error, NameError};
+pub use error::{Error, NameError, ParameterError};
 pub use params::Params;
 pub use plan::Plan;
 pub use result::ResultSet;
@@ -108,7 +119,7 @@ pub fn create_plan<C: Connector>(
     prepared: &Prepared,
     params: &Params,
 ) -> Result<Plan, Error> {
-    plan::plan(tx, &prepared.statement, params)
+    plan::plan(tx, &prepared.sql, &prepared.statement, params)
 }
 
 /// Plans `prepared` against `tx` and runs it there with `params`. A statement that is
@@ -120,5 +131,5 @@ pub fn execute<C: Connector>(
     params: &Params,
 ) -> Result<ResultSet, Error> {
     let plan = create_plan(tx, prepared, params)?;
-    exec::run(tx, plan, params)
+    exec::run(tx, plan)
 }

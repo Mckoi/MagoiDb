@@ -46,7 +46,9 @@ macro_rules! folders {
     };
 }
 
-folders!(grammar, refused, schema, system,);
+folders!(
+    arithmetic, cast, compare, grammar, logic, params, refused, schema, select, system,
+);
 
 /// `sqltests/`, at the root of the crate.
 fn root() -> PathBuf {

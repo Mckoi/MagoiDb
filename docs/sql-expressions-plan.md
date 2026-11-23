@@ -15,9 +15,11 @@ text --prepare--> Prepared --+
                                                      reads the schema   reads every row
 ```
 
-**Status:** not built. Every assumption is confirmed (23 November 2026). Written the
-same day, against `5c67a43`. Section 19 says
-what I read and what I did not check. Nothing was compiled. The SQL test suite
+**Status:** built, all eight steps (23 November 2026); the Implementation notes at the
+end give each step's report, the choices the plan left open, what section 19 left
+unchecked, the stack measured and what it changed, and the deliberate breaks. Every
+assumption was confirmed the same day. Written against `5c67a43`. Section 19 says what
+I read and did not check when it was written. The SQL test suite
 (`docs/sql-test-suite-plan.md`, its format in `docs/sqltest.md`) is built before this
 plan, but for its step 5, named transactions, which waits (23 November 2026); section
 15 says what that changes here.
@@ -816,3 +818,237 @@ above builds, with the other choice that was put to you. None is open.
 23. **All eight steps are this plan.** *Other choice:* stop after step 4, and build
     index picking on comparisons of a column with a literal or a parameter before the
     other predicates, arithmetic and `CAST`.
+
+## Implementation notes
+
+All eight steps were built on 23 November 2026. **A departure from section 17**: I
+wrote the code of steps 2 to 6 (`expr.rs`, `expr/bind.rs`, `expr/eval.rs`,
+`expr/cast.rs`) as one piece, in its final shape, and then each step's tests against
+it; `cargo test`, clippy and `cargo fmt --check` were run at the end of the work, not
+after each step, and the reports below are by topic rather than one a step. The
+deliberate breaks were made after every step's tests were in.
+
+### Step 1: `Collations::compare`
+
+`Collations::compare(&self, collation: Option<&str>, a, b) -> Option<Ordering>` in
+`schema.rs`: `compare_value` given the collation's code by its name. `None` for two
+values of two types (NULL aside, which is first against anything), and for TEXT under a
+name the set lacks; a name given for values that are not TEXT is not looked up. Tested
+by `model::tables::tests::indexes::the_public_comparison_is_the_index_order`: 300
+random values of each type, edges and NULLs among them, every pair under `None`,
+`binary` and `nocase` (or a missing name, for the types that are not TEXT), against
+`reference_cmp`; `None` for every pair of two types; and a collation missing from the
+set, by name and by `Collations::without`.
+
+### Steps 2 to 6: queries, names, parameters, predicates, values that fail
+
+Built: `error.rs` (`Type`, `Evaluation`, `Parameter` in place of `Parameters`, and
+`ParameterError`, exported); `params.rs` (`Uses`, `value`, `check_used`; `check_none`
+gone); `result.rs` (`types`); `names.rs` (`column`, `qualifier`, `collation_in`);
+`expr.rs`, `expr/bind.rs`, `expr/eval.rs`, `expr/cast.rs`; `plan.rs` (`Node::Scan`,
+`Source`, `Output`; the dispatch runs `check_used` after every statement);
+`plan/query.rs`; `exec.rs` (the scan); `sql.rs` (the text to the planner, the
+documentation).
+
+**Tests.** What a statement and its result can hold went to script files, six new
+folders: `select/` (15 tests), `logic/` (9), `compare/` (13), `params/` (9),
+`arithmetic/` (5), `cast/` (8), and two more tests in `refused/query.sqltest` (the
+forms of an expression, and parts before forms before names): the suite went from 98
+tests to 159. Their expectations were written by hand from sections 5 to 8, not
+blessed; every one passed at its first run but for two caret lines and one caret
+miscounted by hand. In `src/sql/tests/`: `select` (columns that differ only in case,
+made through the Rust API; a dropped column and an added one; large values; the plan's
+`Debug` form; `create_plan` reading no row), `types` (every form of section 4 for each
+of the six types of each operand, 984 expressions, against a rule the test writes),
+`compare` (each of `=`, `<`, `<=`, `>`, `>=` against `index_range` on an index of each
+type and both collations, over 60 random rows; `integer_against_real` a total order
+over the edges and random values), `params` (one `Prepared` with two sets of values,
+the plan holding its values), `cast` (20,000 random REALs and the edges: the text of
+each reads back through the cast and, as a literal, through the parser, bit for bit;
+an INTEGER's text reads back). In `src/sqltest/tests/`: `format`'s
+`the_details_of_the_expressions_errors`.
+
+**Rewritten**, as section 15 says: `system::every_other_form_of_query_is_refused` (the
+rows the plan lifts run now; `x.*` and `nothing` are `NoTable`),
+`system::a_user_table_called_tables` (it reads the user's table, and `SELECT * FROM
+columns` is `NoTable`), `pipeline::values_given_to_a_statement_with_no_parameters_are_refused`
+(`Parameter`, `Unused`, `?1` and `@a`); and one more the plan did not list,
+`pipeline::create_plan_gives_the_plan_execute_runs_and_edits_nothing`, whose list of
+refusals held `SELECT name FROM system.tables` (now `SELECT nope ...` and a `WHERE 1`).
+The scripts: `refused/query.sqltest`, `refused/statements.sqltest`,
+`schema/names.sqltest`, as section 15 says; the runner's own tests: `bless` (the
+blessed text writes types in `@columns`, `Parameter Unused ?1`, and the column list
+that was refused now gives its rows), `must_fail` (`types-in-columns` now fails on a
+wrong type, as `Problem::Columns`, not as not built), `must_pass` (`Parameter`, and a
+`types-in-columns` that passes), `format` (`Parameter`'s detail; carets are refused on
+`Db` alone now).
+
+**Choices the plan left open**, each pinned by a test:
+
+- **`Type`'s `found` and span.** An operand wrong by itself (`'a' + 1`, `WHERE 1`,
+  `NOT 1.5`, a cast of BLOB to INTEGER) gives its one type and its span, and is refused
+  as soon as it is bound, before the next operand. Two that disagree give both types:
+  a comparison at its span, `BETWEEN` and `IN` at the span of the whole form (not of
+  the bound or the element), the pair being the operand and the first bound or element
+  that does not compare with it.
+- **The `what`s**: `` `WHERE` takes a BOOLEAN ``, `` `NOT` takes a BOOLEAN ``,
+  `` `AND` takes BOOLEANs ``, `` `OR` takes BOOLEANs ``, `` `=` takes two values of one
+  type `` (and the five other comparisons), `` `BETWEEN` takes values of one type ``,
+  `` `IN` takes values of one type ``, `` `+` takes two numbers `` (and `-`, `*`, `/`),
+  `` `-` takes a number ``, `` `IS TRUE` and `IS FALSE` take a BOOLEAN ``,
+  `` `COLLATE` takes TEXT ``, `a cast of BLOB to INTEGER` (and the six other type
+  errors of the table); `integer overflow`, `division by zero`, `a REAL outside the
+  range of INTEGER` (a NaN and an infinity included), `text that is not an INTEGER`,
+  `text that is not a REAL`, `text that is not a BOOLEAN`, `a BLOB that is not UTF-8`;
+  `Invalid`'s `two collations written in one comparison` and `two columns of different
+  collations compared: write `COLLATE``; `Unsupported`'s `a function`, `LIKE`,
+  `REGEXP`, `a subquery`, `EXISTS`, `IN (subquery)`.
+- **The order of refusals** (section 2): every part of the query in the order written,
+  then every form of its expressions in the order written (the select items, then the
+  `WHERE`), and only then the table. `SELECT f(a) FROM nope ... GROUP BY c` is `GROUP
+  BY`, and `SELECT f(a) FROM nope` is `a function`.
+- **`COLLATE` on an untyped NULL** gives TEXT, with the written collation: section 4
+  said only that it takes TEXT.
+- **A collation the handle lacks**, a column's, is `NoCollation` at the comparison's
+  span (`compare::a_collation_the_handle_lacks`). Written ones are found among the
+  handle's by the rule of names, so `COLLATE NOCASE` and `COLLATE nocase` are one.
+- **The order of evaluation**, which section 9 leaves to the build: `IN` evaluates
+  nothing for an empty list and no element for a NULL operand, and stops at the first
+  equal element; `BETWEEN` does not evaluate `high` when `x >= low` is FALSE, as the
+  `AND` it is would not; every other form evaluates all its operands, left to right.
+- **Unused values**: the first by number, then named ones in the order given, where
+  `.named` given a name again moves it to the end. A positional value is named `?N`.
+- **TEXT to REAL** takes digits of any length (`'99999999999999999999'` is `1e20`),
+  though the dialect refuses an integer literal past `i64`: the shape is checked, not
+  the literal's range. A REAL too small is zero, as a literal is. **REAL to TEXT** of a
+  NaN is `NaN` whatever its sign, as Rust's `{:?}` writes it.
+- **A result column** named by a column is the column's stored name with a qualifier
+  too (`p.name` gives `name`), and with parentheses (`(age)` gives `age`, since
+  parentheses leave no node); any other expression keeps its parentheses (`(age + 1)`).
+- **The plan's `Debug` form** shows a source by its name alone (`Table("t")`,
+  `System("tables")`), not the table's schema.
+- **The script format's new details**: `Type` is its `what` quoted and the types
+  separated by commas (`@error Type "`=` takes two values of one type" INTEGER, TEXT`);
+  `Parameter` its kind and then the parameter bare (`@error Parameter Unused ?2`).
+  `Evaluation` is quoted as `Invalid` is. `Parameter` takes carets, or `@span none` for
+  `Unused`.
+
+**What section 19 left unchecked:**
+
+- Rust's `{:?}` of an `f64` is always text the dialect reads as that REAL: checked over
+  20,000 random bit patterns and the edges (`cast::a_real_reads_back_from_its_text`).
+- A table always has a live column: `drop_column` refuses the last one
+  (`BadDefinition`), so `*` is never empty.
+- A parenthesised select item's span includes its parentheses (`select/query.sqltest`,
+  `expressions-as-items`).
+- The parser's tallest trees that pass the types: section 15's five, 127 `+`, 127
+  `BETWEEN`, and `NOT`, unary `-` and `CAST` each nested 63 deep, are the tallest of
+  their shapes, and so are five more chains of 127 that section 15 did not name, each
+  through another function of the binder and the evaluator: `=`, `IN (o)`, `IS NULL`,
+  `IS TRUE` and `COLLATE` (`depth::the_tallest_trees_fit_on_a_1_mib_stack` pins all
+  ten, and a chain of 200 `AND`, one level tall). Other shapes were not tried.
+- The other tests of `src/sql/tests/` and `system.rs` past line 140: one more test
+  changed, listed above; nothing else.
+
+### Step 7: the random tests and the stack
+
+`model::the_layer_agrees_with_a_reference`: 600 queries, each of one to three typed
+items and a BOOLEAN `WHERE` four levels deep, over 14 rows of every type with NULLs,
+the REAL edges and both collations, against a reference evaluator written apart (an
+INTEGER against a REAL by the REAL's exact binary value in `i128`, INTEGER arithmetic in
+`i128`, text read by a state machine): 211 failed alike, at the same span, and the
+rest kept 1,868 rows alike. The generator writes only well-typed expressions whose
+collations agree, so the errors compared are those of evaluation; the type errors are
+`types`'. `model::where_e_and_not_e_and_e_is_null_partition_the_rows`: 300 random
+BOOLEANs; 63 failed in all three queries, and in 86 the rows fell into more than one.
+
+**The stack.** `depth` first ran with the whole test, the cluster's setup included, on
+the small thread: it passed on 576 KiB and failed on 512, in the binder, on the chain
+of 127 `BETWEEN` (on 448, on the chain of `+`). `Error` is 112 bytes (it holds a
+`magoi::Error`), so every `Result` of the binder and the evaluator was 112 bytes, and in
+a debug build `bind`'s `match`, an arm a form calling the form's function, kept a slot
+for each arm's result. The plan's remedies, applied: `bind` and `eval` pick the form's
+function through a function pointer and make one call; the walks return
+`Result<_, Box<Error>>` (`Fails`), unboxed where the planner and the executor return;
+`Typed` went from 56 bytes to 24, its collation's origin boxed. The setup moved to the
+test's thread, so that only the statements run on the small one. Then, 10 runs of 10
+each: 512, 448 and 384 KiB pass; 320 fails, in the parser (unary `-` nested 63 deep),
+before the layer; on 192 KiB the binder fails, on the chain of `BETWEEN`. The five
+chains added after the review (`=`, `IN`, `IS NULL`, `IS TRUE`, `COLLATE`) pass on
+448 and 384, 10 runs each with the rest, and alone on 320, 256 and 192.
+`SQL_DEPTH_STACK_KIB=<n>` runs the test on another size; the variable is new, read by
+this test alone.
+
+**Deliberate breaks**, each made, the SQL tests and the suite run, the file put back
+byte for byte and touched; every one failed tests:
+
+| Break | Caught by |
+| --- | --- |
+| `WHERE` keeping a NULL | `logic/`, `compare/`, `params/`; `compare`, `model` (both), `params` |
+| `AND` of FALSE and NULL giving NULL | `logic/truth`, `arithmetic/` (the short-circuit); `model` |
+| `NOT IN` with a NULL element giving TRUE | `logic/between-in` (`in-a-list`); `model` |
+| `IN ()` of a NULL giving NULL | `logic/between-in` (`the-empty-list`); `model` |
+| A REAL compared by `==` | `compare/types` (`reals-in-the-index-order`); `compare` (the index), `model` |
+| An INTEGER converted to a REAL before a comparison | `compare/numbers`; `compare::integer_against_real_is_a_total_order` |
+| A column's collation left out of a comparison | `compare/collations`, `compare/types`; `compare` (the index) |
+| Two columns' collations taken from the left | `compare/collations` |
+| INTEGER addition that wraps | `arithmetic/` (`overflow-at-each-end`); `model` |
+| A `Type` check let through (a BOOLEAN with an INTEGER) | `compare/types`, `logic/between-in`; `types` |
+| A bare `?` given its own count | `params/` (`numbering`, `numbering-continues-after-the-largest`) |
+| An unused value let through | `params/`, `refused/statements`; `pipeline`, and the runner's `bless`, `must_fail`, `must_pass` |
+| A constant that fails raised when the plan is made | `arithmetic/` (`an-error-only-where-a-row-reaches-it`); `model` |
+| An alias that leaves the table's name usable | `select/query` (`the-table-and-its-alias`, `a-qualified-star`), `select/system` |
+
+The layer's plan's break "a `WHERE` on a system table let through" fails no test now,
+as section 15 said.
+
+### Step 8: the guide and the tidy-up
+
+`docs/client/sql.md` rewritten for queries: the model, the quick start (a query with a
+parameter and the system table with a `WHERE`), the calls and the three new variants,
+section 4's query, a new section 5 on expressions (types, NULL and logic, comparison,
+arithmetic, `CAST`, when an error is raised, parameters), so that names, the system
+tables, transactions, what it does not do and the rules are sections 6 to 10. Its
+three snippets were run as written in a throwaway example on a `Magoi::local` system,
+then deleted with its data. `docs/client/introduction.md` (its table of files, section
+4's calls, what is not there), `docs/client/tables.md` (`Collations::compare` with the
+order of values; what it does not do), `docs/sqltest.md` (the types in `@columns`, the
+three variants' details, the six folders), `docs/sqlparse.md`, `docs/remaining_work.md`,
+`CLAUDE.md` and the rules files `sql.md`, `sqltest.md`, `sqlparse.md` and `tables.md`.
+
+**What `src/sql/` names of `tables`**, each checked against its declaration, every one
+`pub`: `Collations` (`compare`, `contains`, `names`), `Column` (`new`, `not_null`,
+`collate`, `name`, `ty`, `is_nullable`, `collation`), `Index` (`new`, `primary`,
+`unique_key`, `unique`, `name`, `columns`, `is_unique`, `is_primary`, `is_constraint`,
+`has_prefix`), `Table` (`name`, `columns`, `indexes`), `TableDef`, `Tx` (`db`, `table`,
+`tables`, `index_table`, `index_names`, `rows`, `create_table`, `drop_table`,
+`create_index`, `drop_index`), `Db::collations`, `Type`, `Value` (`text`, `blob`,
+`type_of`, `is_null`), `DEFAULT_COLLATION`, `MAX_NAME`, `CATALOG` and
+`Error::Malformed`. Nothing `pub(crate)`: `compare_value` and `Collations::get` are not
+named.
+
+**After a review**: the five chains above added to `depth`; `must_fail` given wrong
+details of `Type` (its `found`, its `what`), of `Evaluation` (its `what`, its span) and of
+`Parameter`, as `.claude/rules/sqltest.md` asks for each new variant; a test of a
+collation the handle lacks; and the references of `docs/sql-test-suite-plan.md` to the
+two-client table, now `docs/client/sql.md` section 8.
+
+**After a second review** (a reviewer of another model, the same day), four fixes:
+
+- **`FROM` refused in the order written.** `check_parts` checked a second item of
+  `FROM` before the first item's join and subquery, an order older than this plan, so
+  `SELECT * FROM (SELECT * FROM t) s, t` was "a second table in FROM". It now checks
+  the first item's table, then its joins, then a second item; both cases are pinned in
+  `refused/query.sqltest`, and the old order, put back for a run, fails it.
+- **A `Parameter` kind written alone** (`@error Parameter Unused`) never passed: the
+  runner compared it with the parameter's name as well. It now checks the kind alone,
+  as for `Name` (`must_pass`, and a wrong kind in `must_fail`).
+- **The sign of a NaN arithmetic makes** is the processor's: on x86-64 `0.0 / 0.0` and
+  `inf - inf` have it set and sort below every number (checked on this machine); an
+  ARM processor's default NaN has it clear. Sections 6 and 7 hold as written; the guide
+  now says so, in its sections 5.3 and 5.4. No test pins either sign.
+- **The spans of `cast/`'s evaluation errors**: 25 steps had no caret line; each now
+  draws its `CAST(...)`.
+
+At the end: 775 tests of the library, 115 of the parser and the doc tests pass; clippy
+with `-D warnings` and `cargo fmt --check` are clean; the files are CRLF.

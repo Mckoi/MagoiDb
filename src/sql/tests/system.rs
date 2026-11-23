@@ -445,21 +445,6 @@ fn every_other_form_of_query_is_refused() {
     let cases: &[(&str, &str, Option<&str>)] = &[
         ("SELECT DISTINCT * FROM system.tables", "DISTINCT", None),
         (
-            "SELECT name FROM system.tables",
-            "a column list",
-            Some("name"),
-        ),
-        (
-            "SELECT *, name FROM system.tables",
-            "a column list",
-            Some("name"),
-        ),
-        ("SELECT x.* FROM system.tables", "a column list", Some("x")),
-        // A column list of `*` alone has no part with a span.
-        ("SELECT *, * FROM system.tables", "a column list", None),
-        ("SELECT * FROM system.tables t", "an alias", Some("t")),
-        ("SELECT * FROM system.tables AS x", "an alias", Some("x")),
-        (
             "SELECT * FROM system.tables, system.columns",
             "a second table in FROM",
             Some("columns"),
@@ -468,11 +453,6 @@ fn every_other_form_of_query_is_refused() {
             "SELECT * FROM system.tables JOIN system.columns ON 1 = 1",
             "a join",
             Some("columns"),
-        ),
-        (
-            "SELECT * FROM system.tables WHERE name = 'x'",
-            "WHERE",
-            Some("name = 'x'"),
         ),
         (
             "SELECT * FROM system.tables GROUP BY name",
@@ -500,21 +480,34 @@ fn every_other_form_of_query_is_refused() {
             "a subquery in FROM",
             Some("s"),
         ),
-        (
-            "SELECT * FROM t",
-            "a query on a table of the partition",
-            Some("t"),
-        ),
-        (
-            "SELECT * FROM nothing",
-            "a query on a table of the partition",
-            Some("nothing"),
-        ),
     ];
     for &(text, what, part) in cases {
         let span = part.map(|part| at(text, part));
         assert_unsupported(run(&mut tx, text), what, span);
     }
+    // What the expressions plan lifted: a column list, `*` beside a name, `*, *`, an
+    // alias, a `WHERE` and a table of the partition run; a qualifier or a table that
+    // names nothing is a name error.
+    for text in [
+        "SELECT name FROM system.tables",
+        "SELECT *, name FROM system.tables",
+        "SELECT *, * FROM system.tables",
+        "SELECT * FROM system.tables t",
+        "SELECT * FROM system.tables AS x",
+        "SELECT * FROM system.tables WHERE name = 'x'",
+        "SELECT * FROM t",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let text = "SELECT x.* FROM system.tables";
+    assert_name(run(&mut tx, text), NameError::NoTable, "x", at(text, "x"));
+    let text = "SELECT * FROM nothing";
+    assert_name(
+        run(&mut tx, text),
+        NameError::NoTable,
+        "nothing",
+        at(text, "nothing"),
+    );
     let base = tx.base();
     assert_eq!(tx.commit().unwrap(), base);
 }
@@ -529,13 +522,21 @@ fn a_user_table_called_tables() {
     let mut want = vec![vec![t(""), t("system")], vec![t(""), t("tables")]];
     want.extend(system_table_rows());
     assert_eq!(select(&mut tx, "tables").rows(), want);
-    let text = "SELECT * FROM tables";
-    assert_unsupported(
+    // With no qualifier, the user's table: its one column, and no rows.
+    tx.insert(&tx.table("tables").unwrap().unwrap(), &[Value::Integer(7)])
+        .unwrap();
+    let result = run(&mut tx, "SELECT * FROM tables").unwrap();
+    assert_eq!(result.columns(), ["a"]);
+    assert_eq!(result.rows(), [[Value::Integer(7)]]);
+    // A name with no qualifier never finds a system table.
+    let text = "SELECT * FROM columns";
+    assert_name(
         run(&mut tx, text),
-        "a query on a table of the partition",
-        Some(first(text, "tables")),
+        NameError::NoTable,
+        "columns",
+        first(text, "columns"),
     );
-    assert_eq!(first(text, "tables"), Span::new(14, 20));
+    assert_eq!(first(text, "columns"), Span::new(14, 21));
 }
 
 /// Over random schemas made through the Rust API, the names `index_names` gives are

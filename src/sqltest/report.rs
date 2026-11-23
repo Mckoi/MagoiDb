@@ -327,7 +327,7 @@ pub(super) fn expect_of(outcome: &Result<ResultSet, sql::Error>, like: &Expect) 
     Expect::Result {
         columns: Some(Columns {
             names: result.columns().to_vec(),
-            types: None,
+            types: Some(result.types().to_vec()),
         }),
         rows,
     }
@@ -337,8 +337,8 @@ pub(super) fn expect_of(outcome: &Result<ResultSet, sql::Error>, like: &Expect) 
 pub(super) fn error_expect(err: &sql::Error) -> ErrorExpect {
     let span = match (span_of(err), err) {
         (Some(span), _) => SpanExpect::At(span),
-        // The one variant whose span is optional: written `@span none`.
-        (None, sql::Error::Unsupported { .. }) => SpanExpect::None,
+        // The variants whose span is optional: written `@span none`.
+        (None, sql::Error::Unsupported { .. } | sql::Error::Parameter { .. }) => SpanExpect::None,
         // The variants that never have one: nothing written.
         (None, _) => SpanExpect::Unchecked,
     };
@@ -355,7 +355,9 @@ pub(super) fn variant_of(err: &sql::Error) -> Variant {
         sql::Error::Unsupported { .. } => Variant::Unsupported,
         sql::Error::Name { .. } => Variant::Name,
         sql::Error::Invalid { .. } => Variant::Invalid,
-        sql::Error::Parameters { .. } => Variant::Parameters,
+        sql::Error::Type { .. } => Variant::Type,
+        sql::Error::Evaluation { .. } => Variant::Evaluation,
+        sql::Error::Parameter { .. } => Variant::Parameter,
         sql::Error::Db(_) => Variant::Db,
     }
 }
@@ -364,14 +366,15 @@ pub(super) fn variant_of(err: &sql::Error) -> Variant {
 pub(super) fn detail_of(err: &sql::Error) -> Detail {
     match err {
         sql::Error::Parse(err) => Detail::Message(err.message.clone()),
-        sql::Error::Unsupported { what, .. } | sql::Error::Invalid { what, .. } => {
-            Detail::Message(what.to_string())
-        }
+        sql::Error::Unsupported { what, .. }
+        | sql::Error::Invalid { what, .. }
+        | sql::Error::Evaluation { what, .. } => Detail::Message(what.to_string()),
         sql::Error::Name { kind, name, .. } => Detail::Name(*kind, Some(name.clone())),
-        sql::Error::Parameters { expected, given } => Detail::Parameters {
-            expected: *expected,
-            given: *given,
+        sql::Error::Type { what, found, .. } => Detail::Type {
+            what: what.to_string(),
+            found: found.clone(),
         },
+        sql::Error::Parameter { kind, name, .. } => Detail::Parameter(*kind, Some(name.clone())),
         sql::Error::Db(err) => Detail::Db(db_detail(err)),
     }
 }
@@ -381,9 +384,12 @@ pub(super) fn detail_of(err: &sql::Error) -> Detail {
 pub(super) fn span_of(err: &sql::Error) -> Option<Span> {
     match err {
         sql::Error::Parse(err) => Some(err.span),
-        sql::Error::Unsupported { span, .. } => *span,
-        sql::Error::Name { span, .. } | sql::Error::Invalid { span, .. } => Some(*span),
-        sql::Error::Parameters { .. } | sql::Error::Db(_) => None,
+        sql::Error::Unsupported { span, .. } | sql::Error::Parameter { span, .. } => *span,
+        sql::Error::Name { span, .. }
+        | sql::Error::Invalid { span, .. }
+        | sql::Error::Type { span, .. }
+        | sql::Error::Evaluation { span, .. } => Some(*span),
+        sql::Error::Db(_) => None,
     }
 }
 
@@ -438,10 +444,32 @@ fn write_detail(detail: &Detail) -> Option<String> {
         Detail::Message(message) => quote(message),
         Detail::Name(kind, Some(name)) if !breaks(name) => format!("{kind:?} {}", quote(name)),
         Detail::Name(kind, _) => format!("{kind:?}"),
-        Detail::Parameters { expected, given } => format!("expected {expected} given {given}"),
+        Detail::Type { what, .. } if breaks(what) => return None,
+        Detail::Type { what, found } => {
+            let found: Vec<&str> = found.iter().map(|t| type_name(*t)).collect();
+            format!("{} {}", quote(what), found.join(", "))
+        }
+        Detail::Parameter(kind, Some(name)) if !breaks(name) && !name.is_empty() => {
+            format!("{kind:?} {name}")
+        }
+        Detail::Parameter(kind, _) => format!("{kind:?}"),
         Detail::Db(text) if breaks(text) => return None,
         Detail::Db(text) => text.clone(),
     })
+}
+
+/// The columns of `@columns` as a script writes them, each its name and, if the
+/// types are given, its type.
+pub(super) fn column_items(columns: &Columns) -> Vec<String> {
+    match &columns.types {
+        None => columns.names.iter().map(|n| write_name(n)).collect(),
+        Some(types) => columns
+            .names
+            .iter()
+            .zip(types)
+            .map(|(n, t)| format!("{} {}", write_name(n), type_name(*t)))
+            .collect(),
+    }
 }
 
 /// `@params`' values as a script writes them.
@@ -465,16 +493,7 @@ pub(super) fn write_expect(text: &str, expect: &Expect) -> (Vec<(usize, String)>
         Expect::Bless => lines.push("@bless".to_string()),
         Expect::Result { columns, rows } => {
             if let Some(columns) = columns {
-                let items: Vec<String> = match &columns.types {
-                    None => columns.names.iter().map(|n| write_name(n)).collect(),
-                    Some(types) => columns
-                        .names
-                        .iter()
-                        .zip(types)
-                        .map(|(n, t)| format!("{} {}", write_name(n), type_name(*t)))
-                        .collect(),
-                };
-                lines.push(format!("@columns {}", items.join(", ")));
+                lines.push(format!("@columns {}", column_items(columns).join(", ")));
             }
             match rows {
                 Rows::Count(n) => lines.push(format!("@count {n}")),

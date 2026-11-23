@@ -40,10 +40,16 @@ test unsupported-comes-before-parameters {
     @span none
     @params 1, :a = 2
     SELECT * FROM system.tables;
-    @error Parameters expected 0 given 2
+    @error Parameter Unused ?1
+    @span none
+    @params :a = 2
+    SELECT * FROM system.tables;
+    @error Parameter Unused :a
+    @span none
     @params 1
     CREATE TABLE u (a INTEGER);
-    @error Parameters expected 0 given 1
+    @error Parameter Unused ?1
+    @span none
 }
 
 @setup t

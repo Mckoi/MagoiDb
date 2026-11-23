@@ -1,10 +1,18 @@
-//! Tests of the SQL layer (`docs/sql-layer-plan.md`, section 11), on the simulated
-//! cluster.
+//! Tests of the SQL layer (`docs/sql-layer-plan.md`, section 11, and
+//! `docs/sql-expressions-plan.md`, section 15), on the simulated cluster. What a script
+//! file of `sqltests/` can hold is written there, not here.
 
+mod cast;
+mod compare;
 mod concurrent;
 mod create_table;
+mod depth;
 mod indexes;
+mod model;
 mod names;
+mod params;
 mod pipeline;
+mod select;
 mod support;
 mod system;
+mod types;

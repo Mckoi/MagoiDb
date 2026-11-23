@@ -16,7 +16,7 @@ use std::fmt;
 use super::report;
 use super::value::{self, Cursor, Row};
 use crate::model::tables::{Type, Value};
-use crate::sql::{NameError, Span};
+use crate::sql::{NameError, ParameterError, Span};
 
 /// A file, read.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,17 +183,21 @@ pub(super) enum Variant {
     Unsupported,
     Name,
     Invalid,
-    Parameters,
+    Type,
+    Evaluation,
+    Parameter,
     Db,
 }
 
 impl Variant {
-    pub(super) const ALL: [Variant; 6] = [
+    pub(super) const ALL: [Variant; 8] = [
         Variant::Parse,
         Variant::Unsupported,
         Variant::Name,
         Variant::Invalid,
-        Variant::Parameters,
+        Variant::Type,
+        Variant::Evaluation,
+        Variant::Parameter,
         Variant::Db,
     ];
 
@@ -203,7 +207,9 @@ impl Variant {
             Variant::Unsupported => "Unsupported",
             Variant::Name => "Name",
             Variant::Invalid => "Invalid",
-            Variant::Parameters => "Parameters",
+            Variant::Type => "Type",
+            Variant::Evaluation => "Evaluation",
+            Variant::Parameter => "Parameter",
             Variant::Db => "Db",
         }
     }
@@ -212,12 +218,17 @@ impl Variant {
 /// An error's detail, in its variant's form.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Detail {
-    /// `Parse`'s message, or the `what` of `Unsupported` and `Invalid`.
+    /// `Parse`'s message, or the `what` of `Unsupported`, `Invalid` and `Evaluation`.
     Message(String),
     /// `Name`: the kind, and the name as written if given.
     Name(NameError, Option<String>),
-    /// `Parameters`.
-    Parameters { expected: usize, given: usize },
+    /// `Type`: the `what`, and the types found, `None` for an untyped NULL.
+    Type {
+        what: String,
+        found: Vec<Option<Type>>,
+    },
+    /// `Parameter`: the kind, and the parameter as numbered or named if given.
+    Parameter(ParameterError, Option<String>),
     /// `Db`: the `Debug` form of the `tables::Error` inside, or of a rejection, or the
     /// error's text.
     Db(String),
@@ -233,6 +244,11 @@ pub(super) enum SpanExpect {
     /// The span drawn by carets or given by `@span <start>..<end>`.
     At(Span),
 }
+
+/// The kinds of `NameError`, by name.
+/// The kinds of `ParameterError`, by name.
+pub(super) const PARAMETER_ERRORS: [ParameterError; 2] =
+    [ParameterError::NoValue, ParameterError::Unused];
 
 /// The kinds of `NameError`, by name.
 pub(super) const NAME_ERRORS: [NameError; 9] = [
@@ -950,7 +966,7 @@ fn read_error(rest: &str) -> Result<(Variant, Option<Detail>), String> {
     let lines = [rest];
     let mut c = Cursor::new(&lines, 0);
     let detail = match variant {
-        Variant::Parse | Variant::Unsupported | Variant::Invalid => {
+        Variant::Parse | Variant::Unsupported | Variant::Invalid | Variant::Evaluation => {
             if !rest.starts_with('"') {
                 return Err(format!("`{name}`'s detail is in double quotes"));
             }
@@ -971,15 +987,44 @@ fn read_error(rest: &str) -> Result<(Variant, Option<Detail>), String> {
             };
             Detail::Name(kind, name)
         }
-        Variant::Parameters => {
-            let words: Vec<&str> = c.take_rest().split_whitespace().collect();
-            match words.as_slice() {
-                ["expected", e, "given", g] => Detail::Parameters {
-                    expected: e.parse().map_err(|_| format!("not a number: `{e}`"))?,
-                    given: g.parse().map_err(|_| format!("not a number: `{g}`"))?,
-                },
-                _ => return Err("`Parameters`' detail is `expected <n> given <n>`".to_string()),
+        Variant::Type => {
+            if !rest.starts_with('"') {
+                return Err(
+                    "`Type`'s detail is its `what` in double quotes, then the types".to_string(),
+                );
             }
+            let what = c.quoted('"')?;
+            let mut found = Vec::new();
+            loop {
+                c.skip_spaces();
+                let word = c.name_chars();
+                if word.is_empty() {
+                    return Err(
+                        "`Type`'s detail ends with the types found, `NULL` for none".to_string()
+                    );
+                }
+                found.push(read_type(word)?);
+                if c.at_end() {
+                    break;
+                }
+                if !c.eat(',') {
+                    return Err(format!(
+                        "expected `,` after a type, found `{}`",
+                        c.take_rest()
+                    ));
+                }
+            }
+            Detail::Type { what, found }
+        }
+        Variant::Parameter => {
+            let kind = c.name_chars();
+            let kind = PARAMETER_ERRORS
+                .into_iter()
+                .find(|k| format!("{k:?}") == kind)
+                .ok_or_else(|| format!("not a `ParameterError`: `{kind}`"))?;
+            c.skip_spaces();
+            let name = c.take_rest().trim_end();
+            Detail::Parameter(kind, (!name.is_empty()).then(|| name.to_string()))
         }
         Variant::Db => Detail::Db(c.take_rest().to_string()),
     };
@@ -1087,12 +1132,8 @@ fn expect_of(
                 SpanExpect::At(span)
             }
         };
-        if matches!(variant, Variant::Parameters | Variant::Db) && matches!(span, SpanExpect::At(_))
-        {
-            return bad(
-                "`Parameters` and `Db` errors have no span: no carets, and no `@span` but \
-                 `@span none`",
-            );
+        if variant == Variant::Db && matches!(span, SpanExpect::At(_)) {
+            return bad("`Db` errors have no span: no carets, and no `@span` but `@span none`");
         }
         return Ok(Expect::Error(ErrorExpect {
             variant,

@@ -58,8 +58,11 @@ test a-table-called-tables {
         'system', 'tables'
     }
     SELECT * FROM tables;
-                  ^^^^^^
-    @error Unsupported "a query on a table of the partition"
+    @columns a INTEGER
+    @rows {}
+    SELECT * FROM columns;
+                  ^^^^^^^
+    @error Name NoTable "columns"
 }
 
 test invented-key-names {

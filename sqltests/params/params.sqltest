@@ -1,0 +1,178 @@
+# Parameters: `?N` is parameter N, and a bare `?` takes the number after the largest
+# so far; named ones by their whole name, prefix included. A parameter is a constant
+# of its value's type when the plan is made. A parameter with no value is refused at
+# its span; a value no parameter uses is refused last, a gap in the numbers included.
+
+setup one {
+    CREATE TABLE one (x INTEGER, t TEXT);
+    @insert one {
+        1, 'a'
+    }
+}
+
+@setup one
+test numbering {
+    @params 10, 20, 30, 40, 50, 60
+    SELECT ?, ?5, ?, ?2, ?3, ?4 FROM one;
+    @columns "?" INTEGER, "?5" INTEGER, "?" INTEGER, "?2" INTEGER, "?3" INTEGER, "?4" INTEGER
+    @rows {
+        10, 50, 60, 20, 30, 40
+    }
+    @params 1, 2, 3
+    SELECT ?2, ?, ?1 FROM one;
+    @rows {
+        2, 3, 1
+    }
+    @params 1, 2, 3
+    SELECT ?2, ? FROM one;
+    @error Parameter Unused ?1
+    @span none
+    @params 7
+    SELECT ?1, ?1, ?1 FROM one;
+    @rows {
+        7, 7, 7
+    }
+}
+
+@setup one
+test numbering-continues-after-the-largest {
+    @params 1, 2
+    SELECT ?2, ? FROM one;
+               ^
+    @error Parameter NoValue ?3
+}
+
+@setup one
+test named {
+    @params :a = 1, @a = 2, $a = 3
+    SELECT :a, @a, $a FROM one;
+    @columns ":a" INTEGER, "@a" INTEGER, "$a" INTEGER
+    @rows {
+        1, 2, 3
+    }
+    @params 5, :n = 'z'
+    SELECT ?, :n, :n FROM one;
+    @rows {
+        5, 'z', 'z'
+    }
+}
+
+@setup one
+test a-value-of-each-type {
+    @params 1, 1.5, 'x', x'01', TRUE, NULL, -0.0
+    SELECT ?, ?, ?, ?, ?, ?, ? FROM one;
+    @columns "?" INTEGER, "?" REAL, "?" TEXT, "?" BLOB, "?" BOOLEAN, "?" NULL, "?" REAL
+    @rows {
+        1, 1.5, 'x', x'01', TRUE, NULL, -0.0
+    }
+}
+
+@setup one
+test in-a-where {
+    @params 1
+    SELECT t FROM one WHERE x = ?;
+    @rows {
+        'a'
+    }
+    @params 2
+    SELECT t FROM one WHERE x = ?;
+    @rows {}
+    @params NULL
+    SELECT t FROM one WHERE x = ?;
+    @rows {}
+    @params NULL
+    SELECT t FROM one WHERE ? IS NULL;
+    @rows {
+        'a'
+    }
+    @params 'A'
+    SELECT x FROM one WHERE t = ? COLLATE nocase;
+    @rows {
+        1
+    }
+    @params 1.0
+    SELECT t FROM one WHERE x = ?;
+    @rows {
+        'a'
+    }
+}
+
+@setup one
+test no-value {
+    @params 1
+    SELECT ?, ? FROM one;
+              ^
+    @error Parameter NoValue ?2
+    SELECT x FROM one WHERE t = :b;
+                                ^^
+    @error Parameter NoValue :b
+    @params :b = 1
+    SELECT :a FROM one;
+           ^^
+    @error Parameter NoValue :a
+    @params :a = 1
+    SELECT @a FROM one;
+           ^^
+    @error Parameter NoValue @a
+    SELECT ?3 FROM one;
+           ^^
+    @error Parameter NoValue ?3
+}
+
+@setup one
+test unused {
+    @params 1, 2
+    SELECT ? FROM one;
+    @error Parameter Unused ?2
+    @span none
+    @params 1, 2, 3
+    SELECT ?1, ?3 FROM one;
+    @error Parameter Unused ?2
+    @params :a = 1, :b = 2
+    SELECT :a FROM one;
+    @error Parameter Unused :b
+    @params 1, :a = 1
+    SELECT :a FROM one;
+    @error Parameter Unused ?1
+}
+
+@setup one
+test the-order-of-refusals {
+    @params 'x', 9
+    SELECT x FROM one WHERE x = ?1;
+                            ^^^^^^
+    @error Type "`=` takes two values of one type" INTEGER, TEXT
+    @params 1, 2
+    SELECT ?3, nope FROM one;
+           ^^
+    @error Parameter NoValue ?3
+    @params 1, 2
+    SELECT nope, ?3 FROM one;
+           ^^^^
+    @error Name NoColumn "nope"
+    @params 1, 2
+    SELECT ? FROM nope;
+                  ^^^^
+    @error Name NoTable "nope"
+    @params 1, 2
+    SELECT f(?) FROM nope;
+           ^^^^
+    @error Unsupported "a function"
+}
+
+@setup one
+test a-value-of-the-wrong-type {
+    @params 'x'
+    SELECT x FROM one WHERE x = ?;
+                            ^^^^^
+    @error Type "`=` takes two values of one type" INTEGER, TEXT
+    @params 1
+    SELECT x FROM one WHERE ?;
+                            ^
+    @error Type "`WHERE` takes a BOOLEAN" INTEGER
+    @params TRUE
+    SELECT x FROM one WHERE ?;
+    @rows {
+        1
+    }
+}

@@ -1,0 +1,258 @@
+//! Types (`docs/sql-expressions-plan.md`, section 4): every row of the table of forms,
+//! for every type of each operand, the untyped NULL among them, against a rule written
+//! here from the table: accepted with its result type, or `Error::Type` with its
+//! `what`, the types found and its span.
+
+use super::support::{Sim, setup_tables};
+use crate::model::tables::{Tx, Type};
+use crate::sql::{self, Error, Params};
+
+/// The operands: a column of each type of the table `t`, and the untyped NULL.
+const OPERANDS: [(&str, Option<Type>); 6] = [
+    ("i", Some(Type::Integer)),
+    ("r", Some(Type::Real)),
+    ("t", Some(Type::Text)),
+    ("b", Some(Type::Blob)),
+    ("o", Some(Type::Boolean)),
+    ("NULL", None),
+];
+
+/// What a form gives: its result type, or the error's `what`, the types found, and
+/// the text its span covers.
+#[derive(Debug, PartialEq)]
+enum Want {
+    Ok(Option<Type>),
+    Type(&'static str, Vec<Option<Type>>, String),
+}
+
+/// Plans `SELECT <expr> FROM t` (or `SELECT i FROM t WHERE <expr>`) on the empty
+/// table and gives what it gives, in the terms of `Want`.
+fn got(tx: &mut Tx<Sim>, text: &str, expr: &str) -> Want {
+    let prepared = sql::prepare(text).unwrap();
+    match sql::execute(tx, &prepared, &Params::new()) {
+        Ok(result) if text.contains(" WHERE ") => {
+            assert!(result.is_empty());
+            Want::Ok(Some(Type::Boolean))
+        }
+        Ok(result) => Want::Ok(result.types()[0]),
+        Err(Error::Type { what, found, span }) => {
+            let start = text.rfind(expr).unwrap();
+            assert!(
+                span.start >= start && span.end <= start + expr.len(),
+                "{text}"
+            );
+            Want::Type(what, found, text[span.start..span.end].to_string())
+        }
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+fn comparable(a: Option<Type>, b: Option<Type>) -> bool {
+    match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(a), Some(b)) => {
+            a == b
+                || matches!(
+                    (a, b),
+                    (Type::Integer, Type::Real) | (Type::Real, Type::Integer)
+                )
+        }
+    }
+}
+
+fn boolean_or_null(t: Option<Type>) -> bool {
+    matches!(t, None | Some(Type::Boolean))
+}
+
+fn number_or_null(t: Option<Type>) -> bool {
+    matches!(t, None | Some(Type::Integer | Type::Real))
+}
+
+#[test]
+fn every_form_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types");
+    let mut tx = db.begin().unwrap();
+    let create = "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)";
+    sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    let mut checked = 0;
+    let mut check = |tx: &mut Tx<Sim>, expr: String, want: Want| {
+        let text = format!("SELECT {expr} FROM t");
+        assert_eq!(got(tx, &text, &expr), want, "{text}");
+        checked += 1;
+    };
+    for (x, tx_) in OPERANDS {
+        // One operand.
+        let want = if boolean_or_null(tx_) {
+            Want::Ok(Some(Type::Boolean))
+        } else {
+            Want::Type("`NOT` takes a BOOLEAN", vec![tx_], x.to_string())
+        };
+        check(&mut tx, format!("NOT {x}"), want);
+        let want = if number_or_null(tx_) {
+            Want::Ok(tx_)
+        } else {
+            Want::Type("`-` takes a number", vec![tx_], x.to_string())
+        };
+        check(&mut tx, format!("- {x}"), want);
+        for form in ["IS NULL", "IS NOT NULL"] {
+            check(
+                &mut tx,
+                format!("{x} {form}"),
+                Want::Ok(Some(Type::Boolean)),
+            );
+        }
+        for form in ["IS TRUE", "IS NOT TRUE", "IS FALSE", "IS NOT FALSE"] {
+            let want = if boolean_or_null(tx_) {
+                Want::Ok(Some(Type::Boolean))
+            } else {
+                let what = "`IS TRUE` and `IS FALSE` take a BOOLEAN";
+                Want::Type(what, vec![tx_], x.to_string())
+            };
+            check(&mut tx, format!("{x} {form}"), want);
+        }
+        let want = if matches!(tx_, None | Some(Type::Text)) {
+            Want::Ok(Some(Type::Text))
+        } else {
+            Want::Type("`COLLATE` takes TEXT", vec![tx_], x.to_string())
+        };
+        check(&mut tx, format!("{x} COLLATE nocase"), want);
+        for (name, to) in [
+            ("INTEGER", Type::Integer),
+            ("REAL", Type::Real),
+            ("TEXT", Type::Text),
+            ("BLOB", Type::Blob),
+            ("BOOLEAN", Type::Boolean),
+        ] {
+            let refused = matches!(
+                (tx_, to),
+                (Some(Type::Integer | Type::Real | Type::Boolean), Type::Blob)
+                    | (Some(Type::Blob), Type::Integer | Type::Real | Type::Boolean)
+                    | (Some(Type::Boolean), Type::Real)
+            );
+            let want = if refused {
+                let from = match tx_ {
+                    Some(Type::Integer) => "INTEGER",
+                    Some(Type::Real) => "REAL",
+                    Some(Type::Blob) => "BLOB",
+                    _ => "BOOLEAN",
+                };
+                let what = cast_what(from, name);
+                Want::Type(what, vec![tx_], x.to_string())
+            } else {
+                Want::Ok(Some(to))
+            };
+            check(&mut tx, format!("CAST({x} AS {name})"), want);
+        }
+        // `WHERE`.
+        let text = format!("SELECT i FROM t WHERE {x}");
+        let want = if boolean_or_null(tx_) {
+            Want::Ok(Some(Type::Boolean))
+        } else {
+            Want::Type("`WHERE` takes a BOOLEAN", vec![tx_], x.to_string())
+        };
+        assert_eq!(got(&mut tx, &text, x), want, "{text}");
+
+        // Two operands.
+        for (y, ty) in OPERANDS {
+            for op in ["=", "<>", "<", "<=", ">", ">="] {
+                let expr = format!("{x} {op} {y}");
+                let want = if comparable(tx_, ty) {
+                    Want::Ok(Some(Type::Boolean))
+                } else {
+                    Want::Type(compare_what(op), vec![tx_, ty], expr.clone())
+                };
+                check(&mut tx, expr, want);
+            }
+            for op in ["AND", "OR"] {
+                let what = if op == "AND" {
+                    "`AND` takes BOOLEANs"
+                } else {
+                    "`OR` takes BOOLEANs"
+                };
+                let want = if !boolean_or_null(tx_) {
+                    Want::Type(what, vec![tx_], x.to_string())
+                } else if !boolean_or_null(ty) {
+                    Want::Type(what, vec![ty], y.to_string())
+                } else {
+                    Want::Ok(Some(Type::Boolean))
+                };
+                check(&mut tx, format!("{x} {op} {y}"), want);
+            }
+            for op in ["+", "-", "*", "/"] {
+                let what = match op {
+                    "+" => "`+` takes two numbers",
+                    "-" => "`-` takes two numbers",
+                    "*" => "`*` takes two numbers",
+                    _ => "`/` takes two numbers",
+                };
+                let want = if !number_or_null(tx_) {
+                    Want::Type(what, vec![tx_], x.to_string())
+                } else if !number_or_null(ty) {
+                    Want::Type(what, vec![ty], y.to_string())
+                } else if tx_ == Some(Type::Real) || ty == Some(Type::Real) {
+                    Want::Ok(Some(Type::Real))
+                } else {
+                    Want::Ok(tx_.or(ty))
+                };
+                check(&mut tx, format!("{x} {op} {y}"), want);
+            }
+            // `IN` with one element, and with two: the operand against each.
+            let expr = format!("{x} IN ({y})");
+            let want = if comparable(tx_, ty) {
+                Want::Ok(Some(Type::Boolean))
+            } else {
+                Want::Type("`IN` takes values of one type", vec![tx_, ty], expr.clone())
+            };
+            check(&mut tx, expr, want);
+            // `BETWEEN`, the operand against each bound in turn.
+            for (z, tz) in OPERANDS {
+                let expr = format!("{x} NOT BETWEEN {y} AND {z}");
+                let what = "`BETWEEN` takes values of one type";
+                let want = if !comparable(tx_, ty) {
+                    Want::Type(what, vec![tx_, ty], expr.clone())
+                } else if !comparable(tx_, tz) {
+                    Want::Type(what, vec![tx_, tz], expr.clone())
+                } else {
+                    Want::Ok(Some(Type::Boolean))
+                };
+                check(&mut tx, expr, want);
+                let expr = format!("{x} IN ({y}, {z})");
+                let what = "`IN` takes values of one type";
+                let want = if !comparable(tx_, ty) {
+                    Want::Type(what, vec![tx_, ty], expr.clone())
+                } else if !comparable(tx_, tz) {
+                    Want::Type(what, vec![tx_, tz], expr.clone())
+                } else {
+                    Want::Ok(Some(Type::Boolean))
+                };
+                check(&mut tx, expr, want);
+            }
+        }
+    }
+    // Six operands: 14 forms of one (and `WHERE`), 13 of two, 2 of three.
+    assert_eq!(checked, 6 * 14 + 36 * 13 + 216 * 2);
+}
+
+fn compare_what(op: &str) -> &'static str {
+    match op {
+        "=" => "`=` takes two values of one type",
+        "<>" => "`<>` takes two values of one type",
+        "<" => "`<` takes two values of one type",
+        "<=" => "`<=` takes two values of one type",
+        ">" => "`>` takes two values of one type",
+        _ => "`>=` takes two values of one type",
+    }
+}
+
+fn cast_what(from: &str, to: &str) -> &'static str {
+    match (from, to) {
+        ("INTEGER", "BLOB") => "a cast of INTEGER to BLOB",
+        ("REAL", "BLOB") => "a cast of REAL to BLOB",
+        ("BOOLEAN", "BLOB") => "a cast of BOOLEAN to BLOB",
+        ("BLOB", "INTEGER") => "a cast of BLOB to INTEGER",
+        ("BLOB", "REAL") => "a cast of BLOB to REAL",
+        ("BLOB", "BOOLEAN") => "a cast of BLOB to BOOLEAN",
+        ("BOOLEAN", "REAL") => "a cast of BOOLEAN to REAL",
+        other => panic!("not a type error: {other:?}"),
+    }
+}

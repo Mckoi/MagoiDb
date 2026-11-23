@@ -182,7 +182,7 @@ fn rows_and_values() {
         }
     );
     match problem(&run, "a-query-with-no-expectation").1 {
-        Problem::Unchecked(got) => assert_eq!(got[1], "    @columns schema, name"),
+        Problem::Unchecked(got) => assert_eq!(got[1], "    @columns schema TEXT, name TEXT"),
         other => panic!("{other:?}"),
     }
     assert_eq!(
@@ -267,6 +267,41 @@ test the-rest-is-not-run {
     DROP TABLE nope;
     SELECT * FROM system.tables;
 }
+
+@setup t
+test a-wrong-type-found {
+    SELECT a FROM t WHERE a = 'x';
+    @error Type "`=` takes two values of one type" INTEGER, BLOB
+}
+
+@setup t
+test a-wrong-type-what {
+    SELECT a FROM t WHERE a = 'x';
+    @error Type "`<>` takes two values of one type" INTEGER, TEXT
+}
+
+test a-wrong-evaluation-what {
+    SELECT 1 / 0 FROM system.tables;
+    @error Evaluation "integer overflow"
+}
+
+test an-evaluation-caret-to-the-right {
+    SELECT 1 / 0 FROM system.tables;
+            ^^^^^
+    @error Evaluation "division by zero"
+}
+
+test a-wrong-parameter {
+    @params 1
+    SELECT ?, ? FROM system.tables;
+    @error Parameter NoValue ?3
+}
+
+test a-wrong-parameter-kind {
+    @params 1
+    SELECT ?, ? FROM system.tables;
+    @error Parameter Unused
+}
 "#;
 
 #[test]
@@ -314,6 +349,35 @@ fn errors() {
     }
     // The first step failed, and the second, which would fail too, did not run.
     assert_eq!(failure(&run, "the-rest-is-not-run").line, 68);
+    // The details of `Type`, `Evaluation` and `Parameter`, each written in the report
+    // as a script writes it.
+    for (test, line) in [
+        (
+            "a-wrong-type-found",
+            "    @error Type \"`=` takes two values of one type\" INTEGER, TEXT",
+        ),
+        (
+            "a-wrong-type-what",
+            "    @error Type \"`=` takes two values of one type\" INTEGER, TEXT",
+        ),
+        (
+            "a-wrong-evaluation-what",
+            "    @error Evaluation \"division by zero\"",
+        ),
+        ("a-wrong-parameter", "    @error Parameter NoValue ?2"),
+    ] {
+        match problem(&run, test).1 {
+            Problem::Error {
+                part: ErrorPart::Detail,
+                got,
+                ..
+            } => assert!(got.iter().any(|l| l == line), "{test}: {got:?}"),
+            other => panic!("{test}: {other:?}"),
+        }
+    }
+    assert_eq!(part("an-evaluation-caret-to-the-right"), ErrorPart::Span);
+    // A kind written alone is still checked.
+    assert_eq!(part("a-wrong-parameter-kind"), ErrorPart::Detail);
 }
 
 /// Tests of setups, of `@bless` left in, and of what is not built.
@@ -346,7 +410,7 @@ test a-statement-in-a-named-transaction {
 
 test types-in-columns {
     SELECT * FROM system.tables;
-    @columns schema TEXT, name TEXT
+    @columns schema TEXT, name INTEGER
     @count 4
 }
 "#;
@@ -363,15 +427,20 @@ fn setups_blessings_and_what_is_not_built() {
         other => panic!("{other:?}"),
     }
     assert_eq!(problem(&run, "a-bless-left-in").1, &Problem::Bless);
-    for test in [
-        "a-named-transaction",
-        "a-statement-in-a-named-transaction",
-        "types-in-columns",
-    ] {
+    for test in ["a-named-transaction", "a-statement-in-a-named-transaction"] {
         assert!(
             matches!(problem(&run, test).1, Problem::NotBuilt(_)),
             "{test}"
         );
+    }
+    // Types in `@columns` are compared, and written in the report as the
+    // expectation writes them.
+    match problem(&run, "types-in-columns").1 {
+        Problem::Columns { expected, got } => {
+            assert_eq!(expected, &["schema TEXT", "name INTEGER"]);
+            assert_eq!(got, &["schema TEXT", "name TEXT"]);
+        }
+        other => panic!("{other:?}"),
     }
 }
 
@@ -412,7 +481,7 @@ test an-insert-into-no-table {
 test params-with-a-wrong-detail {
     @params 1, :a = 'x'
     SELECT * FROM system.tables;
-    @error Parameters expected 0 given 1
+    @error Parameter Unused :a
 }
 
 test params-where-none-are-taken {
@@ -459,7 +528,7 @@ fn inserts_and_params() {
     match problem(&run, "params-with-a-wrong-detail") {
         (36, Problem::Error { part, got, .. }) => {
             assert_eq!(*part, ErrorPart::Detail);
-            assert_eq!(got[1], "    @error Parameters expected 0 given 2");
+            assert_eq!(got[1], "    @error Parameter Unused ?1");
         }
         other => panic!("{other:?}"),
     }

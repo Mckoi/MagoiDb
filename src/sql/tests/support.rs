@@ -1,7 +1,7 @@
 //! Shared helpers: running a statement, making tables through the Rust API, the spans
 //! of a statement's parts, and the errors inside a result.
 
-use crate::model::tables::{self, Column, Db, Index, TableDef, Tx, Type};
+use crate::model::tables::{self, Column, Db, Index, TableDef, Tx, Type, Value};
 use crate::sql::{self, Error, NameError, Params, ResultSet, Span};
 use crate::test_support::SimConnector;
 
@@ -13,6 +13,22 @@ pub(super) type Sim = SimConnector;
 pub(super) fn run(tx: &mut Tx<Sim>, text: &str) -> Result<ResultSet, Error> {
     let prepared = sql::prepare(text)?;
     sql::execute(tx, &prepared, &Params::new())
+}
+
+/// Runs the query `text` in `tx` with `params`, and gives its rows.
+#[track_caller]
+pub(super) fn query_with(tx: &mut Tx<Sim>, text: &str, params: &Params) -> Vec<Vec<Value>> {
+    let prepared = sql::prepare(text).unwrap();
+    match sql::execute(tx, &prepared, params) {
+        Ok(result) => result.rows().to_vec(),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// Runs the query `text` in `tx` with no parameters, and gives its rows.
+#[track_caller]
+pub(super) fn query(tx: &mut Tx<Sim>, text: &str) -> Vec<Vec<Value>> {
+    query_with(tx, text, &Params::new())
 }
 
 /// Runs `text` in a transaction of its own, and commits it.

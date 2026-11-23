@@ -3,8 +3,9 @@
 What is left to do, as of 23 November 2026. Every
 item of the original request (the throughput, client API and append plans, and what followed them)
 is built and committed, and so are the table model, the data-model plan and the SQL parser's
-plans; the first piece of the SQL layer (`docs/sql-layer-plan.md`) is built and not yet
-committed. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
+plans, the first piece of the SQL layer (`docs/sql-layer-plan.md`) and the SQL test suite but for
+its step 5; the first section of the query planner and evaluator
+(`docs/sql-expressions-plan.md`) is built and not yet committed. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
 first for the architecture and the rules (the user makes every commit; no compatibility between
 versions is kept).
 
@@ -24,9 +25,18 @@ versions is kept).
   (`@begin`, `@in`, `@commit <name> [rejected ...]`, `@rollback <name>`) for two clients
   from one head, committed in the order a script gives, ids reserved for every table before
   a test's first `@begin`, and the folder `transactions/` with every row of
-  `docs/client/sql.md` section 7's table. Its other steps are built; the user left this one
+  `docs/client/sql.md` section 8's table. Its other steps are built; the user left this one
   for later (23 November 2026). The format already reads the directives, and the runner
   fails a test that uses them as not built.
+
+- **Index picking**, the section of the query planner after the expressions plan: picking an
+  index from a query's `WHERE` (the user's first interest, 23 November 2026). Not planned yet.
+  The expressions plan's section 18 lists what it leaves for it: a `WHERE`'s conjuncts are the
+  operands of one flat `AND`; a comparison of a column with a folded constant holds the column's
+  position, the value and its collation, and for two of one type the value is an index's bound as
+  it stands; an INTEGER against a REAL is not, and needs the constant turned into a bound of the
+  column's type, rounded the right way; the scan is its oracle; and `tables` has no estimate of a
+  range's size, so the picking will be by rule unless it gains one.
 
 ## 2. To do now
 
@@ -119,9 +129,16 @@ networking work". Before any use beyond exploring, the partition plan's section 
 **shortening the commit log** as one that must be settled (every commit grows each member's memory
 and file for ever), and also lists replacing lost members and a highly available lookup service.
 The SQL layer's first piece is built (`db::sql`, `docs/sql-layer-plan.md`): four schema statements
-and four system tables, every other statement refused. Its section 15 lists what is left: queries
-and the data statements (a real planner, expressions, the binding of parameters, result columns
-with types, and whether a result is held in memory or read as the caller asks); `ALTER TABLE`,
+and four system tables. The expressions plan (`docs/sql-expressions-plan.md`) is built on it: a
+query on one table read by a scan, with expressions, parameters and result columns with types.
+Its section 18 lists what it leaves: after index picking, in an order to choose, `ORDER BY`,
+`LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and scan; functions and
+`LIKE`; aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
+chosen columns in `tables` (a query reads every large value of its rows), a result read as the
+caller asks, a comparison resolved once in place of a collation found by name for each row, a
+filter taken into the read of a system table, a query on a `tables::View`, a parameter's type
+from where it stands with plans kept across values, and a scenario in the load tool. The layer's
+plan's section 15 lists the rest: `ALTER TABLE`,
 views, `CHECK`, `DEFAULT` and foreign keys, each needing something in `tables` first; running on a
 `tables::View`; a session that owns its transaction, runs `COMMIT` and `ROLLBACK`, and has a policy
 for a rejected commit, for a command line tool to sit on; dropping a constraint, and a column under

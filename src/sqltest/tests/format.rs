@@ -4,7 +4,7 @@
 
 use super::support::{assert_refused, parse};
 use crate::model::tables::{Type, Value};
-use crate::sql::{NameError, Span};
+use crate::sql::{NameError, ParameterError, Span};
 use crate::sqltest::format::{
     Columns, Detail, ErrorExpect, Expect, ParamValues, Rows, SpanExpect, Statement, Step, Variant,
 };
@@ -48,7 +48,7 @@ test every-step {
 
     @params 1, 'a,b', :a = NULL, $b = x'00'
     DROP TABLE nope;
-    @error Parameters expected 0 given 4
+    @error Parameter Unused ?1
     @span none
 
     @parse
@@ -201,11 +201,8 @@ fn every_form_is_read() {
     assert_eq!(
         s.expect,
         Expect::Error(ErrorExpect {
-            variant: Variant::Parameters,
-            detail: Some(Detail::Parameters {
-                expected: 0,
-                given: 4
-            }),
+            variant: Variant::Parameter,
+            detail: Some(Detail::Parameter(ParameterError::Unused, Some("?1".into()))),
             span: SpanExpect::None,
         })
     );
@@ -564,11 +561,6 @@ fn errors_of_the_format() {
         ),
         ("test t {\n    @insert 1t {}\n}\n", 2, "starts with a digit"),
         (
-            "test t {\n    SELECT x;\n           ^\n    @error Parameters\n}\n",
-            2,
-            "have no span",
-        ),
-        (
             "test t {\n    SELECT x;\n    @error Db\n    @span 7..8\n}\n",
             2,
             "have no span",
@@ -579,18 +571,18 @@ fn errors_of_the_format() {
     }
 }
 
-/// `@span none` is allowed on the variants that never have a span; a quoted name of
-/// `@columns` that starts with a digit is read.
+/// `@span none` is allowed on the variants that never have a span or may have none;
+/// a quoted name of `@columns` that starts with a digit is read.
 #[test]
 fn errors_with_no_span_and_quoted_names() {
     let script = parse(
-        "test t {\n    SELECT x;\n    @error Parameters\n    @span none\n    SELECT 1;\n    @columns \"1abc\"\n    @count 1\n}\n",
+        "test t {\n    SELECT x;\n    @error Db\n    @span none\n    SELECT 1;\n    @columns \"1abc\"\n    @count 1\n}\n",
     );
     let steps = &script.tests[0].steps;
     assert!(matches!(
         &statement(&steps[0]).expect,
         Expect::Error(ErrorExpect {
-            variant: Variant::Parameters,
+            variant: Variant::Db,
             span: SpanExpect::None,
             ..
         })
@@ -599,4 +591,100 @@ fn errors_with_no_span_and_quoted_names() {
         &statement(&steps[1]).expect,
         Expect::Result { columns: Some(Columns { names, .. }), .. } if names == &["1abc"]
     ));
+}
+
+/// The details of `Type`, `Evaluation` and `Parameter`: `Type`'s `what` and the types
+/// found, `NULL` for none; `Evaluation`'s `what`; `Parameter`'s kind and the
+/// parameter, with a span or `@span none`.
+#[test]
+fn the_details_of_the_expressions_errors() {
+    let script = parse(concat!(
+        "test t {
+",
+        "    SELECT 1;
+",
+        "    @error Type \"`=` takes two values of one type\" TEXT, NULL
+",
+        "    SELECT 1;
+",
+        "    @error Type \"`WHERE` takes a BOOLEAN\" integer
+",
+        "    SELECT 1;
+",
+        "    @error Evaluation \"integer overflow\"
+",
+        "    SELECT ?;
+",
+        "           ^
+",
+        "    @error Parameter NoValue ?1
+",
+        "    SELECT 1;
+",
+        "    @error Parameter Unused :a b
+",
+        "    @span none
+",
+        "    SELECT 1;
+",
+        "    @error Parameter Unused
+",
+        "}
+",
+    ));
+    let details: Vec<Option<Detail>> = script.tests[0]
+        .steps
+        .iter()
+        .map(|step| match &statement(step).expect {
+            Expect::Error(e) => e.detail.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        details,
+        [
+            Some(Detail::Type {
+                what: "`=` takes two values of one type".into(),
+                found: vec![Some(Type::Text), None],
+            }),
+            Some(Detail::Type {
+                what: "`WHERE` takes a BOOLEAN".into(),
+                found: vec![Some(Type::Integer)],
+            }),
+            Some(Detail::Message("integer overflow".into())),
+            Some(Detail::Parameter(
+                ParameterError::NoValue,
+                Some("?1".into())
+            )),
+            Some(Detail::Parameter(
+                ParameterError::Unused,
+                Some(":a b".into())
+            )),
+            Some(Detail::Parameter(ParameterError::Unused, None)),
+        ]
+    );
+    let Expect::Error(e) = &statement(&script.tests[0].steps[3]).expect else {
+        unreachable!()
+    };
+    assert_eq!(e.span, SpanExpect::At(Span::new(11, 12)));
+    for (text, holds) in [
+        ("@error Type 1", "`Type`'s detail is its `what`"),
+        ("@error Type \"x\"", "ends with the types found"),
+        (
+            "@error Type \"x\" TEXT INTEGER",
+            "expected `,` after a type",
+        ),
+        ("@error Type \"x\" WORD", "not a type"),
+        ("@error Evaluation x", "in double quotes"),
+        ("@error Parameter Gone ?1", "not a `ParameterError`"),
+    ] {
+        let script = format!(
+            "test t {{
+    SELECT 1;
+    {text}
+}}
+"
+        );
+        assert_refused(&script, 3, holds);
+    }
 }

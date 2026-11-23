@@ -1,0 +1,64 @@
+# The system tables read through the same scan: a column list, an alias and a
+# `WHERE`.
+
+test a-where-on-system-tables {
+    CREATE TABLE t (a INTEGER);
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+    }
+    SELECT name FROM system.tables WHERE schema = 'system' AND name < 'indexes';
+    @rows {
+        'columns'
+        'index_columns'
+    }
+}
+
+test an-alias-and-a-column-list {
+    SELECT c.name, c.type, position FROM system.columns c WHERE c.schema = 'system' AND c.table_name = 'tables';
+    @columns name TEXT, type TEXT, position INTEGER
+    @rows {
+        'schema', 'TEXT', 1
+        'name', 'TEXT', 2
+    }
+    SELECT tables.name FROM system.tables WHERE tables.name = 'indexes';
+    @columns name TEXT
+    @rows {
+        'indexes'
+    }
+    SELECT system.name FROM system.tables;
+           ^^^^^^
+    @error Name NoTable "system"
+    SELECT columns.name FROM system.columns c;
+           ^^^^^^^
+    @error Name NoTable "columns"
+}
+
+test the-types-of-a-system-table {
+    SELECT nullable, collation FROM system.columns WHERE schema = 'system' AND table_name = 'columns' AND position > 5;
+    @columns nullable BOOLEAN, collation TEXT
+    @rows {
+        FALSE, NULL
+        TRUE, 'binary'
+    }
+    SELECT * FROM system.indexes WHERE is_unique;
+    @columns schema TEXT, name TEXT, table_name TEXT, is_unique BOOLEAN, is_primary BOOLEAN, is_constraint BOOLEAN, has_prefix BOOLEAN
+    @rows {}
+    SELECT name FROM system.tables WHERE name = 1;
+                                         ^^^^^^^^
+    @error Type "`=` takes two values of one type" TEXT, INTEGER
+}
+
+test a-system-table-compares-by-binary {
+    CREATE TABLE "B" (a INTEGER);
+    CREATE TABLE a (a INTEGER);
+    SELECT name FROM system.tables WHERE schema = '' AND name < 'a';
+    @rows {
+        'B'
+    }
+    SELECT name FROM system.tables WHERE schema = '' AND name COLLATE nocase < 'b';
+    @rows {
+        'a'
+    }
+}

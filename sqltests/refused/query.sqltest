@@ -1,5 +1,6 @@
-# Every part of a query the layer does not run, and the order in which they are
-# checked: the order they are written in.
+# Every part of a query and every form of expression the layer does not run, and the
+# order in which they are checked: the parts in the order written, then the forms in
+# the order written, all before any name is looked up.
 
 setup t {
     CREATE TABLE t (a INTEGER);
@@ -10,12 +11,6 @@ test the-parts-of-a-query {
     SELECT DISTINCT * FROM system.tables;
     @error Unsupported "DISTINCT"
     @span none
-    SELECT name FROM system.tables;
-           ^^^^
-    @error Unsupported "a column list"
-    SELECT *, * FROM system.tables;
-    @error Unsupported "a column list"
-    @span none
     SELECT * FROM system.tables, system.columns;
                                         ^^^^^^^
     @error Unsupported "a second table in FROM"
@@ -25,15 +20,6 @@ test the-parts-of-a-query {
     SELECT * FROM (SELECT * FROM system.tables) x;
                                                 ^
     @error Unsupported "a subquery in FROM"
-    SELECT * FROM system.tables x;
-                                ^
-    @error Unsupported "an alias"
-    SELECT * FROM t;
-                  ^
-    @error Unsupported "a query on a table of the partition"
-    SELECT * FROM system.tables WHERE name = 't';
-                                      ^^^^^^^^^^
-    @error Unsupported "WHERE"
     SELECT * FROM system.tables GROUP BY name;
                                          ^^^^
     @error Unsupported "GROUP BY"
@@ -57,24 +43,72 @@ test a-table-that-is-not-there-before-a-where {
     @error Name NoTable "nope"
 }
 
+test the-forms-of-an-expression {
+    SELECT f(a) FROM t;
+           ^^^^
+    @error Unsupported "a function"
+    SELECT count(*) FROM t;
+           ^^^^^^^^
+    @error Unsupported "a function"
+    SELECT * FROM t WHERE a LIKE 'x%';
+                          ^^^^^^^^^^^
+    @error Unsupported "LIKE"
+    SELECT * FROM t WHERE a NOT REGEXP 'x';
+                          ^^^^^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT (SELECT 1 FROM u) FROM t;
+           ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery"
+    SELECT * FROM t WHERE NOT EXISTS (SELECT * FROM u);
+                              ^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "EXISTS"
+    SELECT * FROM t WHERE a IN (SELECT a FROM u);
+                          ^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "IN (subquery)"
+}
+
 @setup t
 test the-first-part-written-is-refused {
     SELECT DISTINCT name FROM t x WHERE 1 = 1 LIMIT 1;
     @error Unsupported "DISTINCT"
     @span none
-    SELECT name FROM t WHERE 1 = 1;
-           ^^^^
-    @error Unsupported "a column list"
+    SELECT name FROM t, u GROUP BY name;
+                        ^
+    @error Unsupported "a second table in FROM"
     SELECT * FROM system.tables, t JOIN u ON 1 = 1;
                                  ^
     @error Unsupported "a second table in FROM"
-    SELECT * FROM t x WHERE 1 = 1;
-                    ^
-    @error Unsupported "an alias"
-    SELECT * FROM system.tables WHERE 1 = 1 GROUP BY name ORDER BY name LIMIT 1;
-                                      ^^^^^
-    @error Unsupported "WHERE"
+    SELECT * FROM (SELECT * FROM t) s, t;
+                                    ^
+    @error Unsupported "a subquery in FROM"
+    SELECT * FROM t JOIN t u ON TRUE, t v;
+                         ^
+    @error Unsupported "a join"
+    SELECT * FROM t x GROUP BY a HAVING 1 = 1;
+                               ^
+    @error Unsupported "GROUP BY"
     SELECT * FROM system.tables ORDER BY name LIMIT 1;
                                          ^^^^
     @error Unsupported "ORDER BY"
+}
+
+test parts-before-forms-before-names {
+    SELECT f(a) FROM nope WHERE b LIKE 'x' GROUP BY c;
+                                                    ^
+    @error Unsupported "GROUP BY"
+    SELECT nope FROM nope WHERE f(1) = 1 ORDER BY a;
+                                                  ^
+    @error Unsupported "ORDER BY"
+    SELECT f(a) FROM nope WHERE b LIKE 'x';
+           ^^^^
+    @error Unsupported "a function"
+    SELECT a FROM nope WHERE b LIKE 'x';
+                             ^^^^^^^^^^
+    @error Unsupported "LIKE"
+    SELECT a + f(b, c LIKE d) FROM nope;
+               ^^^^^^^^^^^^^^
+    @error Unsupported "a function"
+    SELECT a FROM other.nope WHERE (SELECT 1 FROM t) = 1;
+                                   ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery"
 }

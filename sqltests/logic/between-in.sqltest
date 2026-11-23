@@ -1,0 +1,117 @@
+# BETWEEN and IN with NULLs in every place, and the empty list: `x BETWEEN low AND
+# high` is `x >= low AND x <= high`; `x IN (list)` is TRUE if `x = e` is TRUE for an
+# element, else NULL if `x` or an element is NULL, else FALSE; `x IN ()` is FALSE.
+
+setup ranges {
+    CREATE TABLE n (x INTEGER, lo INTEGER, hi INTEGER);
+    @insert n {
+        1, 0, 2
+        1, 1, 1
+        1, 2, 3
+        1, -1, 0
+        NULL, 0, 2
+        1, NULL, 2
+        1, NULL, 0
+        1, 2, NULL
+        1, 0, NULL
+        NULL, NULL, NULL
+    }
+}
+
+setup xs {
+    CREATE TABLE xs (x INTEGER);
+    @insert xs {
+        1
+        3
+        NULL
+    }
+}
+
+@setup ranges
+test between {
+    SELECT x, lo, hi, x BETWEEN lo AND hi, x NOT BETWEEN lo AND hi FROM n;
+    @columns x INTEGER, lo INTEGER, hi INTEGER, "x BETWEEN lo AND hi" BOOLEAN, "x NOT BETWEEN lo AND hi" BOOLEAN
+    @rows {
+        1, 0, 2, TRUE, FALSE
+        1, 1, 1, TRUE, FALSE
+        1, 2, 3, FALSE, TRUE
+        1, -1, 0, FALSE, TRUE
+        NULL, 0, 2, NULL, NULL
+        1, NULL, 2, NULL, NULL
+        1, NULL, 0, FALSE, TRUE
+        1, 2, NULL, FALSE, TRUE
+        1, 0, NULL, NULL, NULL
+        NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT x, lo, hi FROM n WHERE x BETWEEN lo AND hi;
+    @rows {
+        1, 0, 2
+        1, 1, 1
+    }
+    SELECT x, lo, hi FROM n WHERE x NOT BETWEEN lo AND hi;
+    @rows {
+        1, 2, 3
+        1, -1, 0
+        1, NULL, 0
+        1, 2, NULL
+    }
+}
+
+@setup xs
+test in-a-list {
+    SELECT x, x IN (1, 2), x IN (1, NULL), x NOT IN (1, NULL), x NOT IN (2, 4) FROM xs;
+    @columns x INTEGER, "x IN (1, 2)" BOOLEAN, "x IN (1, NULL)" BOOLEAN, "x NOT IN (1, NULL)" BOOLEAN, "x NOT IN (2, 4)" BOOLEAN
+    @rows {
+        1, TRUE, TRUE, FALSE, TRUE
+        3, FALSE, NULL, NULL, TRUE
+        NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT x, 1 IN (x), 3 IN (2, x, 4), 1 IN (x, 1), 2 NOT IN (x, 3) FROM xs;
+    @columns x INTEGER, "1 IN (x)" BOOLEAN, "3 IN (2, x, 4)" BOOLEAN, "1 IN (x, 1)" BOOLEAN, "2 NOT IN (x, 3)" BOOLEAN
+    @rows {
+        1, TRUE, FALSE, TRUE, TRUE
+        3, FALSE, TRUE, TRUE, TRUE
+        NULL, NULL, NULL, TRUE, NULL
+    }
+    SELECT x FROM xs WHERE x NOT IN (3);
+    @rows {
+        1
+    }
+}
+
+@setup xs
+test the-empty-list {
+    SELECT x, x IN (), x NOT IN () FROM xs;
+    @columns x INTEGER, "x IN ()" BOOLEAN, "x NOT IN ()" BOOLEAN
+    @rows {
+        1, FALSE, TRUE
+        3, FALSE, TRUE
+        NULL, FALSE, TRUE
+    }
+    SELECT NULL IN (), NULL NOT IN () FROM xs WHERE x = 1;
+    @rows {
+        FALSE, TRUE
+    }
+}
+
+@setup xs
+test operands-of-one-type {
+    SELECT x FROM xs WHERE x IN (1, 'a');
+                           ^^^^^^^^^^^^^
+    @error Type "`IN` takes values of one type" INTEGER, TEXT
+    SELECT x FROM xs WHERE x BETWEEN 1 AND TRUE;
+                           ^^^^^^^^^^^^^^^^^^^^
+    @error Type "`BETWEEN` takes values of one type" INTEGER, BOOLEAN
+    SELECT x FROM xs WHERE x BETWEEN 'a' AND 'b';
+                           ^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`BETWEEN` takes values of one type" INTEGER, TEXT
+    SELECT x FROM xs WHERE x IN (1.0, NULL, 3) AND x BETWEEN 0.5 AND 3;
+    @rows {
+        1
+        3
+    }
+    SELECT x BETWEEN 1 AND 2 BETWEEN FALSE AND TRUE FROM xs WHERE x = 1;
+    @rows {
+        TRUE
+    }
+}

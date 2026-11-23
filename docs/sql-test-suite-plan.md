@@ -375,7 +375,7 @@ creates a table and fills it is one transaction with no lease.
 **What stays in the Rust tests**: servers stopping, commits in doubt, clients against
 a model over random rounds, the paths the merge counts, and every case that needs the
 Rust API to update or delete a row. The suite's rows are those of
-`docs/client/sql.md`, section 7, today, and those of `docs/client/tables.md`, section
+`docs/client/sql.md`, section 8 (section 7 when this was written), today, and those of `docs/client/tables.md`, section
 8, once SQL writes rows.
 
 ## 7. The runner
@@ -441,7 +441,7 @@ of the diff before it is kept. A step's report lists the files it blessed.
 - `refused/`: every statement and every part of a query the layer does not run.
 - `transactions/` (step 5): a refused statement leaves the transaction usable; a
   rollback; a commit read back; the two-client rows of `docs/client/sql.md`, section
-  7.
+  8 (section 7 when this was written).
 
 And with the expressions plan, a folder for each of its topics, written as its steps
 are built (assumption 15):
@@ -554,7 +554,7 @@ fmt`. No step makes a commit.
 5. **Named transactions.** `@begin`, `@in`, `@commit ... rejected`, `@rollback`, and
    the ids reserved.
    - Files: `transactions/`.
-   - Done when: every row of `docs/client/sql.md` section 7's table is a test of the
+   - Done when: every row of `docs/client/sql.md` section 8's table is a test of the
      suite, beside the Rust tests of the same rows.
 6. **The page and the tidy-up.** Section 11, and `docs/sql-expressions-plan.md`
    brought up to date: its status, and its section 15 against the format and the

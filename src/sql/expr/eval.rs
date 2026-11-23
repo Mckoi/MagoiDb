@@ -1,0 +1,377 @@
+//! Evaluation (`docs/sql-expressions-plan.md`, sections 5 to 7 and 9): a bound
+//! expression's value for a row, with three-valued logic, comparison in the index's
+//! order (an INTEGER against a REAL exactly), and arithmetic.
+//!
+//! **The order.** Operands are evaluated from left to right. `AND` and `OR` stop at
+//! the first operand that decides them; `BETWEEN` is `x >= low AND x <= high`, and
+//! does not evaluate `high` when `x >= low` is FALSE; `IN` evaluates nothing with an
+//! empty list, no element when the operand is NULL, and no element after the first
+//! equal one. Every other form evaluates all its operands. An error is raised only by
+//! an operand that is evaluated.
+//!
+//! **The stack.** [`eval`] recurses once for each level of the expression: it picks
+//! the function of a form and makes one call, and its error is boxed ([`Fails`]), so
+//! that its frame stays small. A column's value is borrowed from the row, and a
+//! constant's from the plan.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
+use sqlparse::Span;
+use sqlparse::ast::LogicalOp;
+
+use super::{ArithmeticOp, Bound, By, CompareOp, Fails, cast};
+use crate::model::tables::{Collations, Value};
+use crate::sql::Error;
+
+type Evaluated<'a> = Fails<Cow<'a, Value>>;
+
+/// The function that evaluates a form.
+type Form = for<'a> fn(&'a Bound, &'a [Value], &Collations) -> Evaluated<'a>;
+
+/// The value of `bound` for `row`, the source's values in the order of its columns.
+pub(in crate::sql) fn eval<'a>(
+    bound: &'a Bound,
+    row: &'a [Value],
+    collations: &Collations,
+) -> Evaluated<'a> {
+    let form: Form = match bound {
+        Bound::Const(value) => return Ok(Cow::Borrowed(value)),
+        Bound::Column(i) => return Ok(Cow::Borrowed(&row[*i])),
+        Bound::Not(_) => not,
+        Bound::Negate { .. } => negate,
+        Bound::Logical { .. } => logical,
+        Bound::Compare { .. } => compare,
+        Bound::Between { .. } => between,
+        Bound::In { .. } => in_list,
+        Bound::IsNull { .. } => is_null,
+        Bound::IsBoolean { .. } => is_boolean,
+        Bound::Arithmetic { .. } => arithmetic,
+        Bound::Cast { .. } => cast,
+    };
+    form(bound, row, collations)
+}
+
+/// Whether `bound` is TRUE for `row`: what `WHERE` keeps.
+pub(in crate::sql) fn is_true(
+    bound: &Bound,
+    row: &[Value],
+    collations: &Collations,
+) -> Fails<bool> {
+    Ok(truth(&*eval(bound, row, collations)?) == Some(true))
+}
+
+/// A BOOLEAN or NULL as a truth value: `None` for NULL. The binder lets nothing else
+/// reach a place that takes one.
+fn truth(value: &Value) -> Option<bool> {
+    match value {
+        Value::Boolean(b) => Some(*b),
+        _ => {
+            debug_assert!(value.is_null(), "not a truth value: {value:?}");
+            None
+        }
+    }
+}
+
+/// A truth value as a value: NULL for `None`.
+fn boolean<'a>(truth: Option<bool>) -> Evaluated<'a> {
+    Ok(Cow::Owned(truth.map_or(Value::Null, Value::Boolean)))
+}
+
+fn not<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Not(operand) = bound else {
+        unreachable!("not() is given NOT");
+    };
+    let value = eval(operand, row, collations)?;
+    boolean(truth(&value).map(|b| !b))
+}
+
+fn negate<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Negate { operand, span } = bound else {
+        unreachable!("negate() is given a negation");
+    };
+    let value = match &*eval(operand, row, collations)? {
+        Value::Integer(i) => Value::Integer(i.checked_neg().ok_or_else(|| overflow(*span))?),
+        Value::Real(r) => Value::Real(-r),
+        Value::Null => Value::Null,
+        _ => return Err(not_a_number(*span)),
+    };
+    Ok(Cow::Owned(value))
+}
+
+/// `AND` is FALSE if any operand is, else NULL if any is, else TRUE; `OR` the same
+/// with TRUE and FALSE swapped. Each stops at the first operand that decides it.
+fn logical<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Logical { op, operands } = bound else {
+        unreachable!("logical() is given AND or OR");
+    };
+    let decides = *op == LogicalOp::Or;
+    let mut null = false;
+    for operand in operands {
+        match truth(&*eval(operand, row, collations)?) {
+            Some(b) if b == decides => return boolean(Some(decides)),
+            Some(_) => {}
+            None => null = true,
+        }
+    }
+    boolean(if null { None } else { Some(!decides) })
+}
+
+fn compare<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Compare {
+        op,
+        left,
+        right,
+        by,
+        span,
+    } = bound
+    else {
+        unreachable!("compare() is given a comparison");
+    };
+    let l = eval(left, row, collations)?;
+    let r = eval(right, row, collations)?;
+    let order = order(by, &l, &r, *span, collations)?;
+    boolean(order.map(|o| holds(*op, o)))
+}
+
+/// Whether `op` holds of two values in the order `o`.
+fn holds(op: CompareOp, o: Ordering) -> bool {
+    match op {
+        CompareOp::Eq => o == Ordering::Equal,
+        CompareOp::NotEq => o != Ordering::Equal,
+        CompareOp::Lt => o == Ordering::Less,
+        CompareOp::LtEq => o != Ordering::Greater,
+        CompareOp::Gt => o == Ordering::Greater,
+        CompareOp::GtEq => o != Ordering::Less,
+    }
+}
+
+/// How `a` and `b` compare by `by`: `None` if either is NULL. Two values of one type
+/// compare by `Collations::compare`, the order of the indexes of `tables`.
+fn order(
+    by: &By,
+    a: &Value,
+    b: &Value,
+    span: Span,
+    collations: &Collations,
+) -> Fails<Option<Ordering>> {
+    if a.is_null() || b.is_null() {
+        return Ok(None);
+    }
+    let order = match (by, a, b) {
+        (By::Numbers, Value::Integer(i), Value::Real(r)) => Some(integer_against_real(*i, *r)),
+        (By::Numbers, Value::Real(r), Value::Integer(i)) => {
+            Some(integer_against_real(*i, *r).reverse())
+        }
+        (By::Numbers, _, _) => None,
+        (By::Index(collation), _, _) => collations.compare(collation.as_deref(), a, b),
+    };
+    // The binder lets only values that compare reach here.
+    match order {
+        Some(order) => Ok(Some(order)),
+        None => Err(Box::new(Error::Evaluation {
+            what: "values that do not compare",
+            span,
+        })),
+    }
+}
+
+/// How the INTEGER `i` compares with the REAL `r`, exactly, as numbers: `i` stands
+/// where the REAL of its exact value would in the REAL order (`f64::total_cmp`), 0 as
+/// the positive zero. So `0 = 0.0`, `0 > -0.0`, and an INTEGER is below a NaN with its
+/// sign clear and above one with it set. Nothing is converted to the other type.
+pub(in crate::sql) fn integer_against_real(i: i64, r: f64) -> Ordering {
+    if r.is_nan() {
+        return if r.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    // 2^63, exactly: every INTEGER is below it, and at or above its negation.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if r >= TWO_63 {
+        return Ordering::Less;
+    }
+    if r < -TWO_63 {
+        return Ordering::Greater;
+    }
+    let whole = r.trunc();
+    // A whole number in [-2^63, 2^63), so exactly an `i64`.
+    let whole_int = whole as i64;
+    match i.cmp(&whole_int) {
+        Ordering::Equal => {}
+        other => return other,
+    }
+    // `i` is the whole part: the fraction decides, and at zero the sign.
+    let fraction = r - whole;
+    if fraction > 0.0 {
+        Ordering::Less
+    } else if fraction < 0.0 || r.is_sign_negative() && r == 0.0 {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// `x BETWEEN low AND high`: `x >= low AND x <= high`, `x` evaluated once.
+fn between<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Between {
+        operand,
+        low,
+        high,
+        negated,
+        by,
+        span,
+    } = bound
+    else {
+        unreachable!("between() is given a BETWEEN");
+    };
+    let x = eval(operand, row, collations)?;
+    let lo = eval(low, row, collations)?;
+    let above = order(&by[0], &x, &lo, *span, collations)?.map(|o| o != Ordering::Less);
+    let within = if above == Some(false) {
+        Some(false)
+    } else {
+        let hi = eval(high, row, collations)?;
+        let below = order(&by[1], &x, &hi, *span, collations)?.map(|o| o != Ordering::Greater);
+        match (above, below) {
+            (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    };
+    boolean(within.map(|b| b != *negated))
+}
+
+/// `x IN (list)`: TRUE if `x = e` is TRUE for an element, else NULL if `x` or an
+/// element is NULL, else FALSE; FALSE for an empty list, whatever `x` is.
+fn in_list<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::In {
+        operand,
+        list,
+        negated,
+        span,
+    } = bound
+    else {
+        unreachable!("in_list() is given an IN");
+    };
+    if list.is_empty() {
+        return boolean(Some(*negated));
+    }
+    let x = eval(operand, row, collations)?;
+    if x.is_null() {
+        return boolean(None);
+    }
+    let mut null = false;
+    for (element, by) in list {
+        let e = eval(element, row, collations)?;
+        match order(by, &x, &e, *span, collations)? {
+            Some(Ordering::Equal) => return boolean(Some(!*negated)),
+            Some(_) => {}
+            None => null = true,
+        }
+    }
+    boolean(if null { None } else { Some(*negated) })
+}
+
+fn is_null<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::IsNull { operand, negated } = bound else {
+        unreachable!("is_null() is given IS NULL");
+    };
+    let value = eval(operand, row, collations)?;
+    boolean(Some(value.is_null() != *negated))
+}
+
+fn is_boolean<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::IsBoolean {
+        operand,
+        value,
+        negated,
+    } = bound
+    else {
+        unreachable!("is_boolean() is given IS TRUE or IS FALSE");
+    };
+    let v = eval(operand, row, collations)?;
+    boolean(Some((truth(&v) == Some(*value)) != *negated))
+}
+
+fn arithmetic<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Arithmetic {
+        op,
+        left,
+        right,
+        span,
+    } = bound
+    else {
+        unreachable!("arithmetic() is given an operator of arithmetic");
+    };
+    let l = eval(left, row, collations)?;
+    let r = eval(right, row, collations)?;
+    Ok(Cow::Owned(apply(*op, &l, &r, *span)?))
+}
+
+/// `a op b`. INTEGERs give an INTEGER, and an error for a result outside `i64` or a
+/// division by zero; `/` drops the fraction, toward zero. With a REAL, the INTEGER
+/// becomes the nearest REAL and the result is IEEE 754's, which never fails.
+fn apply(op: ArithmeticOp, a: &Value, b: &Value, span: Span) -> Fails<Value> {
+    Ok(match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => Value::Null,
+        (Value::Integer(x), Value::Integer(y)) => Value::Integer(integer(op, *x, *y, span)?),
+        (Value::Integer(x), Value::Real(y)) => Value::Real(real(op, *x as f64, *y)),
+        (Value::Real(x), Value::Integer(y)) => Value::Real(real(op, *x, *y as f64)),
+        (Value::Real(x), Value::Real(y)) => Value::Real(real(op, *x, *y)),
+        _ => return Err(not_a_number(span)),
+    })
+}
+
+fn integer(op: ArithmeticOp, x: i64, y: i64, span: Span) -> Fails<i64> {
+    let result = match op {
+        ArithmeticOp::Add => x.checked_add(y),
+        ArithmeticOp::Subtract => x.checked_sub(y),
+        ArithmeticOp::Multiply => x.checked_mul(y),
+        ArithmeticOp::Divide if y == 0 => {
+            return Err(Box::new(Error::Evaluation {
+                what: "division by zero",
+                span,
+            }));
+        }
+        ArithmeticOp::Divide => x.checked_div(y),
+    };
+    result.ok_or_else(|| overflow(span))
+}
+
+fn real(op: ArithmeticOp, x: f64, y: f64) -> f64 {
+    match op {
+        ArithmeticOp::Add => x + y,
+        ArithmeticOp::Subtract => x - y,
+        ArithmeticOp::Multiply => x * y,
+        ArithmeticOp::Divide => x / y,
+    }
+}
+
+fn overflow(span: Span) -> Box<Error> {
+    Box::new(Error::Evaluation {
+        what: "integer overflow",
+        span,
+    })
+}
+
+/// What the binder lets through cannot be other than a number, but should it be.
+fn not_a_number(span: Span) -> Box<Error> {
+    Box::new(Error::Evaluation {
+        what: "a value that is not a number",
+        span,
+    })
+}
+
+fn cast<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Cast { operand, to, span } = bound else {
+        unreachable!("cast() is given a cast");
+    };
+    let value = eval(operand, row, collations)?;
+    if value.type_of() == Some(*to) {
+        return Ok(value);
+    }
+    Ok(Cow::Owned(cast::value(&value, *to, *span)?))
+}

@@ -1,0 +1,190 @@
+# The form of a query: one table of the partition or one system table, read whole,
+# with `*`, `t.*`, columns and expressions as its items and an optional `WHERE`.
+
+setup people {
+    CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
+    @insert people {
+        1, 'Ann', 31
+        2, 'Bob', NULL
+        3, 'Cy', 17
+    }
+}
+
+setup t {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    @insert t {
+        1, 'x'
+        1, NULL
+        2, 'y'
+    }
+}
+
+@setup people
+test star {
+    SELECT * FROM people;
+    @columns id INTEGER, name TEXT, age INTEGER
+    @rows {
+        1, 'Ann', 31
+        2, 'Bob', NULL
+        3, 'Cy', 17
+    }
+}
+
+@setup people
+test columns-in-another-order-and-twice {
+    SELECT age, id, age FROM people;
+    @columns age INTEGER, id INTEGER, age INTEGER
+    @rows {
+        31, 1, 31
+        NULL, 2, NULL
+        17, 3, 17
+    }
+}
+
+@setup people
+test star-beside-items-and-twice {
+    SELECT id, *, * FROM people WHERE id = 1;
+    @columns id INTEGER, id INTEGER, name TEXT, age INTEGER, id INTEGER, name TEXT, age INTEGER
+    @rows {
+        1, 1, 'Ann', 31, 1, 'Ann', 31
+    }
+}
+
+@setup t
+test columns-and-a-where {
+    SELECT a, b FROM t WHERE a = 1 AND b IS NOT NULL;
+    @columns a INTEGER, b TEXT
+    @rows {
+        1, 'x'
+    }
+    SELECT b FROM t WHERE a = 1;
+    @columns b TEXT
+    @rows {
+        'x'
+        NULL
+    }
+    SELECT a FROM t WHERE a = 3;
+    @columns a INTEGER
+    @rows {}
+}
+
+test an-empty-table {
+    CREATE TABLE e (a INTEGER, b TEXT);
+    SELECT * FROM e;
+    @columns a INTEGER, b TEXT
+    @rows {}
+    SELECT b, a FROM e WHERE a = 1;
+    @columns b TEXT, a INTEGER
+    @rows {}
+}
+
+@setup people
+test rows-the-transaction-inserted {
+    @insert people {
+        4, 'Di', 40
+    }
+    SELECT name FROM people WHERE id > 2;
+    @rows {
+        'Cy'
+        'Di'
+    }
+}
+
+@setup people
+test names-by-the-rule {
+    SELECT ID, "name", Age FROM PEOPLE WHERE Id = 3;
+    @columns id INTEGER, name TEXT, age INTEGER
+    @rows {
+        3, 'Cy', 17
+    }
+    SELECT "ID" FROM people;
+           ^^^^
+    @error Name NoColumn "ID"
+    SELECT id FROM people WHERE nope = 1;
+                                ^^^^
+    @error Name NoColumn "nope"
+    SELECT * FROM "People";
+                  ^^^^^^^^
+    @error Name NoTable "People"
+    SELECT * FROM nope WHERE a = 1;
+                  ^^^^
+    @error Name NoTable "nope"
+}
+
+@setup people
+test the-table-and-its-alias {
+    SELECT p.name FROM people p WHERE p.id = 1;
+    @columns name TEXT
+    @rows {
+        'Ann'
+    }
+    SELECT P.name FROM people AS p WHERE id = 2;
+    @rows {
+        'Bob'
+    }
+    SELECT people.name FROM people p;
+           ^^^^^^
+    @error Name NoTable "people"
+    SELECT name FROM people p WHERE people.id = 1;
+                                    ^^^^^^
+    @error Name NoTable "people"
+    SELECT "P".name FROM people p;
+           ^^^
+    @error Name NoTable "P"
+    SELECT People.name FROM people WHERE PEOPLE.id = 3;
+    @rows {
+        'Cy'
+    }
+    SELECT x.name FROM people;
+           ^
+    @error Name NoTable "x"
+}
+
+@setup people
+test a-qualified-star {
+    SELECT p.* FROM people p WHERE id = 1;
+    @columns id INTEGER, name TEXT, age INTEGER
+    @rows {
+        1, 'Ann', 31
+    }
+    SELECT people.*, name FROM people WHERE id = 2;
+    @columns id INTEGER, name TEXT, age INTEGER, name TEXT
+    @rows {
+        2, 'Bob', NULL, 'Bob'
+    }
+    SELECT people.* FROM people p;
+           ^^^^^^
+    @error Name NoTable "people"
+}
+
+@setup people
+test expressions-as-items {
+    SELECT id AS n, name "The Name", age + 1, (age), (age + 1), name COLLATE nocase, NULL, CAST(id AS TEXT) FROM people WHERE id = 1;
+    @columns n INTEGER, "The Name" TEXT, "age + 1" INTEGER, age INTEGER, "(age + 1)" INTEGER, "name COLLATE nocase" TEXT, "NULL" NULL, "CAST(id AS TEXT)" TEXT
+    @rows {
+        1, 'Ann', 32, 31, 32, 'Ann', NULL, '1'
+    }
+    SELECT id = 1, age IS NULL, - id FROM people WHERE id < 3;
+    @columns "id = 1" BOOLEAN, "age IS NULL" BOOLEAN, "- id" INTEGER
+    @rows {
+        TRUE, FALSE, -1
+        FALSE, TRUE, -2
+    }
+    SELECT 1, 'a', x'00', 1.5, TRUE FROM people WHERE id = 1;
+    @columns "1" INTEGER, "'a'" TEXT, "x'00'" BLOB, "1.5" REAL, "TRUE" BOOLEAN
+    @rows {
+        1, 'a', x'00', 1.5, TRUE
+    }
+}
+
+@setup people
+test an-alias-names-the-column-and-nothing-else {
+    SELECT id AS n FROM people WHERE n = 1;
+                                     ^
+    @error Name NoColumn "n"
+    SELECT name AS id FROM people WHERE id = 1;
+    @columns id TEXT
+    @rows {
+        'Ann'
+    }
+}

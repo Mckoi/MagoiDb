@@ -1,0 +1,219 @@
+# Every cell of the cast table (`docs/sql-expressions-plan.md`, section 8): a type
+# error is refused when the plan is made; a value that does not convert is an error
+# when a row reaches it. A cast of NULL is NULL, of the cast's type.
+
+setup one {
+    CREATE TABLE one (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN);
+    @insert one {
+        5, 2.7, '12', x'6162', TRUE
+    }
+}
+
+@setup one
+test from-integer {
+    SELECT CAST(i AS INTEGER), CAST(i AS REAL), CAST(i AS TEXT), CAST(i AS BOOLEAN) FROM one;
+    @columns "CAST(i AS INTEGER)" INTEGER, "CAST(i AS REAL)" REAL, "CAST(i AS TEXT)" TEXT, "CAST(i AS BOOLEAN)" BOOLEAN
+    @rows {
+        5, 5.0, '5', TRUE
+    }
+    SELECT CAST(-5 AS TEXT), CAST(0 AS BOOLEAN), CAST(-3 AS BOOLEAN), CAST(9007199254740993 AS REAL), CAST(-9223372036854775808 AS TEXT) FROM one;
+    @rows {
+        '-5', FALSE, TRUE, 9007199254740992.0, '-9223372036854775808'
+    }
+    SELECT CAST(i AS BLOB) FROM one;
+                ^
+    @error Type "a cast of INTEGER to BLOB" INTEGER
+}
+
+@setup one
+test from-real {
+    SELECT CAST(r AS INTEGER), CAST(r AS REAL), CAST(r AS TEXT), CAST(r AS BOOLEAN) FROM one;
+    @columns "CAST(r AS INTEGER)" INTEGER, "CAST(r AS REAL)" REAL, "CAST(r AS TEXT)" TEXT, "CAST(r AS BOOLEAN)" BOOLEAN
+    @rows {
+        2, 2.7, '2.7', TRUE
+    }
+    SELECT CAST(-2.7 AS INTEGER), CAST(-0.5 AS INTEGER), CAST(-9223372036854775808.0 AS INTEGER), CAST(9223372036854774784.0 AS INTEGER) FROM one;
+    @rows {
+        -2, 0, -9223372036854775808, 9223372036854774784
+    }
+    SELECT CAST(1.0 AS TEXT), CAST(1e300 AS TEXT), CAST(-0.0 AS TEXT), CAST(0.1 AS TEXT), CAST(1e-7 AS TEXT), CAST(1.5e16 AS TEXT), CAST(1.0 / 0.0 AS TEXT), CAST(-1.0 / 0.0 AS TEXT) FROM one;
+    @rows {
+        '1.0', '1e300', '-0.0', '0.1', '1e-7', '1.5e16', 'inf', '-inf'
+    }
+    SELECT CAST(0.0 AS BOOLEAN), CAST(-0.0 AS BOOLEAN), CAST(0.5 AS BOOLEAN), CAST(0.0 / 0.0 AS BOOLEAN), CAST(1.0 / 0.0 AS BOOLEAN) FROM one;
+    @rows {
+        FALSE, FALSE, TRUE, TRUE, TRUE
+    }
+    SELECT CAST(9223372036854775808.0 AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+    SELECT CAST(-9.3e18 AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+    SELECT CAST(1.0 / 0.0 AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+    SELECT CAST(0.0 / 0.0 AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+    SELECT CAST(r AS BLOB) FROM one;
+                ^
+    @error Type "a cast of REAL to BLOB" REAL
+}
+
+@setup one
+test from-text {
+    SELECT CAST(t AS INTEGER), CAST(t AS REAL), CAST(t AS TEXT), CAST(t AS BLOB) FROM one;
+    @columns "CAST(t AS INTEGER)" INTEGER, "CAST(t AS REAL)" REAL, "CAST(t AS TEXT)" TEXT, "CAST(t AS BLOB)" BLOB
+    @rows {
+        12, 12.0, '12', x'3132'
+    }
+    SELECT CAST('+12' AS INTEGER), CAST('-12' AS INTEGER), CAST('007' AS INTEGER), CAST('-9223372036854775808' AS INTEGER), CAST('9223372036854775807' AS INTEGER) FROM one;
+    @rows {
+        12, -12, 7, -9223372036854775808, 9223372036854775807
+    }
+    SELECT CAST('1' AS REAL), CAST('1.5' AS REAL), CAST('1e3' AS REAL), CAST('-1.5E-3' AS REAL), CAST('+2' AS REAL), CAST('-0.0' AS REAL), CAST('1e-400' AS REAL), CAST('99999999999999999999' AS REAL) FROM one;
+    @rows {
+        1.0, 1.5, 1000.0, -0.0015, 2.0, -0.0, 0.0, 1e20
+    }
+    SELECT CAST('true' AS BOOLEAN), CAST('FALSE' AS BOOLEAN), CAST('TrUe' AS BOOLEAN), CAST('' AS BLOB), CAST('é' AS BLOB) FROM one;
+    @rows {
+        TRUE, FALSE, TRUE, x'', x'c3a9'
+    }
+}
+
+@setup one
+test text-that-is-nearly-a-number {
+    SELECT CAST(' 1' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('1 ' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('+' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('1.0' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('0x10' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('9223372036854775808' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('1e3' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST(' 1' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('.5' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('5.' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('1.e3' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('1e' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('1e+' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('1e999' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('0x10' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('NaN' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('inf' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('+-1' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('yes' AS BOOLEAN) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a BOOLEAN"
+    SELECT CAST('1' AS BOOLEAN) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a BOOLEAN"
+    SELECT CAST(' true' AS BOOLEAN) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a BOOLEAN"
+}
+
+@setup one
+test from-blob {
+    SELECT CAST(b AS TEXT), CAST(b AS BLOB), CAST(x'' AS TEXT) FROM one;
+    @columns "CAST(b AS TEXT)" TEXT, "CAST(b AS BLOB)" BLOB, "CAST(x'' AS TEXT)" TEXT
+    @rows {
+        'ab', x'6162', ''
+    }
+    SELECT CAST(x'ff' AS TEXT) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a BLOB that is not UTF-8"
+    SELECT CAST(b AS INTEGER) FROM one;
+                ^
+    @error Type "a cast of BLOB to INTEGER" BLOB
+    SELECT CAST(b AS REAL) FROM one;
+                ^
+    @error Type "a cast of BLOB to REAL" BLOB
+    SELECT CAST(b AS BOOLEAN) FROM one;
+                ^
+    @error Type "a cast of BLOB to BOOLEAN" BLOB
+}
+
+@setup one
+test from-boolean {
+    SELECT CAST(o AS INTEGER), CAST(o AS TEXT), CAST(o AS BOOLEAN), CAST(FALSE AS INTEGER), CAST(FALSE AS TEXT) FROM one;
+    @columns "CAST(o AS INTEGER)" INTEGER, "CAST(o AS TEXT)" TEXT, "CAST(o AS BOOLEAN)" BOOLEAN, "CAST(FALSE AS INTEGER)" INTEGER, "CAST(FALSE AS TEXT)" TEXT
+    @rows {
+        1, 'true', TRUE, 0, 'false'
+    }
+    SELECT CAST(o AS REAL) FROM one;
+                ^
+    @error Type "a cast of BOOLEAN to REAL" BOOLEAN
+    SELECT CAST(o AS BLOB) FROM one;
+                ^
+    @error Type "a cast of BOOLEAN to BLOB" BOOLEAN
+}
+
+@setup one
+test from-null {
+    SELECT CAST(NULL AS INTEGER), CAST(NULL AS REAL), CAST(NULL AS TEXT), CAST(NULL AS BLOB), CAST(NULL AS BOOLEAN) FROM one;
+    @columns "CAST(NULL AS INTEGER)" INTEGER, "CAST(NULL AS REAL)" REAL, "CAST(NULL AS TEXT)" TEXT, "CAST(NULL AS BLOB)" BLOB, "CAST(NULL AS BOOLEAN)" BOOLEAN
+    @rows {
+        NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT CAST(CAST(NULL AS INTEGER) AS BLOB) FROM one;
+                ^^^^^^^^^^^^^^^^^^^^^
+    @error Type "a cast of INTEGER to BLOB" INTEGER
+    SELECT CAST(NULL AS INTEGER) = 'a' FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`=` takes two values of one type" INTEGER, TEXT
+}
+
+@setup one
+test casts-in-comparisons {
+    SELECT i FROM one WHERE CAST(t AS INTEGER) = 12 AND CAST(i AS TEXT) = '5' AND CAST(o AS INTEGER) = 1;
+    @rows {
+        5
+    }
+    SELECT CAST(CAST(r AS TEXT) AS REAL) = r FROM one;
+    @rows {
+        TRUE
+    }
+}

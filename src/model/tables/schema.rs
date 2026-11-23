@@ -25,10 +25,12 @@
 //! written before the drop still read; nothing else of it is used, and no index names
 //! it. The live columns, those not dropped, are what the handle shows, in slot order.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use super::index::compare_value;
 use super::store::{Layout, Shape};
 use super::value::{
     Cell, ROW_ID_BYTES, SLOTS_BYTES, VERSION_BYTES, decode_cell, encode_body, encode_value,
@@ -965,6 +967,26 @@ impl Collations {
     /// The collation named `name`.
     pub(crate) fn get(&self, name: &str) -> Option<&Order> {
         self.set.get(name).map(|e| &e.order)
+    }
+
+    /// How `a` and `b` compare in an index on a column of their type: NULL first,
+    /// INTEGERs as numbers, REALs by `total_cmp`, BOOLEAN false first, BLOBs as
+    /// bytes, and TEXT by the collation named `collation`, or as bytes with `None`.
+    /// `None` if the two are of two types, or are TEXT and the set has no collation
+    /// of that name. A collation named for values that are not TEXT is not looked up.
+    ///
+    /// It is the order the indexes of `tables` keep, given a collation's name: the SQL
+    /// layer compares values with it, so that a comparison and an index agree.
+    pub fn compare(&self, collation: Option<&str>, a: &Value, b: &Value) -> Option<Ordering> {
+        let order = match (a, b) {
+            (Value::Text(_), Value::Text(_)) => match collation {
+                Some(name) => Some(self.get(name)?.as_ref()),
+                None => None,
+            },
+            _ if a.is_null() || b.is_null() || a.type_of() == b.type_of() => None,
+            _ => return None,
+        };
+        Some(compare_value(order, a, b))
     }
 
     /// The prefix function of the collation named `name`, if it has one.

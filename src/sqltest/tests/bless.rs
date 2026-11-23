@@ -75,7 +75,7 @@ const AFTER: &str = r#"setup t {
 @setup t
 test blessed {
     SELECT * FROM system.indexes;
-    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @columns schema TEXT, name TEXT, table_name TEXT, is_unique BOOLEAN, is_primary BOOLEAN, is_constraint BOOLEAN, has_prefix BOOLEAN
     @rows {
         '', 'a_idx', 't', FALSE, FALSE, FALSE, FALSE
         '', 't_pkey', 't', TRUE, TRUE, TRUE, TRUE
@@ -83,7 +83,7 @@ test blessed {
 
     # The order given, kept.
     SELECT * FROM system.indexes;
-    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @columns schema TEXT, name TEXT, table_name TEXT, is_unique BOOLEAN, is_primary BOOLEAN, is_constraint BOOLEAN, has_prefix BOOLEAN
     @rows ordered {
         '', 't_pkey', 't', TRUE, TRUE, TRUE, TRUE
         '', 'a_idx', 't', FALSE, FALSE, FALSE, FALSE
@@ -95,10 +95,11 @@ test blessed {
 
     @params 1
     SELECT * FROM system.tables;
-    @error Parameters expected 0 given 1
+    @error Parameter Unused ?1
+    @span none
 
     SELECT * FROM system.tables;
-    @columns schema, name
+    @columns schema TEXT, name TEXT
     @count 5
 
     DROP INDEX t_pkey;
@@ -112,9 +113,9 @@ test blessed {
     @span none
 
     SELECT a,
-           ^
            b FROM t;
-    @error Unsupported "a column list"
+    @columns a INTEGER, b TEXT
+    @rows {}
 
     SELECT * FROM system.index_columns;
     @rows {

@@ -15,7 +15,7 @@ use sqlparse::ast::{Ident, QualifiedName};
 use super::error::{Error, NameError};
 use super::system::{Schemas, SystemTable};
 use crate::magoi::Connector;
-use crate::model::tables::{self, CATALOG, Table, Tx};
+use crate::model::tables::{self, CATALOG, Collations, Column, Table, Tx};
 
 /// The one schema, which holds the system tables.
 pub(super) const SYSTEM: &str = "system";
@@ -118,9 +118,33 @@ pub(super) fn index_names<C: Connector>(tx: &Tx<C>) -> Result<Vec<String>, Error
 /// The stored name of the collation `ident` names, among the handle's collations
 /// ([`NameError::NoCollation`]).
 pub(super) fn collation<C: Connector>(tx: &Tx<C>, ident: &Ident) -> Result<String, Error> {
-    match find(ident, tx.db().collations().names())? {
+    collation_in(tx.db().collations(), ident)
+}
+
+/// The stored name of the collation `ident` names, among `collations`
+/// ([`NameError::NoCollation`]).
+pub(super) fn collation_in(collations: &Collations, ident: &Ident) -> Result<String, Error> {
+    match find(ident, collations.names())? {
         Some(name) => Ok(name.to_string()),
         None => Err(Error::name(NameError::NoCollation, &ident.name, ident.span)),
+    }
+}
+
+/// The position of the column `ident` names among a query's source's `columns`
+/// ([`NameError::NoColumn`]).
+pub(super) fn column(columns: &[Column], ident: &Ident) -> Result<usize, Error> {
+    let found = find(ident, columns.iter().map(Column::name))?;
+    found
+        .and_then(|name| columns.iter().position(|c| c.name() == name))
+        .ok_or_else(|| Error::name(NameError::NoColumn, &ident.name, ident.span))
+}
+
+/// Checks a qualifier, the `t` of `t.c` or `t.*`, against the one name the query's
+/// table goes by, its alias or else its stored name ([`NameError::NoTable`]).
+pub(super) fn qualifier(ident: &Ident, goes_by: &str) -> Result<(), Error> {
+    match find(ident, [goes_by])? {
+        Some(_) => Ok(()),
+        None => Err(Error::name(NameError::NoTable, &ident.name, ident.span)),
     }
 }
 

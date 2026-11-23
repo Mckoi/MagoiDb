@@ -200,6 +200,10 @@ the rest compare it.
 **The order of values**: NULL first; INTEGER and REAL as numbers (REAL by
 `f64::total_cmp`); BOOLEAN false first; TEXT by the column's collation; BLOB as bytes.
 Rows equal in every column of the index are in row id order.
+`Collations::compare(collation, a, b)` gives that order for two values of one type, TEXT
+by the collation of that name (as bytes with `None`): `None` for two types, or for a
+collation the set lacks. The SQL layer compares values with it, so that a comparison
+and an index agree ([`sql.md`](sql.md), section 5.3).
 
 **Two forms of slot.** A slot holds a row id, and in an index with a prefix, 8 bytes of
 the first column's value before it:
@@ -501,8 +505,9 @@ it to a few seconds.
 
 ## 10. What it does not do
 
-- Queries in SQL, a planner, joins, expressions, aggregates or sorting beyond an index's
-  order. `db::sql` runs the schema statements alone ([`sql.md`](sql.md)).
+- A query planner, joins, aggregates or sorting beyond an index's order. `db::sql`
+  runs the schema statements and queries on one table read whole, with expressions
+  ([`sql.md`](sql.md)), and picks no index.
 - Renaming a table, a column or an index; changing a column's type or collation;
   dropping a column with its indexes in one call.
 - Reclaiming a dropped column's space: its values stay until each row is written again.

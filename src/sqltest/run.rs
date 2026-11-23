@@ -11,8 +11,8 @@
 //! test goes on.
 
 use super::format::{
-    Detail, ErrorExpect, Expect, Insert, ParamValues, Rows, Script, SpanExpect, Statement, Step,
-    Test,
+    Columns, Detail, ErrorExpect, Expect, Insert, ParamValues, Rows, Script, SpanExpect, Statement,
+    Step, Test,
 };
 use super::report::{self, ErrorPart, Failure, Problem};
 use super::value;
@@ -389,15 +389,15 @@ pub(super) fn check(
         }
         (Expect::Result { columns, rows }, Ok(result)) => {
             if let Some(columns) = columns {
-                if columns.types.is_some() {
-                    return Err(Problem::NotBuilt(
-                        "the types in `@columns`: `ResultSet` has none until the expressions plan's step 3",
-                    ));
-                }
-                if columns.names != result.columns() {
+                // The types are compared only if the expectation gives them.
+                let given = Columns {
+                    names: result.columns().to_vec(),
+                    types: columns.types.as_ref().map(|_| result.types().to_vec()),
+                };
+                if *columns != given {
                     return Err(Problem::Columns {
-                        expected: columns.names.clone(),
-                        got: result.columns().to_vec(),
+                        expected: report::column_items(columns),
+                        got: report::column_items(&given),
                     });
                 }
             }
@@ -446,7 +446,9 @@ fn check_error(expected: &ErrorExpect, err: &sql::Error) -> Option<ErrorPart> {
     }
     let detail_matches = match (&expected.detail, report::detail_of(err)) {
         (None, _) => true,
+        // A kind written alone checks the kind alone.
         (Some(Detail::Name(kind, None)), Detail::Name(got, _)) => *kind == got,
+        (Some(Detail::Parameter(kind, None)), Detail::Parameter(got, _)) => *kind == got,
         (Some(detail), got) => *detail == got,
     };
     if !detail_matches {

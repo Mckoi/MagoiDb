@@ -6,7 +6,7 @@ use super::support::{
 };
 use crate::model::tables::{Column, Db, TableDef, Type, Value};
 use crate::sql::plan::Node;
-use crate::sql::{self, Error, NameError, Params, Span};
+use crate::sql::{self, Error, NameError, ParameterError, Params, Span};
 use crate::test_support::client_partition;
 
 /// Section 3's outline, with `DROP TABLE IF EXISTS`.
@@ -130,15 +130,19 @@ fn values_given_to_a_statement_with_no_parameters_are_refused() {
         .named(":a", Value::Integer(3));
     assert_eq!((positional.len(), named.len()), (2, 2));
     let mut tx = db.begin().unwrap();
-    for (params, given) in [(&positional, 2), (&named, 2)] {
-        match sql::execute(&mut tx, &prepared, params) {
-            Err(Error::Parameters { expected, given: g }) => assert_eq!((expected, g), (0, given)),
+    // The first value no parameter uses: by number, then named ones in the order
+    // given, the later value of `:a` taking its place after `@a`.
+    for (params, unused) in [(&positional, "?1"), (&named, "@a")] {
+        let refused = |result: Result<_, Error>| match result {
+            Err(Error::Parameter {
+                kind: ParameterError::Unused,
+                name,
+                span: None,
+            }) => assert_eq!(name, unused),
             other => panic!("not refused: {other:?}"),
-        }
-        match sql::create_plan(&tx, &prepared, params) {
-            Err(Error::Parameters { expected, given: g }) => assert_eq!((expected, g), (0, given)),
-            other => panic!("not refused: {other:?}"),
-        }
+        };
+        refused(sql::execute(&mut tx, &prepared, params).map(|_| ()));
+        refused(sql::create_plan(&tx, &prepared, params).map(|_| ()));
     }
     // Nothing was dropped, and a statement the layer does not run is refused as that
     // first, values or not.
@@ -237,7 +241,8 @@ fn create_plan_gives_the_plan_execute_runs_and_edits_nothing() {
         "CREATE TABLE x (a TEXT COLLATE klingon)",
         "CREATE TABLE x (a INTEGER, A TEXT)",
         "SELECT * FROM system.nothing",
-        "SELECT name FROM system.tables",
+        "SELECT nope FROM system.tables",
+        "SELECT name FROM system.tables WHERE 1",
         "CREATE INDEX x ON nope (a)",
         "CREATE INDEX x ON users (nope)",
         "CREATE INDEX x ON users (a) WHERE a > 0",

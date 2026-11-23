@@ -1,0 +1,173 @@
+# Arithmetic on INTEGER and REAL: two INTEGERs give an INTEGER, a result outside
+# `i64` and a division by zero are errors, and `/` drops the fraction toward zero;
+# with a REAL the INTEGER becomes the nearest REAL, and REAL arithmetic is IEEE 754's,
+# which never fails. An error is raised only when a row reaches it.
+
+setup nums {
+    CREATE TABLE nums (i INTEGER, r REAL);
+    @insert nums {
+        7, 2.0
+    }
+}
+
+setup ends {
+    CREATE TABLE ends (mx INTEGER, mn INTEGER);
+    @insert ends {
+        9223372036854775807, -9223372036854775808
+    }
+}
+
+setup zs {
+    CREATE TABLE z (x INTEGER);
+    CREATE TABLE empty (x INTEGER);
+    @insert z {
+        0
+        5
+    }
+}
+
+@setup nums
+test each-operator-on-each-pair {
+    SELECT i + 2, i - 2, i * 2, i / 2 FROM nums;
+    @columns "i + 2" INTEGER, "i - 2" INTEGER, "i * 2" INTEGER, "i / 2" INTEGER
+    @rows {
+        9, 5, 14, 3
+    }
+    SELECT i + r, i - r, i * r, i / r FROM nums;
+    @columns "i + r" REAL, "i - r" REAL, "i * r" REAL, "i / r" REAL
+    @rows {
+        9.0, 5.0, 14.0, 3.5
+    }
+    SELECT r + i, r - i, r * i, r / i FROM nums;
+    @columns "r + i" REAL, "r - i" REAL, "r * i" REAL, "r / i" REAL
+    @rows {
+        9.0, -5.0, 14.0, 0.2857142857142857
+    }
+    SELECT r + r, r - r, r * r, r / r, 0.1 + 0.2 FROM nums;
+    @columns "r + r" REAL, "r - r" REAL, "r * r" REAL, "r / r" REAL, "0.1 + 0.2" REAL
+    @rows {
+        4.0, 0.0, 4.0, 1.0, 0.30000000000000004
+    }
+    SELECT i + NULL, NULL - r, NULL * NULL, NULL / i, - NULL FROM nums;
+    @columns "i + NULL" INTEGER, "NULL - r" REAL, "NULL * NULL" NULL, "NULL / i" INTEGER, "- NULL" NULL
+    @rows {
+        NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT - i, - r, -(r - r), 1 + 2 * 3, (1 + 2) * 3, 10 - 4 - 3 FROM nums;
+    @columns "- i" INTEGER, "- r" REAL, "-(r - r)" REAL, "1 + 2 * 3" INTEGER, "(1 + 2) * 3" INTEGER, "10 - 4 - 3" INTEGER
+    @rows {
+        -7, -2.0, -0.0, 7, 9, 3
+    }
+}
+
+@setup nums
+test division {
+    SELECT 7 / 2, -7 / 2, 7 / -2, -7 / -2, 1 / 3, -1 / 3, i / 7 FROM nums;
+    @rows {
+        3, -3, -3, 3, 0, 0, 1
+    }
+    SELECT -7.5 / 2, 1.0 / 0.0, -1.0 / 0.0, i / 0.0, CAST(0.0 / 0.0 AS TEXT), 1e308 * 10.0 FROM nums;
+    @rows {
+        -3.75, inf, -inf, inf, 'NaN', inf
+    }
+    SELECT i / 0 FROM nums;
+           ^^^^^
+    @error Evaluation "division by zero"
+    SELECT 0 / 0 FROM nums;
+           ^^^^^
+    @error Evaluation "division by zero"
+}
+
+@setup ends
+test overflow-at-each-end {
+    SELECT mx + 0, mn + mx, mx - mx, mn * 1, mn / 1, mx / -1, - mx FROM ends;
+    @rows {
+        9223372036854775807, -1, 0, -9223372036854775808, -9223372036854775808, -9223372036854775807, -9223372036854775807
+    }
+    SELECT mx + 1 FROM ends;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mn + -1 FROM ends;
+           ^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mn - 1 FROM ends;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mx - -1 FROM ends;
+           ^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mx * 2 FROM ends;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mn * -1 FROM ends;
+           ^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mn / -1 FROM ends;
+           ^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT - mn FROM ends;
+           ^^^^
+    @error Evaluation "integer overflow"
+    SELECT - -9223372036854775808 FROM ends;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT mx + 1.0, mn - 1.0 FROM ends;
+    @rows {
+        9.223372036854776e18, -9.223372036854776e18
+    }
+}
+
+@setup zs
+test an-error-only-where-a-row-reaches-it {
+    SELECT x FROM empty WHERE 1 / 0 = 1;
+    @rows {}
+    SELECT - -9223372036854775808 FROM empty;
+    @rows {}
+    SELECT x FROM z WHERE 1 / 0 = 1;
+                          ^^^^^
+    @error Evaluation "division by zero"
+    SELECT x FROM z WHERE x <> 0 AND 10 / x = 2;
+    @rows {
+        5
+    }
+    SELECT x FROM z WHERE 10 / x = 2 AND x <> 0;
+                          ^^^^^^
+    @error Evaluation "division by zero"
+    SELECT x FROM z WHERE x = 0 OR 10 / x = 2;
+    @rows {
+        0
+        5
+    }
+    SELECT x FROM z WHERE FALSE AND 1 / 0 = 1;
+    @rows {}
+    SELECT x FROM z WHERE x = 5 AND (10 / x) * 2 = 4;
+    @rows {
+        5
+    }
+    SELECT 10 / x FROM z WHERE x <> 0;
+    @rows {
+        2
+    }
+}
+
+@setup nums
+test arithmetic-takes-numbers {
+    SELECT 'a' + 1 FROM nums;
+           ^^^
+    @error Type "`+` takes two numbers" TEXT
+    SELECT i - TRUE FROM nums;
+               ^^^^
+    @error Type "`-` takes two numbers" BOOLEAN
+    SELECT x'00' * i FROM nums;
+           ^^^^^
+    @error Type "`*` takes two numbers" BLOB
+    SELECT r / 'x' FROM nums;
+               ^^^
+    @error Type "`/` takes two numbers" TEXT
+    SELECT - 'x' FROM nums;
+             ^^^
+    @error Type "`-` takes a number" TEXT
+    SELECT i FROM nums WHERE i + 1;
+                             ^^^^^
+    @error Type "`WHERE` takes a BOOLEAN" INTEGER
+}
