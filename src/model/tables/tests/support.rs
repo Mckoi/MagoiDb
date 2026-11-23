@@ -29,14 +29,9 @@ pub(super) fn setup(name: &str) -> (SimCluster, Magoi<Sim>, Partition<Sim>) {
     (c, magoi, db)
 }
 
-/// A cluster, a system on it and a handle on a `tables` partition named "db". Bind all
-/// three, so that they drop in reverse order.
-pub(super) fn setup_tables(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
-    let c = client_cluster(name);
-    let magoi = c.magoi(client_settings());
-    let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
-    (c, magoi, db)
-}
+/// A cluster, a system on it and a handle on a `tables` partition named "db", shared
+/// with the SQL layer's tests.
+pub(super) use crate::test_support::setup_tables;
 
 /// The tests' commit loop on the table model: runs `f` on a new transaction and
 /// commits it; a rejection worth another attempt runs `f` again on the new head after

@@ -31,6 +31,12 @@
 //! entry however many calls changed it; the merge finds what changed by comparing the
 //! schemas. A table the transaction created needs none: `Create` takes its schema as it
 //! ends.
+//!
+//! **Index names** are unique in the partition: the record at [`INDEX_NAMES`] has each
+//! index's name and its table's id. `create_table`, `load_table` and `create_index`
+//! refuse a name it has, before any edit, and add theirs; `drop_index` removes one, and
+//! `drop_table` the table's, which it reads from the table's schema. Only a change of
+//! schema writes it, so `Create`, `Drop` and `Alter` cover it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -43,8 +49,9 @@ use super::schema::{Collations, Column, Index, Schema, TableDef};
 use super::store::{self, Shape, Stored};
 use super::value::Cell;
 use super::{
-    CATALOG, Error, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value, catalog, index_key,
-    index_keys, large_key, rows_key, schema_key, sequence_key, stored, table_keys,
+    CATALOG, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value,
+    catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key, stored,
+    table_keys,
 };
 
 /// The most bytes [`Tx::load_table`] writes in one edit.
@@ -182,17 +189,22 @@ impl Covered {
                         CATALOG,
                         TABLE_IDS,
                         SCHEMA_CHANGES,
+                        INDEX_NAMES,
                         schema_key(table),
                         sequence_key(table),
                     ]);
                 }
                 LogEntry::Drop { table, .. } => {
-                    covered.keys.extend([CATALOG, TABLE_IDS, SCHEMA_CHANGES]);
+                    covered
+                        .keys
+                        .extend([CATALOG, TABLE_IDS, SCHEMA_CHANGES, INDEX_NAMES]);
                     covered.ranges.push(table_keys(table));
                 }
-                // The schema, and the indexes it adds and drops.
+                // The schema, and the indexes it adds and drops, with their names.
                 LogEntry::Alter { table } => {
-                    covered.keys.extend([SCHEMA_CHANGES, schema_key(table)]);
+                    covered
+                        .keys
+                        .extend([SCHEMA_CHANGES, INDEX_NAMES, schema_key(table)]);
                     covered.ranges.push(index_keys(table));
                 }
                 // Each table with row entries has one: its rows change the table's
@@ -475,13 +487,15 @@ impl<C: Connector> Tx<C> {
     }
 
     /// Creates a table, and returns its handle. Refused if the name exists
-    /// ([`Error::TableExists`]), or the definition is not one
+    /// ([`Error::TableExists`]), an index's name is one any table's index has
+    /// ([`Error::IndexExists`]), or the definition is not one
     /// ([`Error::BadDefinition`], [`Error::DuplicateColumn`], [`Error::NoCollation`]).
     pub fn create_table(&mut self, def: &TableDef<'_>) -> Result<Table, magoi::Error> {
         let schema = Schema::define(def, &self.db.shared.collations)?;
-        if catalog::lookup(&self.tx, def.name)?.is_some() {
+        if catalog::TABLES.lookup(&self.tx, def.name)?.is_some() {
             return Err(Error::TableExists(def.name.to_string()).into());
         }
+        catalog::check_index_names(&self.tx, def.indexes.iter().map(Index::name))?;
         let first = !self.schema_changed;
         let id = self.steps(|tx| {
             let id = catalog::create(tx, &schema)?;
@@ -512,9 +526,10 @@ impl<C: Connector> Tx<C> {
     ) -> Result<Table, magoi::Error> {
         let collations = &self.db.shared.collations;
         let schema = Schema::define(def, collations)?;
-        if catalog::lookup(&self.tx, def.name)?.is_some() {
+        if catalog::TABLES.lookup(&self.tx, def.name)?.is_some() {
             return Err(Error::TableExists(def.name.to_string()).into());
         }
+        catalog::check_index_names(&self.tx, def.indexes.iter().map(Index::name))?;
         // The table's id is given out by the first edit; nothing below depends on it.
         let shape = schema.shape(0);
         let indexes = Ix::all(0, &schema, collations)?;
@@ -571,16 +586,25 @@ impl<C: Connector> Tx<C> {
         Ok(Table { id, schema })
     }
 
-    /// Drops the table named `name`, with every row and record it has. Refused if there
-    /// is none ([`Error::NoTable`]).
+    /// Drops the table named `name`, with every row and record it has, and its
+    /// indexes' names. Refused if there is none ([`Error::NoTable`]).
     pub fn drop_table(&mut self, name: &str) -> Result<(), magoi::Error> {
-        let Some(id) = catalog::lookup(&self.tx, name)? else {
+        let Some(id) = catalog::TABLES.lookup(&self.tx, name)? else {
             return Err(Error::NoTable(name.to_string()).into());
+        };
+        let Some(schema) = catalog::schema(&self.tx, id)? else {
+            return Err(Error::malformed(
+                schema_key(id),
+                "a catalog name without its schema",
+            ));
         };
         let first = !self.schema_changed;
         self.steps(|tx| {
             count_schema_change(tx, first)?;
-            catalog::remove(tx, name)?;
+            catalog::TABLES.remove(tx, name)?;
+            for index in &schema.indexes {
+                catalog::remove_index_name(tx, index.def.name(), id)?;
+            }
             let keys: Vec<RecordKey> = tx.keys(table_keys(id)).collect::<Result<_, _>>()?;
             for key in keys {
                 tx.put(key, &[])?;
@@ -648,12 +672,14 @@ impl<C: Connector> Tx<C> {
     /// wrote meanwhile.
     ///
     /// Refused, changing nothing, as [`create_table`](Self::create_table) refuses an
-    /// index, for a key a unique index would hold twice ([`Error::Duplicate`], naming
-    /// the first row), and, for a table of the transaction's base, if the transaction
-    /// has written rows of it ([`Error::BuildWithRows`]): such a transaction writes no
-    /// rows of the table, before the build or after.
+    /// index (a name any table's index has is [`Error::IndexExists`]), for a key a
+    /// unique index would hold twice ([`Error::Duplicate`], naming the first row), and,
+    /// for a table of the transaction's base, if the transaction has written rows of it
+    /// ([`Error::BuildWithRows`]): such a transaction writes no rows of the table,
+    /// before the build or after.
     pub fn create_index(&mut self, table: &Table, index: &Index) -> Result<Table, magoi::Error> {
         let shape = self.open(table)?;
+        catalog::check_index_names(&self.tx, [index.name()])?;
         let collations = &self.db.shared.collations;
         let (schema, id) = table.schema.with_index(index, collations)?;
         let created = self.is_created(table.id);
@@ -675,7 +701,9 @@ impl<C: Connector> Tx<C> {
         }
         let record = ix.record_of(keys)?;
         let key = index_key(table.id, id);
+        let table_id = table.id;
         let table = self.alter(table, schema, |tx| {
+            catalog::INDEXES.add(tx, index.name(), table_id)?;
             for (i, piece) in record.chunks(LOAD_PIECE).enumerate() {
                 if i == 0 {
                     tx.put(key, piece)?;
@@ -691,13 +719,17 @@ impl<C: Connector> Tx<C> {
         Ok(table)
     }
 
-    /// Drops the index named `name` and its record, and returns the table's new handle.
-    /// Refused, changing nothing, if there is none ([`Error::NoIndex`]).
+    /// Drops the index named `name`, its record and its name, and returns the table's
+    /// new handle. Refused, changing nothing, if there is none ([`Error::NoIndex`]).
     pub fn drop_index(&mut self, table: &Table, name: &str) -> Result<Table, magoi::Error> {
         self.open(table)?;
         let (schema, id) = table.schema.without_index(name)?;
         let key = index_key(table.id, id);
-        let table = self.alter(table, schema, |tx| tx.put(key, &[]))?;
+        let table_id = table.id;
+        let table = self.alter(table, schema, |tx| {
+            catalog::remove_index_name(tx, name, table_id)?;
+            tx.put(key, &[])
+        })?;
         // An index built and dropped again is no build: the merge finds no new index.
         if let Some(ids) = self.built.get_mut(&table.id) {
             ids.remove(&id);
@@ -753,7 +785,18 @@ impl<C: Connector> Tx<C> {
 
     /// Every table's name, in byte order.
     pub fn tables(&self) -> Result<Vec<String>, magoi::Error> {
-        catalog::names(&self.tx)
+        catalog::TABLES.names(&self.tx)
+    }
+
+    /// The table that has the index named `name`, in any table of the partition: one
+    /// search of the record of index names, then the table's schema record.
+    pub fn index_table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+        catalog::index_table(&self.tx, name)
+    }
+
+    /// Every index's name, in byte order: one read of the record of index names.
+    pub fn index_names(&self) -> Result<Vec<String>, magoi::Error> {
+        catalog::INDEXES.names(&self.tx)
     }
 
     /// Inserts a row of `values`, one for each column in order, and returns its id.
@@ -1224,7 +1267,17 @@ impl<C: Connector> View<C> {
 
     /// Every table's name, in byte order.
     pub fn tables(&self) -> Result<Vec<String>, magoi::Error> {
-        catalog::names(&self.view)
+        catalog::TABLES.names(&self.view)
+    }
+
+    /// The table that has the index named `name`, as [`Tx::index_table`] gives it.
+    pub fn index_table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+        catalog::index_table(&self.view, name)
+    }
+
+    /// Every index's name, in byte order.
+    pub fn index_names(&self) -> Result<Vec<String>, magoi::Error> {
+        catalog::INDEXES.names(&self.view)
     }
 
     /// The row's values, each large value read whole.

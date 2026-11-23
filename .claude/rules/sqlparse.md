@@ -8,7 +8,7 @@ paths:
 
 ## Project
 
-`sqlparse` is a library crate (edition 2024), a member of this workspace, that parses strings in a simplified SQL dialect and produces an AST: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`), a schema statement (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`), or `COMMIT` or `ROLLBACK`. A separate SQL layer (a query planner, and an executor that runs the other statements against `db::model::tables`) consumes the AST, so the AST types are this crate's public contract. Planning and execution are out of scope here. The SQL layer is not built yet, and `db` does not depend on `sqlparse` yet: add `sqlparse = { path = "sqlparse" }` to the root `Cargo.toml` with the first code that uses it (Cargo warns about a dependency nothing uses).
+`sqlparse` is a library crate (edition 2024), a member of this workspace, that parses strings in a simplified SQL dialect and produces an AST: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`), a schema statement (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`), or `COMMIT` or `ROLLBACK`. A separate SQL layer consumes the AST, so the AST types are this crate's public contract. Planning and execution are out of scope here. The layer's first piece is built, `db::sql` (`.claude/rules/sql.md`), and `db` depends on `sqlparse` for it: it runs `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX` and `SELECT * FROM system.<name>`, and refuses the rest; a query planner is not built.
 
 The parser is hand-written with no dependencies, and names nothing in `db`: recursive descent for statements and a Pratt parser for expressions.
 

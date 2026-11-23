@@ -3,8 +3,8 @@
 `db::model::tables` is the second data model of the library, the type `"tables"`: named
 tables of typed rows in one partition, with a schema, indexes and unique keys, whose
 commits made at the same time merge row by row. It is the foundation for a relational
-database, without the SQL: there is no query language, planner, join or expression,
-only the calls below. Everything in [`introduction.md`](introduction.md) about systems,
+database: `db::sql` ([`sql.md`](sql.md)) runs its schema statements in SQL, but there
+is no query language for rows, planner, join or expression, only the calls below. Everything in [`introduction.md`](introduction.md) about systems,
 partitions, views and commits in doubt holds for it; this file says what is its own.
 
 The rustdoc in `src/model/tables.rs` and `src/model/tables/` is the reference for each
@@ -108,6 +108,7 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `WrongType` | `Db::new` on a partition of another type. |
 | `TableExists`, `NoTable`, `TableChanged` | A name taken; no such table; a `Table` handle whose table's schema has changed since, or that names another table now. |
 | `BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`, `NoIndex` | A definition refused; a column, collation or index that is not there. |
+| `IndexExists` | An index's name that an index of the partition has, on any table (section 5). |
 | `ColumnInUse { column, index }` | `drop_column` of a column the index names. |
 | `BuildWithRows` | A transaction both built an index on a table of its base and wrote rows of it (section 6). |
 | `ColumnCount`, `WrongValue`, `NotNull`, `RowTooLong` | Values that do not fit the schema or the row. |
@@ -122,14 +123,15 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 
 | Call | What it does |
 | --- | --- |
-| `create_table(&def)` | Creates a table, and returns its `Table`. Refused if the name exists (`TableExists`) or the definition is not one (`BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`). |
-| `load_table(&def, rows)` | Creates a table and fills it with `rows`, given ids 1, 2, 3 and so on, in one call, with no search: for bulk loads (section 7). |
+| `create_table(&def)` | Creates a table, and returns its `Table`. Refused if the name exists (`TableExists`), an index's name is one the partition has (`IndexExists`), or the definition is not one (`BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`). |
+| `load_table(&def, rows)` | Creates a table and fills it with `rows`, given ids 1, 2, 3 and so on, in one call, with no search: for bulk loads (section 7). Refused as `create_table` refuses (`IndexExists` among them, before a row is read), and as `insert` refuses a row; a key a unique index would hold twice is `Duplicate`, naming the first row. |
 | `drop_table(name)` | Drops a table, every row and record with it. `NoTable` if there is none. |
 | `add_column(&table, &column, &fill)` | Adds a column, and returns the table's new `Table`. `fill` is what it holds in rows written before it; `Value::Null` for none (section 6). |
 | `drop_column(&table, name)` | Drops a column, and returns the new `Table`. `ColumnInUse` if an index names it. |
-| `create_index(&table, &index)` | Builds an index from the table's rows, and returns the new `Table`. `Duplicate` for a unique key the rows break, `BuildWithRows` (section 6). |
+| `create_index(&table, &index)` | Builds an index from the table's rows, and returns the new `Table`. `IndexExists` for a name the partition has, `Duplicate` for a unique key the rows break, `BuildWithRows` (section 6). |
 | `drop_index(&table, name)` | Drops an index, and returns the new `Table`. `NoIndex`. |
 | `table(name)`, `tables()` | A table's handle, if it exists; every table's name. |
+| `index_table(name)`, `index_names()` | The handle of the table that has the index of this name, if any; every index's name in the partition, in byte order. |
 | `insert(&table, &values)` | Inserts a row of one value for each column, and returns its id. |
 | `update(&table, row, &[(column, value)])` | Changes the named columns of a row. `NoRow`, `NoColumn`. |
 | `delete(&table, row)` | Deletes a row, and says whether it was there. |
@@ -151,8 +153,8 @@ leaves the transaction refusing to commit (`Interrupted`). Drop it and start aga
 
 ### A view: `tables::View`
 
-`table`, `tables`, `get`, `rows`, `large`, `index_from`, `index_range`, `index_len`,
-`index_at` and `head`, as on a transaction.
+`table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `large`, `index_from`,
+`index_range`, `index_len`, `index_at` and `head`, as on a transaction.
 
 ### Definitions and values
 
@@ -161,7 +163,8 @@ leaves the transaction refusing to commit (`Interrupted`). Drop it and start aga
 | `TableDef { name, columns, indexes }` | A table to create. Names of tables, columns and indexes are 1 to 255 bytes. |
 | `Column::new(name, ty)` | A nullable column; `.not_null()`, and for TEXT `.collate(name)` (`"binary"` unless you say). |
 | `Index::new(name, &columns)` | An index on one or more columns; `.unique()`, `.with_prefix()`, `.without_prefix()`. |
-| `Index::primary(name, &columns)` | The table's primary key: unique, its columns not nullable. At most one a table. |
+| `Index::primary(name, &columns)` | The table's primary key: unique, its columns not nullable, marked a constraint's. At most one a table. |
+| `Index::unique_key(name, &columns)` | A unique key: unique as `.unique()` makes an index, and marked a constraint's. |
 | `Type` | `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
 | `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. |
 | `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`. Cheap to clone. |
@@ -232,6 +235,16 @@ let ids: Vec<u64> = view
 the last; as the end, `Included(k)` ends after the last row holding `k`, and
 `Excluded(k)` before the first. `index_from(t, i, &k)` is `Included(k)` to the end, and
 an empty key is every row.
+
+**An index's name is unique in the partition**, not only in its table: `create_table`,
+`load_table` and `create_index` refuse a name any index has (`IndexExists`), before
+they change anything. `index_table(name)` finds the table that has an index, and
+`index_names()` gives every index's name. Names are matched byte for byte.
+
+**The constraint mark.** `is_constraint()` says that a key constraint made the index:
+true for `Index::primary` and `Index::unique_key`, false for an index made unique with
+`.unique()`. The model enforces nothing by it, and `drop_index` drops a marked index as
+any other; the SQL layer refuses `DROP INDEX` of one ([`sql.md`](sql.md)).
 
 **Unique keys** are checked at each call against the transaction's tree, and again in
 the merge against the head. Make changes in an order that keeps them at each call: to
@@ -336,6 +349,7 @@ Both begin from the same head; A commits first, then B:
 | Writes more rows of `t` than the limit | Builds an index on `t` | Serialization failure, table `t` |
 | Builds an index on `t` | Inserts into `t` | Serialization failure, table `t` |
 | Creates `x`, drops a table, or alters any table | Alters `t`, or creates or drops a table | Serialization failure, the catalog (a drop of `t` after an alter of `t`: table `t`) |
+| Builds index `i` on `t` | Builds index `i` on `u` | Serialization failure, the catalog; run again, `IndexExists` |
 | Alters `t` | Leases ids of `t` | Merged |
 
 ## 7. Row ids
@@ -487,7 +501,8 @@ it to a few seconds.
 
 ## 10. What it does not do
 
-- SQL, a planner, joins, expressions, aggregates or sorting beyond an index's order.
+- Queries in SQL, a planner, joins, expressions, aggregates or sorting beyond an index's
+  order. `db::sql` runs the schema statements alone ([`sql.md`](sql.md)).
 - Renaming a table, a column or an index; changing a column's type or collation;
   dropping a column with its indexes in one call.
 - Reclaiming a dropped column's space: its values stay until each row is written again.

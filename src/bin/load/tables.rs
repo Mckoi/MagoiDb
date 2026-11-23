@@ -31,17 +31,27 @@ use crate::clients::{Rng, Sample};
 use crate::options::Options;
 use crate::report::{Summary, fmt_d};
 
-/// The tables, each named for its index and holding it as `ix` (`three` holds `k`,
+/// The tables, each named for its index and holding it as `ix_` and the table's name
+/// ([`index_of`]), since an index's name is unique in the partition (`three` holds `k`,
 /// `t` and `s`).
 fn tables() -> Vec<(&'static str, Vec<Index>)> {
     vec![
         ("plain", vec![]),
-        ("k", vec![Index::new("ix", &["k"])]),
-        ("k_np", vec![Index::new("ix", &["k"]).without_prefix()]),
-        ("t_p", vec![Index::new("ix", &["t"]).with_prefix()]),
-        ("t", vec![Index::new("ix", &["t"])]),
-        ("s_p", vec![Index::new("ix", &["s"]).with_prefix()]),
-        ("s", vec![Index::new("ix", &["s"])]),
+        ("k", vec![Index::new(index_of("k"), &["k"])]),
+        (
+            "k_np",
+            vec![Index::new(index_of("k_np"), &["k"]).without_prefix()],
+        ),
+        (
+            "t_p",
+            vec![Index::new(index_of("t_p"), &["t"]).with_prefix()],
+        ),
+        ("t", vec![Index::new(index_of("t"), &["t"])]),
+        (
+            "s_p",
+            vec![Index::new(index_of("s_p"), &["s"]).with_prefix()],
+        ),
+        ("s", vec![Index::new(index_of("s"), &["s"])]),
         (
             "three",
             vec![
@@ -51,6 +61,11 @@ fn tables() -> Vec<(&'static str, Vec<Index>)> {
             ],
         ),
     ]
+}
+
+/// The name of the one index of the table `table`.
+fn index_of(table: &str) -> String {
+    format!("ix_{table}")
 }
 
 pub(crate) fn columns() -> Vec<Column> {
@@ -229,7 +244,7 @@ fn run_size(options: &Options, n: u64, ops: usize, limit: Duration, budget: usiz
                 };
                 if *name != "plain" && *name != "three" {
                     let view = db.view().map_err(|e| e.to_string())?;
-                    let index = "ix";
+                    let index = &index_of(name);
                     let samples = repeat(ops, limit, || {
                         let i = 1 + rng.below(n);
                         let k = key(name, i);

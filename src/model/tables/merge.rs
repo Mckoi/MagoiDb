@@ -7,12 +7,13 @@
 //!    - `Lease`: the table's schema must be on the merged tree; the sequence there
 //!      gets `n` more.
 //!    - `Create`: the catalog, the table ids and the schema count must be as in the
-//!      base; all three are taken from the proposal, with the new table's schema and
-//!      sequence.
+//!      base; all three are taken from the proposal, with the record of index names,
+//!      the new table's schema and sequence.
 //!    - `Drop`: the table's schema and rows record must be as in the base, then the
 //!      same as `Create`; the three are taken, and every key of the table is removed.
 //!    - `Alter` (`docs/schema-change-plan.md`, section 7): the schema count must be as
-//!      in the base, so no other commit changed a schema since, and it is taken. The
+//!      in the base, so no other commit changed a schema since, and it is taken, with
+//!      the record of index names. The
 //!      proposal's schema must follow from the base's by the handle's changes, or the
 //!      log does not read; it is taken. Each index it dropped loses its record; each it
 //!      added is taken from the proposal if the head left the table's rows record as in
@@ -44,7 +45,11 @@
 //! Every change to the catalog conflicts with every other: two creates at once take
 //! the same table id from their base, so the rule also keeps table ids unique. Every
 //! change of schema, a create, a drop or an alter, conflicts with every other, on any
-//! table, through the schema count.
+//! table, through the schema count. The record of index names is written only by a
+//! change of schema, so when the count is as in the base the head's record is the
+//! base's, and the proposal's is taken with the count: an index's name checked on the
+//! base holds on the head. It is not checked against the schemas, as the catalog is
+//! not.
 //!
 //! The merge reads a row from the proposal, and the values of indexed columns, large
 //! ones included, from the proposal and the merged tree; it trusts the types and
@@ -88,8 +93,8 @@ use super::schema::{Collations, Schema};
 use super::store::{Shape, Stored};
 use super::value::Cell;
 use super::{
-    CATALOG, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog, index_key, large_key,
-    rows_key, schema_key, sequence_key, table_keys,
+    CATALOG, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog, index_key,
+    large_key, rows_key, schema_key, sequence_key, table_keys,
 };
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
@@ -468,12 +473,14 @@ fn take_catalog<S: BlockStore>(merge: &mut Merge<'_, S>) -> Result<(), Stop> {
 
 /// Takes the schema count from the proposal, if the head left it as in the base: no
 /// other commit changed a schema since. Otherwise a serialization failure with table 0,
-/// as a clash on the catalog is.
+/// as a clash on the catalog is. The record of index names is taken with it: only a
+/// change of schema writes it, so the head's is the base's.
 fn take_schema_count<S: BlockStore>(merge: &mut Merge<'_, S>) -> Result<(), Stop> {
     if !merge.unchanged(SCHEMA_CHANGES)? {
         return Err(serialization(0, 0));
     }
     merge.take(SCHEMA_CHANGES)?;
+    merge.take(INDEX_NAMES)?;
     Ok(())
 }
 

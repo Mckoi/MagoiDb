@@ -89,7 +89,12 @@
 //!
 //! Table ids run from 1 to `u32::MAX - 1`. The model's own records are at the system
 //! keys, inside table `u32::MAX`, which is never issued: [`STAMP`], [`LOG`],
-//! [`CATALOG`], [`TABLE_IDS`] and [`SCHEMA_CHANGES`].
+//! [`CATALOG`], [`TABLE_IDS`], [`SCHEMA_CHANGES`] and [`INDEX_NAMES`].
+//!
+//! **Index names** are unique in the partition, not only in a table:
+//! [`Tx::create_table`], [`Tx::load_table`] and [`Tx::create_index`] refuse a name any
+//! table's index has ([`Error::IndexExists`]), and [`Tx::index_table`] finds the table
+//! that has an index of a name.
 
 mod catalog;
 mod handle;
@@ -197,6 +202,11 @@ pub const TABLE_IDS: RecordKey = RecordKey::from_u128(u128::MAX - 3);
 /// it.
 pub const SCHEMA_CHANGES: RecordKey = RecordKey::from_u128(u128::MAX - 4);
 
+/// The record of index names: every index's name, to the id of the table that has it,
+/// in the catalog's form. Only a change of schema writes it, so the merge takes it with
+/// the schema count.
+pub const INDEX_NAMES: RecordKey = RecordKey::from_u128(u128::MAX - 5);
+
 /// The longest row entry, in bytes, without the `0xFF` that ends it: the row id, the
 /// version, the null bits and the values, escaped. It is `DelimitedList`'s default
 /// entry limit, so a search of the rows record reads small entries.
@@ -297,6 +307,9 @@ pub enum Error {
     BuildWithRows(String),
     /// No index of this name.
     NoIndex(String),
+    /// `create_table`, `load_table` or `create_index`: an index of this name exists, on
+    /// any table of the partition.
+    IndexExists(String),
     /// A unique index already holds the key for the row named here.
     Duplicate { index: String, row: u64 },
     /// `update`: the table has no row of this id.
@@ -369,6 +382,7 @@ impl fmt::Display for Error {
                 "a transaction that builds an index on {name:?} writes no rows of it"
             ),
             Error::NoIndex(name) => write!(f, "no index {name:?}"),
+            Error::IndexExists(name) => write!(f, "the index {name:?} exists"),
             Error::Duplicate { index, row } => {
                 write!(f, "the unique index {index:?} holds the key for row {row}")
             }

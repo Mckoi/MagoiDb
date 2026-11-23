@@ -10,7 +10,7 @@ use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
 use crate::magoi::{self, Connector, Head, Magoi, Partition, RecordKey, Settings, TreeCaps};
-use crate::model::{Backoff, named, worth_another_attempt};
+use crate::model::{Backoff, named, tables, worth_another_attempt};
 use crate::partition::{
     PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
 };
@@ -450,6 +450,18 @@ pub(crate) fn client_partition(
 ) -> Partition<SimConnector> {
     magoi.create_partition(name, kind, client_caps()).unwrap();
     magoi.partition(name).unwrap()
+}
+
+/// A cluster, a system on it and a handle on a `tables` partition named "db", for the
+/// tests of the table model and of the SQL layer. Bind all three, so that they drop in
+/// reverse order.
+pub(crate) fn setup_tables(
+    name: &str,
+) -> (SimCluster, Magoi<SimConnector>, tables::Db<SimConnector>) {
+    let c = client_cluster(name);
+    let magoi = c.magoi(client_settings());
+    let db = tables::Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
+    (c, magoi, db)
 }
 
 /// Where a [`SimConnector`]'s addresses start: above [`SimCluster::endpoint`]'s and

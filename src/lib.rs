@@ -10,6 +10,7 @@ pub mod magoi;
 pub mod model;
 pub mod partition;
 pub mod service;
+pub mod sql;
 pub mod transport;
 pub mod wire;
 

@@ -1,0 +1,158 @@
+//! Names (`docs/sql-layer-plan.md`, section 4): the rule that matches a name as
+//! written against stored names, and every lookup the layer makes. Nothing else in the
+//! layer reads the catalog, and no lookup of a name reads every table's schema: only
+//! [`schemas`], for a system table's rows, does.
+//!
+//! - **A quoted name matches exactly.**
+//! - **An unquoted name matches without regard to ASCII case.** A stored name spelled
+//!   exactly as written is taken; otherwise the one stored name that matches, and
+//!   several are [`NameError::Ambiguous`].
+//! - **A new name** must not equal a stored name of its kind without regard to ASCII
+//!   case, quoted or not, and is stored as written.
+
+use sqlparse::ast::{Ident, QualifiedName};
+
+use super::error::{Error, NameError};
+use super::system::{Schemas, SystemTable};
+use crate::magoi::Connector;
+use crate::model::tables::{self, CATALOG, Table, Tx};
+
+/// The one schema, which holds the system tables.
+pub(super) const SYSTEM: &str = "system";
+
+/// The stored name `ident` finds among `stored`, by the rule: `None` if none matches,
+/// [`NameError::Ambiguous`] if several match and none is spelled as written.
+pub(super) fn find<'a>(
+    ident: &Ident,
+    stored: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<&'a str>, Error> {
+    let name = &*ident.name;
+    let mut inexact = None;
+    let mut several = false;
+    for s in stored {
+        if s == name {
+            return Ok(Some(s));
+        }
+        if !ident.quoted && s.eq_ignore_ascii_case(name) {
+            several |= inexact.is_some();
+            inexact = Some(s);
+        }
+    }
+    if several {
+        return Err(Error::name(NameError::Ambiguous, name, ident.span));
+    }
+    Ok(inexact)
+}
+
+/// Whether the new name `name` is taken: equal to one of `stored` without regard to
+/// ASCII case.
+pub(super) fn taken<'a>(name: &str, mut stored: impl Iterator<Item = &'a str>) -> bool {
+    stored.any(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// The name of a table or an index of the partition, which a schema statement makes,
+/// drops or names: a qualifier is [`NameError::NoSchema`], or [`Error::Invalid`] if
+/// it is `system`, whose tables cannot be made, dropped or indexed.
+pub(super) fn unqualified(name: &QualifiedName) -> Result<&Ident, Error> {
+    if let Some(schema) = &name.schema {
+        if find(schema, [SYSTEM])?.is_some() {
+            return Err(Error::Invalid {
+                what: "the tables of the schema `system` cannot be changed",
+                span: schema.span,
+            });
+        }
+        return Err(Error::name(NameError::NoSchema, &schema.name, schema.span));
+    }
+    Ok(&name.name)
+}
+
+/// The table of the partition that `ident` names: one search of the catalog, and if
+/// that finds nothing and the name is unquoted, every table's name, then the match.
+pub(super) fn table<C: Connector>(tx: &Tx<C>, ident: &Ident) -> Result<Option<Table>, Error> {
+    if let Some(table) = tx.table(&ident.name)? {
+        return Ok(Some(table));
+    }
+    if ident.quoted {
+        return Ok(None);
+    }
+    let names = tx.tables()?;
+    match find(ident, names.iter().map(String::as_str))? {
+        Some(name) => Ok(tx.table(name)?),
+        None => Ok(None),
+    }
+}
+
+/// Whether a new table may not be called `ident`: a table's name equals it without
+/// regard to ASCII case. Every table's name is read.
+pub(super) fn table_taken<C: Connector>(tx: &Tx<C>, ident: &Ident) -> Result<bool, Error> {
+    let names = tx.tables()?;
+    Ok(taken(&ident.name, names.iter().map(String::as_str)))
+}
+
+/// The index `ident` names, and the table that has it: one search of the record of
+/// index names, then its table's schema; and if that finds nothing and the name is
+/// unquoted, every index's name, then the match.
+pub(super) fn index<C: Connector>(
+    tx: &Tx<C>,
+    ident: &Ident,
+) -> Result<Option<(Table, String)>, Error> {
+    if let Some(table) = tx.index_table(&ident.name)? {
+        return Ok(Some((table, ident.name.to_string())));
+    }
+    if ident.quoted {
+        return Ok(None);
+    }
+    let names = index_names(tx)?;
+    let Some(name) = find(ident, names.iter().map(String::as_str))? else {
+        return Ok(None);
+    };
+    Ok(tx.index_table(name)?.map(|table| (table, name.to_string())))
+}
+
+/// Every index's name in the database, from the record of index names alone: what a
+/// new index's name is checked against.
+pub(super) fn index_names<C: Connector>(tx: &Tx<C>) -> Result<Vec<String>, Error> {
+    Ok(tx.index_names()?)
+}
+
+/// The stored name of the collation `ident` names, among the handle's collations
+/// ([`NameError::NoCollation`]).
+pub(super) fn collation<C: Connector>(tx: &Tx<C>, ident: &Ident) -> Result<String, Error> {
+    match find(ident, tx.db().collations().names())? {
+        Some(name) => Ok(name.to_string()),
+        None => Err(Error::name(NameError::NoCollation, &ident.name, ident.span)),
+    }
+}
+
+/// The system table `schema.name` names: the qualifier must be `system`
+/// ([`NameError::NoSchema`]), and the name one of its tables ([`NameError::NoTable`]).
+pub(super) fn system_table(schema: &Ident, name: &Ident) -> Result<SystemTable, Error> {
+    if find(schema, [SYSTEM])?.is_none() {
+        return Err(Error::name(NameError::NoSchema, &schema.name, schema.span));
+    }
+    let found = find(name, SystemTable::ALL.iter().map(|t| t.name()))?;
+    SystemTable::ALL
+        .into_iter()
+        .find(|t| Some(t.name()) == found)
+        .ok_or_else(|| Error::name(NameError::NoTable, &name.name, name.span))
+}
+
+/// What a system table's rows are made from: every table's name, from the catalog
+/// alone, and if `read_schemas` every table's schema record, one each.
+pub(super) fn schemas<C: Connector>(tx: &Tx<C>, read_schemas: bool) -> Result<Schemas, Error> {
+    let names = tx.tables()?;
+    let mut tables = Vec::new();
+    if read_schemas {
+        for name in &names {
+            let Some(table) = tx.table(name)? else {
+                let err = tables::Error::Malformed {
+                    key: CATALOG,
+                    why: "a name the catalog lists and does not find",
+                };
+                return Err(crate::magoi::Error::from(err).into());
+            };
+            tables.push(table);
+        }
+    }
+    Ok(Schemas { names, tables })
+}

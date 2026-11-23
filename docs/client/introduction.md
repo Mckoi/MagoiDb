@@ -14,10 +14,11 @@ replication), which `CLAUDE.md` and the plans in `docs/` describe.
 | [`merge-functions.md`](merge-functions.md) | How commits made at the same time are accepted, merged or rejected: `HeadOnly`, `named`, and writing a data model of your own with `db::model` |
 | [`collections.md`](collections.md) | `db::collections`: lists, sets and maps, each stored in one record, built on this API |
 | [`tables.md`](tables.md) | `db::model::tables`: the second model, tables of typed rows with indexes and unique keys, merged row by row |
+| [`sql.md`](sql.md) | `db::sql`: SQL on a `tables` transaction: the schema statements, and the schema read as rows from the system tables |
 
 Every snippet in these files was compiled and run on a local system on 20 November
-2026 (those of `tables.md` on 21 November 2026), as was every row of the two-client
-table in `merge-functions.md`. The one
+2026 (those of `tables.md` on 21 November 2026, those of `sql.md` on 23 November 2026),
+as was every row of the two-client table in `merge-functions.md`. The one
 exception is the `InDoubt` example, which was compiled only, as was the `InDoubt` arm
 of the commit loop in `transactions.md`. The rustdoc in `src/magoi.rs`, `src/magoi/`,
 `src/model.rs` and `src/model/` is the reference for each call.
@@ -307,6 +308,23 @@ assert!(matches!(named::Error::of(&err), Some(named::Error::Exists(_))));
 `Error` converts to and from `io::Error` without losing the error inside, so `?` works
 on handle calls in a function that returns `Error`.
 
+### SQL: `db::sql`
+
+A `tables` partition takes SQL too, on a `tables::Tx` the caller begins and commits
+([`sql.md`](sql.md)): `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, and
+`SELECT * FROM system.<name>`, which reads the schema as rows. Every other statement is
+refused.
+
+| Call | What it does |
+| --- | --- |
+| `sql::prepare(text)` | Parses one statement into a `Prepared`, which runs in any transaction any number of times. |
+| `Params::new()` | The values of the parameters: none, for every statement the layer runs. |
+| `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there; a `ResultSet` (`columns`, `rows`). A refused statement changes nothing. |
+| `sql::create_plan(&tx, &prepared, &params)` | The plan `execute` would run, made and not run. |
+
+Its errors are a `sql::Error`; what `tables` and the layers below refuse is inside
+`sql::Error::Db`.
+
 ## 5. Records and keys
 
 - A key is any `u128`: `RecordKey::from_u128(n)`, and `as_u128()` back. Keys are ordered
@@ -423,8 +441,10 @@ Do not look for these, and do not write code that assumes them:
   ([`transactions.md`](transactions.md), section 7).
 - Conflicts on records a transaction only read. A name relied on with `open` is the one
   read that is checked. In a `tables` partition no read is checked.
-- A query language. `tables` gives tables, rows and indexes, and calls on them, but no
-  SQL, planner or join ([`tables.md`](tables.md), section 10).
+- A query language for rows. `tables` gives tables, rows and indexes, and calls on
+  them, and `db::sql` runs its schema statements and reads the schema as rows
+  ([`sql.md`](sql.md)), but there is no query on rows, planner or join
+  ([`tables.md`](tables.md), section 10).
 - Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their
   blocks behind.

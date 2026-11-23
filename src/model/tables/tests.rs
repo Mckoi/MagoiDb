@@ -8,6 +8,7 @@ mod catalog;
 mod catch_up;
 mod codec;
 mod faults;
+mod index_names;
 mod indexes;
 mod keys;
 mod leases;

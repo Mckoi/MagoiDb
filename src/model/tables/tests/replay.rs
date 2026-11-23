@@ -23,20 +23,20 @@ fn columns() -> Vec<Column> {
     ]
 }
 
-/// Tables `t` and `u`, each with a unique index on `k`, and ids reserved for both.
+/// Tables `t` and `u`, each with a unique index on `k` (`k` on `t`, `u_k` on `u`: an
+/// index's name is unique in the partition), and ids reserved for both.
 fn two_tables(db: &Db<Sim>) -> (Table, Table) {
     let cols = columns();
-    let indexes = [Index::new("k", &["k"]).unique()];
     let mut tx = db.begin().unwrap();
-    let mut make = |name| {
+    let mut make = |name, index: &str| {
         tx.create_table(&TableDef {
             name,
             columns: &cols,
-            indexes: &indexes,
+            indexes: &[Index::new(index, &["k"]).unique()],
         })
         .unwrap()
     };
-    let (t, u) = (make("t"), make("u"));
+    let (t, u) = (make("t", "k"), make("u", "u_k"));
     tx.commit().unwrap();
     db.reserve_ids(&t, 16).unwrap();
     db.reserve_ids(&u, 16).unwrap();
@@ -47,11 +47,12 @@ fn row(k: i64, data: Value) -> Vec<Value> {
     vec![Value::Integer(k), data]
 }
 
-/// The row ids of index `k`, in its order, at `head`.
+/// The row ids of the table's index on `k`, in its order, at `head`.
 fn by_k(db: &Db<Sim>, head: Head, table: &Table) -> Vec<u64> {
+    let index = table.indexes().next().expect("the index on k").name();
     db.view_at(head.index)
         .unwrap()
-        .index_from(table, "k", &[])
+        .index_from(table, index, &[])
         .unwrap()
         .map(Result::unwrap)
         .collect()
@@ -245,7 +246,7 @@ fn two_drops_conflict_and_a_drop_merges_beside_other_tables_writes() {
             &TableDef {
                 name: "v",
                 columns: &cols,
-                indexes: &[Index::new("k", &["k"])],
+                indexes: &[Index::new("v_k", &["k"])],
             },
             (0..5).map(|k| row(k, Value::blob(vec![2; 400]))),
         )

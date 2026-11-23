@@ -14,8 +14,9 @@
 //! column that is not TEXT. Types are 0 INTEGER, 1 REAL, 2 TEXT, 3 BLOB, 4 BOOLEAN;
 //! layouts are 0 for rows. A column's flags are 1 nullable, 2 dropped and 4 a fill
 //! value, which follows the collation only with its flag, encoded as a row holds a
-//! value of the column's type, never large. An index's flags are 1 unique, 2 primary
-//! and 4 a prefix in each slot, and its columns are named by id, in the index's order.
+//! value of the column's type, never large. An index's flags are 1 unique, 2 primary,
+//! 4 a prefix in each slot and 8 a constraint's (set for a primary key, and only on a
+//! unique index), and its columns are named by id, in the index's order.
 //!
 //! **Slots** (`docs/schema-change-plan.md`, section 4). The columns are the table's
 //! slots, every column made, in the order made: slot `i` (from 0 here) holds the
@@ -105,7 +106,8 @@ impl Column {
 }
 
 /// An index of a table being defined: a name, its columns in order, whether it is
-/// unique or the table's primary key, and its slots' form.
+/// unique or the table's primary key, whether a constraint made it, and its slots'
+/// form.
 ///
 /// A slot holds a row id, and in some indexes a prefix of the value of the index's
 /// first column before it, which settles most comparisons without reading the row. An
@@ -113,12 +115,20 @@ impl Column {
 /// [`without_prefix`](Self::without_prefix) refuses it; one on TEXT or BLOB has it only
 /// if [`with_prefix`](Self::with_prefix) asks, and for TEXT only if the column's
 /// collation can make one.
+///
+/// **The constraint mark** says that a key constraint made the index: a primary key,
+/// or a unique key ([`unique_key`](Self::unique_key)), as against an index made unique
+/// with [`unique`](Self::unique). It is stored, and shown by
+/// [`is_constraint`](Self::is_constraint); the model enforces nothing by it, and
+/// `drop_index` drops a marked index as any other. The SQL layer refuses `DROP INDEX`
+/// of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Index {
     name: String,
     columns: Vec<String>,
     unique: bool,
     primary: bool,
+    constraint: bool,
     prefix: Option<bool>,
 }
 
@@ -130,16 +140,28 @@ impl Index {
             columns: columns.iter().map(|c| c.to_string()).collect(),
             unique: false,
             primary: false,
+            constraint: false,
             prefix: None,
         }
     }
 
-    /// The table's primary key: unique, on columns that are not nullable. A table has
-    /// at most one.
+    /// The table's primary key: unique, on columns that are not nullable, and marked a
+    /// constraint's. A table has at most one.
     pub fn primary(name: impl Into<String>, columns: &[&str]) -> Self {
         Self {
             unique: true,
             primary: true,
+            constraint: true,
+            ..Self::new(name, columns)
+        }
+    }
+
+    /// A unique key: an index unique as [`unique`](Self::unique) makes one, and marked
+    /// a constraint's.
+    pub fn unique_key(name: impl Into<String>, columns: &[&str]) -> Self {
+        Self {
+            unique: true,
+            constraint: true,
             ..Self::new(name, columns)
         }
     }
@@ -186,10 +208,26 @@ impl Index {
         self.primary
     }
 
+    /// Whether a key constraint made the index: true for a primary key and for a
+    /// [`unique_key`](Self::unique_key), false for any other.
+    pub fn is_constraint(&self) -> bool {
+        self.constraint
+    }
+
     /// Whether the slots hold a prefix: for an index of a stored table, always known;
     /// for one being defined, `None` until the table is created, unless it said.
     pub fn has_prefix(&self) -> Option<bool> {
         self.prefix
+    }
+
+    /// The same index under another name, for the tests that give two tables of one
+    /// partition the same indexes: an index's name is unique in the partition.
+    #[cfg(test)]
+    pub(crate) fn renamed(self, name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..self
+        }
     }
 }
 
@@ -384,6 +422,7 @@ impl Schema {
         let mut def = index.clone();
         def.prefix = Some(prefix);
         def.unique |= def.primary;
+        def.constraint |= def.primary;
         self.indexes.push(StoredIndex {
             id: self.next_index,
             def,
@@ -649,7 +688,8 @@ impl Schema {
             out.push(
                 u8::from(index.def.unique)
                     | u8::from(index.def.primary) << 1
-                    | u8::from(index.prefixed()) << 2,
+                    | u8::from(index.prefixed()) << 2
+                    | u8::from(index.def.constraint) << 3,
             );
             put_name(&index.def.name, &mut out);
             out.push(u8::try_from(index.positions.len()).expect("checked"));
@@ -662,8 +702,9 @@ impl Schema {
 
     /// The schema `bytes` hold: `None` if they do not read as one, or have bytes left
     /// over. A column whose id is not its slot's, a fill value that is not of its
-    /// column's type, a next column id that is not one past the last slot, and an index
-    /// that names a dropped column, are refused.
+    /// column's type, a next column id that is not one past the last slot, an index
+    /// that names a dropped column, the constraint mark on an index that is not unique,
+    /// and a primary key without it, are refused.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = bytes;
         let layout = Layout::from_code(take_u8(&mut r)?)?;
@@ -719,7 +760,8 @@ impl Schema {
         for _ in 0..n {
             let id = take_u16(&mut r)?;
             let flags = take_u8(&mut r)?;
-            if flags >> 3 != 0 {
+            let (unique, primary, constraint) = (flags & 1 != 0, flags & 2 != 0, flags & 8 != 0);
+            if flags >> 4 != 0 || (constraint && !unique) || (primary && !constraint) {
                 return None;
             }
             let name = take_name(&mut r)?;
@@ -743,8 +785,9 @@ impl Schema {
                 def: Index {
                     name,
                     columns: names,
-                    unique: flags & 1 != 0,
-                    primary: flags & 2 != 0,
+                    unique,
+                    primary,
+                    constraint,
                     prefix: Some(flags & 4 != 0),
                 },
                 positions,

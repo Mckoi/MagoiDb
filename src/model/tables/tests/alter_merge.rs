@@ -23,19 +23,20 @@ fn columns() -> Vec<Column> {
     ]
 }
 
-/// Tables `t` and `u`, each with an index on `k` and three rows, and ids reserved.
+/// Tables `t` and `u`, each with an index on `k` (`by_k` on `t`, `u_by_k` on `u`: an
+/// index's name is unique in the partition) and three rows, and ids reserved.
 fn two_tables(db: &Db<Sim>) -> (Table, Table) {
     let cols = columns();
     let mut tx = db.begin().unwrap();
-    let mut make = |name| {
+    let mut make = |name, index: &str| {
         tx.create_table(&TableDef {
             name,
             columns: &cols,
-            indexes: &[Index::new("by_k", &["k"])],
+            indexes: &[Index::new(index, &["k"])],
         })
         .unwrap()
     };
-    let (t, u) = (make("t"), make("u"));
+    let (t, u) = (make("t", "by_k"), make("u", "u_by_k"));
     for k in [3, 1, 2] {
         tx.insert(&t, &row(k)).unwrap();
         tx.insert(&u, &row(k)).unwrap();
@@ -325,6 +326,36 @@ fn bare_commit(
     log.finish(&mut bare).unwrap();
     bare.put(STAMP, &base.to_le_bytes()).unwrap();
     bare.commit()
+}
+
+/// An index of the base changed only in the constraint mark is a violation with no
+/// detail, as any changed index is: the handle never changes one.
+#[test]
+fn an_index_changed_only_in_its_mark_is_a_violation() {
+    let (_c, _magoi, db) = setup_tables("tables_alter_merge_mark");
+    let (t, u) = two_tables(&db);
+    let mut tx = db.begin().unwrap();
+    tx.create_index(&t, &Index::new("uq", &["k"]).unique())
+        .unwrap();
+    tx.commit().unwrap();
+    let alter = [LogEntry::Alter { table: t.id() }];
+    let result = bare_commit(
+        &db,
+        &u,
+        |tx| {
+            let mut schema = catalog::schema(tx, t.id()).unwrap().unwrap();
+            let at = schema
+                .indexes
+                .iter()
+                .position(|i| i.def.name() == "uq")
+                .unwrap();
+            assert!(!schema.indexes[at].def.is_constraint());
+            schema.indexes[at].def = Index::unique_key("uq", &["k"]).with_prefix();
+            tx.put(schema_key(t.id()), &schema.encode()).unwrap();
+        },
+        &alter,
+    );
+    assert_eq!(conflict(result), Vec::<u8>::new());
 }
 
 /// A schema that does not follow from the base's, and a log with rows of a table its

@@ -33,11 +33,12 @@ fn columns() -> Vec<Column> {
 }
 
 /// A unique index on `k` (id 1) and one on `name` with no prefix (id 2), whose
-/// comparisons read rows.
-fn indexes() -> Vec<Index> {
+/// comparisons read rows, each named for its column after `prefix`: an index's name is
+/// unique in the partition.
+fn indexes(prefix: &str) -> Vec<Index> {
     vec![
-        Index::new("k", &["k"]).unique(),
-        Index::new("name", &["name"]),
+        Index::new(format!("{prefix}k"), &["k"]).unique(),
+        Index::new(format!("{prefix}name"), &["name"]),
     ]
 }
 
@@ -61,17 +62,17 @@ fn setup(
 }
 
 /// Tables `t` and `u`, each with four rows (k 1 to 4, names `a` to `d`, row 1 with a
-/// large value) and ids reserved.
+/// large value) and ids reserved. `t`'s indexes are `k` and `name`, `u`'s `u_k` and
+/// `u_name`.
 fn two_tables(db: &Db<Sim>) -> (Table, Table) {
     let cols = columns();
-    let idx = indexes();
     let mut tx = db.begin().unwrap();
-    let mut load = |name| {
+    let mut load = |name, prefix| {
         tx.load_table(
             &TableDef {
                 name,
                 columns: &cols,
-                indexes: &idx,
+                indexes: &indexes(prefix),
             },
             [
                 row(1, "a", Value::blob(vec![1; 500])),
@@ -82,7 +83,7 @@ fn two_tables(db: &Db<Sim>) -> (Table, Table) {
         )
         .unwrap()
     };
-    let (t, u) = (load("t"), load("u"));
+    let (t, u) = (load("t", ""), load("u", "u_"));
     tx.commit().unwrap();
     db.reserve_ids(&t, 32).unwrap();
     db.reserve_ids(&u, 32).unwrap();
@@ -472,7 +473,7 @@ fn one_commit_takes_both_paths_and_is_refused_whole() {
         "u whole, t by the passes"
     );
     assert_eq!(order(&db, head, &t, "name"), [3, 4, 2, 1]);
-    assert_eq!(order(&db, head, &u, "k"), [1, 2, 4, 3]);
+    assert_eq!(order(&db, head, &u, "u_k"), [1, 2, 4, 3]);
 
     let mut a = db.begin().unwrap();
     let mut b = db.begin().unwrap();
@@ -499,7 +500,7 @@ fn many_rows_moved_in_one_merge_keep_the_index_in_order() {
             .register(&mut registry);
         let (_c, _magoi, db) = setup(&format!("tables_rows_merge_many_{cache}"), Some(registry));
         let cols = columns();
-        let idx = indexes();
+        let idx = indexes("");
         let mut tx = db.begin().unwrap();
         let names: Vec<String> = (0..40).map(|i| format!("n{i:02}")).collect();
         let t = tx

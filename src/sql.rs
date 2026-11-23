@@ -1,0 +1,124 @@
+//! The SQL layer (`docs/sql-layer-plan.md`): a statement is parsed by [`prepare`],
+//! planned against a transaction of a `tables` partition, and run on it by [`execute`].
+//!
+//! ```no_run
+//! use db::magoi::{LocalConfig, Magoi, TreeCaps};
+//! use db::model::{self, tables};
+//! use db::sql::{self, Params};
+//!
+//! let config = LocalConfig {
+//!     registry: model::registry(),
+//!     ..LocalConfig::default()
+//! };
+//! let magoi = Magoi::local("data", config)?;
+//! magoi.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
+//! let db = tables::Db::new(&magoi.partition("shop")?)?;
+//!
+//! let prepared = sql::prepare(
+//!     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, UNIQUE (name))",
+//! )?;
+//! let params = Params::new();
+//!
+//! let mut tx = db.begin()?;
+//! let result = sql::execute(&mut tx, &prepared, &params)?;
+//! assert!(result.is_empty());
+//! tx.commit()?;
+//! # Ok::<_, Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! **The pipeline.** [`prepare`] parses the text and keeps the statement; it reads no
+//! schema, so a [`Prepared`] runs in any transaction of any `tables` partition, any
+//! number of times. [`execute`] plans the statement against the transaction it is
+//! given, which reads but edits nothing, and then runs the plan: for a schema
+//! statement, one call on the transaction, which checks everything of its own before
+//! its first edit. A statement that is refused leaves the transaction as it was.
+//! [`create_plan`] gives the plan `execute` would run, without running it.
+//!
+//! **The transaction is the caller's.** `execute` neither begins nor commits: several
+//! statements, and calls of the Rust API, can run in one transaction, and all of it
+//! commits together or not at all. `COMMIT` and `ROLLBACK` are refused; a rejected
+//! commit is the caller's to run again, from `begin`, as with the Rust API.
+//!
+//! **Names.** A quoted name matches exactly; an unquoted one without regard to ASCII
+//! case, the name spelled exactly as written first. A new name may not equal a stored
+//! one of its kind without regard to ASCII case, and is stored as written.
+//!
+//! **System tables.** The schema `system` holds four tables whose rows the layer makes
+//! from the transaction's schemas at each read: `system.tables`, `system.columns`,
+//! `system.indexes` and `system.index_columns`. They list themselves, and none can be
+//! written.
+//!
+//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, and one
+//! form of query, `SELECT * FROM system.<name>`.
+//! Every other statement parses and is refused ([`Error::Unsupported`]).
+
+mod error;
+mod exec;
+mod names;
+mod params;
+mod plan;
+mod result;
+mod system;
+
+#[cfg(test)]
+mod tests;
+
+pub use error::{Error, NameError};
+pub use params::Params;
+pub use plan::Plan;
+pub use result::ResultSet;
+pub use sqlparse::{ParseError, Span};
+
+use sqlparse::ast::Statement;
+
+use crate::magoi::Connector;
+use crate::model::tables::Tx;
+
+/// A parsed statement, and its text. It holds no reference to a database: it can run
+/// in any transaction of any `tables` partition, any number of times.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    sql: String,
+    statement: Statement,
+}
+
+impl Prepared {
+    /// The text it was prepared from.
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+}
+
+/// Parses `sql`, one statement, optionally ended by `;`. Refused only if it does not
+/// parse ([`Error::Parse`]): what depends on a schema is found when it runs.
+pub fn prepare(sql: &str) -> Result<Prepared, Error> {
+    let statement = sqlparse::parse(sql).map_err(Error::Parse)?;
+    Ok(Prepared {
+        sql: sql.to_string(),
+        statement,
+    })
+}
+
+/// The plan [`execute`] would run for `prepared` in `tx` with `params`: every name
+/// resolved and everything the planner checks checked, and nothing edited. It returns
+/// every error the planner gives `execute`. A plan that is made can still be refused
+/// when it runs, by what the transaction alone checks.
+pub fn create_plan<C: Connector>(
+    tx: &Tx<C>,
+    prepared: &Prepared,
+    params: &Params,
+) -> Result<Plan, Error> {
+    plan::plan(tx, &prepared.statement, params)
+}
+
+/// Plans `prepared` against `tx` and runs it there with `params`. A statement that is
+/// refused leaves the transaction as it was, but for a failure inside the
+/// transaction's own edits, which marks it so that its commit is refused.
+pub fn execute<C: Connector>(
+    tx: &mut Tx<C>,
+    prepared: &Prepared,
+    params: &Params,
+) -> Result<ResultSet, Error> {
+    let plan = create_plan(tx, prepared, params)?;
+    exec::run(tx, plan, params)
+}

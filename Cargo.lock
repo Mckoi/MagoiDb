@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "db"
 version = "0.1.0"
+dependencies = [
+ "sqlparse",
+]
 
 [[package]]
 name = "sqlparse"

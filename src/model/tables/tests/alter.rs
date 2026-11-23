@@ -115,7 +115,7 @@ fn what_each_call_refuses_changes_nothing() {
         "NoColumn",
         "ColumnInUse",
         "NoColumn",
-        "BadDefinition",
+        "IndexExists",
         "BadDefinition",
         "NoIndex",
     ];
@@ -667,11 +667,13 @@ fn a_built_index_is_what_inserts_build() {
         tx.insert(&built, values).unwrap();
     }
     tx.commit().unwrap();
-    // On a table of the base, and committed: each index built in its own transaction.
+    // On a table of the base, and committed: each index built in its own transaction,
+    // under a name of its own, since an index's name is unique in the partition.
     let mut built = built;
     for index in &indexes {
         let mut tx = db.begin().unwrap();
-        built = tx.create_index(&built, index).unwrap();
+        let index = index.clone().renamed(format!("built_{}", index.name()));
+        built = tx.create_index(&built, &index).unwrap();
         tx.commit().unwrap();
     }
     let raw = db.partition().view().unwrap();
@@ -680,6 +682,85 @@ fn a_built_index_is_what_inserts_build() {
         assert!(!a.is_empty());
         assert_eq!(a, raw.get(index_key(built.id(), id)).unwrap(), "index {id}");
     }
+}
+
+/// The constraint mark through `create_table`, `load_table` and `create_index`, read
+/// back from a new transaction; and `drop_index` drops a marked index as any other.
+#[test]
+fn the_constraint_mark_is_kept_and_enforces_nothing() {
+    let (_c, _magoi, db) = setup_tables("tables_alter_mark");
+    let cols = columns();
+    let mut tx = db.begin().unwrap();
+    tx.create_table(&TableDef {
+        name: "made",
+        columns: &cols,
+        indexes: &[
+            Index::primary("made_pk", &["k"]),
+            Index::unique_key("made_key", &["name"]),
+            Index::new("made_unique", &["name"]).unique(),
+        ],
+    })
+    .unwrap();
+    let loaded = tx
+        .load_table(
+            &TableDef {
+                name: "loaded",
+                columns: &cols,
+                indexes: &[Index::unique_key("loaded_key", &["k"])],
+            },
+            (1..=3).map(row),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    tx.create_index(&loaded, &Index::unique_key("built_key", &["name"]))
+        .unwrap();
+    tx.commit().unwrap();
+    let tx = db.begin().unwrap();
+    let marks = |name: &str| -> Vec<(String, bool, bool, bool)> {
+        tx.table(name)
+            .unwrap()
+            .unwrap()
+            .indexes()
+            .map(|i| {
+                (
+                    i.name().to_string(),
+                    i.is_unique(),
+                    i.is_primary(),
+                    i.is_constraint(),
+                )
+            })
+            .collect()
+    };
+    let owned = |s: &str| s.to_string();
+    assert_eq!(
+        marks("made"),
+        [
+            (owned("made_pk"), true, true, true),
+            (owned("made_key"), true, false, true),
+            (owned("made_unique"), true, false, false),
+        ]
+    );
+    assert_eq!(
+        marks("loaded"),
+        [
+            (owned("loaded_key"), true, false, true),
+            (owned("built_key"), true, false, true),
+        ]
+    );
+    // A marked index is unique as any other, and the Rust API drops it.
+    drop(tx);
+    let mut tx = db.begin().unwrap();
+    let loaded = tx.table("loaded").unwrap().unwrap();
+    assert!(matches!(
+        model_err(tx.insert(&loaded, &row(1))),
+        Error::Duplicate { index, .. } if index == "loaded_key"
+    ));
+    let made = tx.table("made").unwrap().unwrap();
+    let made = tx.drop_index(&made, "made_pk").unwrap();
+    let made = tx.drop_index(&made, "made_key").unwrap();
+    assert_eq!(made.indexes().count(), 1);
+    tx.commit().unwrap();
 }
 
 /// A transaction that builds an index on a table of its base writes no rows of it,

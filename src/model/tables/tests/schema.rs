@@ -4,7 +4,9 @@
 use std::cmp::Ordering;
 
 use crate::model::tables::schema::Schema;
-use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Error, TableDef, Type, Value};
+use crate::model::tables::{
+    Collations, Column, DEFAULT_COLLATION, Error, Index, TableDef, Type, Value,
+};
 use crate::test_support::Rng;
 
 fn define(name: &str, columns: &[Column]) -> Result<Schema, Error> {
@@ -131,6 +133,67 @@ fn a_schema_reads_back_as_written() {
         long.push(0);
         assert_eq!(Schema::decode(&long), None);
     }
+}
+
+/// The constraint mark: on a primary key and a unique key, not on an index made unique;
+/// stored as the index's flag 8, and refused on an index that is not unique, and
+/// missing from a primary key.
+#[test]
+fn the_constraint_mark() {
+    let key = Index::unique_key("UKEY", &["b"]);
+    assert!(key.is_unique() && key.is_constraint() && !key.is_primary());
+    let pk = Index::primary("PKEY", &["a"]);
+    assert!(pk.is_unique() && pk.is_constraint() && pk.is_primary());
+    let unique = Index::new("UNIQ", &["c"]).unique();
+    assert!(unique.is_unique() && !unique.is_constraint());
+    assert!(!Index::new("PLAIN", &["c"]).is_constraint());
+
+    let schema = Schema::define(
+        &TableDef {
+            name: "t",
+            columns: &[
+                Column::new("a", Type::Integer).not_null(),
+                Column::new("b", Type::Integer),
+                Column::new("c", Type::Text),
+            ],
+            indexes: &[pk, key, unique, Index::new("PLAIN", &["c"])],
+        },
+        &Collations::new(),
+    )
+    .unwrap();
+    let bytes = schema.encode();
+    let decoded = Schema::decode(&bytes).unwrap();
+    assert_eq!(decoded, schema);
+    let marks: Vec<bool> = decoded
+        .indexes
+        .iter()
+        .map(|i| i.def.is_constraint())
+        .collect();
+    assert_eq!(marks, [true, true, false, false]);
+    // An index's flags are the byte before its name's length.
+    let flags_of = |name: &str| {
+        let at = bytes
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .unwrap();
+        at - 2
+    };
+    let with = |name: &str, flags: u8| {
+        let mut b = bytes.clone();
+        b[flags_of(name)] = flags;
+        Schema::decode(&b)
+    };
+    // 1 unique, 2 primary, 4 a prefix, 8 the mark.
+    assert_eq!(bytes[flags_of("PKEY")], 1 | 2 | 4 | 8);
+    assert_eq!(bytes[flags_of("UKEY")], 1 | 4 | 8);
+    assert_eq!(bytes[flags_of("UNIQ")], 1);
+    assert_eq!(bytes[flags_of("PLAIN")], 0);
+    // The mark on a unique index reads; on one that is not unique it does not.
+    assert!(with("UNIQ", 1 | 8).unwrap().indexes[2].def.is_constraint());
+    assert_eq!(with("PLAIN", 8), None);
+    // A primary key without the mark, and a flag past the mark, do not read.
+    assert_eq!(with("PKEY", 1 | 2 | 4), None);
+    assert_eq!(with("PLAIN", 16), None);
 }
 
 #[test]

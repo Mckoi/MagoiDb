@@ -1,0 +1,107 @@
+//! Shared helpers: running a statement, making tables through the Rust API, the spans
+//! of a statement's parts, and the errors inside a result.
+
+use crate::model::tables::{self, Column, Db, Index, TableDef, Tx, Type};
+use crate::sql::{self, Error, NameError, Params, ResultSet, Span};
+use crate::test_support::SimConnector;
+
+pub(super) use crate::test_support::setup_tables;
+
+pub(super) type Sim = SimConnector;
+
+/// Prepares `text` and runs it in `tx` with no parameters.
+pub(super) fn run(tx: &mut Tx<Sim>, text: &str) -> Result<ResultSet, Error> {
+    let prepared = sql::prepare(text)?;
+    sql::execute(tx, &prepared, &Params::new())
+}
+
+/// Runs `text` in a transaction of its own, and commits it.
+pub(super) fn run_committed(db: &Db<Sim>, text: &str) -> Result<ResultSet, Error> {
+    let mut tx = db.begin()?;
+    let result = run(&mut tx, text)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// The span of the last `needle` in `text`.
+pub(super) fn at(text: &str, needle: &str) -> Span {
+    let start = text.rfind(needle).expect("the needle is in the text");
+    Span::new(start, start + needle.len())
+}
+
+/// The span of the first `needle` in `text`.
+pub(super) fn first(text: &str, needle: &str) -> Span {
+    let start = text.find(needle).expect("the needle is in the text");
+    Span::new(start, start + needle.len())
+}
+
+/// Asserts that `result` is a [`Error::Name`] of `kind`, for `name` as written at
+/// `span`.
+#[track_caller]
+pub(super) fn assert_name<T: std::fmt::Debug>(
+    result: Result<T, Error>,
+    kind: NameError,
+    name: &str,
+    span: Span,
+) {
+    match result.unwrap_err() {
+        Error::Name {
+            kind: k,
+            name: n,
+            span: s,
+        } => assert_eq!((k, n.as_str(), s), (kind, name, span)),
+        err => panic!("not a name error: {err:?}"),
+    }
+}
+
+/// Asserts that `result` is [`Error::Unsupported`] for `what`, at `span`.
+#[track_caller]
+pub(super) fn assert_unsupported<T: std::fmt::Debug>(
+    result: Result<T, Error>,
+    what: &str,
+    span: Option<Span>,
+) {
+    match result.unwrap_err() {
+        Error::Unsupported { what: w, span: s } => assert_eq!((w, s), (what, span)),
+        err => panic!("not unsupported: {err:?}"),
+    }
+}
+
+/// Asserts that `result` is [`Error::Invalid`] for `what`, at `span`.
+#[track_caller]
+pub(super) fn assert_invalid<T: std::fmt::Debug>(result: Result<T, Error>, what: &str, span: Span) {
+    match result.unwrap_err() {
+        Error::Invalid { what: w, span: s } => assert_eq!((w, s), (what, span)),
+        err => panic!("not invalid: {err:?}"),
+    }
+}
+
+/// The model's error inside `result`'s [`Error::Db`].
+#[track_caller]
+pub(super) fn model_err<T: std::fmt::Debug>(result: Result<T, Error>) -> tables::Error {
+    match result.unwrap_err() {
+        Error::Db(crate::magoi::Error::Model(inner)) => *inner.downcast::<tables::Error>().unwrap(),
+        err => panic!("not the model's error: {err:?}"),
+    }
+}
+
+/// Makes, through the Rust API and in one commit, a table of each name, each with one
+/// INTEGER column `a` and no index.
+pub(super) fn make_tables(db: &Db<Sim>, names: &[&str]) {
+    let columns = [Column::new("a", Type::Integer)];
+    let mut tx = db.begin().unwrap();
+    for name in names {
+        tx.create_table(&TableDef {
+            name,
+            columns: &columns,
+            indexes: &[] as &[Index],
+        })
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Every table's name, read in a new transaction.
+pub(super) fn table_names(db: &Db<Sim>) -> Vec<String> {
+    db.begin().unwrap().tables().unwrap()
+}

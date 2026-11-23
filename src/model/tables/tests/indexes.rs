@@ -839,14 +839,20 @@ fn a_loaded_table_is_what_inserts_build() {
         }
         rows.push(row);
     }
+    // The same indexes under names of their own: an index's name is unique in the
+    // partition.
+    let renamed: Vec<Index> = idx
+        .iter()
+        .map(|i| i.clone().renamed(format!("inserted_{}", i.name())))
+        .collect();
     let mut tx = db.begin().unwrap();
-    let def = |name| TableDef {
+    let def = |name, indexes| TableDef {
         name,
         columns: &cols,
-        indexes: &idx,
+        indexes,
     };
-    let loaded = tx.load_table(&def("loaded"), rows.clone()).unwrap();
-    let inserted = tx.create_table(&def("inserted")).unwrap();
+    let loaded = tx.load_table(&def("loaded", &idx), rows.clone()).unwrap();
+    let inserted = tx.create_table(&def("inserted", &renamed)).unwrap();
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(tx.insert(&inserted, row).unwrap(), i as u64 + 1);
     }

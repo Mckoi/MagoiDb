@@ -41,22 +41,30 @@ fn columns() -> Vec<Column> {
     ]
 }
 
-fn indexes() -> Vec<Index> {
+/// The indexes of the table `table`, each named for its columns after the table's
+/// name: an index's name is unique in the partition.
+fn indexes(table: &str) -> Vec<Index> {
     vec![
-        Index::new("k", &["k"]).unique(),
-        Index::new("name", &["name"]),
-        Index::new("name_k", &["name", "k"]).with_prefix(),
+        Index::new(format!("{table}_k"), &["k"]).unique(),
+        Index::new(format!("{table}_name"), &["name"]),
+        Index::new(format!("{table}_name_k"), &["name", "k"]).with_prefix(),
     ]
 }
 
-/// The forms of index an altering client builds, each named `extra`: on columns of
-/// the base, by their positions, in the index's order.
-fn extra(form: u64) -> (Index, Vec<usize>) {
+/// The name of the extra index of the table `table`.
+fn extra_name(table: &str) -> String {
+    format!("{table}_extra")
+}
+
+/// The forms of index an altering client builds on `table`, each named
+/// [`extra_name`]: on columns of the base, by their positions, in the index's order.
+fn extra(form: u64, table: &str) -> (Index, Vec<usize>) {
+    let name = extra_name(table);
     match form {
-        0 => (Index::new("extra", &["name"]).with_prefix(), vec![1]),
-        1 => (Index::new("extra", &["data"]).with_prefix(), vec![2]),
-        2 => (Index::new("extra", &["data", "k"]), vec![2, 0]),
-        _ => (Index::new("extra", &["k"]).without_prefix(), vec![0]),
+        0 => (Index::new(name, &["name"]).with_prefix(), vec![1]),
+        1 => (Index::new(name, &["data"]).with_prefix(), vec![2]),
+        2 => (Index::new(name, &["data", "k"]), vec![2, 0]),
+        _ => (Index::new(name, &["k"]).without_prefix(), vec![0]),
     }
 }
 
@@ -197,12 +205,12 @@ fn alter(tx: &mut Tx<Sim>, tables: &[Table], schemas: &[Schema], rng: &mut Rng) 
             Work::AddColumn(which, fill)
         }
         (None, _) => {
-            let (index, positions) = extra(rng.below(4));
+            let (index, positions) = extra(rng.below(4), t.name());
             tx.create_index(t, &index).unwrap();
             Work::Build(which, positions)
         }
         (Some(_), _) => {
-            tx.drop_index(t, "extra").unwrap();
+            tx.drop_index(t, &extra_name(t.name())).unwrap();
             Work::DropExtra(which)
         }
     }
@@ -278,17 +286,20 @@ fn check(db: &Db<Sim>, head: Head, model: &Model, schemas: &[Schema], context: &
             let v = t.shape().get(&view, id).unwrap().unwrap().version;
             assert_eq!(v, r.version, "{context}: row {id} of {}", t.name());
         }
-        let mut orders: Vec<(&str, Vec<usize>)> =
-            vec![("k", vec![0]), ("name", vec![1]), ("name_k", vec![1, 0])];
+        let mut orders: Vec<(String, Vec<usize>)> = vec![
+            (format!("{name}_k"), vec![0]),
+            (format!("{name}_name"), vec![1]),
+            (format!("{name}_name_k"), vec![1, 0]),
+        ];
         if let Some(positions) = &schema.extra {
-            orders.push(("extra", positions.clone()));
+            orders.push((extra_name(name), positions.clone()));
         }
         assert_eq!(t.indexes().count(), orders.len(), "{context}");
         for (index, positions) in orders {
             let mut ids: Vec<u64> = rows.keys().copied().collect();
             ids.sort_by(|a, b| by(&positions, &rows[a], &rows[b]).then(a.cmp(b)));
             let found: Vec<u64> = view
-                .index_from(&t, index, &[])
+                .index_from(&t, &index, &[])
                 .unwrap()
                 .map(Result::unwrap)
                 .collect();
@@ -453,7 +464,6 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
     let magoi = c.magoi(settings);
     let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
     let cols = columns();
-    let idx = indexes();
     let mut tx = db.begin().unwrap();
     let mut rng = Rng::new(seed);
     let mut model: Model = vec![BTreeMap::new(), BTreeMap::new()];
@@ -479,7 +489,7 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
             &TableDef {
                 name,
                 columns: &cols,
-                indexes: &idx,
+                indexes: &indexes(name),
             },
             rows,
         )

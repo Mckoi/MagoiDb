@@ -1,10 +1,11 @@
 # Remaining work
 
-What is left to do, as of 21 November 2026. Every
+What is left to do, as of 23 November 2026. Every
 item of the original request (the throughput, client API and append plans, and what followed them)
-is built and committed, and so are the table model, the data-model plan and the SQL parser's two
-plans. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first
-for the architecture and the rules (the user makes every commit; no compatibility between
+is built and committed, and so are the table model, the data-model plan and the SQL parser's
+plans; the first piece of the SQL layer (`docs/sql-layer-plan.md`) is built and not yet
+committed. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
+first for the architecture and the rules (the user makes every commit; no compatibility between
 versions is kept).
 
 ## 1. Planned, not started
@@ -106,7 +107,18 @@ section 9, the quoted-identifiers plan's section 16, and the block-services plan
 networking work". Before any use beyond exploring, the partition plan's section 18 marks
 **shortening the commit log** as one that must be settled (every commit grows each member's memory
 and file for ever), and also lists replacing lost members and a highly available lookup service.
-The query planner that would consume `sqlparse`'s AST is not built.
+The SQL layer's first piece is built (`db::sql`, `docs/sql-layer-plan.md`): four schema statements
+and four system tables, every other statement refused. Its section 15 lists what is left: queries
+and the data statements (a real planner, expressions, the binding of parameters, result columns
+with types, and whether a result is held in memory or read as the caller asks); `ALTER TABLE`,
+views, `CHECK`, `DEFAULT` and foreign keys, each needing something in `tables` first; running on a
+`tables::View`; a session that owns its transaction, runs `COMMIT` and `ROLLBACK`, and has a policy
+for a rejected commit, for a command line tool to sit on; dropping a constraint, and a column under
+one (the user, 23 November 2026: later work), which nothing in the dialect can do now; constraints
+as a list of their own in the schema; `EXPLAIN` and a call that runs a plan made by `create_plan`;
+plans kept across calls; what a read of a system table costs (every schema at each read), a
+filter taken into the read, more system tables, and stored ones, which the user set aside; syntax
+for an index's form of slots; and a scenario in the load tool.
 
 ## 6. Measuring
 
@@ -129,7 +141,9 @@ user said it is closer to the hardware the system will run on.
   `tables-all.txt` (the table model's step 4 numbers), `tables-writers.txt` (step 7's),
   `tables-small.txt` (a first run of step 4, put aside: it timed every table without the cache
   before every table with it) and `tables-fair.txt` (the rerun after the review, with a warm-up
-  and a run without the cache after the one with it).
+  and a run without the cache after the one with it); and `~/db_work/sql-layer-tables.sh`, the
+  four table scenarios with their defaults, whose results are `results/sql-layer-*.txt` (23
+  November 2026, after the record of index names; `docs/sql-layer-plan.md` has the comparison).
 - **Its disk varies a lot**: probe before and after each run with
   `dd if=/dev/zero of=~/db_work/tmp/dd.probe bs=4k count=500 oflag=dsync`, repeat runs, and check a
   suspected regression on the PC too.

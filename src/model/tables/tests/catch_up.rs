@@ -476,6 +476,8 @@ fn the_limits_bound_the_whole_merge() {
     let fetch = |name: &str| db.view().unwrap().table(name).unwrap().unwrap();
     let k = Index::new("a", &["k"]);
     let k_name = Index::new("b", &["k", "name"]);
+    // `k` on `u`: an index's name is unique in the partition.
+    let k_u = Index::new("c", &["k"]);
     // Two indexes of `t`, three rows: 6 and 6 of 8.
     let mut b = db.begin().unwrap();
     let one = b.create_index(&fetch("t"), &k).unwrap();
@@ -490,14 +492,14 @@ fn the_limits_bound_the_whole_merge() {
     // One index on each of two tables, three rows each: 6 and 6, refused at the second.
     let mut b = db.begin().unwrap();
     b.create_index(&fetch("t"), &k_name).unwrap();
-    b.create_index(&fetch("u"), &k).unwrap();
+    b.create_index(&fetch("u"), &k_u).unwrap();
     write(&t, &[1, 2, 3]);
     write(&u, &[1, 2, 3]);
     assert_eq!(conflict(b.commit()), serialization(u.id(), 0));
     // Two rows each: 4 and 4 of 8.
     let mut b = db.begin().unwrap();
     b.create_index(&fetch("t"), &k_name).unwrap();
-    b.create_index(&fetch("u"), &k).unwrap();
+    b.create_index(&fetch("u"), &k_u).unwrap();
     write(&t, &[1, 2]);
     write(&u, &[1, 2]);
     b.commit().unwrap();
