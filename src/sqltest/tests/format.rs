@@ -62,13 +62,15 @@ test every-step {
     SELECT 1;
     @bless
 
+    @begin a
     @in a
     @insert "my table" {}
-    @begin a
     @commit a rejected serialization catalog
+    @begin b
     @commit b
-    @commit
+    @begin a
     @rollback a
+    @commit
     @rollback
 }
 
@@ -124,7 +126,7 @@ fn every_form_is_read() {
     let test = &script.tests[0];
     assert_eq!(
         (test.name.as_str(), test.line, test.end_line),
-        ("every-step", 20, 61)
+        ("every-step", 20, 63)
     );
     assert_eq!(test.setups, ["people", "more"]);
     assert_eq!(test.skip, None);
@@ -227,7 +229,7 @@ fn every_form_is_read() {
     );
     assert_eq!(statement(&steps[7]).expect, Expect::Bless);
 
-    match &steps[8] {
+    match &steps[9] {
         Step::Insert(insert) => {
             assert_eq!(insert.table, "my table");
             assert_eq!(insert.tx.as_deref(), Some("a"));
@@ -235,16 +237,25 @@ fn every_form_is_read() {
         }
         other => panic!("not an insert: {other:?}"),
     }
-    let rest: Vec<String> = steps[9..].iter().map(|s| format!("{s:?}")).collect();
+    let rest: Vec<String> = [&steps[8]]
+        .into_iter()
+        .chain(&steps[10..])
+        .map(|s| format!("{s:?}"))
+        .collect();
     assert_eq!(
         rest,
         [
-            r#"Begin { line: 55, name: "a" }"#,
-            r#"Commit { line: 56, name: Some("a"), rejected: Some("serialization catalog") }"#,
-            r#"Commit { line: 57, name: Some("b"), rejected: None }"#,
-            r#"Commit { line: 58, name: None, rejected: None }"#,
-            r#"Rollback { line: 59, name: Some("a") }"#,
-            r#"Rollback { line: 60, name: None }"#,
+            r#"Begin { line: 53, name: "a" }"#,
+            concat!(
+                r#"Commit { line: 56, name: Some("a"), rejected: "#,
+                r#"Some(Serialization { table: Some(Catalog), row: None }) }"#
+            ),
+            r#"Begin { line: 57, name: "b" }"#,
+            r#"Commit { line: 58, name: Some("b"), rejected: None }"#,
+            r#"Begin { line: 59, name: "a" }"#,
+            r#"Rollback { line: 60, name: Some("a") }"#,
+            r#"Commit { line: 61, name: None, rejected: None }"#,
+            r#"Rollback { line: 62, name: None }"#,
         ]
     );
     assert!(script.tests[1].steps.is_empty());
@@ -564,6 +575,88 @@ fn errors_of_the_format() {
             "test t {\n    SELECT x;\n    @error Db\n    @span 7..8\n}\n",
             2,
             "have no span",
+        ),
+        // Named transactions, checked as the test is read.
+        (
+            "test t {\n    @begin a\n    @begin a\n    @commit a\n}\n",
+            3,
+            "`@begin a`, and `a` is open",
+        ),
+        (
+            "test t {\n    @commit a\n}\n",
+            2,
+            "no transaction `a` is open",
+        ),
+        (
+            "test t {\n    @rollback a\n}\n",
+            2,
+            "no transaction `a` is open",
+        ),
+        (
+            "test t {\n    @in a\n    SELECT * FROM t;\n}\n",
+            3,
+            "`@in a`, and no transaction `a` is open",
+        ),
+        (
+            "test t {\n    @in a\n    @insert t {}\n}\n",
+            3,
+            "`@in a`, and no transaction `a` is open",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a\n    @in a\n    SELECT * FROM t;\n}\n",
+            5,
+            "no transaction `a` is open",
+        ),
+        ("test t {\n    @begin a\n}\n", 2, "still open at the end"),
+        (
+            "test t {\n    @begin a\n    @begin b\n    @rollback a\n}\n",
+            3,
+            "`b`, begun here, is still open",
+        ),
+        (
+            "@skip \"later\"\ntest t {\n    @begin a\n}\n",
+            3,
+            "still open at the end",
+        ),
+        (
+            "test t {\n    @begin a\n    @in a\n    @parse\n    SELECT 1;\n    @rollback a\n}\n",
+            3,
+            "`@in` on a `@parse` statement",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a done\n}\n",
+            3,
+            "expected `rejected`",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a rejected serialisation\n}\n",
+            3,
+            "expected `serialization`, `constraint`",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a rejected constraint t row 2\n}\n",
+            3,
+            "expected `index`",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a rejected serialization t row x\n}\n",
+            3,
+            "not a number after `row`",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a rejected serialization t row 1 more\n}\n",
+            3,
+            "more after the rejection's detail",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a rejected constraint t index 70000\n}\n",
+            3,
+            "not an index's id",
+        ),
+        (
+            "test t {\n    @begin a\n    @commit a rejected serialization #x\n}\n",
+            3,
+            "not a table's id",
         ),
     ];
     for &(text, line, holds) in cases {

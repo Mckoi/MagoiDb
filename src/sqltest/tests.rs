@@ -7,5 +7,6 @@ mod format;
 mod isolation;
 mod must_fail;
 mod must_pass;
+mod named;
 mod support;
 mod value;

@@ -1,0 +1,166 @@
+# Rows written by two transactions from one head, A committed first and then B: the
+# rows of `docs/client/tables.md`, section 8, that insert, create or drop. Rows are
+# written with `@insert`, through the Rust API.
+
+setup t-u {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE);
+    CREATE TABLE u (a INTEGER);
+}
+
+@setup t-u
+test inserts-into-one-table {
+    @begin a
+    @begin b
+    @in a
+    @insert t {
+        1, 'x'
+    }
+    @in b
+    @insert t {
+        2, 'y'
+    }
+    @commit a
+    @commit b
+    SELECT * FROM t;
+    @columns id INTEGER, k TEXT
+    @rows {
+        1, 'x'
+        2, 'y'
+    }
+}
+
+@setup t-u
+test inserts-into-two-tables {
+    @begin a
+    @begin b
+    @in a
+    @insert t {
+        1, 'x'
+    }
+    @in b
+    @insert u {
+        1
+    }
+    @commit a
+    @commit b
+    SELECT * FROM t;
+    @columns id INTEGER, k TEXT
+    @rows {
+        1, 'x'
+    }
+    SELECT * FROM u;
+    @columns a INTEGER
+    @rows {
+        1
+    }
+}
+
+@setup t-u
+test one-unique-key-inserted-twice {
+    @begin a
+    @begin b
+    @in a
+    @insert t {
+        1, 'k'
+    }
+    @in b
+    @insert t {
+        2, 'k'
+    }
+    @commit a
+    @commit b rejected constraint t index 2 row 2
+    SELECT * FROM t;
+    @columns id INTEGER, k TEXT
+    @rows {
+        1, 'k'
+    }
+}
+
+@setup t-u
+test one-primary-key-inserted-twice {
+    @begin a
+    @begin b
+    @in a
+    @insert t {
+        1, 'x'
+    }
+    @in b
+    @insert t {
+        1, 'y'
+    }
+    @commit a
+    @commit b rejected constraint t index 1 row 2
+    SELECT * FROM t;
+    @columns id INTEGER, k TEXT
+    @rows {
+        1, 'x'
+    }
+}
+
+@setup t-u
+test two-tables-created {
+    @begin a
+    @begin b
+    @in a
+    CREATE TABLE x (a INTEGER);
+    @in b
+    CREATE TABLE y (a INTEGER);
+    @commit a
+    @commit b rejected serialization catalog
+    CREATE TABLE y (a INTEGER);
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+        'u'
+        'x'
+        'y'
+    }
+}
+
+@setup t-u
+test a-table-created-beside-rows {
+    @begin a
+    @begin b
+    @in a
+    CREATE TABLE x (a INTEGER);
+    @in b
+    @insert u {
+        1
+    }
+    @commit a
+    @commit b
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+        'u'
+        'x'
+    }
+    SELECT * FROM u;
+    @columns a INTEGER
+    @rows {
+        1
+    }
+}
+
+# B's rejection names `u`, which is no longer on the head: its name is found in B's
+# base.
+@setup t-u
+test rows-of-a-table-dropped {
+    @begin a
+    @begin b
+    @in a
+    DROP TABLE u;
+    @in b
+    @insert u {
+        1
+    }
+    @commit a
+    @commit b rejected serialization u row 0
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+    }
+}

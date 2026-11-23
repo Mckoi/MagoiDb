@@ -9,15 +9,24 @@
 //! first step that fails the test stops; the file goes on with its next test. In a run
 //! that blesses, a statement whose expectation failed is blessed and passes, and the
 //! test goes on.
+//!
+//! Named transactions (section 6) are begun with `@begin <name>` from the head as it
+//! is then, take the steps marked `@in <name>`, and end with `@commit <name>`, which
+//! must succeed or, with `rejected`, be rejected as it says, or `@rollback <name>`.
+//! Nothing runs at the same time: the calls come in the order of the script, so the
+//! merge is given the same trees on every run. Before a test's first `@begin`, ids are
+//! leased for every table on the head, so that an insert in a named transaction leases
+//! none in a commit of its own, which would move the head between the begins and the
+//! commits.
 
 use super::format::{
-    Columns, Detail, ErrorExpect, Expect, Insert, ParamValues, Rows, Script, SpanExpect, Statement,
-    Step, Test,
+    Columns, Detail, ErrorExpect, Expect, Insert, ParamValues, Rejected, Rows, Script, SpanExpect,
+    Statement, Step, TableRef, Test,
 };
 use super::report::{self, ErrorPart, Failure, Problem};
 use super::value;
-use crate::magoi::Magoi;
-use crate::model::tables::{self, Db, Tx};
+use crate::magoi::{self, Magoi};
+use crate::model::tables::{self, Db, LEASE_IDS, Rejection, Tx, View};
 use crate::sql::{self, Params, ResultSet};
 use crate::test_support::{
     SimCluster, SimConnector, client_cluster, client_partition, client_settings,
@@ -88,6 +97,17 @@ pub(super) struct Blessing {
     pub(super) expect: Expect,
 }
 
+/// The commit of a named transaction, kept for the runner's tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NamedCommit {
+    pub(super) test: String,
+    pub(super) name: String,
+    /// The index of its base.
+    pub(super) base: u64,
+    /// The index of the head it made, `None` if it was rejected as expected.
+    pub(super) head: Option<u64>,
+}
+
 /// What running a file gave.
 #[derive(Debug, Default)]
 pub(super) struct FileRun {
@@ -99,6 +119,8 @@ pub(super) struct FileRun {
     /// Each test that made a partition, with the partition's name.
     pub(super) partitions: Vec<(String, String)>,
     pub(super) blessings: Vec<Blessing>,
+    /// Each named transaction's commit that went as its step said, in order.
+    pub(super) commits: Vec<NamedCommit>,
 }
 
 /// Runs the tests of `script`, the file `<folder>/<file>` that `label` names, that
@@ -122,20 +144,31 @@ pub(super) fn run_script(
         }
         let mut test_run = TestRun {
             tx: None,
+            named: Vec::new(),
+            reserved: false,
             db: None,
             partition: None,
             env: &mut *env,
             options,
             blessings: Vec::new(),
+            commits: Vec::new(),
         };
         let result = test_run.run(script, test);
         let partition = test_run.partition.take();
         let blessings = std::mem::take(&mut test_run.blessings);
+        let commits = std::mem::take(&mut test_run.commits);
         drop(test_run);
         if let Some(partition) = partition {
             run.partitions.push((test.name.clone(), partition));
         }
         run.blessings.extend(blessings);
+        run.commits
+            .extend(commits.into_iter().map(|(name, base, head)| NamedCommit {
+                test: test.name.clone(),
+                name,
+                base,
+                head,
+            }));
         match result {
             Ok(()) => run.passed.push(test.name.clone()),
             Err((line, step, problem)) => run.failures.push(Failure {
@@ -155,13 +188,20 @@ type StepError = (usize, String, Problem);
 
 /// One test as it runs.
 struct TestRun<'e> {
-    // Dropped before the handle.
+    // The transactions are dropped before the handle.
+    /// The unnamed transaction, if one is open.
     tx: Option<Tx<Sim>>,
+    /// The named transactions open, in the order begun.
+    named: Vec<(String, Tx<Sim>)>,
+    /// Whether ids were reserved, at the test's first `@begin`.
+    reserved: bool,
     db: Option<Db<Sim>>,
     partition: Option<String>,
     env: &'e mut Env,
     options: &'e Options,
     blessings: Vec<Blessing>,
+    /// Each named commit that went as its step said: the name, its base, its head.
+    commits: Vec<(String, u64, Option<u64>)>,
 }
 
 impl TestRun<'_> {
@@ -226,25 +266,46 @@ impl TestRun<'_> {
                 self.tx = None;
                 Ok(())
             }
-            Step::Begin { .. } | Step::Commit { .. } | Step::Rollback { .. } => Err((
-                line,
-                "a step of a named transaction".to_string(),
-                Problem::NotBuilt(NAMED),
-            )),
+            Step::Begin { name, .. } => self
+                .begin_named(name)
+                .map_err(|problem| (line, format!("@begin {name}"), problem)),
+            Step::Commit {
+                name: Some(name),
+                rejected,
+                ..
+            } => self
+                .commit_named(name, rejected.as_ref())
+                .map_err(|problem| {
+                    let mut what = format!("@commit {name}");
+                    if let Some(rejected) = rejected {
+                        what = format!("{what} {}", report::write_rejected(rejected));
+                    }
+                    (line, what, problem)
+                }),
+            Step::Rollback {
+                name: Some(name), ..
+            } => {
+                self.named.retain(|(n, _)| n != name);
+                Ok(())
+            }
         }
     }
 
-    /// The test's transaction, begun from the head if none is open, on the test's
-    /// partition, made if it has none.
+    /// The test's partition, made if it has none.
+    fn db(&mut self) -> &Db<Sim> {
+        if self.db.is_none() {
+            let (name, db) = self.env.partition();
+            self.partition = Some(name);
+            self.db = Some(db);
+        }
+        self.db.as_ref().expect("made above")
+    }
+
+    /// The test's unnamed transaction, begun from the head if none is open.
     fn tx(&mut self) -> Result<&mut Tx<Sim>, Problem> {
         if self.tx.is_none() {
-            if self.db.is_none() {
-                let (name, db) = self.env.partition();
-                self.partition = Some(name);
-                self.db = Some(db);
-            }
-            let db = self.db.as_ref().expect("made above");
-            let tx = db
+            let tx = self
+                .db()
                 .begin()
                 .map_err(|err| Problem::Begin(report::db_detail(&err)))?;
             self.tx = Some(tx);
@@ -252,19 +313,130 @@ impl TestRun<'_> {
         Ok(self.tx.as_mut().expect("begun above"))
     }
 
-    /// Commits the transaction, if one is open.
+    /// The transaction `@in` names, or the unnamed one.
+    fn tx_in(&mut self, name: Option<&str>) -> Result<&mut Tx<Sim>, Problem> {
+        let Some(name) = name else {
+            return self.tx();
+        };
+        let (_, tx) = self
+            .named
+            .iter_mut()
+            .find(|(n, _)| n == name)
+            .expect("the parser checks that `@in` names an open transaction");
+        Ok(tx)
+    }
+
+    /// Commits the unnamed transaction, if one is open.
     fn commit(&mut self) -> Result<(), Problem> {
         if let Some(tx) = self.tx.take() {
-            tx.commit()
-                .map_err(|err| Problem::Commit(report::db_detail(&err)))?;
+            self.finish(tx, None)?;
         }
         Ok(())
     }
 
-    fn statement(&mut self, statement: &Statement, checked: bool) -> Result<(), Problem> {
-        if statement.tx.is_some() {
-            return Err(Problem::NotBuilt(NAMED));
+    /// `@begin <name>`: a transaction from the head, after ids are reserved if this is
+    /// the test's first.
+    fn begin_named(&mut self, name: &str) -> Result<(), Problem> {
+        if !self.reserved {
+            self.reserved = true;
+            reserve_ids(self.db())?;
         }
+        let tx = self
+            .db()
+            .begin()
+            .map_err(|err| Problem::Begin(report::db_detail(&err)))?;
+        self.named.push((name.to_string(), tx));
+        Ok(())
+    }
+
+    /// `@commit <name> [rejected ...]`.
+    fn commit_named(&mut self, name: &str, rejected: Option<&Rejected>) -> Result<(), Problem> {
+        let i = self
+            .named
+            .iter()
+            .position(|(n, _)| n == name)
+            .expect("the parser checks that `@commit` names an open transaction");
+        let (_, tx) = self.named.remove(i);
+        let base = tx.base().index;
+        let head = self.finish(tx, rejected)?;
+        self.commits.push((name.to_string(), base, head));
+        Ok(())
+    }
+
+    /// Commits `tx`, which must succeed if `expected` is `None`, and otherwise be
+    /// rejected as it says: the head it made, or `None` for a rejection.
+    fn finish(&self, tx: Tx<Sim>, expected: Option<&Rejected>) -> Result<Option<u64>, Problem> {
+        let base = tx.base().index;
+        match (expected, tx.commit()) {
+            (None, Ok(head)) => Ok(Some(head.index)),
+            (None, Err(err)) => Err(Problem::Commit(self.commit_failure(base, &err))),
+            (Some(expected), Ok(_)) => Err(Problem::NotRejected {
+                expected: report::write_rejected(expected),
+            }),
+            (Some(expected), Err(err)) => match self.rejected_of(base, &err) {
+                Some(got) if rejection_matches(expected, &got) => Ok(None),
+                _ => Err(Problem::Rejection {
+                    expected: report::write_rejected(expected),
+                    got: self.commit_failure(base, &err),
+                }),
+            },
+        }
+    }
+
+    /// A failed commit as a report says it: a rejection as `@commit` writes one, or
+    /// else what `@error Db` says.
+    fn commit_failure(&self, base: u64, err: &magoi::Error) -> String {
+        match self.rejected_of(base, err) {
+            Some(rejected) => report::write_rejected(&rejected),
+            None => report::db_detail(err),
+        }
+    }
+
+    /// The rejection `err` is, every part given, if it is one; `base` is the
+    /// transaction's base, where a table's name is looked for first.
+    fn rejected_of(&self, base: u64, err: &magoi::Error) -> Option<Rejected> {
+        let magoi::Error::Rejected { reason, .. } = err else {
+            return None;
+        };
+        Some(match Rejection::of(err) {
+            Some(Rejection::Serialization { table, row }) => Rejected::Serialization {
+                table: Some(self.table_ref(base, table)),
+                row: Some(row),
+            },
+            Some(Rejection::Constraint { table, index, row }) => Rejected::Constraint {
+                table: Some(self.table_ref(base, table)),
+                index: Some(index),
+                row: Some(row),
+            },
+            None => Rejected::Other(format!("{reason:?}")),
+        })
+    }
+
+    /// The table `id` of a rejection: the catalog for 0, else its name in the
+    /// transaction's base, else its id. A rejection names a table the transaction wrote,
+    /// which is in its base (a table the head dropped still is) unless the transaction
+    /// made it. The head is not searched: ids come from a sequence in each tree, so a
+    /// table another commit made can hold the id of one this transaction made.
+    fn table_ref(&self, base: u64, id: u32) -> TableRef {
+        if id == 0 {
+            return TableRef::Catalog;
+        }
+        let db = self.db.as_ref().expect("a transaction was begun on it");
+        let named = |view: View<Sim>| -> Option<String> {
+            view.tables().ok()?.into_iter().find(|name| {
+                view.table(name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|table| table.id() == id)
+            })
+        };
+        db.view_at(base)
+            .ok()
+            .and_then(named)
+            .map_or(TableRef::Id(id), TableRef::Name)
+    }
+
+    fn statement(&mut self, statement: &Statement, checked: bool) -> Result<(), Problem> {
         let outcome = self.outcome(statement)?;
         if !checked {
             return match outcome {
@@ -299,15 +471,12 @@ impl TestRun<'_> {
             return Ok(Ok(ResultSet::default()));
         }
         let params = params(statement.params.as_ref());
-        let tx = self.tx()?;
+        let tx = self.tx_in(statement.tx.as_deref())?;
         Ok(sql::execute(tx, &prepared, &params))
     }
 
     fn insert(&mut self, insert: &Insert) -> Result<(), Problem> {
-        if insert.tx.is_some() {
-            return Err(Problem::NotBuilt(NAMED));
-        }
-        let tx = self.tx()?;
+        let tx = self.tx_in(insert.tx.as_deref())?;
         let table = tx
             .table(&insert.table)
             .map_err(|err| Problem::Insert(report::db_detail(&err)))?
@@ -325,11 +494,52 @@ impl TestRun<'_> {
     }
 }
 
-/// What named transactions are, until they are built.
-const NAMED: &str = "named transactions (`@begin`, `@in`, `@commit <name>`, `@rollback <name>`), \
-                     the plan's step 5";
+/// Leases ids for every table on the head (`docs/sql-test-suite-plan.md`, section 6),
+/// each in a commit of its own, so that an insert in a named transaction takes its id
+/// from the handle's cache.
+fn reserve_ids(db: &Db<Sim>) -> Result<(), Problem> {
+    let fail = |err: magoi::Error| {
+        Problem::Begin(format!("reserving row ids: {}", report::db_detail(&err)))
+    };
+    let view = db.view().map_err(fail)?;
+    for name in view.tables().map_err(fail)? {
+        let table = view
+            .table(&name)
+            .map_err(fail)?
+            .expect("a table the view lists");
+        db.reserve_ids(&table, LEASE_IDS).map_err(fail)?;
+    }
+    Ok(())
+}
 
-/// The statement as a script writes it.
+/// Whether the rejection `got`, every part given, is what `expected` says: each part
+/// `expected` gives is the same.
+pub(super) fn rejection_matches(expected: &Rejected, got: &Rejected) -> bool {
+    fn part<T: PartialEq>(expected: &Option<T>, got: &Option<T>) -> bool {
+        expected.is_none() || expected == got
+    }
+    match (expected, got) {
+        (Rejected::Any, _) => true,
+        (
+            Rejected::Serialization { table, row },
+            Rejected::Serialization {
+                table: got_table,
+                row: got_row,
+            },
+        ) => part(table, got_table) && part(row, got_row),
+        (
+            Rejected::Constraint { table, index, row },
+            Rejected::Constraint {
+                table: got_table,
+                index: got_index,
+                row: got_row,
+            },
+        ) => part(table, got_table) && part(index, got_index) && part(row, got_row),
+        (Rejected::Other(expected), Rejected::Other(got)) => expected == got,
+        _ => false,
+    }
+}
+
 /// The statement as the script writes it, with the directives before it.
 fn statement_text(statement: &Statement) -> String {
     let indent = &statement.place.indent;
@@ -364,10 +574,11 @@ fn params(values: Option<&ParamValues>) -> Params {
 fn blessable(problem: &Problem) -> bool {
     !matches!(
         problem,
-        Problem::NotBuilt(_)
-            | Problem::Insert(_)
+        Problem::Insert(_)
             | Problem::Begin(_)
             | Problem::Commit(_)
+            | Problem::NotRejected { .. }
+            | Problem::Rejection { .. }
             | Problem::Setup { .. }
     )
 }

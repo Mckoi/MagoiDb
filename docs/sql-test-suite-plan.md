@@ -15,10 +15,11 @@ sqltests/<area>/<name>.sqltest --parse--> tests --run--> a report, or the test f
                                             `sql::prepare` and `sql::execute`
 ```
 
-**Status:** steps 1 to 4 and 6 built (23 November 2026): the probe, the format, the
-runner with the first files, `@insert`, `@params` and blessing, and the format's page
-(`docs/sqltest.md`) with the tidy-up. Step 5, named transactions, is left for later (you,
-23 November 2026). The Implementation notes at the end give each step's report. Every assumption is confirmed (23 November
+**Status:** built, every step (23 November 2026). Steps 1 to 4 and 6 first: the probe,
+the format, the runner with the first files, `@insert`, `@params` and blessing, and the
+format's page (`docs/sqltest.md`) with the tidy-up. Step 5, named transactions, which you
+had left for later, after them the same day. The Implementation notes at the end give
+each step's report, and where the build departs from sections 6 and 12. Every assumption is confirmed (23 November
 2026), and the probe's numbers kept assumption 3 as written. Written the same day,
 against `5c67a43`. Section 15 says what I read and what I did not check before the
 build.
@@ -86,9 +87,10 @@ Fourteen things are easy to miss:
   file are.
 - **`@insert` goes through the Rust API**: it tests no SQL, and a test of `INSERT`
   will be written in SQL when there is one.
-- **Built before the expressions plan, no file can read a row it inserted**: `SELECT
-  * FROM t` is refused until that plan's step 2. Until then the suite's results come
-  from the system tables, and `@insert` is proven by the runner's own tests.
+- **Built before the expressions plan, no file could read a row it inserted**:
+  `SELECT * FROM t` was refused until that plan's step 2. Until then the suite's
+  results came from the system tables, and `@insert` was proven by the runner's own
+  tests. That plan is built, and files now read their rows.
 - **Blessing writes what happened, right or wrong.** The diff is the review.
 - **Commits at the same time are an order of calls and nothing more**: no threads, no
   faults, no timing. Those stay in the Rust tests.
@@ -148,7 +150,7 @@ A file is text, UTF-8, read with either line ending. It holds comments, `setup`
 blocks and `test` blocks, in any order.
 
 ```text
-# Comparisons in a WHERE. (These run once the expressions plan is built.)
+# Comparisons in a WHERE.
 
 setup people {
     CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, age INTEGER);
@@ -243,9 +245,8 @@ is `;`.
   value can run over lines, the line feed part of it.
 - **A column's name** in `@columns` is written bare if it is letters, digits and `_`
   and does not start with a digit, else in double quotes, `""` for a quote: `"a +
-  1"`. Its type is one of the five, or `NULL` for a column with none. The types can
-  be written once `ResultSet::types` exists (the expressions plan, step 3); all are
-  given or none.
+  1"`. Its type is one of the five, or `NULL` for a column with none, compared with
+  `ResultSet::types` (the expressions plan, step 3); all are given or none.
 
 **Other steps**: `@insert` (section 4), and `@begin`, `@commit` and `@rollback`
 (section 6).
@@ -284,9 +285,10 @@ for values SQL cannot write:
     @error Name DuplicateColumn "a"
 ```
 
-- **The variant** is `sql::Error`'s, by name: today `Parse`, `Unsupported`, `Name`,
-  `Invalid`, `Parameters` and `Db`; and with the expressions plan `Type`,
-  `Evaluation`, and `Parameter` in place of `Parameters`.
+- **The variant** is `sql::Error`'s, by name: `Parse`, `Unsupported`, `Name`,
+  `Invalid`, `Type`, `Evaluation`, `Parameter` and `Db`. (When this was written there
+  was `Parameters` in place of `Parameter`, and no `Type` or `Evaluation`: the
+  expressions plan changed them.)
 - **The detail** is optional. Written, it must be the error's, exactly; left out,
   only the variant is checked (assumption 6). Its form for each variant:
 
@@ -294,10 +296,9 @@ for values SQL cannot write:
   | --- | --- |
   | `Parse` | `"message"` |
   | `Unsupported`, `Invalid`, `Evaluation` | `"what"` |
-  | `Name` | The `NameError`, then `"name"` |
+  | `Name` | The `NameError`, then `"name"`; or the kind alone |
   | `Type` | `"what"`, then the types found, `NULL` for none |
-  | `Parameters` | `expected <n> given <n>`. Today's variant, and until the expressions plan the only error a `@params` can bring: every statement that runs refuses values |
-  | `Parameter` | `NoValue` or `Unused`, then the parameter (`?2`, `:a`) |
+  | `Parameter` | `NoValue` or `Unused`, then the parameter (`?2`, `:a`); or the kind alone |
   | `Db` | The `Debug` form of the `tables::Error` inside, or of a rejection, or the error's text |
 
 - **The span** is a line of carets directly under the line of the statement it is
@@ -351,13 +352,18 @@ test two-indexes-of-one-name {
 - `@in <name>` before a statement or an `@insert` runs that one step in it. A step
   with no `@in` runs in the unnamed transaction.
 - `@commit <name>` commits it and must succeed. `@commit <name> rejected [<detail>]`
-  must be rejected by the merge. The detail, optional from the right:
-  `serialization catalog`, `serialization <table>`, `serialization <table> row <id>`,
-  `constraint <table>`, `constraint <table> index <id> row <id>`; for any other
-  rejection, the `Debug` form of its reason. A table is written by its name, found
-  on the head by its id; `tables` gives no name for an index's id.
+  must be rejected (`magoi::Error::Rejected`). Each part of the detail may be left out
+  from the right, and is then not checked; what is written must be the same:
+  `serialization`, `serialization catalog`, `serialization <table>` (any row, or `row
+  0`, the table itself), `serialization <table> row <id>`, and `constraint [<table>
+  [index <id> [row <id>]]]`; for any other rejection, the `Debug` form of its reason,
+  exactly. A table is written by its name, found by its id in the transaction's base
+  (where a table another commit dropped still is), or `#<id>` with no name there;
+  `tables` gives no name for an index's id. A report writes the rejection in full.
 - `@rollback <name>` drops it. A name can be begun again once it is ended.
-- A named transaction still open at the end of its test is a failure.
+- A `@begin` of a name already open, an `@in`, `@commit` or `@rollback` of one that is
+  not, and a name still open at the end of its test, are errors of the file, found as
+  it is read. `@in` does not go on a `@parse` statement.
 
 **Why this is reproducible.** Nothing runs at the same time. Two transactions hold
 two trees from one base, and the second commit is merged by the partition's merge
@@ -367,16 +373,20 @@ The simulated network is seeded and nothing in a script fails a server.
 **Row ids, and the head.** An insert into a committed table takes its id from the
 handle's cache, and when the cache is empty it first leases ids in a commit of its
 own, which moves the head. So before a test's first `@begin`, the runner reserves ids
-(`Db::reserve_ids`) for every table the database then has, as
-`src/sql/tests/concurrent.rs` does by hand (assumption 11). A table created in a
-transaction takes ids from its own counter until it is committed, so a setup that
-creates a table and fills it is one transaction with no lease.
+(`Db::reserve_ids`, `tables::LEASE_IDS` of them) for every table on the head, as
+`src/sql/tests/concurrent.rs` does by hand (assumption 11), and never again: a lease
+at a later `@begin` would move the head between transactions already begun. A table
+made after the first `@begin` has none reserved, and its first insert leases them in
+a commit of its own. A table created in a transaction takes ids from its own counter
+until it is committed, so a setup that creates a table and fills it is one
+transaction with no lease.
 
 **What stays in the Rust tests**: servers stopping, commits in doubt, clients against
 a model over random rounds, the paths the merge counts, and every case that needs the
 Rust API to update or delete a row. The suite's rows are those of
-`docs/client/sql.md`, section 8 (section 7 when this was written), today, and those of `docs/client/tables.md`, section
-8, once SQL writes rows.
+`docs/client/sql.md`, section 8 (section 7 when this was written), and those of
+`docs/client/tables.md`, section 8, that insert, create or drop, with `@insert`; those
+that update or delete wait for SQL to write rows.
 
 ## 7. The runner
 
@@ -428,7 +438,7 @@ of the diff before it is kept. A step's report lists the files it blessed.
 
 ## 9. The files
 
-`sqltests/<area>/<name>.sqltest`. The first areas, with what runs today:
+`sqltests/<area>/<name>.sqltest`. The areas this plan made:
 
 - `grammar/`: `@parse` steps, a file a kind of statement, its forms and the errors a
   writer of SQL most often meets, each with its message and span. It is a sample, not
@@ -441,7 +451,8 @@ of the diff before it is kept. A step's report lists the files it blessed.
 - `refused/`: every statement and every part of a query the layer does not run.
 - `transactions/` (step 5): a refused statement leaves the transaction usable; a
   rollback; a commit read back; the two-client rows of `docs/client/sql.md`, section
-  8 (section 7 when this was written).
+  8 (section 7 when this was written); and those of `docs/client/tables.md`, section
+  8, that insert, create or drop.
 
 And with the expressions plan, a folder for each of its topics, written as its steps
 are built (assumption 15):
@@ -502,8 +513,7 @@ reports.
   with no expectation; a statement expected to succeed that fails; `@error` on a
   statement that succeeds; the wrong variant; a wrong detail; a caret line one
   character to the left, one to the right, one too short; `@span none` on an error
-  with a span; a setup that fails; a `@bless` left in; a commit expected rejected
-  that goes through, and the reverse; a named transaction left open.
+  with a span; a setup that fails; a `@bless` left in.
 - `must_pass`: the same cases written right, so that each failure above is the
   expectation's and not the script's.
 - `carets`: spans drawn and read back, at the start and end of a line, over two
@@ -513,6 +523,10 @@ reports.
   sorted; a second blessing changes nothing.
 - `isolation`: a table made by one test is not there in the next; a setup applied
   twice by two tests.
+- `named` (step 5): a commit expected rejected that goes through, and the reverse,
+  and a rejection of another kind, table, index, row or reason, each with its
+  `must_pass` twin. A named transaction left open is an error of the format, so it is
+  in `format`.
 
 Deliberate breaks, each made, seen to fail a test, and put back (touching the file
 after): rows compared as sets, so that a duplicate is lost; values compared by their
@@ -619,11 +633,13 @@ which their documents show no form.
   `CARGO_MANIFEST_DIR`) when `cargo test` is run from another directory.
 - The `Debug` forms of `tables::Error`'s variants, which `@error Db` writes.
 
+The Implementation notes say which of these the build checked.
+
 ## Assumptions
 
 You confirmed all seventeen as written on 23 November 2026. Each is what the plan
-above builds, with the other choice that was put to you. None is open; assumption 3
-still turns on what step 1's probe finds.
+above builds, with the other choice that was put to you. None is open; step 1's
+probe kept assumption 3 as written.
 
 1. **The runner is a test-only module of `db`, on the simulated cluster.** *Other
    choice:* a binary on `Magoi::local`, which runs outside `cargo test` and on a real
@@ -751,7 +767,9 @@ Choices the plan left open, each pinned by a test:
   included. A second caret line under one line is refused.
 - **What later steps run is read now**: named transactions (`@begin`, `@in`,
   `@commit <name> [rejected ...]`, `@rollback <name>`) and the types of `@columns`. The
-  runner fails a test that uses them as "not built", and never skips it.
+  runner fails a test that uses them as "not built", and never skips it. (Both are run
+  now: the types since the expressions plan's step 3, named transactions since step 5,
+  which also read the detail after `rejected` into parts.)
 - **A setup** takes statements, with `@params`, and `@insert`s: no expectation, and no
   `@parse`, `@in`, `@begin`, `@commit` or `@rollback`.
 
@@ -799,7 +817,8 @@ Choices the plan left open, each pinned by a test:
 - **A setup's statement must only succeed**: a query's rows there are not checked. A
   setup's failure fails the test, named with the setup and the step's line.
 - **Not tested**: the commit at the end of a test failing. No script can make it fail
-  before named transactions (step 5).
+  before named transactions (step 5). (Step 5 tests it: `named`'s
+  `the-commit-at-the-end-rejected`.)
 - **The report** names a failure `sqltests/<folder>/<file>.sqltest:<line>: in test
   <name>:`, then gives the step, and then what was expected and what came, each
   written as a script writes it (rows, or the statement with the error's carets under
@@ -876,7 +895,8 @@ stands with step 5 waiting:
   two variables, a file, statements and the `;` rule, expectations, values, errors and
   carets, transactions and `@insert`, blessing and its rule, the report, the folders and
   what a test costs). Its example file was run as written; its report is one the
-  runner gave. Named transactions are on it as read and not run.
+  runner gave. Named transactions are on it as read and not run (until step 5, which
+  gave them section 7).
 - `.claude/rules/sqltest.md`, new, with `src/sqltest.rs`, `src/sqltest/**`,
   `sqltests/**`, this plan and the page as its paths: the source file by file, adding a
   variant of `sql::Error`, the types of `@columns` and a folder, and the rules.
@@ -884,7 +904,7 @@ stands with step 5 waiting:
   plan's paragraph. **The plan stays under "Plans not built yet"**, where section 11
   said "among the built ones", since step 5 waits; the paragraph says what is built
   and what is not, and the expressions plan's paragraph names the suite as built but
-  for its step 5.
+  for its step 5. (Step 5 moved the plan among the built ones.)
 - `.claude/rules/sql.md`: "Adding a statement" gains its files in `sqltests/` (what it
   parses in `grammar/`, what it does in a folder of its kind, what it refuses in
   `refused/`, the files whose refusal it lifts rewritten), and "Adding a system table"
@@ -896,8 +916,8 @@ stands with step 5 waiting:
   types of `@columns`), section 16 (the page and the rules file), section 17's opening
   and section 18's last item. Checked against the suite as built: every
   `@error Parameters` of `sqltests/` and `src/sqltest/tests/` is in the list.
-- `docs/remaining_work.md`: step 5 under "Planned, not started", and section 14's list
-  under the ideas for later.
+- `docs/remaining_work.md`: step 5 under "Planned, not started" (removed with step 5),
+  and section 14's list under the ideas for later.
 
 `cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass;
 no code changed in this step. The new and changed files are CRLF.
@@ -960,3 +980,120 @@ its merits:
 Tests added for each fix (`format`, `must_pass`, `must_fail`, `bless`, `isolation`):
 48 test functions, and 98 tests in the files. `cargo test`, `cargo clippy --all-targets
 -- -D warnings` and `cargo fmt --check` pass.
+
+### Step 5: named transactions (23 November 2026)
+
+Built after step 6 and the review. `@begin <name>`, `@in <name>` before a statement or an
+`@insert`, `@commit <name>`, `@commit <name> rejected [<detail>]` and `@rollback <name>`
+(`run.rs`: `begin_named`, `tx_in`, `commit_named`, `finish`); the ids reserved
+(`reserve_ids`); the rejection's detail read into data (`format.rs`: `Rejected`,
+`TableRef`, `read_rejected`), written back (`report::write_rejected`) and matched part by
+part (`rejection_matches`); `Problem::NotRejected` and `Problem::Rejection`, and
+`Problem::NotBuilt` gone, with nothing left that is not built. The page's section 7 gives
+the form, with the table of details.
+
+Files: `sqltests/transactions/` (3 files, 21 tests): `one-client.sqltest` (the unnamed
+transaction: a statement sees the statements and rows before it, a failed statement of
+each variant of `sql::Error` leaves it usable and changes nothing, a rollback, a commit read back, what a commit made changed in
+the next), `two-clients.sqltest` (every row of `docs/client/sql.md` section 8's table,
+each B run again where the table says so, beside `src/sql/tests/concurrent.rs`; each
+transaction seeing its own work and not the other's; a rollback and a name begun again)
+and `rows.sqltest` (the rows of `docs/client/tables.md` section 8's table that insert,
+create or drop: inserts into one table and into two, one unique key and one primary key
+inserted twice, two tables created, a table created beside rows, and rows of a table
+dropped). Every expectation of a statement was blessed and read; every rejection was
+written with what was known and then in full from the report. 180 tests in the files.
+
+Tests: `sqltest::tests::named` (eleven commits and steps that fail, each failure
+asserted: not rejected, rejected where it should succeed, another kind, table, index,
+row and reason, a statement in `b` and one in the unnamed transaction that see what `a`
+did, the commit at the end of a test rejected (step 3's "not tested"), an `@insert` in a
+named transaction; the same written right, and an unnamed transaction's change of schema
+merged beside the lease commits made after its base, twelve; each form of the detail read and
+written back to its text; the ids reserved; a statement in a named transaction blessed,
+its `@in` kept); `format` gains the new refusals (seventeen); `bless`'s form not built is
+now a commit not rejected, which is not blessed.
+
+Choices the plan left open, each pinned by a test:
+
+- **Errors of the file, where section 6 as first written had failures of a run**
+  (`check_named`): a `@begin` of a name already open, an `@in`, `@commit` or
+  `@rollback` of a name not open, and a name still open at the end of its test, which
+  section 12 as first written put in `must_fail`. A test's steps run in order, so each is known as the file is read, and
+  the check of the files finds them with no cluster. Skipped tests are checked too.
+- **`@in` on a `@parse` statement** is refused: it does not run.
+- **The detail is read, not compared as text**: each part may be left out from the
+  right, and what is written must be the same, so `serialization t` is any
+  serialization failure of `t`, a row or the table itself. A report writes the
+  rejection in full: `row 0` for the table itself (`serialization u row 0`), and the
+  catalog without its row, which is always 0. A detail whose first word is in lower
+  case and is neither `serialization` nor `constraint` is refused, so that a misspelt
+  one is not taken for the `Debug` form of another rejection, which is compared
+  exactly.
+- **A table's name** is looked for in the transaction's base, where section 6 as
+  first written said the head: `DROP TABLE u` in A beside an `@insert u` in B leaves no `u` on the head, and
+  B's rejection is `serialization u row 0`. A table with no name there is written
+  `#<id>`, and one named `catalog` is written `"catalog"`.
+- **The ids reserved**: `tables::LEASE_IDS` (256) for every table on the head, read
+  from a view of the head, at the test's first `@begin` and never again, since a lease
+  at a later `@begin` would move the head between two transactions already begun. A
+  table made after the first `@begin` has none, and its first insert leases them in a
+  commit of its own; pinned as what it does. An unnamed transaction open at the first
+  `@begin` has the lease commits after its base, and is merged beside them.
+- **Every commit's failure is written as `@commit` writes a rejection**, the unnamed
+  transaction's too: `the commit failed: rejected serialization catalog`.
+- **A commit is not blessed**, as section 8 said: its ids come from the run, and a
+  report gives the form to copy.
+
+Checked here, of section 15's list:
+
+- **The reservation leaves no lease commit** between a test's first `@begin` and the
+  commits: each named commit's base and head are kept (`FileRun::commits`), and the first
+  of two commits lands on its base plus one, the second on that plus one. A table
+  committed by the unnamed transaction before the first `@begin` is reserved; one made
+  after it costs a lease commit (base plus two).
+- **A merge on the simulated cluster gives the same rejection on every run**: the
+  rejections in full, row and index ids included, were the same on every run of the
+  folder and of the runner's tests while this was built, a dozen runs.
+- `cargo test -p db sqltest`: 1.8 s for its 61 test functions (62 after the review
+  below); the folder `transactions` 1.2 s alone. The workspace's `cargo test`: `db`'s 781 tests in 36 s.
+
+Deliberate breaks, each made, seen to fail, put back, and the file touched:
+
+| Break | Tests that failed |
+| --- | --- |
+| `@in` ignored: every step in the unnamed transaction | `named::commits_and_steps_that_fail`, `named::commits_and_steps_written_right`, `named::ids_are_reserved_before_the_first_begin`, the folder `transactions` |
+| A rejection's detail not compared | `named::commits_and_steps_that_fail` |
+| A commit expected rejected that goes through passing | `named::commits_and_steps_that_fail`, `bless::what_a_blessing_does_not_write` |
+| No ids reserved | `named::ids_are_reserved_before_the_first_begin` alone: the suite's merges merge either way, so only where a commit landed shows it |
+| A name left open at the end not refused | `format::errors_of_the_format` |
+
+In passing: the report of `@rows` on a statement that returns no columns had a run of
+spaces inside its message, from a broken line; mended.
+
+`cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass;
+the new and changed files are CRLF.
+
+**After a review** of step 5 by a second reader, which found no way for a wrong
+expectation to pass, no valid script refused and no panic a script can reach, and four
+findings:
+
+- **`Other`'s exact match was never run**: making it match anything failed no test, and
+  no script on a `tables` partition makes such a rejection. Fixed:
+  `named::rejections_are_matched_part_by_part` calls `rejection_matches` on rejections
+  given directly, every part of each form, and `Other` against itself, another reason
+  and a serialization failure. The page says a script does not normally meet one.
+- **`table_ref` looked on the head after the base**, for "a table another commit
+  created", which a rejection never names: it names a table the transaction wrote, in
+  its base unless the transaction made it. And table ids come from a sequence in each
+  tree, so a table another commit made can hold the id of one this transaction made:
+  the head could have given the wrong name. Fixed: the base alone, else `#<id>`.
+- **"A failed statement of each kind"** covered four variants of `sql::Error`. Fixed:
+  `a-failed-statement-leaves-the-transaction-usable` now has one statement of each of
+  the eight, blessed and read, then reads that the failed ones changed nothing, and its
+  unused setup is gone.
+- **A failed commit's step is written as `write_rejected` writes it**, not as the
+  script did (`serialization catalog row 0` is reported without its row). Left so: the
+  two mean the same.
+
+`cargo test`, `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` pass.

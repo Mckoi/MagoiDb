@@ -20,9 +20,9 @@ end give each step's report, the choices the plan left open, what section 19 lef
 unchecked, the stack measured and what it changed, and the deliberate breaks. Every
 assumption was confirmed the same day. Written against `5c67a43`. Section 19 says what
 I read and did not check when it was written. The SQL test suite
-(`docs/sql-test-suite-plan.md`, its format in `docs/sqltest.md`) is built before this
-plan, but for its step 5, named transactions, which waits (23 November 2026); section
-15 says what that changes here.
+(`docs/sql-test-suite-plan.md`, its format in `docs/sqltest.md`) was built before this
+plan, but for its step 5, named transactions, built after it (23 November 2026);
+section 15 says what that changes here.
 
 What came from you (23 November 2026):
 
@@ -540,8 +540,8 @@ order the tests wrote apart from `compare_value`, over random values of each typ
 both collations; `None` for two types and for a collation the set lacks.
 
 **Script files of the SQL test suite.** The suite (`docs/sql-test-suite-plan.md`,
-its format in `docs/sqltest.md`) is built, but for its step 5 (23 November 2026). With
-each step:
+its format in `docs/sqltest.md`) was built before this plan, but for its step 5,
+named transactions, built after it (23 November 2026). With each step:
 
 - **A case that is a statement and its result is written as a script file**, in the
   folders that plan's section 9 lists for the step: `select/`, `logic/` and
@@ -582,8 +582,8 @@ each step:
   parameter, `?2` or `:a`; `Evaluation`'s `what`), and its span, in `src/sqltest/`
   as `.claude/rules/sqltest.md` lists, with tests in its `format` and `must_fail`.
 - **`ResultSet::types`** (step 3) is what lets `@columns` carry types: the runner
-  then compares them, where it fails them as not built today (`must_fail`'s
-  `types-in-columns` pins that, and is rewritten), and a blessing writes them. An
+  then compares them, where it failed them as not built before step 3 (`must_fail`'s
+  `types-in-columns` pinned that, and was rewritten), and a blessing writes them. An
   `@columns` without types still passes.
 
 **Tests that are rewritten**, since they pin what this plan lifts:
@@ -711,8 +711,8 @@ scan; functions and `LIKE`; aggregates, `GROUP BY` and `DISTINCT`; joins; subque
 - **A parameter's type from where it stands**, and with it plans kept across values.
 - **A scenario in the load tool.**
 - **A suite of SQL tests in script files** was listed here. It has a plan of its own
-  now, `docs/sql-test-suite-plan.md`, built before this one but for its step 5
-  (section 15).
+  now, `docs/sql-test-suite-plan.md`, built before this one but for its step 5,
+  built after it (section 15).
 
 ## 19. What I checked
 

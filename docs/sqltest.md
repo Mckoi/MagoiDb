@@ -108,6 +108,7 @@ which runs to the first line whose last character, spaces aside, is `;`.
     the named ones, each name with its prefix (`:a`, `@a`, `$a`), on one line.
   - `@parse`: the statement is prepared and not run. It expects nothing (it must
     parse), `@error Parse` or `@bless`, and takes no `@params`.
+  - `@in <name>`: the statement runs in that named transaction (section 7).
 
 ## 4. Expectations
 
@@ -221,10 +222,76 @@ name with letters outside ASCII has fewer carets than bytes.
   there, fails the step.
 - **A query reads the rows a test's transaction sees**: those of its setups, and
   those its own `@insert`s and statements wrote before it.
-- **Named transactions** (`@begin <name>`, `@in <name>`, `@commit <name> [rejected
-  ...]`, `@rollback <name>`), for commits at the same time, are read and not run: a
-  test that uses them fails as not built (`docs/sql-test-suite-plan.md`, section 6 and
-  its step 5).
+
+**Named transactions**, for two clients from one head and commits at the same time:
+
+```text
+setup t-u {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE u (a INTEGER);
+}
+
+@setup t-u
+test two-indexes-of-one-name-on-two-tables {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX i ON t (a);
+    @in b
+    CREATE INDEX i ON u (a);
+    @commit a
+    @commit b rejected serialization catalog
+    CREATE INDEX i ON u (a);
+                 ^
+    @error Name IndexExists "i"
+}
+```
+
+- **`@begin <name>`** begins a transaction from the head as it is then. A name is
+  letters, digits, `_` and `-`, and not `rejected`.
+- **`@in <name>`**, on the line before a statement or an `@insert`, runs that one step
+  in it. A step with no `@in` runs in the unnamed transaction, which is a client of its
+  own beside the named ones: begun from the head at the first step that needs it, and
+  committed at the end of the test, where its commit must succeed. `@in` does not go
+  on a `@parse` statement, which does not run.
+- **`@commit <name>`** commits it, and must succeed. **`@commit <name> rejected
+  [<detail>]`** must be rejected by the partition (`magoi::Error::Rejected`), as the
+  detail says, below.
+- **`@rollback <name>`** drops it. A name can be begun again once it is ended.
+- **Checked as the file is read**, so that the check of the files finds them with no
+  cluster: a `@begin` of a name already open; an `@in`, `@commit` or `@rollback` of one
+  that is not; and one still open at the end of its test.
+- **Nothing runs at the same time.** The transactions hold their trees from their
+  bases, and the calls come in the order of the script, so the merge is given the same
+  trees, and gives the same answer, on every run.
+- **Row ids.** Before a test's first `@begin`, the runner leases ids (256,
+  `tables::LEASE_IDS`) for every table on the head, each table in a commit of its own
+  (`Db::reserve_ids`). An insert in a named transaction then takes its id from the
+  handle's cache and leases none, which would be a commit of its own and move the head
+  between the begins and the commits. A table made after the first `@begin` has none
+  reserved, and its first insert leases them in a commit of its own. An unnamed transaction
+  open at the first `@begin` has the lease commits after its base, and its commit is
+  merged beside them.
+
+The detail of a rejection, each part optional from the right; what is written must be
+the same, and what is left out is not checked:
+
+| Detail | The commit is rejected with |
+| --- | --- |
+| None | Any rejection |
+| `serialization` | `tables::Rejection::Serialization`: of any table and row |
+| `serialization catalog` | One of the catalog (table 0), as a change of schema is beside any other |
+| `serialization <table>` | One of the table: any row, or `row 0`, the table itself (its schema, or the table) |
+| `serialization <table> row <id>` | One of that row of the table |
+| `constraint [<table> [index <id> [row <id>]]]` | `tables::Rejection::Constraint`: a unique index of the table, by its id (`tables` gives no name for one), holds the key this commit wrote for the row, by its id |
+| `Stale`, `Conflict([])`, ... | Any other rejection: the `Debug` form of its `CommitRejection`, exactly. A script on a `tables` partition does not normally meet one: every conflict there is one of the two above |
+
+- **A table** is written by its name, bare or in double quotes (`"my table"`, and
+  `"catalog"` for a table of that name), or `#<id>` for one with no name. The runner
+  finds the name in the transaction's base, where a table another commit dropped still
+  is; a table the transaction made itself has no name there, and is written `#<id>`.
+- **A report gives the rejection in full**, the form to copy (section 9): ids of rows
+  and indexes are seen there first.
 
 ## 8. Blessing
 
@@ -245,8 +312,9 @@ someone read it. `SQLTEST_BLESS=1` has the runner write it:
 - **What it writes is checked first**: the new file must read back with every
   statement and expectation as intended. If it would not, nothing is written and the
   file is reported "not blessed".
-- **Not blessed**: a setup that fails, an `@insert` that fails, a commit that fails, a
-  form not built. These still fail the run.
+- **Not blessed**: a setup that fails, an `@insert` that fails, a commit that fails or
+  is not rejected as written. These still fail the run. A statement in a named
+  transaction is blessed in place, its `@in` kept.
 
 A run without the variable never writes, and fails on a `@bless` left in a file.
 **Blessing writes what happened, right or wrong**: narrow the run with `SQLTEST`, and
@@ -272,8 +340,18 @@ sqltests/system/tables.sqltest:82: in test `names-of-the-schema-and-its-tables`:
 ```
 
 Rows that differ are listed as the rows expected and not given and the rows given and
-not expected. After a step fails, the rest of its test is not run; the other tests of
-the file are.
+not expected. A commit is named by its line, and its rejection given in full, as
+`@commit` writes one:
+
+```text
+sqltests/transactions/rows.sqltest:71: in test `one-unique-key-inserted-twice`:
+    | @commit b rejected constraint t index 2 row 3
+  the commit was rejected constraint t index 2 row 2, where it was to be rejected constraint t index 2 row 3
+```
+
+A commit that must succeed and is rejected says `the commit failed: rejected
+serialization catalog`; the commit at the end of a test is named so. After a step
+fails, the rest of its test is not run; the other tests of the file are.
 
 ## 10. The folders
 
@@ -289,6 +367,7 @@ the file are.
 | `params/` | Parameters: the numbering, named ones, a value of each type, `NoValue`, `Unused`, a gap, the order of refusals |
 | `arithmetic/` | The four operators and unary `-` on each pair of types, overflow at each end, division and its rounding, REAL results that are an infinity or a NaN, an error only where a row reaches it |
 | `cast/` | Every cell of the cast table, and text that is nearly a number |
+| `transactions/` | The unnamed transaction (a statement sees the ones before it, a failed statement leaves it usable, `@rollback`, `@commit` read back), and two transactions from one head: every row of `docs/client/sql.md` section 8's table, and the rows of `docs/client/tables.md` section 8's that insert, create or drop |
 
 **What a test costs.** Each file has a cluster of its own and each test a partition of
 its own on it; a test grows dearer as partitions gather on one cluster, so keep a file

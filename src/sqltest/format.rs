@@ -59,12 +59,12 @@ pub(super) enum Step {
         line: usize,
         name: String,
     },
-    /// `@commit [<name> [rejected [<detail>]]]`: `rejected` holds the detail as
-    /// written, empty for none.
+    /// `@commit [<name> [rejected [<detail>]]]`: `rejected` holds what the rejection
+    /// must be, `None` for a commit that must succeed.
     Commit {
         line: usize,
         name: Option<String>,
-        rejected: Option<String>,
+        rejected: Option<Rejected>,
     },
     /// `@rollback [<name>]`.
     Rollback {
@@ -245,7 +245,41 @@ pub(super) enum SpanExpect {
     At(Span),
 }
 
-/// The kinds of `NameError`, by name.
+/// What `@commit <name> rejected [<detail>]` expects of the rejection. Each part may be
+/// left out from the right, and is then not checked: `serialization t` is any
+/// serialization failure of `t`, a row or the table itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Rejected {
+    /// `rejected` alone: any rejection.
+    Any,
+    /// `serialization [<table> [row <id>]]`: `tables::Rejection::Serialization`. The
+    /// catalog's row, always 0, is not written.
+    Serialization {
+        table: Option<TableRef>,
+        row: Option<u64>,
+    },
+    /// `constraint [<table> [index <id> [row <id>]]]`: `tables::Rejection::Constraint`.
+    Constraint {
+        table: Option<TableRef>,
+        index: Option<u16>,
+        row: Option<u64>,
+    },
+    /// Another rejection: the `Debug` form of its `CommitRejection` (`Stale`,
+    /// `Conflict([])`), the rest of the line.
+    Other(String),
+}
+
+/// A table in a rejection's detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TableRef {
+    /// `catalog`, bare: table 0. A table named `catalog` is written `"catalog"`.
+    Catalog,
+    /// A table by its name, bare or in double quotes.
+    Name(String),
+    /// `#<id>`: a table with no name in the transaction's base or on the head.
+    Id(u32),
+}
+
 /// The kinds of `ParameterError`, by name.
 pub(super) const PARAMETER_ERRORS: [ParameterError; 2] =
     [ParameterError::NoValue, ParameterError::Unused];
@@ -452,6 +486,7 @@ impl<'a> Parser<'a> {
                     }
                     self.at += 1;
                     let (steps, end_line) = self.block(false, line)?;
+                    check_named(&steps)?;
                     let blessed =
                         |s: &Step| matches!(s, Step::Statement(s) if s.expect == Expect::Bless);
                     if skip.is_some() && steps.iter().any(blessed) {
@@ -660,6 +695,12 @@ impl<'a> Parser<'a> {
                     "`@params` on a `@parse` statement, which does not run",
                 );
             }
+            if pending.tx.is_some() {
+                return err(
+                    pending.line,
+                    "`@in` on a `@parse` statement, which does not run",
+                );
+            }
             let parse_error = matches!(&expect, Expect::Error(e) if e.variant == Variant::Parse);
             if !matches!(expect, Expect::Nothing | Expect::Bless) && !parse_error {
                 return err(
@@ -845,8 +886,8 @@ fn quoted_reason(rest: &str) -> Result<String, String> {
 
 /// `@begin`, `@commit` or `@rollback` and the rest of its line.
 fn transaction_step(name: &str, rest: &str, line: usize) -> Result<Step, FormatError> {
-    let mut words = rest.split_whitespace();
-    let tx = words.next().map(str::to_string);
+    let (tx, after) = split_directive(rest);
+    let tx = (!tx.is_empty()).then(|| tx.to_string());
     if let Some(tx) = &tx
         && (!is_name(tx) || tx == "rejected")
     {
@@ -857,27 +898,29 @@ fn transaction_step(name: &str, rest: &str, line: usize) -> Result<Step, FormatE
             let Some(tx) = tx else {
                 return err(line, "`@begin` takes a transaction's name");
             };
-            if words.next().is_some() {
+            if !after.is_empty() {
                 return err(line, "more after `@begin <name>`");
             }
             Ok(Step::Begin { line, name: tx })
         }
         "@rollback" => {
-            if words.next().is_some() {
+            if !after.is_empty() {
                 return err(line, "more after `@rollback <name>`");
             }
             Ok(Step::Rollback { line, name: tx })
         }
         _ => {
-            let rejected = match words.next() {
-                None => None,
-                Some("rejected") => Some(words.collect::<Vec<_>>().join(" ")),
-                Some(other) => {
+            let rejected = if after.is_empty() {
+                None
+            } else {
+                let (word, detail) = split_directive(after);
+                if word != "rejected" {
                     return err(
                         line,
-                        format!("expected `rejected` after `@commit <name>`, found `{other}`"),
+                        format!("expected `rejected` after `@commit <name>`, found `{word}`"),
                     );
                 }
+                Some(read_rejected(detail).map_err(|m| FormatError { line, message: m })?)
             };
             Ok(Step::Commit {
                 line,
@@ -885,6 +928,173 @@ fn transaction_step(name: &str, rest: &str, line: usize) -> Result<Step, FormatE
                 rejected,
             })
         }
+    }
+}
+
+/// The detail after `rejected`.
+fn read_rejected(detail: &str) -> Result<Rejected, String> {
+    if detail.is_empty() {
+        return Ok(Rejected::Any);
+    }
+    let lines = [detail];
+    let mut c = Cursor::new(&lines, 0);
+    let kind = c.name_chars();
+    let rejected = match kind {
+        "serialization" => {
+            let table = read_table_ref(&mut c)?;
+            let row = match table {
+                Some(_) => read_number_after(&mut c, "row")?,
+                None => None,
+            };
+            Rejected::Serialization { table, row }
+        }
+        "constraint" => {
+            let table = read_table_ref(&mut c)?;
+            let index = match table {
+                Some(_) => read_number_after(&mut c, "index")?,
+                None => None,
+            };
+            let row = match index {
+                Some(_) => read_number_after(&mut c, "row")?,
+                None => None,
+            };
+            Rejected::Constraint {
+                table,
+                index: index
+                    .map(|i| u16::try_from(i).map_err(|_| format!("not an index's id: `{i}`")))
+                    .transpose()?,
+                row,
+            }
+        }
+        _ if kind.starts_with(|c: char| c.is_ascii_uppercase()) => {
+            return Ok(Rejected::Other(detail.to_string()));
+        }
+        _ => {
+            return Err(format!(
+                "expected `serialization`, `constraint` or the `Debug` form of a rejection \
+                 (`Stale`) after `rejected`, found `{detail}`"
+            ));
+        }
+    };
+    if !c.at_end() {
+        return Err(format!(
+            "more after the rejection's detail: `{}`",
+            c.take_rest()
+        ));
+    }
+    Ok(rejected)
+}
+
+/// A table of a rejection's detail, if one is next: `catalog`, a name, or `#<id>`.
+fn read_table_ref(c: &mut Cursor) -> Result<Option<TableRef>, String> {
+    if c.at_end() {
+        return Ok(None);
+    }
+    if c.eat('#') {
+        let digits = c.name_chars();
+        let id = digits
+            .parse()
+            .map_err(|_| format!("not a table's id: `#{digits}`"))?;
+        return Ok(Some(TableRef::Id(id)));
+    }
+    if c.peek_is('"') {
+        return Ok(Some(TableRef::Name(c.quoted('"')?)));
+    }
+    let name = read_name(c)?;
+    Ok(Some(if name == "catalog" {
+        TableRef::Catalog
+    } else {
+        TableRef::Name(name)
+    }))
+}
+
+/// `<word> <number>`, if anything is next.
+fn read_number_after(c: &mut Cursor, word: &str) -> Result<Option<u64>, String> {
+    if c.at_end() {
+        return Ok(None);
+    }
+    let found = c.name_chars();
+    if found != word {
+        return Err(format!(
+            "expected `{word}` in the rejection's detail, found `{found}{}`",
+            c.take_rest()
+        ));
+    }
+    c.skip_spaces();
+    let digits = c.name_chars();
+    let n = digits
+        .parse()
+        .map_err(|_| format!("not a number after `{word}`: `{digits}`"))?;
+    Ok(Some(n))
+}
+
+/// The named transactions of a test, step by step, as it is read: a name is begun once
+/// until it is ended; `@in`, `@commit <name>` and `@rollback <name>` name one that is
+/// open; and none is open at the end. A test runs its steps in order, so each of these
+/// is known before it runs.
+fn check_named(steps: &[Step]) -> Result<(), FormatError> {
+    // Each open transaction, with the line of its `@begin`.
+    let mut open: Vec<(&str, usize)> = Vec::new();
+    let not_open = |line: usize, what: &str, name: &str| {
+        err(
+            line,
+            format!("{what}, and no transaction `{name}` is open: `@begin {name}` first"),
+        )
+    };
+    for step in steps {
+        match step {
+            Step::Begin { line, name } => {
+                if open.iter().any(|(n, _)| n == name) {
+                    return err(
+                        *line,
+                        format!(
+                            "`@begin {name}`, and `{name}` is open: commit or roll it back first"
+                        ),
+                    );
+                }
+                open.push((name, *line));
+            }
+            Step::Commit {
+                line,
+                name: Some(name),
+                ..
+            }
+            | Step::Rollback {
+                line,
+                name: Some(name),
+            } => match open.iter().position(|(n, _)| n == name) {
+                Some(i) => {
+                    open.remove(i);
+                }
+                None => {
+                    let what = if matches!(step, Step::Commit { .. }) {
+                        "@commit"
+                    } else {
+                        "@rollback"
+                    };
+                    return not_open(*line, &format!("`{what} {name}`"), name);
+                }
+            },
+            Step::Statement(Statement {
+                line, tx: Some(tx), ..
+            })
+            | Step::Insert(Insert {
+                line, tx: Some(tx), ..
+            }) if !open.iter().any(|(n, _)| n == tx) => {
+                return not_open(*line, &format!("`@in {tx}`"), tx);
+            }
+            _ => {}
+        }
+    }
+    match open.first() {
+        Some((name, line)) => err(
+            *line,
+            format!(
+                "the transaction `{name}`, begun here, is still open at the end of its test: \
+                 `@commit {name}` or `@rollback {name}`"
+            ),
+        ),
+        None => Ok(()),
     }
 }
 

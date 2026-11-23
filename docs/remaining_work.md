@@ -3,9 +3,9 @@
 What is left to do, as of 23 November 2026. Every
 item of the original request (the throughput, client API and append plans, and what followed them)
 is built and committed, and so are the table model, the data-model plan and the SQL parser's
-plans, the first piece of the SQL layer (`docs/sql-layer-plan.md`) and the SQL test suite but for
-its step 5; the first section of the query planner and evaluator
-(`docs/sql-expressions-plan.md`) is built and not yet committed. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
+plans, the first piece of the SQL layer (`docs/sql-layer-plan.md`), the first section of the
+query planner and evaluator (`docs/sql-expressions-plan.md`) and the SQL test suite's steps 1 to 4
+and 6; the suite's step 5, named transactions, is built and not yet committed. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
 first for the architecture and the rules (the user makes every commit; no compatibility between
 versions is kept).
 
@@ -20,14 +20,6 @@ versions is kept).
   sync point's `fsync` (the throughput plan's notes, "Step 5: the numbers with direct answers",
   have the case to beat). Its tidy-up (step 6) updates this file: the item, and "Reads beside
   writes" under section 4.
-
-- **The SQL test suite's step 5** (`docs/sql-test-suite-plan.md`): named transactions
-  (`@begin`, `@in`, `@commit <name> [rejected ...]`, `@rollback <name>`) for two clients
-  from one head, committed in the order a script gives, ids reserved for every table before
-  a test's first `@begin`, and the folder `transactions/` with every row of
-  `docs/client/sql.md` section 8's table. Its other steps are built; the user left this one
-  for later (23 November 2026). The format already reads the directives, and the runner
-  fails a test that uses them as not built.
 
 - **Index picking**, the section of the query planner after the expressions plan: picking an
   index from a query's `WHERE` (the user's first interest, 23 November 2026). Not planned yet.

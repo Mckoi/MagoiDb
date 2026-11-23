@@ -1,0 +1,211 @@
+# Two transactions from one head, A committed first and then B: the rows of
+# `docs/client/sql.md`, section 8. Every change of schema conflicts with every other
+# committed since the transaction began, on any table: a serialization failure of the
+# catalog. B is then run again, in the unnamed transaction, from the new head.
+
+setup t-u {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE u (a INTEGER);
+}
+
+setup t-u-i {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE u (a INTEGER);
+    CREATE INDEX i ON t (a);
+}
+
+@setup t-u
+test two-indexes-of-one-name-on-two-tables {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX i ON t (a);
+    @in b
+    CREATE INDEX i ON u (a);
+    @commit a
+    @commit b rejected serialization catalog
+    CREATE INDEX i ON u (a);
+                 ^
+    @error Name IndexExists "i"
+}
+
+@setup t-u
+test an-index-and-a-constraint-of-one-name {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX i ON t (a);
+    @in b
+    CREATE TABLE x (a INTEGER, CONSTRAINT i UNIQUE (a));
+    @commit a
+    @commit b rejected serialization catalog
+    CREATE TABLE x (a INTEGER, CONSTRAINT i UNIQUE (a));
+                                          ^
+    @error Name IndexExists "i"
+}
+
+@setup t-u
+test an-invented-name-and-an-index-of-that-name {
+    @begin a
+    @begin b
+    @in a
+    CREATE TABLE x (a INTEGER UNIQUE);
+    @in b
+    CREATE INDEX x_a_key ON t (a);
+    @commit a
+    @commit b rejected serialization catalog
+    CREATE INDEX x_a_key ON t (a);
+                 ^^^^^^^
+    @error Name IndexExists "x_a_key"
+}
+
+@setup t-u-i
+test two-drops-of-one-index {
+    @begin a
+    @begin b
+    @in a
+    DROP INDEX i;
+    @in b
+    DROP INDEX i;
+    @commit a
+    @commit b rejected serialization catalog
+    DROP INDEX i;
+               ^
+    @error Name NoIndex "i"
+}
+
+@setup t-u
+test two-indexes-of-two-names {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX i ON t (a);
+    @in b
+    CREATE INDEX j ON u (a);
+    @commit a
+    @commit b rejected serialization catalog
+    CREATE INDEX j ON u (a);
+    SELECT name, table_name FROM system.indexes;
+    @columns name TEXT, table_name TEXT
+    @rows {
+        'i', 't'
+        'j', 'u'
+    }
+}
+
+@setup t-u
+test an-index-beside-rows-of-another-table {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX i ON t (a);
+    @in b
+    @insert u {
+        1
+    }
+    @commit a
+    @commit b
+    SELECT name, table_name FROM system.indexes;
+    @columns name TEXT, table_name TEXT
+    @rows {
+        'i', 't'
+    }
+    SELECT * FROM u;
+    @columns a INTEGER
+    @rows {
+        1
+    }
+}
+
+# B reads `system.indexes`, finds no `i`, and writes rows: its read is not guarded,
+# and it merges beside the index it did not see.
+@setup t-u
+test a-read-of-a-system-table-is-not-guarded {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX i ON t (a);
+    @in b
+    SELECT * FROM system.indexes;
+    @columns schema TEXT, name TEXT, table_name TEXT, is_unique BOOLEAN, is_primary BOOLEAN, is_constraint BOOLEAN, has_prefix BOOLEAN
+    @rows {}
+    @in b
+    @insert u {
+        1
+    }
+    @commit a
+    @commit b
+    SELECT name, table_name FROM system.indexes;
+    @columns name TEXT, table_name TEXT
+    @rows {
+        'i', 't'
+    }
+    SELECT * FROM u;
+    @columns a INTEGER
+    @rows {
+        1
+    }
+}
+
+# Each transaction sees its own statements and not the other's, before a commit and
+# after: B's tree is its base, whatever A commits.
+@setup t-u
+test each-sees-its-own-work {
+    @begin a
+    @begin b
+    @in a
+    CREATE TABLE x (a INTEGER);
+    @in a
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+        'u'
+        'x'
+    }
+    @in b
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+        'u'
+    }
+    @commit a
+    @in b
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+        'u'
+    }
+    SELECT name FROM system.tables WHERE schema = '';
+    @columns name TEXT
+    @rows {
+        't'
+        'u'
+        'x'
+    }
+    @rollback b
+}
+
+# A transaction rolled back leaves nothing, and its name can be begun again.
+@setup t-u
+test a-rollback-and-a-name-begun-again {
+    @begin a
+    @in a
+    CREATE INDEX i ON t (a);
+    @rollback a
+    @begin a
+    @in a
+    SELECT * FROM system.indexes;
+    @columns schema TEXT, name TEXT, table_name TEXT, is_unique BOOLEAN, is_primary BOOLEAN, is_constraint BOOLEAN, has_prefix BOOLEAN
+    @rows {}
+    @in a
+    CREATE INDEX i ON u (a);
+    @commit a
+    SELECT name, table_name FROM system.indexes;
+    @columns name TEXT, table_name TEXT
+    @rows {
+        'i', 'u'
+    }
+}

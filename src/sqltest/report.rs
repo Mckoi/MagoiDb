@@ -10,7 +10,10 @@
 
 use std::fmt;
 
-use super::format::{Columns, Detail, ErrorExpect, Expect, ParamValues, Rows, SpanExpect, Variant};
+use super::format::{
+    Columns, Detail, ErrorExpect, Expect, ParamValues, Rejected, Rows, SpanExpect, TableRef,
+    Variant,
+};
 use super::value::{self, Row};
 use crate::magoi;
 use crate::model::tables::{self, Rejection, Type};
@@ -68,14 +71,23 @@ pub(super) enum Problem {
     },
     /// A `@bless` left in a run that does not bless.
     Bless,
-    /// A form the runner does not run yet.
-    NotBuilt(&'static str),
     /// `@insert`: the table is not there, or `tables` refused a row.
     Insert(String),
     /// A transaction did not begin.
     Begin(String),
-    /// A commit that must succeed failed.
+    /// A commit that must succeed failed: the rejection as `@commit` writes one, or
+    /// what `@error Db` would say.
     Commit(String),
+    /// A commit expected rejected went through: the rejection expected.
+    NotRejected {
+        expected: String,
+    },
+    /// A commit was rejected otherwise than expected, or failed: what was expected, and
+    /// what came, as `Commit` holds it.
+    Rejection {
+        expected: String,
+        got: String,
+    },
     /// A step of a setup failed.
     Setup {
         setup: String,
@@ -131,7 +143,7 @@ fn write_problem(f: &mut fmt::Formatter<'_>, problem: &Problem) -> fmt::Result {
         ),
         Problem::NoColumns => writeln!(
             f,
-            "  returned no columns, where rows were expected (a statement that is no query              has no expectation)"
+            "  returned no columns, where rows were expected (a statement that is no query has no expectation)"
         ),
         Problem::Rows {
             missing,
@@ -171,10 +183,18 @@ fn write_problem(f: &mut fmt::Formatter<'_>, problem: &Problem) -> fmt::Result {
             f,
             "  `@bless` left in: run with SQLTEST_BLESS=1, and read the diff"
         ),
-        Problem::NotBuilt(what) => writeln!(f, "  not built: {what}"),
         Problem::Insert(why) => writeln!(f, "  the `@insert` failed: {why}"),
         Problem::Begin(why) => writeln!(f, "  the transaction did not begin: {why}"),
         Problem::Commit(why) => writeln!(f, "  the commit failed: {why}"),
+        Problem::NotRejected { expected } => {
+            writeln!(
+                f,
+                "  the commit went through, where it was to be {expected}"
+            )
+        }
+        Problem::Rejection { expected, got } => {
+            writeln!(f, "  the commit was {got}, where it was to be {expected}")
+        }
         Problem::Setup { setup, problem } => {
             writeln!(f, "  in the setup `{setup}`:")?;
             write_problem(f, problem)
@@ -456,6 +476,50 @@ fn write_detail(detail: &Detail) -> Option<String> {
         Detail::Db(text) if breaks(text) => return None,
         Detail::Db(text) => text.clone(),
     })
+}
+
+/// A rejection as `@commit <name>` writes it, `rejected` included.
+pub(super) fn write_rejected(rejected: &Rejected) -> String {
+    let table = |table: &TableRef| match table {
+        TableRef::Catalog => "catalog".to_string(),
+        TableRef::Name(name) if name == "catalog" => quote(name),
+        TableRef::Name(name) => write_name(name),
+        TableRef::Id(id) => format!("#{id}"),
+    };
+    let mut out = "rejected".to_string();
+    match rejected {
+        Rejected::Any => {}
+        Rejected::Serialization { table: t, row } => {
+            out.push_str(" serialization");
+            if let Some(t) = t {
+                out = format!("{out} {}", table(t));
+                // The catalog's row is always 0, and not written.
+                if let Some(row) = row
+                    && !(*t == TableRef::Catalog && *row == 0)
+                {
+                    out = format!("{out} row {row}");
+                }
+            }
+        }
+        Rejected::Constraint {
+            table: t,
+            index,
+            row,
+        } => {
+            out.push_str(" constraint");
+            if let Some(t) = t {
+                out = format!("{out} {}", table(t));
+                if let Some(index) = index {
+                    out = format!("{out} index {index}");
+                    if let Some(row) = row {
+                        out = format!("{out} row {row}");
+                    }
+                }
+            }
+        }
+        Rejected::Other(reason) => out = format!("{out} {reason}"),
+    }
+    out
 }
 
 /// The columns of `@columns` as a script writes them, each its name and, if the

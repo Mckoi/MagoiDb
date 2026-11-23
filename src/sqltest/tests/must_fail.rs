@@ -1,7 +1,8 @@
 //! Scripts that must fail, each test of them asserting the failure it reports
 //! (section 12): rows, values, counts, columns, statements that fail or succeed where
 //! they should not, errors by their variant, detail and span, a setup that fails, a
-//! `@bless` left in, the forms not built, and `@insert` and `@params` that fail. Every
+//! `@bless` left in, the types of `@columns`, and `@insert` and `@params` that fail
+//! (named transactions are in `named`). Every
 //! test of a script fails, so each failure is the runner's to report: the first
 //! failure of a file does not end its run.
 
@@ -380,7 +381,7 @@ fn errors() {
     assert_eq!(part("a-wrong-parameter-kind"), ErrorPart::Detail);
 }
 
-/// Tests of setups, of `@bless` left in, and of what is not built.
+/// Tests of setups, of `@bless` left in, and of the types of `@columns`.
 const OTHERS: &str = r#"
 setup bad {
     CREATE TABLE t (a INTEGER);
@@ -398,16 +399,6 @@ test a-bless-left-in {
     @bless
 }
 
-test a-named-transaction {
-    @begin a
-}
-
-test a-statement-in-a-named-transaction {
-    @in a
-    SELECT * FROM system.tables;
-    @count 4
-}
-
 test types-in-columns {
     SELECT * FROM system.tables;
     @columns schema TEXT, name INTEGER
@@ -416,7 +407,7 @@ test types-in-columns {
 "#;
 
 #[test]
-fn setups_blessings_and_what_is_not_built() {
+fn setups_blessings_and_types() {
     let run = run(OTHERS);
     assert!(run.passed.is_empty(), "passed: {:?}", run.passed);
     match problem(&run, "a-setup-that-fails") {
@@ -427,12 +418,6 @@ fn setups_blessings_and_what_is_not_built() {
         other => panic!("{other:?}"),
     }
     assert_eq!(problem(&run, "a-bless-left-in").1, &Problem::Bless);
-    for test in ["a-named-transaction", "a-statement-in-a-named-transaction"] {
-        assert!(
-            matches!(problem(&run, test).1, Problem::NotBuilt(_)),
-            "{test}"
-        );
-    }
     // Types in `@columns` are compared, and written in the report as the
     // expectation writes them.
     match problem(&run, "types-in-columns").1 {

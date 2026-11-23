@@ -207,8 +207,8 @@ fn a_db_error_and_a_span_carets_cannot_draw() {
     assert_passed(&run_in(&mut env, &blessed, &Options::default()), 2);
 }
 
-/// What a blessing does not write: a setup's failure, an `@insert`'s and a form not
-/// built still fail a run that blesses, and nothing is blessed for them.
+/// What a blessing does not write: a setup's failure, an `@insert`'s and a named
+/// commit's still fail a run that blesses, and nothing is blessed for them.
 const NOT_BLESSED: &str = r#"setup bad {
     DROP TABLE nope;
 }
@@ -227,8 +227,9 @@ test an-insert-that-fails {
     @bless
 }
 
-test a-form-not-built {
+test a-commit-not-rejected {
     @begin a
+    @commit a rejected
 }
 "#;
 
@@ -256,7 +257,7 @@ fn what_a_blessing_does_not_write() {
     ));
     assert!(matches!(
         failed[2],
-        ("a-form-not-built", Problem::NotBuilt(_))
+        ("a-commit-not-rejected", Problem::NotRejected { .. })
     ));
     assert!(run.blessings.is_empty(), "{:#?}", run.blessings);
     assert!(run.passed.is_empty());

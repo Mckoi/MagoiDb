@@ -6,7 +6,8 @@
 //! starts from a fresh `tables` partition, on one cluster a file, applies the setups
 //! it names, and runs its steps: a statement and what it must give, rows or an error
 //! (`run`). Values are written as the dialect writes literals, with their types
-//! (`value`).
+//! (`value`). Named transactions (`@begin`, `@in`, `@commit`, `@rollback`) put two
+//! clients on one head, their commits made in the order the script gives.
 //!
 //! ```powershell
 //! cargo test -p db sqltest
@@ -47,7 +48,17 @@ macro_rules! folders {
 }
 
 folders!(
-    arithmetic, cast, compare, grammar, logic, params, refused, schema, select, system,
+    arithmetic,
+    cast,
+    compare,
+    grammar,
+    logic,
+    params,
+    refused,
+    schema,
+    select,
+    system,
+    transactions,
 );
 
 /// `sqltests/`, at the root of the crate.
