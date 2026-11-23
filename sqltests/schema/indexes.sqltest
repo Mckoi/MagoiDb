@@ -1,0 +1,148 @@
+# CREATE INDEX and DROP INDEX: what each makes and drops, and what each refuses.
+
+setup t {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT COLLATE nocase, c REAL);
+    CREATE TABLE u (a INTEGER);
+}
+
+@setup t
+test an-index {
+    CREATE INDEX t_b ON t (b, c);
+    CREATE UNIQUE INDEX t_c ON t (c);
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_b', 't', FALSE, FALSE, FALSE, FALSE
+        '', 't_c', 't', TRUE, FALSE, FALSE, TRUE
+        '', 't_pkey', 't', TRUE, TRUE, TRUE, TRUE
+    }
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 't', 't_b', 1, 'b'
+        '', 't', 't_b', 2, 'c'
+        '', 't', 't_c', 1, 'c'
+        '', 't', 't_pkey', 1, 'a'
+    }
+}
+
+@setup t
+test an-indexs-name-is-unique-in-the-database {
+    CREATE INDEX i ON t (b);
+    CREATE INDEX i ON u (a);
+                 ^
+    @error Name IndexExists "i"
+    CREATE INDEX I ON u (a);
+                 ^
+    @error Name IndexExists "I"
+    CREATE INDEX t_pkey ON u (a);
+                 ^^^^^^
+    @error Name IndexExists "t_pkey"
+    CREATE INDEX IF NOT EXISTS i ON u (a);
+    SELECT * FROM system.indexes;
+    @count 2
+}
+
+@setup t
+test what-create-index-refuses {
+    CREATE INDEX i ON nope (a);
+                      ^^^^
+    @error Name NoTable "nope"
+    CREATE INDEX i ON t (nope);
+                         ^^^^
+    @error Name NoColumn "nope"
+    CREATE INDEX i ON t (b, B);
+                            ^
+    @error Invalid "a key or an index that names a column twice"
+    CREATE INDEX i ON system.tables (name);
+                      ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+}
+
+@setup t
+test a-unique-index-the-rows-break {
+    @insert t {
+        1, 'x', 1.5
+        2, 'X', 1.5
+    }
+    @commit
+    CREATE UNIQUE INDEX t_c ON t (c);
+    @error Db Duplicate { index: "t_c", row: 1 }
+    CREATE UNIQUE INDEX t_b ON t (b);
+    @error Db Duplicate { index: "t_b", row: 1 }
+    CREATE UNIQUE INDEX t_a ON t (a);
+}
+
+@setup t
+test a-build-in-a-transaction-that-wrote-rows {
+    @insert t {
+        1, 'x', 1.5
+    }
+    CREATE INDEX t_c ON t (c);
+    @error Db BuildWithRows("t")
+}
+
+@setup t
+test drop-index {
+    CREATE INDEX t_b ON t (b);
+    @commit
+    DROP INDEX T_B;
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_pkey', 't', TRUE, TRUE, TRUE, TRUE
+    }
+    DROP INDEX IF EXISTS t_b;
+}
+
+@setup t
+test what-drop-index-refuses {
+    DROP INDEX nope;
+               ^^^^
+    @error Name NoIndex "nope"
+    DROP INDEX t_pkey;
+               ^^^^^^
+    @error Invalid "the index of a PRIMARY KEY or UNIQUE constraint is dropped only with its table"
+    DROP INDEX IF EXISTS t_pkey;
+                         ^^^^^^
+    @error Invalid "the index of a PRIMARY KEY or UNIQUE constraint is dropped only with its table"
+    DROP INDEX system.t_pkey;
+               ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    DROP INDEX other.t_pkey;
+               ^^^^^
+    @error Name NoSchema "other"
+}
+
+test a-unique-index-is-not-a-constraint {
+    CREATE TABLE t (a INTEGER UNIQUE);
+    CREATE UNIQUE INDEX t_a ON t (a);
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_a', 't', TRUE, FALSE, FALSE, TRUE
+        '', 't_a_key', 't', TRUE, FALSE, TRUE, TRUE
+    }
+    DROP INDEX t_a;
+    DROP INDEX t_a_key;
+               ^^^^^^^
+    @error Invalid "the index of a PRIMARY KEY or UNIQUE constraint is dropped only with its table"
+}
+
+test the-form-of-an-indexs-slots {
+    CREATE TABLE t (a BLOB, b REAL, c BOOLEAN, d TEXT, e INTEGER);
+    CREATE INDEX t_a ON t (a);
+    CREATE INDEX t_b ON t (b);
+    CREATE INDEX t_c ON t (c);
+    CREATE INDEX t_d ON t (d);
+    CREATE INDEX t_e ON t (e, a);
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_a', 't', FALSE, FALSE, FALSE, FALSE
+        '', 't_b', 't', FALSE, FALSE, FALSE, TRUE
+        '', 't_c', 't', FALSE, FALSE, FALSE, TRUE
+        '', 't_d', 't', FALSE, FALSE, FALSE, FALSE
+        '', 't_e', 't', FALSE, FALSE, FALSE, TRUE
+    }
+}

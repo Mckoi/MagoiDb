@@ -1,0 +1,63 @@
+# The data statements, the ends of a transaction, and what is no statement.
+
+test the-data-statements {
+    @parse
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    @parse
+    INSERT INTO s.t (a, b) SELECT a, b FROM u;
+    @parse
+    UPDATE t SET a = 1, b = b + 1 WHERE c IS NULL;
+    @parse
+    DELETE FROM t WHERE a = 1 ORDER BY b LIMIT 10;
+    @parse
+    COMMIT;
+    @parse
+    ROLLBACK;
+}
+
+test the-statements-own-semicolon {
+    @parse
+    COMMIT;;
+}
+
+test into-is-required {
+    @parse
+    INSERT t VALUES (1);
+           ^
+    @error Parse "expected `INTO`, found `t`"
+}
+
+test an-order-needs-a-limit {
+    @parse
+    DELETE FROM t ORDER BY a;
+                            ^
+    @error Parse "expected `LIMIT`, found end of input"
+}
+
+test an-assignment-is-one-equals {
+    @parse
+    UPDATE t SET a == 1;
+                    ^
+    @error Parse "expected an expression, found `=`"
+}
+
+test no-begin {
+    @parse
+    BEGIN;
+    ^^^^^
+    @error Parse "expected a statement, found `BEGIN`"
+}
+
+test commit-is-one-word {
+    @parse
+    COMMIT TRANSACTION;
+           ^^^^^^^^^^^
+    @error Parse "expected end of input, found `TRANSACTION`"
+}
+
+test an-empty-statement {
+    @parse
+    ;
+    ^
+    @error Parse "expected a statement, found end of input"
+}

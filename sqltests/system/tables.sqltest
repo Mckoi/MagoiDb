@@ -1,0 +1,94 @@
+# The system tables on an empty database, and as a transaction sees its own changes.
+
+test an-empty-database {
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {}
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {}
+}
+
+test the-columns-of-the-system-tables {
+    SELECT * FROM system.columns;
+    @columns schema, table_name, position, name, type, nullable, collation
+    @rows {
+        'system', 'columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 3, 'position', 'INTEGER', FALSE, NULL
+        'system', 'columns', 4, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 5, 'type', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 6, 'nullable', 'BOOLEAN', FALSE, NULL
+        'system', 'columns', 7, 'collation', 'TEXT', TRUE, 'binary'
+        'system', 'index_columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 3, 'index_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 4, 'position', 'INTEGER', FALSE, NULL
+        'system', 'index_columns', 5, 'column_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 2, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 3, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 4, 'is_unique', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
+    }
+}
+
+test the-transactions-own-changes {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE b (a INTEGER);
+    @commit
+    CREATE TABLE a (x TEXT);
+    DROP TABLE t;
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 'a'
+        '', 'b'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+    @rollback
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 'b'
+        '', 't'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+}
+
+test names-of-the-schema-and-its-tables {
+    SELECT * FROM SYSTEM.TABLES;
+    @count 4
+    SELECT * FROM "system"."tables";
+    @count 4
+    SELECT * FROM "SYSTEM".tables;
+                  ^^^^^^^^
+    @error Name NoSchema "SYSTEM"
+    SELECT * FROM system."Tables";
+                         ^^^^^^^^
+    @error Name NoTable "Tables"
+    SELECT * FROM system.nope;
+                         ^^^^
+    @error Name NoTable "nope"
+    SELECT * FROM other.tables;
+                  ^^^^^
+    @error Name NoSchema "other"
+}

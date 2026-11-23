@@ -1,0 +1,207 @@
+# CREATE TABLE: what it makes, read back through the system tables, and what it
+# refuses.
+
+test columns-of-each-type {
+    CREATE TABLE t (a INTEGER, b REAL NOT NULL, c TEXT, d BLOB, e BOOLEAN, f TEXT COLLATE nocase);
+    SELECT * FROM system.columns;
+    @columns schema, table_name, position, name, type, nullable, collation
+    @rows {
+        '', 't', 1, 'a', 'INTEGER', TRUE, NULL
+        '', 't', 2, 'b', 'REAL', FALSE, NULL
+        '', 't', 3, 'c', 'TEXT', TRUE, 'binary'
+        '', 't', 4, 'd', 'BLOB', TRUE, NULL
+        '', 't', 5, 'e', 'BOOLEAN', TRUE, NULL
+        '', 't', 6, 'f', 'TEXT', TRUE, 'nocase'
+        'system', 'columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 3, 'position', 'INTEGER', FALSE, NULL
+        'system', 'columns', 4, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 5, 'type', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 6, 'nullable', 'BOOLEAN', FALSE, NULL
+        'system', 'columns', 7, 'collation', 'TEXT', TRUE, 'binary'
+        'system', 'index_columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 3, 'index_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 4, 'position', 'INTEGER', FALSE, NULL
+        'system', 'index_columns', 5, 'column_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 2, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 3, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 4, 'is_unique', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
+    }
+    SELECT * FROM system.indexes;
+    @rows {}
+}
+
+test a-primary-key-on-a-column {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT);
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_pkey', 't', TRUE, TRUE, TRUE, TRUE
+    }
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 't', 't_pkey', 1, 'a'
+    }
+}
+
+test keys-of-the-table {
+    CREATE TABLE t (a INTEGER, b TEXT, c BOOLEAN, PRIMARY KEY (b, a), UNIQUE (c, a));
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_c_a_key', 't', TRUE, FALSE, TRUE, TRUE
+        '', 't_pkey', 't', TRUE, TRUE, TRUE, FALSE
+    }
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 't', 't_c_a_key', 1, 'c'
+        '', 't', 't_c_a_key', 2, 'a'
+        '', 't', 't_pkey', 1, 'b'
+        '', 't', 't_pkey', 2, 'a'
+    }
+}
+
+test named-keys {
+    CREATE TABLE t (a INTEGER CONSTRAINT t_id PRIMARY KEY, b TEXT, CONSTRAINT b_once UNIQUE (b));
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 'b_once', 't', TRUE, FALSE, TRUE, FALSE
+        '', 't_id', 't', TRUE, TRUE, TRUE, TRUE
+    }
+}
+
+test a-key-column-with-its-own-collation {
+    CREATE TABLE t (a TEXT COLLATE nocase, UNIQUE (a COLLATE nocase));
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 't', 't_a_key', 1, 'a'
+    }
+}
+
+test if-not-exists {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE IF NOT EXISTS t (b TEXT);
+    CREATE TABLE IF NOT EXISTS T (b TEXT);
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 't'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+}
+
+test a-table-that-exists {
+    CREATE TABLE t (a INTEGER);
+    @commit
+    CREATE TABLE t (a INTEGER);
+                 ^
+    @error Name TableExists "t"
+    CREATE TABLE T (a INTEGER);
+                 ^
+    @error Name TableExists "T"
+}
+
+test refusals {
+    CREATE TABLE t (a INTEGER, a TEXT);
+                               ^
+    @error Name DuplicateColumn "a"
+    CREATE TABLE t (a INTEGER, A TEXT);
+                               ^
+    @error Name DuplicateColumn "A"
+    CREATE TABLE t (a TEXT COLLATE klingon);
+                                   ^^^^^^^
+    @error Name NoCollation "klingon"
+    CREATE TABLE t (a INTEGER COLLATE nocase);
+                              ^^^^^^^^^^^^^^
+    @error Invalid "a COLLATE on a column that is not TEXT"
+    CREATE TABLE t (a TEXT COLLATE nocase COLLATE binary);
+                                          ^^^^^^^^^^^^^^
+    @error Invalid "a second COLLATE on a column"
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY);
+                                                     ^^^^^^^^^^^
+    @error Invalid "a second primary key"
+    CREATE TABLE t (a INTEGER, UNIQUE (a, a));
+                                          ^
+    @error Invalid "a key or an index that names a column twice"
+    CREATE TABLE t (a INTEGER, UNIQUE (b));
+                                       ^
+    @error Name NoColumn "b"
+    CREATE TABLE system.t (a INTEGER);
+                 ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    CREATE TABLE other.t (a INTEGER);
+                 ^^^^^
+    @error Name NoSchema "other"
+    SELECT * FROM system.tables;
+    @count 4
+}
+
+test constraint-names-taken {
+    CREATE TABLE u (a INTEGER);
+    CREATE INDEX i ON u (a);
+    CREATE TABLE t (a INTEGER, CONSTRAINT i UNIQUE (a));
+                                          ^
+    @error Name IndexExists "i"
+    CREATE TABLE t (a INTEGER, b INTEGER, CONSTRAINT k UNIQUE (a), CONSTRAINT K UNIQUE (b));
+                                                                              ^
+    @error Name IndexExists "K"
+}
+
+test what-a-constraint-name-and-a-key-collation-accept {
+    CREATE TABLE t (a TEXT CONSTRAINT nn NOT NULL CONSTRAINT nc COLLATE nocase, b INTEGER, c TEXT, UNIQUE (b COLLATE binary), UNIQUE (c COLLATE binary));
+    SELECT * FROM system.columns;
+    @columns schema, table_name, position, name, type, nullable, collation
+    @rows {
+        '', 't', 1, 'a', 'TEXT', FALSE, 'nocase'
+        '', 't', 2, 'b', 'INTEGER', TRUE, NULL
+        '', 't', 3, 'c', 'TEXT', TRUE, 'binary'
+        'system', 'columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 3, 'position', 'INTEGER', FALSE, NULL
+        'system', 'columns', 4, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 5, 'type', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 6, 'nullable', 'BOOLEAN', FALSE, NULL
+        'system', 'columns', 7, 'collation', 'TEXT', TRUE, 'binary'
+        'system', 'index_columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 3, 'index_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 4, 'position', 'INTEGER', FALSE, NULL
+        'system', 'index_columns', 5, 'column_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 2, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 3, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 4, 'is_unique', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
+    }
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 't', 't_b_key', 1, 'b'
+        '', 't', 't_c_key', 1, 'c'
+    }
+}
+
+test a-name-over-255-bytes {
+    CREATE TABLE a_table_name_of_two_hundred_and_fifty_six_bytes_nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (a INTEGER);
+    @error Db BadDefinition("a table's name is 1 to 255 bytes")
+    CREATE TABLE t (a_table_name_of_two_hundred_and_fifty_six_bytes_nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn INTEGER);
+    @error Db BadDefinition("a column's name is 1 to 255 bytes")
+}

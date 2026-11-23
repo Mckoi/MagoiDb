@@ -1,0 +1,64 @@
+# CREATE TABLE: the forms that parse, and their errors.
+
+test the-forms-of-create-table {
+    @parse
+    CREATE TABLE t (a INTEGER, b REAL, c TEXT, d BLOB, e BOOLEAN);
+    @parse
+    CREATE TABLE IF NOT EXISTS s.t (a INTEGER PRIMARY KEY, b TEXT NOT NULL COLLATE nocase UNIQUE);
+    @parse
+    CREATE TABLE t (a INTEGER, b TEXT, CONSTRAINT k PRIMARY KEY (a, b), UNIQUE (b));
+    @parse
+    CREATE TABLE t (a INTEGER CHECK (a > 0) DEFAULT 1, b INTEGER REFERENCES u (a) ON DELETE CASCADE);
+    @parse
+    CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES u (b));
+}
+
+test no-columns {
+    @parse
+    CREATE TABLE t ();
+                    ^
+    @error Parse "expected a column name, found `)`"
+}
+
+test a-type-is-required {
+    @parse
+    CREATE TABLE t (a, b INTEGER);
+                     ^
+    @error Parse "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`, found `,`"
+    @parse
+    CREATE TABLE t (a INT);
+                      ^^^
+    @error Parse "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`, found `INT`"
+    @parse
+    CREATE TABLE t (a VARCHAR(10));
+                      ^^^^^^^
+    @error Parse "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`, found `VARCHAR`"
+}
+
+test a-trailing-comma {
+    @parse
+    CREATE TABLE t (a INTEGER,);
+                              ^
+    @error Parse "expected a column or a table constraint, found `)`"
+}
+
+test a-column-after-a-constraint {
+    @parse
+    CREATE TABLE t (a INTEGER, PRIMARY KEY (a), b TEXT);
+                                                ^
+    @error Parse "expected a table constraint, found `b`"
+}
+
+test a-default-that-is-no-literal {
+    @parse
+    CREATE TABLE t (a INTEGER DEFAULT 1 + 1);
+                                        ^
+    @error Parse "expected a column constraint, `,` or `)`, found `+`"
+}
+
+test not-null-is-two-words {
+    @parse
+    CREATE TABLE t (a INTEGER NOTNULL);
+                              ^^^^^^^
+    @error Parse "expected a column constraint, `,` or `)`, found `NOTNULL`"
+}

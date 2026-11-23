@@ -1,0 +1,54 @@
+# The parts of CREATE TABLE and CREATE INDEX the layer does not run.
+
+setup t {
+    CREATE TABLE t (a INTEGER, b TEXT);
+}
+
+test parts-of-create-table {
+    CREATE TABLE u (a INTEGER CHECK (a > 0));
+                              ^^^^^^^^^^^^^
+    @error Unsupported "CHECK"
+    CREATE TABLE u (a INTEGER DEFAULT 1);
+                              ^^^^^^^^^
+    @error Unsupported "DEFAULT"
+    CREATE TABLE u (a INTEGER REFERENCES t (a));
+                              ^^^^^^^^^^^^^^^^
+    @error Unsupported "REFERENCES"
+    CREATE TABLE u (a INTEGER, CHECK (a > 0));
+                               ^^^^^^^^^^^^^
+    @error Unsupported "CHECK"
+    CREATE TABLE u (a INTEGER, FOREIGN KEY (a) REFERENCES t (a));
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "FOREIGN KEY"
+    CREATE TABLE u (a INTEGER, PRIMARY KEY (a DESC));
+                                            ^
+    @error Unsupported "DESC"
+    CREATE TABLE u (a TEXT, UNIQUE (a COLLATE nocase));
+                                              ^^^^^^
+    @error Unsupported "a COLLATE other than the column's"
+}
+
+@setup t
+test parts-of-create-index {
+    CREATE INDEX i ON t (a) WHERE a > 0;
+                                  ^^^^^
+    @error Unsupported "WHERE"
+    CREATE INDEX i ON t (a DESC);
+                         ^
+    @error Unsupported "DESC"
+    CREATE INDEX i ON t (b COLLATE nocase);
+                                   ^^^^^^
+    @error Unsupported "a COLLATE other than the column's"
+}
+
+@setup t
+test refused-before-its-name {
+    CREATE TABLE IF NOT EXISTS t (a INTEGER CHECK (a > 0));
+                                            ^^^^^^^^^^^^^
+    @error Unsupported "CHECK"
+    CREATE INDEX i ON t (a);
+    CREATE INDEX IF NOT EXISTS i ON t (a) WHERE a > 0;
+                                                ^^^^^
+    @error Unsupported "WHERE"
+    CREATE INDEX IF NOT EXISTS i ON t (a);
+}

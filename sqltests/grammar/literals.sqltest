@@ -1,0 +1,84 @@
+# Literals, parameters and names: the forms that parse, and their errors.
+
+test the-forms-of-a-literal {
+    @parse
+    SELECT NULL, TRUE, FALSE, 1, -1, 1.5, 1e3, 1.5E-3, 'it''s', x'0aff', X'', -9223372036854775808 FROM t;
+    @parse
+    SELECT CAST(a AS INTEGER), CAST(a AS REAL), CAST(a AS TEXT), CAST(a AS BLOB), CAST(a AS BOOLEAN) FROM t;
+}
+
+test an-integer-out-of-range {
+    @parse
+    SELECT 9223372036854775808 FROM t;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Parse "integer literal `9223372036854775808` is out of range"
+}
+
+test a-real-out-of-range {
+    @parse
+    SELECT 1e999 FROM t;
+           ^^^^^
+    @error Parse "decimal literal `1e999` is out of range"
+}
+
+test a-decimal-the-dialect-does-not-take {
+    @parse
+    SELECT .5 FROM t;
+           ^
+    @error Parse "expected an expression, found `.`"
+    @parse
+    SELECT 5. FROM t;
+            ^
+    @error Parse "expected `FROM`, found `.`"
+}
+
+test a-string-not-closed {
+    @parse
+    SELECT 'abc FROM t;
+           ^^^^^^^^^^^
+    @error Parse "unterminated string literal"
+}
+
+test a-string-not-closed-over-lines {
+    @parse
+    SELECT 'abc
+           ^^^^
+      FROM t;
+^^^^^^^^^^^^
+    @error Parse "unterminated string literal"
+}
+
+test a-string-not-closed-over-an-empty-line {
+    # Carets cannot draw a span over a line of which it holds no character: `@span`.
+    @parse
+    SELECT 'abc
+
+      FROM t;
+    @error Parse "unterminated string literal"
+    @span 11..29
+}
+
+test bad-blobs {
+    @parse
+    SELECT x'0g' FROM t;
+           ^^^^^
+    @error Parse "blob literal has a character that is not a hex digit"
+    @parse
+    SELECT x'abc' FROM t;
+           ^^^^^^
+    @error Parse "blob literal has an odd number of hex digits"
+}
+
+test a-type-cast-takes {
+    @parse
+    SELECT CAST(a AS VARCHAR) FROM t;
+                     ^^^^^^^
+    @error Parse "expected `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`, found `VARCHAR`"
+}
+
+test a-parameter-without-a-name {
+    @parse
+    SELECT a FROM t WHERE a = :;
+                              ^
+    @error Parse "expected a parameter name after `:`"
+}

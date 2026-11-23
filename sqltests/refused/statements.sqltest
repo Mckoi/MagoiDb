@@ -1,0 +1,56 @@
+# Every statement the layer does not run: each parses, and is refused whole.
+
+setup t {
+    CREATE TABLE t (a INTEGER);
+}
+
+@setup t
+test statements {
+    INSERT INTO t VALUES (1);
+    @error Unsupported "INSERT"
+    @span none
+    UPDATE t SET a = 1;
+    @error Unsupported "UPDATE"
+    @span none
+    DELETE FROM t;
+    @error Unsupported "DELETE"
+    @span none
+    ALTER TABLE t ADD b TEXT;
+    @error Unsupported "ALTER TABLE"
+    @span none
+    CREATE VIEW v AS SELECT a FROM t;
+    @error Unsupported "CREATE VIEW"
+    @span none
+    DROP VIEW v;
+    @error Unsupported "DROP VIEW"
+    @span none
+    COMMIT;
+    @error Unsupported "COMMIT: the transaction is the caller's, committed with `tables::Tx::commit`"
+    @span none
+    ROLLBACK;
+    @error Unsupported "ROLLBACK: the transaction is the caller's, rolled back by dropping it"
+    @span none
+}
+
+@setup t
+test unsupported-comes-before-parameters {
+    @params 1
+    INSERT INTO t VALUES (?);
+    @error Unsupported "INSERT"
+    @span none
+    @params 1, :a = 2
+    SELECT * FROM system.tables;
+    @error Parameters expected 0 given 2
+    @params 1
+    CREATE TABLE u (a INTEGER);
+    @error Parameters expected 0 given 1
+}
+
+@setup t
+test a-refused-statement-leaves-the-transaction-usable {
+    INSERT INTO t VALUES (1);
+    @error Unsupported
+    DROP TABLE t;
+    SELECT * FROM system.tables;
+    @count 4
+}

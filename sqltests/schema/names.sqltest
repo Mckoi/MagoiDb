@@ -1,0 +1,98 @@
+# The rule of names: a quoted name matches exactly, an unquoted one without regard to
+# ASCII case, the exact spelling first; a new name may not equal a stored one without
+# regard to case; and the names the layer makes up for keys.
+
+test quoted-and-unquoted {
+    CREATE TABLE "Users" (a INTEGER);
+    @commit
+    DROP TABLE "users";
+               ^^^^^^^
+    @error Name NoTable "users"
+    CREATE TABLE "users" (a INTEGER);
+                 ^^^^^^^
+    @error Name TableExists "users"
+    CREATE INDEX i ON USERS (A);
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 'Users', 'i', 1, 'a'
+    }
+}
+
+test names-outside-ascii {
+    CREATE TABLE café (größe INTEGER);
+    CREATE TABLE CAFÉ (a INTEGER);
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 'CAFÉ'
+        '', 'café'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+    # The exact spelling first, then ASCII case alone: `Café` finds `café`, and not
+    # `CAFÉ`, whose `É` is not `é` in ASCII.
+    DROP TABLE Café;
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 'CAFÉ'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+}
+
+test a-table-called-tables {
+    CREATE TABLE tables (a INTEGER);
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 'tables'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+    SELECT * FROM tables;
+                  ^^^^^^
+    @error Unsupported "a query on a table of the partition"
+}
+
+test invented-key-names {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT UNIQUE, c TEXT, UNIQUE (b, c), UNIQUE (b));
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_b_c_key', 't', TRUE, FALSE, TRUE, FALSE
+        '', 't_b_key', 't', TRUE, FALSE, TRUE, FALSE
+        '', 't_b_key_2', 't', TRUE, FALSE, TRUE, FALSE
+        '', 't_pkey', 't', TRUE, TRUE, TRUE, TRUE
+    }
+}
+
+test an-invented-name-taken {
+    CREATE TABLE u (a INTEGER);
+    CREATE INDEX t_pkey ON u (a);
+    CREATE INDEX t_a_key ON u (a);
+    CREATE TABLE t (a INTEGER PRIMARY KEY UNIQUE);
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_a_key', 'u', FALSE, FALSE, FALSE, TRUE
+        '', 't_a_key_2', 't', TRUE, FALSE, TRUE, TRUE
+        '', 't_pkey', 'u', FALSE, FALSE, FALSE, TRUE
+        '', 't_pkey_2', 't', TRUE, TRUE, TRUE, TRUE
+    }
+}
+
+test an-invented-name-too-long {
+    # The invented name, `<table>_<a>_<b>_key`, is 266 bytes.
+    CREATE TABLE a_table_whose_name_is_long_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (a_first_column_whose_name_is_long_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy INTEGER, a_second_column_whose_name_is_long_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz INTEGER, UNIQUE (a_first_column_whose_name_is_long_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy, a_second_column_whose_name_is_long_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz));
+                                                                                                                                                                                                                                                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "an invented index name over 255 bytes: name the key with CONSTRAINT"
+    CREATE TABLE a_table_whose_name_is_long_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (a_first_column_whose_name_is_long_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy INTEGER, a_second_column_whose_name_is_long_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz INTEGER, CONSTRAINT short UNIQUE (a_first_column_whose_name_is_long_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy, a_second_column_whose_name_is_long_zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz));
+}

@@ -1,0 +1,82 @@
+# The system tables after schema statements: each table's columns and indexes.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase NOT NULL, UNIQUE (name));
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, total REAL, paid BOOLEAN, note BLOB);
+    CREATE INDEX orders_user ON orders (user_id, paid);
+}
+
+@setup shop
+test tables {
+    SELECT * FROM system.tables;
+    @columns schema, name
+    @rows {
+        '', 'orders'
+        '', 'users'
+        'system', 'columns'
+        'system', 'index_columns'
+        'system', 'indexes'
+        'system', 'tables'
+    }
+}
+
+@setup shop
+test indexes {
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 'orders_pkey', 'orders', TRUE, TRUE, TRUE, TRUE
+        '', 'orders_user', 'orders', FALSE, FALSE, FALSE, TRUE
+        '', 'users_name_key', 'users', TRUE, FALSE, TRUE, FALSE
+        '', 'users_pkey', 'users', TRUE, TRUE, TRUE, TRUE
+    }
+}
+
+@setup shop
+test index-columns {
+    SELECT * FROM system.index_columns;
+    @columns schema, table_name, index_name, position, column_name
+    @rows {
+        '', 'orders', 'orders_pkey', 1, 'id'
+        '', 'orders', 'orders_user', 1, 'user_id'
+        '', 'orders', 'orders_user', 2, 'paid'
+        '', 'users', 'users_name_key', 1, 'name'
+        '', 'users', 'users_pkey', 1, 'id'
+    }
+}
+
+@setup shop
+test columns {
+    SELECT * FROM system.columns;
+    @columns schema, table_name, position, name, type, nullable, collation
+    @rows {
+        '', 'orders', 1, 'id', 'INTEGER', FALSE, NULL
+        '', 'orders', 2, 'user_id', 'INTEGER', FALSE, NULL
+        '', 'orders', 3, 'total', 'REAL', TRUE, NULL
+        '', 'orders', 4, 'paid', 'BOOLEAN', TRUE, NULL
+        '', 'orders', 5, 'note', 'BLOB', TRUE, NULL
+        '', 'users', 1, 'id', 'INTEGER', FALSE, NULL
+        '', 'users', 2, 'name', 'TEXT', FALSE, 'nocase'
+        'system', 'columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 3, 'position', 'INTEGER', FALSE, NULL
+        'system', 'columns', 4, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 5, 'type', 'TEXT', FALSE, 'binary'
+        'system', 'columns', 6, 'nullable', 'BOOLEAN', FALSE, NULL
+        'system', 'columns', 7, 'collation', 'TEXT', TRUE, 'binary'
+        'system', 'index_columns', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 3, 'index_name', 'TEXT', FALSE, 'binary'
+        'system', 'index_columns', 4, 'position', 'INTEGER', FALSE, NULL
+        'system', 'index_columns', 5, 'column_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 2, 'name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 3, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'indexes', 4, 'is_unique', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
+        'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
+    }
+}

@@ -20,6 +20,14 @@ versions is kept).
   have the case to beat). Its tidy-up (step 6) updates this file: the item, and "Reads beside
   writes" under section 4.
 
+- **The SQL test suite's step 5** (`docs/sql-test-suite-plan.md`): named transactions
+  (`@begin`, `@in`, `@commit <name> [rejected ...]`, `@rollback <name>`) for two clients
+  from one head, committed in the order a script gives, ids reserved for every table before
+  a test's first `@begin`, and the folder `transactions/` with every row of
+  `docs/client/sql.md` section 7's table. Its other steps are built; the user left this one
+  for later (23 November 2026). The format already reads the directives, and the runner
+  fails a test that uses them as not built.
+
 ## 2. To do now
 
 - **Scripts on the second machine** that start `target/release/db` (as `~/db_work/step5-ab.sh` ran
@@ -103,7 +111,10 @@ several service threads for one block server, batched reads in the B-tree, the b
 workers holding more than one job), the partition plan's section 18, the client API plan's section
 14, the append plan's section 12, the sync-thread plan's section 17, the collections plan's section
 15, the data-model plan's section 20, the table model plan's section 16, the SQL types plan's
-section 9, the quoted-identifiers plan's section 16, and the block-services plan's "Deferred to the
+section 9, the quoted-identifiers plan's section 16, the SQL test suite plan's section 14
+(`@plan`, setups in `INSERT`, `UPDATE` and `DELETE` in two transactions, a repeat for many
+rows, the same files on a real system, moving cases out of `src/sql/tests/`, and a block for
+a statement the `;` rule cannot write), and the block-services plan's "Deferred to the
 networking work". Before any use beyond exploring, the partition plan's section 18 marks
 **shortening the commit log** as one that must be settled (every commit grows each member's memory
 and file for ever), and also lists replacing lost members and a highly available lookup service.

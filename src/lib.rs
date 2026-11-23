@@ -19,4 +19,6 @@ mod cluster_tests;
 #[cfg(test)]
 mod partition_tests;
 #[cfg(test)]
+mod sqltest;
+#[cfg(test)]
 mod test_support;

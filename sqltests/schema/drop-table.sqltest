@@ -1,0 +1,55 @@
+# DROP TABLE: what it drops, and what it refuses.
+
+setup t {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT UNIQUE);
+    CREATE INDEX t_b ON t (b);
+}
+
+@setup t
+test drops-the-table-and-its-indexes {
+    DROP TABLE t;
+    SELECT * FROM system.tables;
+    @count 4
+    SELECT * FROM system.indexes;
+    @rows {}
+    CREATE TABLE u (a INTEGER);
+    CREATE INDEX t_b ON u (a);
+    CREATE INDEX t_pkey ON u (a);
+    SELECT * FROM system.indexes;
+    @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
+    @rows {
+        '', 't_b', 'u', FALSE, FALSE, FALSE, TRUE
+        '', 't_pkey', 'u', FALSE, FALSE, FALSE, TRUE
+    }
+}
+
+@setup t
+test by-its-name-without-regard-to-case {
+    DROP TABLE T;
+    SELECT * FROM system.tables;
+    @count 4
+}
+
+test if-exists {
+    DROP TABLE IF EXISTS nope;
+}
+
+test a-table-that-is-not-there {
+    DROP TABLE nope;
+               ^^^^
+    @error Name NoTable "nope"
+    DROP TABLE system.tables;
+               ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    DROP TABLE other.t;
+               ^^^^^
+    @error Name NoSchema "other"
+}
+
+@setup t
+test a-quoted-name-matches-exactly {
+    DROP TABLE "T";
+               ^^^
+    @error Name NoTable "T"
+    DROP TABLE "t";
+}

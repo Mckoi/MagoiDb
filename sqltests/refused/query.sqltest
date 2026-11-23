@@ -1,0 +1,80 @@
+# Every part of a query the layer does not run, and the order in which they are
+# checked: the order they are written in.
+
+setup t {
+    CREATE TABLE t (a INTEGER);
+}
+
+@setup t
+test the-parts-of-a-query {
+    SELECT DISTINCT * FROM system.tables;
+    @error Unsupported "DISTINCT"
+    @span none
+    SELECT name FROM system.tables;
+           ^^^^
+    @error Unsupported "a column list"
+    SELECT *, * FROM system.tables;
+    @error Unsupported "a column list"
+    @span none
+    SELECT * FROM system.tables, system.columns;
+                                        ^^^^^^^
+    @error Unsupported "a second table in FROM"
+    SELECT * FROM system.tables JOIN system.columns ON 1 = 1;
+                                            ^^^^^^^
+    @error Unsupported "a join"
+    SELECT * FROM (SELECT * FROM system.tables) x;
+                                                ^
+    @error Unsupported "a subquery in FROM"
+    SELECT * FROM system.tables x;
+                                ^
+    @error Unsupported "an alias"
+    SELECT * FROM t;
+                  ^
+    @error Unsupported "a query on a table of the partition"
+    SELECT * FROM system.tables WHERE name = 't';
+                                      ^^^^^^^^^^
+    @error Unsupported "WHERE"
+    SELECT * FROM system.tables GROUP BY name;
+                                         ^^^^
+    @error Unsupported "GROUP BY"
+    SELECT * FROM system.tables HAVING 1 = 1;
+                                       ^^^^^
+    @error Unsupported "HAVING"
+    SELECT * FROM system.tables UNION SELECT * FROM system.tables;
+    @error Unsupported "UNION"
+    @span none
+    SELECT * FROM system.tables ORDER BY name;
+                                         ^^^^
+    @error Unsupported "ORDER BY"
+    SELECT * FROM system.tables LIMIT 1;
+                                      ^
+    @error Unsupported "LIMIT"
+}
+
+test a-table-that-is-not-there-before-a-where {
+    SELECT * FROM system.nope WHERE 1 = 1;
+                         ^^^^
+    @error Name NoTable "nope"
+}
+
+@setup t
+test the-first-part-written-is-refused {
+    SELECT DISTINCT name FROM t x WHERE 1 = 1 LIMIT 1;
+    @error Unsupported "DISTINCT"
+    @span none
+    SELECT name FROM t WHERE 1 = 1;
+           ^^^^
+    @error Unsupported "a column list"
+    SELECT * FROM system.tables, t JOIN u ON 1 = 1;
+                                 ^
+    @error Unsupported "a second table in FROM"
+    SELECT * FROM t x WHERE 1 = 1;
+                    ^
+    @error Unsupported "an alias"
+    SELECT * FROM system.tables WHERE 1 = 1 GROUP BY name ORDER BY name LIMIT 1;
+                                      ^^^^^
+    @error Unsupported "WHERE"
+    SELECT * FROM system.tables ORDER BY name LIMIT 1;
+                                         ^^^^
+    @error Unsupported "ORDER BY"
+}

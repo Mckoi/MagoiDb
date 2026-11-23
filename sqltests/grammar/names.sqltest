@@ -1,0 +1,47 @@
+# Names: quoted and bare, reserved words, and letters outside ASCII.
+
+test quoted-names {
+    @parse
+    SELECT "my col", "a""b" FROM "my table";
+    @parse
+    SELECT "select" FROM "order";
+    @parse
+    CREATE TABLE "if" (a INTEGER);
+}
+
+test names-outside-ascii {
+    @parse
+    SELECT café, größe_2 FROM 表;
+}
+
+test a-reserved-word-as-a-name {
+    @parse
+    SELECT order FROM t;
+           ^^^^^
+    @error Parse "expected an expression, found `order`"
+    @parse
+    CREATE TABLE t (values INTEGER);
+                    ^^^^^^
+    @error Parse "expected a column name, found `values`"
+}
+
+test an-empty-quoted-name {
+    @parse
+    SELECT "" FROM t;
+           ^^
+    @error Parse "quoted identifier is empty"
+}
+
+test a-quoted-name-not-closed {
+    @parse
+    SELECT "abc FROM t;
+           ^^^^^^^^^^^
+    @error Parse "unterminated quoted identifier"
+}
+
+test an-error-after-a-name-outside-ascii {
+    @parse
+    SELECT café FROM 表 表 表;
+                         ^
+    @error Parse "expected end of input, found `表`"
+}

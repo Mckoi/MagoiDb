@@ -1,0 +1,62 @@
+# The other schema statements: DROP TABLE, CREATE INDEX, DROP INDEX, ALTER TABLE,
+# CREATE VIEW and DROP VIEW.
+
+test the-forms {
+    @parse
+    DROP TABLE t;
+    @parse
+    DROP TABLE IF EXISTS s.t;
+    @parse
+    CREATE INDEX i ON t (a);
+    @parse
+    CREATE UNIQUE INDEX IF NOT EXISTS i ON t (a COLLATE nocase, b DESC) WHERE a > 0;
+    @parse
+    DROP INDEX IF EXISTS i;
+    @parse
+    ALTER TABLE t ADD COLUMN c TEXT NOT NULL;
+    @parse
+    ALTER TABLE t DROP c;
+    @parse
+    ALTER TABLE t RENAME TO u;
+    @parse
+    ALTER TABLE t RENAME COLUMN a TO b;
+    @parse
+    CREATE VIEW v (x) AS SELECT a FROM t;
+    @parse
+    DROP VIEW IF EXISTS v;
+}
+
+test drop-names-one-table {
+    @parse
+    DROP TABLE t, u;
+                ^
+    @error Parse "expected end of input, found `,`"
+}
+
+test an-index-needs-its-table {
+    @parse
+    CREATE INDEX i (a);
+                   ^
+    @error Parse "expected `ON`, found `(`"
+}
+
+test an-index-of-an-expression {
+    @parse
+    CREATE INDEX i ON t (a + 1);
+                           ^
+    @error Parse "expected `,` or `)`, found `+`"
+}
+
+test alter-table-takes-one-action {
+    @parse
+    ALTER TABLE t ADD c TEXT, DROP d;
+                            ^
+    @error Parse "expected a column constraint or end of input, found `,`"
+}
+
+test a-view-of-a-parenthesised-query {
+    @parse
+    CREATE VIEW v AS (SELECT a FROM t);
+                     ^
+    @error Parse "expected `SELECT`, found `(`"
+}

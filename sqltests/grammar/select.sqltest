@@ -1,0 +1,119 @@
+# Queries: the forms that parse, and the errors a writer of SQL most often meets.
+# Every step is `@parse`: prepared, not run.
+
+test the-forms-of-a-query {
+    @parse
+    SELECT * FROM t;
+    @parse
+    SELECT a, b AS c, t.* FROM s.t x WHERE a > 1;
+    @parse
+    SELECT DISTINCT a FROM t GROUP BY a HAVING count(*) > 1;
+    @parse
+    SELECT a FROM t ORDER BY a DESC, b LIMIT 10 OFFSET 2;
+    @parse
+    SELECT a FROM t UNION ALL SELECT b FROM u UNION SELECT c FROM v;
+    @parse
+    SELECT t.a, u.b FROM t JOIN u ON t.a = u.a LEFT JOIN v ON v.a = t.a;
+    @parse
+    SELECT a FROM t, u CROSS JOIN v;
+    @parse
+    SELECT a FROM (SELECT a FROM t) x WHERE a IN (SELECT b FROM u);
+    @parse
+    SELECT * FROM t WHERE a = ? AND b = ?2 AND c = :c AND d = @d AND e = $e;
+}
+
+test a-statement-over-lines {
+    @parse
+    SELECT a,
+           b
+      FROM t
+     WHERE a = 1;
+}
+
+test comments {
+    @parse
+    SELECT a -- the column
+      FROM t /* the table */;
+}
+
+test from-is-required {
+    @parse
+    SELECT 1;
+            ^
+    @error Parse "expected `FROM`, found end of input"
+}
+
+test a-table-missing {
+    @parse
+    SELECT a FROM;
+                 ^
+    @error Parse "expected a table name, found end of input"
+    @parse
+    SELECT a FROM WHERE a = 1;
+                  ^^^^^
+    @error Parse "expected a table name, found `WHERE`"
+}
+
+test a-trailing-comma {
+    @parse
+    SELECT a, FROM t;
+              ^^^^
+    @error Parse "expected an expression, found `FROM`"
+}
+
+test an-expression-missing {
+    @parse
+    SELECT a FROM t WHERE;
+                         ^
+    @error Parse "expected an expression, found end of input"
+    @parse
+    SELECT a FROM t WHERE a =;
+                             ^
+    @error Parse "expected an expression, found end of input"
+}
+
+test a-name-of-three-parts {
+    @parse
+    SELECT a FROM a.b.c;
+                     ^
+    @error Parse "expected end of input, found `.`"
+}
+
+test clauses-out-of-order {
+    @parse
+    SELECT a FROM t LIMIT 1 WHERE a = 1;
+                            ^^^^^
+    @error Parse "expected end of input, found `WHERE`"
+    @parse
+    SELECT a FROM t ORDER a;
+                          ^
+    @error Parse "expected `BY`, found `a`"
+}
+
+test sqlites-limit-with-a-comma {
+    @parse
+    SELECT a FROM t LIMIT 1, 2;
+                           ^
+    @error Parse "expected end of input, found `,`"
+}
+
+test a-subquery-in-from-needs-an-alias {
+    @parse
+    SELECT a FROM (SELECT a FROM t);
+                                   ^
+    @error Parse "expected a subquery alias, found end of input"
+}
+
+test a-parenthesis-not-closed {
+    @parse
+    SELECT a FROM t WHERE (a = 1;
+                                ^
+    @error Parse "expected `)`, found end of input"
+}
+
+test two-statements {
+    @parse
+    SELECT a FROM t; SELECT b FROM u;
+                     ^^^^^^
+    @error Parse "expected end of input, found `SELECT`"
+}
