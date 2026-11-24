@@ -29,9 +29,15 @@ fn the_model_with_faults() {
             max_open_age: Duration::from_millis(1500),
             ..tiny_server_config()
         };
+        let mut sim = SimConfig::crashing(seed, CRASH_ONE_IN);
+        if seed % 2 == 1 {
+            // Odd seeds: syncs that take about a frame's latency, so that frames are
+            // handled while a sync is in flight.
+            sim.max_sync = Duration::from_millis(8);
+        }
         let mut c = SimCluster::new(
             &format!("model_faults_{seed}"),
-            SimConfig::crashing(seed, CRASH_ONE_IN),
+            sim,
             4,
             server,
             sim_lookup_config(),

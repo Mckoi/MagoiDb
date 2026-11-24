@@ -12,8 +12,10 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
+use crate::service::FileSync;
 use crate::wire::{NodeId, PartitionMeta, Reader, WireError, Writer, crc32c};
 
 /// One change to the lookup service's durable state.
@@ -194,18 +196,16 @@ impl Record {
 
 /// The journal file, open for appending.
 ///
-/// Records are not synced as they are appended. The service syncs the journal at its
-/// sync point, through [`sync_whole`](Self::sync_whole), the one place the synced
-/// length moves.
+/// Records are not synced as they are appended. The service syncs the journal in a
+/// sync of its own, begun with [`begin_sync`](Self::begin_sync) and ended with
+/// [`end_sync`](Self::end_sync), whose job syncs it through a second handle. The sync
+/// at open goes through [`sync_whole`](Self::sync_whole).
 #[derive(Debug)]
 pub(crate) struct Journal {
-    /// For the tests' record of synced lengths.
-    #[cfg_attr(not(test), allow(dead_code))]
-    path: PathBuf,
     file: File,
-    len: u64,
-    /// How much of the file is known to be durable. Kept whether or not syncing is on.
-    synced: u64,
+    /// Its length, how much of it is durable (kept whether or not syncing is on), and
+    /// its second handle.
+    lengths: FileSync,
     sync: bool,
 }
 
@@ -234,10 +234,8 @@ impl Journal {
             file.set_len(pos as u64)?;
         }
         let mut journal = Self {
-            path: path.to_path_buf(),
+            lengths: FileSync::open(path, pos as u64, sync)?,
             file,
-            len: pos as u64,
-            synced: 0,
             sync,
         };
         journal.sync_opened()?;
@@ -249,27 +247,34 @@ impl Journal {
         #[cfg(test)]
         if crate::test_support::switches::skip_sync_at_open() {
             // Broken on purpose: the file is taken as synced, and is not.
-            self.synced = self.len;
+            self.lengths.assume_synced();
             return Ok(());
         }
         self.sync_whole()
     }
 
-    /// Makes the whole file durable, if the journal syncs, and moves the synced length
-    /// up to the file's length. The one place the synced length moves.
+    /// Makes the whole file durable now, if the journal syncs, through its own handle,
+    /// and moves the synced length up to the file's length.
     pub(crate) fn sync_whole(&mut self) -> io::Result<()> {
-        if self.sync {
-            self.file.sync_data()?;
-        }
-        self.synced = self.len;
-        #[cfg(test)]
-        crate::test_support::synced::set(&self.path, self.synced);
-        Ok(())
+        self.lengths.sync_whole(&self.file, self.sync)
     }
 
-    /// Whether records were appended since the last sync.
+    /// Whether records were appended that no sync begun so far covers.
     pub(crate) fn has_unsynced(&self) -> bool {
-        self.synced < self.len
+        self.lengths.unsynced()
+    }
+
+    /// Begins a sync of what is appended now. Returns the handle its job syncs the
+    /// file through (`None` inside when the journal does not sync), or `None` if all
+    /// of it is durable already.
+    pub(crate) fn begin_sync(&mut self) -> Option<Option<Arc<File>>> {
+        self.lengths.begin().then(|| self.lengths.handle())
+    }
+
+    /// Ends the sync begun, with its job's result: moves the synced length up to what
+    /// the sync covers, or marks the file failed.
+    pub(crate) fn end_sync(&mut self, result: io::Result<()>) -> io::Result<()> {
+        self.lengths.end(result)
     }
 
     /// Appends a record, without syncing. When this returns, the record is in the file.
@@ -280,15 +285,16 @@ impl Journal {
         bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&crc32c(&payload).to_le_bytes());
         bytes.extend_from_slice(&payload);
+        let len = self.lengths.len();
         let written = self
             .file
-            .seek(SeekFrom::Start(self.len))
+            .seek(SeekFrom::Start(len))
             .and_then(|_| self.file.write_all(&bytes));
         if let Err(err) = written {
-            let _ = self.file.set_len(self.len);
+            let _ = self.file.set_len(len);
             return Err(err);
         }
-        self.len += bytes.len() as u64;
+        self.lengths.set_len(len + bytes.len() as u64);
         Ok(())
     }
 }
@@ -379,7 +385,7 @@ mod tests {
         }
         assert!(journal.has_unsynced());
         assert_eq!(synced::get(&path), Some(0));
-        let len = journal.len;
+        let len = journal.lengths.len();
         drop(journal);
         let (journal, _) = Journal::open(&path, false).unwrap();
         assert!(!journal.has_unsynced());
@@ -416,7 +422,7 @@ mod tests {
             let (mut journal, _) = Journal::open(&path, false).unwrap();
             for record in records() {
                 journal.append(&record).unwrap();
-                ends.push(journal.len);
+                ends.push(journal.lengths.len());
             }
         }
         let whole = std::fs::read(&path).unwrap();

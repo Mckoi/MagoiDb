@@ -8,6 +8,7 @@ use db::block_server::BlockServerConfig;
 use crate::Result;
 use crate::build::build_scenario;
 use crate::catch_up::catch_up_scenario;
+use crate::probe::sync_probe;
 use crate::scenarios::{commits, flushes, read_data, reads, seals, write_data, writes};
 use crate::tables::tables_scenario;
 use crate::writers::writers_scenario;
@@ -26,6 +27,7 @@ enum Command {
     IndexBuild,
     WriteData(PathBuf),
     ReadData(PathBuf),
+    SyncProbe(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -38,10 +40,12 @@ pub(crate) struct Options {
     pub(crate) mib: Option<u64>,
     pub(crate) dir: PathBuf,
     pub(crate) sync: bool,
+    pub(crate) sync_thread: bool,
     pub(crate) scrub_rate: u64,
     pub(crate) read_workers: usize,
     pub(crate) rows: Option<Vec<u64>>,
     pub(crate) ops: Option<usize>,
+    pub(crate) rate: Option<u64>,
 }
 
 impl Options {
@@ -55,10 +59,12 @@ impl Options {
             mib: None,
             dir: std::env::temp_dir(),
             sync: true,
+            sync_thread: false,
             scrub_rate: BlockServerConfig::default().scrub_rate,
             read_workers: BlockServerConfig::default().read_workers,
             rows: None,
             ops: None,
+            rate: None,
         };
         let mut command: Option<Command> = None;
         while let Some(arg) = args.next() {
@@ -95,10 +101,12 @@ impl Options {
                     options.rows = Some(counts);
                 }
                 "--ops" => options.ops = Some(number(&value("--ops")?)?),
+                "--rate" => options.rate = Some(number(&value("--rate")?)?),
                 "--dir" => options.dir = PathBuf::from(value("--dir")?),
                 "--scrub-rate" => options.scrub_rate = number(&value("--scrub-rate")?)?,
                 "--read-workers" => options.read_workers = number(&value("--read-workers")?)?,
                 "--no-sync" => options.sync = false,
+                "--sync-thread" => options.sync_thread = true,
                 "-h" | "--help" => return Err("help".to_string()),
                 _ if command.is_some() => return Err(format!("unexpected argument {arg}")),
                 "all" => command = Some(Command::All),
@@ -117,6 +125,9 @@ impl Options {
                 "read-data" => {
                     command = Some(Command::ReadData(PathBuf::from(value("read-data")?)))
                 }
+                "sync-probe" => {
+                    command = Some(Command::SyncProbe(PathBuf::from(value("sync-probe")?)))
+                }
                 _ => return Err(format!("unknown argument {arg}")),
             }
         }
@@ -128,6 +139,9 @@ impl Options {
         }
         if options.ops == Some(0) {
             return Err("--ops must be at least 1".to_string());
+        }
+        if options.rate == Some(0) {
+            return Err("--rate must be at least 1".to_string());
         }
         if options.batch == 0 {
             return Err("--batch must be at least 1".to_string());
@@ -163,6 +177,7 @@ impl Options {
             Command::IndexBuild => build_scenario(self),
             Command::WriteData(dir) => write_data(self, dir),
             Command::ReadData(dir) => read_data(self, dir),
+            Command::SyncProbe(dir) => sync_probe(self, dir),
         }
     }
 }
@@ -174,11 +189,12 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T> {
 fn print_machine(options: &Options) {
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     let dir = match &options.command {
-        Command::WriteData(dir) | Command::ReadData(dir) => dir.clone(),
+        Command::WriteData(dir) | Command::ReadData(dir) | Command::SyncProbe(dir) => dir.clone(),
         _ => options.dir.clone(),
     };
     println!(
-        "{} {}, {cpus} hardware threads, {} build, syncing {}, {} read workers, data under {}",
+        "{} {}, {cpus} hardware threads, {} build, syncing {}, sync thread {}, {} read workers, \
+         data under {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         if cfg!(debug_assertions) {
@@ -187,8 +203,11 @@ fn print_machine(options: &Options) {
             "release"
         },
         if options.sync { "on" } else { "OFF" },
+        if options.sync_thread { "ON" } else { "off" },
         options.read_workers,
         dir.display()
     );
-    println!("a lookup service and 3 block servers (3 copies of each block), all on that disk");
+    if !matches!(options.command, Command::SyncProbe(_)) {
+        println!("a lookup service and 3 block servers (3 copies of each block), all on that disk");
+    }
 }

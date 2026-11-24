@@ -128,8 +128,8 @@ impl Histogram {
 pub struct RunCounters {
     /// Frames taken from the endpoint, including any that did not decode.
     pub frames: u64,
-    /// Batches handled: each is the frames taken in one go, the tick if one was due,
-    /// and a sync point.
+    /// Batches handled: each is the frames taken in one go and the tick if one was
+    /// due.
     pub batches: u64,
     /// The most frames in one batch.
     pub largest_batch: u64,
@@ -138,17 +138,33 @@ pub struct RunCounters {
     pub handle: BTreeMap<u8, Histogram>,
     /// Time in `tick`.
     pub ticks: Histogram,
-    /// Time in `sync`, at each sync point.
+    /// The time of each sync: its job's, on the sync thread or on the service's, or
+    /// `begin_sync`'s when that did the whole sync. A `begin_sync` that found nothing
+    /// appended is not counted.
     pub syncs: Histogram,
+    /// The time syncs were in flight on the sync thread, from when each job was handed
+    /// to it until the runner ended the sync, which may be a little after the job
+    /// finished: the sync thread's share of the run.
+    pub syncing: Duration,
+    /// Frames handled while a sync was in flight.
+    pub frames_during_sync: u64,
     /// Immediate messages sent as their handlers returned.
     pub immediate: u64,
-    /// Held messages sent after a sync point.
+    /// Held messages sent.
     pub released: u64,
+    /// The most held messages the end of one sync released. A sync whose beginning
+    /// found nothing to sync, or that the service did on the spot, ends as it begins,
+    /// and counts; what a sync's beginning released before its job ran does not.
+    pub largest_release: u64,
     /// How long each held message waited, from when its handler returned until it
     /// was sent.
     pub held_waits: Histogram,
-    /// Time not spent waiting for a frame: handling, ticking, syncing, encoding and
-    /// sending.
+    /// How long the runner waited at the byte bound for the sync in flight to end, a
+    /// sample each time.
+    pub bound_waits: Histogram,
+    /// Time the service's thread was not waiting: handling, ticking, the syncs it ran
+    /// itself, encoding and sending. Not the sync thread's time, nor the waits at the
+    /// byte bound.
     pub busy: Duration,
 }
 
@@ -172,9 +188,13 @@ impl RunCounters {
         }
         self.ticks.merge(&other.ticks);
         self.syncs.merge(&other.syncs);
+        self.syncing += other.syncing;
+        self.frames_during_sync += other.frames_during_sync;
         self.immediate += other.immediate;
         self.released += other.released;
+        self.largest_release = self.largest_release.max(other.largest_release);
         self.held_waits.merge(&other.held_waits);
+        self.bound_waits.merge(&other.bound_waits);
         self.busy += other.busy;
     }
 }
@@ -198,13 +218,20 @@ impl RunStats {
         std::mem::take(&mut *self.lock())
     }
 
-    pub(super) fn record_frame(&self, kind: Option<u8>, handled: Duration, immediate: usize) {
+    pub(super) fn record_frame(
+        &self,
+        kind: Option<u8>,
+        handled: Duration,
+        immediate: usize,
+        during_sync: bool,
+    ) {
         let mut c = self.lock();
         c.frames += 1;
         if let Some(kind) = kind {
             c.handle.entry(kind).or_default().record(handled);
         }
         c.immediate += immediate as u64;
+        c.frames_during_sync += u64::from(during_sync);
     }
 
     pub(super) fn record_tick(&self, ticked: Duration, immediate: usize) {
@@ -213,24 +240,39 @@ impl RunStats {
         c.immediate += immediate as u64;
     }
 
-    /// Records a batch of `frames` frames, its sync point, how long each of the held
-    /// messages it released waited, and how long the batch took.
-    pub(super) fn record_batch(
-        &self,
-        frames: usize,
-        synced: Duration,
-        waits: &[Duration],
-        busy: Duration,
-    ) {
+    /// Records a batch of `frames` frames, and how long the service's thread was busy
+    /// with it.
+    pub(super) fn record_batch(&self, frames: usize, busy: Duration) {
         let mut c = self.lock();
         c.batches += 1;
         c.largest_batch = c.largest_batch.max(frames as u64);
-        c.syncs.record(synced);
+        c.busy += busy;
+    }
+
+    pub(super) fn record_sync(&self, took: Duration) {
+        self.lock().syncs.record(took);
+    }
+
+    /// Records a sync that was in flight for `took`.
+    pub(super) fn record_in_flight(&self, took: Duration) {
+        self.lock().syncing += took;
+    }
+
+    /// Records held messages sent, with how long each waited. `by_sync` when the end
+    /// of a sync released them.
+    pub(super) fn record_release(&self, waits: &[Duration], by_sync: bool) {
+        let mut c = self.lock();
         c.released += waits.len() as u64;
+        if by_sync {
+            c.largest_release = c.largest_release.max(waits.len() as u64);
+        }
         for &wait in waits {
             c.held_waits.record(wait);
         }
-        c.busy += busy;
+    }
+
+    pub(super) fn record_bound_wait(&self, waited: Duration) {
+        self.lock().bound_waits.record(waited);
     }
 
     fn lock(&self) -> MutexGuard<'_, RunCounters> {

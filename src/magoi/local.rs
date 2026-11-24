@@ -19,7 +19,7 @@ use crate::block_store::ClusterBlockStore;
 use crate::host::LocalHost;
 use crate::lookup::{LookupConfig, LookupService};
 use crate::partition::{PartitionServer, PartitionServerConfig, Registry};
-use crate::service::Service;
+use crate::service::{RunSettings, Service};
 use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
 use crate::wire::{Message, NodeId, decode_frame, encode_frame};
 
@@ -51,12 +51,17 @@ pub struct LocalConfig {
     pub start_timeout: Duration,
     /// How often each service ticks.
     pub tick: Duration,
+    /// Whether every service syncs its files on a thread of its own, going on with
+    /// its messages meanwhile ([`RunSettings::sync_thread`]). Off by default: on the
+    /// second machine it made reads beside writers four to five times as fast, but
+    /// the writes beside them a quarter to a half slower.
+    pub sync_thread: bool,
 }
 
 impl Default for LocalConfig {
     /// Three block servers and three partition servers, each kind replicated three
-    /// ways, every service at its defaults, syncing included, an empty registry, and
-    /// 20 seconds to start.
+    /// ways, every service at its defaults, syncing included, an empty registry, 20
+    /// seconds to start, and no sync thread.
     fn default() -> Self {
         Self {
             block_servers: 3,
@@ -68,11 +73,20 @@ impl Default for LocalConfig {
             settings: Settings::default(),
             start_timeout: Duration::from_secs(20),
             tick: Duration::from_millis(10),
+            sync_thread: false,
         }
     }
 }
 
 impl LocalConfig {
+    /// How the runner runs each service of the system.
+    pub(crate) fn run_settings(&self) -> RunSettings {
+        RunSettings {
+            sync_thread: self.sync_thread,
+            ..RunSettings::new(self.tick)
+        }
+    }
+
     /// Refuses a config that cannot make a working system.
     fn check(&self) -> io::Result<()> {
         let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why.to_string()));
@@ -142,8 +156,8 @@ struct LocalSystem {
 }
 
 impl LocalSystem {
-    fn spawn<S: Service + Send + 'static>(&mut self, id: NodeId, service: S, tick: Duration) {
-        let thread = self.network.spawn(id, service, tick);
+    fn spawn<S: Service + Send + 'static>(&mut self, id: NodeId, service: S, run: &RunSettings) {
+        let thread = self.network.spawn_with(id, service, run.clone());
         let join = Box::new(move || {
             // A service that panicked or stopped on a failed sync has already stopped.
             let _ = thread.join();
@@ -205,9 +219,9 @@ impl Magoi<LocalConnector> {
             services: Mutex::new(Vec::new()),
             _lock: lock_dir(dir)?,
         };
-        let tick = config.tick;
+        let run = config.run_settings();
         let lookup = LookupService::open(dir.join("lookup"), config.lookup.clone())?;
-        system.spawn(NodeId::LOOKUP, lookup, tick);
+        system.spawn(NodeId::LOOKUP, lookup, &run);
         // One host, so that every worker gets an address of its own.
         let host = LocalHost::new(network.clone());
         for i in 0..config.block_servers as u64 {
@@ -217,7 +231,7 @@ impl Magoi<LocalConnector> {
                 NodeId::LOOKUP,
                 host.clone(),
             )?;
-            system.spawn(NodeId(FIRST_BLOCK_SERVER + i), server, tick);
+            system.spawn(NodeId(FIRST_BLOCK_SERVER + i), server, &run);
         }
         for i in 0..config.partition_servers as u64 {
             let id = NodeId(FIRST_PARTITION_SERVER + i);
@@ -229,7 +243,7 @@ impl Magoi<LocalConnector> {
                 host.clone(),
                 config.registry.clone(),
             )?;
-            system.spawn(id, server, tick);
+            system.spawn(id, server, &run);
         }
         let connector = LocalConnector {
             network,

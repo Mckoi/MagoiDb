@@ -145,3 +145,40 @@ fn seal_and_repair_records_replay() {
     assert!(s.seals.contains_key(&resealed));
     assert!(!s.pool().contains(&replaced) && !s.pool().contains(&resealed));
 }
+
+/// A sync of the journal begun and ended apart, as the runner's sync thread runs it:
+/// a record appended meanwhile is not covered by its end. A failed end fails, and
+/// every later sync of the journal fails too.
+#[test]
+fn a_sync_of_the_journal_covers_what_was_appended_before_it_began() {
+    use crate::test_support::{failing_syncs, synced};
+    let dir = TempDir::new("journal_begin_end");
+    let mut s = service(dir.path());
+    let path = dir.path().join(JOURNAL_FILE);
+    let len = || std::fs::metadata(&path).unwrap().len();
+    s.record(Record::ClientIdsReserved { upto: 10 }).unwrap();
+    assert!(s.unsynced());
+    let noted = len();
+    let job = s.begin_sync().unwrap().expect("a sync begins");
+    assert!(job.is_empty(), "the journal does not sync in the tests");
+    assert!(!s.unsynced());
+    s.record(Record::ClientIdsReserved { upto: 20 }).unwrap();
+    assert!(s.unsynced());
+    s.end_sync(job.run()).unwrap();
+    assert_eq!(synced::get(&path), Some(noted));
+    assert!(len() > noted);
+    s.sync().unwrap();
+    assert_eq!(synced::get(&path), Some(len()));
+    assert!(s.begin_sync().unwrap().is_none());
+
+    s.record(Record::ClientIdsReserved { upto: 30 }).unwrap();
+    let job = s.begin_sync().unwrap().expect("a sync begins");
+    failing_syncs::fail(&path);
+    assert!(s.end_sync(job.run()).is_err());
+    failing_syncs::heal(&path);
+    s.record(Record::ClientIdsReserved { upto: 40 }).unwrap();
+    assert!(
+        s.sync().is_err(),
+        "a journal whose sync failed is never trusted"
+    );
+}

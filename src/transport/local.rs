@@ -3,16 +3,23 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::Endpoint;
+use super::{Endpoint, Waker};
 use crate::service::{self, RunSettings, Service};
 use crate::wire::{NodeId, Time};
 
-type Inbox = Sender<(NodeId, Vec<u8>)>;
+/// What an endpoint's inbox holds: frames, and the markers its waker leaves.
+#[derive(Debug)]
+enum Item {
+    Frame(NodeId, Vec<u8>),
+    Wake,
+}
+
+type Inbox = Sender<Item>;
 
 #[derive(Debug)]
 struct Shared {
@@ -100,7 +107,7 @@ impl Default for LocalNetwork {
 pub struct LocalEndpoint {
     id: NodeId,
     network: LocalNetwork,
-    inbox: Receiver<(NodeId, Vec<u8>)>,
+    inbox: Receiver<Item>,
     closed: Cell<bool>,
 }
 
@@ -117,14 +124,29 @@ impl Endpoint for LocalEndpoint {
         if let Some(inbox) = self.network.inboxes().get(&to) {
             // A receiver that has gone away is a node that has stopped: the frame is
             // lost, as it would be on a network.
-            let _ = inbox.send((self.id, frame));
+            let _ = inbox.send(Item::Frame(self.id, frame));
         }
     }
 
     fn recv(&self, timeout: Duration) -> Option<(NodeId, Vec<u8>)> {
+        if timeout.is_zero() {
+            // Takes a frame already waiting, passing over markers, so that one ahead
+            // of waiting frames does not end a batch early.
+            loop {
+                match self.inbox.try_recv() {
+                    Ok(Item::Frame(from, frame)) => return Some((from, frame)),
+                    Ok(Item::Wake) => {}
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Disconnected) => {
+                        self.closed.set(true);
+                        return None;
+                    }
+                }
+            }
+        }
         match self.inbox.recv_timeout(timeout) {
-            Ok(frame) => Some(frame),
-            Err(RecvTimeoutError::Timeout) => None,
+            Ok(Item::Frame(from, frame)) => Some((from, frame)),
+            Ok(Item::Wake) | Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 self.closed.set(true);
                 None
@@ -134,6 +156,19 @@ impl Endpoint for LocalEndpoint {
 
     fn is_closed(&self) -> bool {
         self.closed.get()
+    }
+
+    /// Leaves a marker in the inbox, reached through the network's table as `send`
+    /// reaches it. It holds no sender of its own, which would keep a closed endpoint
+    /// from ever reporting that it is closed.
+    fn waker(&self) -> Waker {
+        let network = self.network.clone();
+        let id = self.id;
+        Waker::new(move || {
+            if let Some(inbox) = network.inboxes().get(&id) {
+                let _ = inbox.send(Item::Wake);
+            }
+        })
     }
 }
 

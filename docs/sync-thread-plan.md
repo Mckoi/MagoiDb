@@ -2,8 +2,8 @@
 
 This is a plan for moving each service's sync point off the service's own thread. A
 service would go on handling frames while its files are synced, and would send each
-held message when the sync that covers it has ended. It is design only: nothing here
-is built.
+held message when the sync that covers it has ended. It is built, all six steps;
+the sync thread is off by default, since step 4's gate was missed.
 
 It takes up section 5 of `docs/service-throughput-plan.md`, "Why not a sync thread".
 That section chose the simpler runner and said to revisit the question if a service
@@ -19,8 +19,20 @@ of points you had agreed.
 
 **Status:** written on 19 November 2026, against the working tree with throughput
 step 5 built and not committed. Every assumption is answered: you accepted all twelve
-as written, the same day. Not reviewed against the code by a second reader. Nothing
-is built.
+as written, the same day. Not reviewed against the code by a second reader. Built
+on 24 November 2026, all six steps (Implementation notes). Step 1's gate passed:
+appends do not wait for a sync through a second handle on either machine. Step 4's
+gate was missed: with the thread, reads beside 4 writers went from about 900 a second
+to about 3,800, but the writes fell from about 375 to 267 and 309, under the bar's
+335, because the `fsync` slowed with the extra reads. So `RunSettings::sync_thread` is
+off by default. Step 5 (the lookup service and the partition server) was built while
+step 4 was measured, and you kept it on 24 November 2026. With the thread off, the
+default, it measured within a few percent of the code before the plan in an
+interleaved run: the gap between sittings was mostly the disk, and eleven pairs of
+the case with no read workers lean to a loss of 3 to 5% beside writers without showing
+it (step 4's notes). Afterwards, at your request, `LocalConfig::sync_thread` (off by
+default) lets an application turn the thread on through `Magoi::local`, and the client
+guide's introduction gives the settings for speed.
 
 Six things are easy to miss:
 
@@ -858,4 +870,551 @@ come first: one decision, then three agreed points.
 
 ## Implementation notes
 
-None yet.
+### Step 1: the probe
+
+Built on 24 November 2026: `load sync-probe DIR` (`src/bin/load/probe.rs`), with one
+new option, `--rate` (appends a second, 1,000 by default). It departs from section
+5's description in these ways, each so that it answers the gate:
+
+- **Five ways, not three.** Besides the three kinds of handle, *alone* (appends and
+  no sync) and *inline* (on one thread, the appends that are due, then one sync of
+  them, as `service::run` does today). Inline is the only way an `fsync` runs with
+  nothing beside it, so it answers whether an `fsync` gets slower with appends beside
+  it.
+- **The appends are paced**, at `--rate` a second, as a block server's arrive. An
+  appender that falls behind catches up at once. An unpaced loop fills the page cache
+  faster than the disk drains it, and Linux then makes `write` wait for write-back
+  whatever any `fsync` is doing, which would confound the gate.
+- **Each append is an open block's**: a seek to the end, then one write of a 16-byte
+  entry header and `--size` bytes (4,112 in all), so appends extend the file and
+  straddle pages, as in a block file. Each way has a new file, created and synced as
+  `OpenBlock::create` does, and deleted after.
+- **The syncing thread begins a sync whenever anything was appended since the last
+  began**, as a sync thread would under load, and sleeps 100 µs otherwise. The second
+  handle is opened for writing, which `FlushFileBuffers` needs on Windows.
+- **Besides each way's p50, p99 and slowest**, it reports the appends over 1 ms and
+  each thread's share of the run spent in its calls ("busy"), since a wait that hits
+  only the appends that overlap a sync hides in a median.
+- **Two rounds**, the second in the reverse order, since the second machine's disk
+  drifts within minutes.
+
+#### Step 1: the numbers
+
+**The second machine** (ext4 on the SATA SSD, Linux 7.0.0), with
+`~/db_work/sync-step1.sh` (results in `~/db_work/results/sync-step1.txt`): the probe
+before and after the runs of the case to beat below, each of two rounds, so four rows
+for each way, 10 s each at 1,000 appends a second. Ranges over the four:
+
+| Way | Append p50 | p99 | Over 1 ms (of 10,000) | Appender busy | Sync p50 | Sync p99 | Appends a sync |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| alone | 37 to 74 µs | 82 to 90 µs | 0 to 1 | 4.3 to 6.8% | | | |
+| inline | 18 µs | 90 to 115 µs | 0 | 2.5 to 3.1% | 1.31 to 1.44 ms | 2.62 to 2.88 ms | 1.4 to 1.6 |
+| shared | 12 to 31 µs | 147 to 229 µs | 0 | 2.0 to 4.3% | 1.18 to 1.44 ms | 2.36 to 2.62 ms | 1.3 to 1.4 |
+| cloned | 15 to 31 µs | 164 to 213 µs | 0 to 1 | 2.4 to 4.0% | 1.18 to 1.44 ms | 2.36 to 2.62 ms | 1.2 to 1.5 |
+| reopened | 18 to 37 µs | 147 to 328 µs | 0 to 1 | 2.4 to 5.3% | 1.18 to 1.44 ms | 2.36 to 2.62 ms | 1.2 to 1.5 |
+
+The syncing thread was 99 to 100% busy beside the appends: syncs ran back to back.
+Every run had a slowest sync of 18 to 24 ms (one of 78 ms), inline ones too. The
+slowest appends beside a sync were 19 ms (cloned) and 2.5 ms (reopened), once each,
+and alone had one of about 1 ms in three of its four runs.
+
+**The development PC** (NTFS on NVMe, Windows 11, in the system temp directory), the
+same probe, once at 1,000
+appends a second and once at 4,000, two rounds each:
+
+| Way | 1,000/s: p99 | over 1 ms | busy | 4,000/s: p99 | over 1 ms | busy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| alone | 123 to 131 µs | 0 to 2 | 1.8 to 1.9% | 90 µs | 0 to 3 | 3.8 to 3.9% |
+| inline | 98 to 106 µs | 0 | 1.5 to 1.7% | 66 µs | 0 | 3.1 to 3.4% |
+| shared | 459 to 492 µs | 10 to 12 | 4.4 to 4.5% | 492 to 655 µs | 9 to 37 | 28.2 to 29.5% |
+| cloned | 459 to 524 µs | 8 to 17 | 5.0% | 492 to 524 µs | 18 to 20 | 23.7 to 29.8% |
+| reopened | 98 to 115 µs | 0 to 2 | 1.6 to 1.8% | 106 µs | 0 to 1 | 4.8 to 5.4% |
+
+(Over 1 ms counts appends of 10,000 and 40,000.) Append p50 was 9 to 11 µs and 4 to
+5 µs every way, and a sync took 295 to 360 µs at p50 every way.
+
+- **The gate passes: on both machines appends do not wait for a sync made through a
+  second open of the file.** So the design stands, with section 5's choice of handle.
+- **On the second machine no kind of handle makes appends wait.** Beside a sync the
+  appender spends 2 to 5% of the run in its calls, against 4 to 7% alone, and an
+  append over 1 ms is as rare as with no sync at all.
+- **On the PC a shared or duplicated handle does make them wait**, as section 5
+  expected: at 4,000 a second the appender spends 24 to 30% of the run in its calls,
+  against 5% through a second open and 4% alone. Of the three kinds only the second
+  open works on both machines.
+- **An `fsync` is no slower with appends beside it**, on one file in one process:
+  1.18 to 1.44 ms at p50 beside them on the second machine, 1.31 to 1.44 ms inline.
+  That answers the worry of this plan's sixth point, that appends during a sync would
+  slow it further. It says nothing about why the sync point's `fsync` is already
+  slower with read workers (below), since no append runs during a sync point today;
+  that stays unexplained.
+- **The probe's syncs are not a server's.** One file in one process synced in 1.2 to
+  1.4 ms at p50, where a block server's sync point, with three servers and the lookup
+  service sharing the disk, takes 3 to 6 ms. Step 4 measures the real load.
+
+#### Step 1: the case to beat, again
+
+In the same sitting: `read-data` on the cold set with its pages dropped,
+`--scrub-rate 1`, 4 readers, 60 s a pass, `--read-workers` 0 and 4 in turn, two
+rounds. The `dd` probe gave 2.4 to 3.2 MB/s, faster than the 1.0 to 2.3 MB/s of
+throughput step 5's runs. Both rounds are shown:
+
+| Read workers | Reads alone | Beside 4 writers (reads; writes) | Reads' p50 beside | Block servers' sync p50 | Held replies' p50 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 4,178 / 4,245 | 1,203; 401 / 1,196; 395 | 2.84 / 2.85 ms | 2.88 to 3.15 ms | 5.77 ms |
+| 4 | 7,127 / 7,135 | 901; 375 / 971; 402 | 4.26 / 3.98 ms | 5.24 to 5.77 ms | 5.77 to 6.29 ms |
+
+Beside the writers the block servers were 96% busy with no workers and 99.3 to 99.7%
+with four.
+
+- **Sections 2 and 13 quote, for 4 workers, numbers from before workers answered
+  clients themselves** (391 reads; 341 writes, through the server). The code measured
+  here has direct answers (the throughput plan's answer 16), and gives 901 to 971.
+  Section 2's wait 3 no longer delays a client, and section 4's "a read worker that
+  answers the client itself" is built. What the sync thread still has to remove is
+  wait 1, and the server's handing out of each worker's next job only after its
+  `ReadDone`, which waits behind the `fsync`.
+- **The bar as written is met today by `--read-workers 0`**: 1,196 to 1,203 reads with
+  395 to 401 writes, against the bar's 1,046 and 335, which were step 5's numbers on a
+  slower day for the disk. Section 13 takes the first two columns again in the same
+  runs as the third, so the bar would better be read as: more reads beside the
+  writers than the same sitting's `--read-workers 0` run, with no fewer writes, in
+  both rounds. That is for you to confirm at this gate.
+- **The sync point's `fsync` is still slower with workers**: 5.24 to 5.77 ms at p50,
+  against 2.88 to 3.15 ms without.
+
+**Gate:** you said to go on to step 2 (24 November 2026). The reading of the bar is
+still open, for step 4.
+
+### Step 2: the runner, with no service moved
+
+Built on 24 November 2026, as sections 6 to 8 describe: `service/sync.rs` (`SyncJob`,
+`SyncDone`, `HeldQueue`), the trait's four methods with their defaults and
+`service::sync_inline`, `Endpoint::waker`, the runner's loop with its sync thread,
+`RunSettings::sync_thread`, the counters, and the simulator's `end_batch` through a
+`HeldQueue` for each service, with every sync begun, run and ended in its own step.
+Every service still overrides only `sync`, so nothing behaves differently: both
+baselines pass unchanged, and so does every test that was there.
+
+Choices the plan left open:
+
+- **`busy`.** Section 8 and the files table read two ways. Taken as the table has it:
+  `busy` leaves out the sync thread's time and the runner's waits at the byte bound,
+  and counts the syncs the service's thread runs itself, so that step 4's two
+  settings compare.
+- **`syncs`** counts a job's time, wherever it ran, or `begin_sync`'s when that did the
+  whole sync, but not a `begin_sync` that found nothing appended (`unsynced()` false
+  before it), so a service that has moved does not fill it with empty samples. A
+  service on the defaults says it is always unsynced, so it still gets one sample a
+  batch, and `a_measured_runner_counts_frames_ticks_and_messages` holds unchanged.
+- **The sync at a closed endpoint** runs only if a frame or a tick was handled since
+  the last sync began. `unsynced()` alone would not do: its default is always true,
+  so every service on the defaults would sync once more at the end of every run.
+- **At the byte bound** the runner blocks on the sync thread's results, not in
+  `recv`, so it does not spin on a frame it carries. A tick that falls due meanwhile
+  waits, as it waits behind an inline `fsync` now. `largest_release` counts only the
+  messages the end of a sync released, not those a sync's beginning let go (a sync
+  whose beginning found nothing to sync ends as it begins, and counts).
+- **The sync thread** wakes the runner after each result, and once more if it panics
+  (a drop guard), so that the runner finds the closed results channel at once and
+  stops with "the sync thread stopped". As first built the guard woke the runner
+  before the channel closed, so this was not sure; the review fixed it (see "After
+  the review").
+- **`LocalEndpoint`'s inbox** now carries frames and wake markers. A `recv` with a zero
+  timeout passes over markers, so the runner also looks for a finished job after each
+  frame and at the end of each batch, not only when woken.
+- **`HeldQueue::failed`**, which the plan does not name, drops every message waiting.
+  The runner and the simulator both call it on a failure.
+- **`DB_BREAK_HOLD_RULE`** is read in `HeldQueue::produced`, so it now breaks the runner
+  as well as the simulator. Under it the same five targeted crash tests fail as
+  before the move, and the same one passes
+  (`a_replica_restarted_with_an_unsynced_tail_keeps_the_entries_it_then_acknowledges`,
+  which passed under it before too).
+- `--no-sync-thread` and the load tool's printing of the new counters wait for step 3,
+  where the first service has a job.
+
+**Tests.** Seven in `service/sync/tests.rs` (section 7's example, a begin that finds
+nothing, the order, a failure, the job's results). Seven of the runner on
+`LocalNetwork` (`transport/local/tests.rs`), with a service whose jobs wait for the
+test: the six of section 12 and one of the waker. One in the simulator, of a service
+that syncs through a job, a failed one included. 818 tests in the library, all
+passing; the runner's tests were run 25 times more without a failure.
+
+### Step 3: the block server and the simulator's syncs
+
+Built on 24 November 2026.
+
+**The file's lengths** are `service::FileSync` (section 10's type), in
+`service/sync.rs`: the length, the synced length, the length the sync in flight
+covers, the second handle, the failed mark, and the tests' registry and failing syncs,
+judged in `end` and in `sync_whole`. `OpenBlock` holds one in place of its `len`,
+`synced`, `sync_failed` and `path`. The lookup journal and the partition log will hold
+one in step 5.
+
+- **The second handle is opened only with syncing on.** With it off a job names no
+  file, so the handle would never be used, and the tests, which run with syncing off,
+  would open every block file twice for nothing. So the handle cannot tell a block's
+  file from another opened at the same path later: each `FileSync` has an id unique in
+  the process instead, and `end_sync` acts on a block only if its file has the id
+  noted at the beginning. A block dropped and created again during a sync is left
+  alone by that sync's end.
+- **`begin_sync`** fails if a handler's sync failed, takes `appended`, and for each
+  block still open whose length is past its synced length notes the length, and names
+  its second handle in the job. `end_sync` looks each noted block up again, passes over
+  one no longer held or no longer the same file (its result with it), ends the rest,
+  and fails if any of them failed or a handler's sync did. `sync` is
+  `service::sync_inline(self)`. `unsynced` is whether `appended` holds a block.
+- **Reads, the read workers, the disk worker, `BuildSealed` and the freeze** are
+  unchanged, as section 10 expected.
+
+**The simulator.** `SimConfig::min_sync` and `max_sync`, both zero by default and in
+`faulty` and `crashing`. Above zero, a sync whose job a service hands over is in
+flight for a length drawn from the seed (nothing is drawn when the two are equal),
+and its end is a third kind of event, first of those due at the same time, then in
+address order. At its end the job runs, `end_sync` is called, the queue's release is
+sent, and the next sync begins if the service is unsynced; a failure drops the held
+messages and stops the service. A sync begins at the end of a step only if none is in
+flight. A crash with a sync in flight drops the job with the service. A service on the
+defaults syncs in `begin_sync` and never has one in flight, so the lookup service and
+the partition servers are untouched by the setting until step 5.
+
+**`DB_BREAK_SYNC_COVER`** (`test_support::switches::break_sync_cover`, read in
+`HeldQueue::produced`): every message is numbered as if nothing were unsynced.
+
+**The load tool** gains `--no-sync-thread`, shows the setting on its first line, and
+prints, for a service that had syncs in flight, the share of the run they were in
+flight, the frames handled during them, the largest release and the waits at the
+byte bound.
+
+**Tests.**
+
+- `block_server/tests/begin_end.rs`, by hand, with `begin_sync` and `end_sync` called
+  apart: the synced length moves only at the end and only to the length noted; a job
+  run on another thread through the second handle while the server appends, the
+  appends reading back after a reopen; a read held until the sync that covers it
+  ends, and one appended after the sync began not covered by its end; a freeze during
+  a sync, with the job run before the freeze and after it; a block dropped, a block
+  sealed, and a block dropped and created again during a sync; a failed sync at its
+  end, marking the file, and one for a dropped block passed over; a handler's failed
+  sync failing the end of the sync in flight and the next begin.
+- `service/sync/tests.rs`: the platform test. A file synced over and over through
+  its second handle on another thread is appended to, renamed, read back whole,
+  deleted, and replaced by a new file at its first path, all while the handle is
+  open. It passes on the development PC; the second machine's run is with step 4.
+- `transport/sim/tests.rs`: a sync that takes time holds its messages until it ends,
+  and a frame handled during it waits for the next (at 12 and 22 ms, exactly); a
+  failed sync that took time drops what was handled during it; the same seed gives
+  the same run with syncs of 0 to 8 ms on a faulty network.
+- `cluster_tests/crashes.rs`, with fixed 10 ms syncs: one server and every holder
+  losing power while a sync is in flight (on the second write of a window), and one
+  server and every holder losing power just after a sync ends with the next in
+  flight (a ping with a 14 ms link delay); and a read of sealed data answered within
+  20 ms during a 100 ms sync, while a read of the allocation the sync covers waits for
+  its end.
+- `many_writers_share_the_sync_points_of_servers_that_sync` runs with `sync_thread`
+  off, and its twin, `many_writers_share_the_syncs_of_servers_with_a_sync_thread`,
+  with it on asserts that a sync released more than one held message and that frames
+  were handled during syncs.
+- The cluster model test's odd seeds run with syncs of 0 to 8 ms. They pass. Both
+  baselines pass unchanged.
+
+834 tests in the library, all passing.
+
+**The checks.** As first written, these were wrong for the cover switch (the review
+found it; see "After the review"): with it on, the two "just after a sync" tests
+failed only because their planned power loss never came, and the read test passed.
+Since the review, with `DB_BREAK_SYNC_COVER=1` both "just after a sync" tests fail on
+an allocation the client was told was written and the server lost, and the read test
+fails on a read of the second orphan answered at the first sync's end. With
+`DB_BREAK_HOLD_RULE=1` all nine targeted crash tests fail. The two "during a sync"
+tests pass under the cover switch: the crash comes in the step of the second write,
+before any sync releases it. Both model tests pass under both switches, as in
+throughput step 2.
+
+**Mutations**, one at a time, the whole library run for each; each was caught:
+
+| Mutation | Caught by |
+| --- | --- |
+| `FileSync::end` moves the synced length to the file's length now | 3 in `begin_end`, both "just after a sync" crash tests |
+| `end_sync` does not check that the file is the one the sync began on | `blocks_dropped_or_sealed_during_a_sync_are_passed_over` |
+| `FileSync::end` ignores the job's result | `a_failed_sync_fails_at_its_end_and_marks_the_file` |
+| `begin_sync` ignores a handler's failed sync | the handler test in `begin_end`, `a_failed_sync_in_a_freeze_stops_the_service` |
+| The simulator does not begin the next sync at a sync's end | `a_sync_that_takes_time_holds_its_messages_until_it_ends` |
+| `HeldQueue::began` releases what the sync begun covers | 15 tests |
+| The runner takes frames past the byte bound during a sync | `the_byte_bound_stops_the_runner_taking_frames_until_the_sync_ends` |
+
+### Step 4: measuring, and the gate
+
+Taken on the second machine on 24 November 2026 with `~/db_work/sync-step4.sh`
+(results in `~/db_work/results/sync-step4*.txt`), the binary of step 3 (block servers
+moved, the lookup service and the partition servers not yet), as section 13 says: the
+cold set and the two small sets with their pages dropped before a "missed" run and read
+whole before a "cached" one, `--scrub-rate 1`, 60 s a pass, the `dd` probe before each
+group, two rounds, the sync thread on and off in turn in one binary. The probe gave
+1.9 to 3.5 MB/s, with one reading of 0.79 MB/s before round 2's small sets.
+
+**The case to beat**, the cold set beside 4 writers, reads; writes a second, both
+rounds:
+
+| Readers | Workers 0, no thread | Workers 4, no thread | Workers 4, sync thread |
+| ---: | ---: | ---: | ---: |
+| 4 | 1,097; 355 / 1,088; 352 | 926; 383 / 878; 367 | 3,719; 267 / 3,819; 309 |
+| 12 | 4,596; 103 / 4,473; 96 | 1,493; 321 / 1,452; 315 | 7,096; 188 / 7,096; 173 |
+| 32 | 5,441; 35 / 5,487; 34 | 1,704; 330 / 1,558; 303 | 7,747; 159 / 7,688; 212 |
+
+| Readers, workers 4 | Read p50 / p99, no thread | With the thread | Write p50 / p99, no thread | With the thread | Block servers' sync p50, no thread | With the thread |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 4.2 / 9.7 to 13.9 ms | 1.0 / 1.8 ms | 10.1 / 17.9 to 27.3 ms | 12.8 to 13.8 / 18.2 to 22.7 ms | 5.77 ms | 6.82 to 8.39 ms |
+| 12 | 7.5 / 20.4 to 22.6 ms | 1.5 / 3.4 to 4.7 ms | 12.3 / 20.1 to 23.6 ms | 22.3 to 22.7 / 28.3 to 29.6 ms | 7.34 ms | 11.53 ms |
+| 32 | 16.4 to 17.5 / 52 to 73 ms | 3.7 / 9.6 to 10.2 ms | 11.9 to 12.5 / 19.8 to 28.3 ms | 18.4 to 24.8 / 25.6 to 30.1 ms | 6.82 to 7.34 ms | 11.53 to 12.58 ms |
+
+With the thread each block server's thread was 6.4 to 8.7% busy beside the writers,
+against 99.6% without it, its syncs were in flight 99.5 to 99.9% of the time, and
+nearly every frame was handled during a sync. Reads alone did not change (7,123 to
+7,153, 13,840 to 13,871 and 15,344 to 15,351 a second with 4, 12 and 32 readers,
+thread on or off).
+
+- **The bar is missed.** With 4 readers, reads beside the writers rose from 878 to
+  926 a second to 3,719 and 3,819, but the writes fell to 267 and 309, under 335 in
+  both rounds. Read as the same sitting's `--read-workers 0` run instead (1,088 to
+  1,097 reads; 352 to 355 writes), it is missed too, on the writes. With 12 and 32
+  readers reads rose more than fourfold, past what `--read-workers 0` gave, and writes
+  fell to 159 to 212 a second, under the "about 300" of section 13.
+- **Why the writes fell.** The service's thread is no longer the queue: a read is
+  answered in 1 ms at p50 where it took 4.2. The disk is: with four times the reads
+  on it, each block server's `fsync` took 6.8 to 8.4 ms at p50 with 4 readers, against
+  5.8 without the thread, and 11.5 ms against 7.3 with 12 and 32. A write waits for the
+  rest of the sync in flight and then a whole one, so its latency rose with the
+  `fsync`'s. This is section 2's last expectation, the `fsync` getting slower, and it
+  outweighs the rest.
+- `held_waits` is not comparable across the two: without the thread a frame waited in
+  the channel during the `fsync`, which `held_waits` never counted; with it the frame
+  is handled at once, and its reply waits in the queue, which it does.
+
+**Nothing else may get worse**, the other runs (reads; writes a second, both rounds):
+
+| Data set, 4 readers | Beside 4 writers, no thread | With the thread |
+| --- | ---: | ---: |
+| 256 MiB of 4 KiB, missed | 943; 404 / 914; 377 | 17,740; 399 / 15,762; 306 |
+| 256 MiB of 4 KiB, cached | 960; 401 / 1,012; 399 | 25,346; 477 / 24,598; 376 |
+| 2 GiB of 64 KiB, missed | 516; 248 / 498; 240 | 1,503; 180 / 1,413; 168 |
+| 2 GiB of 64 KiB, cached | 511; 243 / 449; 214 | 1,493; 200 / 2,046; 196 |
+
+(With the thread the 256 MiB set's readers finished its 32,764 keys in about 2 s,
+so its writes there are 500 to 700 a run, too few to weigh.) Reads alone of those
+sets moved only with the disk's noise: the pass has no writers, so no syncs, and the
+thread plays no part in it (the 2 GiB set cached went from 2,174 to 3,035 a second in
+round 2, and from 2,147 to 2,365 in round 1).
+
+**The default path against the code before this plan.** Step 4 compares the thread
+on and off in one binary. The binary with the thread off, now the default, was then
+run against HEAD's, the code before the plan (built in `~/db_work/db-head`), on 24
+November 2026: each scenario on both back to back, the order flipping each round,
+three rounds, with a disk probe before every run (`~/db_work/sync-ab.sh`,
+`results/sync-ab*.txt`). They measured within a few percent of each other:
+
+| 4 readers beside 4 writers | Before the plan (reads; writes a second) | Thread off |
+| --- | --- | --- |
+| `--read-workers 0` | 1,150 to 1,196; 378 to 399 | 1,111 to 1,195; 357 to 400 |
+| `--read-workers 4` | 824 to 961; 349 to 395 | 822 to 879; 346 to 376 |
+
+HEAD's did better in 4 of the 6 pairs, and the thread-off binary's means of reads and
+writes are 2.5 to 4% under HEAD's, less than either binary's spread across rounds (in
+rounds 1 and 2 whichever ran second did better; the thread-off binary's last 4-worker
+run came with the slowest probe, 4.8 ms a write against 1.1 to 2.3). Two of its three
+`--read-workers 0` runs (1,111 to 1,116 reads, 357 to 364 writes) sit near step 4's
+sitting, and all three of HEAD's near step 1's. So the drop between those sittings
+(1,196 to 1,203 reads and 395 to 401 writes, then 1,088 to 1,097 and 352 to 355) was
+mostly the disk's; up to 3 or 4% of it could be the code, which three rounds cannot
+separate from the noise.
+
+Eight more pairs of the `--read-workers 0` case, the same day (`~/db_work/sync-ab2.sh`,
+`results/sync-ab2.txt`), lean that way without settling it. The disk was noisier: five
+of the 16 runs came after probes of 3.6 to 14.2 ms a write, against 1.2 to 2.2 for the
+rest, and pairs with one slow probe swung by up to 18% either way. Over all eleven
+pairs the thread-off binary's reads beside the writers were 1.6% lower on average and
+its writes 2.2% lower, with standard errors of 2.6 and 2.9; adjusted for the probes'
+difference, 3.0 and 3.8% lower (2.6 and 2.9); in the six pairs where both probes were
+under 2.5 ms, 3.4 and 4.9% lower (1.6 and 2.5), lower in five of the six, and its held
+replies' p50 was one bucket higher (6.29 ms against 5.77) in four of those six and
+level in the other two. Reads alone were 0.5% lower (standard error 0.2), in 8 of 11.
+So a cost of 3 to 5% beside the writers, and about 0.5% on reads alone, is likely but
+not shown. The code shows no cause: both binaries sync an open block with `sync_data`,
+the job through its second handle, and with the thread off the runner begins, runs and
+ends the sync at the end of each batch as before. Settling it on this disk would take
+some thirty pairs with clean probes.
+
+Three figures were lower in all three rounds: reads alone with no workers, by about 1%
+(4,176 to 4,198 a second against 4,207 to 4,242); `all`'s reads in the page cache
+with 4 readers, by 0.4 to 1.5% (134,656 to 137,060 against 136,130 to 137,682); and
+`all`'s writes with 4 clients, 5 s a run (450 to 460 against 463 to 505). The first
+two do no sync at all, so they may show a small cost on each frame, which the run
+does not prove. The rest went either way or favoured the thread-off binary: reads
+alone with 4 workers (7,127 to 7,154 between them); `commits` on its own (1 client
+113 to 125 a second against 100 to 121, 4 clients on one partition 97 to 98 against
+96 to 102, on four 192 to 194 both); `all`'s seals (220 to 296 a second against 189
+to 298); and its flushes, a whole tree in 4 MiB windows in 399 to 461 ms against 412
+to 590, and one block at a time in 7.9 to 8.0 s against 8.3 to 14.4 (the slowing of
+steps 4 and 5 was with the thread on). `all`'s commits were slow in some runs of each
+binary, the known issue in `docs/remaining_work.md`.
+
+**The block servers' sync p50 is not comparable across this plan.** Before it, the
+runner recorded a sync for every batch, one with nothing to sync as 0; now it records
+only a sync that had something to sync. In the same runs with no read workers it read
+2.88 ms before the plan and 4.72 to 5.24 ms after, while the held replies' p50, whose
+meaning did not change, was 5.77 ms before and 5.77 to 6.29 ms after. The old figure
+reads lowest where most batches have nothing to sync, as with no read workers; with 4
+it was 5.24 to 6.29 ms, overlapping the new count's 5.77 to 6.82. So step 1's "still
+slower with workers" (5.24 to 5.77 ms against 2.88 to 3.15), and likewise the
+throughput plan's step 5 figures, overstate the slowing: counted the new way, the
+`fsync` took 5.77 to 6.82 ms at p50 with 4 workers against 4.72 to 5.24 ms with none.
+Step 4's comparison of the thread on and off is from one binary, and stands.
+
+`all`, thread off → on, round 1 / round 2 (round 2's run without the thread came
+just after the probe's slowest reading, and is slower throughout):
+
+| Scenario | Round 1 | Round 2 |
+| --- | ---: | ---: |
+| Writes, 1 / 4 / 16 clients, a second | 387 / 390 / 1,254 → 470 / 537 / 1,468 | 385 / 382 / 958 → 381 / 376 / 1,156 |
+| Reads in the page cache beside writes; the writes | 1,131; 366 → 77,941; 485 | 1,043; 382 → 125,005; 534 |
+| Commits, 1/1, 4/1, 4/4 a second | 90, 74, 154 → 47, 110, 262 | 44, 41, 82 → 129, 110, 259 |
+| Flushes, 4 MiB windows; one block at a time | 491 ms; 7.88 s → 312 ms; 8.68 s | 622 ms; 18.88 s → 278 ms; 9.05 s |
+
+Single-client commits went from 90 to 47 a second in round 1 and from 44 to 129 in
+round 2, so that row says nothing either way. Flushing one block at a time was 10%
+slower with the thread in round 1, the one clean comparison of it.
+
+**Descriptors**: a `write-data` run of 512 MiB of 64 KiB allocations held at most 30
+open at once, with the second handles and without the sync thread alike, far below
+the limit of 1,024.
+
+**Gate:** missed. As section 13 and assumption 10 say, `RunSettings::sync_thread` is
+now off by default, and the load tool follows it, so its option became `--sync-thread`
+(on) in place of `--no-sync-thread`. The thread stays in the code, with all its
+tests, which set it on themselves. The other ways on from throughput step 5's notes
+remain: a worker that answers the client itself is built (answer 16), so what is left
+is the block cache, and `--read-workers 0` for a mix where writes matter most. A way
+this plan's numbers suggest, not in any plan: syncing less often while reads are
+heavy, so that more writes share a sync.
+
+### Step 5: the lookup service and the partition server
+
+Built on 24 November 2026, while step 4's runs were under way, so that the gate's
+answer would find it ready either way. The bar was then missed (step 4 above), which
+made this step yours to call; you kept it, the same day.
+
+- **The lookup journal** and **each partition log** hold a `FileSync` in place of
+  their `len`, `synced` and `path`, with `begin_sync`, `end_sync` and, for the log,
+  `sync_id`. They gain the failed mark the open block had, so a journal or log whose
+  sync once failed is never trusted to sync again. Their syncs at creation and open
+  stay as they were.
+- **The lookup service**'s job names the journal (number 0); `unsynced` is whether the
+  journal has records no sync begun covers. Everything it sends stays held, as
+  before.
+- **The partition server**'s `begin_sync` names every log written to since the last
+  sync began, noting each one's `sync_id`, and `end_sync` ends each log that is still
+  the same file. `unsynced` looks at every log, which is one comparison for each
+  partition the server holds, after every handler. The commit rule needs nothing
+  else: an `Append` to the replicas is produced after the primary's own entry, so it
+  waits for the sync that covers that entry.
+
+**Tests.** By hand: the journal (`lookup/tests/journal.rs`) and a log
+(`partition/log/tests.rs`, with syncing off and on, the second syncing through the
+second handle) each with a record written between the begin and the end, then a
+failed end that marks the file. The partition's targeted test
+(`partition_tests/crashes.rs`): the only member of two partitions loses power just
+after a sync ends. One partition's commit begins a 30 ms sync, and the other's,
+sent by hand a millisecond later, is appended to the other log during it; a ping
+sent when the first is answered reaches the member during the next sync. The test
+uses two partitions because a second commit to the same partition needs a merge,
+and the merge's own block writes wait for 30 ms syncs too, so it ended long after the
+first sync (about 150 ms). It passes, and fails under `DB_BREAK_SYNC_COVER` and under
+`DB_BREAK_HOLD_RULE`, each on a commit a client was told had been added. The
+partition model test's odd seed (seed 1) runs with syncs of 0 to 8 ms and passes.
+838 tests in the library, all passing; both baselines unchanged.
+
+#### Step 5: the numbers
+
+On the second machine with `~/db_work/sync-step5.sh` (results in
+`~/db_work/results/sync-step5*.txt`), every service moved, the thread off (the default
+now) and on (`--sync-thread`) in turn, two rounds; the probe gave 2.2 to 2.7 MB/s.
+Thread off → on, round 1 / round 2:
+
+| Scenario | Round 1 | Round 2 |
+| --- | ---: | ---: |
+| `commits` alone, 1/1, 4/1, 4/4 a second | 126, 96, 194 → 121, 110, 266 | 112, 102, 194 → 133, 107, 265 |
+| `all`: writes, 1 / 4 / 16 clients | 508 / 444 / 822 → 485 / 406 / 1,459 | 528 / 483 / 1,513 → 453 / 413 / 1,484 |
+| `all`: reads in the page cache beside writes; the writes | 1,348; 465 → 82,807; 502 | 1,376; 461 → 84,806; 541 |
+| `all`: commits, 1/1, 4/1, 4/4 | 47, 94, 198 → 46, 102, 267 | 56, 100, 195 → 56, 110, 263 |
+| `all`: flushes, 4 MiB windows; one block at a time | 303 ms; 7.50 s → 306 ms; 8.89 s | 451 ms; 7.75 s → 453 ms; 11.81 s |
+
+- **Commits to several partitions** are a third faster with the thread (about 265 a
+  second against 195), and to one partition from 4 clients about a tenth; from one
+  client, the same.
+- **Writes from 1 and 4 clients** were 5 to 15% slower with the thread here, where in
+  step 4's first round they were 21 to 38% faster: within the disk's noise, and not a
+  finding either way.
+- **Flushing one block at a time** was slower with the thread in every clean
+  comparison: 7.88 → 8.68 s in step 4, 7.50 → 8.89 s and 7.75 → 11.81 s here. A guess,
+  not measured: a round of one block's allocations arrives over a little time, and
+  with the thread the first frames begin a sync while the rest are handled during it
+  and wait for the next, where without it they waited in the channel and joined one
+  batch with them, so a round may cost two syncs more often.
+
+### Step 6: tidy-up
+
+Done on 24 November 2026: the architecture files under `.claude/rules/`
+(`block-services.md`: the runner, the endpoint's waker, the simulator's syncs, each
+append-only file's `FileSync`, the block server's and the lookup service's syncs, the
+switches and the crash tests; `partition.md`: the partition server's syncs and its
+crash test; `load-tool.md`: `sync-probe` and `--sync-thread`); `CLAUDE.md`'s "Plans not
+built yet"; the throughput plan's Status line, a note in its section 4 on the hold
+rule's new wording and the bounds, and one in section 5 that this plan took it up;
+and `docs/remaining_work.md`: the plan's item gone from section 1, step 5's call in
+section 3, the performance issues on reads beside writes and the slower `fsync`, and
+the scripts kept on the second machine. Once you kept step 5, its call left section
+3 and `CLAUDE.md`'s line, and this plan's Status line says so.
+
+### After the review
+
+On 24 November 2026 a second reader reviewed the built plan against the code at your
+request. It found no fault in durability, ordering or liveness, and these, all
+fixed the same day:
+
+- **The cover switch was too blunt.** `DB_BREAK_SYNC_COVER` numbered every held
+  message as if nothing were unsynced, so with no sync in flight one left when the
+  next sync began, before its data was durable: it broke the hold rule too, and moved
+  the schedule of the tests it was meant to check. The two block-server "just after a
+  sync" tests then failed only because their planned power loss never came, the
+  partition test failed on its first commit, never reaching the check of the second
+  it was written for, and the read test passed. The switch now breaks only the cover
+  rule: a message produced while a sync is in flight, after an append that sync does
+  not cover, is numbered for that sync. Under it the three crash tests fail on data
+  a client was told was safe, the second commit's for the partition.
+- **The read test did not test the cover rule**, since its orphan's read was handled
+  with nothing unsynced. It now also appends a second orphan during the sync and
+  reads it then, which must wait for the next sync's end (200 ms, not 100).
+- **The sync thread's panic.** The guard that wakes the runner was a local of the
+  thread's closure, dropped before the results' sender it captured, so a runner woken
+  by it could find the channel still open and wait for the next frame or tick. A
+  `Reporter` now owns the sender, and closes it before it wakes the runner.
+- **The byte bound was soft.** It counted the frames handled while a sync was in
+  flight, so once one ended part way through a batch, the frames the batch took after
+  it (when a tick fell due) went uncounted, and one sync could cover up to twice
+  `max_batch_bytes`. It now counts the frames handled since the last sync began, all
+  of which the next sync covers, so assumption 3 holds as written.
+- **A wake marker left behind** by a job whose end a poll had already taken made one
+  empty turn: an empty batch counted, and a sync begun with nothing to sync. A turn in
+  which no frame, tick or sync's end happened now does nothing.
+- **The simulator** took a config with `min_sync` above zero and `max_sync` zero as
+  untimed, though `sync_length` reads the larger; either above zero now times syncs.
+- **Tests added:** a panic on the sync thread stopping the service at once, a sync
+  failing as the endpoint closes, a frame past the byte bound taken alone during a
+  sync, and a tick's held messages waiting for the sync in flight (the runner); the
+  simulator's timed tests with a ping that appends nothing, which leaves with the sync
+  in flight, and is dropped with one that fails; and `LocalConfig::run_settings`,
+  which carries the tick and the sync thread to every runner (the system test with
+  the thread on passes with or without it).
+- **Docs corrected:** the stats `syncing` (measured until the runner ends the sync)
+  and `largest_release`, the simulator's `end_batch`, the checks of step 3 above, and
+  the guide's "by half", which the runs put at 30 to 50%.

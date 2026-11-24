@@ -17,8 +17,10 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
 
+use crate::service::FileSync;
 use crate::wire::{AllocId, Time, allocation_checksum};
 
 const MAGIC: [u8; 4] = *b"DBOB";
@@ -44,21 +46,17 @@ pub(crate) struct Entry {
 /// An open block: its file, kept open, and its index.
 ///
 /// Appends are not synced as they are made. The server syncs every file appended to
-/// at its sync point, through [`sync_whole`](Self::sync_whole), which is the one place
-/// the synced length moves.
+/// in a sync of its own, begun with [`begin_sync`](Self::begin_sync) and ended with
+/// [`end_sync`](Self::end_sync), whose job syncs the file through a second handle.
+/// Syncs in handlers and at open go through [`sync_whole`](Self::sync_whole).
 #[derive(Debug)]
 pub(crate) struct OpenBlock {
     block_id: u64,
-    /// For the tests' record of synced lengths.
-    #[cfg_attr(not(test), allow(dead_code))]
-    path: PathBuf,
     file: File,
-    len: u64,
-    /// How much of the file is known to be durable: by the last sync, or by the sync
-    /// when the file was created or opened. Kept whether or not syncing is on.
-    synced: u64,
-    /// A sync of the file has failed, so no later one is trusted.
-    sync_failed: bool,
+    /// Its length, how much of it is durable (by the last sync, or by the sync when
+    /// the file was created or opened, kept whether or not syncing is on), and its
+    /// second handle.
+    sync: FileSync,
     index: HashMap<(u32, u32), Entry>,
     frozen: bool,
     incomplete: bool,
@@ -90,16 +88,24 @@ impl OpenBlock {
             let _ = std::fs::remove_file(path);
             return Err(err);
         }
-        let mut block = Self::new(path, block_id, file, HEADER_LEN, HashMap::new(), flags);
         // A new file is synced as it is created.
-        if let Err(err) = block.sync_whole(sync) {
-            drop(block);
+        let block = Self::new(
+            path,
+            block_id,
+            file,
+            HEADER_LEN,
+            HashMap::new(),
+            flags,
+            sync,
+        )
+        .and_then(|mut block| block.sync_whole(sync).map(|()| block));
+        if block.is_err() {
             let _ = std::fs::remove_file(path);
-            return Err(err);
         }
-        Ok(block)
+        block
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         path: &Path,
         block_id: u64,
@@ -107,20 +113,18 @@ impl OpenBlock {
         len: u64,
         index: HashMap<(u32, u32), Entry>,
         flags: u16,
-    ) -> Self {
-        Self {
+        sync: bool,
+    ) -> io::Result<Self> {
+        Ok(Self {
             block_id,
-            path: path.to_path_buf(),
             file,
-            len,
-            synced: 0,
-            sync_failed: false,
+            sync: FileSync::open(path, len, sync)?,
             index,
             frozen: flags & FROZEN != 0,
             incomplete: flags & INCOMPLETE != 0,
             opened_at: None,
             seal_requested: None,
-        }
+        })
     }
 
     /// Opens the file of a block after a restart. Rebuilds the index and cuts the file
@@ -143,7 +147,15 @@ impl OpenBlock {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&header_with(block_id, INCOMPLETE))?;
-            let mut block = Self::new(path, block_id, file, HEADER_LEN, HashMap::new(), INCOMPLETE);
+            let mut block = Self::new(
+                path,
+                block_id,
+                file,
+                HEADER_LEN,
+                HashMap::new(),
+                INCOMPLETE,
+                sync,
+            )?;
             block.sync_opened(sync)?;
             return Ok(block);
         }
@@ -182,7 +194,7 @@ impl OpenBlock {
         if pos < bytes.len() || damaged {
             file.set_len(pos as u64)?;
         }
-        let mut block = Self::new(path, block_id, file, pos as u64, index, flags);
+        let mut block = Self::new(path, block_id, file, pos as u64, index, flags, sync)?;
         block.sync_opened(sync)?;
         Ok(block)
     }
@@ -192,39 +204,44 @@ impl OpenBlock {
         #[cfg(test)]
         if crate::test_support::switches::skip_sync_at_open() {
             // Broken on purpose: the file is taken as synced, and is not.
-            self.synced = self.len;
+            self.sync.assume_synced();
             return Ok(());
         }
         self.sync_whole(sync)
     }
 
-    /// Makes the whole file durable, if `sync` is on, and moves the synced length up to
-    /// the file's length. The one place the synced length moves.
+    /// Makes the whole file durable now, if `sync` is on, through the block's own
+    /// handle, and moves the synced length up to the file's length. For the syncs in
+    /// handlers and at open.
     ///
     /// Once a sync of the file has failed, every later one fails too: after a failed
     /// `fsync`, a later one can succeed although the data written before was lost.
     pub(crate) fn sync_whole(&mut self, sync: bool) -> io::Result<()> {
-        if self.sync_failed {
-            return Err(io::Error::other("an earlier sync of this file failed"));
-        }
-        #[cfg(test)]
-        if crate::test_support::failing_syncs::contains(&self.path) {
-            self.sync_failed = true;
-            return Err(io::Error::other("a sync made to fail by a test"));
-        }
-        if sync && let Err(err) = self.file.sync_data() {
-            self.sync_failed = true;
-            return Err(err);
-        }
-        self.synced = self.len;
-        #[cfg(test)]
-        crate::test_support::synced::set(&self.path, self.synced);
-        Ok(())
+        self.sync.sync_whole(&self.file, sync)
+    }
+
+    /// Begins a sync of what is appended now. Returns the handle its job syncs the
+    /// file through (`None` inside with syncing off), or `None` if all of it is
+    /// durable already.
+    pub(crate) fn begin_sync(&mut self) -> Option<Option<Arc<File>>> {
+        self.sync.begin().then(|| self.sync.handle())
+    }
+
+    /// Ends the sync begun, with its job's result for this file: moves the synced
+    /// length up to what the sync covers, or marks the file failed.
+    pub(crate) fn end_sync(&mut self, result: io::Result<()>) -> io::Result<()> {
+        self.sync.end(result)
+    }
+
+    /// Tells this file apart from any other opened at the same path, so that a sync
+    /// that ends after the block was dropped and created again leaves the new one be.
+    pub(crate) fn sync_id(&self) -> u64 {
+        self.sync.id()
     }
 
     /// How much of the file is known to be durable.
     pub(crate) fn synced(&self) -> u64 {
-        self.synced
+        self.sync.synced()
     }
 
     pub(crate) fn is_frozen(&self) -> bool {
@@ -274,7 +291,7 @@ impl OpenBlock {
 
     /// The file's length in bytes.
     pub(crate) fn len(&self) -> u64 {
-        self.len
+        self.sync.len()
     }
 
     pub(crate) fn get(&self, client_id: u32, seq: u32) -> Option<Entry> {
@@ -283,7 +300,7 @@ impl OpenBlock {
 
     /// The file's length after appending an allocation of `n` bytes.
     pub(crate) fn len_with(&self, n: usize) -> u64 {
-        self.len + ENTRY_HEADER_LEN + n as u64
+        self.len() + ENTRY_HEADER_LEN + n as u64
     }
 
     /// Appends an allocation whose checksum the caller has checked, without syncing.
@@ -304,23 +321,25 @@ impl OpenBlock {
         entry.extend_from_slice(&checksum.to_le_bytes());
         entry.extend_from_slice(bytes);
 
+        let len = self.len();
         let written = self
             .file
-            .seek(SeekFrom::Start(self.len))
+            .seek(SeekFrom::Start(len))
             .and_then(|_| self.file.write_all(&entry));
         if let Err(err) = written {
-            let _ = self.file.set_len(self.len);
+            // Never below what a sync in flight covers, which was noted before.
+            let _ = self.file.set_len(len);
             return Err(err);
         }
         self.index.insert(
             (client_id, seq),
             Entry {
-                offset: self.len + ENTRY_HEADER_LEN,
+                offset: len + ENTRY_HEADER_LEN,
                 length: bytes.len() as u32,
                 checksum,
             },
         );
-        self.len += entry.len() as u64;
+        self.sync.set_len(len + entry.len() as u64);
         Ok(())
     }
 

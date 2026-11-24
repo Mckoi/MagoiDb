@@ -74,6 +74,165 @@ fn a_failed_sync_sends_nothing_held_and_stops_the_service() {
     assert!(!network.stop(NodeId(1)));
 }
 
+/// Syncs through a job, as a service that has moved does: a ping appends, and the
+/// job of the sync after a ping of 0 fails.
+#[derive(Default)]
+struct JobSync {
+    appended: bool,
+    fail: bool,
+}
+
+impl Service for JobSync {
+    fn handle(&mut self, envelope: crate::service::Envelope, _now: Time, out: &mut Outbox) {
+        if let Message::Ping { token } = envelope.message {
+            // From 1000, a ping appends nothing.
+            self.appended |= token < 1000;
+            self.fail |= token == 0;
+            out.reply(&envelope, Message::Pong { token });
+        }
+    }
+
+    fn tick(&mut self, _now: Time, _out: &mut Outbox) {}
+
+    fn unsynced(&self) -> bool {
+        self.appended
+    }
+
+    fn begin_sync(&mut self) -> std::io::Result<Option<crate::service::SyncJob>> {
+        if !std::mem::take(&mut self.appended) {
+            return Ok(None);
+        }
+        let fail = std::mem::take(&mut self.fail);
+        Ok(Some(crate::service::SyncJob::call(move || {
+            let result = match fail {
+                true => Err(std::io::Error::other("the disk is gone")),
+                false => Ok(()),
+            };
+            crate::service::SyncDone::new(vec![(1, result)])
+        })))
+    }
+
+    fn sync(&mut self) -> std::io::Result<()> {
+        crate::service::sync_inline(self)
+    }
+}
+
+/// A sync through a job ends in the step that began it and releases the step's held
+/// messages. If its job fails, none leaves, and the service stops.
+#[test]
+fn a_sync_through_a_job_ends_in_its_step_and_a_failed_one_stops_the_service() {
+    let network = SimNetwork::new(SimConfig::default());
+    network.add_service(NodeId(1), JobSync::default(), Duration::from_millis(10));
+    let client = network.endpoint(NodeId(2));
+    let ping = |token| {
+        client.send(
+            NodeId(1),
+            encode_frame(token, client.id(), &Message::Ping { token }),
+        );
+        client
+            .recv(Duration::from_millis(100))
+            .map(|(_, frame)| decode_frame(&frame).unwrap().message)
+    };
+    assert_eq!(ping(1), Some(Message::Pong { token: 1 }));
+    // Each round trip is two 1 ms hops: the sync took no simulated time.
+    assert_eq!(network.now(), Time(2));
+    assert_eq!(ping(0), None);
+    assert_eq!(ping(2), None);
+    assert!(!network.stop(NodeId(1)));
+}
+
+/// A network like the default one, whose syncs each take `ms` of simulated time.
+fn timed_syncs(ms: u64) -> SimConfig {
+    SimConfig {
+        min_sync: Duration::from_millis(ms),
+        max_sync: Duration::from_millis(ms),
+        ..SimConfig::default()
+    }
+}
+
+/// Sends a ping of each token from `client` to node 1.
+fn send_pings(client: &SimEndpoint, tokens: &[u64]) {
+    for &token in tokens {
+        client.send(
+            NodeId(1),
+            encode_frame(token, client.id(), &Message::Ping { token }),
+        );
+    }
+}
+
+/// The token of the next pong `client` gets within `ms`, and when it arrived.
+fn next_pong(network: &SimNetwork, client: &SimEndpoint, ms: u64) -> Option<(u64, Time)> {
+    let (_, frame) = client.recv(Duration::from_millis(ms))?;
+    match decode_frame(&frame).unwrap().message {
+        Message::Pong { token } => Some((token, network.now())),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// With syncs that take time, a sync's held messages leave when it ends, and a frame
+/// handled meanwhile waits for the next sync, which begins as the first ends. With
+/// nothing appended since the sync in flight began, one waits only for that sync.
+#[test]
+fn a_sync_that_takes_time_holds_its_messages_until_it_ends() {
+    let network = SimNetwork::new(timed_syncs(10));
+    network.add_service(NodeId(1), JobSync::default(), Duration::from_millis(10));
+    let client = network.endpoint(NodeId(2));
+    // Both arrive at 1 ms. The first one's sync runs from 1 to 11 ms; the second is
+    // handled during it and its sync runs from 11 to 21 ms. Each pong takes 1 ms.
+    send_pings(&client, &[1, 2]);
+    assert_eq!(next_pong(&network, &client, 100), Some((1, Time(12))));
+    assert_eq!(next_pong(&network, &client, 100), Some((2, Time(22))));
+    // Its sync runs from 23 to 33 ms. Sent at 25 ms, 1004 appends nothing, and is
+    // handled with nothing appended since that sync began, so leaves as it ends.
+    send_pings(&client, &[3]);
+    assert_eq!(next_pong(&network, &client, 3), None);
+    send_pings(&client, &[1004]);
+    assert_eq!(next_pong(&network, &client, 100), Some((3, Time(34))));
+    assert_eq!(next_pong(&network, &client, 100), Some((1004, Time(34))));
+}
+
+/// A failed sync that took time drops the held messages it covers, and those of the
+/// frames handled during it too, and stops the service.
+#[test]
+fn a_failed_sync_that_takes_time_drops_what_was_handled_during_it() {
+    let network = SimNetwork::new(timed_syncs(10));
+    network.add_service(NodeId(1), JobSync::default(), Duration::from_millis(10));
+    let client = network.endpoint(NodeId(2));
+    send_pings(&client, &[1]);
+    assert_eq!(next_pong(&network, &client, 100), Some((1, Time(12))));
+    // The sync after 0 fails, from 13 to 23 ms. Sent at 15 ms, 1005 appends nothing and
+    // waits for that sync alone, as 1004 does above; 5 waits for the next.
+    send_pings(&client, &[0]);
+    assert_eq!(next_pong(&network, &client, 3), None);
+    send_pings(&client, &[1005, 5]);
+    assert_eq!(next_pong(&network, &client, 100), None);
+    assert!(!network.stop(NodeId(1)));
+}
+
+/// Syncs whose lengths are drawn from the seed still give the same run for the same
+/// seed, on a faulty network.
+#[test]
+fn the_same_seed_gives_the_same_run_with_syncs_that_take_time() {
+    let trace = |seed| {
+        let network = SimNetwork::new(SimConfig {
+            min_sync: Duration::ZERO,
+            max_sync: Duration::from_millis(8),
+            ..SimConfig::faulty(seed)
+        });
+        network.add_service(NodeId(1), JobSync::default(), Duration::from_millis(10));
+        let client = network.endpoint(NodeId(2));
+        send_pings(&client, &(1..=40).collect::<Vec<_>>());
+        let mut pongs = Vec::new();
+        while let Some(pong) = next_pong(&network, &client, 50) {
+            pongs.push(pong);
+        }
+        (pongs, network.stats())
+    };
+    let (pongs, stats) = trace(11);
+    assert!(pongs.len() > 30, "{pongs:?}");
+    assert_eq!(trace(11), (pongs, stats));
+}
+
 #[test]
 fn a_reliable_network_answers_every_ping_once() {
     let network = SimNetwork::new(SimConfig::default());

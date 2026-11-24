@@ -9,7 +9,7 @@ use crate::block_store::cluster::*;
 use crate::btree::{BTree, BTreeConfig, RecordKey};
 use crate::host::LocalHost;
 use crate::lookup::{LookupConfig, LookupService};
-use crate::service::{RunSettings, RunStats};
+use crate::service::{RunCounters, RunSettings, RunStats};
 use crate::test_support::{Rng, TempDir};
 use crate::transport::{LocalEndpoint, LocalNetwork};
 
@@ -28,11 +28,12 @@ const SERVER_IDS: [NodeId; 3] = [NodeId(1), NodeId(2), NodeId(3)];
 
 impl ThreadCluster {
     fn new(name: &str) -> Self {
-        Self::with(name, false)
+        Self::with(name, false, true)
     }
 
-    /// A cluster whose block servers sync their writes if `sync`.
-    fn with(name: &str, sync: bool) -> Self {
+    /// A cluster whose block servers sync their writes if `sync`, on a sync thread if
+    /// `sync_thread`.
+    fn with(name: &str, sync: bool, sync_thread: bool) -> Self {
         let dir = TempDir::new(name);
         let network = LocalNetwork::new();
         let tick = Duration::from_millis(5);
@@ -69,6 +70,7 @@ impl ThreadCluster {
                 .unwrap();
                 let settings = RunSettings {
                     stats: Some(stats.clone()),
+                    sync_thread,
                     ..RunSettings::new(tick)
                 };
                 network.spawn_with(id, server, settings)
@@ -164,12 +166,10 @@ fn clients_on_threads_write_at_once_and_read_everything_back() {
     assert!(clients_per_block.values().any(|c| c.len() > 1));
 }
 
-/// Many writers against block servers that sync: the writes that arrive while a
-/// server syncs join its next batch, so one sync answers several of them, and every
-/// write reads back.
-#[test]
-fn many_writers_share_the_sync_points_of_servers_that_sync() {
-    let cluster = ThreadCluster::with("threads_synced", true);
+/// Many writers against block servers that sync, each write read back. Returns each
+/// server's counters.
+fn many_writers(name: &str, sync_thread: bool) -> Vec<RunCounters> {
+    let cluster = ThreadCluster::with(name, true, sync_thread);
     let writers: Vec<JoinHandle<Written>> = (0..8u64)
         .map(|t| {
             let mut store = cluster.client(100 + t, 0);
@@ -195,8 +195,27 @@ fn many_writers_share_the_sync_points_of_servers_that_sync() {
     }
     let counters: Vec<_> = cluster.stats.iter().map(RunStats::snapshot).collect();
     for c in &counters {
-        assert!(c.largest_batch > 1, "{c:?}");
         assert!(c.released >= c.handle_all().count() / 2, "{c:?}");
+    }
+    counters
+}
+
+/// With syncs on the service's thread, the writes that arrive while a server syncs
+/// wait in its channel and join its next batch, so one sync answers several of them.
+#[test]
+fn many_writers_share_the_sync_points_of_servers_that_sync() {
+    for c in many_writers("threads_synced", false) {
+        assert!(c.largest_batch > 1, "{c:?}");
+    }
+}
+
+/// With a sync thread, the writes that arrive while a server syncs are handled as
+/// they come, and the next sync covers them all, so one sync answers several of them.
+#[test]
+fn many_writers_share_the_syncs_of_servers_with_a_sync_thread() {
+    for c in many_writers("threads_sync_thread", true) {
+        assert!(c.largest_release > 1, "{c:?}");
+        assert!(c.frames_during_sync > 0, "{c:?}");
     }
 }
 

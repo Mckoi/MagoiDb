@@ -29,20 +29,38 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 3. Waiting for the user's decision
 
-Nothing at present. The last item, a failed apply inside a record handle's `write` or `append`
-(raised by the append plan's review), was decided on 24 November 2026: every failed edit of a
-transaction, through `Tx` or a record handle, fails its `commit` (`.claude/rules/magoi.md`).
+Nothing at present. The last item, the sync-thread plan's step 5 (the lookup service and the
+partition server syncing through jobs like the block server), which its missed step 4 gate left
+to the user, was decided on 24 November 2026: it is kept (`docs/sync-thread-plan.md`). The one
+before it, a failed apply inside a record handle's `write` or `append` (raised by the append
+plan's review), was decided the same day: every failed edit of a transaction, through `Tx` or a
+record handle, fails its `commit` (`.claude/rules/magoi.md`).
 
 ## 4. Known issues, not scheduled
 
 ### Performance
 
 - Reads beside writers with many readers stay far below their rate before the read pool (a server
-  hands out at most `read_workers` reads in a sync cycle; the sync thread, or workers holding more
-  than one job, would lift it). With 4 readers beside writers reads are 70 to 80% of the old rate
-  (about 750 a second against 1,040); with many readers about 1,500 against 4,600 to 5,600, though
-  writes went from 35 to 99 a second to about 320.
-- The sync point's `fsync` is slower with read workers (3.4 to 6.3 ms at p50), not isolated.
+  hands out at most `read_workers` reads in a sync cycle). With 4 readers beside writers reads are
+  820 to 960 a second (24 November 2026; `--read-workers 0`: 1,110 to 1,200); with many readers
+  about 1,500 against 4,500 to 5,500, though writes went from 35 to 100 a second to about 320. The
+  sync thread (`--sync-thread` in the load tool, `LocalConfig::sync_thread` for an application;
+  off by default) lifts reads to 3,800 to 7,700 a second, but writes then fall to 160 to 310,
+  since the `fsync` slows with the extra reads on the disk (`docs/sync-thread-plan.md`, step 4). Not yet tried: the block cache, or syncing less often
+  while reads are heavy.
+- The sync point's `fsync` is slower with read workers, and slower again with the sync thread.
+  With 4 readers beside 4 writers its p50 was 4.7 to 5.2 ms with no read workers and 5.8 to 6.8 ms
+  with 4 (24 November 2026); with the thread and 4 to 32 readers, 6.8 to 12.6 ms, against 5.8 to
+  7.3 ms without it in the same runs. Reads on the same disk are the likely cause, not isolated.
+  Appends beside an `fsync` do not slow it (the sync probe, `load sync-probe`). Before the
+  sync-thread plan the figure with no workers read low (2.9 to 3.2 ms), since the report then
+  counted a batch with nothing to sync as a sync of 0, which overstated the gap to the 3.4 to 6.3
+  ms with workers (`docs/sync-thread-plan.md`, step 4).
+- The default path (the sync thread off) may be 3 to 5% slower beside writers than the code
+  before the sync-thread plan with `--read-workers 0`, in reads and writes alike, and about 0.5%
+  on reads alone: eleven interleaved pairs on 24 November 2026 lean that way without showing it,
+  and the code shows no cause (`docs/sync-thread-plan.md`, step 4). Settling it on the second
+  machine's disk would take some thirty pairs with clean probes.
 - Commits measured inside `all` run slower than on their own (1 client: 42 to 69 a second against
   110 to 121), straight after the seal scenario. Not explained.
 - `max_batch` (256 frames) binds before `max_batch_bytes` (8 MiB): a 4 MiB window of 4 KiB leaves
@@ -165,8 +183,8 @@ Throughput decisions are taken from the second machine's numbers, not the develo
 user said it is closer to the hardware the system will run on.
 
 - **Access:** `ssh 192.168.0.12` works without a prompt. Rust is installed with rustup
-  (`. ~/.cargo/env` before `cargo`). The project copy is `~/db_work/db` (copy `src`, `Cargo.toml`
-  and `Cargo.lock` over with tar before building there), temporary clusters go in
+  (`. ~/.cargo/env` before `cargo`). The project copy is `~/db_work/db` (copy `src`, `sqlparse`,
+  `Cargo.toml` and `Cargo.lock` over with tar before building there), temporary clusters go in
   `~/db_work/tmp`, results in `~/db_work/results`. There is no sudo. `~/db_work/db/src/main.rs`
   there is stale (from before the source reorganisation), so `cargo build --release` fails; build
   with `cargo build --release --bin load`.
@@ -182,7 +200,17 @@ user said it is closer to the hardware the system will run on.
   before every table with it) and `tables-fair.txt` (the rerun after the review, with a warm-up
   and a run without the cache after the one with it); and `~/db_work/sql-layer-tables.sh`, the
   four table scenarios with their defaults, whose results are `results/sql-layer-*.txt` (23
-  November 2026, after the record of index names; `docs/sql-layer-plan.md` has the comparison).
+  November 2026, after the record of index names; `docs/sql-layer-plan.md` has the comparison);
+  and `~/db_work/sync-step1.sh`, `sync-step4.sh` and `sync-step5.sh`, the sync-thread plan's
+  measurements (the sync probe and the case to beat; the sync thread on and off on every data set
+  and `all`, with the descriptors of a `write-data` run; `commits` and `all` with every service
+  moved), whose results are `results/sync-step1.txt`, `results/sync-step4*.txt` and
+  `results/sync-step5*.txt` (24 November 2026). They run `target/release/load`; `sync-step4.sh`
+  predates the change of default and passes `--no-sync-thread`, which the tool now refuses (use
+  `--sync-thread` for on). `~/db_work/sync-ab.sh` runs the default path against the binary from
+  before that plan, built from HEAD (48d8abe) in `~/db_work/db-head`, interleaved in three rounds,
+  and `sync-ab2.sh` eight more pairs of its `--read-workers 0` case; their results are
+  `results/sync-ab*.txt` (24 November 2026).
 - **Its disk varies a lot**: probe before and after each run with
   `dd if=/dev/zero of=~/db_work/tmp/dd.probe bs=4k count=500 oflag=dsync`, repeat runs, and check a
   suspected regression on the PC too.

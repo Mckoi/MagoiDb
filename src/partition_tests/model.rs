@@ -452,12 +452,15 @@ fn hosted_client(
 fn the_model_with_faults() {
     let mut totals = [0u64; 7];
     for seed in 0..3u64 {
-        let mut c = cluster_setup(
-            &format!("partition_model_{seed}"),
-            SimConfig::crashing(seed, crate::test_support::CRASH_ONE_IN),
-            3,
-            |c| c.servers.push(NodeId(4)),
-        );
+        let mut sim = SimConfig::crashing(seed, crate::test_support::CRASH_ONE_IN);
+        if seed % 2 == 1 {
+            // Odd seeds: syncs that take about a frame's latency, so that frames are
+            // handled while a sync is in flight.
+            sim.max_sync = Duration::from_millis(8);
+        }
+        let mut c = cluster_setup(&format!("partition_model_{seed}"), sim, 3, |c| {
+            c.servers.push(NodeId(4))
+        });
         c.start_server(3);
         c.network.run_for(Duration::from_secs(1));
         create(&mut c, "db", named::KIND);

@@ -679,11 +679,20 @@ pub(crate) mod switches {
         *cell.get_or_init(|| std::env::var_os(name).is_some())
     }
 
-    /// `DB_BREAK_HOLD_RULE`: the simulator sends held messages before the sync point,
-    /// and so before it may crash the service.
+    /// `DB_BREAK_HOLD_RULE`: held messages leave as their handler returns, before any
+    /// sync (`service::HeldQueue`): in the simulator, before it may crash the service.
     pub(crate) fn release_held_early() -> bool {
         static CELL: OnceLock<bool> = OnceLock::new();
         on("DB_BREAK_HOLD_RULE", &CELL)
+    }
+
+    /// `DB_BREAK_SYNC_COVER`: a held message produced while a sync is in flight waits
+    /// only for that sync (`service::HeldQueue`), so it leaves with it although it
+    /// follows an append that sync does not cover. With no sync in flight the rule
+    /// holds, so the break changes nothing else in a run.
+    pub(crate) fn break_sync_cover() -> bool {
+        static CELL: OnceLock<bool> = OnceLock::new();
+        on("DB_BREAK_SYNC_COVER", &CELL)
     }
 
     /// `DB_SKIP_SYNC_AT_OPEN`: opening an append-only file takes it as synced without

@@ -101,6 +101,18 @@ pub(crate) fn print_services(
             fmt_d(c.syncs.quantile(0.99)),
             fmt_d(c.syncs.max())
         );
+        if c.syncing > Duration::ZERO || c.frames_during_sync > 0 {
+            println!(
+                "    {:<18} {:>7.1}%  {} frames during them, largest release {}; byte bound: \
+                 {} waits, max {}",
+                "syncs in flight",
+                100.0 * c.syncing.as_secs_f64() / seconds,
+                c.frames_during_sync,
+                c.largest_release,
+                c.bound_waits.count(),
+                fmt_d(c.bound_waits.max())
+            );
+        }
         if c.released > 0 {
             println!(
                 "    {:<18} {:>8}  mean {:>9}  p50 {:>9}  p99 {:>9}  max {:>9}",

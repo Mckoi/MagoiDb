@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::host::WorkerHost;
-use crate::service::{Envelope, Outbox, Service};
+use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
 use crate::wire::runs::MAX_LIST_IDS;
 use crate::wire::{
     AllocId, BlockState, MAX_PAYLOAD, Message, NodeId, RejectReason, Time, allocation_checksum,
@@ -219,8 +219,10 @@ pub struct BlockServer<H: WorkerHost> {
     blocks: BTreeMap<u64, Block>,
     /// The sealed blocks whose files may be open.
     open_sealed: OpenSealed,
-    /// Open blocks appended to since the last sync point.
+    /// Open blocks appended to since the last sync began.
     appended: BTreeSet<u64>,
+    /// The open blocks the sync in flight covers, each with its file's `sync_id`.
+    syncing: Vec<(u64, u64)>,
     /// Sealed files this server is building.
     builds: BTreeMap<u64, BuildJob>,
     /// Sealed files this server is copying from another.
@@ -369,6 +371,7 @@ impl<H: WorkerHost> BlockServer<H> {
             blocks,
             open_sealed: OpenSealed::default(),
             appended: BTreeSet::new(),
+            syncing: Vec::new(),
             builds: BTreeMap::new(),
             fetches: BTreeMap::new(),
             scrub: Scrub {
@@ -704,20 +707,69 @@ impl<H: WorkerHost> Drop for BlockServer<H> {
     }
 }
 
-impl<H: WorkerHost> Service for BlockServer<H> {
-    /// Syncs every open block appended to since the last sync point. Fails if a sync
-    /// in a handler failed since the last one.
-    fn sync(&mut self) -> io::Result<()> {
-        if let Some(kind) = self.sync_failed {
-            return Err(io::Error::new(kind, "a sync in a handler failed"));
+impl<H: WorkerHost> BlockServer<H> {
+    /// The error of a sync in a handler that failed, if one did.
+    fn handler_sync_failed(&self) -> io::Result<()> {
+        match self.sync_failed {
+            Some(kind) => Err(io::Error::new(kind, "a sync in a handler failed")),
+            None => Ok(()),
         }
-        let sync = self.config.sync_writes;
+    }
+}
+
+impl<H: WorkerHost> Service for BlockServer<H> {
+    /// Whether any open block was appended to since the last sync began.
+    fn unsynced(&self) -> bool {
+        !self.appended.is_empty()
+    }
+
+    /// Begins a sync of every open block appended to since the last sync began: notes
+    /// each one's length, and names its second handle in the job (none with syncing
+    /// off). A block that a freeze has since synced whole is passed over. Fails if a
+    /// sync in a handler failed.
+    fn begin_sync(&mut self) -> io::Result<Option<SyncJob>> {
+        self.handler_sync_failed()?;
+        let mut files = Vec::new();
         for block_id in std::mem::take(&mut self.appended) {
-            if let Some(Block::Open(block)) = self.blocks.get_mut(&block_id) {
-                block.sync_whole(sync)?;
+            let Some(Block::Open(block)) = self.blocks.get_mut(&block_id) else {
+                continue;
+            };
+            if let Some(handle) = block.begin_sync() {
+                self.syncing.push((block_id, block.sync_id()));
+                files.extend(handle.map(|handle| (block_id, handle)));
             }
         }
-        Ok(())
+        if self.syncing.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SyncJob::files(files)))
+    }
+
+    /// Ends the sync in flight: moves each block's synced length up to the length
+    /// noted when it began, and marks a block whose sync failed. A block the server no
+    /// longer holds (dropped, sealed or set aside, perhaps created again since) is
+    /// passed over, its result with it. Fails if any held block's sync failed, or a
+    /// sync in a handler did.
+    fn end_sync(&mut self, done: SyncDone) -> io::Result<()> {
+        let mut results: BTreeMap<u64, io::Result<()>> = done.into_results().into_iter().collect();
+        let mut failed = Ok(());
+        for (block_id, sync_id) in std::mem::take(&mut self.syncing) {
+            // With syncing off the job names no file, and nothing can fail.
+            let result = results.remove(&block_id).unwrap_or(Ok(()));
+            if let Some(Block::Open(block)) = self.blocks.get_mut(&block_id)
+                && block.sync_id() == sync_id
+                && let Err(err) = block.end_sync(result)
+                && failed.is_ok()
+            {
+                failed = Err(err);
+            }
+        }
+        self.handler_sync_failed()?;
+        failed
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        crate::service::sync_inline(self)
     }
 
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {

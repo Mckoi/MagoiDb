@@ -19,11 +19,14 @@
 //!   index-build      an index built alone and beside a writer (not in `all`)
 //!   write-data DIR   writes a data set into DIR, keeps it and exits
 //!   read-data DIR    starts the cluster from DIR and reads the data set back
+//!   sync-probe DIR   appends to a file in DIR while another thread syncs it, through
+//!                    each kind of handle (not in `all`)
 //!
 //! options:
 //!   --clients N[,N...]  client counts to run (writes, reads, tables-writers; first one
 //!                       for seals)
-//!   --size BYTES        allocation size (default 4096; 65536 for seals)
+//!   --size BYTES        allocation size (default 4096; 65536 for seals; for
+//!                       sync-probe, the bytes of each entry appended)
 //!   --batch N           allocations each client writes together (writes, seals)
 //!   --seconds S         how long each measurement runs
 //!   --mib M             most MiB a data set holds (and a flushed tree, default 16)
@@ -33,11 +36,14 @@
 //!                       catch-up-reads, default 1000000)
 //!   --ops N             calls each tables run times (default 400; a quarter as whole
 //!                       transactions); entries catch-up-reads commits (default 10000)
+//!   --rate N            appends a second (sync-probe, default 1000)
 //!   --dir DIR           where temporary clusters go (default: the system temp dir)
 //!   --scrub-rate BYTES  bytes a second each block server scrubs (default 16 MiB)
 //!   --read-workers N    read workers on each block server (default 4; 0 reads on its
 //!                       own thread)
 //!   --no-sync           turns syncing off in every service
+//!   --sync-thread       runs each service's syncs on a sync thread of its own
+//!                       (off by default, as in the library)
 //! ```
 
 mod build;
@@ -45,6 +51,7 @@ mod catch_up;
 mod clients;
 mod cluster;
 mod options;
+mod probe;
 mod report;
 mod scenarios;
 mod tables;
@@ -69,7 +76,7 @@ fn main() {
 }
 
 fn usage() -> &'static str {
-    "usage: load [all|writes|reads|seals|commits|flushes|tables|tables-writers|catch-up-reads|index-build|write-data DIR|read-data DIR] \
+    "usage: load [all|writes|reads|seals|commits|flushes|tables|tables-writers|catch-up-reads|index-build|write-data DIR|read-data DIR|sync-probe DIR] \
      [--clients N[,N...]] [--size BYTES] [--batch N] [--seconds S] [--mib M] [--dir DIR] \
-     [--scrub-rate BYTES] [--read-workers N] [--rows N[,N...]] [--ops N] [--no-sync]"
+     [--scrub-rate BYTES] [--read-workers N] [--rows N[,N...]] [--ops N] [--rate N] [--no-sync] [--sync-thread]"
 }

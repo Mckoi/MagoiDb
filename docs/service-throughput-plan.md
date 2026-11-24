@@ -16,6 +16,8 @@ Step 2's two checks found the random crash model too weak, and targeted crash te
 now make them fail. Step 5's gate was decided on 19 November 2026 (answers 12 and
 13): build the read pool first, without the cache. Step 5 is built (answers 14 to 16)
 and reviewed, and the tidy-up, step 6, is done: every step of this plan is built.
+`docs/sync-thread-plan.md` (built 24 November 2026) took up section 5 and changed the
+runner of section 4; the notes at both sections say how.
 
 Five things are easy to miss:
 
@@ -337,6 +339,15 @@ The promises the other plans make still hold, batched:
 - **`LocalNetwork`.** Many writers against one server with syncing on, to exercise
   batches larger than one with real `fsync` calls.
 
+**Since `docs/sync-thread-plan.md`** (24 November 2026): the hold rule is worded "every
+held message waits for the sync that covers it" (that plan's section 7): a message
+produced after an append waits for the next sync to begin and end, any other for the
+last one begun, which with the sync thread off is the batch's own sync point, as here.
+A sync is begun with `begin_sync` and ended with `end_sync` around a job of `fsync`
+calls; with the thread off the runner runs the three in a row at the end of each
+batch, which is this section's loop. With it on, `max_batch_bytes` also bounds the
+frames handled while one sync is in flight, and `max_batch` bounds only a batch.
+
 ## 5. Why not a sync thread
 
 A different design gives the sync to a thread and lets the service carry on handling
@@ -346,6 +357,14 @@ runner's loop gets most of the gain more simply. While an `fsync` runs, new fram
 in the channel, and they all join the next batch, so batches grow on their own as load
 rises. Revisit this only if step 1 shows the service idle during its syncs while frames
 queue up.
+
+**Taken up by `docs/sync-thread-plan.md`** (24 November 2026), once step 5's numbers
+showed the service's thread waiting in `fsync` while frames queued. It is built, as a
+thread the runner owns that does nothing but `sync_data` through a second handle on
+each append-only file, but off by default (`RunSettings::sync_thread`): it made reads
+beside writers four to five times as fast and the writes beside them slower, since
+the `fsync` itself slowed with the extra reads on the one disk. Its step 4 notes have
+the numbers.
 
 ## 6. Seal work on a disk worker
 

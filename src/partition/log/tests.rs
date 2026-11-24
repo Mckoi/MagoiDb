@@ -37,11 +37,11 @@ fn opening_a_log_syncs_it() {
     let dir = TempDir::new("log_sync_at_open");
     let path = dir.path().join("log");
     let mut log = Log::create(&path, meta(), false).unwrap();
-    assert_eq!(synced::get(&path), Some(log.len));
+    assert_eq!(synced::get(&path), Some(log.lengths.len()));
     log.append(&[entry(1, 1), entry(2, 1)]).unwrap();
     assert!(log.vote(2).unwrap());
     assert!(log.has_unsynced());
-    let len = log.len;
+    let len = log.lengths.len();
     assert!(synced::get(&path).unwrap() < len);
     drop(log);
     let log = Log::open(&path, false).unwrap();
@@ -53,8 +53,8 @@ fn opening_a_log_syncs_it() {
 /// length after each record with what the log held then.
 fn write_sample(path: &Path) -> Vec<(u64, u64, Vec<LogEntry>)> {
     let mut log = Log::create(path, meta(), false).unwrap();
-    let mut states = vec![(log.len, 0, Vec::new())];
-    let mut note = |log: &Log| states.push((log.len, log.promise, log.entries.clone()));
+    let mut states = vec![(log.lengths.len(), 0, Vec::new())];
+    let mut note = |log: &Log| states.push((log.lengths.len(), log.promise, log.entries.clone()));
     log.set_promise(1).unwrap();
     note(&log);
     for i in 1..=4 {
@@ -66,9 +66,9 @@ fn write_sample(path: &Path) -> Vec<(u64, u64, Vec<LogEntry>)> {
     // A conflict at 3: a truncation and two entries in one write, which replay as
     // three records.
     log.replace_from(2, &[entry(3, 2), entry(4, 2)]).unwrap();
-    states.push((log.len, log.promise, log.entries.clone()));
+    states.push((log.lengths.len(), log.promise, log.entries.clone()));
     log.append(&[entry(5, 2), entry(6, 2)]).unwrap();
-    states.push((log.len, log.promise, log.entries.clone()));
+    states.push((log.lengths.len(), log.promise, log.entries.clone()));
     states
 }
 
@@ -123,7 +123,7 @@ fn a_file_cut_anywhere_recovers_to_its_last_whole_record() {
                     .rev()
                     .find(|(end, _, _)| *end <= cut as u64)
                     .unwrap();
-                assert_eq!(log.len, *len, "cut at {cut}");
+                assert_eq!(log.lengths.len(), *len, "cut at {cut}");
                 assert_eq!(log.promise(), *promise, "cut at {cut}");
                 assert_eq!(log.entries(), &entries[..], "cut at {cut}");
                 // Appending after a cut makes a log that replays cleanly.
@@ -179,4 +179,44 @@ fn a_record_that_does_not_fit_ends_replay() {
     let log = Log::open(&path, false).unwrap();
     assert_eq!(log.len(), 1);
     assert_eq!(log.promise(), 0);
+}
+
+/// A sync of the log begun and ended apart, as the runner's sync thread runs it:
+/// records written meanwhile are not covered by its end. A failed end fails, and
+/// every later sync of the log fails too. With syncing on, the job syncs the file
+/// through the second handle.
+#[test]
+fn a_sync_of_the_log_covers_what_was_written_before_it_began() {
+    use crate::test_support::{failing_syncs, synced};
+    for sync in [false, true] {
+        let dir = TempDir::new("log_begin_end");
+        let path = dir.path().join("log");
+        let mut log = Log::create(&path, meta(), sync).unwrap();
+        log.append(&[entry(1, 1)]).unwrap();
+        let noted = log.lengths.len();
+        let handle = log.begin_sync().expect("a sync begins");
+        assert_eq!(handle.is_some(), sync);
+        assert!(!log.has_unsynced());
+        assert!(log.vote(2).unwrap());
+        assert!(log.has_unsynced());
+        let result = handle.map_or(Ok(()), |h| h.sync_data());
+        log.end_sync(result).unwrap();
+        assert_eq!(synced::get(&path), Some(noted));
+        assert!(log.begin_sync().is_some());
+        log.end_sync(Ok(())).unwrap();
+        assert_eq!(synced::get(&path), Some(log.lengths.len()));
+        assert!(log.begin_sync().is_none(), "nothing is left to sync");
+
+        log.append(&[entry(2, 2)]).unwrap();
+        assert!(log.begin_sync().is_some());
+        failing_syncs::fail(&path);
+        assert!(log.end_sync(Ok(())).is_err());
+        failing_syncs::heal(&path);
+        log.append(&[entry(3, 2)]).unwrap();
+        assert!(log.begin_sync().is_some());
+        assert!(
+            log.end_sync(Ok(())).is_err(),
+            "a log whose sync failed is never trusted"
+        );
+    }
 }

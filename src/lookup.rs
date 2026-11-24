@@ -18,7 +18,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::service::{Envelope, Outbox, Service};
+use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
 use crate::wire::{BlockState, Message, NodeId, Time};
 
 mod journal;
@@ -533,12 +533,33 @@ impl LookupService {
 }
 
 impl Service for LookupService {
-    /// Syncs the journal, if records were appended since the last sync point.
+    /// Whether records were appended to the journal since the last sync began.
+    fn unsynced(&self) -> bool {
+        self.journal.has_unsynced()
+    }
+
+    /// Begins a sync of the journal, if records were appended since the last began.
+    fn begin_sync(&mut self) -> io::Result<Option<SyncJob>> {
+        let Some(handle) = self.journal.begin_sync() else {
+            return Ok(None);
+        };
+        Ok(Some(SyncJob::files(
+            handle.map(|h| (0, h)).into_iter().collect(),
+        )))
+    }
+
+    /// Ends the sync of the journal. A failure stops the service.
+    fn end_sync(&mut self, done: SyncDone) -> io::Result<()> {
+        let result = done
+            .into_results()
+            .into_iter()
+            .next()
+            .map_or(Ok(()), |(_, result)| result);
+        self.journal.end_sync(result)
+    }
+
     fn sync(&mut self) -> io::Result<()> {
-        if self.journal.has_unsynced() {
-            self.journal.sync_whole()?;
-        }
-        Ok(())
+        crate::service::sync_inline(self)
     }
 
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {

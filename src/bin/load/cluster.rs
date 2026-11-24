@@ -53,6 +53,8 @@ pub(crate) struct Cluster {
     temporary: bool,
     services: Vec<Running>,
     next_node: AtomicU64,
+    /// Whether each service's syncs run on a sync thread (`--sync-thread`).
+    sync_thread: bool,
 }
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
@@ -82,6 +84,7 @@ impl Cluster {
             temporary,
             services: Vec::new(),
             next_node: AtomicU64::new(FIRST_CLIENT),
+            sync_thread: options.sync_thread,
         };
         let io = |what: &str, e: io::Error| format!("opening {what}: {e}");
         let lookup = LookupService::open(
@@ -156,6 +159,7 @@ impl Cluster {
         let stats = RunStats::new();
         let settings = RunSettings {
             stats: Some(stats.clone()),
+            sync_thread: self.sync_thread,
             ..RunSettings::new(TICK)
         };
         let thread = self.network.spawn_with(id, s, settings);

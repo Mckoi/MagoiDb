@@ -1,10 +1,12 @@
 //! Tests of the network of threads, and of the runner on it.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::thread::ThreadId;
 
 use super::*;
 use crate::service::tests::Echo;
-use crate::service::{Envelope, Outbox, RunCounters, RunStats};
+use crate::service::{Envelope, Outbox, RunCounters, RunStats, SyncDone, SyncJob};
 use crate::wire::{Message, Time, decode_frame, encode_frame};
 
 fn ping(client: &LocalEndpoint, server: NodeId, token: u64) {
@@ -289,4 +291,434 @@ fn frames_to_a_missing_node_are_lost() {
     network.close(NodeId(1));
     assert_eq!(a.recv(Duration::from_millis(1)), None);
     assert!(a.is_closed());
+}
+
+#[test]
+fn a_waker_ends_a_wait_and_is_passed_over_by_a_recv_that_does_not_wait() {
+    let network = LocalNetwork::new();
+    let a = network.endpoint(NodeId(1));
+    let waker = a.waker();
+    waker.wake();
+    let started = std::time::Instant::now();
+    assert_eq!(a.recv(Duration::from_secs(10)), None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!a.is_closed());
+    // A marker ahead of a frame is passed over when nothing waits.
+    waker.wake();
+    a.send(NodeId(1), vec![7]);
+    assert_eq!(a.recv(Duration::ZERO), Some((NodeId(1), vec![7])));
+    assert_eq!(a.recv(Duration::ZERO), None);
+    // The waker holds no sender: closing still closes.
+    network.close(NodeId(1));
+    waker.wake();
+    assert_eq!(a.recv(Duration::from_millis(1)), None);
+    assert!(a.is_closed());
+}
+
+/// Syncs through jobs, as a service that has moved does. A ping below 1000 appends,
+/// and is answered once a sync covers it; one from 1000 to 1999 appends nothing and
+/// is answered held; one from 2000 is a read, answered at once. Each job reports when
+/// it starts, and then waits for the test to say how it ends: `None` panics. With
+/// `tick_to`, each tick sends a held pong from 3001 up.
+struct Synced {
+    appended: u64,
+    /// The appends the last sync begun covers.
+    covered: u64,
+    /// The appends the syncs ended so far made durable.
+    durable: Arc<AtomicU64>,
+    began: mpsc::Sender<(u64, ThreadId)>,
+    gate: Arc<Mutex<mpsc::Receiver<Option<io::Result<()>>>>>,
+    thread: Arc<Mutex<Option<ThreadId>>>,
+    tick_to: Option<NodeId>,
+    ticks: u64,
+}
+
+impl Service for Synced {
+    fn handle(&mut self, envelope: Envelope, _now: Time, out: &mut Outbox) {
+        *self.thread.lock().unwrap() = Some(std::thread::current().id());
+        let Message::Ping { token } = envelope.message else {
+            return;
+        };
+        match token {
+            0..1000 => {
+                self.appended += 1;
+                out.reply(&envelope, Message::Pong { token });
+            }
+            1000..2000 => out.reply(&envelope, Message::Pong { token }),
+            _ => out.reply_now(&envelope, Message::Pong { token }),
+        }
+    }
+
+    fn tick(&mut self, _now: Time, out: &mut Outbox) {
+        if let Some(to) = self.tick_to {
+            self.ticks += 1;
+            let token = 3000 + self.ticks;
+            out.send(to, token, Message::Pong { token });
+        }
+    }
+
+    fn unsynced(&self) -> bool {
+        self.appended > self.covered
+    }
+
+    fn begin_sync(&mut self) -> io::Result<Option<SyncJob>> {
+        if !self.unsynced() {
+            return Ok(None);
+        }
+        self.covered = self.appended;
+        let (covered, began, gate) = (self.covered, self.began.clone(), self.gate.clone());
+        Ok(Some(SyncJob::call(move || {
+            let _ = began.send((covered, std::thread::current().id()));
+            let end = gate
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or(Some(Ok(())));
+            let Some(result) = end else {
+                panic!("the job panics, as the test asked");
+            };
+            SyncDone::new(vec![(covered, result)])
+        })))
+    }
+
+    fn end_sync(&mut self, done: SyncDone) -> io::Result<()> {
+        for (covered, result) in done.into_results() {
+            result?;
+            self.durable.store(covered, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        crate::service::sync_inline(self)
+    }
+}
+
+/// `Synced` running on a thread, and the test's side of it.
+struct SyncedRun {
+    network: LocalNetwork,
+    server: NodeId,
+    client: LocalEndpoint,
+    began: mpsc::Receiver<(u64, ThreadId)>,
+    gate: mpsc::Sender<Option<io::Result<()>>>,
+    durable: Arc<AtomicU64>,
+    thread: Arc<Mutex<Option<ThreadId>>>,
+    stats: RunStats,
+    handle: JoinHandle<(Synced, io::Result<()>)>,
+}
+
+impl SyncedRun {
+    /// With a sync thread, and a tick interval long enough that no tick runs after the
+    /// first.
+    fn start(settings: impl FnOnce(RunSettings) -> RunSettings) -> Self {
+        Self::start_with(settings, false)
+    }
+
+    /// `start`, with the service's ticks sending held pongs to the client if `ticks`.
+    fn start_with(settings: impl FnOnce(RunSettings) -> RunSettings, ticks: bool) -> Self {
+        let network = LocalNetwork::new();
+        let server = NodeId(1);
+        let stats = RunStats::new();
+        let (began_tx, began) = mpsc::channel();
+        let (gate, gate_rx) = mpsc::channel();
+        let durable = Arc::new(AtomicU64::new(0));
+        let thread = Arc::new(Mutex::new(None));
+        let client_id = NodeId(2);
+        let service = Synced {
+            appended: 0,
+            covered: 0,
+            durable: durable.clone(),
+            began: began_tx,
+            gate: Arc::new(Mutex::new(gate_rx)),
+            thread: thread.clone(),
+            tick_to: ticks.then_some(client_id),
+            ticks: 0,
+        };
+        let settings = settings(RunSettings {
+            stats: Some(stats.clone()),
+            sync_thread: true,
+            ..RunSettings::new(Duration::from_secs(60))
+        });
+        let handle = network.spawn_with(server, service, settings);
+        let client = network.endpoint(client_id);
+        Self {
+            network,
+            server,
+            client,
+            began,
+            gate,
+            durable,
+            thread,
+            stats,
+            handle,
+        }
+    }
+
+    fn ping(&self, token: u64) {
+        ping(&self.client, self.server, token);
+    }
+
+    fn pong(&self) -> Option<u64> {
+        pong(&self.client)
+    }
+
+    fn no_pong(&self) {
+        assert_eq!(self.client.recv(Duration::from_millis(50)), None);
+    }
+
+    /// Waits for a job to start, and returns the appends it covers and whether it
+    /// runs on the service's thread.
+    fn began(&self) -> (u64, bool) {
+        let (covered, on) = self
+            .began
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a sync begins");
+        (covered, Some(on) == *self.thread.lock().unwrap())
+    }
+
+    fn end_job(&self, result: io::Result<()>) {
+        self.gate.send(Some(result)).unwrap();
+    }
+
+    /// Makes the job in flight panic.
+    fn panic_job(&self) {
+        self.gate.send(None).unwrap();
+    }
+
+    fn durable(&self) -> u64 {
+        self.durable.load(Ordering::SeqCst)
+    }
+
+    /// Closes the endpoint and waits for the runner.
+    fn stop(self) -> (io::Result<()>, RunCounters) {
+        self.network.close(self.server);
+        let (_, result) = self.handle.join().unwrap();
+        (result, self.stats.take())
+    }
+}
+
+#[test]
+fn frames_that_arrive_during_a_sync_are_handled_before_it_ends() {
+    let run = SyncedRun::start(|s| s);
+    run.ping(1);
+    assert_eq!(run.began(), (1, false), "the job runs on the sync thread");
+    // Reads arrive while the sync is in flight, and are answered at once.
+    for token in 2001..=2003 {
+        run.ping(token);
+        assert_eq!(run.pong(), Some(token));
+    }
+    assert_eq!(run.durable(), 0);
+    run.end_job(Ok(()));
+    assert_eq!(run.pong(), Some(1));
+    assert_eq!(run.durable(), 1);
+    let (result, counters) = run.stop();
+    result.unwrap();
+    assert_eq!(counters.frames_during_sync, 3);
+    assert_eq!(counters.syncs.count(), 1);
+    assert!(counters.syncing > Duration::ZERO);
+}
+
+/// The example of section 7 of `docs/sync-thread-plan.md`.
+#[test]
+fn a_held_message_leaves_with_the_sync_that_covers_it() {
+    let run = SyncedRun::start(|s| s);
+    run.ping(1);
+    assert_eq!(run.began(), (1, false));
+    // Nothing appended since sync 1 began: covered by it.
+    run.ping(1002);
+    // An append, and a ping after it: both wait for the next sync.
+    run.ping(3);
+    run.ping(1004);
+    // Once the read is answered the others have been handled.
+    run.ping(2005);
+    assert_eq!(run.pong(), Some(2005));
+    run.no_pong();
+    run.end_job(Ok(()));
+    assert_eq!(run.pong(), Some(1));
+    assert_eq!(run.pong(), Some(1002));
+    // Sync 2 begins once sync 1 has ended, since 3 is unsynced.
+    assert_eq!(run.began(), (2, false));
+    run.no_pong();
+    run.end_job(Ok(()));
+    assert_eq!(run.pong(), Some(3));
+    assert_eq!(run.pong(), Some(1004));
+    let (result, counters) = run.stop();
+    result.unwrap();
+    assert_eq!(counters.largest_release, 2);
+    assert_eq!(counters.released, 4);
+}
+
+#[test]
+fn a_failed_job_drops_every_held_message_and_stops_the_service() {
+    let run = SyncedRun::start(|s| s);
+    run.ping(1);
+    run.began();
+    run.ping(1002);
+    run.ping(3);
+    run.ping(2004);
+    assert_eq!(run.pong(), Some(2004));
+    run.end_job(Err(io::Error::other("the disk is gone")));
+    let (_, result) = run.handle.join().unwrap();
+    assert_eq!(result.unwrap_err().to_string(), "the disk is gone");
+    // Neither the held pong the sync covered nor those after it.
+    assert_eq!(run.client.recv(Duration::from_millis(50)), None);
+}
+
+#[test]
+fn closing_the_endpoint_during_a_sync_ends_it_and_syncs_what_is_left() {
+    let run = SyncedRun::start(|s| s);
+    run.ping(1);
+    run.began();
+    run.ping(2);
+    run.ping(2003);
+    assert_eq!(run.pong(), Some(2003));
+    run.network.close(run.server);
+    run.end_job(Ok(()));
+    // One more sync, on the service's own thread, for the append made during the
+    // first.
+    assert_eq!(run.began(), (2, true));
+    run.end_job(Ok(()));
+    let (_, result) = run.handle.join().unwrap();
+    result.unwrap();
+    assert_eq!(run.durable.load(Ordering::SeqCst), 2);
+    assert_eq!(pong(&run.client), Some(1));
+    assert_eq!(pong(&run.client), Some(2));
+}
+
+#[test]
+fn the_byte_bound_stops_the_runner_taking_frames_until_the_sync_ends() {
+    // A ping's frame is 32 bytes, so 100 bytes take three during a sync.
+    let run = SyncedRun::start(|s| RunSettings {
+        max_batch_bytes: 100,
+        ..s
+    });
+    run.ping(1);
+    run.began();
+    for token in 2001..=2006 {
+        run.ping(token);
+    }
+    for token in 2001..=2003 {
+        assert_eq!(run.pong(), Some(token));
+    }
+    run.no_pong();
+    run.end_job(Ok(()));
+    for token in [1, 2004, 2005, 2006] {
+        assert_eq!(run.pong(), Some(token));
+    }
+    let (result, counters) = run.stop();
+    result.unwrap();
+    assert_eq!(counters.frames_during_sync, 3);
+    assert_eq!(counters.bound_waits.count(), 1);
+}
+
+#[test]
+fn with_no_sync_thread_the_job_runs_on_the_services_thread() {
+    let run = SyncedRun::start(|s| RunSettings {
+        sync_thread: false,
+        ..s
+    });
+    run.ping(1);
+    assert_eq!(run.began(), (1, true));
+    // The service's thread is in the job, so not even a read is answered.
+    run.ping(2001);
+    run.no_pong();
+    run.end_job(Ok(()));
+    assert_eq!(run.pong(), Some(1));
+    assert_eq!(run.pong(), Some(2001));
+    let (result, counters) = run.stop();
+    result.unwrap();
+    assert_eq!(counters.frames_during_sync, 0);
+    assert_eq!(counters.syncs.count(), 1);
+}
+
+/// A panic on the sync thread stops the service at once, as a failed sync does, and
+/// drops the held messages: the runner does not wait for a frame or a tick to see it.
+#[test]
+fn a_panic_on_the_sync_thread_stops_the_service_at_once() {
+    let run = SyncedRun::start(|s| s);
+    run.ping(1);
+    run.began();
+    run.panic_job();
+    // No frame comes, and the next tick is a minute away.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !run.handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the runner did not see the panic"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (_, result) = run.handle.join().unwrap();
+    assert_eq!(result.unwrap_err().to_string(), "the sync thread stopped");
+    assert_eq!(run.client.recv(Duration::from_millis(50)), None);
+}
+
+/// The sync a closed endpoint makes on the service's own thread can fail too: the
+/// service stops with its error, and drops what it held for it. What the sync before
+/// it covered has left.
+#[test]
+fn a_sync_that_fails_as_the_endpoint_closes_returns_its_error() {
+    let run = SyncedRun::start(|s| s);
+    run.ping(1);
+    run.began();
+    run.ping(2);
+    run.ping(2003);
+    assert_eq!(run.pong(), Some(2003));
+    run.network.close(run.server);
+    run.end_job(Ok(()));
+    assert_eq!(run.began(), (2, true));
+    run.end_job(Err(io::Error::other("the disk is gone")));
+    let (_, result) = run.handle.join().unwrap();
+    assert_eq!(result.unwrap_err().to_string(), "the disk is gone");
+    assert_eq!(run.durable.load(Ordering::SeqCst), 1);
+    assert_eq!(pong(&run.client), Some(1));
+    assert_eq!(run.client.recv(Duration::from_millis(50)), None);
+}
+
+/// A frame larger than the byte bound is taken as the first since a sync began, and
+/// the next waits for that sync to end.
+#[test]
+fn a_frame_past_the_byte_bound_is_taken_alone_during_a_sync() {
+    // A ping's frame is 32 bytes, more than the bound.
+    let run = SyncedRun::start(|s| RunSettings {
+        max_batch_bytes: 20,
+        ..s
+    });
+    run.ping(1);
+    run.began();
+    run.ping(2001);
+    assert_eq!(run.pong(), Some(2001));
+    run.ping(2002);
+    run.no_pong();
+    run.end_job(Ok(()));
+    assert_eq!(run.pong(), Some(1));
+    assert_eq!(run.pong(), Some(2002));
+    let (result, counters) = run.stop();
+    result.unwrap();
+    assert_eq!(counters.frames_during_sync, 1);
+    assert_eq!(counters.bound_waits.count(), 1);
+}
+
+/// A tick during a sync holds its messages as a frame does: with nothing appended
+/// since the sync began, they leave when it ends, after what it covers.
+#[test]
+fn a_ticks_held_messages_wait_for_the_sync_in_flight() {
+    let run = SyncedRun::start_with(
+        |s| RunSettings {
+            tick_interval: Duration::from_millis(5),
+            ..s
+        },
+        true,
+    );
+    run.ping(1);
+    run.began();
+    // What the ticks before the sync sent has arrived; those during it wait.
+    while run.client.recv(Duration::ZERO).is_some() {}
+    run.no_pong();
+    run.end_job(Ok(()));
+    assert_eq!(run.pong(), Some(1));
+    let next = run.pong().expect("the ticks' pongs");
+    assert!(next > 3000, "{next}");
+    let (result, _) = run.stop();
+    result.unwrap();
 }

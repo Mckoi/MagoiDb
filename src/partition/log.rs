@@ -18,7 +18,9 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::service::FileSync;
 use crate::wire::{LogEntry, PartitionMeta, Reader, WireError, Writer, crc32c};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,18 +107,15 @@ fn parse(bytes: &[u8], pos: usize) -> Option<(Record, usize)> {
 /// One partition's log, in a file and in memory.
 ///
 /// Records are not synced as they are written. The server syncs every log written to
-/// at its sync point, through [`sync_whole`](Self::sync_whole), the one place the
-/// synced length moves.
+/// in a sync of its own, begun with [`begin_sync`](Self::begin_sync) and ended with
+/// [`end_sync`](Self::end_sync), whose job syncs the file through a second handle.
+/// The syncs at creation and open go through [`sync_whole`](Self::sync_whole).
 #[derive(Debug)]
 pub(crate) struct Log {
-    /// For the tests' record of synced lengths.
-    #[cfg_attr(not(test), allow(dead_code))]
-    path: PathBuf,
     file: File,
-    /// The file's length: where the next record goes.
-    len: u64,
-    /// How much of the file is known to be durable. Kept whether or not syncing is on.
-    synced: u64,
+    /// The file's length (where the next record goes), how much of it is durable
+    /// (kept whether or not syncing is on), and its second handle.
+    lengths: FileSync,
     sync: bool,
     meta: PartitionMeta,
     promise: u64,
@@ -147,10 +146,8 @@ impl Log {
         std::fs::rename(&tmp, path)?;
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut log = Self {
-            path: path.to_path_buf(),
+            lengths: FileSync::open(path, bytes.len() as u64, sync)?,
             file,
-            len: bytes.len() as u64,
-            synced: 0,
             sync,
             meta,
             promise: 0,
@@ -202,10 +199,8 @@ impl Log {
             file.set_len(pos as u64)?;
         }
         let mut log = Self {
-            path: path.to_path_buf(),
+            lengths: FileSync::open(path, pos as u64, sync)?,
             file,
-            len: pos as u64,
-            synced: 0,
             sync,
             meta,
             promise,
@@ -221,27 +216,39 @@ impl Log {
         #[cfg(test)]
         if crate::test_support::switches::skip_sync_at_open() {
             // Broken on purpose: the file is taken as synced, and is not.
-            self.synced = self.len;
+            self.lengths.assume_synced();
             return Ok(());
         }
         self.sync_whole()
     }
 
-    /// Makes the whole file durable, if the log syncs, and moves the synced length up
-    /// to the file's length. The one place the synced length moves.
+    /// Makes the whole file durable now, if the log syncs, through its own handle, and
+    /// moves the synced length up to the file's length.
     pub(crate) fn sync_whole(&mut self) -> io::Result<()> {
-        if self.sync {
-            self.file.sync_data()?;
-        }
-        self.synced = self.len;
-        #[cfg(test)]
-        crate::test_support::synced::set(&self.path, self.synced);
-        Ok(())
+        self.lengths.sync_whole(&self.file, self.sync)
     }
 
-    /// Whether records were written since the last sync.
+    /// Whether records were written that no sync begun so far covers.
     pub(crate) fn has_unsynced(&self) -> bool {
-        self.synced < self.len
+        self.lengths.unsynced()
+    }
+
+    /// Begins a sync of what is written now. Returns the handle its job syncs the file
+    /// through (`None` inside when the log does not sync), or `None` if all of it is
+    /// durable already.
+    pub(crate) fn begin_sync(&mut self) -> Option<Option<Arc<File>>> {
+        self.lengths.begin().then(|| self.lengths.handle())
+    }
+
+    /// Ends the sync begun, with its job's result: moves the synced length up to what
+    /// the sync covers, or marks the file failed.
+    pub(crate) fn end_sync(&mut self, result: io::Result<()>) -> io::Result<()> {
+        self.lengths.end(result)
+    }
+
+    /// Tells this file apart from any other opened at the same path.
+    pub(crate) fn sync_id(&self) -> u64 {
+        self.lengths.id()
     }
 
     /// Appends records, without syncing. When this returns, they are in the file. On
@@ -251,15 +258,16 @@ impl Log {
         for record in records {
             record.encode(&mut bytes);
         }
+        let len = self.lengths.len();
         let written = self
             .file
-            .seek(SeekFrom::Start(self.len))
+            .seek(SeekFrom::Start(len))
             .and_then(|_| self.file.write_all(&bytes));
         if let Err(err) = written {
-            let _ = self.file.set_len(self.len);
+            let _ = self.file.set_len(len);
             return Err(err);
         }
-        self.len += bytes.len() as u64;
+        self.lengths.set_len(len + bytes.len() as u64);
         Ok(())
     }
 

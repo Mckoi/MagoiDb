@@ -60,7 +60,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
 use super::Endpoint;
-use crate::service::{self, Outbox, Outgoing, Service};
+use crate::service::{self, HeldQueue, Outbox, Outgoing, Service, SyncJob};
 use crate::test_support::Rng;
 use crate::wire::{NodeId, Time, encode_frame, millis};
 
@@ -80,6 +80,12 @@ pub(crate) struct SimConfig {
     /// one in this many, a power loss or a process crash with even odds. 0 crashes
     /// none, and draws nothing from the seed.
     pub(crate) crash_one_in: u64,
+    /// Each sync whose job a service hands over takes from `min_sync` to `max_sync`
+    /// of simulated time, chosen at random, while the service goes on taking frames.
+    /// Both 0 (the default): a sync ends in the step that began it, and nothing is
+    /// drawn from the seed for it.
+    pub(crate) min_sync: Duration,
+    pub(crate) max_sync: Duration,
 }
 
 impl Default for SimConfig {
@@ -92,6 +98,8 @@ impl Default for SimConfig {
             drop_one_in: 0,
             duplicate_one_in: 0,
             crash_one_in: 0,
+            min_sync: Duration::ZERO,
+            max_sync: Duration::ZERO,
         }
     }
 }
@@ -106,6 +114,8 @@ impl SimConfig {
             drop_one_in: 40,
             duplicate_one_in: 30,
             crash_one_in: 0,
+            min_sync: Duration::ZERO,
+            max_sync: Duration::ZERO,
         }
     }
 
@@ -147,6 +157,11 @@ struct Node {
     next_tick: Time,
     /// How to start the service again after a crash, if it may crash.
     restart: Option<Restart>,
+    /// Its held messages, each waiting for the sync that covers it.
+    held: HeldQueue<Outgoing>,
+    /// The sync in flight, if syncs take time: when it ends, and its job, which runs
+    /// then.
+    in_flight: Option<(Time, SyncJob)>,
 }
 
 /// Opens a service from its files.
@@ -383,6 +398,8 @@ impl SimNetwork {
                 tick_interval: tick_interval.max(Duration::from_millis(1)),
                 next_tick,
                 restart,
+                held: HeldQueue::new(),
+                in_flight: None,
             },
         );
         drop(old);
@@ -1052,15 +1069,25 @@ impl State {
     /// as the runner does: the immediate messages leave, the service syncs, and then
     /// the held ones leave. If the sync fails, the held messages are dropped and the
     /// service is stopped. A restartable service may crash before its sync instead.
+    ///
+    /// The held messages go through the service's [`HeldQueue`], as they do in the
+    /// runner. With syncs that take no time (`min_sync` and `max_sync` both zero) the
+    /// sync begins, runs its job and ends in this step, and releases every held
+    /// message; otherwise one in flight ends at a later event.
     fn end_batch(&mut self, id: NodeId, out: &mut Outbox, delivered: Option<&[u8]>) {
         let immediate = out.take_immediate();
         self.send_all(id, immediate);
-        let mut held = out.take();
-        if crate::test_support::switches::release_held_early() {
-            // Broken on purpose: held messages leave before the sync, and so before a
-            // crash.
-            self.send_all(id, std::mem::take(&mut held));
-        }
+        let held = out.take();
+        let early = match self.services.get_mut(&id) {
+            Some(node) => {
+                let unsynced = node.service.unsynced();
+                node.held.produced(held, unsynced)
+            }
+            None => Vec::new(),
+        };
+        // Nothing, unless a test broke the hold rule on purpose: then held messages
+        // leave before the sync, and so before a crash.
+        self.send_all(id, early);
         if let Some(crash) = self.planned_crash(id, delivered) {
             let cut = match crash {
                 Crash::PowerLoss => Cut::ToSynced,
@@ -1082,18 +1109,89 @@ impl State {
             self.crash(id, cut);
             return;
         }
-        let synced = self
+        // With a sync in flight, the held messages wait for it or for the next.
+        if self
             .services
-            .get_mut(&id)
-            .map_or(Ok(()), |node| node.service.sync());
-        match synced {
-            Ok(()) => self.send_all(id, held),
+            .get(&id)
+            .is_some_and(|node| node.in_flight.is_none())
+        {
+            self.begin_sync(id);
+        }
+    }
+
+    /// Begins a sync of the service at `id`, as a batch ends with none in flight, and
+    /// sends what that releases. With syncs that take no time, its job runs and it
+    /// ends here too, releasing every held message. Otherwise it ends at a later
+    /// event. A failure drops the held messages and stops the service.
+    fn begin_sync(&mut self, id: NodeId) {
+        // As `sync_length` reads them: a `max_sync` below `min_sync` counts as equal.
+        let timed = !self.config.min_sync.is_zero() || !self.config.max_sync.is_zero();
+        let Some(node) = self.services.get_mut(&id) else {
+            return;
+        };
+        let begun = match timed {
+            false => sync_in_step(node).map(|released| (released, None)),
+            true => begin_timed(node),
+        };
+        let (released, job) = match begun {
+            Ok(begun) => begun,
             Err(_) => {
                 // Dropping a service may ask for threads it started to stop, which
                 // is carried out when the step ends.
                 self.services.remove(&id);
+                return;
+            }
+        };
+        self.send_all(id, released);
+        if let Some(job) = job {
+            let at = Time(self.now.0 + self.sync_length());
+            let node = self.services.get_mut(&id).expect("synced above");
+            node.in_flight = Some((at, job));
+        }
+    }
+
+    /// How long a sync that takes time takes, in milliseconds.
+    fn sync_length(&mut self) -> u64 {
+        let least = millis(self.config.min_sync);
+        let most = millis(self.config.max_sync).max(least);
+        match most > least {
+            true => least + self.rng.upto(most - least),
+            false => least,
+        }
+    }
+
+    /// The sync in flight at `id` ends: its job runs, the service ends it, and what
+    /// that releases is sent. Then the next begins at once if anything was appended
+    /// meanwhile. No crash is rolled here.
+    fn end_sync(&mut self, id: NodeId) {
+        let Some(node) = self.services.get_mut(&id) else {
+            return;
+        };
+        let Some((_, job)) = node.in_flight.take() else {
+            return;
+        };
+        match node.service.end_sync(job.run()) {
+            Ok(()) => {
+                let released = node.held.ended();
+                self.send_all(id, released);
+            }
+            Err(_) => {
+                node.held.failed();
+                self.services.remove(&id);
+                return;
             }
         }
+        if self.services.get(&id).is_some_and(|n| n.service.unsynced()) {
+            self.begin_sync(id);
+        }
+    }
+
+    /// The sync that ends next, and the service it is at.
+    fn next_sync_end(&self) -> Option<(Time, NodeId)> {
+        self.services
+            .iter()
+            .filter_map(|(&id, node)| node.in_flight.as_ref().map(|(at, _)| (*at, id)))
+            .min()
     }
 
     /// The crash planned for the service at `id` that this step sets off, taken from
@@ -1162,6 +1260,8 @@ impl State {
                 tick_interval,
                 next_tick: self.now,
                 restart: Some(restart),
+                held: HeldQueue::new(),
+                in_flight: None,
             },
         );
     }
@@ -1182,16 +1282,24 @@ impl State {
     fn next_event(&self) -> Option<Time> {
         let flight = self.next_flight().map(|i| self.flights[i].at);
         let tick = self.next_tick().map(|(_, t)| t);
-        match (flight, tick) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let sync = self.next_sync_end().map(|(t, _)| t);
+        [flight, tick, sync].into_iter().flatten().min()
     }
 
-    /// Delivers the earliest frame or runs the earliest tick, whichever is first.
+    /// Ends the earliest sync, delivers the earliest frame or runs the earliest tick,
+    /// whichever is first. Of events due at the same time, a sync's end goes first.
     fn step(&mut self) {
         let flight = self.next_flight();
         let tick = self.next_tick();
+        if let Some((at, id)) = self.next_sync_end()
+            && flight.is_none_or(|i| at <= self.flights[i].at)
+            && tick.is_none_or(|(_, t)| at <= t)
+        {
+            self.now = self.now.max(at);
+            self.acting = Some(id);
+            self.end_sync(id);
+            return;
+        }
         let deliver = match (flight, tick) {
             (Some(i), Some((_, t))) => self.flights[i].at <= t,
             (Some(_), None) => true,
@@ -1227,6 +1335,38 @@ impl State {
             node.next_tick = now.after(node.tick_interval);
             self.end_batch(id, &mut out, None);
         }
+    }
+}
+
+/// Begins a sync of `node`'s service, runs its job and ends it, all in one step, and
+/// returns the held messages that releases: every one, when the sync succeeds. If
+/// `begin_sync` or `end_sync` fails, none is.
+fn sync_in_step(node: &mut Node) -> std::io::Result<Vec<Outgoing>> {
+    let result = node.service.begin_sync().and_then(|job| match job {
+        None => Ok(node.held.began_nothing()),
+        Some(job) => {
+            let mut released = node.held.began();
+            node.service.end_sync(job.run())?;
+            released.extend(node.held.ended());
+            Ok(released)
+        }
+    });
+    if result.is_err() {
+        node.held.failed();
+    }
+    result
+}
+
+/// Begins a sync of `node`'s service that takes time, and returns the held messages
+/// that releases and its job, if it has one. If `begin_sync` fails, none is released.
+fn begin_timed(node: &mut Node) -> std::io::Result<(Vec<Outgoing>, Option<SyncJob>)> {
+    match node.service.begin_sync() {
+        Err(err) => {
+            node.held.failed();
+            Err(err)
+        }
+        Ok(None) => Ok((node.held.began_nothing(), None)),
+        Ok(Some(job)) => Ok((node.held.began(), Some(job))),
     }
 }
 

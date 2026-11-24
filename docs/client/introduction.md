@@ -147,6 +147,36 @@ The reference model's handle is in `db::model::named`. Every call blocks.
   `tree_memory_budget`, `max_idle_sets`, and the two clients' configs with their
   timeouts, `commit_timeout` among them.
 
+### Settings for speed
+
+Keep the defaults. Measured on the block servers alone, with no partitions or trees
+above them, on the second machine (an older laptop, every server on one SATA SSD)
+with syncing on: four clients wrote 4 KiB pieces while others read 4 KiB pieces at
+random from 40 GiB, more than its memory holds. A record read or a commit costs more
+than one such read or write; the table shows how the settings compare. Reads and
+writes a second:
+
+| Readers | `read_workers` 4, the default | `read_workers` 0 |
+| --- | --- | --- |
+| 4 | 820 to 960 reads; 345 to 395 writes | 1,110 to 1,200; 355 to 400 |
+| 12 | 1,450 to 1,490; 315 to 320 | 4,470 to 4,600; 96 to 103 |
+| 32 | 1,560 to 1,700; 300 to 330 | 5,440 to 5,490; 34 to 35 |
+| 4, with nothing writing | 7,130 to 7,150 reads | 4,180 to 4,240 |
+
+- `LocalConfig::block_server.read_workers` (`db::block_server::BlockServerConfig`) is
+  the most threads each block server reads data on besides its own. At 4, writes hold
+  at 300 to 400 a second however many clients read, and reads with nothing writing
+  are fastest. At 0 a block server reads on its own thread: a few readers beside
+  writers read a little faster, but many readers starve the writes.
+- `LocalConfig::sync_thread` (off by default) has every server sync its files on a
+  thread of its own, going on with its messages during a sync. Measured the same way,
+  it made reads beside writers four to five times as fast (3,700 to 3,800 a second
+  with 4 readers, 7,100 to 7,750 with 12 and 32), but cut the writes by a quarter
+  with 4 readers and by 30 to 50% with 12 to 32 (267 to 309 a second, then 159 to 212), as
+  the extra reads slowed each sync on the shared disk. Commits from four clients to
+  four partitions were about a third faster with it (about 265 a second against 195).
+  Turn it on where reads beside writes matter more than the write rate.
+
 ### A partition: `Partition`
 
 | Call | What it does |

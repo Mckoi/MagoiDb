@@ -117,6 +117,70 @@ fn a_restart_from_the_same_directory_recovers_the_partitions() {
     assert_eq!(get(&db, 2), b"after");
 }
 
+/// Every service of a system runs with the config's tick and sync thread.
+#[test]
+fn the_config_gives_every_runner_its_tick_and_sync_thread() {
+    let default = LocalConfig::default().run_settings();
+    assert!(!default.sync_thread);
+    assert_eq!(default.tick_interval, Duration::from_millis(10));
+    let on = LocalConfig {
+        sync_thread: true,
+        tick: Duration::from_millis(7),
+        ..LocalConfig::default()
+    }
+    .run_settings();
+    assert!(on.sync_thread);
+    assert_eq!(on.tick_interval, Duration::from_millis(7));
+}
+
+/// A system with the sync thread runs, and what it acknowledged survives a restart.
+/// That its servers sync on their threads is the runner's to test; this shows that
+/// they work together with it on.
+#[test]
+fn a_system_with_the_sync_thread_commits_and_recovers() {
+    let dir = TempDir::new("magoi_sync_thread");
+    // Syncing on, so that every service's syncs name files and run on its sync thread.
+    let synced = || {
+        let mut config = quick();
+        config.lookup.sync_journal = true;
+        config.block_server.sync_writes = true;
+        config.partition_server.sync_log = true;
+        config.sync_thread = true;
+        config
+    };
+    {
+        let magoi = Magoi::local(dir.path(), synced()).unwrap();
+        magoi
+            .create_partition("db", named::KIND, TreeCaps::DEFAULT)
+            .unwrap();
+        let db = magoi.partition("db").unwrap();
+        let threads: Vec<_> = (0..4u128)
+            .map(|t| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    for i in 0..5u128 {
+                        transact(&db, |tx| {
+                            tx.put(rk(t * 100 + i), format!("{t}-{i}").as_bytes())
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+    // Every acknowledged commit was synced: a restart finds them all.
+    let magoi = Magoi::local(dir.path(), synced()).unwrap();
+    let db = magoi.partition("db").unwrap();
+    for t in 0..4u128 {
+        for i in 0..5u128 {
+            assert_eq!(get(&db, t * 100 + i), format!("{t}-{i}").as_bytes());
+        }
+    }
+}
+
 #[test]
 fn a_directory_in_use_and_too_few_servers_are_refused() {
     let dir = TempDir::new("magoi_refused");

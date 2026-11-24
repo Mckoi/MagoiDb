@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use crate::block_store::{ClientConfig, ClusterBlockStore};
 use crate::btree::BTreeConfig;
-use crate::service::{Envelope, Outbox, Service};
+use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
 use crate::wire::{HeldPartition, Message, NodeId, Outcome, PartitionMeta, Time};
 
 mod client;
@@ -178,6 +178,9 @@ pub struct PartitionServer<H: WorkerHost> {
     host: H,
     registry: merge::Registry<ClusterBlockStore<H::Endpoint>>,
     partitions: BTreeMap<u64, Partition>,
+    /// The partitions whose logs the sync in flight covers, each with its file's
+    /// `sync_id`.
+    syncing: Vec<(u64, u64)>,
     /// Whether the lookup service has acknowledged this run's registration.
     registered: bool,
     /// The first request id of this run, from the time it started.
@@ -243,6 +246,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             host,
             registry,
             partitions,
+            syncing: Vec::new(),
             registered: false,
             run_base: None,
             last_register: None,
@@ -699,16 +703,50 @@ impl<H: WorkerHost> Drop for PartitionServer<H> {
 }
 
 impl<H: WorkerHost> Service for PartitionServer<H> {
-    /// Syncs every log written to since the last sync point. A replica's `Appended`
-    /// and a vote both wait for it, and so does every `Append` a primary sends, so no
-    /// member counts an entry before the primary has it on disk.
-    fn sync(&mut self) -> io::Result<()> {
-        for partition in self.partitions.values_mut() {
-            if partition.log.has_unsynced() {
-                partition.log.sync_whole()?;
+    /// Whether any log was written to since the last sync began.
+    fn unsynced(&self) -> bool {
+        self.partitions.values().any(|p| p.log.has_unsynced())
+    }
+
+    /// Begins a sync of every log written to since the last sync began. A replica's
+    /// `Appended` and a vote both wait for the sync that covers them, and so does every
+    /// `Append` a primary sends, so no member counts an entry before the primary has
+    /// it on disk.
+    fn begin_sync(&mut self) -> io::Result<Option<SyncJob>> {
+        let mut files = Vec::new();
+        for (&id, partition) in &mut self.partitions {
+            if let Some(handle) = partition.log.begin_sync() {
+                self.syncing.push((id, partition.log.sync_id()));
+                files.extend(handle.map(|handle| (id, handle)));
             }
         }
-        Ok(())
+        if self.syncing.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SyncJob::files(files)))
+    }
+
+    /// Ends the sync in flight: moves each log's synced length up to the length noted
+    /// when it began. Fails if any log's sync failed.
+    fn end_sync(&mut self, done: SyncDone) -> io::Result<()> {
+        let mut results: BTreeMap<u64, io::Result<()>> = done.into_results().into_iter().collect();
+        let mut failed = Ok(());
+        for (id, sync_id) in std::mem::take(&mut self.syncing) {
+            // With syncing off the job names no file, and nothing can fail.
+            let result = results.remove(&id).unwrap_or(Ok(()));
+            if let Some(partition) = self.partitions.get_mut(&id)
+                && partition.log.sync_id() == sync_id
+                && let Err(err) = partition.log.end_sync(result)
+                && failed.is_ok()
+            {
+                failed = Err(err);
+            }
+        }
+        failed
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        crate::service::sync_inline(self)
     }
 
     fn handle(&mut self, envelope: Envelope, now: Time, out: &mut Outbox) {
