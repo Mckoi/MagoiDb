@@ -52,6 +52,7 @@ folders!(
     cast,
     compare,
     grammar,
+    index,
     logic,
     params,
     refused,

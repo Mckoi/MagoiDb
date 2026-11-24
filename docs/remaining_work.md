@@ -1,11 +1,11 @@
 # Remaining work
 
-What is left to do, as of 23 November 2026. Every
+What is left to do, as of 24 November 2026. Every
 item of the original request (the throughput, client API and append plans, and what followed them)
 is built and committed, and so are the table model, the data-model plan and the SQL parser's
 plans, the first piece of the SQL layer (`docs/sql-layer-plan.md`), the first section of the
-query planner and evaluator (`docs/sql-expressions-plan.md`) and the SQL test suite's steps 1 to 4
-and 6; the suite's step 5, named transactions, is built and not yet committed. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
+query planner and evaluator (`docs/sql-expressions-plan.md`), the SQL test suite
+(`docs/sql-test-suite-plan.md`) and index picking (`docs/index-picking-plan.md`), every step. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
 first for the architecture and the rules (the user makes every commit; no compatibility between
 versions is kept).
 
@@ -21,14 +21,6 @@ versions is kept).
   have the case to beat). Its tidy-up (step 6) updates this file: the item, and "Reads beside
   writes" under section 4.
 
-- **Index picking**, the section of the query planner after the expressions plan: picking an
-  index from a query's `WHERE` (the user's first interest, 23 November 2026). Not planned yet.
-  The expressions plan's section 18 lists what it leaves for it: a `WHERE`'s conjuncts are the
-  operands of one flat `AND`; a comparison of a column with a folded constant holds the column's
-  position, the value and its collation, and for two of one type the value is an index's bound as
-  it stands; an INTEGER against a REAL is not, and needs the constant turned into a bound of the
-  column's type, rounded the right way; the scan is its oracle; and `tables` has no estimate of a
-  range's size, so the picking will be by rule unless it gains one.
 
 ## 2. To do now
 
@@ -123,7 +115,17 @@ and file for ever), and also lists replacing lost members and a highly available
 The SQL layer's first piece is built (`db::sql`, `docs/sql-layer-plan.md`): four schema statements
 and four system tables. The expressions plan (`docs/sql-expressions-plan.md`) is built on it: a
 query on one table read by a scan, with expressions, parameters and result columns with types.
-Its section 18 lists what it leaves: after index picking, in an order to choose, `ORDER BY`,
+Index picking (`docs/index-picking-plan.md`) is built on it: a query's `WHERE` conjuncts that
+compare an indexed column with a constant read through one index picked by rule, the rest a
+filter, the executor reading a few rows each by its id and many by one walk of the rows record.
+Its section 14 lists what it leaves: a count of a range before it is read (so that two indexes
+could be weighed by cost); a walk that skips between far clusters of ids; `ORDER BY` and `LIMIT`
+on `Ids::InIndexOrder`; `OR` as several ranges, and two indexes for one `AND`, on `Ids::Sorted`;
+a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for `LIKE`; a read
+of an index alone; `@plan` in the script files and a way to turn picking off for one query;
+and a scenario in the load tool on the second machine, which would give `WALK_FACTOR` its
+number (step 3's first look, on the development PC, put a row read by id at about 40 rows
+walked, not 16). The expressions plan's section 18 lists what it leaves: in an order to choose, `ORDER BY`,
 `LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and scan; functions and
 `LIKE`; aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
 chosen columns in `tables` (a query reads every large value of its rows), a result read as the

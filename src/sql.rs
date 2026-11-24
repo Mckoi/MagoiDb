@@ -50,8 +50,11 @@
 //! written.
 //!
 //! **Queries.** `SELECT <items> FROM [system.]<table> [[AS] alias] [WHERE <expression>]`:
-//! one table, read whole by a scan, with no index picked. Every expression is given a
-//! type when the plan is made, and nothing converts by itself ([`Error::Type`]); NULL is
+//! one table, read through one index if the `WHERE` compares an indexed column with a
+//! constant, the index picked by a rule from the schema alone and the rest of the
+//! `WHERE` kept as a filter, and read whole by a scan otherwise; both give the same
+//! rows, in an order not promised (`docs/index-picking-plan.md`). Every expression is
+//! given a type when the plan is made, and nothing converts by itself ([`Error::Type`]); NULL is
 //! three-valued, and `WHERE` keeps a row whose value is TRUE; two values of one type
 //! compare as an index of `tables` orders them (`tables::Collations::compare`), an
 //! INTEGER and a REAL exactly as numbers. A value that cannot be computed is an error

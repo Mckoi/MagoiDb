@@ -10,6 +10,7 @@ use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
 use crate::magoi::{self, Connector, Head, Magoi, Partition, RecordKey, Settings, TreeCaps};
+use crate::model::tables::Value;
 use crate::model::{Backoff, named, tables, worth_another_attempt};
 use crate::partition::{
     PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig, Registry,
@@ -462,6 +463,28 @@ pub(crate) fn setup_tables(
     let magoi = c.magoi(client_settings());
     let db = tables::Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
     (c, magoi, db)
+}
+
+/// How two values of one column are ordered in an index, written apart from the code
+/// under test: NULL first; INTEGER and REAL as numbers (REAL by `total_cmp`); false
+/// before true; TEXT as bytes, or for `nocase` as bytes with ASCII letters in lower case;
+/// BLOB as bytes. Shared by the tests of the table model and of the SQL layer.
+pub(crate) fn reference_cmp(nocase: bool, a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (a, b) {
+        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
+        (Value::Null, _) => std::cmp::Ordering::Less,
+        (_, Value::Null) => std::cmp::Ordering::Greater,
+        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
+        (Value::Real(x), Value::Real(y)) => x.total_cmp(y),
+        (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
+        (Value::Text(x), Value::Text(y)) if nocase => x
+            .to_ascii_lowercase()
+            .as_bytes()
+            .cmp(y.to_ascii_lowercase().as_bytes()),
+        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
+        (a, b) => panic!("values of two types: {a:?} {b:?}"),
+    }
 }
 
 /// Where a [`SimConnector`]'s addresses start: above [`SimCluster::endpoint`]'s and

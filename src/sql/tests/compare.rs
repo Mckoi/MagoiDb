@@ -1,8 +1,9 @@
 //! Comparison (`docs/sql-expressions-plan.md`, section 6), what the script files of
-//! `sqltests/compare/` cannot hold: each comparison of a column with a value gives the
-//! rows an index of `tables` on the column gives for the same bound, read with
-//! `index_range`, over random values of every type and both collations; and an
-//! INTEGER against a REAL keeps `=` transitive and the order total.
+//! `sqltests/compare/` cannot hold: each comparison of a column with a value, run by a
+//! scan of a table with no index, gives the rows an index of `tables` on the column of
+//! its twin gives for the same bound, read with `index_range`, over random values of
+//! every type and both collations; and an INTEGER against a REAL keeps `=` transitive
+//! and the order total.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -69,13 +70,22 @@ fn comparisons_give_what_the_index_gives() {
             indexes: &indexes,
         })
         .unwrap();
+    // Its twin, with no index, which the queries read by a scan.
+    let twin = tx
+        .create_table(&TableDef {
+            name: "u",
+            columns: &columns,
+            indexes: &[] as &[Index],
+        })
+        .unwrap();
     let mut rng = Rng::new(97);
-    // The value of `id` of each row, by its row id.
+    // The value of `id` of each row of `t`, by its row id.
     let mut ids = std::collections::BTreeMap::new();
     for id in 0..60 {
         let mut row = vec![Value::Integer(id)];
         row.extend(columns[1..].iter().map(|c| pick(&mut rng, c.ty())));
         let row_id = tx.insert(&table, &row).unwrap();
+        tx.insert(&twin, &row).unwrap();
         ids.insert(row_id, Value::Integer(id));
     }
     let null = [Value::Null];
@@ -96,7 +106,7 @@ fn comparisons_give_what_the_index_gives() {
                 (">=", Bound::Included(&key), Bound::Unbounded),
             ];
             for (op, from, to) in ranges {
-                let text = format!("SELECT id FROM t WHERE {name} {op} ?");
+                let text = format!("SELECT id FROM u WHERE {name} {op} ?");
                 let params = Params::positional([v.clone()]);
                 let by_query: BTreeSet<i64> = query_with(&mut tx, &text, &params)
                     .into_iter()
@@ -145,29 +155,16 @@ fn as_int(value: &Value) -> i64 {
 
 /// A number of either type.
 #[derive(Debug, Clone, Copy)]
-enum Number {
+pub(super) enum Number {
     I(i64),
     R(f64),
 }
 
-/// The order the layer compares two numbers by: each type's own, and
-/// `integer_against_real` across.
-fn order(a: Number, b: Number) -> Ordering {
-    match (a, b) {
-        (Number::I(a), Number::I(b)) => a.cmp(&b),
-        (Number::R(a), Number::R(b)) => a.total_cmp(&b),
-        (Number::I(a), Number::R(b)) => integer_against_real(a, b),
-        (Number::R(a), Number::I(b)) => integer_against_real(b, a).reverse(),
-    }
-}
-
-/// Over INTEGERs and REALs at 2^53, the ends of `i64`, the zeros and NaNs, the order
-/// is total: antisymmetric, `=` transitive and `<` transitive; and it agrees with
-/// exact arithmetic where both are numbers.
-#[test]
-fn integer_against_real_is_a_total_order() {
+/// The edges of the order of INTEGERs and REALs: 2^53, the ends of `i64`, the zeros,
+/// the NaNs and the infinities.
+pub(super) fn edges() -> Vec<Number> {
     let two_53 = 1i64 << 53;
-    let mut numbers = vec![
+    vec![
         Number::I(two_53),
         Number::I(two_53 + 1),
         Number::I(two_53 - 1),
@@ -196,7 +193,27 @@ fn integer_against_real_is_a_total_order() {
         Number::R(-f64::MIN_POSITIVE),
         Number::I(1),
         Number::R(1.0),
-    ];
+    ]
+}
+
+/// The order the layer compares two numbers by: each type's own, and
+/// `integer_against_real` across.
+fn order(a: Number, b: Number) -> Ordering {
+    match (a, b) {
+        (Number::I(a), Number::I(b)) => a.cmp(&b),
+        (Number::R(a), Number::R(b)) => a.total_cmp(&b),
+        (Number::I(a), Number::R(b)) => integer_against_real(a, b),
+        (Number::R(a), Number::I(b)) => integer_against_real(b, a).reverse(),
+    }
+}
+
+/// Over INTEGERs and REALs at 2^53, the ends of `i64`, the zeros and NaNs, the order
+/// is total: antisymmetric, `=` transitive and `<` transitive; and it agrees with
+/// exact arithmetic where both are numbers.
+#[test]
+fn integer_against_real_is_a_total_order() {
+    let two_53 = 1i64 << 53;
+    let mut numbers = edges();
     let mut rng = Rng::new(98);
     for _ in 0..40 {
         let i = rng.next() as i64 >> rng.below(64);

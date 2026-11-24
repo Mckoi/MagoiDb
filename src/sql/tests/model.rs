@@ -12,7 +12,8 @@
 //!
 //! The expressions are well typed and their collations agree, so the errors are those
 //! of evaluation. Every compound form is written in parentheses, which widen its span:
-//! the spans the reference reports are those.
+//! the spans the reference reports are those. The generator and the reference are
+//! `oracle`'s too, which runs them on a table with indexes.
 
 use std::cmp::Ordering;
 
@@ -22,7 +23,7 @@ use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
 /// The table's columns, in order: `id` first, then one of each type, TEXT twice.
-const COLUMNS: [(&str, Type, Option<&str>); 7] = [
+pub(super) const COLUMNS: [(&str, Type, Option<&str>); 7] = [
     ("id", Type::Integer, None),
     ("i", Type::Integer, None),
     ("r", Type::Real, None),
@@ -34,13 +35,13 @@ const COLUMNS: [(&str, Type, Option<&str>); 7] = [
 
 /// An expression of the test's own, and its span once written.
 #[derive(Debug, Clone)]
-struct E {
+pub(super) struct E {
     kind: K,
     span: (usize, usize),
 }
 
 #[derive(Debug, Clone)]
-enum K {
+pub(super) enum K {
     Lit(Value),
     Col(usize),
     Not(Box<E>),
@@ -58,7 +59,7 @@ enum K {
     Collate(Box<E>, &'static str),
 }
 
-fn e(kind: K) -> E {
+pub(super) fn e(kind: K) -> E {
     E { kind, span: (0, 0) }
 }
 
@@ -104,16 +105,16 @@ fn agree(a: &E, b: E) -> E {
     }
 }
 
-struct Gen<'a> {
-    rng: &'a mut Rng,
+pub(super) struct Gen<'a> {
+    pub(super) rng: &'a mut Rng,
 }
 
 impl Gen<'_> {
-    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+    pub(super) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
         items[self.rng.below(items.len() as u64) as usize]
     }
 
-    fn literal(&mut self, ty: Type) -> Value {
+    pub(super) fn literal(&mut self, ty: Type) -> Value {
         match ty {
             Type::Integer => Value::Integer(self.pick(&[
                 0,
@@ -148,7 +149,7 @@ impl Gen<'_> {
     }
 
     /// An expression of type `ty`, or now and then an untyped NULL.
-    fn of(&mut self, ty: Type, depth: u32) -> E {
+    pub(super) fn of(&mut self, ty: Type, depth: u32) -> E {
         if self.rng.one_in(12) {
             return e(K::Lit(Value::Null));
         }
@@ -260,7 +261,7 @@ impl Gen<'_> {
         e(K::Col(self.pick(&columns)))
     }
 
-    fn any_type(&mut self) -> Type {
+    pub(super) fn any_type(&mut self) -> Type {
         self.pick(&[
             Type::Integer,
             Type::Real,
@@ -318,7 +319,7 @@ fn type_of(x: &E) -> Option<Type> {
 
 // Writing.
 
-fn write(x: &mut E, out: &mut String) {
+pub(super) fn write(x: &mut E, out: &mut String) {
     let start = out.len();
     match &mut x.kind {
         K::Lit(v) => out.push_str(&literal_text(v)),
@@ -438,15 +439,15 @@ fn type_name(ty: Type) -> &'static str {
 // The reference evaluator.
 
 /// An evaluation error's `what` and span.
-type Failure = (&'static str, (usize, usize));
+pub(super) type Failure = (&'static str, (usize, usize));
 
 /// A value, or an evaluation error.
 type R = Result<Value, Failure>;
 
 /// The rows of a query, or an evaluation error.
-type Rows = Result<Vec<Vec<Value>>, Failure>;
+pub(super) type Rows = Result<Vec<Vec<Value>>, Failure>;
 
-fn truth(v: &Value) -> Option<bool> {
+pub(super) fn truth(v: &Value) -> Option<bool> {
     match v {
         Value::Boolean(b) => Some(*b),
         Value::Null => None,
@@ -458,7 +459,7 @@ fn from_truth(t: Option<bool>) -> Value {
     t.map_or(Value::Null, Value::Boolean)
 }
 
-fn eval(x: &E, row: &[Value]) -> R {
+pub(super) fn eval(x: &E, row: &[Value]) -> R {
     let fail = |what| Err((what, x.span));
     Ok(match &x.kind {
         K::Lit(v) => v.clone(),
@@ -771,9 +772,9 @@ fn text_real(t: &str) -> Option<f64> {
 
 // The table and the checks.
 
-fn rows(rng: &mut Rng) -> Vec<Vec<Value>> {
+pub(super) fn rows(rng: &mut Rng, n: i64) -> Vec<Vec<Value>> {
     let mut g = Gen { rng };
-    (0..14)
+    (0..n)
         .map(|id| {
             let mut row = vec![Value::Integer(id)];
             for (_, ty, _) in &COLUMNS[1..] {
@@ -810,7 +811,7 @@ fn layer(tx: &mut Tx<Sim>, text: &str) -> Rows {
 }
 
 /// What the reference gives for `SELECT id, outputs FROM m WHERE filter`.
-fn reference(rows: &[Vec<Value>], filter: &E, outputs: &[E]) -> Rows {
+pub(super) fn reference(rows: &[Vec<Value>], filter: &E, outputs: &[E]) -> Rows {
     let mut out = Vec::new();
     for row in rows {
         if truth(&eval(filter, row)?) != Some(true) {
@@ -846,7 +847,7 @@ fn the_layer_agrees_with_a_reference() {
     let (_c, _magoi, db) = setup_tables("sql_model_reference");
     let mut rng = Rng::new(101);
     let mut tx = db.begin().unwrap();
-    let rows = rows(&mut rng);
+    let rows = rows(&mut rng, 14);
     setup(&mut tx, &rows);
     let (mut failed, mut kept) = (0, 0);
     for _ in 0..600 {
@@ -886,7 +887,7 @@ fn where_e_and_not_e_and_e_is_null_partition_the_rows() {
     let (_c, _magoi, db) = setup_tables("sql_model_partition");
     let mut rng = Rng::new(102);
     let mut tx = db.begin().unwrap();
-    let rows = rows(&mut rng);
+    let rows = rows(&mut rng, 14);
     setup(&mut tx, &rows);
     let (mut failed, mut split) = (0, 0);
     for _ in 0..300 {

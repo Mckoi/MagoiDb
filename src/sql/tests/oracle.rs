@@ -1,0 +1,397 @@
+//! The scan as the oracle (`docs/index-picking-plan.md`, sections 9 and 11): twin tables
+//! of `model`'s columns, one with indexes and one with none, given the same rows, each
+//! with the column `id` the results are compared by. Random `WHERE`s, conjuncts an
+//! index can answer among others and random expressions of `model`'s generator, with
+//! random outputs, run on both twins and through `model`'s reference evaluator, which
+//! is written apart:
+//!
+//! - **The scan gives what the reference gives**: the same rows, or the same error at
+//!   the same span.
+//! - **Where the scan runs, the index plan gives the same rows**, run with each value of
+//!   `Ids` set in the plan the planner made, through `exec::run_with`: `Sorted` by id
+//!   always (a factor of 0) and by a walk always (the largest), both in the scan's
+//!   order; `InIndexOrder` in the index's order (the values of the index's columns by
+//!   `reference_cmp`, then the row id); `Any` with a factor of 0 in the index's order,
+//!   with the largest in the scan's, and with `WALK_FACTOR` in one of the two.
+//! - **Where the scan fails, the index plan** fails with an error the reference gives
+//!   for some row, or gives exactly the rows whose `WHERE` is TRUE, none of them a row
+//!   whose outputs fail.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
+use super::support::{Sim, setup_tables};
+use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
+use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::plan::{Access, Ids, Node, Plan};
+use crate::sql::{self, Error, Params};
+use crate::test_support::{Rng, reference_cmp};
+
+/// The indexed twin's indexes: one to three columns, every type, both collations, both
+/// forms of slots, unique and not.
+fn indexes() -> Vec<Index> {
+    vec![
+        Index::new("ix_id", &["id"]).unique(),
+        Index::new("ix_i", &["i"]),
+        Index::new("ix_r", &["r"]).without_prefix(),
+        Index::new("ix_t", &["t"]).with_prefix(),
+        Index::new("ix_n_i", &["n", "i"]),
+        Index::new("ix_b", &["b"]).with_prefix(),
+        Index::new("ix_o_t", &["o", "t"]),
+        Index::new("ix_i_r_n", &["i", "r", "n"]).without_prefix(),
+    ]
+}
+
+/// The twins, `ix` with the indexes and `sc` with none, each given `rows`. Their
+/// names are of one length, so that a query's spans are the same on both.
+fn twins(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) -> (Table, Table) {
+    let columns: Vec<Column> = COLUMNS
+        .iter()
+        .map(|(name, ty, collation)| match collation {
+            Some(c) => Column::new(*name, *ty).collate(*c),
+            None => Column::new(*name, *ty),
+        })
+        .collect();
+    let mut make = |name: &str, indexes: &[Index]| {
+        tx.create_table(&TableDef {
+            name,
+            columns: &columns,
+            indexes,
+        })
+        .unwrap()
+    };
+    let indexed = make("ix", &indexes());
+    let scanned = make("sc", &[]);
+    for row in rows {
+        tx.insert(&indexed, row).unwrap();
+        tx.insert(&scanned, row).unwrap();
+    }
+    // Row id order is `id` order, so that the test can sort by row id through `id`.
+    let ids: Vec<Value> = tx
+        .rows(&indexed, 0)
+        .unwrap()
+        .map(|r| r.unwrap().1[0].clone())
+        .collect();
+    let want: Vec<Value> = rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(ids, want);
+    (indexed, scanned)
+}
+
+/// A conjunct on column `c` that an index may answer, or one of the forms that it
+/// cannot: a comparison with a constant on either side, `IS NULL`, `IS NOT NULL`,
+/// `BETWEEN`, `IN` (NULLs among their constants), a NULL constant, `<>`, `NOT`, `NOT
+/// BETWEEN`, `NOT IN`, and on TEXT a written collation. A number column's constants are
+/// of the other number type now and then.
+fn conjunct(g: &mut Gen, c: usize) -> E {
+    let ty = COLUMNS[c].1;
+    let mut column = e(K::Col(c));
+    if ty == Type::Text && g.rng.one_in(4) {
+        column = e(K::Collate(Box::new(column), g.pick(&["binary", "nocase"])));
+    }
+    // A number column is compared with the other number type one time in three.
+    let of = |g: &mut Gen| match ty {
+        Type::Integer if g.rng.one_in(3) => Type::Real,
+        Type::Real if g.rng.one_in(3) => Type::Integer,
+        ty => ty,
+    };
+    let k = of(g);
+    let constant = e(K::Lit(g.literal(k)));
+    let op = g.pick(&["=", "<", "<=", ">", ">="]);
+    let compared = |a: E, b: E, op| e(K::Cmp(op, Box::new(a), Box::new(b)));
+    let literal = |g: &mut Gen| {
+        if g.rng.one_in(8) {
+            e(K::Lit(Value::Null))
+        } else {
+            let k = of(g);
+            e(K::Lit(g.literal(k)))
+        }
+    };
+    match g.rng.below(16) {
+        0..=4 => compared(column, constant, op),
+        5 | 6 => compared(constant, column, op),
+        7 => e(K::IsNull(Box::new(column), false)),
+        8 => e(K::IsNull(Box::new(column), true)),
+        9 => compared(column, e(K::Lit(Value::Null)), op),
+        10 => compared(column, constant, "<>"),
+        11 => e(K::Not(Box::new(compared(column, constant, "=")))),
+        12 | 13 => {
+            let high = literal(g);
+            let negated = g.rng.one_in(4);
+            e(K::Between(
+                Box::new(column),
+                Box::new(constant),
+                Box::new(high),
+                negated,
+            ))
+        }
+        _ => {
+            let n = g.rng.below(5);
+            let list = (0..n).map(|_| literal(g)).collect();
+            let negated = g.rng.one_in(4);
+            e(K::In(Box::new(column), list, negated))
+        }
+    }
+}
+
+/// A random `WHERE`: one to four conjuncts, most on the columns of one index, and now
+/// and then a random BOOLEAN of `model`'s generator.
+fn random_where(g: &mut Gen, indexes: &[Index]) -> E {
+    let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+    let focus: Vec<usize> = index
+        .columns()
+        .iter()
+        .map(|name| COLUMNS.iter().position(|c| c.0 == name).unwrap())
+        .collect();
+    let n = 1 + g.rng.below(4);
+    let mut list: Vec<E> = (0..n)
+        .map(|_| {
+            // One in five a random BOOLEAN of `model`'s generator, which may fail.
+            if g.rng.one_in(5) {
+                return g.of(Type::Boolean, 3);
+            }
+            let c = if g.rng.one_in(4) {
+                g.rng.below(COLUMNS.len() as u64) as usize
+            } else {
+                g.pick(&focus)
+            };
+            conjunct(g, c)
+        })
+        .collect();
+    if list.len() == 1 {
+        list.pop().unwrap()
+    } else {
+        e(K::Logic(true, list))
+    }
+}
+
+/// What the reference gives for one row of `SELECT id, outputs ... WHERE filter`.
+#[derive(Debug, Clone, PartialEq)]
+enum Outcome {
+    Skipped,
+    Kept(Vec<Value>),
+    /// The `WHERE` or an output fails.
+    Fails(Failure),
+}
+
+fn outcome(row: &[Value], filter: &E, outputs: &[E]) -> Outcome {
+    match model::eval(filter, row) {
+        Err(f) => Outcome::Fails(f),
+        Ok(v) if truth(&v) != Some(true) => Outcome::Skipped,
+        Ok(_) => {
+            let mut made = vec![row[0].clone()];
+            for o in outputs {
+                match model::eval(o, row) {
+                    Ok(v) => made.push(v),
+                    Err(f) => return Outcome::Fails(f),
+                }
+            }
+            Outcome::Kept(made)
+        }
+    }
+}
+
+/// The rows of a plan run, or its evaluation error's `what` and span.
+fn result(run: Result<sql::ResultSet, Error>, text: &str) -> model::Rows {
+    match run {
+        Ok(result) => Ok(result.rows().to_vec()),
+        Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// The access of a plan.
+fn access_of(plan: &Plan) -> &Access {
+    match &plan.0 {
+        Node::Query { access, .. } => access,
+        other => panic!("not a query: {other:?}"),
+    }
+}
+
+/// `kept` in the order of `index`: its columns' values, then the row id, which is the
+/// order of `id` here.
+fn in_index_order(kept: &mut [Vec<Value>], index: &Index, rows: &BTreeMap<i64, Vec<Value>>) {
+    let positions: Vec<usize> = index
+        .columns()
+        .iter()
+        .map(|name| COLUMNS.iter().position(|c| c.0 == name).unwrap())
+        .collect();
+    let id = |row: &[Value]| match row[0] {
+        Value::Integer(i) => i,
+        _ => unreachable!(),
+    };
+    kept.sort_by(|a, b| {
+        let (ra, rb) = (&rows[&id(a)], &rows[&id(b)]);
+        for &p in &positions {
+            let o = reference_cmp(COLUMNS[p].2 == Some("nocase"), &ra[p], &rb[p]);
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        id(a).cmp(&id(b))
+    });
+}
+
+/// A read of a plan: the ids it asks for, the factor, and the orders its rows may come
+/// in.
+type Read<'a> = (Ids, u64, &'a [&'a Vec<Vec<Value>>]);
+
+/// What the checks saw.
+#[derive(Debug, Default)]
+struct Seen {
+    by_index: BTreeMap<String, usize>,
+    scans: usize,
+    scan_failed: usize,
+    index_failed_too: usize,
+    scan_failed_index_ran: usize,
+    several_ranges: usize,
+    no_ranges: usize,
+    index_ran: usize,
+    rows: usize,
+}
+
+#[test]
+fn an_index_plan_gives_what_the_scan_gives() {
+    let (_c, _magoi, db) = setup_tables("sql_oracle");
+    let mut rng = Rng::new(401);
+    let rows = model::rows(&mut rng, 40);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    let by_id: BTreeMap<i64, Vec<Value>> = rows
+        .iter()
+        .map(|r| match r[0] {
+            Value::Integer(i) => (i, r.clone()),
+            _ => unreachable!(),
+        })
+        .collect();
+    let indexes = indexes();
+    let mut seen = Seen::default();
+    for _ in 0..1_000 {
+        let mut g = Gen { rng: &mut rng };
+        let mut filter = random_where(&mut g, &indexes);
+        let n = g.rng.below(3);
+        let mut outputs: Vec<E> = (0..n)
+            .map(|_| {
+                let ty = g.any_type();
+                g.of(ty, 2)
+            })
+            .collect();
+        let mut text = String::from("SELECT id");
+        for o in outputs.iter_mut() {
+            text.push_str(", ");
+            write(o, &mut text);
+        }
+        let from = text.len();
+        text.push_str(" FROM sc WHERE ");
+        write(&mut filter, &mut text);
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        // The scan, against the reference.
+        let prepared = sql::prepare(&text).unwrap();
+        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        assert_eq!(scan, model::reference(&rows, &filter, &outputs), "{text}");
+        // The index plan, against the scan.
+        let prepared = sql::prepare(&on_index).unwrap();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let index = match access_of(&plan) {
+            Access::Scan => None,
+            Access::Index { index, ranges, .. } => {
+                match ranges.len() {
+                    0 => seen.no_ranges += 1,
+                    1 => {}
+                    _ => seen.several_ranges += 1,
+                }
+                Some(
+                    indexes
+                        .iter()
+                        .find(|ix| ix.name() == index)
+                        .unwrap()
+                        .clone(),
+                )
+            }
+        };
+        let Some(index) = index else {
+            seen.scans += 1;
+            let got = result(exec::run(&mut tx, plan), &on_index);
+            assert_eq!(got, scan, "{on_index}");
+            continue;
+        };
+        *seen.by_index.entry(index.name().to_string()).or_default() += 1;
+        let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
+        let in_scan_order: Vec<Vec<Value>> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Kept(row) => Some(row.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut in_order = in_scan_order.clone();
+        in_index_order(&mut in_order, &index, &by_id);
+        // A row whose `WHERE` is TRUE and whose outputs fail.
+        let outputs_fail = rows.iter().zip(&outcomes).any(|(row, o)| {
+            matches!(o, Outcome::Fails(_))
+                && truth(&model::eval(&filter, row).unwrap_or(Value::Null)) == Some(true)
+        });
+        // Section 9's rule, for rows given in the order `kept` is in.
+        let fits = |got: &model::Rows, kept: &Vec<Vec<Value>>| match (&scan, got) {
+            (Ok(_), Ok(rows)) => rows == kept,
+            (Ok(_), Err(_)) => false,
+            (Err(_), Err(f)) => outcomes.contains(&Outcome::Fails(*f)),
+            (Err(_), Ok(rows)) => rows == kept && !outputs_fail,
+        };
+        let (scan_order, index_order) = (&in_scan_order, &in_order);
+        let reads: [Read<'_>; 6] = [
+            (Ids::Sorted, 0, &[scan_order]),
+            (Ids::Sorted, u64::MAX, &[scan_order]),
+            (Ids::InIndexOrder, WALK_FACTOR, &[index_order]),
+            (Ids::Any, 0, &[index_order]),
+            (Ids::Any, u64::MAX, &[scan_order]),
+            (Ids::Any, WALK_FACTOR, &[index_order, scan_order]),
+        ];
+        for (ids, factor, orders) in reads {
+            let mut plan = Plan(plan.0.clone());
+            match &mut plan.0 {
+                Node::Query {
+                    access: Access::Index { ids: made, .. },
+                    ..
+                } => {
+                    assert_eq!(*made, Ids::Any, "{on_index}");
+                    *made = ids;
+                }
+                other => panic!("{other:?}"),
+            }
+            let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+            assert!(
+                orders.iter().any(|kept| fits(&got, kept)),
+                "{on_index}, {ids:?} with {factor}: {got:?}"
+            );
+            if (ids, factor) == (Ids::Any, WALK_FACTOR) {
+                match &got {
+                    Ok(r) => {
+                        seen.index_ran += 1;
+                        seen.rows += r.len();
+                        if scan.is_err() {
+                            seen.scan_failed_index_ran += 1;
+                        }
+                    }
+                    Err(_) => seen.index_failed_too += 1,
+                }
+                if scan.is_err() {
+                    seen.scan_failed += 1;
+                }
+            }
+        }
+    }
+    eprintln!("oracle: {seen:?}");
+    assert!(seen.by_index.len() == indexes.len(), "{seen:?}");
+    assert!(seen.by_index.values().all(|&n| n > 3), "{seen:?}");
+    assert!(
+        seen.scans > 50 && seen.index_ran > 300 && seen.rows > 1_000,
+        "{seen:?}"
+    );
+    assert!(seen.several_ranges > 30 && seen.no_ranges > 10, "{seen:?}");
+    assert!(seen.scan_failed_index_ran > 10, "{seen:?}");
+    assert!(
+        seen.scan_failed > 10 && seen.index_failed_too > 5,
+        "{seen:?}"
+    );
+}

@@ -1,0 +1,937 @@
+//! Picking an index (`docs/index-picking-plan.md`, sections 3, 4 and 6): which access
+//! the planner makes for a `WHERE`, read from the plan's `Debug` form, whose `access`
+//! a helper cuts out. Each form of section 3 that is usable and each that is not; a
+//! constant on the left; a parameter, and a NULL one; each line of the rule and each
+//! tie; the collations; an index the handle cannot open; a dropped column and an added
+//! one; a table made, given rows and given an index in one transaction; a system table;
+//! and `create_plan` reading no index.
+
+use super::support::{Sim, model_err, query, run, run_committed, setup_tables};
+use crate::collections::AsciiCaseInsensitive;
+use crate::model::tables::{self, Collations, Column, Db, Tx, Type, Value};
+use crate::sql::{self, Params};
+
+/// The plan's `Debug` form for `text` with `params`.
+#[track_caller]
+fn plan_with(tx: &Tx<Sim>, text: &str, params: &Params) -> String {
+    let prepared = sql::prepare(text).unwrap();
+    match sql::create_plan(tx, &prepared, params) {
+        Ok(plan) => format!("{plan:?}"),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// The `access` of a plan's `Debug` form.
+fn access(debug: &str) -> &str {
+    let start = debug.find(", access: ").expect("an access") + ", access: ".len();
+    let end = debug.find(", filter: ").expect("a filter");
+    &debug[start..end]
+}
+
+/// The `filter` of a plan's `Debug` form.
+fn filter(debug: &str) -> &str {
+    let start = debug.find(", filter: ").expect("a filter") + ", filter: ".len();
+    let end = debug.find(", output: ").expect("the outputs");
+    &debug[start..end]
+}
+
+/// The index the plan of `SELECT * FROM <table> WHERE <where_text>` reads, or `scan`.
+#[track_caller]
+fn picked(tx: &Tx<Sim>, table: &str, where_text: &str) -> String {
+    let debug = plan_with(
+        tx,
+        &format!("SELECT * FROM {table} WHERE {where_text}"),
+        &Params::new(),
+    );
+    let access = access(&debug);
+    if access == "Scan" {
+        return "scan".into();
+    }
+    let rest = access.strip_prefix("Index { index: \"").expect("an index");
+    rest[..rest.find('"').unwrap()].to_string()
+}
+
+/// One range of an index on one column, as the `Debug` form shows it.
+fn one(index: &str, from: &str, to: &str) -> String {
+    format!(
+        "Index {{ index: \"{index}\", ranges: [Range {{ from: {from}, to: {to} }}], ids: Any }}"
+    )
+}
+
+const SCHEMA: &[&str] = &[
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, c INTEGER, d INTEGER, s TEXT, \
+     n TEXT COLLATE nocase, r REAL, o BOOLEAN, x BLOB)",
+    "CREATE INDEX t_c ON t (c)",
+    "CREATE INDEX t_s ON t (s)",
+    "CREATE INDEX t_n ON t (n)",
+    "CREATE INDEX t_r ON t (r)",
+    "CREATE INDEX t_o ON t (o)",
+    "CREATE INDEX t_x ON t (x)",
+];
+
+fn make(db: &Db<Sim>, statements: &[&str]) {
+    let mut tx = db.begin().unwrap();
+    for text in statements {
+        run(&mut tx, text).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Each usable form of section 3, and the ranges it gives.
+#[test]
+fn each_usable_form_and_its_ranges() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_forms");
+    make(&db, SCHEMA);
+    let tx = db.begin().unwrap();
+    let null = "Excluded([Null])";
+    let five = "[Integer(5)]";
+    let cases: &[(&str, String)] = &[
+        (
+            "c = 5",
+            one(
+                "t_c",
+                &format!("Included({five})"),
+                &format!("Included({five})"),
+            ),
+        ),
+        (
+            "5 = c",
+            one(
+                "t_c",
+                &format!("Included({five})"),
+                &format!("Included({five})"),
+            ),
+        ),
+        ("c < 5", one("t_c", null, &format!("Excluded({five})"))),
+        ("c <= 5", one("t_c", null, &format!("Included({five})"))),
+        (
+            "c > 5",
+            one("t_c", &format!("Excluded({five})"), "Unbounded"),
+        ),
+        (
+            "c >= 5",
+            one("t_c", &format!("Included({five})"), "Unbounded"),
+        ),
+        // A constant on the left, the operator reversed.
+        ("5 > c", one("t_c", null, &format!("Excluded({five})"))),
+        ("5 >= c", one("t_c", null, &format!("Included({five})"))),
+        (
+            "5 < c",
+            one("t_c", &format!("Excluded({five})"), "Unbounded"),
+        ),
+        (
+            "5 <= c",
+            one("t_c", &format!("Included({five})"), "Unbounded"),
+        ),
+        (
+            "c IS NULL",
+            one("t_c", "Included([Null])", "Included([Null])"),
+        ),
+        ("c IS NOT NULL", one("t_c", null, "Unbounded")),
+        (
+            "c > 1 AND c < 5",
+            one(
+                "t_c",
+                "Excluded([Integer(1)])",
+                &format!("Excluded({five})"),
+            ),
+        ),
+        // Folded constants.
+        (
+            "c = 2 + 3",
+            one(
+                "t_c",
+                &format!("Included({five})"),
+                &format!("Included({five})"),
+            ),
+        ),
+        (
+            "c = -5",
+            one("t_c", "Included([Integer(-5)])", "Included([Integer(-5)])"),
+        ),
+        (
+            "id = 5",
+            one(
+                "t_pkey",
+                &format!("Included({five})"),
+                &format!("Included({five})"),
+            ),
+        ),
+        (
+            "s = 'a'",
+            one("t_s", "Included([Text(\"a\")])", "Included([Text(\"a\")])"),
+        ),
+        (
+            "s = 'a' COLLATE binary",
+            one("t_s", "Included([Text(\"a\")])", "Included([Text(\"a\")])"),
+        ),
+        (
+            "n = 'a'",
+            one("t_n", "Included([Text(\"a\")])", "Included([Text(\"a\")])"),
+        ),
+        (
+            "n COLLATE nocase = 'a'",
+            one("t_n", "Included([Text(\"a\")])", "Included([Text(\"a\")])"),
+        ),
+        (
+            "'a' COLLATE nocase = n",
+            one("t_n", "Included([Text(\"a\")])", "Included([Text(\"a\")])"),
+        ),
+        (
+            "r = 1.5",
+            one("t_r", "Included([Real(1.5)])", "Included([Real(1.5)])"),
+        ),
+        (
+            "o = TRUE",
+            one(
+                "t_o",
+                "Included([Boolean(true)])",
+                "Included([Boolean(true)])",
+            ),
+        ),
+        (
+            "x = x'01'",
+            one("t_x", "Included([Blob([1])])", "Included([Blob([1])])"),
+        ),
+    ];
+    for (where_text, want) in cases {
+        let debug = plan_with(
+            &tx,
+            &format!("SELECT * FROM t WHERE {where_text}"),
+            &Params::new(),
+        );
+        assert_eq!(access(&debug), want, "{where_text}");
+        assert_eq!(filter(&debug), "None", "{where_text}");
+    }
+    // A parameter is its value; a NULL one gives no bound.
+    let text = "SELECT * FROM t WHERE c = ?";
+    let debug = plan_with(&tx, text, &Params::positional([Value::Integer(5)]));
+    assert_eq!(access(&debug), cases[0].1);
+    let debug = plan_with(&tx, text, &Params::positional([Value::Null]));
+    assert_eq!(access(&debug), "Scan");
+}
+
+/// The forms that use no index: the scan, with the whole filter.
+#[test]
+fn the_forms_that_are_not_usable() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_not_usable");
+    make(&db, SCHEMA);
+    let tx = db.begin().unwrap();
+    let cases = [
+        "c <> 5",
+        "NOT c = 5",
+        "NOT (c > 5)",
+        "c = d",
+        "c + 0 = 5",
+        "c = d + 1",
+        "CAST(c AS INTEGER) = 5",
+        "c = 1 OR c = 2",
+        "c = NULL",
+        "NULL = c",
+        "c < NULL",
+        "c = 1 / 0",
+        "c NOT BETWEEN 1 AND 2",
+        "c NOT IN (1, 2)",
+        "d = 5",
+        "s COLLATE nocase = 'a'",
+        "n = 'a' COLLATE binary",
+        "n COLLATE binary = 'a'",
+        "o",
+        "NOT o",
+        "o IS TRUE",
+        "o IS FALSE",
+        "o IS NOT TRUE",
+        "TRUE",
+        "NULL",
+        "c IS NULL OR c = 1",
+    ];
+    for where_text in cases {
+        let debug = plan_with(
+            &tx,
+            &format!("SELECT * FROM t WHERE {where_text}"),
+            &Params::new(),
+        );
+        assert_eq!(access(&debug), "Scan", "{where_text}");
+        assert!(filter(&debug).starts_with("Some("), "{where_text}: {debug}");
+    }
+    // `c = 1 / 0` stays to fail where a row reaches it, and no row does.
+    assert!(query(&mut db.begin().unwrap(), "SELECT * FROM t WHERE c = 1 / 0").is_empty());
+}
+
+/// What leaves the filter: the conjuncts the ranges answer, every bound on the range's
+/// column among them. The rest stay, in the order written.
+#[test]
+fn the_filter_left() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_filter");
+    make(&db, SCHEMA);
+    let tx = db.begin().unwrap();
+    let plan = |w: &str| plan_with(&tx, &format!("SELECT * FROM t WHERE {w}"), &Params::new());
+    let c = |op: &str, k: i64| {
+        format!("Compare {{ op: {op}, left: Column(1), right: Const(Integer({k})), by: Index(None)")
+    };
+    let d = |op: &str, k: i64| {
+        format!("Compare {{ op: {op}, left: Column(2), right: Const(Integer({k})), by: Index(None)")
+    };
+    // One conjunct left.
+    let debug = plan("c = 5 AND d = 1");
+    assert!(
+        filter(&debug).starts_with(&format!("Some({}", d("Eq", 1))),
+        "{debug}"
+    );
+    // Several, in the order written, around the one taken.
+    let debug = plan("d = 1 AND c = 5 AND d > 0");
+    let f = filter(&debug);
+    assert!(
+        f.starts_with(&format!(
+            "Some(Logical {{ op: And, operands: [{}",
+            d("Eq", 1)
+        )),
+        "{f}"
+    );
+    assert!(f.contains(&d("Gt", 0)) && !f.contains(&c("Eq", 5)), "{f}");
+    // The tightest bounds, an excluded one tighter than an included one of the same
+    // value; the looser ones leave too, since the ranges hold them.
+    let debug = plan("c > 1 AND c >= 3 AND c < 9 AND c <= 9");
+    assert_eq!(
+        access(&debug),
+        one("t_c", "Included([Integer(3)])", "Excluded([Integer(9)])")
+    );
+    assert_eq!(filter(&debug), "None");
+    let debug = plan("c >= 3 AND c > 3 AND c IS NOT NULL");
+    assert_eq!(
+        access(&debug),
+        one("t_c", "Excluded([Integer(3)])", "Unbounded")
+    );
+    assert_eq!(filter(&debug), "None");
+    let debug = plan("c >= 3 AND 3 <= c");
+    assert_eq!(
+        access(&debug),
+        one("t_c", "Included([Integer(3)])", "Unbounded")
+    );
+    assert_eq!(filter(&debug), "None");
+    // What else is written stays, in the order written, around the bounds.
+    let debug = plan("d = 1 AND c > 1 AND c < 9 AND d > 0");
+    let f = filter(&debug);
+    assert!(
+        f.starts_with(&format!(
+            "Some(Logical {{ op: And, operands: [{}",
+            d("Eq", 1)
+        )),
+        "{f}"
+    );
+    assert!(f.contains(&d("Gt", 0)) && !f.contains(&c("Gt", 1)), "{f}");
+    // A column with points keeps its bounds in the filter, whichever comes first; of
+    // two points conjuncts, the first written is taken.
+    for w in ["c = 5 AND c > 1", "c > 1 AND c = 5"] {
+        let debug = plan(w);
+        assert_eq!(
+            access(&debug),
+            one("t_c", "Included([Integer(5)])", "Included([Integer(5)])")
+        );
+        assert!(
+            filter(&debug).starts_with(&format!("Some({}", c("Gt", 1))),
+            "{w}: {debug}"
+        );
+    }
+    let debug = plan("c = 5 AND c = 6");
+    assert_eq!(
+        access(&debug),
+        one("t_c", "Included([Integer(5)])", "Included([Integer(5)])")
+    );
+    assert!(
+        filter(&debug).starts_with(&format!("Some({}", c("Eq", 6))),
+        "{debug}"
+    );
+    // Bounds that cross need nothing.
+    let debug = plan("c > 5 AND c < 3");
+    assert_eq!(
+        access(&debug),
+        one("t_c", "Excluded([Integer(5)])", "Excluded([Integer(3)])")
+    );
+    assert_eq!(filter(&debug), "None");
+}
+
+/// The ranges of an index, as the `Debug` form shows them: each `(from, to)`.
+fn several(index: &str, ranges: &[(&str, &str)]) -> String {
+    let ranges: Vec<String> = ranges
+        .iter()
+        .map(|(from, to)| format!("Range {{ from: {from}, to: {to} }}"))
+        .collect();
+    format!(
+        "Index {{ index: \"{index}\", ranges: [{}], ids: Any }}",
+        ranges.join(", ")
+    )
+}
+
+/// `BETWEEN` and `IN` (section 3), the points of an `IN` kept once and in the index's
+/// order, several ranges of two columns, and the limit of 64.
+#[test]
+fn between_in_and_several_ranges() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_between_in");
+    let mut schema = SCHEMA.to_vec();
+    schema.extend([
+        "CREATE TABLE p (a INTEGER, b INTEGER, c INTEGER)",
+        "CREATE INDEX p_ab ON p (a, b)",
+        "CREATE TABLE q (a INTEGER, b INTEGER, c INTEGER)",
+        "CREATE INDEX q_abc ON q (a, b, c)",
+    ]);
+    make(&db, &schema);
+    let tx = db.begin().unwrap();
+    let plan =
+        |t: &str, w: &str| plan_with(&tx, &format!("SELECT * FROM {t} WHERE {w}"), &Params::new());
+    let int = |k: i64| format!("[Integer({k})]");
+    let point = |k: &str| (format!("Included({k})"), format!("Included({k})"));
+    let points = |index: &str, keys: &[String]| {
+        let pairs: Vec<(String, String)> = keys.iter().map(|k| point(k)).collect();
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        several(index, &refs)
+    };
+    let cases: Vec<(&str, &str, String, &str)> = vec![
+        (
+            "t",
+            "c BETWEEN 1 AND 5",
+            one("t_c", "Included([Integer(1)])", "Included([Integer(5)])"),
+            "None",
+        ),
+        (
+            "t",
+            "c BETWEEN 5 AND 1",
+            one("t_c", "Included([Integer(5)])", "Included([Integer(1)])"),
+            "None",
+        ),
+        (
+            "t",
+            "c IN (3, 1, 2)",
+            points("t_c", &[int(1), int(2), int(3)]),
+            "None",
+        ),
+        ("t", "c IN (1, 1)", points("t_c", &[int(1)]), "None"),
+        ("t", "c IN (1, NULL)", points("t_c", &[int(1)]), "None"),
+        ("t", "c IN (2)", points("t_c", &[int(2)]), "None"),
+        ("t", "c IN ()", several("t_c", &[]), "None"),
+        ("t", "c IN (NULL)", several("t_c", &[]), "None"),
+        ("t", "c IN (NULL, NULL)", several("t_c", &[]), "None"),
+        (
+            "t",
+            "n IN ('a', 'A', 'b')",
+            points("t_n", &["[Text(\"a\")]".into(), "[Text(\"b\")]".into()]),
+            "None",
+        ),
+        (
+            "t",
+            "s IN ('b', 'B', 'a')",
+            points(
+                "t_s",
+                &[
+                    "[Text(\"B\")]".into(),
+                    "[Text(\"a\")]".into(),
+                    "[Text(\"b\")]".into(),
+                ],
+            ),
+            "None",
+        ),
+        // Several ranges of two columns, in the index's order.
+        (
+            "p",
+            "b IN (4, 3) AND a IN (2, 1)",
+            points(
+                "p_ab",
+                &[
+                    "[Integer(1), Integer(3)]".into(),
+                    "[Integer(1), Integer(4)]".into(),
+                    "[Integer(2), Integer(3)]".into(),
+                    "[Integer(2), Integer(4)]".into(),
+                ],
+            ),
+            "None",
+        ),
+        (
+            "p",
+            "a IN (2, 1) AND b > 5",
+            several(
+                "p_ab",
+                &[
+                    (
+                        "Excluded([Integer(1), Integer(5)])",
+                        "Included([Integer(1)])",
+                    ),
+                    (
+                        "Excluded([Integer(2), Integer(5)])",
+                        "Included([Integer(2)])",
+                    ),
+                ],
+            ),
+            "None",
+        ),
+        (
+            "p",
+            "a = 1 AND b < 5",
+            several(
+                "p_ab",
+                &[(
+                    "Excluded([Integer(1), Null])",
+                    "Excluded([Integer(1), Integer(5)])",
+                )],
+            ),
+            "None",
+        ),
+        (
+            "p",
+            "a IS NULL AND b BETWEEN 2 AND 3",
+            several(
+                "p_ab",
+                &[(
+                    "Included([Null, Integer(2)])",
+                    "Included([Null, Integer(3)])",
+                )],
+            ),
+            "None",
+        ),
+    ];
+    for (t, w, want, left) in &cases {
+        let debug = plan(t, w);
+        assert_eq!(access(&debug), want, "{w}");
+        assert_eq!(filter(&debug), *left, "{w}");
+    }
+    // Not usable: `NOT`, a NULL bound, an element not a constant, one element in
+    // another collation.
+    for w in [
+        "c NOT BETWEEN 1 AND 5",
+        "c BETWEEN NULL AND 5",
+        "c BETWEEN 1 AND NULL",
+        "c BETWEEN 1 AND d",
+        "c BETWEEN d AND 5",
+        "c NOT IN (1, 2)",
+        "c IN (1, d)",
+        "s IN ('a', 'b' COLLATE nocase)",
+        "s COLLATE nocase IN ('a', 'b')",
+        "n IN ('a', 'b' COLLATE binary)",
+        "1 BETWEEN c AND 5",
+        "1 IN (c, d)",
+        // The two bounds of a `BETWEEN` each in its own order: one written collation
+        // other than the column's keeps it out, on either bound.
+        "s BETWEEN 'a' AND 'B' COLLATE nocase",
+        "s BETWEEN 'a' COLLATE nocase AND 'B'",
+        "n BETWEEN 'a' AND 'B' COLLATE binary",
+        "n BETWEEN 'a' COLLATE binary AND 'B'",
+    ] {
+        assert_eq!(access(&plan("t", w)), "Scan", "{w}");
+    }
+    // A `BETWEEN` leaves the filter whether or not its bounds were the tightest:
+    // every bound on the range's column does.
+    let cases = [
+        (
+            "c BETWEEN 1 AND 10 AND c < 5",
+            "Included([Integer(1)])",
+            "Excluded([Integer(5)])",
+        ),
+        (
+            "c BETWEEN 1 AND 10 AND c BETWEEN 2 AND 8",
+            "Included([Integer(2)])",
+            "Included([Integer(8)])",
+        ),
+        (
+            "c BETWEEN 1 AND 8 AND c BETWEEN 2 AND 10",
+            "Included([Integer(2)])",
+            "Included([Integer(8)])",
+        ),
+        (
+            "c BETWEEN 1 AND 10 AND c >= 1",
+            "Included([Integer(1)])",
+            "Included([Integer(10)])",
+        ),
+    ];
+    for (w, from, to) in cases {
+        let debug = plan("t", w);
+        assert_eq!(access(&debug), one("t_c", from, to), "{w}");
+        assert_eq!(filter(&debug), "None", "{w}");
+    }
+    // A bound on a column with points is no part of a range, and stays: `a > 0` beside
+    // `a = 1`, unlike the bounds on `b`.
+    let debug = plan(
+        "p",
+        "a = 1 AND a > 0 AND b > 2 AND b BETWEEN 1 AND 9 AND b >= 3",
+    );
+    assert_eq!(
+        access(&debug),
+        several(
+            "p_ab",
+            &[(
+                "Included([Integer(1), Integer(3)])",
+                "Included([Integer(1), Integer(9)])"
+            )]
+        )
+    );
+    let a_above = "Some(Compare { op: Gt, left: Column(0), right: Const(Integer(0))";
+    assert!(filter(&debug).starts_with(a_above), "{debug}");
+    // The first points conjunct of a column is taken, an `IN` or not.
+    let debug = plan("t", "c IN (1, 2) AND c = 2");
+    assert_eq!(access(&debug), points("t_c", &[int(1), int(2)]));
+    // The limit: 64 ranges, and past it the `IN` is not taken and the walk stops.
+    let list = |n: i64| {
+        (1..=n)
+            .map(|k| k.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ranges_of = |debug: &str| access(debug).matches("Range {").count();
+    assert_eq!(ranges_of(&plan("t", &format!("c IN ({})", list(64)))), 64);
+    assert_eq!(access(&plan("t", &format!("c IN ({})", list(65)))), "Scan");
+    // Equal points count once toward it.
+    assert_eq!(
+        ranges_of(&plan("t", &format!("c IN ({}, {})", list(64), list(64)))),
+        64
+    );
+    let debug = plan("p", &format!("a IN ({}) AND b IN ({})", list(8), list(8)));
+    assert_eq!((ranges_of(&debug), filter(&debug)), (64, "None"));
+    let debug = plan("p", &format!("a IN ({}) AND b IN ({})", list(8), list(9)));
+    assert_eq!(ranges_of(&debug), 8);
+    assert!(
+        filter(&debug).starts_with("Some(In { operand: Column(1)"),
+        "{debug}"
+    );
+    let debug = plan("p", &format!("a IN ({}) AND b > 2", list(64)));
+    assert_eq!((ranges_of(&debug), filter(&debug)), (64, "None"));
+    // Past the limit on a column that is not the index's last, the walk stops there:
+    // nothing after it is taken, and it all stays in the filter.
+    let debug = plan("q", &format!("a IN ({}) AND b = 5", list(65)));
+    assert_eq!(access(&debug), "Scan", "{debug}");
+    let debug = plan("q", &format!("a = 1 AND b IN ({}) AND c = 3", list(65)));
+    assert_eq!(access(&debug), points("q_abc", &[int(1)]), "{debug}");
+    let f = filter(&debug);
+    assert!(
+        f.starts_with("Some(Logical { op: And, operands: [In { operand: Column(1)"),
+        "{f}"
+    );
+    assert!(
+        f.contains("Compare { op: Eq, left: Column(2), right: Const(Integer(3))"),
+        "{f}"
+    );
+    drop(tx);
+    // The same queries give the scan's rows.
+    let mut tx = db.begin().unwrap();
+    let q = tx.table("q").unwrap().unwrap();
+    for a in 1..=2 {
+        for b in 0..70 {
+            for c in 3..=4 {
+                tx.insert(&q, &[a, b, c].map(Value::Integer)).unwrap();
+            }
+        }
+    }
+    for w in [
+        format!("a IN ({}) AND b = 5", list(65)),
+        format!("a = 1 AND b IN ({}) AND c = 3", list(65)),
+        format!("a IN ({}) AND b IN (5, 6) AND c > 3", list(65)),
+    ] {
+        let through = query(&mut tx, &format!("SELECT a, b, c FROM q WHERE {w}"));
+        let scanned = query(
+            &mut tx,
+            &format!("SELECT a, b, c FROM q WHERE ({w}) OR FALSE"),
+        );
+        let sorted = |mut rows: Vec<Vec<Value>>| {
+            rows.sort_by_key(|r| format!("{r:?}"));
+            rows
+        };
+        assert!(!scanned.is_empty(), "{w}");
+        assert_eq!(sorted(through), sorted(scanned), "{w}");
+    }
+}
+
+/// An INTEGER column against a REAL, and a REAL column against an INTEGER (section 5):
+/// the constant's cut in the column's order.
+#[test]
+fn an_integer_against_a_real() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_numbers");
+    make(&db, SCHEMA);
+    let tx = db.begin().unwrap();
+    let null = "Excluded([Null])";
+    let none = "Index { index: \"t_c\", ranges: [], ids: Any }";
+    let cases: &[(&str, String)] = &[
+        ("c = 1.5", none.to_string()),
+        ("c = -0.0", none.to_string()),
+        (
+            "c = 2.0",
+            one("t_c", "Included([Integer(2)])", "Included([Integer(2)])"),
+        ),
+        ("c > 1.5", one("t_c", "Excluded([Integer(1)])", "Unbounded")),
+        ("1.5 < c", one("t_c", "Excluded([Integer(1)])", "Unbounded")),
+        (
+            "c >= 1.5",
+            one("t_c", "Excluded([Integer(1)])", "Unbounded"),
+        ),
+        (
+            "c >= -1.5",
+            one("t_c", "Included([Integer(-1)])", "Unbounded"),
+        ),
+        ("c < -0.5", one("t_c", null, "Excluded([Integer(0)])")),
+        ("c <= -0.0", one("t_c", null, "Excluded([Integer(0)])")),
+        ("c < 0.0", one("t_c", null, "Excluded([Integer(0)])")),
+        ("c <= 2.0", one("t_c", null, "Included([Integer(2)])")),
+        (
+            "c < 1e300",
+            one("t_c", null, &format!("Included([Integer({})])", i64::MAX)),
+        ),
+        (
+            "c > -1e300",
+            one(
+                "t_c",
+                &format!("Included([Integer({})])", i64::MIN),
+                "Unbounded",
+            ),
+        ),
+        (
+            "c BETWEEN 0.5 AND 2.5",
+            one("t_c", "Excluded([Integer(0)])", "Included([Integer(2)])"),
+        ),
+        (
+            "c IN (2, 1.5, 1.0)",
+            several(
+                "t_c",
+                &[
+                    ("Included([Integer(1)])", "Included([Integer(1)])"),
+                    ("Included([Integer(2)])", "Included([Integer(2)])"),
+                ],
+            ),
+        ),
+        (
+            "r = 5",
+            one("t_r", "Included([Real(5.0)])", "Included([Real(5.0)])"),
+        ),
+        ("r > 5", one("t_r", "Excluded([Real(5.0)])", "Unbounded")),
+        (
+            "r = 0",
+            one("t_r", "Included([Real(0.0)])", "Included([Real(0.0)])"),
+        ),
+        // 2^53 + 1, just above the REAL 2^53.
+        (
+            "r = 9007199254740993",
+            "Index { index: \"t_r\", ranges: [], ids: Any }".to_string(),
+        ),
+        (
+            "r < 9007199254740993",
+            one("t_r", null, "Included([Real(9007199254740992.0)])"),
+        ),
+        (
+            "r >= 9007199254740993",
+            one("t_r", "Excluded([Real(9007199254740992.0)])", "Unbounded"),
+        ),
+        (
+            "r IN (1, 2.5)",
+            several(
+                "t_r",
+                &[
+                    ("Included([Real(1.0)])", "Included([Real(1.0)])"),
+                    ("Included([Real(2.5)])", "Included([Real(2.5)])"),
+                ],
+            ),
+        ),
+    ];
+    for (where_text, want) in cases {
+        let debug = plan_with(
+            &tx,
+            &format!("SELECT * FROM t WHERE {where_text}"),
+            &Params::new(),
+        );
+        assert_eq!(access(&debug), want, "{where_text}");
+        assert_eq!(filter(&debug), "None", "{where_text}");
+    }
+}
+
+/// Each line of section 6's rule, and each tie broken by the next.
+#[test]
+fn the_rule() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_rule");
+    make(
+        &db,
+        &[
+            // A unique index with points on every column, over more points.
+            "CREATE TABLE u1 (a INTEGER, b INTEGER)",
+            "CREATE INDEX u1_ab ON u1 (a, b)",
+            "CREATE UNIQUE INDEX u1_a ON u1 (a)",
+            // Two such: more points.
+            "CREATE TABLE u2 (a INTEGER, b INTEGER)",
+            "CREATE UNIQUE INDEX u2_a ON u2 (a)",
+            "CREATE UNIQUE INDEX u2_ab ON u2 (a, b)",
+            // A unique index without points on every column counts as any other.
+            "CREATE TABLE u3 (a INTEGER, b INTEGER, c INTEGER)",
+            "CREATE UNIQUE INDEX u3_ab ON u3 (a, b)",
+            "CREATE INDEX u3_ac ON u3 (a, c)",
+            // The range on the next column: both bounds, then one, then none.
+            "CREATE TABLE g (a INTEGER, b INTEGER, c INTEGER, e INTEGER)",
+            "CREATE INDEX g_ab ON g (a, b)",
+            "CREATE INDEX g_ac ON g (a, c)",
+            "CREATE INDEX g_ae ON g (a, e)",
+            // Fewer columns.
+            "CREATE TABLE f (a INTEGER, b INTEGER, c INTEGER)",
+            "CREATE INDEX f_abc ON f (a, b, c)",
+            "CREATE INDEX f_ab ON f (a, b)",
+            "CREATE INDEX f_a ON f (a)",
+            // The order defined.
+            "CREATE TABLE o (a INTEGER)",
+            "CREATE INDEX o_1 ON o (a)",
+            "CREATE INDEX o_2 ON o (a)",
+        ],
+    );
+    let tx = db.begin().unwrap();
+    let cases = [
+        ("u1", "a = 1 AND b = 2", "u1_a"),
+        ("u1", "a = 1", "u1_a"),
+        ("u1", "a > 1", "u1_a"),
+        ("u2", "a = 1 AND b = 2", "u2_ab"),
+        ("u2", "a = 1", "u2_a"),
+        ("u2", "a = 1 AND b > 2", "u2_a"),
+        ("u3", "a = 1 AND c = 2", "u3_ac"),
+        ("u3", "a = 1 AND b = 2", "u3_ab"),
+        ("u3", "a = 1", "u3_ab"),
+        ("g", "a = 1 AND b > 2 AND c > 1 AND c < 5", "g_ac"),
+        ("g", "a = 1 AND b > 2 AND e IS NOT NULL", "g_ab"),
+        ("g", "a = 1 AND e < 2", "g_ae"),
+        ("g", "a = 1", "g_ab"),
+        // More columns with points before the better range: `g_ab` has two points and
+        // no range, `g_ac` one point and both bounds.
+        ("g", "a = 1 AND b = 2 AND c > 1 AND c < 5", "g_ab"),
+        ("g", "b = 1", "scan"),
+        ("f", "a = 1", "f_a"),
+        ("f", "a = 1 AND b = 2", "f_ab"),
+        ("f", "a = 1 AND b = 2 AND c = 3", "f_abc"),
+        ("f", "a = 1 AND b = 2 AND c > 3", "f_abc"),
+        ("f", "a > 1", "f_a"),
+        ("o", "a = 1", "o_1"),
+        ("o", "a > 0", "o_1"),
+    ];
+    for (table, where_text, want) in cases {
+        assert_eq!(
+            picked(&tx, table, where_text),
+            want,
+            "{table}: {where_text}"
+        );
+    }
+}
+
+/// An index is picked by its columns' own collations; one the handle cannot open is
+/// passed over, and the query is a scan, which runs.
+#[test]
+fn an_index_the_handle_cannot_open() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_open");
+    make(
+        &db,
+        &[
+            "CREATE TABLE h (i INTEGER, n TEXT COLLATE nocase)",
+            "CREATE INDEX h_in ON h (i, n)",
+        ],
+    );
+    let mut tx = db.begin().unwrap();
+    let table = tx.table("h").unwrap().unwrap();
+    for (i, n) in [(1, "a"), (1, "B"), (2, "c")] {
+        tx.insert(&table, &[Value::Integer(i), Value::text(n)])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let tx = db.begin().unwrap();
+    assert_eq!(picked(&tx, "h", "i = 1"), "h_in");
+    let lacking = Db::with_collations(db.partition(), Collations::new().without("nocase")).unwrap();
+    let mut tx = lacking.begin().unwrap();
+    assert_eq!(picked(&tx, "h", "i = 1"), "scan");
+    assert_eq!(
+        query(&mut tx, "SELECT i FROM h WHERE i = 1"),
+        [[Value::Integer(1)], [Value::Integer(1)]]
+    );
+}
+
+/// The known limit (section 6): a handle that has a collation's name but not the prefix
+/// function the index was built with picks the index, and the query fails where a scan
+/// would run. The plan is made all the same: `create_plan` opens no index.
+#[test]
+fn create_plan_opens_no_index() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_no_prefix");
+    let mut tx = db.begin().unwrap();
+    let table = tx
+        .create_table(&tables::TableDef {
+            name: "p",
+            columns: &[Column::new("n", Type::Text).collate("nocase")],
+            indexes: &[tables::Index::new("p_n", &["n"]).with_prefix()],
+        })
+        .unwrap();
+    tx.insert(&table, &[Value::text("a")]).unwrap();
+    tx.commit().unwrap();
+    let no_prefix = Collations::new().with("nocase", AsciiCaseInsensitive);
+    let handle = Db::with_collations(db.partition(), no_prefix).unwrap();
+    let mut tx = handle.begin().unwrap();
+    assert_eq!(picked(&tx, "p", "n = 'A'"), "p_n");
+    let err = model_err(run(&mut tx, "SELECT n FROM p WHERE n = 'A'"));
+    assert!(
+        matches!(err, tables::Error::NoCollation(ref name) if name == "nocase"),
+        "{err:?}"
+    );
+    assert_eq!(
+        query(&mut tx, "SELECT n FROM p WHERE n IS NOT NULL OR n IS NULL").len(),
+        1
+    );
+}
+
+/// A dropped column and an added one: an index column is found by its stored name
+/// among the live columns, at its new position.
+#[test]
+fn a_dropped_column_and_an_added_one() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_alter");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE d (a INTEGER, b TEXT, c INTEGER)").unwrap();
+    run(&mut tx, "CREATE INDEX d_c ON d (c)").unwrap();
+    let table = tx.table("d").unwrap().unwrap();
+    for (a, c) in [(1, 10), (2, 20)] {
+        let row = [Value::Integer(a), Value::text("x"), Value::Integer(c)];
+        tx.insert(&table, &row).unwrap();
+    }
+    let table = tx.drop_column(&table, "b").unwrap();
+    let table = tx
+        .add_column(&table, &Column::new("e", Type::Integer), &Value::Integer(7))
+        .unwrap();
+    tx.insert(&table, &[3, 30, 8].map(Value::Integer)).unwrap();
+    run(&mut tx, "CREATE INDEX d_e ON d (e)").unwrap();
+    assert_eq!(picked(&tx, "d", "c = 20"), "d_c");
+    assert_eq!(picked(&tx, "d", "e = 7"), "d_e");
+    assert_eq!(
+        query(&mut tx, "SELECT a FROM d WHERE c = 20"),
+        [[Value::Integer(2)]]
+    );
+    assert_eq!(
+        query(&mut tx, "SELECT a FROM d WHERE e = 7"),
+        [[Value::Integer(1)], [Value::Integer(2)]]
+    );
+    assert_eq!(
+        query(&mut tx, "SELECT a, c FROM d WHERE e > 7"),
+        [[3, 30].map(Value::Integer)]
+    );
+    tx.commit().unwrap();
+}
+
+/// A table made, given rows and given an index in one transaction reads through the
+/// index before its commit; a system table is always scanned.
+#[test]
+fn a_table_made_and_indexed_in_one_transaction() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_one_tx");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE w (a INTEGER, b TEXT)").unwrap();
+    let table = tx.table("w").unwrap().unwrap();
+    for a in 0..20 {
+        tx.insert(
+            &table,
+            &[Value::Integer(a % 5), Value::text(format!("r{a}"))],
+        )
+        .unwrap();
+    }
+    run(&mut tx, "CREATE INDEX w_a ON w (a)").unwrap();
+    assert_eq!(picked(&tx, "w", "a = 3"), "w_a");
+    let rows = query(&mut tx, "SELECT b FROM w WHERE a = 3");
+    let want: Vec<Vec<Value>> = [3, 8, 13, 18]
+        .map(|a| vec![Value::text(format!("r{a}"))])
+        .into();
+    assert_eq!(rows, want);
+    assert_eq!(picked(&tx, "system.tables", "name = 'w'"), "scan");
+    assert_eq!(picked(&tx, "system.indexes", "name = 'w_a'"), "scan");
+    tx.commit().unwrap();
+    run_committed(&db, "DROP TABLE w").unwrap();
+}

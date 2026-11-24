@@ -8,10 +8,12 @@
 //! through `Params::value`, with the statement's `Uses`; a value it does not use is
 //! refused after it is planned.
 
+pub(super) mod index;
 mod query;
 mod schema;
 
 use std::fmt;
+use std::ops;
 
 use sqlparse::ast::Statement;
 
@@ -19,7 +21,7 @@ use super::expr::Bound;
 use super::system::SystemTable;
 use super::{Error, Params};
 use crate::magoi::Connector;
-use crate::model::tables::{Column, Index, Table, Tx, Type};
+use crate::model::tables::{Column, Index, Table, Tx, Type, Value};
 
 /// What [`execute`](super::execute) runs for a statement in one transaction: every
 /// name resolved to its stored spelling, everything the planner checks checked. Made
@@ -42,11 +44,13 @@ pub(super) enum Node {
     CreateIndex { table: Table, index: Index },
     /// `DROP INDEX` of the index of this stored name, from its table.
     DropIndex { table: Table, index: String },
-    /// A query on one source: every row read, those whose filter is TRUE kept, and
-    /// the outputs of each made a result row.
-    Scan {
+    /// A query on one source: its rows read by `access`, those whose filter is TRUE
+    /// kept, and the outputs of each made a result row.
+    Query {
         source: Source,
-        /// BOOLEAN, or an untyped NULL.
+        access: Access,
+        /// BOOLEAN, or an untyped NULL. For an index, what is left of the `WHERE`
+        /// once the ranges answer their conjuncts.
         filter: Option<Bound>,
         output: Vec<Output>,
     },
@@ -87,6 +91,47 @@ impl fmt::Debug for Source {
             Source::System(table) => f.debug_tuple("System").field(&table.name()).finish(),
         }
     }
+}
+
+/// How a query's rows are read (`docs/index-picking-plan.md`, section 7).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Access {
+    /// Every row, in row id order.
+    Scan,
+    /// The rows of these ranges of the index of this stored name, read as `ids` says.
+    /// No ranges is a query that reads nothing (`a IN ()`).
+    Index {
+        index: String,
+        ranges: Vec<Range>,
+        ids: Ids,
+    },
+}
+
+/// What a plan needs of the row ids an index's ranges give (section 7). A plan states a
+/// need only when something in it has one, and the executor is free where it states
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ids {
+    /// Nothing: the executor reads the rows whichever way is cheaper, and their order is
+    /// whichever that gives. Every plan of this build asks for this.
+    Any,
+    /// A sorted set: the rows come in row id order. For a plan that joins sets of ids.
+    Sorted,
+    /// The index's order: the rows come in it, each read by its id, and no id is held.
+    /// For an `ORDER BY` the index answers, or a `LIMIT` that stops early.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no plan asks for it yet; the tests run it")
+    )]
+    InIndexOrder,
+}
+
+/// A range of an index: the two bounds `tables::Tx::index_range` is given, each a key
+/// of the index's first columns.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Range {
+    pub(super) from: ops::Bound<Vec<Value>>,
+    pub(super) to: ops::Bound<Vec<Value>>,
 }
 
 /// A result column: its name, its type (`None` for an untyped NULL), and its value.

@@ -313,9 +313,11 @@ on handle calls in a function that returns `Error`.
 A `tables` partition takes SQL too, on a `tables::Tx` the caller begins and commits
 ([`sql.md`](sql.md)): `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, and
 `SELECT <items> FROM <table> [WHERE <expression>]` on one table of the partition or one
-system table, which reads the schema as rows. A query reads its whole table: it uses no
-index. Expressions are typed strictly when the plan is made, NULL is three-valued, and
-a comparison is the order an index of `tables` keeps. Every other statement is refused.
+system table, which reads the schema as rows. A query whose `WHERE` compares an
+indexed column with a constant reads through one index, picked by a rule from the
+schema; any other reads its whole table. Expressions are typed strictly when the plan
+is made, NULL is three-valued, and a comparison is the order an index of `tables`
+keeps. Every other statement is refused.
 
 | Call | What it does |
 | --- | --- |
@@ -445,9 +447,9 @@ Do not look for these, and do not write code that assumes them:
   ([`transactions.md`](transactions.md), section 7).
 - Conflicts on records a transaction only read. A name relied on with `open` is the one
   read that is checked. In a `tables` partition no read is checked.
-- A query language for rows beyond one table read whole. `tables` gives tables, rows
-  and indexes, and calls on them, and `db::sql` runs its schema statements and queries
-  on one table with a `WHERE` ([`sql.md`](sql.md)), but a query uses no index, and
+- A query language for rows beyond one table. `tables` gives tables, rows and
+  indexes, and calls on them, and `db::sql` runs its schema statements and queries on
+  one table with a `WHERE`, read through one index or whole ([`sql.md`](sql.md)), but
   there is no `INSERT`, `UPDATE`, `DELETE`, `ORDER BY`, aggregate or join
   ([`tables.md`](tables.md), section 10).
 - Renaming a name. A name's key is its hash, so another name is another record.

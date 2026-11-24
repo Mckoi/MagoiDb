@@ -4,14 +4,17 @@
 It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
 `DROP INDEX`, and queries on one table: `SELECT <items> FROM <table> [WHERE
 <expression>]`, on a table of the partition or a system table, which reads the schema
-as rows. Every other statement parses and is refused. Rows are still written through
-the calls of `tables.md`, in the same transaction if you wish.
+as rows. A query whose `WHERE` compares an indexed column with a constant reads through
+that index; any other reads its whole table. Every other statement parses and is
+refused. Rows are still written through the calls of `tables.md`, in the same
+transaction if you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
-`docs/sql-layer-plan.md` and `docs/sql-expressions-plan.md` are the design. The dialect
-the parser takes is in `docs/sqlparse.md`.
+`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md` and
+`docs/index-picking-plan.md` are the design. The dialect the parser takes is in
+`docs/sqlparse.md`.
 
-Every snippet here was compiled and run as written on a local system on 23 November
+Every snippet here was compiled and run as written on a local system on 24 November
 2026. The rows of the two-client table in section 8 are run by the tests in
 `src/sql/tests/concurrent.rs`, on a simulated cluster.
 
@@ -31,9 +34,12 @@ Every snippet here was compiled and run as written on a local system on 23 Novem
 - **A schema statement is one call on `tables`**: `create_table`, `drop_table`,
   `create_index`, `drop_index`. Their costs, their limits and their conflicts are
   those of `tables.md`, sections 6 and 9.
-- **A query reads its table whole.** It reads every row with `tables::Tx::rows`, keeps
-  those its `WHERE` makes TRUE, and makes a result row of each from the select items.
-  It uses no index, whatever the `WHERE` says.
+- **A query reads through one index, or its whole table.** If its `WHERE` compares a
+  column with a constant in a way an index of the table answers, it reads the rows of
+  ranges of that index (`tables::Tx::index_range`), one index picked by a rule from the
+  schema alone; otherwise every row, with `tables::Tx::rows`. Either way it keeps the
+  rows its `WHERE` makes TRUE and makes a result row of each from the select items,
+  and gives the same rows (section 4, "Reading through an index").
 - **Types are strict and settled when the plan is made** (section 5). Nothing
   converts by itself: `int_col = '12'` and `WHERE 1` are refused before any row is
   read, and `CAST` is the one conversion.
@@ -85,7 +91,8 @@ assert_eq!(indexes.rows(), [[Value::text("users_pkey")], [Value::text("users_nam
 # Ok::<_, Box<dyn std::error::Error>>(())
 ```
 
-`name = ?` compares by the column's collation, `nocase`, so `'ANN'` finds `Ann`.
+`name = ?` compares by the column's collation, `nocase`, so `'ANN'` finds `Ann`, read
+through the unique key's index, `users_name_key`.
 
 ## 3. The calls
 
@@ -95,7 +102,7 @@ assert_eq!(indexes.rows(), [[Value::text("users_pkey")], [Value::text("users_nam
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. A plan has a `Debug` form and no other call yet. |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read, no index opened and nothing edited. A plan has a `Debug` form, which shows the index a query reads (section 4), and no other call yet. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
@@ -173,12 +180,90 @@ What is not listed is refused, `Unsupported`, with its span.
   then the table; then the select items and the `WHERE`, from left to right, the first
   name that finds nothing, parameter with no value or wrong type; and last a value no
   parameter used.
-- **What a query costs**: one read of the table's schema, then the whole rows record
-  and the record of every large value in it, whether or not the query names its
-  column. A system table costs what section 7 says. The result is held in memory,
-  every row of it.
-- **No order is promised.** There is no `ORDER BY`; the rows come in row id order only
-  because this build scans.
+- **What a query costs**, read by a scan: one read of the table's schema, then the
+  whole rows record and the record of every large value in it, whether or not the
+  query names its column. Through an index, what "Reading through an index" below
+  says. A system table costs what section 7 says. The result is held in memory, every
+  row of it.
+- **No order is promised.** There is no `ORDER BY`. A scan gives the rows in row id
+  order, and a query through an index in the index's order or in row id order,
+  depending on how many rows it found: the same query can change its order as the
+  table grows.
+
+**Reading through an index.** The planner splits the `WHERE` at its top `AND` into
+conjuncts, and finds those an index can answer:
+
+| Conjunct, `c` a column and `k` a constant | Gives the index on `c` |
+| --- | --- |
+| `c = k`, `k = c` | A point |
+| `c < k`, `c <= k`, `c > k`, `c >= k`, and with `k` on the left | A bound |
+| `c BETWEEN k1 AND k2` | Two bounds, both included |
+| `c IN (k1, k2, ...)` | A point for each element that is not NULL; each value once |
+| `c IS NULL` | The point NULL |
+| `c IS NOT NULL` | The bound "after NULL" |
+
+- **`k` is a constant**: a literal, a parameter, or an expression of constants that
+  folds (`2 + 3`). It is never NULL: `c = NULL` and `c = ?` given NULL are NULL for
+  every row, and use no index. One that fails to fold (`c = 1 / 0`) stays to fail
+  where a row reaches it.
+- **The comparison is in the order the column's index keeps**: two values of the
+  column's type in its own collation, or an INTEGER against a REAL, whose constant is
+  placed in the column's order (`int_col > 1.5` reads from 2). A written `COLLATE`
+  other than the column's uses no index (`name COLLATE binary = 'x'` on a `nocase`
+  column), nor does an `IN` with one element in another collation.
+- **No index answers** `<>`, `NOT` of anything (`NOT BETWEEN`, `NOT IN`), `OR`, two
+  columns compared, a column inside arithmetic, a `CAST` or a `COLLATE` of another
+  order (`a + 0 = 5`), a bare BOOLEAN column (`WHERE flag`), `IS TRUE` or `IS FALSE`.
+- **An index's ranges**: for its columns in order, the points of each column that has
+  a points conjunct (the first written), and then at most one range on the next
+  column, from its tightest bounds. `a = 1 AND b > 2` on an index `(a, b)` is one
+  range; `a IN (1, 2) AND b IN (3, 4)` four. At most 64: an `IN` that would take the
+  ranges past 64 is not used, and neither is anything after it. A conjunct on a column
+  the index does not reach (`b = 2` alone on `(a, b)`) uses nothing of it.
+- **The rule**: of the indexes whose ranges take anything, the first by: a unique index
+  with a point on every column; then more columns with points; then the range on the
+  next column, both bounds before one before none; then fewer columns; then the order
+  the indexes were defined. No row is read to pick, so the rule knows nothing of how
+  many rows a range holds: `a > 0` on an indexed `a` reads through the index even if
+  it holds every row. An index on a TEXT column whose collation the handle lacks is
+  passed over. No index of a system table, which is always scanned.
+- **What leaves the `WHERE`**: each conjunct the ranges answer: the points conjunct of
+  each column that has points, and every bound on the range's column, the looser ones
+  too (the ranges hold the tightest of each side, so a looser one is TRUE for every row
+  they give). The rest are a filter on the rows the ranges give, in the order written:
+  a second conjunct on a column that had its points (`a = 1 AND a > 0`), anything past
+  the index's reach, and anything no index answers.
+- **How the rows are read.** The ids of the ranges are gathered and counted. A few
+  are read each by its id, a search of the table's rows record each (some twenty
+  entries read to return one), and come in the index's order. Many, 1/16 of the
+  table's rows or more, are sorted and read by one walk of the rows record from the
+  first id to the last, as a scan reads it, and come in row id order. So a wide range
+  costs about what a scan of the stretch it covers costs, and a narrow one a search a
+  row. The planner reads nothing for this: the executor counts the ids it gathered.
+- **What it costs** beyond the schema: two searches of the index for each range, each
+  reading a row at every step (through the transaction's cache of probed rows), the
+  index's slots inside the ranges, and the index's length if the ranges gave any id;
+  then for each row read by
+  its id, a search of the rows record and the record of each large value it has, or,
+  by a walk, every row from the first id to the last with its large values, kept or
+  passed over. The result is held whole, as for a scan.
+- **The same rows as a scan**, for every query a scan runs without an error. A query
+  that fails through a scan can give rows through an index, which evaluates fewer rows
+  (section 5.6).
+- **The plan's `Debug` form** shows the index (`create_plan`):
+
+```text
+Query { source: Table("users"), access: Index { index: "users_pkey", ranges: [Range {
+from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: None,
+output: [..] }
+```
+
+  `access: Scan` is a scan; `ranges: []` reads nothing (`id IN ()`); `filter` is what
+  is left of the `WHERE`. The form is for looking at, not part of the API.
+- **A known limit**: a handle that has a collation's name but not the prefix function
+  an index on it was built with (`tables::Collations::with` in place of `with_prefix`)
+  picks the index, and the query fails with `tables::Error::NoCollation`, as `Db`,
+  where a scan would run. Such a handle cannot insert into the table either.
 
 **`CREATE TABLE [IF NOT EXISTS] name (column, ... [, constraint, ...])`**
 
@@ -356,8 +441,11 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   operands are is not promised by the dialect. This build goes from left to right, and
   `AND`, `OR`, `BETWEEN` and `IN` stop when their result is decided: `x <> 0 AND 10 /
   x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row where `x` is
-  0. A later build that reads by an index evaluates fewer rows, so a query that fails
-  here may give rows there.
+  0. **A query read through an index evaluates only the rows of its ranges**, so it can
+  give rows where the same query through a scan fails: with a key on `id`, `WHERE 1 /
+  (id - 3) = 1 AND id = 4` reads row 4 alone and gives it, where a scan reaches row 3
+  and fails. It fails only with an error a scan's evaluation of some row gives, and
+  never where a scan runs.
 - **A query that fails gives no rows**: the error is the result.
 - **The select items are evaluated only for a row the `WHERE` kept.**
 - **Constants are folded when the plan is made**, and one that fails is left to fail
@@ -510,9 +598,11 @@ Both begin from the same head; A commits first, then B:
 ## 9. What it does not do
 
 - `INSERT`, `UPDATE`, `DELETE`: write rows through `tables::Tx`.
-- Using an index for a query: every query reads its whole table. `ORDER BY`, `LIMIT`,
-  `DISTINCT`, `GROUP BY` and aggregates, joins, subqueries, `UNION`, functions and
-  `LIKE`.
+- More than one index a query: `OR` as several ranges, two indexes for one `AND`, an
+  index for `ORDER BY` or a `LIMIT` that stops early, a prefix of text (`LIKE 'ab%'`),
+  a read of an index alone, a choice by the size of a range, and a way to turn picking
+  off for one query. `ORDER BY`, `LIMIT`, `DISTINCT`, `GROUP BY` and aggregates,
+  joins, subqueries, `UNION`, functions and `LIKE`.
 - Reading only the columns a query names: a large value is read whether or not it is
   used.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.

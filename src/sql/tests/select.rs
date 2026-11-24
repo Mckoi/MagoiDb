@@ -140,8 +140,8 @@ fn large_values() {
     );
 }
 
-/// The plan's `Debug` form shows the source, the filter and the outputs, with each
-/// name and type settled and each parameter its value; constants are folded.
+/// The plan's `Debug` form shows the source, the access, the filter and the outputs,
+/// with each name and type settled and each parameter its value; constants are folded.
 #[test]
 fn the_plans_debug_form() {
     let (_c, _magoi, db) = setup_tables("sql_select_debug");
@@ -150,7 +150,7 @@ fn the_plans_debug_form() {
     let prepared = sql::prepare("SELECT a, b + 1 FROM t WHERE a = ? AND 2 * 3 > b").unwrap();
     let params = Params::positional([Value::Integer(5)]);
     let plan = sql::create_plan(&tx, &prepared, &params).unwrap();
-    let want = "Scan { source: Table(\"t\"), filter: Some(Logical { op: And, operands: [\
+    let want = "Query { source: Table(\"t\"), access: Scan, filter: Some(Logical { op: And, operands: [\
         Compare { op: Eq, left: Column(0), right: Const(Integer(5)), by: Index(None), \
         span: Span { start: 29, end: 34 } }, \
         Compare { op: Gt, left: Const(Integer(6)), right: Column(1), by: Index(None), \
@@ -165,10 +165,19 @@ fn the_plans_debug_form() {
     let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
     let debug = format!("{plan:?}");
     assert!(
-        debug.starts_with("Scan { source: System(\"tables\")"),
+        debug.starts_with("Query { source: System(\"tables\"), access: Scan, "),
         "{debug}"
     );
     assert!(debug.contains(r#"by: Index(Some("nocase"))"#), "{debug}");
+    // A table with a key: the index, its ranges, and the filter left, none here.
+    run(&mut tx, "CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    let prepared = sql::prepare("SELECT * FROM k WHERE id = 5").unwrap();
+    let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+    let want = "Query { source: Table(\"k\"), access: Index { index: \"k_pkey\", ranges: [\
+        Range { from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, \
+        filter: None, output: [Output { name: \"id\", ty: Some(Integer), value: Column(0) }, \
+        Output { name: \"v\", ty: Some(Text), value: Column(1) }] }";
+    assert_eq!(format!("{plan:?}"), want);
     assert_eq!(
         Span::new(39, 48),
         at(

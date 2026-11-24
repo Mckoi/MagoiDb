@@ -1,0 +1,356 @@
+# Queries read through an index (docs/index-picking-plan.md): a primary key, a unique
+# key under `nocase`, and an index of two columns, each form of section 3 that an index
+# answers and some it does not, checked by their rows. A script cannot see the plan,
+# so these hold the rows alone; which index is picked is pinned by the Rust tests of
+# `src/sql/tests/picking.rs`.
+
+setup people {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, age INTEGER, UNIQUE (name));
+    CREATE INDEX p_city_age ON p (city, age);
+    @insert p {
+        1, 'Ann', 'Oslo', 30
+        2, 'bob', 'Oslo', 25
+        3, 'Cy', 'Rome', 30
+        4, 'dee', NULL, 41
+        5, NULL, 'Rome', NULL
+        6, 'Eve', 'Oslo', NULL
+        7, 'fay', 'Lima', 19
+        8, NULL, 'Oslo', 30
+    }
+}
+
+@setup people
+test the-primary-key {
+    SELECT name FROM p WHERE id = 3;
+    @rows {
+        'Cy'
+    }
+    SELECT name FROM p WHERE 3 = id;
+    @rows {
+        'Cy'
+    }
+    SELECT name FROM p WHERE id = 99;
+    @rows {}
+    SELECT id FROM p WHERE id < 3;
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM p WHERE id <= 3;
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM p WHERE id > 6;
+    @rows {
+        7
+        8
+    }
+    SELECT id FROM p WHERE 6 <= id;
+    @rows {
+        6
+        7
+        8
+    }
+    SELECT id FROM p WHERE id > 2 AND id < 5;
+    @rows {
+        3
+        4
+    }
+    SELECT id FROM p WHERE id > 5 AND id < 3;
+    @rows {}
+    SELECT id FROM p WHERE id >= 3 AND id > 3 AND id <= 5;
+    @rows {
+        4
+        5
+    }
+}
+
+@setup people
+test between-and-in {
+    SELECT id FROM p WHERE id BETWEEN 3 AND 5;
+    @rows {
+        3
+        4
+        5
+    }
+    SELECT id FROM p WHERE id BETWEEN 5 AND 3;
+    @rows {}
+    SELECT id FROM p WHERE id NOT BETWEEN 2 AND 7;
+    @rows {
+        1
+        8
+    }
+    SELECT id FROM p WHERE id BETWEEN 2 AND 6 AND id < 4;
+    @rows {
+        2
+        3
+    }
+    SELECT id FROM p WHERE id IN (5, 1, 5, 99);
+    @rows {
+        1
+        5
+    }
+    SELECT id FROM p WHERE id IN ();
+    @rows {}
+    SELECT id FROM p WHERE id IN (NULL);
+    @rows {}
+    SELECT id FROM p WHERE id IN (2, NULL);
+    @rows {
+        2
+    }
+    SELECT id FROM p WHERE id NOT IN (1, 2, 3, 4, 5, 6);
+    @rows {
+        7
+        8
+    }
+    SELECT id FROM p WHERE id NOT IN (1, NULL);
+    @rows {}
+}
+
+# The unique key is on `name`, whose collation is `nocase`: its points are kept once in
+# that order, and a written `binary` compares by an order the index does not keep.
+@setup people
+test a-unique-key-under-nocase {
+    SELECT id FROM p WHERE name = 'ANN';
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE name = 'Bob';
+    @rows {
+        2
+    }
+    SELECT id FROM p WHERE name IN ('ann', 'ANN', 'cy');
+    @rows {
+        1
+        3
+    }
+    SELECT id FROM p WHERE name COLLATE binary = 'ann';
+    @rows {}
+    SELECT id FROM p WHERE name COLLATE binary = 'Ann';
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE name > 'D';
+    @rows {
+        4
+        6
+        7
+    }
+    SELECT id FROM p WHERE name < 'b';
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE name BETWEEN 'b' AND 'CZ';
+    @rows {
+        2
+        3
+    }
+    SELECT id FROM p WHERE name IS NULL;
+    @rows {
+        5
+        8
+    }
+    SELECT id FROM p WHERE name IS NOT NULL;
+    @rows {
+        1
+        2
+        3
+        4
+        6
+        7
+    }
+}
+
+# The index on (city, age): points on `city`, then a range on `age`; `city` is
+# `binary`.
+@setup people
+test an-index-of-two-columns {
+    SELECT id FROM p WHERE city = 'Oslo';
+    @rows {
+        1
+        2
+        6
+        8
+    }
+    SELECT id FROM p WHERE city = 'oslo';
+    @rows {}
+    SELECT id FROM p WHERE city = 'Oslo' AND age = 30;
+    @rows {
+        1
+        8
+    }
+    SELECT id FROM p WHERE city = 'Oslo' AND age > 25;
+    @rows {
+        1
+        8
+    }
+    SELECT id FROM p WHERE city = 'Oslo' AND age < 30;
+    @rows {
+        2
+    }
+    SELECT id FROM p WHERE city = 'Oslo' AND age IS NULL;
+    @rows {
+        6
+    }
+    SELECT id FROM p WHERE city = 'Oslo' AND age IS NOT NULL;
+    @rows {
+        1
+        2
+        8
+    }
+    SELECT id FROM p WHERE city IN ('Rome', 'Lima') AND age >= 19;
+    @rows {
+        3
+        7
+    }
+    SELECT id FROM p WHERE city IN ('Oslo', 'Rome') AND age IN (30, 25);
+    @rows {
+        1
+        2
+        3
+        8
+    }
+    SELECT id FROM p WHERE city IS NULL;
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE city IS NULL AND age = 41;
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE city > 'M';
+    @rows {
+        1
+        2
+        3
+        5
+        6
+        8
+    }
+    SELECT id FROM p WHERE city < 'Oslo' AND age BETWEEN 10 AND 20;
+    @rows {
+        7
+    }
+    # `age` is not the index's first column: no index answers it alone.
+    SELECT id FROM p WHERE age = 30;
+    @rows {
+        1
+        3
+        8
+    }
+}
+
+# What the ranges do not answer stays a filter on the rows they give.
+@setup people
+test the-filter-left {
+    SELECT id FROM p WHERE city = 'Oslo' AND age > 20 AND name <> 'bob';
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE city = 'Oslo' AND id > 2;
+    @rows {
+        6
+        8
+    }
+    SELECT id FROM p WHERE id > 2 AND (name = 'Eve' OR age = 30);
+    @rows {
+        3
+        6
+        8
+    }
+    # A bound on a column with points stays, and is FALSE here for every row.
+    SELECT id FROM p WHERE city = 'Oslo' AND city > 'P';
+    @rows {}
+    SELECT id FROM p WHERE city = 'Oslo' AND city < 'P' AND age BETWEEN 20 AND 40 AND age > 26;
+    @rows {
+        1
+        8
+    }
+}
+
+@setup people
+test forms-that-use-no-index {
+    SELECT id FROM p WHERE id <> 3;
+    @rows {
+        1
+        2
+        4
+        5
+        6
+        7
+        8
+    }
+    SELECT id FROM p WHERE NOT id = 3;
+    @rows {
+        1
+        2
+        4
+        5
+        6
+        7
+        8
+    }
+    SELECT id FROM p WHERE id = 1 OR id = 2;
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM p WHERE id + 0 = 3;
+    @rows {
+        3
+    }
+}
+
+# A NULL constant is no key: `= NULL` is NULL for every row.
+@setup people
+test null-constants {
+    SELECT id FROM p WHERE id = NULL;
+    @rows {}
+    SELECT id FROM p WHERE NULL = name;
+    @rows {}
+    SELECT id FROM p WHERE age > NULL;
+    @rows {}
+    @params NULL
+    SELECT id FROM p WHERE id = ?;
+    @rows {}
+    @params 3
+    SELECT id FROM p WHERE id = ?;
+    @rows {
+        3
+    }
+}
+
+# An error is raised only where a row reaches it, and an index reads fewer rows: with
+# `id = 4` read through the key, row 3 never reaches `1 / (id - 3)`. Through a scan it
+# does (section 9 of the plan).
+@setup people
+test the-index-reads-fewer-rows-than-the-scan {
+    SELECT id FROM p WHERE 1 / (id - 3) = 1 AND id = 4;
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE 1 / (id - 3) = 1 AND (id = 4 OR FALSE);
+                           ^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}
+
+test a-table-made-and-indexed-in-one-transaction {
+    CREATE TABLE w (a INTEGER, b TEXT);
+    @insert w {
+        1, 'x'
+        2, 'y'
+        1, 'z'
+    }
+    CREATE INDEX w_a ON w (a);
+    SELECT b FROM w WHERE a = 1;
+    @rows {
+        'x'
+        'z'
+    }
+    SELECT b FROM w WHERE a > 1;
+    @rows {
+        'y'
+    }
+}

@@ -1,6 +1,8 @@
 //! Planning a query (`docs/sql-expressions-plan.md`, sections 2, 3 and 11): one
 //! `SELECT` on one table of the partition or one system table, with select items of
-//! `*`, `t.*` and expressions, and an optional `WHERE`, read by a scan of every row.
+//! `*`, `t.*` and expressions, and an optional `WHERE`. Its rows are read through an
+//! index if the `WHERE` names an indexed column as [`index`] says, and by a scan of
+//! every row otherwise (`docs/index-picking-plan.md`).
 //!
 //! **The order of refusals.** What is not supported, by a walk that reads nothing:
 //! the parts of the query in the order written, then the forms of its expressions,
@@ -11,7 +13,7 @@
 use sqlparse::Span;
 use sqlparse::ast::{Expr, ExprKind, QualifiedName, Query, Select, SelectItem, TableRef};
 
-use super::{Node, Output, Source};
+use super::{Access, Node, Output, Source, index};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Tx, Type};
 use crate::sql::expr::bind::{Binder, check_supported};
@@ -58,8 +60,14 @@ pub(super) fn query<C: Connector>(
         }
         None => None,
     };
-    Ok(Node::Scan {
+    // A system table has no index, and is always scanned.
+    let (access, filter) = match (&source, filter) {
+        (Source::Table(table), Some(filter)) => index::pick(table, tx.db().collations(), filter),
+        (_, filter) => (Access::Scan, filter),
+    };
+    Ok(Node::Query {
         source,
+        access,
         filter,
         output,
     })

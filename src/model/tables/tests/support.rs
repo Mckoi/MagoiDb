@@ -3,7 +3,6 @@
 //! or one `tables` partition and its handle; the tests' commit loop; the model's error
 //! inside a call's; and random values of each type.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use crate::magoi::{self, CommitRejection, Head, Magoi, Partition};
@@ -31,7 +30,7 @@ pub(super) fn setup(name: &str) -> (SimCluster, Magoi<Sim>, Partition<Sim>) {
 
 /// A cluster, a system on it and a handle on a `tables` partition named "db", shared
 /// with the SQL layer's tests.
-pub(super) use crate::test_support::setup_tables;
+pub(super) use crate::test_support::{reference_cmp, setup_tables};
 
 /// The tests' commit loop on the table model: runs `f` on a new transaction and
 /// commits it; a rejection worth another attempt runs `f` again on the new head after
@@ -167,26 +166,4 @@ pub(super) fn setup_counting(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>, Ar
     let magoi = c.magoi(client_settings());
     let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
     (c, magoi, db, paths)
-}
-
-/// How two values of one column are ordered in an index, written apart from the code
-/// under test: NULL first; INTEGER and REAL as numbers (REAL by `total_cmp`); false
-/// before true; TEXT as bytes, or for `nocase` as bytes with ASCII letters in lower case;
-/// BLOB as bytes.
-pub(super) fn reference_cmp(nocase: bool, a: &Value, b: &Value) -> Ordering {
-    match (a, b) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        (Value::Integer(x), Value::Integer(y)) => x.cmp(y),
-        (Value::Real(x), Value::Real(y)) => x.total_cmp(y),
-        (Value::Boolean(x), Value::Boolean(y)) => x.cmp(y),
-        (Value::Text(x), Value::Text(y)) if nocase => x
-            .to_ascii_lowercase()
-            .as_bytes()
-            .cmp(y.to_ascii_lowercase().as_bytes()),
-        (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (Value::Blob(x), Value::Blob(y)) => x.cmp(y),
-        (a, b) => panic!("values of two types: {a:?} {b:?}"),
-    }
 }

@@ -367,6 +367,7 @@ fails, the rest of its test is not run; the other tests of the file are.
 | `params/` | Parameters: the numbering, named ones, a value of each type, `NoValue`, `Unused`, a gap, the order of refusals |
 | `arithmetic/` | The four operators and unary `-` on each pair of types, overflow at each end, division and its rounding, REAL results that are an infinity or a NaN, an error only where a row reaches it |
 | `cast/` | Every cell of the cast table, and text that is nearly a number |
+| `index/` | Queries read through an index: a primary key, a unique key under `nocase` and an index of two columns, each form an index answers and some it does not, the filter left, NULL constants, a REAL index, each number type against the other, and a query that fails through a scan and gives rows through an index. The rows alone: which index a query picks is a plan's `Debug` form, pinned in `src/sql/tests/picking.rs` |
 | `transactions/` | The unnamed transaction (a statement sees the ones before it, a failed statement leaves it usable, `@rollback`, `@commit` read back), and two transactions from one head: every row of `docs/client/sql.md` section 8's table, and the rows of `docs/client/tables.md` section 8's that insert, create or drop |
 
 **What a test costs.** Each file has a cluster of its own and each test a partition of
