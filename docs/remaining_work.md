@@ -1,13 +1,13 @@
 # Remaining work
 
-What is left to do, as of 24 November 2026. Every
-item of the original request (the throughput, client API and append plans, and what followed them)
-is built and committed, and so are the table model, the data-model plan and the SQL parser's
-plans, the first piece of the SQL layer (`docs/sql-layer-plan.md`), the first section of the
-query planner and evaluator (`docs/sql-expressions-plan.md`), the SQL test suite
-(`docs/sql-test-suite-plan.md`) and index picking (`docs/index-picking-plan.md`), every step. Nothing here is scheduled: each is for the user to take up or leave. Read `CLAUDE.md`
-first for the architecture and the rules (the user makes every commit; no compatibility between
-versions is kept).
+What is left to do, as of 24 November 2026. Every item of the original request (the throughput,
+client API and append plans, and what followed them) is built and committed, and so are the table
+model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
+(`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
+(`docs/sql-expressions-plan.md`), the SQL test suite (`docs/sql-test-suite-plan.md`) and index
+picking (`docs/index-picking-plan.md`), the planner's second section, every step. Nothing here is
+scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
+and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
@@ -21,7 +21,6 @@ versions is kept).
   have the case to beat). Its tidy-up (step 6) updates this file: the item, and "Reads beside
   writes" under section 4.
 
-
 ## 2. To do now
 
 - **Scripts on the second machine** that start `target/release/db` (as `~/db_work/step5-ab.sh` ran
@@ -30,11 +29,9 @@ versions is kept).
 
 ## 3. Waiting for the user's decision
 
-- **A failed apply inside `write` or `append` on a record handle** drops the gathered bytes and
-  reports only to that caller (a `BufWriter` dropped unflushed loses them; a retried append that
-  failed part way repeats its first pieces), as writes did before the append plan. Making every
-  such failure fail `commit` changes the client API's error handling. Raised by the append plan's
-  review (its Implementation notes, "After a review of the whole build"), not decided.
+Nothing at present. The last item, a failed apply inside a record handle's `write` or `append`
+(raised by the append plan's review), was decided on 24 November 2026: every failed edit of a
+transaction, through `Tx` or a record handle, fails its `commit` (`.claude/rules/magoi.md`).
 
 ## 4. Known issues, not scheduled
 
@@ -75,14 +72,15 @@ versions is kept).
 - Counters: tick-only batches are counted, and a batch whose sync failed is not.
 - When a tick is due, the runner refills until the inbox is empty or a bound is reached, so it can
   take frames that arrived during the refill. Within the bounds.
-- A failed apply inside a record handle's `write` or `append`: see section 3.
 
 ### Tests
 
 - Over 8 times its seeds the cluster model test fails on one (seed 42) with read workers, from the
   simulator dropping frames on the link to a worker; its own 8 seeds pass.
-- The suite takes about 25 to 28 s on the development PC, from 16 s, since the read workers: hosted
-  worker threads in the simulator cost real time at each hand-off.
+- The library's tests take about 32 to 39 s on the development PC (803 tests, 24 November 2026).
+  They took 16 s before the read workers, whose hosted worker threads in the simulator cost real
+  time at each hand-off, and 25 to 28 s just after; the table model and the SQL layer added the
+  rest.
 - `partition_tests::local::on_local_threads` failed once in 21 suite runs (a client thread's
   `tree.flush().unwrap()` panicked; the error text was not captured) and was not reproduced in
   about 90 further runs. A timeout under load is the likely cause (500 ms request timeouts on real
@@ -114,19 +112,21 @@ networking work". Before any use beyond exploring, the partition plan's section 
 and file for ever), and also lists replacing lost members and a highly available lookup service.
 The SQL layer's first piece is built (`db::sql`, `docs/sql-layer-plan.md`): four schema statements
 and four system tables. The expressions plan (`docs/sql-expressions-plan.md`) is built on it: a
-query on one table read by a scan, with expressions, parameters and result columns with types.
+query on one table, with expressions, parameters and result columns with types.
 Index picking (`docs/index-picking-plan.md`) is built on it: a query's `WHERE` conjuncts that
 compare an indexed column with a constant read through one index picked by rule, the rest a
 filter, the executor reading a few rows each by its id and many by one walk of the rows record.
 Its section 14 lists what it leaves: a count of a range before it is read (so that two indexes
 could be weighed by cost); a walk that skips between far clusters of ids; `ORDER BY` and `LIMIT`
-on `Ids::InIndexOrder`; `OR` as several ranges, and two indexes for one `AND`, on `Ids::Sorted`;
+on `Ids::InIndexOrder`; `OR` as several ranges, and two indexes for one `AND` (below), on
+`Ids::Sorted`;
 a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for `LIKE`; a read
 of an index alone; `@plan` in the script files and a way to turn picking off for one query;
 and a scenario in the load tool on the second machine, which would give `WALK_FACTOR` its
 number (step 3's first look, on the development PC, put a row read by id at about 40 rows
 walked, not 16). The expressions plan's section 18 lists what it leaves: in an order to choose, `ORDER BY`,
-`LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and scan; functions and
+`LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and its read of rows
+(`exec::read`, so that they pick an index as a query does); functions and
 `LIKE`; aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
 chosen columns in `tables` (a query reads every large value of its rows), a result read as the
 caller asks, a comparison resolved once in place of a collation found by name for each row, a
@@ -141,6 +141,23 @@ as a list of their own in the schema; `EXPLAIN` and a call that runs a plan made
 plans kept across calls; what a read of a system table costs (every schema at each read), a
 filter taken into the read, more system tables, and stored ones, which the user set aside; syntax
 for an index's form of slots; and a scenario in the load tool.
+
+**Index intersection**, two indexes for one `AND` (index picking, section 14; talked through with
+the user on 24 November 2026). For `WHERE a = 10 AND b = 50` with an index on each column, a plan
+reads both indexes' ranges, merges their ids (`Ids::Sorted`, which the executor already runs and
+the tests prove against the scan), and reads only the rows of both. It pays when each condition
+alone matches many rows and both together few: an index slot is 8 or 16 bytes beside its
+neighbours, while a row read by its id is a search of the rows record (about 40 rows walked, by
+step 3's first look) with its large values. On 100,000 rows where `a = 10` and `b = 50` each match
+2,000 and both 10, one index and the filter read 2,000 rows by id, about 80,000 rows walked, near a
+scan; the intersection reads 4,000 slots, sorts them and reads 10 rows. It does not pay when one
+condition is already narrow (read its few rows and filter), when neither is (the result is large,
+and a walk or a scan reads it once), when the columns go together (the intersection is no smaller
+than one range), or when an index on `(a, b)` exists (one range lands on the rows, and the rule
+already takes it). The planner picks by rule and cannot tell these apart, so it needs **a count of
+a range** first: `Ix::range` finds the positions of a range's two ends before it reads a slot, so
+`tables` could give a range's size for two searches, and the planner would weigh the indexes by
+cost at the price of reading.
 
 ## 6. Measuring
 

@@ -7,7 +7,7 @@ use std::ops::RangeBounds;
 
 use super::pool::Lease;
 use super::{Appender, Connector, Error, Keys, LocalConnector, Partition, Record, Store};
-use crate::btree::{BTree, RecordKey, Snapshot};
+use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
 use crate::partition::Head;
 
 /// What a transaction has done to one record, as its edit log
@@ -40,6 +40,12 @@ impl EditKind {
 /// A transaction: a tree opened at the head, edited in memory, and committed as one
 /// entry of the partition's log. Dropping it discards it, and nothing is sent.
 ///
+/// **A failed edit fails the commit.** An edit that fails, through the transaction or
+/// a record handle (a write, an append, a gathered run applied, an edit by method),
+/// may have changed part of the tree before it failed, so [`commit`](Self::commit)
+/// returns the first such error and sends nothing. Reads and further edits still run,
+/// but the transaction can no longer be committed: begin it again.
+///
 /// It owns its tree and its client set, so it can move to another thread.
 pub struct Tx<C: Connector = LocalConnector> {
     partition: Partition<C>,
@@ -49,7 +55,8 @@ pub struct Tx<C: Connector = LocalConnector> {
     tree: Option<BTree<Store<C>>>,
     /// The edit log: every key an edit has named, with the kind of edit.
     edits: BTreeMap<RecordKey, EditKind>,
-    /// The first error a dropped record handle could not report. `commit` returns it.
+    /// The first error of a failed edit, through the transaction or a record handle.
+    /// `commit` returns it.
     pub(super) error: Option<Error>,
 }
 
@@ -126,12 +133,14 @@ impl<C: Connector> Tx<C> {
 
     /// Replaces the whole record with `bytes`. Empty `bytes` removes it.
     pub fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
-        let len = self.tree().record_len(key)?;
-        // Removing a missing record changes nothing, and notes nothing.
-        if len > 0 || !bytes.is_empty() {
-            self.note(key)?;
-        }
-        Ok(self.tree_mut().replace(key, 0, len, bytes)?)
+        self.guarded(|tx| {
+            let len = tx.tree().record_len(key)?;
+            // Removing a missing record changes nothing, and notes nothing.
+            if len > 0 || !bytes.is_empty() {
+                tx.note(key);
+            }
+            tx.tree_mut().replace(key, 0, len, bytes)
+        })
     }
 
     /// Removes the record. Removing a missing record does nothing.
@@ -145,14 +154,18 @@ impl<C: Connector> Tx<C> {
     /// the edit log notes as [`EditKind::Changed`]. To add bytes that a model may merge
     /// with other clients' appends, use [`append`](Self::append).
     pub fn insert(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.note_if(key, !bytes.is_empty(), EditKind::Changed)?;
-        Ok(self.tree_mut().write(key, offset, bytes)?)
+        self.guarded(|tx| {
+            tx.note_if(key, !bytes.is_empty(), EditKind::Changed);
+            tx.tree_mut().write(key, offset, bytes)
+        })
     }
 
     /// Removes `n` bytes from `offset`. They must be within the record.
     pub fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), Error> {
-        self.note_if(key, n > 0, EditKind::Changed)?;
-        Ok(self.tree_mut().replace(key, offset, n, &[])?)
+        self.guarded(|tx| {
+            tx.note_if(key, n > 0, EditKind::Changed);
+            tx.tree_mut().replace(key, offset, n, &[])
+        })
     }
 
     /// Replaces the `bytes.len()` bytes from `offset` with `bytes`. They must all be
@@ -160,9 +173,11 @@ impl<C: Connector> Tx<C> {
     /// unlike a write through a [`RecordMut`](super::RecordMut), it never extends the
     /// record. It is an ordinary change, and an overwrite of no bytes changes nothing.
     pub fn overwrite(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.note_if(key, !bytes.is_empty(), EditKind::Changed)?;
-        let n = bytes.len() as u64;
-        Ok(self.tree_mut().replace(key, offset, n, bytes)?)
+        self.guarded(|tx| {
+            tx.note_if(key, !bytes.is_empty(), EditKind::Changed);
+            let n = bytes.len() as u64;
+            tx.tree_mut().replace(key, offset, n, bytes)
+        })
     }
 
     /// Adds `bytes` at the record's end, creating it if it is missing, and reads none
@@ -174,8 +189,10 @@ impl<C: Connector> Tx<C> {
     /// commit's. A record that this transaction also changes in any other way is an
     /// ordinary change.
     pub fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), Error> {
-        self.note_if(key, !bytes.is_empty(), EditKind::Appended)?;
-        Ok(self.tree_mut().append(key, bytes)?)
+        self.guarded(|tx| {
+            tx.note_if(key, !bytes.is_empty(), EditKind::Appended);
+            tx.tree_mut().append(key, bytes)
+        })
     }
 
     /// Writes the record again as full leaves, with the same bytes, from its first
@@ -191,9 +208,9 @@ impl<C: Connector> Tx<C> {
     pub fn compact(&mut self, key: RecordKey) -> Result<bool, Error> {
         let result = self.tree_mut().compact(key);
         if !matches!(result, Ok(false)) {
-            self.note_as(key, EditKind::Compacted)?;
+            self.note_as(key, EditKind::Compacted);
         }
-        Ok(result?)
+        result.map_err(|err| self.failed(err))
     }
 
     /// A handle whose `Write` makes explicit appends to the record, as
@@ -207,9 +224,10 @@ impl<C: Connector> Tx<C> {
     /// Commits the transaction as one entry, and returns the new head. Its root may be
     /// a merged one.
     ///
-    /// A transaction that changed nothing returns its base and sends nothing. A
-    /// rejection or a failed flush loses the changes; a commit in doubt must be
-    /// resumed with [`Partition::resume`], never redone.
+    /// A transaction with a failed edit returns that edit's error, the first if there
+    /// were several, and sends nothing. A transaction that changed nothing returns its
+    /// base and sends nothing. A rejection or a failed flush loses the changes; a commit
+    /// in doubt must be resumed with [`Partition::resume`], never redone.
     pub fn commit(self) -> Result<Head, Error> {
         self.commit_keeping_set().1
     }
@@ -242,29 +260,46 @@ impl<C: Connector> Tx<C> {
             .commit(self.partition.name(), self.base, root)?)
     }
 
-    /// Notes the key in the edit log as changed before its edit is applied: an edit applied in pieces can fail part way and leave some of
-    /// them.
-    pub(super) fn note(&mut self, key: RecordKey) -> Result<(), Error> {
+    /// Runs `edit` on the transaction, keeping its error, if it fails, for `commit`
+    /// ([`failed`](Self::failed)).
+    fn guarded<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<T, BTreeError>,
+    ) -> Result<T, Error> {
+        edit(self).map_err(|err| self.failed(err))
+    }
+
+    /// Keeps `err`, the error of a failed edit, for `commit` to return, unless an
+    /// earlier one is kept, and gives it back. An edit can fail part way, after it
+    /// changed some of the tree, so a transaction with a failed edit is never
+    /// committed.
+    pub(super) fn failed(&mut self, err: BTreeError) -> Error {
+        if self.error.is_none() {
+            self.error = Some(Error::Tree(err.clone()));
+        }
+        Error::Tree(err)
+    }
+
+    /// Notes the key in the edit log as changed before its edit is applied: an edit
+    /// applied in pieces can fail part way and leave some of them.
+    pub(super) fn note(&mut self, key: RecordKey) {
         self.note_as(key, EditKind::Changed)
     }
 
     /// [`note`](Self::note), with what the edit does. The kind is decided here, before
     /// the edit runs, so an edit that fails still counts as a change of its kind.
-    pub(super) fn note_as(&mut self, key: RecordKey, kind: EditKind) -> Result<(), Error> {
+    pub(super) fn note_as(&mut self, key: RecordKey, kind: EditKind) {
         self.edits
             .entry(key)
             .and_modify(|was| *was = was.and(kind))
             .or_insert(kind);
-        Ok(())
     }
 
     /// Notes the key only for an edit of some bytes: an edit
     /// of none changes nothing, and must not make an append an ordinary change.
-    fn note_if(&mut self, key: RecordKey, changes: bool, kind: EditKind) -> Result<(), Error> {
+    fn note_if(&mut self, key: RecordKey, changes: bool, kind: EditKind) {
         if changes {
             self.note_as(key, kind)
-        } else {
-            Ok(())
         }
     }
 

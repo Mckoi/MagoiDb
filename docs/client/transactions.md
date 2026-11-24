@@ -72,19 +72,24 @@ record was empty.
 
 `named::Tx::commit` does these in order:
 
-1. If anything is pending, it writes `named`'s metadata into the tree: the operation
+1. If a name call failed part way, it returns `named::Error::Interrupted`, and sends
+   nothing.
+2. If anything is pending, it writes `named`'s metadata into the tree: the operation
    log at the system key `named::LOG` (or it removes that record, if nothing was
    logged), then the write set at `named::WRITE_SET`: a change for each record the
    transaction edited, from its edit log, the model's four metadata keys left out,
    and the key of each name it deleted declared as replaced, even if that record was
    empty; then the stamp at `named::STAMP`, the index of the base, without which the
    merge refuses the commit.
-2. If a record handle was dropped with bytes it could not apply, it returns that error.
-3. If nothing is pending, it returns the base and sends nothing. A transaction that only
+3. If an edit of the transaction failed, through the transaction or a record handle
+   (one dropped with bytes it could not apply included), it returns the first such
+   error, and sends nothing: an edit can fail part way and leave some of its changes.
+   A refusal that changed nothing, such as an offset past the end, counts too.
+4. If nothing is pending, it returns the base and sends nothing. A transaction that only
    read is free.
-4. It flushes the tree. The new blocks go to the block servers. An error here is
+5. It flushes the tree. The new blocks go to the block servers. An error here is
    `Error::Tree`, and the commit was never sent.
-5. It sends `Commit` with the base and the new root to the primary, under a `commit_id`
+6. It sends `Commit` with the base and the new root to the primary, under a `commit_id`
    that names this commit and no other, and waits for the answer.
 
 `commit` takes the transaction by value. Whatever the answer, the transaction is over.
@@ -133,7 +138,7 @@ On a rejection nothing is added. The blocks the client wrote are left behind unu
 | `Ok(head)` | Yes, as entry `head.index`. | Carry on from `head`. |
 | `Err(Rejected { reason, head })` | No. The changes are lost. | Depends on the reason, below. `head` is the head at the time of the rejection. |
 | `Err(InDoubt(pending))` | Unknown. No answer came within `commit_timeout` (60 seconds by default). | `Partition::resume(pending)`. **Never** do the changes again. Section 8. |
-| `Err(Tree(_))` | No. The flush failed, and nothing was sent. | Start again. The changes are lost. |
+| `Err(Tree(_))` | No. An edit of the transaction failed (its error, the first if there were several), or the flush failed, and nothing was sent. | Start again. The changes are lost. |
 | `Err(Partition(_))` | No. The partition service could not be reached. | Start again later. The changes are lost. |
 
 Rejection reasons:

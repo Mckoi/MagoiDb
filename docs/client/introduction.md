@@ -186,6 +186,17 @@ version plus this transaction's own edits. They do not see commits others make a
 | `commit()` | Asks for the changes to be added as one entry, and returns the new head. |
 
 - Every edit refuses a system key (section 5).
+- **A failed edit fails the commit.** An edit that returns an error, through the
+  transaction (`put`, `remove`, `insert`, `delete`, `overwrite`, `append`, `compact`)
+  or a record handle (a write, an append, gathered bytes applied, an edit by method,
+  `finish`, or a handle dropped), makes `commit` send nothing and return an error:
+  the first failed edit's, or `Interrupted` if a name call also failed part way
+  ([`transactions.md`](transactions.md), section 4, has the order). An edit can fail
+  part way and leave some of its changes. That holds for a refusal that changed nothing, such as an offset past the
+  end, too. Reads and further edits still run, but the transaction cannot be
+  committed: drop it and start again. A read that fails, a seek refused, and a
+  refusal of the handle's own (a system key, a name call's `Exists` or `Missing`) do
+  not count.
 - Dropping a transaction discards it. Nothing is sent.
 - `named::Tx` is `Send`. A record handle borrows its transaction, so it stays on one
   thread.
@@ -217,9 +228,11 @@ assert_eq!(line, "line ONE\n");
   `seek_hole`.
 - `RecordMut` (from a transaction): also `Write`, which overwrites and extends at the
   end, and `insert`, `delete`, `insert_zeros`, `truncate`, `append`.
-- Call `finish()` when done with a `RecordMut` or an `Appender`. A handle that is
-  dropped still applies its gathered bytes, but a failure then shows up only at
-  `commit`.
+- Call `finish()` when done with a `RecordMut` or an `Appender`: it applies what is
+  gathered and reports a failure. A handle that is dropped still applies its gathered
+  bytes, and a failure then shows up only at `commit`. Either way the failure fails
+  the commit, as any failed edit does, so bytes a `BufWriter` dropped unflushed could
+  not write are never lost without notice.
 - A seek past the end is allowed. A write there first opens a *hole*, which reads as
   zeros and takes no space.
 
@@ -281,7 +294,7 @@ detail: the handle stamps each commit with the index of the entry it was built o
 | --- | --- |
 | `Rejected { reason, head }` | The commit was not added. The changes are lost. |
 | `InDoubt(pending)` | No answer in time. The commit may or may not have been added. |
-| `Tree(_)` | A block could not be read or written, or an edit was out of bounds. |
+| `Tree(_)` | A block could not be read or written, or an edit was out of bounds. From `commit`, the error of the transaction's first failed edit, or of its flush. |
 | `Partition(_)` | The partition service could not be reached, or refused: `NotFound`, `Exists`, `NoServers`, `InvalidName`, `InvalidCaps`, `Unavailable`. |
 | `Model(_)` | A data model's own refusal. For `named`, a `named::Error`, below. |
 | `Io(_)` | Starting the system failed, or a foreign `io::Error` came through a handle. |

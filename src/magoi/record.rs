@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::tx::EditKind;
 use super::{BlockStore, Connector, Error, LocalConnector, Store, Tx};
-use crate::btree::{self, BTree, Cursor, RecordKey};
+use crate::btree::{self, BTree, BTreeError, Cursor, RecordKey};
 
 /// Where a seek lands, or `InvalidInput` for a position before the start or past
 /// `u64::MAX`. The position is left alone when it fails.
@@ -144,8 +144,8 @@ impl<S: BlockStore> Seek for Record<'_, S> {
 /// applied as one edit when a write does not continue the run, when the buffer is
 /// full, and before a read, an edit by method, `flush` or [`finish`](Self::finish).
 /// A seek only moves the position. A handle dropped with bytes still gathered applies
-/// them, and if that fails the transaction's `commit` returns the error; `finish`
-/// reports it directly, and is what code should normally call.
+/// them; `finish` does the same and reports a failure directly, and is what code should
+/// normally call.
 ///
 /// A write at the end is an ordinary change of the record, as for
 /// [`Tx::insert`]: [`append`](Self::append) is the explicit append, which merges with
@@ -154,7 +154,10 @@ impl<S: BlockStore> Seek for Record<'_, S> {
 /// If applying the gathered bytes fails, they are dropped, and a position at their end
 /// goes back to where they started, so it is never past bytes that were not written.
 /// After any failed edit the handle reads the record's length again, since an edit
-/// applied in pieces may have left some of them.
+/// applied in pieces may have left some of them. **Any failed edit, applying gathered
+/// bytes included, fails the transaction's `commit`**, which returns the first such
+/// error: what the edit left cannot be committed, however the error was handled, and
+/// one a dropped handle meets reaches no caller but `commit`.
 ///
 /// It reads through a [`Cursor`], as a [`Record`] does. An edit changes the tree, so
 /// the first read after one finds its place in the tree again.
@@ -253,7 +256,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
             return Ok(());
         }
         self.reach_position()?;
-        let amount = i64::try_from(n).map_err(|_| crate::btree::BTreeError::TooLarge)?;
+        let amount = i64::try_from(n).map_err(|_| self.tx.failed(BTreeError::TooLarge))?;
         self.edit(|tree, key, at| tree.shift(key, at, amount))?;
         self.applied += n;
         self.position += n;
@@ -412,7 +415,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     /// Extends the record with a hole to `len`.
     fn open_hole(&mut self, len: u64) -> Result<(), Error> {
         let amount =
-            i64::try_from(len - self.applied).map_err(|_| crate::btree::BTreeError::TooLarge)?;
+            i64::try_from(len - self.applied).map_err(|_| self.tx.failed(BTreeError::TooLarge))?;
         let end = self.applied;
         self.edit_at(end, |tree, key, at| tree.shift(key, at, amount))?;
         self.applied = len;
@@ -422,7 +425,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     /// An edit at the position. See [`edit_at`](Self::edit_at).
     fn edit(
         &mut self,
-        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
+        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), BTreeError>,
     ) -> Result<(), Error> {
         self.edit_at(self.position, f)
     }
@@ -430,11 +433,12 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     /// Notes the key in the edit log, then applies one edit at `at`. A handle that
     /// only reads notes nothing. After a failure it reads the length again, since an
     /// edit applied in pieces, a large insert, may have left some of them; if that
-    /// fails too, the next operation reads it first.
+    /// fails too, the next operation reads it first. The failure is kept for the
+    /// transaction's `commit` ([`Tx::failed`]).
     fn edit_at(
         &mut self,
         at: u64,
-        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
+        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), BTreeError>,
     ) -> Result<(), Error> {
         self.edit_as(EditKind::Changed, at, f)
     }
@@ -444,9 +448,9 @@ impl<'a, C: Connector> RecordMut<'a, C> {
         &mut self,
         kind: EditKind,
         at: u64,
-        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), crate::btree::BTreeError>,
+        f: impl FnOnce(&mut BTree<Store<C>>, RecordKey, u64) -> Result<(), BTreeError>,
     ) -> Result<(), Error> {
-        self.tx.note_as(self.key, kind)?;
+        self.tx.note_as(self.key, kind);
         #[cfg(test)]
         {
             self.edits += 1;
@@ -456,7 +460,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
                 Ok(len) => self.applied = len,
                 Err(_) => self.stale = true,
             }
-            return Err(err.into());
+            return Err(self.tx.failed(err));
         }
         Ok(())
     }
@@ -540,11 +544,8 @@ impl<C: Connector> Seek for RecordMut<'_, C> {
 
 impl<C: Connector> Drop for RecordMut<'_, C> {
     fn drop(&mut self) {
-        if let Err(err) = self.apply()
-            && self.tx.error.is_none()
-        {
-            self.tx.error = Some(err);
-        }
+        // A failure is kept for the transaction's `commit`, as every failed edit's is.
+        let _ = self.apply();
     }
 }
 
@@ -554,8 +555,10 @@ impl<C: Connector> Drop for RecordMut<'_, C> {
 ///
 /// What is written is gathered, up to `write_buffer` bytes, and applied as one append
 /// when the buffer is full, on `flush` and on [`finish`](Self::finish). As for a
-/// [`RecordMut`], a handle dropped with bytes still gathered applies them, and if that
-/// fails the transaction's `commit` returns the error.
+/// [`RecordMut`], a handle dropped with bytes still gathered applies them, and any
+/// append that fails, as it is written, applied or dropped, fails the transaction's
+/// `commit`: so a `BufWriter` dropped unflushed, which drops its own error, loses no
+/// bytes silently.
 pub struct Appender<'a, C: Connector = LocalConnector> {
     inner: RecordMut<'a, C>,
 }

@@ -44,13 +44,6 @@ fn gate<E: Edit>(
     let before = reads(e, key)?;
     e.append(key, b" world")?;
     e.overwrite(key, 0, b"J")?;
-    // An overwrite never extends the record.
-    let len = e.len(key)?;
-    let past = e.overwrite(key, len - 1, b"ab");
-    assert!(
-        matches!(past, Err(Error::Tree(BTreeError::OutOfBounds { .. }))),
-        "{past:?}"
-    );
     e.insert(other, 0, b"new")?;
     e.delete(key, 5, 6)?;
     e.put(third, b"x")?;
@@ -93,6 +86,25 @@ fn the_gate_runs_on_a_transaction_and_a_view() {
     assert_eq!(reads(&db.view().unwrap(), rk(1)).unwrap(), after);
     // The view opened before still reads its own version.
     assert_eq!(reads(&view, rk(1)).unwrap(), seen);
+    // A transaction whose edit was refused is not committed.
+    let mut tx = db.begin().unwrap();
+    past_the_end(&mut tx, rk(1));
+    assert!(matches!(
+        tx.commit(),
+        Err(Error::Tree(BTreeError::OutOfBounds { .. }))
+    ));
+}
+
+/// An overwrite never extends the record: one past the end of `key` is
+/// `OutOfBounds`, and changes nothing.
+fn past_the_end<E: Edit>(e: &mut E, key: RecordKey) {
+    let len = e.len(key).unwrap();
+    let past = e.overwrite(key, len - 1, b"ab");
+    assert!(
+        matches!(past, Err(Error::Tree(BTreeError::OutOfBounds { .. }))),
+        "{past:?}"
+    );
+    assert_eq!(e.len(key).unwrap(), len);
 }
 
 const SYSTEM: RecordKey = RecordKey::from_u128(u128::MAX);
@@ -131,6 +143,7 @@ fn the_gate_runs_on_a_merge() {
     merge.put(rk(9), &theirs).unwrap();
 
     let (before, after) = gate(&mut merge, rk(1), rk(2), rk(3)).unwrap();
+    past_the_end(&mut merge, rk(1));
     assert_eq!(
         before,
         Seen {

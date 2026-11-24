@@ -563,7 +563,10 @@ impl<C: Connector> Tx<C> {
     /// Otherwise it writes the write set, then commits. A rejection loses the changes,
     /// and returns the new head to start again from; a commit in doubt must be resumed
     /// with [`Partition::resume`], never redone. A transaction in which a name call
-    /// failed part way is refused as [`Error::Interrupted`], and nothing is sent.
+    /// failed part way is refused as [`Error::Interrupted`], and nothing is sent. One
+    /// with a failed edit of its tree, through the transaction or a record handle, is
+    /// refused with an error, the first failed edit's, as [`magoi::Tx::commit`] refuses
+    /// it, and nothing is sent.
     pub fn commit(self) -> Result<Head, magoi::Error> {
         let Tx {
             mut tx,

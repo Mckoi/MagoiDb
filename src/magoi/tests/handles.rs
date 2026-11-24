@@ -152,10 +152,12 @@ fn read_write_and_seek_against_a_model() {
                     model.insert(&data);
                 }
                 8 => {
-                    let n = rng.upto(8);
-                    let fits = model.delete(n);
-                    let result = handle.delete(n);
-                    assert_eq!(result.is_ok(), fits, "{context}: {result:?}");
+                    // What fits: a delete past the end would fail the commit
+                    // (`every_failed_edit_fails_the_commit`).
+                    let room = len.saturating_sub(model.position);
+                    let n = rng.upto(room.min(8));
+                    assert!(model.delete(n), "{context}");
+                    handle.delete(n).unwrap();
                 }
                 9 => {
                     let n = rng.upto(20);
@@ -423,8 +425,10 @@ fn finish_reports_a_failure_itself() {
     handle.seek(SeekFrom::Start(40)).unwrap();
     handle.write_all(b"new").unwrap();
     assert!(matches!(handle.finish(), Err(Error::Tree(_))));
-    // Reported once: the transaction has nothing left to fail, and nothing pending.
-    assert_eq!(tx.commit().unwrap(), base);
+    // The commit returns it again, and sends nothing.
+    start_block_servers(&c);
+    assert!(matches!(tx.commit(), Err(Error::Tree(_))));
+    assert_eq!(db.head().unwrap(), base);
 }
 
 /// The edits by method that need a leaf of record 1 that no server can give: each
@@ -494,7 +498,239 @@ fn a_failed_insert_in_pieces_leaves_the_length_the_tree_has() {
         assert_eq!(handle.len(), len - 10);
         handle.finish().unwrap();
         assert_eq!(tx.len(rk(1)).unwrap(), len - 10);
+        // The pieces the failed insert left are never committed.
+        assert!(matches!(tx.commit(), Err(Error::Tree(_))));
+        assert_eq!(get(&db, 1), b"");
     }
+}
+
+/// Every edit that fails, through the transaction or a handle, fails the commit, which
+/// returns the first such error and sends nothing (the user's decision of 24 November
+/// 2026): a refusal that changed nothing, such as an edit past the end, as much as a
+/// failure part way, and one no caller saw, such as a `BufWriter`'s dropped unflushed.
+/// A read that fails, and a seek refused, do not.
+#[test]
+fn every_failed_edit_fails_the_commit() {
+    type Fail = fn(&mut Tx<SimConnector>) -> Result<(), Error>;
+    // Refused with the servers up, by the tree or by the handle.
+    let refusals: [(&str, Fail); 6] = [
+        ("insert", |tx| tx.insert(rk(1), 101, b"x")),
+        ("delete", |tx| tx.delete(rk(1), 99, 2)),
+        ("overwrite", |tx| tx.overwrite(rk(1), 99, b"xy")),
+        ("handle delete", |tx| {
+            let mut handle = tx.record_mut(rk(1))?;
+            handle.seek(SeekFrom::Start(99))?;
+            handle.delete(2)
+        }),
+        ("handle insert_zeros", |tx| {
+            tx.record_mut(rk(1))?.insert_zeros(u64::MAX)
+        }),
+        ("handle truncate", |tx| {
+            tx.record_mut(rk(1))?.truncate(u64::MAX)
+        }),
+    ];
+    let c = cluster("magoi_failed_edit_refusals");
+    let magoi = c.magoi(settings());
+    let db = partition(&magoi, "db", PLAIN);
+    put_all(&db, &[(1, &[7; 100])]);
+    let head = db.head().unwrap();
+    for (name, fail) in refusals {
+        let mut tx = db.begin().unwrap();
+        tx.put(rk(2), b"before").unwrap();
+        assert!(matches!(fail(&mut tx), Err(Error::Tree(_))), "{name}");
+        // Reads and edits still run.
+        tx.put(rk(3), b"after").unwrap();
+        assert_eq!(tx.get(rk(3)).unwrap(), b"after");
+        let err = tx.commit().unwrap_err();
+        let want_too_large = name.ends_with("insert_zeros") || name.ends_with("truncate");
+        match err {
+            Error::Tree(BTreeError::TooLarge) => assert!(want_too_large, "{name}"),
+            Error::Tree(BTreeError::OutOfBounds { .. }) => assert!(!want_too_large, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(db.head().unwrap(), head, "{name}");
+    }
+    // The first failure is the one returned.
+    let mut tx = db.begin().unwrap();
+    assert!(tx.delete(rk(1), 99, 2).is_err());
+    assert!(
+        tx.record_mut(rk(1))
+            .unwrap()
+            .insert_zeros(u64::MAX)
+            .is_err()
+    );
+    assert!(matches!(
+        tx.commit(),
+        Err(Error::Tree(BTreeError::OutOfBounds { .. }))
+    ));
+    // Reads that fail and seeks refused leave the transaction to commit.
+    let mut tx = db.begin().unwrap();
+    let mut handle = tx.record_mut(rk(1)).unwrap();
+    assert!(handle.seek(SeekFrom::Current(-1)).is_err());
+    handle.finish().unwrap();
+    tx.put(rk(2), b"kept").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(get(&db, 2), b"kept");
+
+    // Failed with the block servers stopped, once a handle is open (opening reads, and
+    // a failed read is not an edit): each reads a leaf no server can give.
+    type Cold = fn(&mut Tx<SimConnector>, &SimCluster) -> Result<(), Error>;
+    let failures: [(&str, Cold, bool); 12] = [
+        (
+            "tx put",
+            |tx, c| {
+                stop_block_servers(c);
+                tx.put(rk(1), b"x")
+            },
+            true,
+        ),
+        (
+            "tx remove",
+            |tx, c| {
+                stop_block_servers(c);
+                tx.remove(rk(1))
+            },
+            true,
+        ),
+        (
+            "tx compact",
+            |tx, c| {
+                stop_block_servers(c);
+                tx.compact(rk(1)).map(|_| ())
+            },
+            true,
+        ),
+        (
+            "handle append",
+            |tx, c| {
+                let mut handle = tx.record_mut(rk(1))?;
+                stop_block_servers(c);
+                // As large as the 64-byte buffer, so applied at once.
+                handle.append(&[1; 64])
+            },
+            true,
+        ),
+        (
+            "handle insert",
+            |tx, c| {
+                let mut handle = tx.record_mut(rk(1))?;
+                stop_block_servers(c);
+                handle.seek(SeekFrom::Start(40))?;
+                handle.insert(b"x")
+            },
+            true,
+        ),
+        (
+            "handle truncate, cutting",
+            |tx, c| {
+                let mut handle = tx.record_mut(rk(1))?;
+                stop_block_servers(c);
+                handle.truncate(40)
+            },
+            true,
+        ),
+        (
+            "tx insert",
+            |tx, c| {
+                stop_block_servers(c);
+                tx.insert(rk(1), 40, b"x")
+            },
+            true,
+        ),
+        (
+            "tx append",
+            |tx, c| {
+                stop_block_servers(c);
+                tx.append(rk(4), b"x")
+            },
+            true,
+        ),
+        (
+            "handle write, flushed",
+            |tx, c| {
+                let mut handle = tx.record_mut(rk(1))?;
+                stop_block_servers(c);
+                handle.seek(SeekFrom::Start(40))?;
+                handle.write_all(b"new")?;
+                Ok(handle.flush()?)
+            },
+            true,
+        ),
+        (
+            "handle write that fills the buffer, its error handled",
+            |tx, c| {
+                let mut handle = tx.record_mut(rk(1))?;
+                stop_block_servers(c);
+                handle.seek(SeekFrom::Start(40))?;
+                // Gathered, then filled to the 64-byte buffer by the next write, whose
+                // apply fails; the caller handles the error and ends the handle.
+                assert_eq!(handle.write(&[1; 10])?, 10);
+                assert!(handle.write(&[1; 60]).is_err());
+                handle.finish()
+            },
+            false,
+        ),
+        (
+            "appender in a BufWriter dropped unflushed",
+            |tx, c| {
+                // The `BufWriter`'s flush on drop hands the appender 100 bytes, applied at
+                // once and failing; the `BufWriter` drops the error.
+                let mut writer = BufWriter::with_capacity(200, tx.appender(rk(1))?);
+                stop_block_servers(c);
+                writer.write_all(&[2; 100])?;
+                drop(writer);
+                Ok(())
+            },
+            false,
+        ),
+        (
+            "dropped handle",
+            |tx, c| {
+                let mut handle = tx.record_mut(rk(1))?;
+                stop_block_servers(c);
+                handle.seek(SeekFrom::Start(40))?;
+                handle.write_all(b"new")?;
+                drop(handle);
+                Ok(())
+            },
+            false,
+        ),
+    ];
+    for (name, fail, reported) in failures {
+        let (c, magoi) = cold_cluster_with(&format!("magoi_failed_edit_{reported}_{name}"), |s| {
+            s.block_client.cache_budget = 0;
+            s.write_buffer = 64;
+        });
+        let db = partition(&magoi, "db", PLAIN);
+        let mut tx = tx_on_a_cold_record(&db);
+        let base = tx.base();
+        let result = fail(&mut tx, &c);
+        assert_eq!(result.is_err(), reported, "{name}: {result:?}");
+        assert!(matches!(tx.error, Some(Error::Tree(_))), "{name}");
+        // With the servers back, a flush would work: the edit's failure stays.
+        start_block_servers(&c);
+        tx.put(rk(2), b"after").unwrap();
+        assert!(matches!(tx.commit(), Err(Error::Tree(_))), "{name}");
+        assert_eq!(db.head().unwrap(), base, "{name}");
+        assert_eq!(get(&db, 1), [7; 100], "{name}");
+    }
+    // A read that fails is not an edit: through the transaction, through a handle, or
+    // in opening one.
+    let (c, magoi) = cold_cluster_with("magoi_failed_read", |s| s.block_client.cache_budget = 0);
+    let db = partition(&magoi, "db", PLAIN);
+    let mut tx = tx_on_a_cold_record(&db);
+    let mut handle = tx.record_mut(rk(1)).unwrap();
+    stop_block_servers(&c);
+    let mut buf = [0; 10];
+    assert!(handle.read(&mut buf).is_err());
+    handle.finish().unwrap();
+    assert!(tx.get(rk(1)).is_err());
+    assert!(tx.record_mut(rk(1)).is_err());
+    assert!(tx.error.is_none());
+    start_block_servers(&c);
+    tx.put(rk(2), b"after").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(get(&db, 2), b"after");
 }
 
 /// With no cache, a failed edit cannot read the length again either: the handle reads

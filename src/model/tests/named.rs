@@ -175,8 +175,7 @@ fn the_write_set_holds_exactly_the_keys_edited() {
     let mut appender = tx.appender(rk(12)).unwrap();
     appender.write_all(b"y").unwrap();
     appender.finish().unwrap();
-    // A failed edit is declared; an edit of no bytes is not.
-    assert!(tx.delete(rk(8), 0, 1).is_err());
+    // An edit of no bytes is not declared.
     tx.remove(rk(6)).unwrap();
     let head = tx.commit().unwrap();
     let replaced = |k| (rk(k), Change::Replaced);
@@ -188,12 +187,17 @@ fn the_write_set_holds_exactly_the_keys_edited() {
             appended(2, 0),
             replaced(3),
             replaced(5),
-            replaced(8),
             appended(9, 4),
             replaced(11),
             appended(12, 0),
         ]
     );
+    // A failed edit fails the commit, which sends nothing.
+    let mut tx = named::begin(&db).unwrap();
+    tx.put(rk(7), b"seven").unwrap();
+    assert!(tx.delete(rk(8), 0, 1).is_err());
+    assert!(tx.commit().is_err());
+    assert_eq!(db.head().unwrap(), head);
 }
 
 /// An edit made only through a record handle is declared: the merge sees it, and it

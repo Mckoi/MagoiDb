@@ -20,7 +20,8 @@ use crate::partition::{CommitError, CommitRejection, Head, PartitionError, Pendi
 #[derive(Debug)]
 pub enum Error {
     /// The transaction's tree failed: a block could not be read or written, or an
-    /// edit was out of bounds.
+    /// edit was out of bounds. `Tx::commit` returns the first failed edit's, and sends
+    /// nothing.
     Tree(BTreeError),
     /// The partition service could not be reached, or refused the request.
     Partition(PartitionError),

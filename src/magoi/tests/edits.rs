@@ -28,6 +28,8 @@ fn edits_by_offset_against_a_model() {
             // Whether an edit changed the tree. One of no bytes changes nothing, but
             // edits that cancel each other out still leave changes pending.
             let mut pending = false;
+            // Whether an edit was refused, which fails the commit.
+            let mut refused = false;
             for _ in 0..rng.upto(4) {
                 let key = u128::from(rng.below(6));
                 let record = changed.entry(key).or_default();
@@ -63,6 +65,7 @@ fn edits_by_offset_against_a_model() {
                         // Past the end is out of bounds, and changes nothing.
                         let err = tx.delete(rk(key), len, 1).unwrap_err();
                         assert!(matches!(err, Error::Tree(BTreeError::OutOfBounds { .. })));
+                        refused = true;
                     }
                 }
                 if record.is_empty() {
@@ -73,6 +76,17 @@ fn edits_by_offset_against_a_model() {
                 let want = changed.get(&key).cloned().unwrap_or_default();
                 assert_eq!(tx.get(rk(key)).unwrap(), want, "{context}");
                 assert_eq!(tx.len(rk(key)).unwrap(), want.len() as u64);
+            }
+            if refused {
+                // A failed edit fails the commit, even one that changed nothing: it
+                // returns the edit's error and sends nothing.
+                let err = tx.commit().unwrap_err();
+                assert!(
+                    matches!(err, Error::Tree(BTreeError::OutOfBounds { .. })),
+                    "{context}: {err:?}"
+                );
+                assert_eq!(db.head().unwrap(), head, "{context}");
+                continue;
             }
             if rng.one_in(5) {
                 // Dropped: nothing is sent and nothing changes.
@@ -247,17 +261,20 @@ fn an_overwrite_is_an_ordinary_change() {
     assert_eq!(tx.edits().next(), Some((rk(4), EditKind::Appended)));
     tx.overwrite(rk(4), 0, b"F").unwrap();
     tx.overwrite(rk(9), 2, b"").unwrap();
+    assert_eq!(tx.edits().collect::<Vec<_>>(), [(rk(4), EditKind::Changed)]);
+    tx.commit().unwrap();
+    // One past the end is refused, and noted, and fails the commit.
+    let mut tx = db.begin().unwrap();
     let past = tx.overwrite(rk(7), 4, b"xy");
     assert!(
         matches!(past, Err(Error::Tree(BTreeError::OutOfBounds { .. }))),
         "{past:?}"
     );
-    let edits: Vec<_> = tx.edits().collect();
-    assert_eq!(
-        edits,
-        [(rk(4), EditKind::Changed), (rk(7), EditKind::Changed)]
-    );
-    tx.commit().unwrap();
+    assert_eq!(tx.edits().collect::<Vec<_>>(), [(rk(7), EditKind::Changed)]);
+    assert!(matches!(
+        tx.commit(),
+        Err(Error::Tree(BTreeError::OutOfBounds { .. }))
+    ));
     let tx = db.begin().unwrap();
     assert_eq!(tx.get(rk(4)).unwrap(), b"Four!");
     assert_eq!(tx.get(rk(7)).unwrap(), b"seven");
