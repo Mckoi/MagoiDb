@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use super::shape::{self, Shape};
 use super::{Connector, Error, Magoi, Settings};
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::ClusterBlockStore;
@@ -23,8 +24,8 @@ use crate::service::{RunSettings, Service};
 use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
 use crate::wire::{Message, NodeId, decode_frame, encode_frame};
 
-const FIRST_BLOCK_SERVER: u64 = 1;
-const FIRST_PARTITION_SERVER: u64 = 1 << 16;
+pub(super) const FIRST_BLOCK_SERVER: u64 = 1;
+pub(super) const FIRST_PARTITION_SERVER: u64 = 1 << 16;
 const FIRST_CLIENT: u64 = 1 << 24;
 /// Where [`LocalHost`] starts giving out worker addresses.
 const CLIENTS_END: u64 = 1 << 32;
@@ -79,6 +80,41 @@ impl Default for LocalConfig {
 }
 
 impl LocalConfig {
+    /// One block server and one partition server, one copy of each block and one
+    /// member for each partition: [`default`](Self::default) with those four numbers
+    /// changed, and the lookup service's `heartbeat_timeout` out of reach (`u32::MAX`
+    /// seconds, about 136 years).
+    ///
+    /// The timeout exists so that another server can take over from one gone silent;
+    /// with one server of each kind none can, and a false alarm (a disk that stalls,
+    /// a process stopped in a debugger, a machine that sleeps) would seal every open
+    /// block early and make the primary step down. The registry stays empty, as in the
+    /// default.
+    pub fn single() -> Self {
+        let defaults = Self::default();
+        Self {
+            block_servers: 1,
+            partition_servers: 1,
+            lookup: LookupConfig {
+                replication: 1,
+                partition_replication: 1,
+                heartbeat_timeout: Duration::from_secs(u64::from(u32::MAX)),
+                ..defaults.lookup.clone()
+            },
+            ..defaults
+        }
+    }
+
+    /// The four numbers that say how the system is made up.
+    pub fn shape(&self) -> Shape {
+        Shape {
+            block_servers: self.block_servers,
+            partition_servers: self.partition_servers,
+            replication: self.lookup.replication,
+            partition_replication: self.lookup.partition_replication,
+        }
+    }
+
     /// How the runner runs each service of the system.
     pub(crate) fn run_settings(&self) -> RunSettings {
         RunSettings {
@@ -178,7 +214,7 @@ impl Drop for LocalSystem {
 
 /// Takes the lock on `dir`, or fails if another system holds it, in this process or
 /// another.
-fn lock_dir(dir: &Path) -> io::Result<File> {
+pub(super) fn lock_dir(dir: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -197,14 +233,19 @@ fn lock_dir(dir: &Path) -> io::Result<File> {
 impl Magoi<LocalConnector> {
     /// Starts a whole system in this process, in `dir`: a lookup service, block servers
     /// and partition servers, each on its own thread and in a subdirectory of its own.
-    /// Starting again from the same directory recovers from the files. A restart needs
-    /// at least as many servers of each kind as before: one left out is a server that
-    /// is down.
+    /// Starting again from the same directory recovers from the files.
+    ///
+    /// The directory records the [`Shape`] it was made with, in its file `magoi.shape`,
+    /// written before any service starts in a directory that holds no system. A config
+    /// of any other shape is refused, more servers included: only a reshape changes a
+    /// system's shape (`docs/operations.md`).
     ///
     /// It returns once every server has registered with the lookup service. It holds a
     /// lock on `dir` while the system runs. Every failure is an [`Error::Io`]: a config
-    /// that cannot work, a directory in use, a service that cannot open its files, or
-    /// servers that do not register within `start_timeout`.
+    /// that cannot work, a directory in use, a shape that is not the directory's
+    /// (`InvalidInput`), a directory that holds a system and no shape file or a damaged
+    /// one (`InvalidData`), a service that cannot open its files, or servers that do
+    /// not register within `start_timeout`.
     pub fn local(dir: impl AsRef<Path>, config: LocalConfig) -> Result<Self, Error> {
         Self::start_local(dir.as_ref(), config).map_err(Error::Io)
     }
@@ -212,15 +253,19 @@ impl Magoi<LocalConnector> {
     fn start_local(dir: &Path, config: LocalConfig) -> io::Result<Self> {
         config.check()?;
         std::fs::create_dir_all(dir)?;
+        let lock = lock_dir(dir)?;
+        // Before the lookup service opens: it makes its subdirectory, which marks a
+        // directory that holds a system.
+        shape::settle(dir, config.shape())?;
         let network = LocalNetwork::new();
         // Built first, so that a failure part way stops what has started.
         let mut system = LocalSystem {
             network: network.clone(),
             services: Mutex::new(Vec::new()),
-            _lock: lock_dir(dir)?,
+            _lock: lock,
         };
         let run = config.run_settings();
-        let lookup = LookupService::open(dir.join("lookup"), config.lookup.clone())?;
+        let lookup = LookupService::open(dir.join(shape::LOOKUP_DIR), config.lookup.clone())?;
         system.spawn(NodeId::LOOKUP, lookup, &run);
         // One host, so that every worker gets an address of its own.
         let host = LocalHost::new(network.clone());

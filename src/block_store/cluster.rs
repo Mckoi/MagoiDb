@@ -9,14 +9,16 @@
 //!
 //! The client picks each allocation's id itself: the block, its own `client_id` and a
 //! sequence number. It caches what it writes and reads, and since allocations never
-//! change, nothing in the cache goes stale.
+//! change, nothing in the cache goes stale. Since it knows each id before it sends,
+//! its [`write_linked`](BlockStore::write_linked) writes the ids of the blocks a block
+//! links to into it and sends them all in one window.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
-use super::{BlockKey, BlockStore, BlockStoreError};
+use super::{BlockKey, BlockStore, BlockStoreError, LinkedBlock, check_links, failure_of, put_key};
 use crate::transport::Endpoint;
 use crate::wire::chunk::{self, Codec};
 use crate::wire::{
@@ -74,6 +76,9 @@ pub struct ClientStats {
     pub cache_hits: u64,
     /// Reads that went to a server.
     pub cache_misses: u64,
+    /// Allocations stored holding the key of a block that then moved to another block,
+    /// and so written again with its new key; the stored copy is never referenced.
+    pub relinked: u64,
     /// Allocations that arrived beside the one read, in a chunk of a sealed block.
     pub neighbours_received: u64,
     /// Reads answered by an allocation that arrived as a neighbour.
@@ -146,6 +151,18 @@ impl<E: Endpoint> BlockStore for ClusterBlockStore<E> {
         self.client.get_mut().write_many(blocks)
     }
 
+    /// Sends the blocks in windows as `write_many` does, each block holding the ids of
+    /// the blocks it links to: a window goes to the servers whole, whatever links it
+    /// holds. Whatever not every server stored is written again in another block under
+    /// new ids, together with every block that links to it, directly or through
+    /// others.
+    fn write_linked(
+        &mut self,
+        blocks: &mut [LinkedBlock],
+    ) -> Vec<Result<BlockKey, BlockStoreError>> {
+        self.client.get_mut().write_linked(blocks)
+    }
+
     fn read(&self, key: BlockKey) -> Result<Vec<u8>, BlockStoreError> {
         self.client.borrow_mut().read(key)
     }
@@ -194,9 +211,83 @@ enum Outcome {
 /// A result of [`BlockStore::write`].
 type WriteResult = Result<BlockKey, BlockStoreError>;
 
+/// The blocks of one window, as `write_window` sends them.
+trait Window {
+    fn len(&self) -> usize;
+    /// The blocks of the window that block `i` links to.
+    fn links(&self, i: usize) -> Vec<usize>;
+    /// Block `i`'s bytes, holding `key(j)` for each block `j` of the window it links
+    /// to.
+    fn bytes(&mut self, i: usize, key: &dyn Fn(usize) -> u128) -> Vec<u8>;
+}
+
+/// The blocks of a `write_many` window, which link to nothing.
+struct Plain<'a, 'b>(&'a [&'b [u8]]);
+
+impl Window for Plain<'_, '_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn links(&self, _: usize) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn bytes(&mut self, i: usize, _: &dyn Fn(usize) -> u128) -> Vec<u8> {
+        self.0[i].to_vec()
+    }
+}
+
+/// The blocks of a `write_linked` window, from block `start` of the call on. Their
+/// links to blocks before `start` already hold those blocks' keys.
+struct Linked<'a> {
+    blocks: &'a mut [LinkedBlock],
+    start: usize,
+}
+
+impl Window for Linked<'_> {
+    fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn links(&self, i: usize) -> Vec<usize> {
+        self.blocks[i]
+            .links
+            .iter()
+            .filter(|link| link.to >= self.start)
+            .map(|link| link.to - self.start)
+            .collect()
+    }
+
+    fn bytes(&mut self, i: usize, key: &dyn Fn(usize) -> u128) -> Vec<u8> {
+        let start = self.start;
+        let block = &mut self.blocks[i];
+        for link in &block.links {
+            if link.to >= start {
+                let to = BlockKey::from_u128(key(link.to - start));
+                put_key(&mut block.bytes, link.at, to);
+            }
+        }
+        block.bytes.clone()
+    }
+}
+
 impl<E: Endpoint> Client<E> {
     fn attempts(&self) -> usize {
         self.config.max_attempts.max(1)
+    }
+
+    /// Where the window that starts at block `start` of `n` ends: the blocks after it
+    /// that fit in `max_in_flight` bytes with it, none larger than a frame. `len` gives
+    /// a block's length.
+    fn window_end(&self, len: impl Fn(usize) -> usize, start: usize, n: usize) -> usize {
+        let mut end = start + 1;
+        let mut bytes = len(start);
+        while end < n && len(end) <= MAX_PAYLOAD && bytes + len(end) <= self.config.max_in_flight {
+            bytes += len(end);
+            end += 1;
+        }
+        end
     }
 
     /// Writes the blocks in windows of up to `max_in_flight` bytes, one window at a
@@ -217,16 +308,8 @@ impl<E: Endpoint> Client<E> {
                     break;
                 }
             };
-            let mut end = start + 1;
-            let mut bytes = blocks[start].len();
-            while let Some(next) = blocks.get(end)
-                && next.len() <= MAX_PAYLOAD
-                && bytes + next.len() <= self.config.max_in_flight
-            {
-                bytes += next.len();
-                end += 1;
-            }
-            let window = self.write_window(client_id, &blocks[start..end]);
+            let end = self.window_end(|i| blocks[i].len(), start, blocks.len());
+            let window = self.write_window(client_id, &mut Plain(&blocks[start..end]));
             let failure = window.iter().find_map(|r| r.as_ref().err().cloned());
             results.extend(window);
             if let Some(err) = failure {
@@ -236,18 +319,88 @@ impl<E: Endpoint> Client<E> {
         results
     }
 
+    /// Writes linked blocks in windows, as `write_many` does. The links of a window to
+    /// blocks of earlier windows get those blocks' final keys before it is sent; its
+    /// links inside it get the ids chosen in each attempt, so the whole window goes at
+    /// once. After a window in which an allocation failed, no other is sent, and each
+    /// block left gets the error of the first block it links to that failed, else that
+    /// allocation's.
+    fn write_linked(&mut self, blocks: &mut [LinkedBlock]) -> Vec<WriteResult> {
+        check_links(blocks);
+        let n = blocks.len();
+        let mut results: Vec<Option<WriteResult>> = vec![None; n];
+        let mut failure = None;
+        let mut start = 0;
+        while start < n {
+            if blocks[start].bytes.len() > MAX_PAYLOAD {
+                failure = Some(BlockStoreError::TooLarge);
+                break;
+            }
+            let client_id = match self.register() {
+                Ok(client_id) => client_id,
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            };
+            let end = self.window_end(|i| blocks[i].bytes.len(), start, n);
+            for block in &mut blocks[start..end] {
+                for link in &block.links {
+                    if link.to < start {
+                        let Some(Ok(key)) = results[link.to] else {
+                            unreachable!("no window is sent after a failure");
+                        };
+                        put_key(&mut block.bytes, link.at, key);
+                    }
+                }
+            }
+            let mut window = Linked {
+                blocks: &mut blocks[start..end],
+                start,
+            };
+            let written = self.write_window(client_id, &mut window);
+            for (i, result) in (start..end).zip(written) {
+                if let Err(err) = &result {
+                    failure.get_or_insert_with(|| err.clone());
+                }
+                results[i] = Some(result);
+            }
+            if failure.is_some() {
+                break;
+            }
+            start = end;
+        }
+        if let Some(failure) = failure {
+            for i in 0..n {
+                if results[i].is_none() {
+                    results[i] = Some(Err(failure_of(&blocks[i], &results, &failure)));
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("every block has a result"))
+            .collect()
+    }
+
     /// Writes one window. Each allocation goes to every server in the current block's
     /// set, all of them at once, and those that not every server stored are written
-    /// again in another block, under new ids.
+    /// again in another block, under new ids, together with every block of the window
+    /// that links to them, directly or through others, with the new keys in: a block
+    /// stored holding a key that moved is stored again, and its first copy is never
+    /// referenced.
     ///
     /// An allocation fails `Unavailable` once `max_attempts` blocks have not stored
     /// it. A block counts against an allocation unless it only ran out of room for it
-    /// after storing others of the window: that is the window running on into the next
-    /// block, and each such block stores at least one allocation.
-    fn write_window(&mut self, client_id: u32, blocks: &[&[u8]]) -> Vec<WriteResult> {
+    /// after storing others of the window for good: that is the window running on into
+    /// the next block, and each such block stores at least one allocation for good. A
+    /// block that only had to be written again for a key that moved uses no try. A
+    /// block whose link failed gets that failure.
+    fn write_window<W: Window>(&mut self, client_id: u32, window: &mut W) -> Vec<WriteResult> {
+        let n = window.len();
         let attempts = self.attempts();
-        let mut results: Vec<Option<WriteResult>> = vec![None; blocks.len()];
-        let mut tries = vec![0; blocks.len()];
+        let mut results: Vec<Option<WriteResult>> = vec![None; n];
+        let mut tries = vec![0; n];
         let mut count_try = |results: &mut [Option<WriteResult>], i: usize| {
             tries[i] += 1;
             if tries[i] >= attempts {
@@ -256,9 +409,17 @@ impl<E: Endpoint> Client<E> {
         };
         let mut failed = None;
         loop {
-            let pending: Vec<usize> = (0..blocks.len())
-                .filter(|&i| results[i].is_none())
-                .collect();
+            for i in 0..n {
+                if results[i].is_none()
+                    && let Some(err) = window
+                        .links(i)
+                        .into_iter()
+                        .find_map(|j| results[j].clone().and_then(Result::err))
+                {
+                    results[i] = Some(Err(err));
+                }
+            }
+            let pending: Vec<usize> = (0..n).filter(|&i| results[i].is_none()).collect();
             if pending.is_empty() {
                 break;
             }
@@ -305,24 +466,54 @@ impl<E: Endpoint> Client<E> {
                     seq,
                 })
                 .collect();
+            // Each block's key: its final one, or the id it has in this attempt.
+            let mut keys: Vec<Option<u128>> = results
+                .iter()
+                .map(|r| match r {
+                    Some(Ok(key)) => Some(key.as_u128()),
+                    _ => None,
+                })
+                .collect();
+            for (&i, id) in pending.iter().zip(&ids) {
+                keys[i] = Some(id.as_u128());
+            }
+            let key = |j: usize| keys[j].expect("a block links only to final or pending ones");
             let messages: Vec<Message> = pending
                 .iter()
                 .zip(&ids)
-                .map(|(&i, &id)| Message::WriteTo {
-                    alloc_id: id.as_u128(),
-                    checksum: allocation_checksum(id, blocks[i]),
-                    bytes: blocks[i].to_vec(),
+                .map(|(&i, &id)| {
+                    let bytes = window.bytes(i, &key);
+                    Message::WriteTo {
+                        alloc_id: id.as_u128(),
+                        checksum: allocation_checksum(id, &bytes),
+                        bytes,
+                    }
                 })
                 .collect();
             let (outcomes, full) = self.write_to(block_id, &messages);
-            let stored_any = outcomes.contains(&Outcome::Stored);
-            for ((&i, &id), &outcome) in pending.iter().zip(&ids).zip(&outcomes) {
+            // Stored for good: stored, and so is every block of the window it links to.
+            let mut good = vec![false; n];
+            for (&i, &outcome) in pending.iter().zip(&outcomes) {
+                let linked = window
+                    .links(i)
+                    .into_iter()
+                    .all(|j| good[j] || matches!(results[j], Some(Ok(_))));
+                good[i] = outcome == Outcome::Stored && linked;
+            }
+            let stored_any = pending.iter().any(|&i| good[i]);
+            for (((&i, &id), &outcome), message) in
+                pending.iter().zip(&ids).zip(&outcomes).zip(&messages)
+            {
                 match outcome {
-                    Outcome::Stored => {
+                    Outcome::Stored if good[i] => {
                         self.stats.writes += 1;
-                        self.cache.insert(id.as_u128(), blocks[i], false);
+                        if let Message::WriteTo { bytes, .. } = message {
+                            self.cache.insert(id.as_u128(), bytes, false);
+                        }
                         results[i] = Some(Ok(BlockKey::from_u128(id.as_u128())));
                     }
+                    // Holding the key of a block that moved: written again.
+                    Outcome::Stored => self.stats.relinked += 1,
                     Outcome::TooLarge => results[i] = Some(Err(BlockStoreError::TooLarge)),
                     // Ran on past the block's room: no try is used.
                     Outcome::Full if stored_any => {}

@@ -5,5 +5,7 @@ mod basics;
 mod edits;
 mod handles;
 mod local;
+mod reshape;
+mod shapes;
 mod support;
 mod views;

@@ -9,13 +9,13 @@ paths:
 
 The guide for agents writing application code against the database, and for those writing a data model: `introduction.md`, `transactions.md`, `merge-functions.md`, `collections.md`, `tables.md` and `sql.md` (`CLAUDE.md`'s "Three kinds of work" says which to read for what). Unlike the plans, which are history once built, it describes how things are and is kept current.
 
-It leaves out, on purpose, the block services, the tree's stored structure, replication and failover, except where one explains something a client sees (`InDoubt`, a head index that counts no-op entries, and the block servers' read workers and the sync thread in "Settings for speed", which a client sets through `LocalConfig`). Don't add them.
+It leaves out, on purpose, the block services, the tree's stored structure, replication and failover, except where one explains something a client sees (`InDoubt`, a head index that counts no-op entries, the block servers' read workers and the sync thread in "Settings for speed", which a client sets through `LocalConfig`, and the shapes as a config chooses them: `LocalConfig::single()`, `Shape` and the shape rule). Don't add them. How a system is backed up, promoted or demoted is in `docs/operations.md`, the operator's document, which is not part of the guide.
 
 **Keeping it current.** A change to any of these updates the guide in the same piece of work:
 
 | Change | Update |
 | --- | --- |
-| A public call of `magoi` added, removed or changed; `Error`; `Settings` and `LocalConfig` | `introduction.md` section 4, and wherever the call is used in a snippet |
+| A public call of `magoi` added, removed or changed; `Error`; `Settings` and `LocalConfig` (`single()`, `shape()`, the shape rule and its refusals) | `introduction.md` section 4, and wherever the call is used in a snippet |
 | A public call of `named`'s handle or view, `named::Error`, its keys or its limits (`MAX_NAME`, `key_of`) | `introduction.md` sections 4 and 5, `merge-functions.md` section 3 |
 | Record semantics (missing records, holes, the size limit) | `introduction.md` section 5 |
 | Something on the "what is not there" list gets built (cross-partition work, listing or deleting partitions, remote systems, async, read conflicts, reclaiming space, a `PendingCommit` that outlives the process) | `introduction.md` sections 6 and 8 |

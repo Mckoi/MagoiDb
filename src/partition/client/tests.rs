@@ -249,3 +249,148 @@ fn a_cached_primary_that_answers_busy_is_kept() {
     assert!(lookup.recv(Duration::from_millis(500)).is_none());
     network.shutdown();
 }
+
+/// The lookup service's answer while the partition's epoch is being decided.
+fn located_without_primary() -> Message {
+    match located(NodeId(500), 1) {
+        Message::PartitionLocated {
+            partition_id,
+            kind,
+            caps,
+            epoch,
+            members,
+            ..
+        } => Message::PartitionLocated {
+            partition_id,
+            kind,
+            caps,
+            epoch,
+            primary: None,
+            members,
+        },
+        _ => unreachable!(),
+    }
+}
+
+/// While the partition has no primary, the client asks the lookup service again after
+/// pauses of 10, 20 and 40 ms, then of half the `request_timeout` (50 ms here). A
+/// primary found starts the pauses again from 10 ms: here, while it answers
+/// `NotReady`, after which they grow again. Each frame takes 1 ms, so the gap between
+/// two requests to the lookup service is the pause and 2 ms.
+#[test]
+fn the_pause_for_a_primary_grows_from_10_ms_to_half_the_request_timeout() {
+    let network = SimNetwork::new(SimConfig::default());
+    let lookup = network.endpoint(NodeId::LOOKUP);
+    let primary = network.endpoint(NodeId(500));
+    let answer = Arc::new(Mutex::new(None));
+    let out = answer.clone();
+    network.start_thread(move |a, _| {
+        let mut client = PartitionClient::new(a, NodeId::LOOKUP, quick());
+        *out.lock().unwrap() = Some(client.head("db"));
+    });
+    let mut asked = Vec::new();
+    let mut client = NodeId(0);
+    for _ in 0..7 {
+        let (from, request, message) = next(&lookup);
+        assert!(
+            matches!(message, Message::LocatePartition { .. }),
+            "{message:?}"
+        );
+        asked.push(network.now().0);
+        client = from;
+        reply(&lookup, client, request, &located_without_primary());
+    }
+    let gaps: Vec<u64> = asked.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, [12, 22, 42, 52, 52, 52]);
+
+    let (_, request, message) = next(&lookup);
+    assert!(matches!(message, Message::LocatePartition { .. }));
+    reply(&lookup, client, request, &located(primary.id(), 1));
+    // After `NotReady` the client asks the lookup service where the primary is, then
+    // the primary: the gap is the pause and 4 ms.
+    let mut asked = Vec::new();
+    for i in 0..3 {
+        if i > 0 {
+            let (_, request, message) = next(&lookup);
+            assert!(matches!(message, Message::LocatePartition { .. }));
+            reply(&lookup, client, request, &located(primary.id(), 1));
+        }
+        let (_, request, message) = next(&primary);
+        assert!(matches!(message, Message::GetHead { .. }), "{message:?}");
+        asked.push(network.now().0);
+        reply(&primary, client, request, &Message::NotReady);
+    }
+    let gaps: Vec<u64> = asked.windows(2).map(|w| w[1] - w[0]).collect();
+    assert_eq!(gaps, [14, 24]);
+    let (_, request, message) = next(&lookup);
+    assert!(matches!(message, Message::LocatePartition { .. }));
+    reply(&lookup, client, request, &located(primary.id(), 1));
+    let (_, request, _) = next(&primary);
+    let head = Message::Head {
+        index: 1,
+        root: None,
+        epoch: 1,
+    };
+    reply(&primary, client, request, &head);
+    network.run_for(Duration::from_millis(10));
+    assert_eq!(
+        *answer.lock().unwrap(),
+        Some(Ok(Head {
+            index: 1,
+            root: None
+        }))
+    );
+    network.shutdown();
+}
+
+/// No primary ever comes: `commit_timeout` still ends the pauses, for a read of the
+/// head (`Unavailable`) and for a commit (in doubt), and a pause is cut short at it.
+#[test]
+fn commit_timeout_ends_the_pauses_when_no_primary_comes() {
+    let network = SimNetwork::new(SimConfig::default());
+    let lookup = network.endpoint(NodeId::LOOKUP);
+    let config = PartitionClientConfig {
+        request_timeout: Duration::from_millis(100),
+        commit_timeout: Duration::from_millis(1000),
+    };
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let out = answers.clone();
+    network.start_thread(move |a, _| {
+        let mut client = PartitionClient::new(a, NodeId::LOOKUP, config);
+        let started = client.endpoint.now();
+        let head = client.head("db").map(|_| ());
+        let read = client.endpoint.now().since(started);
+        out.lock().unwrap().push((format!("{head:?}"), read));
+        let started = client.endpoint.now();
+        let commit = client.commit("db", Head::EMPTY, Some(BlockKey::from_u128(5)));
+        let committed = client.endpoint.now().since(started);
+        let commit = match commit {
+            Err(CommitError::InDoubt(_)) => "in doubt".to_string(),
+            other => format!("{other:?}"),
+        };
+        out.lock().unwrap().push((commit, committed));
+    });
+    while answers.lock().unwrap().len() < 2 {
+        let Some((_, frame)) = lookup.recv(Duration::from_millis(100)) else {
+            continue;
+        };
+        let frame = decode_frame(&frame).unwrap();
+        let answer = match frame.message {
+            Message::RegisterClient => Message::ClientRegistered { client_id: 1 },
+            Message::LocatePartition { .. } => located_without_primary(),
+            other => panic!("{other:?}"),
+        };
+        reply(&lookup, frame.from, frame.request_id, &answer);
+    }
+    let answers = answers.lock().unwrap();
+    assert_eq!(answers[0].0, "Err(Unavailable)");
+    assert_eq!(answers[1].0, "in doubt");
+    for (_, took) in answers.iter() {
+        // The deadline, and at most the request in flight at it.
+        assert!(
+            *took >= Duration::from_millis(1000) && *took <= Duration::from_millis(1010),
+            "{took:?}"
+        );
+    }
+    network.shutdown();
+}

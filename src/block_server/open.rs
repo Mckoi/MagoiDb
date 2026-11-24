@@ -382,6 +382,93 @@ impl OpenBlock {
     }
 }
 
+/// One allocation of an open block's file, as [`read_file`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileEntry {
+    pub(crate) client_id: u32,
+    pub(crate) seq: u32,
+    pub(crate) checksum: u32,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// What an open block's file holds, as [`OpenBlock::recover`] would find it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenFile {
+    pub(crate) frozen: bool,
+    /// Marked incomplete, or found cut or damaged, which recovery would mark.
+    pub(crate) incomplete: bool,
+    /// Every whole allocation before the first that is incomplete, damaged or repeated,
+    /// in the order they were appended.
+    pub(crate) entries: Vec<FileEntry>,
+}
+
+/// Reads the open file of block `block_id` at `path` without changing it, as
+/// [`OpenBlock::recover`] would: a file too short for its header is an empty block,
+/// marked incomplete; one with a bad header is `InvalidData`.
+pub(crate) fn read_file(path: &Path, block_id: u64) -> io::Result<OpenFile> {
+    let bytes = std::fs::read(path)?;
+    if (bytes.len() as u64) < HEADER_LEN {
+        return Ok(OpenFile {
+            frozen: false,
+            incomplete: true,
+            entries: Vec::new(),
+        });
+    }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let mut expected = header(block_id);
+    expected[6..8].copy_from_slice(&flags.to_le_bytes());
+    if bytes[..HEADER_LEN as usize] != expected || flags & !(FROZEN | INCOMPLETE) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} has a bad header", path.display()),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    let mut pos = HEADER_LEN as usize;
+    while let Some((client_id, seq, entry)) = parse_entry(block_id, &bytes, pos) {
+        if !seen.insert((client_id, seq)) {
+            break;
+        }
+        let start = entry.offset as usize;
+        entries.push(FileEntry {
+            client_id,
+            seq,
+            checksum: entry.checksum,
+            bytes: bytes[start..start + entry.length as usize].to_vec(),
+        });
+        pos = start + entry.length as usize;
+    }
+    Ok(OpenFile {
+        frozen: flags & FROZEN != 0,
+        incomplete: flags & INCOMPLETE != 0 || pos < bytes.len(),
+        entries,
+    })
+}
+
+/// Writes a new open file for block `block_id` at `path`, holding `file`'s entries in
+/// order, with its flags, synced. Fails if the file exists.
+pub(crate) fn write_file(path: &Path, block_id: u64, file: &OpenFile) -> io::Result<()> {
+    let mut flags = 0;
+    if file.frozen {
+        flags |= FROZEN;
+    }
+    if file.incomplete {
+        flags |= INCOMPLETE;
+    }
+    let mut bytes = header_with(block_id, flags).to_vec();
+    for e in &file.entries {
+        bytes.extend_from_slice(&e.client_id.to_le_bytes());
+        bytes.extend_from_slice(&e.seq.to_le_bytes());
+        bytes.extend_from_slice(&(e.bytes.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&e.checksum.to_le_bytes());
+        bytes.extend_from_slice(&e.bytes);
+    }
+    let mut out = OpenOptions::new().write(true).create_new(true).open(path)?;
+    out.write_all(&bytes)?;
+    out.sync_all()
+}
+
 fn header(block_id: u64) -> [u8; HEADER_LEN as usize] {
     header_with(block_id, 0)
 }

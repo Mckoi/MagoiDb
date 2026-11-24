@@ -29,6 +29,8 @@ use std::fmt;
 
 mod cluster;
 mod memory;
+#[cfg(test)]
+mod tests;
 
 pub use cluster::{ClientConfig, ClientStats, ClusterBlockStore};
 pub use memory::MemoryBlockStore;
@@ -90,6 +92,119 @@ impl fmt::Display for BlockStoreError {
 
 impl std::error::Error for BlockStoreError {}
 
+/// One block of a [`write_linked`](BlockStore::write_linked) call: its bytes, and where
+/// in them the keys of blocks earlier in the same call go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedBlock {
+    pub bytes: Vec<u8>,
+    pub links: Vec<Link>,
+}
+
+/// Where one block's key goes in another block of the same call: the 16 bytes at `at`
+/// receive the key of block `to`, which comes earlier in the call, as a little-endian
+/// `u128` (as [`BlockKey::as_u128`] gives it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    pub at: usize,
+    pub to: usize,
+}
+
+/// A result of a write.
+type WriteResult = Result<BlockKey, BlockStoreError>;
+
+/// Writes `key` into `bytes` at `at`, as a [`Link`] names it.
+pub(crate) fn put_key(bytes: &mut [u8], at: usize, key: BlockKey) {
+    bytes[at..at + 16].copy_from_slice(&key.as_u128().to_le_bytes());
+}
+
+/// Panics unless every link of `blocks` points to an earlier block and to 16 bytes
+/// inside its own block: a caller's mistake, never the store's.
+pub(crate) fn check_links(blocks: &[LinkedBlock]) {
+    for (i, block) in blocks.iter().enumerate() {
+        for link in &block.links {
+            assert!(
+                link.to < i && link.at + 16 <= block.bytes.len(),
+                "block {i}: a link must name an earlier block and 16 bytes inside its own"
+            );
+        }
+    }
+}
+
+/// The error a block not written gets after a failure: that of the first block it links
+/// to that failed, else `failure`. `results` holds the result of every block before
+/// `i`.
+pub(crate) fn failure_of(
+    block: &LinkedBlock,
+    results: &[Option<WriteResult>],
+    failure: &BlockStoreError,
+) -> BlockStoreError {
+    block
+        .links
+        .iter()
+        .find_map(|link| match &results[link.to] {
+            Some(Err(err)) => Some(err.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| failure.clone())
+}
+
+/// [`BlockStore::write_linked`]'s default: rounds of [`write_many`](BlockStore::write_many),
+/// each of every block whose links are all written, with their keys written in. After a
+/// round in which a block failed, no other is sent, and each block left gets the error of
+/// the first block it links to that failed, else the round's first failure.
+///
+/// For a tree whose blocks come leaves first, then each level of branches, the rounds
+/// are its levels, as a flush wrote them before `write_linked`, except that a branch
+/// with no unwritten child goes in the first round.
+pub fn write_in_rounds<S: BlockStore + ?Sized>(
+    store: &mut S,
+    blocks: &mut [LinkedBlock],
+) -> Vec<Result<BlockKey, BlockStoreError>> {
+    check_links(blocks);
+    let mut results: Vec<Option<WriteResult>> = vec![None; blocks.len()];
+    let mut failure = None;
+    while failure.is_none() {
+        let mut ready = Vec::new();
+        for (i, block) in blocks.iter().enumerate() {
+            let written = |link: &Link| matches!(results[link.to], Some(Ok(_)));
+            if results[i].is_none() && block.links.iter().all(written) {
+                ready.push(i);
+            }
+        }
+        if ready.is_empty() {
+            break;
+        }
+        for &i in &ready {
+            let links = std::mem::take(&mut blocks[i].links);
+            for link in &links {
+                let Some(Ok(key)) = results[link.to] else {
+                    unreachable!("a ready block links only to written ones");
+                };
+                put_key(&mut blocks[i].bytes, link.at, key);
+            }
+            blocks[i].links = links;
+        }
+        let round: Vec<&[u8]> = ready.iter().map(|&i| blocks[i].bytes.as_slice()).collect();
+        for (&i, result) in ready.iter().zip(store.write_many(&round)) {
+            if let Err(err) = &result {
+                failure.get_or_insert_with(|| err.clone());
+            }
+            results[i] = Some(result);
+        }
+    }
+    if let Some(failure) = failure {
+        for i in 0..blocks.len() {
+            if results[i].is_none() {
+                results[i] = Some(Err(failure_of(&blocks[i], &results, &failure)));
+            }
+        }
+    }
+    results
+        .into_iter()
+        .map(|r| r.expect("every block has a result: links point to earlier blocks"))
+        .collect()
+}
+
 /// Stores immutable blocks of bytes, each identified by a [`BlockKey`].
 pub trait BlockStore {
     /// Stores `bytes` as a new block and returns the key that identifies it.
@@ -115,6 +230,24 @@ pub trait BlockStore {
             results.push(result);
         }
         results
+    }
+
+    /// Writes blocks that hold the keys of blocks earlier in the same call, as each
+    /// block's [`Link`]s say: the store writes each linked key into the bytes before it
+    /// stores them. One result per block, in order. `Ok` for a block means it is stored
+    /// holding the final key of every block it links to, and each of those is `Ok` too.
+    /// A block whose link failed gets that failure. After a failure, blocks not yet
+    /// started are not written, and get the error of a block they link to that failed,
+    /// else the first failure. Panics if a link names a block that is not earlier, or
+    /// bytes outside its own block.
+    ///
+    /// The default is [`write_in_rounds`]. A store that chooses each key before it sends
+    /// the bytes overrides it, so that the whole call goes at once.
+    fn write_linked(
+        &mut self,
+        blocks: &mut [LinkedBlock],
+    ) -> Vec<Result<BlockKey, BlockStoreError>> {
+        write_in_rounds(self, blocks)
     }
 
     /// Returns a copy of the bytes in the block identified by `key`.

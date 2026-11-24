@@ -147,7 +147,7 @@ fn run_size(options: &Options, n: u64, ops: usize, limit: Duration, budget: usiz
     let _ = std::fs::remove_dir_all(&dir);
     let mut config = LocalConfig {
         registry: db::model::registry(),
-        ..LocalConfig::default()
+        ..options.local_config()
     };
     config.settings.tree_memory_budget = budget;
     config.block_server.sync_writes = options.sync;

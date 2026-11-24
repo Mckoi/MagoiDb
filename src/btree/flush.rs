@@ -3,15 +3,15 @@
 //! The plan phase settles every dirty node: it tidies leaves and holes, and spreads
 //! branch entries between neighbours until every branch is within its limits. It
 //! reads neighbours when it needs them but writes nothing. The write phase then
-//! writes every dirty node a level at a time, leaves first, each level's blocks
-//! together.
+//! writes every dirty node in one linked call, leaves first and then each level of
+//! branches, each branch linking to its dirty children.
 
-use crate::block_store::{BlockKey, BlockStore};
+use crate::block_store::{BlockKey, BlockStore, Link, LinkedBlock};
 
 use super::BTreeError;
 use super::access::Ctx;
 use super::edit::{grow_root, split_child};
-use super::node::{Branch, Child, Entry, Leaf, encode_branch, merge_holes};
+use super::node::{Branch, Child, Entry, Leaf, encode_branch_linking, merge_holes};
 
 /// Flushes the working tree and returns its new root.
 pub(crate) fn flush<S: BlockStore>(
@@ -413,25 +413,61 @@ fn apply_root_rules<S>(ctx: &Ctx<'_, S>, root: &mut Option<Child>) {
     }
 }
 
-/// The write phase: writes every dirty node under and including `child` a level at a
-/// time, so that each level's blocks go to the store together. First every dirty
-/// leaf, then the dirty branches of each level from the bottom up. A branch is
-/// encoded only once its children are written, since a write that fails and is done
-/// again gets a new key.
+/// The write phase: writes every dirty node under and including `child` in one
+/// [`BlockStore::write_linked`] call. First every dirty leaf, then the dirty branches
+/// of each level from the bottom up, each branch linking to its dirty children, whose
+/// keys the store writes in. A store that chooses keys before it sends sends the whole
+/// flush at once; the default writes it a level at a time.
 ///
 /// A node is recorded as clean as soon as its write succeeds, even after another
-/// write of the same level failed, so a retried flush writes nothing twice. After a
-/// level with a failed write, no level above it is written.
+/// write failed, so a retried flush writes nothing twice. A branch whose child failed
+/// is not written.
 fn write<S: BlockStore>(ctx: &mut Ctx<'_, S>, child: &mut Child) -> Result<(), BTreeError> {
+    // The leaves' bytes are lent to the call, and given back below.
+    let mut blocks = Vec::new();
     let mut leaves = Vec::new();
     dirty_leaves(child, &mut leaves);
-    let blocks: Vec<&[u8]> = leaves.iter().map(|leaf| leaf.bytes.as_slice()).collect();
-    debug_assert!(blocks.iter().all(|b| b.len() <= ctx.config.max_leaf_size));
-    let results = ctx.access.write_many(&blocks);
-    debug_assert_eq!(results.len(), leaves.len(), "one result for each block");
+    for leaf in leaves {
+        debug_assert!(leaf.bytes.len() <= ctx.config.max_leaf_size);
+        blocks.push(LinkedBlock {
+            bytes: std::mem::take(&mut leaf.bytes),
+            links: Vec::new(),
+        });
+    }
+    // A level's dirty children are the dirty nodes of the level below, in the same
+    // order, so each child's index is the next one of that level.
+    if let Child::Branch(top) = child {
+        let mut below = 0;
+        for level in 0..=top.level {
+            let first = blocks.len();
+            let mut branches = Vec::new();
+            dirty_branches_at(top, level, &mut branches);
+            for branch in branches {
+                let (bytes, unstored) = encode_branch_linking(branch.level, &branch.entries);
+                let links = unstored
+                    .into_iter()
+                    .map(|at| {
+                        below += 1;
+                        Link { at, to: below - 1 }
+                    })
+                    .collect();
+                blocks.push(LinkedBlock { bytes, links });
+            }
+            debug_assert_eq!(below, first, "every dirty node has a dirty parent");
+            below = first;
+        }
+    }
+
+    let results = ctx.access.write_linked(&mut blocks);
+    debug_assert_eq!(results.len(), blocks.len(), "one result for each block");
+    let mut results = results.into_iter();
+    let mut blocks = blocks.into_iter();
     let mut failure = None;
-    for (leaf, result) in leaves.into_iter().zip(results) {
-        match result {
+    let mut leaves = Vec::new();
+    dirty_leaves(child, &mut leaves);
+    for leaf in leaves {
+        leaf.bytes = blocks.next().expect("a block for each leaf").bytes;
+        match results.next().expect("a result for each leaf") {
             Ok(block) => {
                 leaf.stored = Some(block);
                 leaf.touched = ctx.clock;
@@ -442,39 +478,28 @@ fn write<S: BlockStore>(ctx: &mut Ctx<'_, S>, child: &mut Child) -> Result<(), B
             }
         }
     }
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    let Child::Branch(top) = child else {
-        return Ok(());
-    };
-    for level in 0..=top.level {
-        let mut branches = Vec::new();
-        dirty_branches_at(top, level, &mut branches);
-        let encoded: Vec<Vec<u8>> = branches
-            .iter()
-            .map(|b| encode_branch(b.level, &b.entries))
-            .collect();
-        let blocks: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
-        let results = ctx.access.write_many(&blocks);
-        debug_assert_eq!(results.len(), branches.len(), "one result for each block");
-        for (branch, result) in branches.into_iter().zip(results) {
-            match result {
-                Ok(block) => {
-                    branch.stored = Some(block);
-                    branch.settled = true;
-                    branch.touched = ctx.clock;
-                }
-                Err(err) => {
-                    failure.get_or_insert(err);
+    if let Child::Branch(top) = child {
+        for level in 0..=top.level {
+            let mut branches = Vec::new();
+            dirty_branches_at(top, level, &mut branches);
+            for branch in branches {
+                match results.next().expect("a result for each branch") {
+                    Ok(block) => {
+                        branch.stored = Some(block);
+                        branch.settled = true;
+                        branch.touched = ctx.clock;
+                    }
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                    }
                 }
             }
         }
-        if let Some(err) = failure {
-            return Err(err);
-        }
     }
-    Ok(())
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// The dirty leaves under and including `child`, in key order.

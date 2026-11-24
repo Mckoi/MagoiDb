@@ -65,7 +65,7 @@ pub(crate) fn catch_up_scenario(options: &Options) -> Result<()> {
 fn run(options: &Options, dir: &std::path::Path, n: u64, entries: u64, cache: usize) -> Result<()> {
     let mut config = LocalConfig {
         registry: db::model::registry(),
-        ..LocalConfig::default()
+        ..options.local_config()
     };
     config.settings.tree_memory_budget = 256 << 20;
     config.settings.block_client.cache_budget = cache;

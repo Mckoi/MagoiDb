@@ -182,3 +182,100 @@ fn a_sync_of_the_journal_covers_what_was_appended_before_it_began() {
         "a journal whose sync failed is never trusted"
     );
 }
+
+/// The two records only a reshape writes: a block's set and a partition's members,
+/// each replaced whole. Holders outside the new set are dropped, and so is a primary
+/// outside the new members. The read-only replay agrees with the service's, and
+/// leaves the file as it was.
+#[test]
+fn reshape_records_replay_and_the_read_only_replay_agrees() {
+    use crate::wire::{PartitionMeta, TreeCaps};
+    let dir = TempDir::new("replay_reshape");
+    let block = {
+        let mut s = service(dir.path());
+        register_servers(&mut s, [1, 2, 3], 0);
+        let (block, set) = next_block(&mut s, None, None, 0);
+        assert_eq!(set, vec![NodeId(1), NodeId(2), NodeId(3)]);
+        let meta = PartitionMeta {
+            name: "db".to_string(),
+            kind: "named".to_string(),
+            caps: TreeCaps::DEFAULT,
+        };
+        for record in [
+            Record::SealStarted { block_id: block },
+            Record::Sealed {
+                block_id: block,
+                length: 10,
+                checksum: 1,
+            },
+            Record::CopyHeld {
+                block_id: block,
+                server: NodeId(1),
+            },
+            Record::CopyHeld {
+                block_id: block,
+                server: NodeId(3),
+            },
+            Record::PartitionCreated {
+                partition_id: 1,
+                meta,
+                members: vec![NodeId(500), NodeId(501), NodeId(502)],
+            },
+            Record::EpochStarted {
+                partition_id: 1,
+                epoch: 4,
+            },
+            Record::PrimaryAppointed {
+                partition_id: 1,
+                epoch: 4,
+                primary: NodeId(502),
+            },
+            Record::BlockServers {
+                block_id: block,
+                servers: vec![NodeId(1), NodeId(2)],
+            },
+            Record::PartitionMembers {
+                partition_id: 1,
+                members: vec![NodeId(500), NodeId(501)],
+            },
+        ] {
+            s.record(record).unwrap();
+        }
+        block
+    };
+    let check = |s: &LookupService| {
+        let blocks = s.block_summaries();
+        let b = blocks.iter().find(|b| b.block_id == block).unwrap();
+        assert_eq!(b.servers, vec![NodeId(1), NodeId(2)]);
+        assert_eq!(b.holders, vec![NodeId(1)]);
+        assert_eq!(
+            b.state,
+            BlockState::Sealed {
+                length: 10,
+                checksum: 1
+            }
+        );
+        let partitions = s.partition_summaries();
+        assert_eq!(partitions.len(), 1);
+        assert_eq!(partitions[0].members, vec![NodeId(500), NodeId(501)]);
+        assert_eq!(partitions[0].epoch, 4);
+        assert_eq!(partitions[0].primary, None);
+    };
+    let path = dir.path().join(JOURNAL_FILE);
+    let before = std::fs::read(&path).unwrap();
+    let read_only = LookupService::read_only(dir.path()).unwrap();
+    check(&read_only);
+    let s = service(dir.path());
+    check(&s);
+    assert_eq!(s.block_summaries(), read_only.block_summaries());
+    assert_eq!(s.partition_summaries(), read_only.partition_summaries());
+    drop(s);
+    // A damaged tail is left out of the read-only replay, and left in the file.
+    let mut damaged = before.clone();
+    damaged.extend_from_slice(&[9, 0, 0, 0, 1, 2, 3]);
+    std::fs::write(&path, &damaged).unwrap();
+    let read_only = LookupService::read_only(dir.path()).unwrap();
+    check(&read_only);
+    drop(read_only);
+    assert_eq!(std::fs::read(&path).unwrap(), damaged);
+}

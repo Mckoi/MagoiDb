@@ -214,3 +214,21 @@ fn resuming_a_commit_after_a_later_one_is_answered_superseded() {
     );
     assert!(c.network.now().since(started) < config.commit_timeout);
 }
+
+/// A partition just created has no primary until its first epoch is decided. The
+/// client's pauses start at 10 ms, so its head is read well within one pause of half
+/// the `request_timeout` (100 ms here), the one pause there was before.
+#[test]
+fn a_partition_just_created_is_usable_within_a_few_pauses() {
+    for members in [1, 3] {
+        let mut c = cluster(&format!("partition_quick_start_{members}"), members);
+        let mut client = c.partition_client();
+        client.create("db", "head-only", caps()).unwrap();
+        let started = c.network.now();
+        let head = client.head("db").unwrap();
+        let took = c.network.now().since(started);
+        assert_eq!(head.index, 1, "the first epoch's no-op entry");
+        let half = sim_partition_client_config().request_timeout / 2;
+        assert!(took < half, "{members} members: {took:?}");
+    }
+}

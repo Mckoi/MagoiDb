@@ -5,7 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Bound;
 
-use crate::block_store::{BlockKey, BlockStore, BlockStoreError, MemoryBlockStore};
+use crate::block_store::{
+    BlockKey, BlockStore, BlockStoreError, LinkedBlock, MemoryBlockStore, write_in_rounds,
+};
 use crate::btree::locate;
 use crate::btree::node::{Child, Entry, decode_branch, encode_branch};
 use crate::btree::{BTree, BTreeConfig, BTreeError, Cursor, RecordKey, Snapshot};
@@ -38,6 +40,8 @@ pub(super) struct TestStore<S = MemoryBlockStore> {
     live: RefCell<HashSet<BlockKey>>,
     fail_reads_at: Cell<Option<u64>>,
     fail_writes_at: Cell<Option<u64>>,
+    /// `write_linked` calls passed to the wrapped store.
+    forwarded: Cell<u64>,
 }
 
 impl TestStore {
@@ -57,6 +61,7 @@ impl<S> TestStore<S> {
             live: RefCell::new(HashSet::new()),
             fail_reads_at: Cell::new(None),
             fail_writes_at: Cell::new(None),
+            forwarded: Cell::new(0),
         }
     }
 
@@ -70,6 +75,11 @@ impl<S> TestStore<S> {
 
     pub(super) fn frees(&self) -> u64 {
         self.frees.get()
+    }
+
+    /// `write_linked` calls passed to the wrapped store, with no failure armed.
+    pub(super) fn forwarded(&self) -> u64 {
+        self.forwarded.get()
     }
 
     /// Every read after the next `n` fails.
@@ -147,6 +157,26 @@ impl<S: BlockStore> BlockStore for TestStore<S> {
             .find_map(|r| r.as_ref().err().cloned())
             .unwrap_or(BlockStoreError::NotFound(sentinel()));
         results.resize(blocks.len(), Err(failure));
+        results
+    }
+
+    /// With a failure armed, the default's rounds through this store's own
+    /// `write_many`, so that each block counts as one write and fails as above.
+    /// Otherwise the wrapped store's own `write_linked`, so that a store that sends the
+    /// call at once still does; each block counts as one write.
+    fn write_linked(
+        &mut self,
+        blocks: &mut [LinkedBlock],
+    ) -> Vec<Result<BlockKey, BlockStoreError>> {
+        if self.fail_writes_at.get().is_some() {
+            return write_in_rounds(self, blocks);
+        }
+        self.writes.set(self.writes.get() + blocks.len() as u64);
+        self.forwarded.set(self.forwarded.get() + 1);
+        let results = self.inner.write_linked(blocks);
+        for block in results.iter().flatten() {
+            self.live.borrow_mut().insert(*block);
+        }
         results
     }
 

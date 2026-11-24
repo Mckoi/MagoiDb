@@ -69,7 +69,7 @@ fn run(
         .register(&mut registry);
     let mut config = LocalConfig {
         registry,
-        ..LocalConfig::default()
+        ..options.local_config()
     };
     config.settings.tree_memory_budget = 256 << 20;
     config.block_server.sync_writes = options.sync;

@@ -3,53 +3,11 @@
 use std::io;
 use std::time::Duration;
 
-use super::support::{PLAIN, get, put_all, rk};
-use crate::block_server::BlockServerConfig;
-use crate::lookup::LookupConfig;
+use super::support::{PLAIN, get, put_all, quick, rk};
 use crate::magoi::*;
-use crate::model::{self, named};
-use crate::partition::PartitionServerConfig;
+use crate::model::named;
 use crate::test_support::TempDir;
 use crate::test_support::transact;
-
-/// Quick heartbeats and retries, and no syncing.
-fn quick() -> LocalConfig {
-    let quick = Duration::from_millis(50);
-    LocalConfig {
-        lookup: LookupConfig {
-            heartbeat_timeout: Duration::from_secs(2),
-            retry_interval: quick,
-            sync_journal: false,
-            ..LookupConfig::default()
-        },
-        block_server: BlockServerConfig {
-            sync_writes: false,
-            heartbeat_interval: quick,
-            retry_interval: quick,
-            ..BlockServerConfig::default()
-        },
-        partition_server: PartitionServerConfig {
-            heartbeat_interval: quick,
-            retry_interval: quick,
-            sync_log: false,
-            worker_request_timeout: Duration::from_millis(500),
-            ..PartitionServerConfig::default()
-        },
-        settings: Settings {
-            block_client: ClientConfig {
-                request_timeout: Duration::from_millis(500),
-                ..ClientConfig::default()
-            },
-            partition_client: PartitionClientConfig {
-                request_timeout: Duration::from_millis(500),
-                commit_timeout: Duration::from_secs(20),
-            },
-            ..Settings::default()
-        },
-        registry: model::registry(),
-        ..LocalConfig::default()
-    }
-}
 
 #[test]
 fn threads_transact_on_records_of_their_own() {
@@ -208,6 +166,39 @@ fn a_directory_in_use_and_too_few_servers_are_refused() {
     refused(quick(), io::ErrorKind::ResourceBusy);
     // Once the first system has stopped, the directory is free again.
     drop(magoi);
+    Magoi::local(dir.path(), quick()).unwrap();
+
+    // The directory was made with three servers of each kind and three copies of
+    // each: a config of any other shape is refused, more servers included, and starts
+    // nothing.
+    assert_eq!(
+        crate::magoi::shape::read(dir.path()).unwrap(),
+        Some(Shape::whole(3, 3))
+    );
+    let mut more_blocks = quick();
+    more_blocks.block_servers = 4;
+    let mut more_partitions = quick();
+    more_partitions.partition_servers = 4;
+    let mut fewer_copies = quick();
+    fewer_copies.lookup.replication = 2;
+    let mut fewer_members = quick();
+    fewer_members.lookup.partition_replication = 1;
+    let mut single = quick();
+    single.block_servers = 1;
+    single.partition_servers = 1;
+    single.lookup.replication = 1;
+    single.lookup.partition_replication = 1;
+    for config in [
+        more_blocks,
+        more_partitions,
+        fewer_copies,
+        fewer_members,
+        single,
+    ] {
+        refused(config, io::ErrorKind::InvalidInput);
+    }
+    assert!(!dir.path().join("block-3").exists());
+    assert!(!dir.path().join("partition-3").exists());
     Magoi::local(dir.path(), quick()).unwrap();
 }
 

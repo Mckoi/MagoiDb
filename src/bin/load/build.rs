@@ -58,7 +58,7 @@ pub(crate) fn build_scenario(options: &Options) -> Result<()> {
 fn run(options: &Options, dir: &std::path::Path, n: u64) -> Result<()> {
     let mut config = LocalConfig {
         registry: db::model::registry(),
-        ..LocalConfig::default()
+        ..options.local_config()
     };
     config.settings.tree_memory_budget = 256 << 20;
     config.block_server.sync_writes = options.sync;

@@ -92,11 +92,12 @@ pub(crate) fn print_services(
             fmt_d(c.ticks.max())
         );
         println!(
-            "    {:<18} {:>8}  {:.1} frames each, largest {}; sync p50 {}  p99 {}  max {}",
+            "    {:<18} {:>8}  {:.1} frames each, largest {}; {} syncs, p50 {}  p99 {}  max {}",
             "batches",
             c.batches,
             c.frames as f64 / c.batches.max(1) as f64,
             c.largest_batch,
+            c.syncs.count(),
             fmt_d(c.syncs.quantile(0.5)),
             fmt_d(c.syncs.quantile(0.99)),
             fmt_d(c.syncs.max())

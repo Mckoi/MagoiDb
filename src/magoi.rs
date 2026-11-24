@@ -37,6 +37,8 @@ mod error;
 mod local;
 mod pool;
 mod record;
+mod reshape;
+pub(crate) mod shape;
 mod tx;
 mod view;
 
@@ -56,6 +58,8 @@ pub use crate::partition::{
 pub use error::Error;
 pub use local::{LocalConfig, LocalConnector};
 pub use record::{Appender, Record, RecordMut};
+pub use reshape::{Reshaped, ShapeReport, reshape, shape_of};
+pub use shape::Shape;
 pub use tx::{EditKind, Tx};
 pub use view::{Keys, View};
 

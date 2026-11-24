@@ -19,12 +19,14 @@ use std::time::Duration;
 use super::support::{cluster_setup, create, locate, rk};
 use crate::block_store::{BlockKey, BlockStoreError, ClusterBlockStore};
 use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
+use crate::magoi::Shape;
 use crate::model::{self, named};
 use crate::partition::{
     CommitError, CommitRejection, Head, PartitionClient, PartitionError, read_log, tree_config,
 };
 use crate::test_support::{
     Rng, SimCluster, partition_server_id, sim_client_config, sim_partition_client_config,
+    single_lookup_config, tiny_server_config,
 };
 use crate::transport::Endpoint;
 use crate::transport::sim::{SimConfig, SimEndpoint};
@@ -290,7 +292,9 @@ fn check(
     };
     let probe = c.endpoint();
     let (pid, _, primary) = locate(&probe, "db");
-    let i = (0..3).find(|&i| partition_server_id(i) == primary).unwrap();
+    let i = (0..c.partition_servers.len())
+        .find(|&i| partition_server_id(i) == primary)
+        .unwrap();
     let path = c.partition_server_dir(i).join(format!("{pid:016x}.log"));
     let (_, log) = read_log(&path).unwrap();
     assert!(log.len() as u64 >= head.index, "{context}");
@@ -383,8 +387,8 @@ fn check(
         versions.push(model.clone());
         assert_eq!(contents(&reader.tree, entry.root), model, "{ctx}");
         let at = Snapshot::at(entry.root.map(BlockKey::from_u128));
-        let len = reader.tree.record_len_at(at, named::WRITE_SET).unwrap();
-        let bytes = reader.tree.read_at(at, named::WRITE_SET, 0, len).unwrap();
+        let len = patiently(|| reader.tree.record_len_at(at, named::WRITE_SET));
+        let bytes = patiently(|| reader.tree.read_at(at, named::WRITE_SET, 0, len));
         assert_eq!(bytes, model::encode_write_set(&expected), "{ctx}");
     }
     history.lock().unwrap().counts[6] += landed_later;
@@ -452,17 +456,70 @@ fn hosted_client(
 fn the_model_with_faults() {
     let mut totals = [0u64; 7];
     for seed in 0..3u64 {
-        let mut sim = SimConfig::crashing(seed, crate::test_support::CRASH_ONE_IN);
+        run_model(seed, false, &mut totals);
+    }
+    // Merges, conflicts, commits in doubt, superseded commits and appends grafted
+    // after other appends all happened.
+    assert!(
+        totals[1] > 0 && totals[2] > 0 && totals[4] > 0 && totals[5] > 0 && totals[6] > 0,
+        "{totals:?}"
+    );
+}
+
+/// The model test in the single shape: one block server and one partition server,
+/// each partition with one member, and the preset's heartbeat timeout. No server is
+/// stopped, since that stops the system; every service crashes at random, losing the
+/// unsynced tails of its files or keeping them, and starts again at once, and the
+/// lookup service restarts now and then. After every round every commit answered
+/// `Committed` is in the one member's log, and every entry's tree is what the history
+/// says.
+#[test]
+fn the_model_in_the_single_shape() {
+    let mut totals = [0u64; 7];
+    let mut crashes = 0;
+    for seed in 0..3u64 {
+        crashes += run_model(seed, true, &mut totals);
+    }
+    assert!(crashes > 0, "no service crashed");
+    // Merges, conflicts and appends grafted after other appends happened.
+    assert!(
+        totals[1] > 0 && totals[4] > 0 && totals[6] > 0,
+        "{totals:?}"
+    );
+}
+
+/// One seed of the model test, in the single shape or with four block servers and
+/// three partition servers. Adds its counts to `totals` and returns how many times a
+/// service crashed.
+fn run_model(seed: u64, single: bool, totals: &mut [u64; 7]) -> u64 {
+    {
+        let crash_one_in = if single {
+            crate::test_support::SINGLE_CRASH_ONE_IN
+        } else {
+            crate::test_support::CRASH_ONE_IN
+        };
+        let mut sim = SimConfig::crashing(seed, crash_one_in);
         if seed % 2 == 1 {
             // Odd seeds: syncs that take about a frame's latency, so that frames are
             // handled while a sync is in flight.
             sim.max_sync = Duration::from_millis(8);
         }
-        let mut c = cluster_setup(&format!("partition_model_{seed}"), sim, 3, |c| {
-            c.servers.push(NodeId(4))
-        });
-        c.start_server(3);
-        c.network.run_for(Duration::from_secs(1));
+        let mut c = if single {
+            SimCluster::with_shape(
+                &format!("partition_model_single_{seed}"),
+                sim,
+                Shape::single(),
+                tiny_server_config(),
+                single_lookup_config(),
+            )
+        } else {
+            let c = cluster_setup(&format!("partition_model_{seed}"), sim, 3, |c| {
+                c.servers.push(NodeId(4))
+            });
+            c.start_server(3);
+            c.network.run_for(Duration::from_secs(1));
+            c
+        };
         create(&mut c, "db", named::KIND);
 
         let history = Arc::new(Mutex::new(History::default()));
@@ -501,7 +558,7 @@ fn the_model_with_faults() {
                     c.start_server(i);
                     block_down = None;
                 }
-                None if rng.one_in(4) => {
+                None if !single && rng.one_in(4) => {
                     let i = rng.below(4) as usize;
                     c.stop_server(i);
                     block_down = Some(i);
@@ -527,7 +584,7 @@ fn the_model_with_faults() {
             }
             // A partition server stops in the middle of the round, often the primary,
             // so that commits are under way.
-            if partition_down.is_none() && rng.one_in(3) {
+            if !single && partition_down.is_none() && rng.one_in(3) {
                 c.network.run_for(Duration::from_millis(rng.below(200)));
                 let i = if rng.one_in(2) {
                     let (_, _, primary) = locate(&control, "db");
@@ -569,18 +626,14 @@ fn the_model_with_faults() {
             *total += n;
         }
         assert!(h.counts[0] > 20, "seed {seed}: {:?}", h.counts);
-        assert!(faults > 0, "seed {seed}");
+        assert!(single || faults > 0, "seed {seed}");
+        let stats = c.network.stats();
         eprintln!(
-            "seed {seed}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded, appends landed later: {:?}; {} entries; {:?}",
+            "seed {seed}{}: {faults} faults; committed, rejected, in doubt, not sent, merged, superseded, appends landed later: {:?}; {} entries; {stats:?}",
+            if single { ", single shape" } else { "" },
             h.counts,
             checked,
-            c.network.stats()
         );
+        stats.power_losses + stats.process_crashes
     }
-    // Merges, conflicts, commits in doubt, superseded commits and appends grafted
-    // after other appends all happened.
-    assert!(
-        totals[1] > 0 && totals[2] > 0 && totals[4] > 0 && totals[5] > 0 && totals[6] > 0,
-        "{totals:?}"
-    );
 }

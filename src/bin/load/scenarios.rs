@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use db::block_store::BlockKey;
+use db::block_store::{BlockKey, BlockStore};
 use db::btree::{BTree, BTreeConfig, RecordKey};
 use db::model::{Change, named};
 use db::partition::{CommitError, PartitionError, TreeCaps, tree_config};
@@ -297,14 +297,30 @@ pub(crate) fn commits(options: &Options) -> Result<()> {
     let duration = options.seconds(5.0);
     println!();
     println!(
-        "== commits: records type, one 100-byte record each, 3 partition servers, \
+        "== commits: records type, one 100-byte record each, {} partition server{}, \
          {:.0} s each",
+        options.servers,
+        if options.servers == 1 { "" } else { "s" },
         duration.as_secs_f64()
     );
     println!("{}  rejected", Summary::header("clients/partitions"));
     let mut details = Vec::new();
-    for (clients, partitions) in [(1, 1), (4, 1), (4, 4)] {
-        let cluster = Cluster::temporary(options, 3)?;
+    // With `--clients`, each count on one partition, and on a partition each.
+    let runs: Vec<(usize, usize)> = match &options.clients {
+        None => vec![(1, 1), (4, 1), (4, 4)],
+        Some(counts) => counts
+            .iter()
+            .flat_map(|&n| {
+                if n == 1 {
+                    vec![(1, 1)]
+                } else {
+                    vec![(n, 1), (n, n)]
+                }
+            })
+            .collect(),
+    };
+    for (clients, partitions) in runs {
+        let cluster = Cluster::temporary(options, options.servers as u64)?;
         let mut admin = cluster.partitions();
         let caps = TreeCaps::DEFAULT;
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -344,13 +360,36 @@ pub(crate) fn commits(options: &Options) -> Result<()> {
             summary.row(&label),
             rejected.load(Ordering::Relaxed)
         );
-        details.push((label, cluster.take_counters(), elapsed));
+        let tree = tree_height(&cluster, "p0")?;
+        details.push((label, cluster.take_counters(), elapsed, tree));
     }
-    for (label, counters, elapsed) in details {
+    for (label, counters, elapsed, tree) in details {
         println!("-- {label}:");
+        println!("  the tree of p0 at the end: {tree}");
         print_services(&counters, elapsed, 4, false);
     }
     Ok(())
+}
+
+/// How tall partition `name`'s tree is at its head: how many levels of branches its
+/// root has under it, the root's included. A branch block starts with its level and a
+/// zero byte, then its count of 40-byte entries.
+fn tree_height(cluster: &Cluster, name: &str) -> Result<String> {
+    let mut partitions = cluster.partitions();
+    let head = partitions.head(name).map_err(|e| format!("head: {e}"))?;
+    let Some(root) = head.root else {
+        return Ok("empty".to_string());
+    };
+    let store = cluster.store();
+    let bytes = store.read(root).map_err(|e| format!("root: {e}"))?;
+    let count = bytes
+        .get(2..4)
+        .map_or(0, |c| usize::from(u16::from_le_bytes([c[0], c[1]])));
+    if count == 0 || bytes[1] != 0 || bytes.len() != 4 + 40 * count {
+        return Ok("a leaf".to_string());
+    }
+    let levels = u32::from(bytes[0]) + 1;
+    Ok(format!("{levels} levels of branches above the leaves"))
 }
 
 /// A client that commits one new record each call, as the `on_local_threads` test does:
@@ -402,9 +441,9 @@ fn committer(cluster: &Cluster, name: String, client: usize, rejected: Arc<Atomi
 // Scenario 5: B-tree flushes
 
 /// A tree of `--mib` MiB in records of `--size` bytes, flushed whole, then with 1% of
-/// its records changed, five times. Once with windows of 4 MiB, so that each level's
-/// blocks are in flight together, and once with windows of one byte, so that each
-/// block is written alone, as every flush was before.
+/// its records changed, five times. Once with windows of 4 MiB, so that a flush's
+/// blocks are in flight together, up to 4 MiB of them, whatever their level, and once
+/// with windows of one byte, so that each block is written alone.
 pub(crate) fn flushes(options: &Options) -> Result<()> {
     let size = options.size.unwrap_or(4096);
     let mib = options.mib.unwrap_or(16);
@@ -515,6 +554,58 @@ pub(crate) fn write_data(options: &Options, dir: &Path) -> Result<()> {
         dir.display()
     );
     written
+}
+
+/// Starts the cluster from `dir`, asks for every open block to be sealed, and waits
+/// until every block is, for at most `--seconds` (an hour by default): a data set
+/// written with syncing off ends with blocks still being sealed, and a block not full
+/// is sealed only once it has been open for `max_open_age` in one run.
+pub(crate) fn settle(options: &Options, dir: &Path) -> Result<()> {
+    let duration = options.seconds(3600.0);
+    println!();
+    println!("== settle: every block of {} sealed", dir.display());
+    let started = Instant::now();
+    let cluster = Cluster::start(dir.to_path_buf(), false, options, 0)?;
+    let mut last = Instant::now();
+    loop {
+        let states = cluster.all_block_states()?;
+        let open: Vec<u64> = states
+            .iter()
+            .filter(|(_, s)| *s == db::wire::BlockState::Open)
+            .map(|(b, _)| *b)
+            .collect();
+        let sealed = states
+            .iter()
+            .filter(|(_, s)| matches!(s, db::wire::BlockState::Sealed { .. }))
+            .count();
+        if sealed == states.len() {
+            println!(
+                "{} blocks, all sealed, after {:.1} s",
+                states.len(),
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(());
+        }
+        if started.elapsed() > duration {
+            return Err(format!(
+                "{sealed} of {} blocks sealed after {:.0} s",
+                states.len(),
+                duration.as_secs_f64()
+            ));
+        }
+        for &block in &open {
+            cluster.request_seal(block);
+        }
+        if last.elapsed() > Duration::from_secs(30) {
+            println!(
+                "  {:.0} s: {sealed} of {} blocks sealed",
+                started.elapsed().as_secs_f64(),
+                states.len()
+            );
+            last = Instant::now();
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 pub(crate) fn read_data(options: &Options, dir: &Path) -> Result<()> {

@@ -129,7 +129,7 @@ The reference model's handle is in `db::model::named`. Every call blocks.
 
 | Call | What it does |
 | --- | --- |
-| `Magoi::local(dir, LocalConfig)` | Starts a lookup service, block servers and partition servers (three of each by default) on threads in this process, in subdirectories of `dir`. It is the only public way in. Starting again from the same directory recovers the data. |
+| `Magoi::local(dir, LocalConfig)` | Starts a lookup service, block servers and partition servers (three of each by default) on threads in this process, in subdirectories of `dir`. It is the only public way in. Starting again from the same directory recovers the data. The directory records its shape, and a config of another shape is refused (below). |
 | `create_partition(name, kind, caps)` | Creates a partition. `kind` is the type, a string such as `named::KIND`; `caps` is the tree's shape, normally `TreeCaps::DEFAULT`. Creating one that exists with the same type and caps succeeds; with another type or other caps it fails `PartitionError::Exists`. All three are fixed for good. |
 | `partition(name)` | Finds a partition. `PartitionError::NotFound` if there is none. |
 
@@ -138,6 +138,22 @@ The reference model's handle is in `db::model::named`. Every call blocks.
   of them is dropped.
 - `dir` is locked while the system runs. A second `Magoi::local` on it fails, in this
   process or another.
+- **Shapes.** `LocalConfig::default()` is three block servers and three partition
+  servers, with three copies of every block and three members for every partition.
+  `LocalConfig::single()` is one of each, with one copy and one member: the same
+  system and the same API in a smaller shape, which commits faster (a commit waits
+  for no other server) and keeps one copy of everything, so a damaged or lost disk
+  loses data. Write `LocalConfig { registry: db::model::registry(),
+  ..LocalConfig::single() }`. `LocalConfig::shape()` gives the four numbers as a
+  `Shape` (`block_servers`, `partition_servers`, `replication`,
+  `partition_replication`).
+- **The shape rule.** The first `Magoi::local` in a directory records the config's
+  shape in the file `magoi.shape`. Every later start must give the same four
+  numbers: another shape, more servers included, fails `Error::Io` with
+  `InvalidInput` and starts nothing. A directory that holds a system and no shape
+  file, or a damaged one, fails with `InvalidData`. Changing a system's shape is an
+  operator's job, with the system stopped (`docs/operations.md`, not part of this
+  guide).
 - `LocalConfig::registry` holds the merge functions the partition servers know, by
   type. `LocalConfig::default()` has none, so every type would get `HeadOnly`
   ([`merge-functions.md`](merge-functions.md), section 2). Pass
@@ -174,8 +190,20 @@ writes a second:
   with 4 readers, 7,100 to 7,750 with 12 and 32), but cut the writes by a quarter
   with 4 readers and by 30 to 50% with 12 to 32 (267 to 309 a second, then 159 to 212), as
   the extra reads slowed each sync on the shared disk. Commits from four clients to
-  four partitions were about a third faster with it (about 265 a second against 195).
+  four partitions were faster with it (320 to 370 a second against 210 to 285), and
+  from sixteen to sixteen 775 to 790 a second against about 560.
   Turn it on where reads beside writes matter more than the write rate.
+
+**In the single shape** (`LocalConfig::single()`) the defaults stay too. Measured the
+same way on the same machine, each setting beside a run with the defaults: with
+`read_workers` 0, reads with nothing writing fell by half to three quarters (1,730 to
+1,770 a second from 40 GiB of 4 KiB pieces, against 7,430), and writes beside four
+readers to 14 to 20 a second (against about 440, beside reads of 64 KiB pieces). With
+`sync_thread` on, reads beside four writers were three to twenty-seven times as fast
+(3,750 to 4,130 a second from the 40 GiB, against 940 to 1,100), and commits faster
+(from sixteen clients to sixteen partitions 860 to 1,040 a second against 780 to 800,
+from four to four 590 to 600 against 340 to 450), but the writes beside readers of
+the 40 GiB were 12 to 27% slower.
 
 ### A partition: `Partition`
 

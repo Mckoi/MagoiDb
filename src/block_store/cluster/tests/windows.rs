@@ -1,16 +1,20 @@
 //! `write_many`'s windows: moving to other blocks, writing again, failures, and
-//! a B-tree flush's batches.
+//! a B-tree flush's batches; and `write_linked`'s.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::support::{cluster, uncached};
 use crate::block_server::BlockServerConfig;
 use crate::block_store::cluster::*;
+use crate::block_store::{Link, LinkedBlock};
 use crate::btree::{BTree, BTreeConfig, RecordKey};
 use crate::lookup::LookupConfig;
 use crate::test_support::{
     Rng, SimCluster, ask, block_of, locate, read_from, sim_client_config, sim_lookup_config,
     tiny_server_config,
 };
-use crate::transport::sim::{SimConfig, SimEndpoint};
+use crate::transport::Endpoint;
+use crate::transport::sim::{Crash, SimConfig, SimEndpoint};
 use crate::wire::BlockState;
 
 /// The capacity race from the client's side: one server of a block has no room for
@@ -270,27 +274,32 @@ fn a_failure_stops_the_windows_after_it() {
     assert_eq!((store.stats().batches, store.stats().writes), (1, 1));
 }
 
-/// A flush writes the tree a level at a time: the leaves together, then each level of
-/// branches together, one batch each.
+/// A flush goes to the servers as one batch, whatever the tree's height: every branch
+/// holds the ids its children are given in the same window. With syncs that take
+/// time, a flush into a block already open waits for no more than two of them (the
+/// simulator hands a server one frame a step, so the first frame's sync begins alone
+/// and the next covers the rest), where a level at a time would wait for at least
+/// one a level.
 #[test]
-fn a_flush_sends_each_levels_writes_together() {
+fn a_flush_goes_in_one_batch() {
     let server = BlockServerConfig {
         soft_limit: 64 << 10,
         hard_limit: 128 << 10,
         max_allocation: 4096,
         ..tiny_server_config()
     };
-    let mut c = SimCluster::new(
-        "client_flush_levels",
-        SimConfig::default(),
-        3,
-        server,
-        sim_lookup_config(),
-    );
+    let sync = Duration::from_millis(10);
+    let sim = SimConfig {
+        min_sync: sync,
+        max_sync: sync,
+        ..SimConfig::default()
+    };
+    let mut c = SimCluster::new("client_flush_linked", sim, 3, server, sim_lookup_config());
     let client = c.client(ClientConfig {
         max_in_flight: 64 << 10,
         ..uncached()
     });
+    let probe = c.endpoint();
     let mut tree = BTree::with_config(client, BTreeConfig::new(64, 8)).unwrap();
     let mut rng = Rng::new(3);
     for key in 0..12u128 {
@@ -298,15 +307,16 @@ fn a_flush_sends_each_levels_writes_together() {
         tree.write(RecordKey::from_u128(key), 0, &rng.bytes(n))
             .unwrap();
     }
-    // The leaves, then each level of branches up to the root's: a branch block starts
-    // with its level.
+    // The leaves and at least two levels of branches above them: a branch block
+    // starts with its level.
     let check = |tree: &BTree<ClusterBlockStore<SimEndpoint>>, before: ClientStats| {
         let after = tree.store().stats();
         let root = tree.root().unwrap();
         let levels = 2 + u64::from(tree.store().read(root).unwrap()[0]);
         assert!(levels >= 3, "{levels}");
-        assert_eq!(after.batches - before.batches, levels, "{after:?}");
+        assert_eq!(after.batches - before.batches, 1, "{after:?}");
         assert_eq!(after.moved_on, before.moved_on);
+        assert_eq!(after.relinked, before.relinked);
         after.writes - before.writes
     };
     let before = tree.store().stats();
@@ -314,11 +324,230 @@ fn a_flush_sends_each_levels_writes_together() {
     let written = check(&tree, before);
     assert!(written > 40, "{written} blocks");
 
-    // An edit rewrites a leaf or two and the branches above them.
+    // An edit rewrites a leaf or two and the branches above them, in the block the
+    // first flush opened.
     let before = tree.store().stats();
     tree.replace(RecordKey::from_u128(5), 10, 20, b"replaced")
         .unwrap();
+    let start = probe.now();
     tree.flush().unwrap();
+    let took = probe.now().since(start);
     check(&tree, before);
+    assert!(took < sync * 3, "{took:?}");
     tree.verify().unwrap();
+}
+
+/// A block of `size` bytes from `rng` that links to each of `to`: a branch's header of
+/// four bytes, then 16 bytes for each link, then its own bytes.
+fn linked(rng: &mut Rng, to: &[usize], size: usize) -> LinkedBlock {
+    let mut bytes = vec![1, 0, 0, 0];
+    bytes.resize(4 + 16 * to.len(), 0);
+    let own = size.saturating_sub(bytes.len());
+    bytes.extend(rng.bytes(own));
+    let links = to
+        .iter()
+        .enumerate()
+        .map(|(k, &to)| Link { at: 4 + 16 * k, to })
+        .collect();
+    LinkedBlock { bytes, links }
+}
+
+/// A tree of `leaves` leaves of `size` bytes and branches of up to `fan` children, as a
+/// flush writes one: the leaves first, then each level of branches.
+fn linked_tree(rng: &mut Rng, leaves: usize, fan: usize, size: usize) -> Vec<LinkedBlock> {
+    let mut blocks: Vec<LinkedBlock> = (0..leaves).map(|_| linked(rng, &[], size)).collect();
+    let mut level: Vec<usize> = (0..leaves).collect();
+    while level.len() > 1 {
+        let mut next = Vec::new();
+        for children in level.chunks(fan) {
+            next.push(blocks.len());
+            blocks.push(linked(rng, children, 0));
+        }
+        level = next;
+    }
+    blocks
+}
+
+/// Checks the results of a `write_linked` of `sent`: every block is stored on every
+/// server of its block's set, holding its own bytes and, at each link, the key that
+/// came back for the block it links to. `after`, the blocks as the call left them,
+/// hold the same.
+fn check_linked(
+    c: &mut SimCluster,
+    sent: &[LinkedBlock],
+    after: &[LinkedBlock],
+    results: &[Result<BlockKey, BlockStoreError>],
+) {
+    let probe = c.endpoint();
+    for (i, result) in results.iter().enumerate() {
+        let key = result
+            .as_ref()
+            .unwrap_or_else(|err| panic!("block {i}: {err}"));
+        let mut want = sent[i].bytes.clone();
+        for link in &sent[i].links {
+            let to = results[link.to].as_ref().unwrap();
+            want[link.at..link.at + 16].copy_from_slice(&to.as_u128().to_le_bytes());
+        }
+        assert_eq!(after[i].bytes, want, "block {i}");
+        let (servers, _) = locate(&probe, block_of(*key));
+        for server in servers {
+            assert_eq!(
+                read_from(&probe, server, *key),
+                Some(want.clone()),
+                "block {i}"
+            );
+        }
+    }
+}
+
+/// A tree written with `write_linked` in one window: one batch, nothing written again,
+/// and each branch holds its children's keys.
+#[test]
+fn a_tree_goes_in_one_window_with_its_links() {
+    let mut c = SimCluster::new(
+        "client_linked_tree",
+        SimConfig::default(),
+        3,
+        BlockServerConfig {
+            soft_limit: 64 << 10,
+            hard_limit: 128 << 10,
+            ..tiny_server_config()
+        },
+        sim_lookup_config(),
+    );
+    let mut store = c.client(ClientConfig {
+        max_in_flight: 64 << 10,
+        ..uncached()
+    });
+    let mut rng = Rng::new(4);
+    let sent = linked_tree(&mut rng, 20, 3, 60);
+    let mut blocks = sent.clone();
+    let results = store.write_linked(&mut blocks);
+    let stats = store.stats();
+    assert_eq!(
+        (stats.batches, stats.writes, stats.relinked, stats.moved_on),
+        (1, sent.len() as u64, 0, 0)
+    );
+    check_linked(&mut c, &sent, &blocks, &results);
+    assert!(store.write_linked(&mut []).is_empty());
+
+    // In windows of 200 bytes: each window holds the final keys of the blocks of
+    // earlier windows it links to.
+    let mut store = c.client(ClientConfig {
+        max_in_flight: 200,
+        ..uncached()
+    });
+    let mut blocks = sent.clone();
+    let results = store.write_linked(&mut blocks);
+    assert!(store.stats().batches > 3, "{:?}", store.stats());
+    check_linked(&mut c, &sent, &blocks, &results);
+}
+
+/// One server of the block has room for the first and last of three blocks, not the
+/// middle one, which the last links to. The first stays where it is; the middle one
+/// and the last, which holds the middle one's old id, are written again in another
+/// block, the last holding the middle one's new key. Its first copy stays behind,
+/// never referenced.
+#[test]
+fn a_block_that_fills_part_way_sends_the_moved_blocks_and_their_parents_again() {
+    let mut c = SimCluster::new(
+        "client_linked_partial",
+        SimConfig::default(),
+        3,
+        tiny_server_config(),
+        LookupConfig {
+            open_pool_size: 1,
+            ..sim_lookup_config()
+        },
+    );
+    let mut store = c.client(uncached());
+    let probe = c.endpoint();
+    let first = store.write(b"first").unwrap();
+    let block = block_of(first);
+    // Another writer fills the first server's file to 1436 bytes: 100 bytes of room
+    // under the 1536-byte hard limit, for an entry of 24 bytes and one of 36 (each with
+    // 16 of header), not one of 100.
+    for (seq, n) in [256, 256, 256, 256, 256, 23].into_iter().enumerate() {
+        let id = AllocId {
+            block_id: block,
+            client_id: 9999,
+            seq: seq as u32,
+        };
+        let bytes = vec![5; n];
+        let message = Message::WriteTo {
+            alloc_id: id.as_u128(),
+            checksum: allocation_checksum(id, &bytes),
+            bytes,
+        };
+        assert!(matches!(
+            ask(&probe, c.servers[0], message),
+            Message::Written { .. }
+        ));
+    }
+    let mut rng = Rng::new(5);
+    let sent = vec![
+        linked(&mut rng, &[], 24),
+        linked(&mut rng, &[], 100),
+        linked(&mut rng, &[0, 1], 36),
+    ];
+    let mut blocks = sent.clone();
+    let results = store.write_linked(&mut blocks);
+    check_linked(&mut c, &sent, &blocks, &results);
+    let ids: Vec<AllocId> = results
+        .iter()
+        .map(|r| AllocId::from_u128(r.as_ref().unwrap().as_u128()))
+        .collect();
+    assert_eq!((ids[0].block_id, ids[0].seq), (block, 1));
+    let next = ids[1].block_id;
+    assert_ne!(next, block);
+    assert_eq!((ids[1].seq, ids[2].block_id, ids[2].seq), (0, next, 1));
+    let stats = store.stats();
+    assert_eq!(
+        (stats.batches, stats.moved_on, stats.relinked, stats.writes),
+        (3, 1, 1, 4),
+        "{stats:?}"
+    );
+    // The last block's first copy, in the old block, holds the first one's key and
+    // the middle one's old id.
+    let orphan = BlockKey::from_u128(AllocId { seq: 3, ..ids[0] }.as_u128());
+    let old = AllocId { seq: 2, ..ids[0] }.as_u128();
+    let copy = read_from(&probe, c.servers[1], orphan).unwrap();
+    assert_eq!(copy[4..20], blocks[2].bytes[4..20]);
+    assert_eq!(copy[20..36], old.to_le_bytes());
+    assert_ne!(blocks[2].bytes[20..36], old.to_le_bytes());
+}
+
+/// One server of the set loses power in the step that appends the third allocation
+/// of a window, and starts again: it never answered that one, so the client sends it
+/// again. Every block ends stored, each holding its links' final keys.
+#[test]
+fn a_server_losing_power_part_way_through_a_window_loses_no_link() {
+    for n in [1, 3, 8] {
+        let mut c = SimCluster::new(
+            &format!("client_linked_power_{n}"),
+            SimConfig::default(),
+            3,
+            BlockServerConfig {
+                soft_limit: 64 << 10,
+                hard_limit: 128 << 10,
+                ..tiny_server_config()
+            },
+            sim_lookup_config(),
+        );
+        let mut store = c.client(uncached());
+        let probe = c.endpoint();
+        let first = store.write(b"first").unwrap();
+        let set = locate(&probe, block_of(first)).0;
+        let seen = AtomicU64::new(0);
+        c.network.crash_on(set[0], Crash::PowerLoss, move |m| {
+            matches!(m, Message::WriteTo { .. }) && seen.fetch_add(1, Ordering::Relaxed) + 1 == n
+        });
+        let mut rng = Rng::new(6 + n);
+        let sent = linked_tree(&mut rng, 9, 3, 50);
+        let mut blocks = sent.clone();
+        let results = store.write_linked(&mut blocks);
+        assert_eq!(c.network.planned_crashes(), 0, "{n}");
+        assert_eq!(c.network.stats().power_losses, 1, "{n}");
+        check_linked(&mut c, &sent, &blocks, &results);
+    }
 }

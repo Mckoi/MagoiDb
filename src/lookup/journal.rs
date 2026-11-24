@@ -58,6 +58,15 @@ pub(crate) enum Record {
         epoch: u64,
         primary: NodeId,
     },
+    /// A block's set, whole, in place of the one before: only a reshape writes it.
+    /// Holders no longer in the set are dropped.
+    BlockServers { block_id: u64, servers: Vec<NodeId> },
+    /// A partition's members, whole, in place of the ones before: only a reshape
+    /// writes it.
+    PartitionMembers {
+        partition_id: u64,
+        members: Vec<NodeId>,
+    },
 }
 
 const CLIENT_IDS_RESERVED: u8 = 1;
@@ -70,6 +79,8 @@ const SERVER_REPLACED: u8 = 7;
 const PARTITION_CREATED: u8 = 8;
 const EPOCH_STARTED: u8 = 9;
 const PRIMARY_APPOINTED: u8 = 10;
+const BLOCK_SERVERS: u8 = 11;
+const PARTITION_MEMBERS: u8 = 12;
 
 impl Record {
     fn encode(&self) -> Vec<u8> {
@@ -142,6 +153,19 @@ impl Record {
                 w.u64(*epoch);
                 w.u64(primary.0);
             }
+            Record::BlockServers { block_id, servers } => {
+                w.u8(BLOCK_SERVERS);
+                w.u64(*block_id);
+                w.nodes(servers);
+            }
+            Record::PartitionMembers {
+                partition_id,
+                members,
+            } => {
+                w.u8(PARTITION_MEMBERS);
+                w.u64(*partition_id);
+                w.nodes(members);
+            }
         }
         w.into_bytes()
     }
@@ -186,6 +210,14 @@ impl Record {
                 partition_id: r.u64()?,
                 epoch: r.u64()?,
                 primary: NodeId(r.u64()?),
+            },
+            BLOCK_SERVERS => Record::BlockServers {
+                block_id: r.u64()?,
+                servers: r.nodes()?,
+            },
+            PARTITION_MEMBERS => Record::PartitionMembers {
+                partition_id: r.u64()?,
+                members: r.nodes()?,
             },
             other => return Err(WireError::UnknownKind(other)),
         };
@@ -242,6 +274,19 @@ impl Journal {
         Ok((journal, records))
     }
 
+    /// The journal at `path` opened only to read, with every whole record in it: the
+    /// file is not cut, not synced, and cannot be appended to.
+    pub(crate) fn read_only(path: &Path) -> io::Result<(Self, Vec<Record>)> {
+        let (records, bytes) = read(path)?;
+        let file = OpenOptions::new().read(true).open(path)?;
+        let journal = Self {
+            lengths: FileSync::open(path, bytes.len() as u64, false)?,
+            file,
+            sync: false,
+        };
+        Ok((journal, records))
+    }
+
     /// The sync when the journal is opened.
     fn sync_opened(&mut self) -> io::Result<()> {
         #[cfg(test)]
@@ -280,11 +325,7 @@ impl Journal {
     /// Appends a record, without syncing. When this returns, the record is in the file.
     /// On failure the file is cut back to where it was, if that is possible.
     pub(crate) fn append(&mut self, record: &Record) -> io::Result<()> {
-        let payload = record.encode();
-        let mut bytes = Vec::with_capacity(8 + payload.len());
-        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&crc32c(&payload).to_le_bytes());
-        bytes.extend_from_slice(&payload);
+        let bytes = framed(record);
         let len = self.lengths.len();
         let written = self
             .file
@@ -297,6 +338,35 @@ impl Journal {
         self.lengths.set_len(len + bytes.len() as u64);
         Ok(())
     }
+}
+
+/// A record as the journal holds it: its length, its checksum and its payload.
+pub(crate) fn framed(record: &Record) -> Vec<u8> {
+    let payload = record.encode();
+    let mut bytes = Vec::with_capacity(8 + payload.len());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&crc32c(&payload).to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    bytes
+}
+
+/// The journal at `path` read without changing it: its whole records, and the bytes
+/// that hold them, which end before the first record that is incomplete or damaged.
+/// A missing file is an empty journal.
+pub(crate) fn read(path: &Path) -> io::Result<(Vec<Record>, Vec<u8>)> {
+    let mut bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err),
+    };
+    let mut records = Vec::new();
+    let mut pos = 0;
+    while let Some((record, next)) = parse(&bytes, pos) {
+        records.push(record);
+        pos = next;
+    }
+    bytes.truncate(pos);
+    Ok((records, bytes))
 }
 
 /// The whole, valid record at `pos` and the position after it.
@@ -312,151 +382,4 @@ fn parse(bytes: &[u8], pos: usize) -> Option<(Record, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::TempDir;
-
-    fn records() -> Vec<Record> {
-        vec![
-            Record::ClientIdsReserved { upto: 64 },
-            Record::BlockCreated {
-                block_id: 1,
-                servers: vec![NodeId(1), NodeId(2), NodeId(3)],
-            },
-            Record::BlockCreated {
-                block_id: 2,
-                servers: vec![NodeId(2), NodeId(3), NodeId(1)],
-            },
-            Record::SealStarted { block_id: 1 },
-            Record::ClientIdsReserved { upto: 128 },
-            Record::Sealed {
-                block_id: 1,
-                length: 1 << 40,
-                checksum: 0xfeed,
-            },
-            Record::CopyHeld {
-                block_id: 1,
-                server: NodeId(2),
-            },
-            Record::CopyLost {
-                block_id: 1,
-                server: NodeId(3),
-            },
-            Record::ServerReplaced {
-                block_id: 1,
-                old: NodeId(3),
-                new: NodeId(9),
-            },
-            Record::PartitionCreated {
-                partition_id: 1,
-                meta: PartitionMeta {
-                    name: "users-db".to_string(),
-                    kind: "records".to_string(),
-                    caps: crate::wire::TreeCaps {
-                        max_leaf_size: 8,
-                        max_branch_entries: 4,
-                        max_root_entries: 4,
-                    },
-                },
-                members: vec![NodeId(500), NodeId(501), NodeId(502)],
-            },
-            Record::EpochStarted {
-                partition_id: 1,
-                epoch: 1,
-            },
-            Record::PrimaryAppointed {
-                partition_id: 1,
-                epoch: 1,
-                primary: NodeId(501),
-            },
-        ]
-    }
-
-    /// A journal opened again has synced what was appended before, even if nothing
-    /// synced it then.
-    #[test]
-    fn opening_a_journal_syncs_it() {
-        use crate::test_support::synced;
-        let dir = TempDir::new("journal_sync_at_open");
-        let path = dir.path().join("journal");
-        let (mut journal, _) = Journal::open(&path, false).unwrap();
-        for record in records() {
-            journal.append(&record).unwrap();
-        }
-        assert!(journal.has_unsynced());
-        assert_eq!(synced::get(&path), Some(0));
-        let len = journal.lengths.len();
-        drop(journal);
-        let (journal, _) = Journal::open(&path, false).unwrap();
-        assert!(!journal.has_unsynced());
-        assert_eq!(synced::get(&path), Some(len));
-    }
-
-    #[test]
-    fn records_replay_in_order() {
-        let dir = TempDir::new("journal_replay");
-        let path = dir.path().join("journal");
-        {
-            let (mut journal, replayed) = Journal::open(&path, false).unwrap();
-            assert!(replayed.is_empty());
-            for record in records() {
-                journal.append(&record).unwrap();
-            }
-        }
-        let (mut journal, replayed) = Journal::open(&path, true).unwrap();
-        assert_eq!(replayed, records());
-        journal
-            .append(&Record::SealStarted { block_id: 2 })
-            .unwrap();
-        drop(journal);
-        let (_, replayed) = Journal::open(&path, false).unwrap();
-        assert_eq!(replayed.len(), records().len() + 1);
-    }
-
-    #[test]
-    fn a_journal_cut_anywhere_replays_its_whole_records() {
-        let dir = TempDir::new("journal_cut");
-        let path = dir.path().join("journal");
-        let mut ends = Vec::new();
-        {
-            let (mut journal, _) = Journal::open(&path, false).unwrap();
-            for record in records() {
-                journal.append(&record).unwrap();
-                ends.push(journal.lengths.len());
-            }
-        }
-        let whole = std::fs::read(&path).unwrap();
-        for cut in 0..=whole.len() {
-            std::fs::write(&path, &whole[..cut]).unwrap();
-            let whole_records = ends.iter().filter(|&&end| end <= cut as u64).count();
-            let (mut journal, replayed) = Journal::open(&path, false).unwrap();
-            assert_eq!(replayed, records()[..whole_records], "cut at {cut}");
-            // Appending after a cut makes a journal that replays cleanly.
-            journal
-                .append(&Record::SealStarted { block_id: 9 })
-                .unwrap();
-            drop(journal);
-            let (_, replayed) = Journal::open(&path, false).unwrap();
-            assert_eq!(replayed.len(), whole_records + 1, "cut at {cut}");
-        }
-    }
-
-    #[test]
-    fn a_damaged_record_ends_replay() {
-        let dir = TempDir::new("journal_damaged");
-        let path = dir.path().join("journal");
-        {
-            let (mut journal, _) = Journal::open(&path, false).unwrap();
-            for record in records() {
-                journal.append(&record).unwrap();
-            }
-        }
-        let mut bytes = std::fs::read(&path).unwrap();
-        // A byte of the second record's payload.
-        bytes[13 + 9] ^= 1;
-        std::fs::write(&path, &bytes).unwrap();
-        let (_, replayed) = Journal::open(&path, false).unwrap();
-        assert_eq!(replayed, records()[..1]);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 13);
-    }
-}
+mod tests;

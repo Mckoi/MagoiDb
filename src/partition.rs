@@ -51,6 +51,8 @@ pub use crate::wire::{CommitRejection, TreeCaps};
 use log::Log;
 #[cfg(test)]
 pub(crate) use log::read as read_log;
+pub(crate) use log::{LogFile, TEMPORARY_EXTENSION, read_file as read_log_file};
+pub(crate) use log::{new_file as new_log_file, write_file as write_log_file};
 use replicate::Primary;
 
 /// The default of [`PartitionServerConfig::max_between`]: 4,096 entries, whose logs the
@@ -191,7 +193,12 @@ pub struct PartitionServer<H: WorkerHost> {
 }
 
 /// The extension of a log file, named by partition id in hexadecimal.
-const LOG_EXTENSION: &str = "log";
+pub(crate) const LOG_EXTENSION: &str = "log";
+
+/// The name of a partition's log file in a partition server's directory.
+pub(crate) fn log_file_name(partition_id: u64) -> String {
+    format!("{partition_id:016x}.{LOG_EXTENSION}")
+}
 
 impl<H: WorkerHost> PartitionServer<H> {
     /// Opens the server at `me` whose logs live in `dir`, creating the directory if it
@@ -274,8 +281,7 @@ impl<H: WorkerHost> PartitionServer<H> {
     }
 
     fn log_path(&self, partition_id: u64) -> PathBuf {
-        self.dir
-            .join(format!("{partition_id:016x}.{LOG_EXTENSION}"))
+        self.dir.join(log_file_name(partition_id))
     }
 
     fn request_id(&mut self) -> u64 {
@@ -651,8 +657,22 @@ fn finish_creation(tmp: &Path, path: &Path) -> io::Result<()> {
     std::fs::remove_file(tmp)
 }
 
+/// Appends `entries`, which must continue it, to the log file at `path`, as a member
+/// would, for tests that leave a log as a crash would.
+#[cfg(test)]
+pub(crate) fn append_to_log(path: &Path, entries: &[crate::wire::LogEntry]) -> io::Result<()> {
+    Log::open(path, false)?.append(entries)
+}
+
+/// Cuts the log file at `path` back to `length` entries, as a member does when a
+/// primary's log replaces its tail.
+#[cfg(test)]
+pub(crate) fn cut_log(path: &Path, length: u64) -> io::Result<()> {
+    Log::open(path, false)?.replace_from(length, &[])
+}
+
 /// The partition id in a path named like a log file with `extension`, if it is one.
-fn partition_id_of(path: &Path, extension: &str) -> Option<u64> {
+pub(crate) fn partition_id_of(path: &Path, extension: &str) -> Option<u64> {
     if path.extension()? != extension {
         return None;
     }

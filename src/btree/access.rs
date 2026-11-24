@@ -1,6 +1,6 @@
 //! Block access: the only code that calls the [`BlockStore`].
 
-use crate::block_store::{BlockKey, BlockStore};
+use crate::block_store::{BlockKey, BlockStore, LinkedBlock};
 
 use super::node::{Branch, Entry, decode_branch};
 use super::{BTreeConfig, BTreeError};
@@ -64,6 +64,22 @@ impl<S: BlockStore> Access<S> {
         }
         self.store
             .write_many(blocks)
+            .into_iter()
+            .map(|r| r.map_err(BTreeError::from))
+            .collect()
+    }
+
+    /// Writes blocks that hold the keys of blocks earlier in the call, as
+    /// [`BlockStore::write_linked`] does. One result per block, in order.
+    pub(crate) fn write_linked(
+        &mut self,
+        blocks: &mut [LinkedBlock],
+    ) -> Vec<Result<BlockKey, BTreeError>> {
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        self.store
+            .write_linked(blocks)
             .into_iter()
             .map(|r| r.map_err(BTreeError::from))
             .collect()

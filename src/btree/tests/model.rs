@@ -155,7 +155,8 @@ fn check_kept_cursor<S: BlockStore>(
 }
 
 /// Runs the model test with the tree's blocks in `store`.
-fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
+/// Runs `run` on `store`, and gives the store back.
+fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) -> TestStore<S> {
     let mut tree = BTree::with_config(store, run.config.clone()).unwrap();
     let mut rng = Rng::new(run.seed);
     let cap = run.config.max_leaf_size as u64;
@@ -509,6 +510,7 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) {
         );
     }
     assert_eq!(tree.store().frees(), 0, "{context}");
+    tree.into_store()
 }
 
 /// With no partial flush and no failure, every block in the store belongs to some
@@ -679,7 +681,9 @@ fn model_on_a_cluster() {
             cache_budget: 8192,
             ..sim_client_config()
         });
-        run_on(&run, TestStore::wrapping(client));
+        let store = run_on(&run, TestStore::wrapping(client));
+        // Flushes went to the client's own `write_linked`.
+        assert!(store.forwarded() > 0, "run {n}");
         let sealed = (0..3)
             .flat_map(|i| std::fs::read_dir(cluster.server_dir(i)).unwrap())
             .filter(|e| {

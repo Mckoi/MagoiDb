@@ -457,9 +457,9 @@ more); an insert whose lease is still in doubt at its last attempt fails
 run again.
 
 **The merge runs on the partition's one worker, one commit at a time.** On the second
-machine, with syncing on, one writer committed 71 changes a second; four and eight
-writers on one table of 100,000 rows, almost every commit merged, about 45 between
-them. A commit too large to merge within the worker's time limit (30 seconds) ends in
+machine, with syncing on, one writer committed about 87 changes a second; four and
+eight writers on one table of 100,000 rows, almost every commit merged, 56 to 63
+between them. A commit too large to merge within the worker's time limit (30 seconds) ends in
 doubt instead of being added.
 
 ## 9. What a call costs
@@ -476,7 +476,7 @@ block client cache, a 64 MiB tree memory budget) and syncing on, medians:
 | An index read, TEXT without | 280 µs | 459 µs | 48 ms |
 | An insert into an INTEGER index with its prefix | 19 µs | 122 µs | 0.5 ms |
 | An insert into a TEXT index without a prefix | 237 µs | 410 µs | 50 ms |
-| A commit of one insert | 8 ms | 13 ms | 14 ms |
+| A commit of one insert | 8 ms | 9 ms | 11 to 14 ms |
 
 At a million rows a table's records outgrow the block client's cache, and every row an
 index search reads is a read from a block server: an index without a prefix costs tens

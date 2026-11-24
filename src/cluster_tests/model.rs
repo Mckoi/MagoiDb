@@ -8,7 +8,7 @@ use crate::block_server::BlockServerConfig;
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig};
 use crate::test_support::{
     CRASH_ONE_IN, Rng, SimCluster, block_of, locate, read_from, sim_client_config,
-    sim_lookup_config, tiny_server_config,
+    sim_lookup_config, single_lookup_config, tiny_server_config,
 };
 use crate::transport::sim::{SimConfig, SimEndpoint};
 use crate::wire::NodeId;
@@ -130,6 +130,114 @@ fn the_model_with_faults() {
     }
     assert!(rounds_with_two_down > 0);
     eprintln!("{rounds_with_two_down} rounds with two servers down");
+}
+
+/// The odds the single-shape run below crashes a service after each step: higher
+/// than the partition model test's single runs, since a write is only one step in about seventy here
+/// and some crashes must land on one for a write acknowledged before its sync to be
+/// caught (`DB_BREAK_HOLD_RULE`).
+const CRASH_ONE_IN_SINGLE: u64 = 150;
+
+/// The model test in the single shape: one block server and one copy of each block,
+/// with the preset's heartbeat timeout. The server and the lookup service crash at
+/// random, losing the unsynced tails of their files or keeping them, and start again
+/// at once; the lookup service also restarts part way through rounds. After every
+/// round each key a write returned reads back the same bytes from the server, and at
+/// the end every block is sealed. With one copy no other server can hide a lost
+/// write.
+#[test]
+fn the_model_in_the_single_shape() {
+    let mut crashes = 0;
+    for seed in 0..6u64 {
+        let server = BlockServerConfig {
+            max_open_age: Duration::from_millis(1500),
+            ..tiny_server_config()
+        };
+        let mut sim = SimConfig::crashing(seed, CRASH_ONE_IN_SINGLE);
+        if seed % 2 == 1 {
+            sim.max_sync = Duration::from_millis(8);
+        }
+        let mut c = SimCluster::new(
+            &format!("model_single_{seed}"),
+            sim,
+            1,
+            server,
+            single_lookup_config(),
+        );
+        let mut store = c.client(ClientConfig {
+            cache_budget: 0,
+            ..sim_client_config()
+        });
+        let probe = c.endpoint();
+        let mut rng = Rng::new(seed ^ 0x51);
+        let mut model: BTreeMap<u128, Vec<u8>> = BTreeMap::new();
+        let mut failed_writes = 0;
+        let mut unavailable_reads = 0;
+        for round in 0..20 {
+            let context = format!("seed {seed} round {round}");
+            for _ in 0..6 {
+                let bytes = rng.bytes_upto(80);
+                match store.write(&bytes) {
+                    Ok(key) => {
+                        assert!(model.insert(key.as_u128(), bytes).is_none(), "{context}");
+                    }
+                    // While the server or the lookup service starts again.
+                    Err(BlockStoreError::Unavailable) => failed_writes += 1,
+                    Err(err) => panic!("write: {err}: {context}"),
+                }
+            }
+            for _ in 0..6 {
+                if model.is_empty() {
+                    break;
+                }
+                let n = rng.below(model.len() as u64) as usize;
+                let (&key, bytes) = model.iter().nth(n).unwrap();
+                // A read asks each server of the set twice: with one server, a frame
+                // dropped each time or a server starting again leaves it `Unavailable`
+                // where three servers would have answered. It is asked again; a lost
+                // allocation would be `NotFound` every time.
+                let mut got = store.read(BlockKey::from_u128(key));
+                for _ in 0..5 {
+                    if got != Err(BlockStoreError::Unavailable) {
+                        break;
+                    }
+                    unavailable_reads += 1;
+                    got = store.read(BlockKey::from_u128(key));
+                }
+                assert_eq!(got.as_ref(), Ok(bytes), "read {key:x}: {context}");
+            }
+            let rest = rng.below(2500);
+            if rng.one_in(4) {
+                let at = rng.below(rest + 1);
+                c.network.run_for(Duration::from_millis(at));
+                c.stop_lookup();
+                c.network.run_for(Duration::from_millis(rng.below(300)));
+                c.start_lookup();
+                c.network.run_for(Duration::from_millis(rest - at));
+            } else {
+                c.network.run_for(Duration::from_millis(rest));
+            }
+            check_everywhere(&c, &probe, &model, &[], &context);
+        }
+        c.network.run_for(Duration::from_secs(5));
+        let blocks: BTreeSet<u64> = model
+            .keys()
+            .map(|&k| block_of(BlockKey::from_u128(k)))
+            .collect();
+        for &block in &blocks {
+            wait_until_sealed(&c, &probe, block);
+        }
+        check_everywhere(&c, &probe, &model, &[], &format!("seed {seed} end"));
+        assert!(model.len() > 50, "seed {seed}: only {} writes", model.len());
+        let stats = c.network.stats();
+        crashes += stats.power_losses + stats.process_crashes;
+        eprintln!(
+            "seed {seed}: {} writes kept, {failed_writes} failed, {unavailable_reads} reads asked again, {} blocks, {stats:?}",
+            model.len(),
+            blocks.len(),
+        );
+    }
+    assert!(crashes > 0, "no service crashed");
 }
 
 /// A recorded run, which must go exactly as it did, frame for frame. Recorded first

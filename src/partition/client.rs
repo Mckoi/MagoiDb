@@ -22,6 +22,40 @@ use crate::btree::BTreeError;
 use crate::transport::Endpoint;
 use crate::wire::{CommitRejection, Message, NodeId, Time, TreeCaps, decode_frame, encode_frame};
 
+/// The first pause while a partition has no primary: it doubles after each, up to half
+/// the `request_timeout`.
+const FIRST_PAUSE: Duration = Duration::from_millis(10);
+
+/// The pauses while a partition has no primary or its primary is not ready: from
+/// [`FIRST_PAUSE`], doubling up to `most`, and from the first again once a primary
+/// answers.
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    next: Duration,
+    most: Duration,
+}
+
+impl Backoff {
+    fn new(config: &PartitionClientConfig) -> Self {
+        let most = config.request_timeout / 2;
+        Self {
+            next: FIRST_PAUSE.min(most),
+            most,
+        }
+    }
+
+    /// The pause to make now; the next one is twice as long, within the bound.
+    fn take(&mut self) -> Duration {
+        let pause = self.next;
+        self.next = (self.next * 2).min(self.most);
+        pause
+    }
+
+    fn reset(&mut self) {
+        self.next = FIRST_PAUSE.min(self.most);
+    }
+}
+
 /// Settings of a partition client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionClientConfig {
@@ -320,7 +354,9 @@ impl<E: Endpoint> PartitionClient<E> {
     /// It starts from where the partition was last located, if it has been, and asks
     /// the lookup service only when it has not, when the primary says it is not one,
     /// or when the primary is silent: for one window if it came from that cache,
-    /// since it may have failed long ago, and for two if it was just located.
+    /// since it may have failed long ago, and for two if it was just located. While
+    /// the partition has no primary it pauses between asking: 10 ms at first, doubling
+    /// up to half the `request_timeout`, and 10 ms again once a primary is found.
     pub fn resume(&mut self, pending: PendingCommit) -> Result<Head, CommitError> {
         let deadline = self.endpoint.now().after(self.config.commit_timeout);
         // The requests sent to `sent_to`, the primary and epoch asked now.
@@ -333,6 +369,7 @@ impl<E: Endpoint> PartitionClient<E> {
         // Whether `target` came from the cache.
         let mut cached = target.is_some();
         let mut silent = 0;
+        let mut backoff = Backoff::new(&self.config);
         loop {
             let now = self.endpoint.now();
             if now >= deadline || self.endpoint.is_closed() {
@@ -348,6 +385,7 @@ impl<E: Endpoint> PartitionClient<E> {
                     }) => {
                         let t = (primary, epoch, info.id);
                         target = Some(t);
+                        backoff.reset();
                         t
                     }
                     Err(PartitionError::NotFound) => {
@@ -355,7 +393,7 @@ impl<E: Endpoint> PartitionClient<E> {
                     }
                     // No primary while an epoch is decided: ask again shortly.
                     _ => {
-                        self.pause(self.config.request_timeout / 2);
+                        self.pause_until(backoff.take(), deadline);
                         continue;
                     }
                 },
@@ -471,7 +509,10 @@ impl<E: Endpoint> PartitionClient<E> {
 
     /// Sends a request made by `message` to the partition's primary, finding the
     /// primary again when it is silent or says it is not one, until a reply other than
-    /// `NotPrimary` or `NotReady` comes or `commit_timeout` passes.
+    /// `NotPrimary` or `NotReady` comes or `commit_timeout` passes. While the partition
+    /// has no primary, or its primary is not ready, it pauses between tries: 10 ms at
+    /// first, doubling up to half the `request_timeout`, and 10 ms again for a primary
+    /// it has not found before.
     fn ask_primary(
         &mut self,
         name: &str,
@@ -479,6 +520,9 @@ impl<E: Endpoint> PartitionClient<E> {
     ) -> Result<Message, PartitionError> {
         let deadline = self.endpoint.now().after(self.config.commit_timeout);
         let mut fresh = false;
+        let mut backoff = Backoff::new(&self.config);
+        // The primary last found: the pauses start again from the first for a new one.
+        let mut found: Option<NodeId> = None;
         loop {
             if self.endpoint.now() >= deadline || self.endpoint.is_closed() {
                 return Err(PartitionError::Unavailable);
@@ -492,16 +536,20 @@ impl<E: Endpoint> PartitionClient<E> {
                 },
             };
             let Some(primary) = located.primary else {
-                self.pause(self.config.request_timeout / 2);
+                self.pause_until(backoff.take(), deadline);
                 fresh = true;
                 continue;
             };
+            if found != Some(primary) {
+                found = Some(primary);
+                backoff.reset();
+            }
             let request = self.send(primary, &message(located.info.id));
             let until = self.endpoint.now().after(self.config.request_timeout);
             match self.wait(&[request], until) {
                 Some(Message::NotPrimary) | None => fresh = true,
                 Some(Message::NotReady) => {
-                    self.pause(self.config.request_timeout / 2);
+                    self.pause_until(backoff.take(), deadline);
                 }
                 Some(reply) => return Ok(reply),
             }
@@ -545,6 +593,12 @@ impl<E: Endpoint> PartitionClient<E> {
                 return;
             }
         }
+    }
+
+    /// Pauses for `d`, or until `deadline` if that comes first.
+    fn pause_until(&mut self, d: Duration, deadline: Time) {
+        let now = self.endpoint.now();
+        self.pause(d.min(deadline.since(now)));
     }
 
     /// Sends `message` up to three times, `request_timeout` apart, and returns the

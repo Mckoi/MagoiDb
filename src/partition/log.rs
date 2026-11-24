@@ -168,33 +168,14 @@ impl Log {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
-        let Some((Record::Meta(meta), mut pos)) = parse(&bytes, 0) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "a log file without its partition's name and type",
-            ));
-        };
-        let mut promise = 0;
-        let mut voted = 0;
-        let mut entries: Vec<LogEntry> = Vec::new();
-        while let Some((record, next)) = parse(&bytes, pos) {
-            match record {
-                Record::Promise(epoch) => promise = promise.max(epoch),
-                Record::Vote(epoch) => {
-                    promise = promise.max(epoch);
-                    voted = voted.max(epoch);
-                }
-                Record::Entry(entry) if entry.index == entries.len() as u64 + 1 => {
-                    entries.push(entry);
-                }
-                Record::Truncate(length) if length <= entries.len() as u64 => {
-                    entries.truncate(length as usize);
-                }
-                // A record that does not fit the log so far ends it, like a damaged one.
-                _ => break,
-            }
-            pos = next;
-        }
+        let LogFile {
+            meta,
+            promise,
+            voted,
+            entries,
+            length: pos,
+        } = replay(&bytes)?;
+        let pos = pos as usize;
         if pos < bytes.len() {
             file.set_len(pos as u64)?;
         }
@@ -369,6 +350,93 @@ impl Log {
     pub(crate) fn append(&mut self, entries: &[LogEntry]) -> io::Result<()> {
         self.replace_from(self.len(), entries)
     }
+}
+
+/// What a log file holds, as a member replays it at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LogFile {
+    pub(crate) meta: PartitionMeta,
+    /// The highest epoch the member has promised.
+    pub(crate) promise: u64,
+    /// The highest epoch the member has voted in.
+    pub(crate) voted: u64,
+    pub(crate) entries: Vec<LogEntry>,
+    /// The bytes the replay used: from the start of the file to the first record that
+    /// is incomplete, damaged or does not fit.
+    pub(crate) length: u64,
+}
+
+/// Replays the bytes of a log file. Fails with `InvalidData` if they do not begin with
+/// a whole `Meta` record.
+fn replay(bytes: &[u8]) -> io::Result<LogFile> {
+    let Some((Record::Meta(meta), mut pos)) = parse(bytes, 0) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a log file without its partition's name and type",
+        ));
+    };
+    let mut promise = 0;
+    let mut voted = 0;
+    let mut entries: Vec<LogEntry> = Vec::new();
+    while let Some((record, next)) = parse(bytes, pos) {
+        match record {
+            Record::Promise(epoch) => promise = promise.max(epoch),
+            Record::Vote(epoch) => {
+                promise = promise.max(epoch);
+                voted = voted.max(epoch);
+            }
+            Record::Entry(entry) if entry.index == entries.len() as u64 + 1 => {
+                entries.push(entry);
+            }
+            Record::Truncate(length) if length <= entries.len() as u64 => {
+                entries.truncate(length as usize);
+            }
+            // A record that does not fit the log so far ends it, like a damaged one.
+            _ => break,
+        }
+        pos = next;
+    }
+    Ok(LogFile {
+        meta,
+        promise,
+        voted,
+        entries,
+        length: pos as u64,
+    })
+}
+
+/// The log file at `path` read without changing it, as a member would replay it, with
+/// the bytes that replay used. `InvalidData` if it does not begin with a whole `Meta`
+/// record.
+pub(crate) fn read_file(path: &Path) -> io::Result<(LogFile, Vec<u8>)> {
+    let mut bytes = std::fs::read(path)?;
+    let log = replay(&bytes)?;
+    bytes.truncate(log.length as usize);
+    Ok((log, bytes))
+}
+
+/// A new log file of the partition `meta` describes, as [`Log::create`] writes one
+/// (its `Meta` record alone), with its bytes, for a reshape.
+pub(crate) fn new_file(meta: &PartitionMeta) -> (LogFile, Vec<u8>) {
+    let mut bytes = Vec::new();
+    Record::Meta(meta.clone()).encode(&mut bytes);
+    let log = replay(&bytes).expect("a lone Meta record replays");
+    (log, bytes)
+}
+
+/// Writes `bytes`, the records of a log file, as a new log file at `path`: under the
+/// temporary name first, synced, then renamed, as [`Log::create`] does.
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = temporary_path(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)
 }
 
 /// The promise and entries of the log file at `path`, read without changing it.

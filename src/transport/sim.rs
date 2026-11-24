@@ -260,8 +260,9 @@ struct State {
     next_thread: u64,
     /// A panic in a hosted thread, to raise again on the test's thread.
     panic: Option<Box<dyn Any + Send>>,
-    /// Crashes tests have planned, in the order they were planned, for each service.
-    planned: BTreeMap<NodeId, VecDeque<(Crash, When)>>,
+    /// Crashes tests have planned, in the order they were planned, for each service,
+    /// each with whether it waits for a step that leaves a file unsynced.
+    planned: BTreeMap<NodeId, VecDeque<(Crash, When, bool)>>,
     /// Counts every time the simulation moves: a thread waits, a step runs, the turn
     /// changes hands or a thread ends. The threads waiting for the turn watch it.
     progress: u64,
@@ -483,7 +484,25 @@ impl SimNetwork {
             .planned
             .entry(id)
             .or_default()
-            .push_back((crash, Box::new(when)));
+            .push_back((crash, Box::new(when), true));
+    }
+
+    /// Plans a crash as [`crash_on`](Self::crash_on) does, in the first step that
+    /// delivers a message `when` accepts, whether or not the step leaves a file
+    /// unsynced: for the steps whose writes the handler syncs itself, such as a
+    /// freeze, or that write nothing, such as handing a job to a worker.
+    pub(crate) fn crash_on_step(
+        &self,
+        id: NodeId,
+        crash: Crash,
+        when: impl Fn(&crate::wire::Message) -> bool + Send + 'static,
+    ) {
+        let mut state = self.lock();
+        state
+            .planned
+            .entry(id)
+            .or_default()
+            .push_back((crash, Box::new(when), false));
     }
 
     /// How many planned crashes have not happened yet.
@@ -1197,8 +1216,8 @@ impl State {
     /// The crash planned for the service at `id` that this step sets off, taken from
     /// the plan: `delivered` is the frame the step delivered, if it delivered one.
     fn planned_crash(&mut self, id: NodeId, delivered: Option<&[u8]>) -> Option<Crash> {
-        let (crash, when) = self.planned.get(&id)?.front()?;
-        let crash = *crash;
+        let (crash, when, needs_unsynced) = self.planned.get(&id)?.front()?;
+        let (crash, needs_unsynced) = (*crash, *needs_unsynced);
         let frame = crate::wire::decode_frame(delivered?).ok()?;
         if !when(&frame.message) {
             return None;
@@ -1207,7 +1226,7 @@ impl State {
         let unsynced = crate::test_support::synced::under(dir)
             .into_iter()
             .any(|(path, synced)| std::fs::metadata(&path).is_ok_and(|m| m.len() > synced));
-        if !unsynced {
+        if needs_unsynced && !unsynced {
             return None;
         }
         let plan = self.planned.get_mut(&id).expect("checked above");

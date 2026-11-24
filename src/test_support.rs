@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
 use crate::lookup::{LookupConfig, LookupService};
-use crate::magoi::{self, Connector, Head, Magoi, Partition, RecordKey, Settings, TreeCaps};
+use crate::magoi::{self, Connector, Head, Magoi, Partition, RecordKey, Settings, Shape, TreeCaps};
 use crate::model::tables::Value;
 use crate::model::{Backoff, named, tables, worth_another_attempt};
 use crate::partition::{
@@ -104,6 +104,11 @@ pub(crate) const TICK: Duration = Duration::from_millis(25);
 /// The odds, after each delivery or tick, that the model tests crash the service.
 pub(crate) const CRASH_ONE_IN: u64 = 4000;
 
+/// The odds the model tests' runs in the single shape crash a service: higher, since
+/// there are fewer services to crash, and a run must crash often enough that a write
+/// acknowledged before its sync is caught (`DB_BREAK_HOLD_RULE`).
+pub(crate) const SINGLE_CRASH_ONE_IN: u64 = 500;
+
 /// The tiny block limits the plan suggests for tests.
 pub(crate) fn tiny_server_config() -> BlockServerConfig {
     BlockServerConfig {
@@ -133,6 +138,21 @@ pub(crate) fn sim_lookup_config() -> LookupConfig {
         retry_interval: Duration::from_millis(100),
         sync_journal: false,
         ..LookupConfig::default()
+    }
+}
+
+/// [`sim_lookup_config`] for the single shape, as [`LocalConfig::single`] makes it:
+/// one copy of each block, one member for each partition, and a heartbeat timeout out
+/// of reach, so that no server is ever taken as lost.
+///
+/// [`LocalConfig::single`]: crate::magoi::LocalConfig::single
+pub(crate) fn single_lookup_config() -> LookupConfig {
+    let single = crate::magoi::LocalConfig::single().lookup;
+    LookupConfig {
+        replication: single.replication,
+        partition_replication: single.partition_replication,
+        heartbeat_timeout: single.heartbeat_timeout,
+        ..sim_lookup_config()
     }
 }
 
@@ -210,6 +230,25 @@ impl SimCluster {
         server_config: BlockServerConfig,
         lookup_config: LookupConfig,
     ) -> Self {
+        Self::in_dir(
+            TempDir::new(name),
+            sim,
+            servers,
+            server_config,
+            lookup_config,
+        )
+    }
+
+    /// [`new`](Self::new) in `dir`, starting each service from what its directory
+    /// already holds: `lookup`, `server-i` for the block server at `1 + i`, and, once
+    /// added, `partition-i` for the partition server at `500 + i`.
+    pub(crate) fn in_dir(
+        dir: TempDir,
+        sim: SimConfig,
+        servers: usize,
+        server_config: BlockServerConfig,
+        lookup_config: LookupConfig,
+    ) -> Self {
         let cluster = Self {
             network: SimNetwork::new(sim),
             servers: (1..=servers as u64).map(NodeId).collect(),
@@ -221,7 +260,7 @@ impl SimCluster {
             next_node: 1000,
             connector_addresses: Arc::new(AtomicU64::new(FIRST_CONNECTOR_ADDRESS)),
             released: Arc::new(Mutex::new(Vec::new())),
-            dir: TempDir::new(name),
+            dir,
         };
         cluster.start_lookup();
         for i in 0..servers {
@@ -229,6 +268,43 @@ impl SimCluster {
         }
         cluster.network.run_for(Duration::from_secs(1));
         cluster
+    }
+
+    /// A cluster of `shape`: its block servers, with `lookup_config`'s two
+    /// replication counts set to the shape's, then its partition servers.
+    pub(crate) fn with_shape(
+        name: &str,
+        sim: SimConfig,
+        shape: Shape,
+        server_config: BlockServerConfig,
+        lookup_config: LookupConfig,
+    ) -> Self {
+        let lookup_config = LookupConfig {
+            replication: shape.replication,
+            partition_replication: shape.partition_replication,
+            ..lookup_config
+        };
+        let mut cluster = Self::new(name, sim, shape.block_servers, server_config, lookup_config);
+        if shape.partition_servers > 0 {
+            cluster.add_partition_servers(shape.partition_servers);
+        }
+        cluster
+    }
+
+    /// The directory the services' directories are in.
+    pub(crate) fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Stops every service, keeping their files, and keeps the directory.
+    pub(crate) fn stop_all(&self) {
+        self.stop_lookup();
+        for i in 0..self.servers.len() {
+            self.stop_server(i);
+        }
+        for i in 0..self.partition_servers.len() {
+            self.stop_partition_server(i);
+        }
     }
 
     pub(crate) fn server_dir(&self, i: usize) -> PathBuf {
@@ -429,13 +505,36 @@ pub(crate) fn client_settings() -> Settings {
 /// Three block servers and three partition servers, each partition held by all of
 /// them, for the client API. `setup` runs before the partition servers start.
 pub(crate) fn client_cluster_with(name: &str, setup: impl FnOnce(&mut SimCluster)) -> SimCluster {
-    let lookup = LookupConfig {
-        partition_replication: 3,
-        ..sim_lookup_config()
+    client_cluster_shaped(name, Shape::whole(3, 3), setup)
+}
+
+/// A cluster of `shape` for the client API, with [`single_lookup_config`]'s heartbeat
+/// timeout for a shape with one server of each kind. `setup` runs before the partition
+/// servers start.
+pub(crate) fn client_cluster_shaped(
+    name: &str,
+    shape: Shape,
+    setup: impl FnOnce(&mut SimCluster),
+) -> SimCluster {
+    let lookup = if shape == Shape::single() {
+        single_lookup_config()
+    } else {
+        sim_lookup_config()
     };
-    let mut c = SimCluster::new(name, SimConfig::default(), 3, tiny_server_config(), lookup);
+    let lookup = LookupConfig {
+        replication: shape.replication,
+        partition_replication: shape.partition_replication,
+        ..lookup
+    };
+    let mut c = SimCluster::new(
+        name,
+        SimConfig::default(),
+        shape.block_servers,
+        tiny_server_config(),
+        lookup,
+    );
     setup(&mut c);
-    c.add_partition_servers(3);
+    c.add_partition_servers(shape.partition_servers);
     c
 }
 

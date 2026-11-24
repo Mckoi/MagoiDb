@@ -4,12 +4,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use db::block_server::BlockServerConfig;
+use db::lookup::LookupConfig;
+use db::magoi::LocalConfig;
 
 use crate::Result;
 use crate::build::build_scenario;
 use crate::catch_up::catch_up_scenario;
 use crate::probe::sync_probe;
-use crate::scenarios::{commits, flushes, read_data, reads, seals, write_data, writes};
+use crate::scenarios::{commits, flushes, read_data, reads, seals, settle, write_data, writes};
 use crate::tables::tables_scenario;
 use crate::writers::writers_scenario;
 
@@ -26,6 +28,7 @@ enum Command {
     CatchUpReads,
     IndexBuild,
     WriteData(PathBuf),
+    Settle(PathBuf),
     ReadData(PathBuf),
     SyncProbe(PathBuf),
 }
@@ -46,6 +49,11 @@ pub(crate) struct Options {
     pub(crate) rows: Option<Vec<u64>>,
     pub(crate) ops: Option<usize>,
     pub(crate) rate: Option<u64>,
+    /// Block servers, copies of each block, partition servers and members of each
+    /// partition (`--servers`): a whole shape.
+    pub(crate) servers: usize,
+    /// The lookup service's open pool (`--open-pool`), if not its default.
+    pub(crate) open_pool: Option<usize>,
 }
 
 impl Options {
@@ -65,6 +73,8 @@ impl Options {
             rows: None,
             ops: None,
             rate: None,
+            servers: 3,
+            open_pool: None,
         };
         let mut command: Option<Command> = None;
         while let Some(arg) = args.next() {
@@ -102,6 +112,8 @@ impl Options {
                 }
                 "--ops" => options.ops = Some(number(&value("--ops")?)?),
                 "--rate" => options.rate = Some(number(&value("--rate")?)?),
+                "--servers" => options.servers = number(&value("--servers")?)?,
+                "--open-pool" => options.open_pool = Some(number(&value("--open-pool")?)?),
                 "--dir" => options.dir = PathBuf::from(value("--dir")?),
                 "--scrub-rate" => options.scrub_rate = number(&value("--scrub-rate")?)?,
                 "--read-workers" => options.read_workers = number(&value("--read-workers")?)?,
@@ -119,6 +131,7 @@ impl Options {
                 "tables-writers" => command = Some(Command::TablesWriters),
                 "catch-up-reads" => command = Some(Command::CatchUpReads),
                 "index-build" => command = Some(Command::IndexBuild),
+                "settle" => command = Some(Command::Settle(PathBuf::from(value("settle")?))),
                 "write-data" => {
                     command = Some(Command::WriteData(PathBuf::from(value("write-data")?)))
                 }
@@ -149,7 +162,49 @@ impl Options {
         if options.scrub_rate == 0 {
             return Err("--scrub-rate must be at least 1".to_string());
         }
+        if options.servers == 0 {
+            return Err("--servers must be at least 1".to_string());
+        }
+        if options.open_pool == Some(0) {
+            return Err("--open-pool must be at least 1".to_string());
+        }
         Ok(options)
+    }
+
+    /// The config of a system made with `Magoi::local` in the shape `--servers` names:
+    /// `LocalConfig::single()` for one server of each kind, and otherwise the default
+    /// with that many servers, copies and members; with `--open-pool`'s pool.
+    pub(crate) fn local_config(&self) -> LocalConfig {
+        let mut config = self.shaped_config();
+        if let Some(n) = self.open_pool {
+            config.lookup.open_pool_size = n;
+        }
+        config
+    }
+
+    fn shaped_config(&self) -> LocalConfig {
+        if self.servers == 1 {
+            return LocalConfig::single();
+        }
+        let defaults = LocalConfig::default();
+        LocalConfig {
+            block_servers: self.servers,
+            partition_servers: self.servers,
+            lookup: LookupConfig {
+                replication: self.servers,
+                partition_replication: self.servers,
+                ..defaults.lookup.clone()
+            },
+            ..defaults
+        }
+    }
+
+    /// The lookup service's settings for the tool's own cluster, in the same shape.
+    pub(crate) fn lookup_config(&self) -> LookupConfig {
+        LookupConfig {
+            sync_journal: self.sync,
+            ..self.local_config().lookup
+        }
     }
 
     pub(crate) fn seconds(&self, default: f64) -> Duration {
@@ -176,6 +231,7 @@ impl Options {
             Command::CatchUpReads => catch_up_scenario(self),
             Command::IndexBuild => build_scenario(self),
             Command::WriteData(dir) => write_data(self, dir),
+            Command::Settle(dir) => settle(self, dir),
             Command::ReadData(dir) => read_data(self, dir),
             Command::SyncProbe(dir) => sync_probe(self, dir),
         }
@@ -189,12 +245,15 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T> {
 fn print_machine(options: &Options) {
     let cpus = std::thread::available_parallelism().map_or(0, |n| n.get());
     let dir = match &options.command {
-        Command::WriteData(dir) | Command::ReadData(dir) | Command::SyncProbe(dir) => dir.clone(),
+        Command::WriteData(dir)
+        | Command::ReadData(dir)
+        | Command::SyncProbe(dir)
+        | Command::Settle(dir) => dir.clone(),
         _ => options.dir.clone(),
     };
     println!(
         "{} {}, {cpus} hardware threads, {} build, syncing {}, sync thread {}, {} read workers, \
-         data under {}",
+         open pool {}, data under {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         if cfg!(debug_assertions) {
@@ -205,9 +264,19 @@ fn print_machine(options: &Options) {
         if options.sync { "on" } else { "OFF" },
         if options.sync_thread { "ON" } else { "off" },
         options.read_workers,
+        options.local_config().lookup.open_pool_size,
         dir.display()
     );
     if !matches!(options.command, Command::SyncProbe(_)) {
-        println!("a lookup service and 3 block servers (3 copies of each block), all on that disk");
+        let n = options.servers;
+        let (servers, copies) = if n == 1 {
+            ("server", "copy")
+        } else {
+            ("servers", "copies")
+        };
+        println!(
+            "a lookup service and {n} block {servers} ({n} {copies} of each block), and for \
+             commits {n} partition {servers}, all on that disk (--servers {n})"
+        );
     }
 }

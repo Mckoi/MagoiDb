@@ -1,5 +1,6 @@
-//! The cluster the scenarios run against: a lookup service, three block servers
-//! and, for commits, partition servers, each on a thread of its own.
+//! The cluster the scenarios run against: a lookup service, `--servers` block servers
+//! (three by default) and, for commits, as many partition servers, each on a thread of
+//! its own.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use db::block_server::{BlockServer, BlockServerConfig};
 use db::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig, ClusterBlockStore};
-use db::lookup::{LookupConfig, LookupService};
+use db::lookup::LookupService;
 use db::partition::{
     LocalHost, PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig,
 };
@@ -21,8 +22,8 @@ use db::wire::{AllocId, BlockState, Message, NodeId, decode_frame, encode_frame}
 use crate::Result;
 use crate::options::Options;
 
-/// The lookup service's address is `NodeId::LOOKUP`; block servers are 1 to 3.
-const BLOCK_SERVERS: u64 = 3;
+/// The lookup service's address is `NodeId::LOOKUP`; block servers are 1 to
+/// `--servers`.
 const FIRST_PARTITION_SERVER: u64 = 500;
 const FIRST_CLIENT: u64 = 10_000;
 const TICK: Duration = Duration::from_millis(10);
@@ -44,8 +45,8 @@ struct Running {
     thread: Box<dyn Joinable>,
 }
 
-/// A lookup service, three block servers and, if asked for, partition servers, each
-/// on its own thread, in `dir`.
+/// A lookup service, `--servers` block servers and, if asked for, partition servers,
+/// each on its own thread, in `dir`.
 pub(crate) struct Cluster {
     network: LocalNetwork,
     dir: PathBuf,
@@ -87,14 +88,8 @@ impl Cluster {
             sync_thread: options.sync_thread,
         };
         let io = |what: &str, e: io::Error| format!("opening {what}: {e}");
-        let lookup = LookupService::open(
-            cluster.dir.join("lookup"),
-            LookupConfig {
-                sync_journal: sync,
-                ..LookupConfig::default()
-            },
-        )
-        .map_err(|e| io("the lookup service", e))?;
+        let lookup = LookupService::open(cluster.dir.join("lookup"), options.lookup_config())
+            .map_err(|e| io("the lookup service", e))?;
         // Every block server reads its open files and its sealed files' metadata when
         // it opens, so they open together, and only then start, so that the lookup
         // service does not hear from some long before the others.
@@ -102,7 +97,7 @@ impl Cluster {
         let host = LocalHost::new(cluster.network.clone());
         type Opened = std::result::Result<BlockServer<LocalHost>, io::Error>;
         let servers: Vec<(String, Opened)> = std::thread::scope(|scope| {
-            let opening: Vec<_> = (1..=BLOCK_SERVERS)
+            let opening: Vec<_> = (1..=options.servers as u64)
                 .map(|i| {
                     let name = format!("block-{i}");
                     let dir = cluster.dir.join(&name);
@@ -225,6 +220,35 @@ impl Cluster {
 
     pub(crate) fn reset_counters(&self) {
         self.take_counters();
+    }
+
+    /// The state of every block the lookup service knows, by id: ids are issued from 1
+    /// in turn, so the first one it does not know ends them.
+    pub(crate) fn all_block_states(&self) -> Result<Vec<(u64, BlockState)>> {
+        let probe = self.endpoint();
+        let mut states = Vec::new();
+        for block_id in 1.. {
+            match ask(
+                &probe,
+                NodeId::LOOKUP,
+                block_id,
+                &Message::Locate { block_id },
+            ) {
+                Some(Message::Located { state, .. }) => states.push((block_id, state)),
+                Some(Message::NotFound) => return Ok(states),
+                other => return Err(format!("locating block {block_id}: {other:?}")),
+            }
+        }
+        unreachable!("block ids end")
+    }
+
+    /// Asks the lookup service to seal `block_id`, if it is in its open pool.
+    pub(crate) fn request_seal(&self, block_id: u64) {
+        let probe = self.endpoint();
+        probe.send(
+            NodeId::LOOKUP,
+            encode_frame(1, probe.id(), &Message::RequestSeal { block_id }),
+        );
     }
 
     /// The lookup service's state of each block.

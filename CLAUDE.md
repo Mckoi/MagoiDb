@@ -12,15 +12,17 @@ An experimental project for exploring data structures suited to database storage
 
 Nothing is deployed, so compatibility between versions is not kept (the user, 19 November 2026): a file format, wire message or encoding is changed in place, with no reader for the old one and no migration.
 
+A system runs in one process in a *shape*: block servers, partition servers, copies of each block and members of each partition (`db::magoi::Shape`). `LocalConfig::default()` is three of each, `LocalConfig::single()` one of each; a directory records its shape in `magoi.shape`, and only a reshape of the stopped system into a new directory (`admin reshape`, `docs/operations.md`) changes it.
+
 ## Three kinds of work
 
-- **Working on the database itself** (its services, data structures, tests and plans): this file, then the plan in `docs/` for the area.
+- **Working on the database itself** (its services, data structures, tests and plans): this file, then the plan in `docs/` for the area. Running a system (its shape, backups, promoting and demoting): `docs/operations.md`, the operator's document, which is not part of the client guide.
 - **Writing a data model**: a partition type with its own API and merge function, built on the model library `db::model` (`src/model.rs`, `src/model/`), with `db::model::named` as the worked example. Read `docs/client/merge-functions.md` (writing a model with the library), then `.claude/rules/model.md` and the rustdoc in `src/model/`. A model owns its key layout and its rules; nothing below it checks a key or runs a transaction again. `docs/data-model-plan.md` is the design, and its Implementation notes say where the code departs from it.
 - **Writing application code that uses the database as a client**, through a data model's handle (`db::model::named`, or `db::model::tables` for tables of rows) and `db::magoi`: read `docs/client/introduction.md` first, then `transactions.md` and `merge-functions.md` beside it, `collections.md` for the collection classes of `db::collections` (lists, sets and maps, each in one record), which are built on `db::magoi`, `tables.md` for the table model, and `sql.md` for the SQL layer, `db::sql`, which runs schema statements and queries on one table, with typed expressions, read through an index where the `WHERE` answers one, on a `tables` transaction. The guide stands on its own. Of the Architecture section below and the files it points to, client work needs none; "Client API" (`.claude/rules/magoi.md`), "Collections" (`.claude/rules/collections.md`), "Data models" (`.claude/rules/model.md`), "The table model" (`.claude/rules/tables.md`) and "The SQL layer" (`.claude/rules/sql.md`) say where each call lives in the source, and the rustdoc in `src/model/named.rs`, `src/model/tables.rs`, `src/model/tables/`, `src/magoi.rs`, `src/magoi/`, `src/collections.rs`, `src/collections/`, `src/sql.rs` and `src/sql/` is the reference for each call. Where the guide and the code disagree, the code is right, and the guide is fixed (see `.claude/rules/client-guide.md`).
 
 ## Tech stack
 
-- A Cargo workspace whose root package is `db`: a library and a binary, `load` (the load tool). Its other member is `sqlparse` (`sqlparse/`), the SQL parser, which `db::sql` uses.
+- A Cargo workspace whose root package is `db`: a library and two binaries, `load` (the load tool, the `default-run`) and `admin` (the operator's tool: a directory's shape, and a reshape). Its other member is `sqlparse` (`sqlparse/`), the SQL parser, which `db::sql` uses.
 - Dependencies are local: workspace members, each with no dependencies of its own. Nothing comes from crates.io.
 - The data structures belong in the library and are exercised mainly through tests (`cargo test`); `cargo run --release` runs the load tool
 
@@ -39,6 +41,7 @@ The root `Cargo.toml` lists both members as `default-members`, so `cargo test` a
 
 ```bash
 cargo run --release -- all          # the load tool: every scenario on a real cluster (--help lists them)
+cargo run --release --bin admin -- shape DIR   # a system's shape; also: reshape SOURCE TARGET --servers N
 cargo test                          # all tests (unit tests and doc tests)
 cargo test -p db sqltest            # the SQL test files (SQLTEST=<text> narrows, SQLTEST_BLESS=1 blesses)
 cargo clippy --all-targets -- -D warnings
@@ -53,7 +56,7 @@ Each area has a description in a file of its own under `.claude/rules/`, which C
 - `.claude/rules/btree.md`: Record B*-tree (`src/btree.rs`, `docs/btree-plan.md`)
 - `.claude/rules/block-services.md`: Block services (`wire`, `transport`, `service`, `host`, `block_server`, `lookup`, `block_store/cluster.rs`, `test_support`, `cluster_tests`; `docs/block-services-plan.md`)
 - `.claude/rules/partition.md`: Partition service (`src/partition.rs`, `docs/partition-service-plan.md`)
-- `.claude/rules/magoi.md`: Client API, the tree transaction (`src/magoi.rs`, `docs/client-api-plan.md`)
+- `.claude/rules/magoi.md`: Client API, the tree transaction, shapes and the reshape (`src/magoi.rs`, `src/bin/admin.rs`, `docs/client-api-plan.md`, `docs/operations.md`)
 - `.claude/rules/model.md`: Data models (`src/model.rs`, `docs/data-model-plan.md`)
 - `.claude/rules/tables.md`: The table model (`src/model/tables.rs`, `docs/table-model-plan.md`)
 - `.claude/rules/sql.md`: The SQL layer (`src/sql.rs`, `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`, `docs/index-picking-plan.md`)
@@ -67,6 +70,4 @@ Five rules from those files hold everywhere: the block store has no update opera
 
 ### Plans not built yet
 
-`docs/sync-thread-plan.md`: a thread for each service's sync point, so that the service goes on handling frames while its files are synced (the throughput plan's section 5 said to revisit it, and its step 5 numbers show reads beside writers waiting for the `fsync`). Every assumption is answered; nothing is built, and build step 1 is a probe.
-
-The other plans in `docs/` (the `*-plan.md` files) are built, all their steps and tidy-ups included, except the block cache of `docs/service-throughput-plan.md` (its step 5 left it out). Each lists in its own sections what it leaves for later, and its Implementation notes give each step's report, the choices it left open, the user's decisions and the deliberate breaks.
+None. The plans in `docs/` (the `*-plan.md` files) are built, all their steps and tidy-ups included, except the block cache of `docs/service-throughput-plan.md` (its step 5 left it out). The last built, `docs/single-server-plan.md` (the shapes and `LocalConfig::single()`, the shape file, a growing pause while a partition has no primary, a flush that waits for one sync through `BlockStore::write_linked`, and the reshape with `admin` and `docs/operations.md`), kept the preset's three settings at their defaults at its step 2 gate and `write_linked` at its step 4 gate, both by the user's decision. The one before it, `docs/sync-thread-plan.md` (a sync thread for each service, so that it goes on handling frames while its files are synced), missed its step 4 gate, so `RunSettings::sync_thread` is off by default; its step 5 (the lookup service and the partition server syncing through jobs too) was kept, by the user's decision. Each lists in its own sections what it leaves for later, and its Implementation notes give each step's report, the choices it left open, the user's decisions and the deliberate breaks.

@@ -5,21 +5,17 @@ client API and append plans, and what followed them) is built and committed, and
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
 (`docs/sql-expressions-plan.md`), the SQL test suite (`docs/sql-test-suite-plan.md`) and index
-picking (`docs/index-picking-plan.md`), the planner's second section, every step. Nothing here is
+picking (`docs/index-picking-plan.md`), the planner's second section, every step; the single-server
+plan (`docs/single-server-plan.md`) is built too, every step. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-- **The sync-thread plan** (`docs/sync-thread-plan.md`): a thread for each service's sync point, so
-  that a service goes on handling frames while its files are synced. Every assumption is answered
-  (all twelve accepted as written); it has not been read against the code by a second reader, and
-  nothing is built. Its build step 1 is a probe on both machines, which decides how a file is
-  synced while appends go on, and is a gate: if appends wait for the sync whichever handle is
-  used, it stops there. It is aimed at what the read pool left: reads beside writers wait for the
-  sync point's `fsync` (the throughput plan's notes, "Step 5: the numbers with direct answers",
-  have the case to beat). Its tidy-up (step 6) updates this file: the item, and "Reads beside
-  writes" under section 4.
+Nothing at present. The last plan, the single-server system (`docs/single-server-plan.md`), was
+built on 24 November 2026: at its step 2 gate the user kept the preset's three settings at their
+defaults, and at its step 4 gate kept `write_linked`. Its section 14 lists what it leaves for
+later (section 5 below).
 
 ## 2. To do now
 
@@ -70,6 +66,22 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
   ms, and `WriteTo` appends up to 94 ms.
 - Commits are limited by the block servers (92 to 94% busy with 4 partitions), not by the
   primaries, so spreading primaries did not raise the rate.
+- In the single shape, reads alone of a 2 GiB set of 64 KiB allocations that miss the page cache
+  run at 1,455 to 1,525 a second, against 2,530 to 2,643 in the default shape, in every run on the
+  second machine; cached, and with 4 KiB allocations, the single shape is as fast or faster. Not
+  explained (`docs/single-server-plan.md`, step 2).
+- In the default shape a block server syncs 1.02 to 1.68 times for one client's commit, not once:
+  a commit's frames reach a server together, but its runner can wake for the first before the
+  rest are queued and take them in two batches, each with its own sync
+  (`docs/single-server-plan.md`, step 4).
+- With `write_linked`, the second machine's syncs ran slower than before it, by about 0.1 to 0.3
+  ms at p50, the partition server's too, which the change does not touch, and so did handlers it
+  does not touch (`Read`, `Verdict`): part of each saved sync came back. The machine doing less
+  for each commit is the guess; not measured (`docs/single-server-plan.md`, step 4).
+- In the single shape one disk worker builds every sealed file. Writing with syncing off at about
+  190 MiB a second, the seals fell behind and about 1,020 open files piled up past the limit of
+  1,024, and writes failed; a set written so is mostly unsealed until `load settle` (734 s for 40
+  GiB). `docs/operations.md` section 9 tells an operator to raise `ulimit -n` for such loads.
 
 ### Durability and robustness
 
@@ -95,16 +107,17 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
 
 - Over 8 times its seeds the cluster model test fails on one (seed 42) with read workers, from the
   simulator dropping frames on the link to a worker; its own 8 seeds pass.
-- The library's tests take about 32 to 39 s on the development PC (803 tests, 24 November 2026).
+- The library's tests take about 41 to 45 s on the development PC (882 tests, 24 November 2026).
   They took 16 s before the read workers, whose hosted worker threads in the simulator cost real
-  time at each hand-off, and 25 to 28 s just after; the table model and the SQL layer added the
-  rest.
+  time at each hand-off, and 25 to 28 s just after; the table model, the SQL layer and the
+  single-server plan (the single shape's model tests and the reshape's) added the rest.
 - `partition_tests::local::on_local_threads` failed once in 21 suite runs (a client thread's
   `tree.flush().unwrap()` panicked; the error text was not captured) and was not reproduced in
   about 90 further runs. A timeout under load is the likely cause (500 ms request timeouts on real
   threads); not confirmed.
-- No test of a server silent through a window of several allocations (throughput step 4), nor of
-  one put-back path of the B-tree's partial flush (unwritten pieces before a written piece of one
+- No test of a server silent through a window of several allocations (throughput step 4); one
+  losing power part way through a linked window and starting again is tested
+  (`a_server_losing_power_part_way_through_a_window_loses_no_link`). Nor of one put-back path of the B-tree's partial flush (unwritten pieces before a written piece of one
   leaf: `TestStore`'s `write_many` never answers `Ok` after an `Err`).
 - Tests that prove less than their names: the sync-at-open tests check the synced length, not that
   `fsync` ran (tests run with syncing off); no test makes a real service's sync fail;
@@ -191,7 +204,12 @@ user said it is closer to the hardware the system will run on.
 - **Data sets kept there:** `~/db_work/cold` (the 122 GiB cold-read set, 40 GiB of 4 KiB
   allocations with three copies, larger than memory; version 2 sealed files), `~/db_work/warm`
   (2 GiB of 64 KiB allocations) and `~/db_work/warm4k` (256 MiB of 4 KiB allocations). Each
-  `read-data` run adds what its writers wrote to the set, a few tens of MiB.
+  `read-data` run adds what its writers wrote to the set, a few tens of MiB. The single-server
+  plan's step 2 added `~/db_work/single1` (`warm`, `warm4k` and `cold`, the last 40 GiB of 4 KiB
+  allocations, 41 GiB on disk, in the single shape) and `~/db_work/single3` (`warm` and `warm4k`
+  in the default shape), all settled (every block sealed); 51 GiB and 14 GiB on disk. A set
+  written in the single shape must be written with `ulimit -n 65536` and settled
+  (`load settle DIR`) before it is read.
 - **Binaries and scripts kept there:** `~/db_work/db-before`, the load tool built from `173ced2`
   (before the read pool), and `~/db_work/step5-ab.sh`, which runs it and the new one interleaved;
   `~/db_work/tables-step4.sh` and `~/db_work/tables-writers.sh`, and in `~/db_work/results/`
@@ -210,7 +228,19 @@ user said it is closer to the hardware the system will run on.
   `--sync-thread` for on). `~/db_work/sync-ab.sh` runs the default path against the binary from
   before that plan, built from HEAD (48d8abe) in `~/db_work/db-head`, interleaved in three rounds,
   and `sync-ab2.sh` eight more pairs of its `--read-workers 0` case; their results are
-  `results/sync-ab*.txt` (24 November 2026).
+  `results/sync-ab*.txt` (24 November 2026). The single-server plan's (24 November 2026):
+  `~/db_work/db-single` (after its step 1, with `--servers`; `db-single-target2` is a leftover
+  cargo target directory from its rebuild at 14:29, whose `load` is the one in `db-single`), `db-pre4` (before its step 4) and `db-step4` (with `write_linked`);
+  `single-step2.sh` and `single-step2b.sh` (step 2: both shapes and the three settings), whose
+  results are `results/single/`, summarized by `gate2.py` (`RESULTS=<dir> python3 gate2.py
+  commits|all|rows <glob>`) and `summarize-single.py`; `single-step4.sh` (step 4: pre4 against
+  step4 in both shapes), results in `results/step4/`; and `series41.sh` with `series41.py`, six
+  alternating pairs of one client's commit in each shape, results in `results/step4-series/`;
+  and `thread4.sh` and `thread4-3.sh`, `commits` with the sync thread off and on after step 4,
+  in the single shape and the default, results in `results/step4-thread/` and
+  `results/step4-thread3/`.
+- **`tables` and `tables-writers` print no runner counters**, so their syncs a commit are not
+  counted; `commits` and `all` print them.
 - **Its disk varies a lot**: probe before and after each run with
   `dd if=/dev/zero of=~/db_work/tmp/dd.probe bs=4k count=500 oflag=dsync`, repeat runs, and check a
   suspected regression on the PC too.
@@ -219,6 +249,8 @@ user said it is closer to the hardware the system will run on.
   not read the files meanwhile. `cat` the files to warm them for the comparison.
 - **Long runs**: start them with `nohup` and a script that touches a `.done` file at the end, and
   wait for that file. A `pgrep -f` check matches itself and never finishes.
-- The Linux open-file limit there is 1024; the `max_open_files` bound keeps the tool under it.
+- The Linux open-file limit there is 1024; the `max_open_files` bound keeps sealed files under
+  it, but not open blocks waiting to be sealed, so writing in the single shape with syncing off
+  needs `ulimit -n 65536` (the single-server plan's scripts set it).
 - Its disk's random 32 KiB reads: about 2,339 a second one at a time, about 17,000 with 12 or more
   under way.

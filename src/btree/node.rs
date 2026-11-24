@@ -283,26 +283,40 @@ pub(crate) fn adjacent_holes(a: &Entry, b: &Entry) -> bool {
 
 /// Encodes a branch block. Every child must be stored, clean or a hole.
 pub(crate) fn encode_branch(level: u8, entries: &[Entry]) -> Vec<u8> {
+    let (out, unstored) = encode_branch_linking(level, entries);
+    assert!(
+        unstored.is_empty(),
+        "a branch is only encoded once its children are stored"
+    );
+    out
+}
+
+/// Encodes a branch whose children may not be stored yet: each such child's reference
+/// is left zero, and its offset in the block is returned beside the block, in entry
+/// order, for the store to write the child's key into.
+pub(crate) fn encode_branch_linking(level: u8, entries: &[Entry]) -> (Vec<u8>, Vec<usize>) {
     let count = u16::try_from(entries.len()).expect("a branch block holds at most 65535 entries");
     let mut out = Vec::with_capacity(HEADER_BYTES + ENTRY_BYTES * entries.len());
+    let mut unstored = Vec::new();
     out.push(level);
     out.push(0);
     out.extend_from_slice(&count.to_le_bytes());
     for entry in entries {
         let (child_ref, size) = match &entry.child {
             Child::Hole => (0, entry.size | HOLE_FLAG),
-            child => {
-                let block = child
-                    .block_key()
-                    .expect("a branch is only encoded once its children are stored");
-                (block.as_u128(), entry.size)
-            }
+            child => match child.block_key() {
+                Some(block) => (block.as_u128(), entry.size),
+                None => {
+                    unstored.push(out.len());
+                    (0, entry.size)
+                }
+            },
         };
         out.extend_from_slice(&child_ref.to_le_bytes());
         out.extend_from_slice(&size.to_le_bytes());
         out.extend_from_slice(&entry.key.to_le_bytes());
     }
-    out
+    (out, unstored)
 }
 
 /// Decodes the branch block stored as `block`.

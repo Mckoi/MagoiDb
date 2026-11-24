@@ -66,6 +66,18 @@ struct Election {
     replies: BTreeMap<NodeId, (u64, u64)>,
 }
 
+/// A partition as the journal holds it, for tools that read a stopped system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartitionSummary {
+    pub(crate) partition_id: u64,
+    pub(crate) meta: PartitionMeta,
+    pub(crate) members: Vec<NodeId>,
+    /// The latest epoch started.
+    pub(crate) epoch: u64,
+    /// The primary appointed in it, if one was.
+    pub(crate) primary: Option<NodeId>,
+}
+
 /// A member's answer to `Promise`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Promised {
@@ -150,8 +162,35 @@ impl Partitions {
                     p.last_primary = Some(*primary);
                 }
             }
+            Record::PartitionMembers {
+                partition_id,
+                members,
+            } => {
+                if let Some(p) = self.table.get_mut(partition_id) {
+                    p.members = members.clone();
+                    // A primary that is no longer a member is no primary.
+                    if p.primary.is_some_and(|m| !members.contains(&m)) {
+                        p.primary = None;
+                    }
+                    p.unacknowledged.retain(|m| members.contains(m));
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Every partition, in order, for tools that read a stopped system.
+    pub(super) fn summaries(&self) -> Vec<PartitionSummary> {
+        self.table
+            .iter()
+            .map(|(&partition_id, p)| PartitionSummary {
+                partition_id,
+                meta: p.meta.clone(),
+                members: p.members.clone(),
+                epoch: p.epoch,
+                primary: p.primary,
+            })
+            .collect()
     }
 
     /// Whether `server` is a known partition server.

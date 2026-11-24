@@ -25,8 +25,9 @@ mod journal;
 mod partitions;
 mod seal;
 
-use journal::{Journal, Record};
-pub(crate) use partitions::majority;
+use journal::Journal;
+pub(crate) use journal::{Record, framed, read as read_journal};
+pub(crate) use partitions::{PartitionSummary, majority};
 use partitions::{Partitions, Promised};
 use seal::Seal;
 
@@ -88,7 +89,7 @@ impl LookupConfig {
 const CLIENT_ID_BATCH: u32 = 64;
 
 /// The name of the journal file in the service's directory.
-const JOURNAL_FILE: &str = "lookup.journal";
+pub(crate) const JOURNAL_FILE: &str = "lookup.journal";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlockInfo {
@@ -99,6 +100,15 @@ struct BlockInfo {
     /// While a block that was sealed is being sealed again, because no live server
     /// held its sealed version: that version's length and checksum.
     previous: Option<(u64, u32)>,
+}
+
+/// A block as the journal holds it, for tools that read a stopped system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockSummary {
+    pub(crate) block_id: u64,
+    pub(crate) servers: Vec<NodeId>,
+    pub(crate) state: BlockState,
+    pub(crate) holders: Vec<NodeId>,
 }
 
 /// The block lookup service.
@@ -161,6 +171,24 @@ impl LookupService {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir)?;
         let (journal, records) = Journal::open(&dir.join(JOURNAL_FILE), config.sync_journal)?;
+        Ok(Self::replayed(config, journal, records))
+    }
+
+    /// The service whose journal is in `dir`, replayed without changing the file, for
+    /// tools that read a stopped system: a journal it could not append to. A damaged
+    /// tail is left out of the replay and left in the file.
+    pub(crate) fn read_only(dir: &Path) -> io::Result<Self> {
+        let path = dir.join(JOURNAL_FILE);
+        let (journal, records) = Journal::read_only(&path)?;
+        let config = LookupConfig {
+            sync_journal: false,
+            ..LookupConfig::default()
+        };
+        Ok(Self::replayed(config, journal, records))
+    }
+
+    /// The service with `records` replayed into it, on `journal`.
+    fn replayed(config: LookupConfig, journal: Journal, records: Vec<Record>) -> Self {
         let mut service = Self {
             config,
             journal,
@@ -202,14 +230,34 @@ impl LookupService {
                 }
             }
         }
-        Ok(service)
+        service
+    }
+
+    /// Every block the journal holds, in order: its set, its state and the servers
+    /// known to hold its sealed version.
+    pub(crate) fn block_summaries(&self) -> Vec<BlockSummary> {
+        self.blocks
+            .iter()
+            .map(|(&block_id, b)| BlockSummary {
+                block_id,
+                servers: b.servers.clone(),
+                state: b.state,
+                holders: b.holders.iter().copied().collect(),
+            })
+            .collect()
+    }
+
+    /// Every partition the journal holds, in order.
+    pub(crate) fn partition_summaries(&self) -> Vec<PartitionSummary> {
+        self.partitions.summaries()
     }
 
     fn replay(&mut self, record: Record) {
         match record {
             Record::PartitionCreated { .. }
             | Record::EpochStarted { .. }
-            | Record::PrimaryAppointed { .. } => self.partitions.replay(&record),
+            | Record::PrimaryAppointed { .. }
+            | Record::PartitionMembers { .. } => self.partitions.replay(&record),
             Record::ClientIdsReserved { upto } => {
                 self.client_ids_reserved = self.client_ids_reserved.max(upto);
                 self.next_client_id = self.client_ids_reserved;
@@ -268,6 +316,12 @@ impl LookupService {
                     }
                     block.holders.remove(&old);
                     block.holders.insert(new);
+                }
+            }
+            Record::BlockServers { block_id, servers } => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
+                    block.holders.retain(|h| servers.contains(h));
+                    block.servers = servers;
                 }
             }
         }

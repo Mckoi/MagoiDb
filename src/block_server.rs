@@ -264,6 +264,96 @@ const CORRUPT_EXTENSION: &str = "corrupt";
 /// The file that keeps the cut-off from the directory's first registration.
 const CUT_OFF_FILE: &str = "existing_below";
 
+/// Reading and writing a block server's files from outside a server, with the server
+/// stopped: for a reshape, which copies a system's blocks into another directory.
+pub(crate) mod files {
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::path::{Path, PathBuf};
+
+    pub(crate) use super::open::{
+        FileEntry, OpenFile, read_file as read_open, write_file as write_open,
+    };
+
+    use super::{
+        BUILD_EXTENSION, CORRUPT_EXTENSION, CUT_OFF_FILE, FETCH_EXTENSION, OPEN_EXTENSION,
+        SEALED_EXTENSION, block_id_of, block_path,
+    };
+
+    /// The files of one block in a server's directory.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct BlockFiles {
+        pub(crate) open: Option<PathBuf>,
+        pub(crate) sealed: Option<PathBuf>,
+    }
+
+    /// What a block server's directory holds.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(crate) struct ServerFiles {
+        pub(crate) blocks: BTreeMap<u64, BlockFiles>,
+        /// Sealed files set aside as damaged.
+        pub(crate) corrupt: Vec<PathBuf>,
+        /// Sealed files part way through being written, which a server deletes when it
+        /// starts.
+        pub(crate) temporary: Vec<PathBuf>,
+        /// The cut-off from the directory's first registration, if it has one.
+        pub(crate) existing_below: Option<u64>,
+    }
+
+    /// Lists the block files in `dir`, a block server's directory, without changing
+    /// anything. A missing directory holds nothing.
+    pub(crate) fn list(dir: &Path) -> io::Result<ServerFiles> {
+        let mut files = ServerFiles {
+            existing_below: super::read_cut_off(dir),
+            ..ServerFiles::default()
+        };
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(files),
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            let extension = path.extension().and_then(|e| e.to_str());
+            if extension == Some(BUILD_EXTENSION) || extension == Some(FETCH_EXTENSION) {
+                files.temporary.push(path);
+            } else if extension == Some(CORRUPT_EXTENSION) {
+                files.corrupt.push(path);
+            } else if let Some(block_id) = block_id_of(&path, SEALED_EXTENSION) {
+                files.blocks.entry(block_id).or_default().sealed = Some(path);
+            } else if let Some(block_id) = block_id_of(&path, OPEN_EXTENSION) {
+                files.blocks.entry(block_id).or_default().open = Some(path);
+            }
+        }
+        files.corrupt.sort();
+        files.temporary.sort();
+        Ok(files)
+    }
+
+    /// Checks the sealed file of `block_id` at `path` whole, without changing it, and
+    /// returns its length and file checksum: the version it is.
+    pub(crate) fn check_sealed(path: &Path, block_id: u64) -> io::Result<(u64, u32)> {
+        let written = super::sealed::check(path, block_id, false)?;
+        Ok((written.length, written.checksum))
+    }
+
+    /// Where block `block_id`'s open file goes in `dir`.
+    pub(crate) fn open_path(dir: &Path, block_id: u64) -> PathBuf {
+        block_path(dir, block_id, OPEN_EXTENSION)
+    }
+
+    /// Where block `block_id`'s sealed file goes in `dir`.
+    pub(crate) fn sealed_path(dir: &Path, block_id: u64) -> PathBuf {
+        block_path(dir, block_id, SEALED_EXTENSION)
+    }
+
+    /// Writes the cut-off of a directory's first registration into `dir`, synced.
+    pub(crate) fn write_existing_below(dir: &Path, existing_below: u64) -> io::Result<()> {
+        let path = dir.join(CUT_OFF_FILE);
+        super::sealed::write_file(&path, &existing_below.to_le_bytes(), true)
+    }
+}
+
 /// The cut-off kept in `dir`, if there is a whole one.
 fn read_cut_off(dir: &Path) -> Option<u64> {
     let bytes = std::fs::read(dir.join(CUT_OFF_FILE)).ok()?;
