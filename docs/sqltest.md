@@ -372,6 +372,8 @@ fails, the rest of its test is not run; the other tests of the file are.
 
 **What a test costs.** Each file has a cluster of its own and each test a partition of
 its own on it; a test grows dearer as partitions gather on one cluster, so keep a file
-to a few dozen tests. The simulated cluster is small and slow on purpose (leaves of 16
+to a few dozen tests. The cluster has one server of each kind (the single shape),
+since nothing a script checks depends on the copies; replication is tested by the
+Rust tests. The simulated cluster is small and slow on purpose (leaves of 16
 bytes): the suite is for answers, not for speed, and a test of ten thousand rows does
 not belong in it.

@@ -1,6 +1,7 @@
 //! Running a script (`docs/sql-test-suite-plan.md`, sections 6 and 7): one cluster a
-//! file, made at the first test that needs a partition, and a fresh `tables`
-//! partition a test, made at its first step that needs one.
+//! file, in the single shape (one server of each kind), made at the first test that
+//! needs a partition, and a fresh `tables` partition a test, made at its first step
+//! that needs one.
 //!
 //! A test runs its setups, each a transaction of its own committed before the test
 //! begins, and then its steps in order. Its statements run in one transaction, begun
@@ -25,11 +26,11 @@ use super::format::{
 };
 use super::report::{self, ErrorPart, Failure, Problem};
 use super::value;
-use crate::magoi::{self, Magoi};
+use crate::magoi::{self, Magoi, Shape};
 use crate::model::tables::{self, Db, LEASE_IDS, Rejection, Tx, View};
 use crate::sql::{self, Params, ResultSet};
 use crate::test_support::{
-    SimCluster, SimConnector, client_cluster, client_partition, client_settings,
+    SimCluster, SimConnector, client_cluster_shaped, client_partition, client_settings,
 };
 
 type Sim = SimConnector;
@@ -43,7 +44,8 @@ pub(super) struct Options {
     pub(super) bless: bool,
 }
 
-/// The cluster of one file, made when a test first needs a partition.
+/// The cluster of one file, in the single shape, made when a test first needs a
+/// partition.
 pub(super) struct Env {
     // Dropped before the cluster.
     magoi: Option<Magoi<Sim>>,
@@ -66,7 +68,10 @@ impl Env {
     /// A new `tables` partition, and its name.
     fn partition(&mut self) -> (String, Db<Sim>) {
         if self.magoi.is_none() {
-            let cluster = client_cluster(&format!("sqltest-{}", self.name));
+            // The single shape: nothing a script checks depends on the copies, and
+            // without them a test runs in well under half the time.
+            let cluster =
+                client_cluster_shaped(&format!("sqltest-{}", self.name), Shape::single(), |_| {});
             self.magoi = Some(cluster.magoi(client_settings()));
             self.cluster = Some(cluster);
         }
