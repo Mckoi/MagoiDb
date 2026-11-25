@@ -1,39 +1,56 @@
 # The parts of a write the layer does not run (docs/sql-writes-plan.md, sections 6 and
-# 10): a write's ORDER BY and LIMIT, a LIMIT alone included, and the parts of a source
-# query; and the order of refusals.
+# 10): a column's position in a write's ORDER BY (docs/sql-order-limit-plan.md,
+# section 3), and the parts of a source query; and the order of refusals.
 
 setup t {
     CREATE TABLE t (a INTEGER, b TEXT);
 }
 
 @setup t
-test order-by-and-limit {
-    DELETE FROM t ORDER BY a LIMIT 1;
+test a-position-in-order-by {
+    DELETE FROM t ORDER BY 1 LIMIT 1;
                            ^
-    @error Unsupported "ORDER BY"
-    DELETE FROM t LIMIT 1;
-                        ^
-    @error Unsupported "LIMIT"
-    DELETE FROM t WHERE a > 0 LIMIT 2 OFFSET 1;
-                                    ^
-    @error Unsupported "LIMIT"
-    UPDATE t SET a = 1 ORDER BY b, a LIMIT 1;
-                                ^
-    @error Unsupported "ORDER BY"
-    UPDATE t SET a = 1 LIMIT 1;
-                             ^
-    @error Unsupported "LIMIT"
+    @error Unsupported "a column's position in ORDER BY"
+    UPDATE t SET a = 1 ORDER BY b, (2) DESC LIMIT 1;
+                                   ^^^
+    @error Unsupported "a column's position in ORDER BY"
 }
 
-# They are refused before any name is looked up, and before a form not run.
+# The tail's forms come after the other expressions' and before the target; once the
+# target is found, the sort keys after the assignments and the WHERE, then the LIMIT,
+# then the OFFSET.
 @setup t
-test order-by-and-limit-come-first {
-    DELETE FROM nope WHERE lower(a) LIMIT 1;
-                                          ^
-    @error Unsupported "LIMIT"
-    UPDATE nope SET x = lower(1) ORDER BY y LIMIT 1;
-                                          ^
-    @error Unsupported "ORDER BY"
+test the-tail-in-the-order-of-refusals {
+    DELETE FROM nope WHERE lower(a) ORDER BY 1 LIMIT 1;
+                           ^^^^^^^^
+    @error Unsupported "a function"
+    UPDATE nope SET x = lower(1) ORDER BY 1 LIMIT 1;
+                        ^^^^^^^^
+    @error Unsupported "a function"
+    DELETE FROM nope ORDER BY 1 LIMIT 1;
+                              ^
+    @error Unsupported "a column's position in ORDER BY"
+    DELETE FROM nope ORDER BY a LIMIT f(1);
+                                      ^^^^
+    @error Unsupported "a function"
+    UPDATE t SET a = nope ORDER BY nope2 LIMIT 1;
+                     ^^^^
+    @error Name NoColumn "nope"
+    UPDATE t SET a = 1 WHERE nope ORDER BY nope2 LIMIT 1;
+                             ^^^^
+    @error Name NoColumn "nope"
+    DELETE FROM t ORDER BY nope LIMIT 'x';
+                           ^^^^
+    @error Name NoColumn "nope"
+    DELETE FROM t ORDER BY a LIMIT 'x';
+                                   ^^^
+    @error Type "`LIMIT` takes an INTEGER" TEXT
+    DELETE FROM t LIMIT 1 OFFSET -1;
+                                 ^^
+    @error Invalid "`OFFSET` is below zero"
+    UPDATE t SET a = 1 LIMIT NULL;
+                             ^^^^
+    @error Invalid "`LIMIT` is NULL"
 }
 
 @setup t
@@ -55,12 +72,12 @@ test the-parts-of-a-source-query {
     INSERT INTO t SELECT a, b FROM t UNION SELECT a, b FROM t;
     @error Unsupported "UNION"
     @span none
-    INSERT INTO t SELECT a, b FROM t ORDER BY a;
+    INSERT INTO t SELECT a, b FROM t ORDER BY 1;
                                               ^
-    @error Unsupported "ORDER BY"
-    INSERT INTO t SELECT a, b FROM t LIMIT 1;
-                                           ^
-    @error Unsupported "LIMIT"
+    @error Unsupported "a column's position in ORDER BY"
+    INSERT INTO nope SELECT a, b FROM t LIMIT f(1);
+                                              ^^^^
+    @error Unsupported "a function"
     INSERT INTO t SELECT DISTINCT a, b FROM t;
     @error Unsupported "DISTINCT"
     @span none

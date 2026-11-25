@@ -1,6 +1,7 @@
 # Every part of a query and every form of expression the layer does not run, and the
 # order in which they are checked: the parts in the order written, then the forms in
-# the order written, all before any name is looked up.
+# the order written (a column's position in ORDER BY among them, at its item), all
+# before any name is looked up.
 
 setup t {
     CREATE TABLE t (a INTEGER);
@@ -29,12 +30,12 @@ test the-parts-of-a-query {
     SELECT * FROM system.tables UNION SELECT * FROM system.tables;
     @error Unsupported "UNION"
     @span none
-    SELECT * FROM system.tables ORDER BY name;
-                                         ^^^^
-    @error Unsupported "ORDER BY"
-    SELECT * FROM system.tables LIMIT 1;
-                                      ^
-    @error Unsupported "LIMIT"
+    SELECT * FROM system.tables ORDER BY 2;
+                                         ^
+    @error Unsupported "a column's position in ORDER BY"
+    SELECT * FROM system.tables ORDER BY name, (3) DESC;
+                                               ^^^
+    @error Unsupported "a column's position in ORDER BY"
 }
 
 test a-table-that-is-not-there-before-a-where {
@@ -87,18 +88,18 @@ test the-first-part-written-is-refused {
     SELECT * FROM t x GROUP BY a HAVING 1 = 1;
                                ^
     @error Unsupported "GROUP BY"
-    SELECT * FROM system.tables ORDER BY name LIMIT 1;
-                                         ^^^^
-    @error Unsupported "ORDER BY"
+    SELECT * FROM t UNION SELECT * FROM t ORDER BY 1;
+    @error Unsupported "UNION"
+    @span none
 }
 
 test parts-before-forms-before-names {
     SELECT f(a) FROM nope WHERE b LIKE 'x' GROUP BY c;
                                                     ^
     @error Unsupported "GROUP BY"
-    SELECT nope FROM nope WHERE f(1) = 1 ORDER BY a;
-                                                  ^
-    @error Unsupported "ORDER BY"
+    SELECT nope FROM nope WHERE a = 1 ORDER BY 1;
+                                               ^
+    @error Unsupported "a column's position in ORDER BY"
     SELECT f(a) FROM nope WHERE b LIKE 'x';
            ^^^^
     @error Unsupported "a function"
@@ -111,4 +112,55 @@ test parts-before-forms-before-names {
     SELECT a FROM other.nope WHERE (SELECT 1 FROM t) = 1;
                                    ^^^^^^^^^^^^^^^^^
     @error Unsupported "a subquery"
+}
+
+# The tail in the order of refusals: its forms after the select items' and the
+# WHERE's, the ORDER BY items' first, then the LIMIT's and the OFFSET's; after the
+# table, the sort keys after the select items and the WHERE, then the LIMIT, then the
+# OFFSET; a value no parameter used last.
+@setup t
+test the-tail-in-the-order-of-refusals {
+    SELECT f(a) FROM t ORDER BY 1;
+           ^^^^
+    @error Unsupported "a function"
+    SELECT a FROM t WHERE a LIKE 'x' ORDER BY 1;
+                          ^^^^^^^^^^
+    @error Unsupported "LIKE"
+    SELECT a FROM t ORDER BY f(a), 2;
+                             ^^^^
+    @error Unsupported "a function"
+    SELECT a FROM t ORDER BY 2, f(a);
+                             ^
+    @error Unsupported "a column's position in ORDER BY"
+    SELECT a FROM t ORDER BY a LIMIT f(1) OFFSET 1;
+                                     ^^^^
+    @error Unsupported "a function"
+    SELECT a FROM t LIMIT 1 OFFSET f(1);
+                                   ^^^^
+    @error Unsupported "a function"
+    SELECT a FROM nope ORDER BY f(a);
+                                ^^^^
+    @error Unsupported "a function"
+    SELECT a FROM nope ORDER BY nope;
+                  ^^^^
+    @error Name NoTable "nope"
+    SELECT nope FROM t ORDER BY nope2;
+           ^^^^
+    @error Name NoColumn "nope"
+    SELECT a FROM t WHERE nope ORDER BY nope2;
+                          ^^^^
+    @error Name NoColumn "nope"
+    SELECT a FROM t ORDER BY nope LIMIT 'x';
+                             ^^^^
+    @error Name NoColumn "nope"
+    SELECT a FROM t LIMIT 'x' OFFSET -1;
+                          ^^^
+    @error Type "`LIMIT` takes an INTEGER" TEXT
+    SELECT a FROM t LIMIT -1 OFFSET 'x';
+                          ^^
+    @error Invalid "`LIMIT` is below zero"
+    @params 1, 2
+    SELECT a FROM t LIMIT ?;
+    @error Parameter Unused ?2
+    @span none
 }

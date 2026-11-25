@@ -2,17 +2,20 @@
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
 It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
-`DROP INDEX`; queries on one table, `SELECT <items> FROM <table> [WHERE <expression>]`,
-on a table of the partition or a system table, which reads the schema as rows; and the
-three writes, `INSERT`, `UPDATE` and `DELETE`, on one table of the partition. A query,
-an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column with a constant
-reads through that index; any other reads its whole table. Every other statement parses
-and is refused. The calls of `tables.md` work beside it, in the same transaction if
+`DROP INDEX`; queries on one table, `SELECT <items> FROM <table> [WHERE <expression>]
+[ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]`, on a table of the partition or a
+system table, which reads the schema as rows; and the three writes, `INSERT`, `UPDATE`
+and `DELETE`, on one table of the partition, an `UPDATE` and a `DELETE` with the same
+`ORDER BY` and `LIMIT`. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an
+indexed column with a constant reads through that index, and one whose `ORDER BY` an
+index holds, with a `LIMIT`, can read in that index's order and stop; any other reads
+its whole table. Every other statement parses and is refused. The calls of `tables.md` work beside it, in the same transaction if
 you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
-`docs/index-picking-plan.md` and `docs/sql-writes-plan.md` are the design. The dialect the parser takes is in
+`docs/index-picking-plan.md`, `docs/sql-writes-plan.md` and
+`docs/sql-order-limit-plan.md` are the design. The dialect the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
@@ -48,9 +51,10 @@ simulated cluster.
   column with a constant in a way an index of the table answers, it reads the rows of
   ranges of that index (`tables::Tx::index_range`), one index picked by a rule from the
   schema alone; otherwise every row, with `tables::Tx::rows`. Either way it keeps the
-  rows its `WHERE` makes TRUE and makes a result row of each from the select items,
-  and gives the same rows (section 4, "Reading through an index"). An `UPDATE` and a
-  `DELETE` read their rows the same way.
+  rows its `WHERE` makes TRUE, sorts them by its `ORDER BY` and cuts them to its
+  `LIMIT`, and makes a result row of each it keeps from the select items, and gives
+  the same rows (section 4, "Reading through an index"). An `UPDATE` and a `DELETE`
+  read their rows the same way.
 - **Types are strict and settled when the plan is made** (section 5). Nothing
   converts by itself: `int_col = '12'` and `WHERE 1` are refused before any row is
   read, and `CAST` is the one conversion.
@@ -125,9 +129,9 @@ through the unique key's index, `users_name_key`.
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
 | `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`DISTINCT`, `UNION`). |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
-| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it: `integer overflow`, `division by zero`, a cast whose value does not convert. The span is the form's. |
+| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow`, `division by zero`, a cast whose value does not convert. The span is the form's. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
 | `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read; and of a write, a NULL for a NOT NULL column (`NotNull`, naming the column), a key a row the statement leaves alone holds (`Duplicate`, naming that row's id), a key two rows of the statement would take (`DuplicateRows`, naming their positions among the rows the statement writes, counted from 0: for an `INSERT` its rows in order, for an `UPDATE` the rows in the order its read gave them, which is not promised and names no row), a row too long (`RowTooLong`), a lease of row ids in doubt (`LeaseInDoubt`). None has a span. `tables::Error::of(&err)` finds the model's own. |
 
@@ -163,7 +167,8 @@ match sql::execute(&mut tx, &sql::prepare("SELECT 10 / (id - 1) FROM users")?, &
 
 What is not listed is refused, `Unsupported`, with its span.
 
-**`SELECT item, ... FROM [system.]table [[AS] alias] [WHERE expression]`**
+**`SELECT item, ... FROM [system.]table [[AS] alias] [WHERE expression] [ORDER BY key
+[ASC | DESC], ...] [LIMIT count [OFFSET offset]]`**
 
 | Part | What it does |
 | --- | --- |
@@ -173,33 +178,91 @@ What is not listed is refused, `Unsupported`, with its span.
 | `FROM table` | A table of the partition. With the qualifier `system`, a system table (section 7); any other qualifier is `NoSchema`. A name with no qualifier never finds a system table. |
 | `AS alias` | The name the table goes by in expressions, in place of its own: after `FROM users u`, `users.id` is `NoTable`. Without one it goes by its stored name (`tables` for `system.tables`). |
 | `WHERE expression` | Keeps a row whose value is TRUE: not one whose value is FALSE or NULL. A BOOLEAN, or `Type`. |
+| `ORDER BY key [ASC \| DESC], ...` | Sorts the rows the `WHERE` keeps, by each key in turn, from the left ("Sorting and the window", below). `ASC` unless `DESC` is written. |
+| `LIMIT count` | Keeps at most `count` rows: an INTEGER constant, zero or more. |
+| `OFFSET offset` | Drops the first `offset` rows before the `LIMIT` counts: an INTEGER constant, zero or more. Only after a `LIMIT`. |
 
 - **A column** is found by the rule of names (section 6) among the table's columns,
   and `t.c` checks `t` against the name the table goes by first. A select item's alias
-  names the result's column and nothing else: the `WHERE` cannot use it.
+  names the result's column, and can be a sort key; the `WHERE` cannot use it.
 - **The result's columns** are named: a column by its stored name (`SELECT NAME` gives
   `name`), an item with `AS` by its alias as written, any other expression by its text
   in the statement, parentheses included (`age + 1`, `(age + 1)`, `CAST(id AS TEXT)`).
   Two columns can have one name. Each has the type of its expression, or none for an
   untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
 - **Refused**, `Unsupported`: `DISTINCT`, a second table in `FROM`, a join, a subquery
-  in `FROM`, `GROUP BY`, `HAVING`, `UNION`, `ORDER BY` and `LIMIT`; a function call
-  of any name (`count(*)` included), `LIKE`, `REGEXP`, a scalar subquery, `EXISTS` and
-  `IN (subquery)`.
+  in `FROM`, `GROUP BY`, `HAVING`, `UNION`; a column's position as a sort key
+  (`ORDER BY 2`); a function call of any name (`count(*)` included), `LIKE`, `REGEXP`,
+  a scalar subquery, `EXISTS` and `IN (subquery)`.
 - **The order of refusals**: the parts of the query in the order written, then the
-  forms of its expressions in the order written, all before any name is looked up;
-  then the table; then the select items and the `WHERE`, from left to right, the first
-  name that finds nothing, parameter with no value or wrong type; and last a value no
-  parameter used.
+  forms of its expressions in the order written (the select items', the `WHERE`'s, the
+  sort keys', a position among them, the `LIMIT`'s and the `OFFSET`'s), all before any
+  name is looked up; then the table; then the select items, the `WHERE` and each sort
+  key, from left to right, the first name that finds nothing, parameter with no value
+  or wrong type; then the `LIMIT` and the `OFFSET`; and last a value no parameter
+  used.
 - **What a query costs**, read by a scan: one read of the table's schema, then the
   whole rows record and the record of every large value in it, whether or not the
   query names its column. Through an index, what "Reading through an index" below
   says. A system table costs what section 7 says. The result is held in memory, every
   row of it.
-- **No order is promised.** There is no `ORDER BY`. A scan gives the rows in row id
-  order, and a query through an index in the index's order or in row id order,
-  depending on how many rows it found: the same query can change its order as the
-  table grows.
+- **The order of the rows.** With an `ORDER BY`, the order of its keys; rows that tie
+  in every key come in no promised order. With a `LIMIT` and no `ORDER BY`, row id
+  order: the rows of lowest id the `WHERE` keeps, by a scan and through an index alike.
+  With neither, no order is promised: a scan gives the rows in row id order, and a
+  query through an index in the index's order or in row id order, depending on how many
+  rows it found, so the same query can change its order as the table grows. A row's id
+  is not its age: ids are leased to a handle 256 at a time, so two clients' rows
+  interleave by run.
+
+**Sorting and the window.**
+
+- **A sort key** is an expression over the table's columns, of any type, or a bare
+  name with no qualifier that is a select item's alias, which is looked for first: in
+  `SELECT a + 1 AS a FROM t ORDER BY a` the key is `a + 1`. Only the whole key is an
+  alias: in `ORDER BY a + 0`, `a` is the column, and so is `t.a`. Two aliases a name
+  finds are `Ambiguous`. A bare INTEGER is refused (`ORDER BY 2`, `ORDER BY (2)`): it
+  is not a column's position here. A key that folds to a constant (`ORDER BY 'x'`,
+  `ORDER BY ?`) orders nothing, and is left out.
+- **The order is the one an index keeps** (section 5.3): NULL first, INTEGERs and REALs
+  as numbers (REALs by `f64::total_cmp`), BOOLEAN false first, BLOBs as bytes, TEXT by
+  the key's collation, which the comparison's rule gives with one operand: a written
+  `COLLATE`, else the column's, else `binary`, and through an alias the item's. `DESC`
+  is the exact reverse, NULL last.
+- **`LIMIT` and `OFFSET` are INTEGER constants, settled when the plan is made**: a
+  literal, a parameter, or an expression of constants. Another type is `Type`; below
+  zero or NULL, typed or not, `Invalid`; one that cannot be computed (`LIMIT 1 / 0`) is
+  its `Evaluation` error, from `create_plan`, however many rows the table has. A column
+  is `NoColumn` (`LIMIT a`, `LIMIT t.a`), and a qualifier the table does not go by
+  `NoTable`. `LIMIT 0` reads nothing; an `OFFSET` past the last row gives none.
+- **The order of the work**: each row read goes to the `WHERE`; each row it keeps has
+  its keys evaluated; the rows are sorted; the window is cut; and only then are the
+  select items evaluated, for the rows returned. So `SELECT 1 / a FROM t ORDER BY a
+  DESC LIMIT 1` runs on a table that holds a zero below the top, and a key that fails
+  for any row the `WHERE` keeps fails the statement (section 5.6).
+- **What a sort costs and holds**: every row the `WHERE` keeps is read and keyed; each
+  is held whole, its large values read, until the sort ends, since the select items
+  are made after it. With a `LIMIT`, at most `offset + count` rows are held at a time.
+  An `OFFSET` is not free: the rows it skips are read, kept and keyed.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "INSERT INTO users VALUES (5, 'eve'), (3, 'Cy'), (4, NULL)")?;
+let rows = run(&mut tx, "SELECT id, name FROM users ORDER BY name DESC LIMIT 3")?;
+let want = [(5, Value::text("eve")), (3, Value::text("Cy")), (2, Value::text("Bob"))];
+assert_eq!(rows.rows(), want.map(|(id, name)| vec![Value::Integer(id), name]));
+// A LIMIT alone takes the rows of lowest row id: the first inserted.
+let rows = run(&mut tx, "SELECT id FROM users LIMIT 2 OFFSET 2")?;
+assert_eq!(rows.rows(), [[Value::Integer(5)], [Value::Integer(3)]]);
+let rows = run(&mut tx, "SELECT id * -1 AS id FROM users ORDER BY id LIMIT 1")?;
+assert_eq!(rows.rows(), [[Value::Integer(-5)]]);
+match run(&mut tx, "SELECT id FROM users LIMIT -1") {
+    Err(Error::Invalid { what, .. }) => assert_eq!(what, "`LIMIT` is below zero"),
+    other => panic!("{other:?}"),
+}
+drop(tx);
+```
 
 **Reading through an index.** The planner splits the `WHERE` at its top `AND` into
 conjuncts, and finds those an index can answer:
@@ -258,24 +321,61 @@ conjuncts, and finds those an index can answer:
   its id, a search of the rows record and the record of each large value it has, or,
   by a walk, every row from the first id to the last with its large values, kept or
   passed over. The result is held whole, as for a scan.
-- **The same rows as a scan**, for every query a scan runs without an error. A query
-  that fails through a scan can give rows through an index, which evaluates fewer rows
-  (section 5.6). All of this holds for the `WHERE` of an `UPDATE` and a `DELETE`: they
-  write the same rows through an index as by a scan, wherever the scan runs.
+- **Under a sort, and for a `LIMIT` alone**, the ids are always sorted, so that the
+  rows come in row id order as a scan gives them; a `LIMIT` alone then stops at the
+  window's last row, though every slot of the ranges was read to sort the ids.
+- **An index that holds the order.** A statement with an `ORDER BY` and a `LIMIT`
+  reads through its index in the index's order, or backwards, when the index holds the
+  keys' order: every key a bare column, a TEXT one compared by the column's own
+  collation; leaving out each key on a column every range holds to one point (`a = 1`)
+  and each column named twice, the rest of one direction and, in order, the first of
+  the index's columns that are not so held. With an index on `(a, b, c)`: `WHERE a = 1
+  ORDER BY b, c` is held, and `ORDER BY b DESC` backwards; `WHERE a IN (1, 2) ORDER BY
+  a, b` is held, since the ranges are in the index's order; `WHERE a IN (1, 2) ORDER BY
+  b`, `WHERE a = 1 ORDER BY c`, `ORDER BY b, c DESC` and `ORDER BY b COLLATE nocase`
+  on a `binary` column are not, and sort. Without a `LIMIT` a statement always sorts:
+  it reads every row either way, and the cheapest read and a sort win.
+- **The budget.** Each row read in the index's order is a search by its id, so the
+  read gives up past `n / 16` rows read, `n` the table's rows (the same 16 as the two
+  reads), and starts again on the sort path: the same ranges read the cheapest way,
+  sorted. If the window alone is past the budget, it sorts at once. So `ORDER BY k
+  LIMIT 10` reads ten rows when nothing else is left of the `WHERE` (on a table of more
+  than 160 rows; a smaller one is scanned and sorted); one whose filter
+  keeps a row in a thousand gives up and sorts, having spent about one and a half to
+  two and a half scans' worth of searches, the most it can waste.
+- **An index for the order alone.** With an `ORDER BY` and a `LIMIT`, and a `WHERE`
+  that uses no index (or none), an index the handle can open whose first columns are
+  the keys, as above with no column held to a point, is read whole in its order, the
+  fewest columns first, the `WHERE` its filter. Past the budget that is a scan and a
+  sort. **The index a `WHERE` uses is kept** where another holds the order: `WHERE a >
+  5 ORDER BY b LIMIT 10`, with an index on each, reads `a`'s range and sorts; the
+  planner reads no row and cannot weigh one against the other.
+- **The same rows as a scan**, for every query a scan runs without an error, but which
+  of the rows that tie at a `LIMIT`'s edge: there, any of the tied rows may be kept. A
+  unique column as the last key makes the order total, and every read gives the same
+  rows in the same order. A query that fails through a scan can give rows through an
+  index, which evaluates fewer rows (section 5.6). All of this holds for the `WHERE` of
+  an `UPDATE` and a `DELETE`: they write the same rows through an index as by a scan,
+  wherever the scan runs.
 - **The plan's `Debug` form** shows the index (`create_plan`):
 
 ```text
 Query { source: Table("users"), access: Index { index: "users_pkey", ranges: [Range {
 from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: None,
-output: [..] }
+output: [..], order: [], window: None }
 ```
 
   `access: Scan` is a scan; `ranges: []` reads nothing (`id IN ()`); `filter` is what
-  is left of the `WHERE`. The form is for looking at, not part of the API.
+  is left of the `WHERE`; `order` the sort keys and `window` the `LIMIT` and `OFFSET`.
+  `ids` is `Any` with no `ORDER BY` or `LIMIT` (an `ORDER BY` whose keys all fold to
+  constants counts as none), `Sorted` under a sort and for a `LIMIT` alone, and `InIndexOrder` or `InReverseOrder` where the index holds the order. The
+  form is for looking at, not part of the API.
 - **A known limit**: a handle that has a collation's name but not the prefix function
   an index on it was built with (`tables::Collations::with` in place of `with_prefix`)
   picks the index, and the query fails with `tables::Error::NoCollation`, as `Db`,
-  where a scan would run. Such a handle cannot insert into the table either.
+  where a scan would run; and so, picked for the order alone, does `ORDER BY k LIMIT
+  10` with no `WHERE`, where a sort would run. Such a handle cannot insert into the
+  table either.
 
 **`INSERT INTO table [(column, ...)] VALUES (expression, ...), ...`** and **`INSERT
 INTO table [(column, ...)] query`**
@@ -286,7 +386,7 @@ INTO table [(column, ...)] query`**
 | No column list | A value for each column of the table, in order. |
 | `(column, ...)` | The columns the values go to, in the order listed; each found by the rule of names (`NoColumn`), none twice (`DuplicateColumn`). A column the list leaves out is NULL. |
 | `VALUES (..), (..)` | One row each, with a value for each column of the list (or of the table): else `Invalid`, at the row. An expression of `VALUES` names no column. |
-| `query` | A query as section 4's `SELECT` (one table, a `WHERE`, no `ORDER BY` or `LIMIT` yet); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
+| `query` | A query as section 4's `SELECT` (one table, a `WHERE`, an `ORDER BY` and a `LIMIT`); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
 
 - **A column the list leaves out is NULL**, and one that is NOT NULL is refused when
   the plan is made (`Invalid`, at the list), whatever the rows. There is no `DEFAULT`
@@ -302,20 +402,24 @@ INTO table [(column, ...)] query`**
   statement at most, of 256 ids or as many as the statement lacks, unless another
   transaction of the same handle takes ids from the cache meanwhile); from the table's
   own counter for a table the transaction created ([`tables.md`](tables.md), section
-  7). A row id is never shown in SQL.
+  7). A row id is never shown in SQL. A source query's rows are inserted in the order it
+  gives them, so with an `ORDER BY` their ids rise with its keys; nothing promises a
+  later read that order but a `LIMIT` with no `ORDER BY`.
 - **The source query is read whole before the first row is inserted**, so `INSERT
   INTO t SELECT a + 10 FROM t` inserts one row for each row that was there.
 - **What it costs**: for each row, what `tables::Tx::insert` costs, a search of each
   index for its place; for a source query, what the query costs. Every row is held in
   memory until the statement ends.
 
-**`UPDATE table SET column = expression, ... [WHERE expression]`**
+**`UPDATE table SET column = expression, ... [WHERE expression] [[ORDER BY key, ...]
+LIMIT count [OFFSET offset]]`**
 
 | Part | What it does |
 | --- | --- |
 | `table` | As for `INSERT`. It takes no alias, and goes by its stored name: `t.a` is allowed in an expression. |
 | `column = expression` | The column, by the rule of names, none twice (`DuplicateColumn`); the value, bound against the table's columns and of the column's type. |
 | `WHERE expression` | As a query's: the rows it makes TRUE are written, read through an index where the same `WHERE` in a query reads through one. With no `WHERE`, every row. |
+| `ORDER BY`, `LIMIT`, `OFFSET` | As a query's: the rows written are the window of the rows the `WHERE` keeps, sorted by the keys, or with no `ORDER BY` the rows of lowest row id. An `ORDER BY` needs a `LIMIT` (the parser's rule). A sort key names the table's columns: there is no alias. |
 
 - **Every assignment sees the row as read**: `SET a = b, b = a` swaps the two.
 - **The read is over before the first edit**, so an `UPDATE` never reads a row it
@@ -335,19 +439,26 @@ INTO table [(column, ...)] query`**
   large value of each row read; then for each row written what `tables::Tx::update`
   costs. Each row's id and new values are held in memory until the statement ends.
 
-**`DELETE FROM table [WHERE expression]`**: deletes the rows the `WHERE` makes TRUE,
-read as an `UPDATE` reads them; with no `WHERE`, every row, each read with its large
-values and then deleted, one by one. The table, its schema and its indexes stay: it is
-not `DROP TABLE`.
+**`DELETE FROM table [WHERE expression] [[ORDER BY key, ...] LIMIT count [OFFSET
+offset]]`**: deletes the rows the `WHERE` makes TRUE, or the window of them, read as an
+`UPDATE` reads them; with no `WHERE`, every row, each read with its large values and
+then deleted, one by one. The table, its schema and its indexes stay: it is not `DROP
+TABLE`.
 
-- **`ORDER BY` and `LIMIT`** on an `UPDATE` or a `DELETE` are refused (`Unsupported`):
-  the layer has no sort, and a `LIMIT` alone would take whichever rows the read gave
-  first.
-- **The order of refusals** of a write: its `ORDER BY` and `LIMIT`; a source query's
-  parts; the forms of every expression, in the order written; all before any name is
-  looked up. Then the table; then the column list of an `INSERT`, or the assignments of
-  an `UPDATE` from left to right, each column and then its value; then each row of
-  `VALUES`, its width and then each value; then the `WHERE`; and last a value no
+- **A write's tail** takes the rows a query with it would, and `rows_changed` counts
+  the window's rows. `DELETE FROM t WHERE old LIMIT 1000` deletes the same thousand
+  rows whichever index its `WHERE` picks, the thousand of lowest row id. Of rows that
+  tie at the window's edge, which are written is not promised (`UPDATE t SET ... ORDER
+  BY k LIMIT 5` with ties at the fifth row): name a unique column last. The read, the
+  sort and the window are over before the first edit, and a sort key that fails
+  changes nothing. `LIMIT 0` writes nothing, but is still refused `BuildWithRows`
+  where a write of no rows is.
+- **The order of refusals** of a write: a source query's parts; the forms of every
+  expression, in the order written, its `ORDER BY` and `LIMIT` last (a position among
+  them); all before any name is looked up. Then the table; then the column list of an
+  `INSERT`, or the assignments of an `UPDATE` from left to right, each column and then
+  its value; then each row of `VALUES`, its width and then each value; then the
+  `WHERE`; then each sort key, the `LIMIT` and the `OFFSET`; and last a value no
   parameter used. Parameters are numbered in the order of the text.
 - **A transaction that built an index on a table of its base writes no rows of it**,
   and one that wrote rows of it builds no index (`Db`, `BuildWithRows`), as with the
@@ -358,7 +469,8 @@ not `DROP TABLE`.
 
 ```text
 Delete { table: Table("users"), access: Index { index: "users_pkey", ranges: [Range {
-from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: None }
+from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: None,
+order: [], window: None }
 ```
 
 ```rust
@@ -541,8 +653,11 @@ or none (a string, a parameter, a cast). Then:
 
 `BETWEEN` is two comparisons and `IN` one for each element, each by the rule. A system
 table's TEXT columns have the collation `binary`. A `COLLATE` on an operand that is
-not TEXT is a `Type` error, and outside a comparison it changes nothing: `SELECT name
-COLLATE nocase` gives `name`.
+not TEXT is a `Type` error, and outside a comparison it changes nothing, but in a sort
+key: `SELECT name COLLATE nocase` gives `name`, and `ORDER BY name COLLATE nocase`
+sorts by `nocase`. A sort key is ordered as this section compares two values of one
+type, its collation by the rule with one operand (section 4, "Sorting and the
+window").
 
 ### 5.4 Arithmetic
 
@@ -592,14 +707,22 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   and fails. It fails only with an error a scan's evaluation of some row gives, and
   never where a scan runs.
 - **A query that fails gives no rows**: the error is the result.
-- **The select items are evaluated only for a row the `WHERE` kept.**
+- **The select items are evaluated only for a row the `WHERE` kept**, and with an
+  `ORDER BY` or a `LIMIT` only for a row returned: `SELECT 1 / a FROM t LIMIT 2` does
+  not divide by the third row's `a`. **A sort key is evaluated for every row the
+  `WHERE` keeps**, whatever the window. **With a `LIMIT`, the `WHERE` may stop**: a
+  `LIMIT` alone evaluates it only until the window is full, and so does a read in an
+  index's order, which can give rows where a sort of the same statement fails on a row
+  past the window.
 - **Constants are folded when the plan is made**, and one that fails is left to fail
   when a row reaches it: `WHERE 1 / 0 = 1` on a table with no rows gives no rows and no
-  error. So `create_plan` never gives an `Evaluation` error.
+  error. So `create_plan` gives an `Evaluation` error only for a `LIMIT` or an `OFFSET`,
+  which is computed then (section 4, "Sorting and the window").
 - **Every expression of a write is evaluated before its first edit**: the values of
   `VALUES`, the source query, the `WHERE` of each row read, and the assignments of each
-  row it keeps. An `Evaluation` error at the last row changes nothing. As for a query,
-  an `UPDATE` or a `DELETE` through an index evaluates only the rows of its ranges.
+  row it keeps (with a tail, of each row of its window). An `Evaluation` error at the
+  last row changes nothing. As for a query, an `UPDATE` or a `DELETE` through an index
+  evaluates only the rows of its ranges.
 
 ### 5.7 Parameters
 
@@ -713,8 +836,9 @@ TEXT columns have the collation `binary`.
   covered, since every change of schema conflicts with every other.
 - **What a read costs**: `system.tables` reads the catalog; the other three read every
   table's schema record, at each read. A `WHERE` is applied to rows already made.
-- **The order of the rows** is this build's. A query with no `ORDER BY` promises
-  none.
+- **The order of the rows** is this build's: schema, then name, then position. A
+  query with no `ORDER BY` promises none, but a `LIMIT` alone takes them in that order,
+  which is a system table's row id order.
 
 ## 8. Transactions
 
@@ -769,17 +893,19 @@ rows 1, 2 and 3:
 
 ## 9. What it does not do
 
-- `ORDER BY`, `LIMIT` and `OFFSET` on an `UPDATE` or a `DELETE`; `DEFAULT`;
-  `RETURNING`; a column that numbers itself; `INSERT OR ...`, `ON CONFLICT` and
+- `DEFAULT`; `RETURNING`; a column that numbers itself; `INSERT OR ...`, `ON CONFLICT` and
   `REPLACE`; `UPDATE ... FROM`, and a write whose `WHERE` holds a subquery. A key is
   the application's to make ("Making keys", section 4).
 - A write too large for memory: a statement holds every row it writes until it ends,
   and a `DELETE` reads every row it deletes, with its large values.
-- More than one index a query: `OR` as several ranges, two indexes for one `AND`, an
-  index for `ORDER BY` or a `LIMIT` that stops early, a prefix of text (`LIKE 'ab%'`),
-  a read of an index alone, a choice by the size of a range, and a way to turn picking
-  off for one query. `ORDER BY`, `LIMIT`, `DISTINCT`, `GROUP BY` and aggregates,
-  joins, subqueries, `UNION`, functions and `LIKE`.
+- More than one index a query: `OR` as several ranges, two indexes for one `AND`, a
+  prefix of text (`LIKE 'ab%'`), a read of an index alone, a choice by the size of a
+  range (between the index a `WHERE` uses and one that holds the order, too), and a way
+  to turn picking off for one query. An index that holds only the first sort keys, a
+  read in an index's order without a `LIMIT`, indexes in descending order, and a sort
+  larger than memory. `NULLS FIRST` and `NULLS LAST`, a column's position in `ORDER
+  BY`, and `LIMIT a, b`. `DISTINCT`, `GROUP BY` and aggregates, joins, subqueries,
+  `UNION`, functions and `LIKE`.
 - Reading only the columns a query names: a large value is read whether or not it is
   used.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
@@ -803,7 +929,12 @@ rows 1, 2 and 3:
    look it up by name.
 6. Write `COLLATE` to compare two TEXT columns of different collations, and `CAST` to
    compare values of two types other than an INTEGER and a REAL.
-7. Do not rely on the order of rows, nor on which operand's error a query raises.
+7. Do not rely on the order of rows without an `ORDER BY`, nor on the order of rows
+   that tie in every key, nor on which operand's or row's error a statement raises.
+   With a `LIMIT` and no `ORDER BY` the rows are those of lowest row id, which is not
+   their age.
 8. Make your keys yourself, apart from the database, or keep a counter in a row; not
    `max(id) + 1`.
 9. Store a value of its column's type: `CAST` an INTEGER for a REAL column.
+10. Name a unique column as the last sort key wherever the rows must be the same every
+    time, and above all for an `UPDATE` or a `DELETE` with a `LIMIT`.

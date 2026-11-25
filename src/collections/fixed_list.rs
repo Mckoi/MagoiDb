@@ -131,6 +131,21 @@ impl<T: FixedWidth> FixedList<T> {
         Ok(FixedIter::new(reader, start, end))
     }
 
+    /// The elements of a range of indexes, last to first: what [`range`](Self::range)
+    /// gives, reversed, read backward in pieces of up to 4,096 bytes. The range is
+    /// refused as `range` refuses it.
+    pub fn range_rev<'s, S: Snapshot>(
+        &self,
+        s: &'s S,
+        range: impl RangeBounds<u64>,
+    ) -> Result<FixedIter<'s, T, S::Store>, Error> {
+        let (reader, n) = self.open(s)?;
+        let (start, end) = index_range(range, n)?;
+        let mut iter = FixedIter::new(reader, start, end);
+        iter.backward = true;
+        Ok(iter)
+    }
+
     /// A binary search for the first element that does not compare `Less`: a lower
     /// bound. `cmp(element)` says how the element compares with what is searched for,
     /// as for `slice::binary_search_by`, and may fail, since it may read other records
@@ -349,16 +364,20 @@ fn index_range(range: impl RangeBounds<u64>, n: u64) -> Result<(u64, u64), Error
     Ok((start.min(end), end))
 }
 
-/// The elements of a fixed-width collection, read forward in pieces of up to 4,096
-/// bytes. Each item is a `Result`; after an error it ends.
+/// The elements of a fixed-width collection, read in pieces of up to 4,096 bytes:
+/// forward, or backward for [`FixedList::range_rev`]. Each item is a `Result`; after
+/// an error it ends.
 pub struct FixedIter<'a, T, B: BlockStore> {
     reader: Reader<'a, B>,
-    /// The index of the next element, and the end.
+    /// The elements left are `next..end`: forward the next is `next`, backward the
+    /// one before `end`.
     next: u64,
     end: u64,
-    /// The piece read last, and where the next element is in it.
+    /// The piece read last, and where the next element is in it: forward the offset of
+    /// its first byte, backward the offset just past its last.
     piece: Vec<u8>,
     at: usize,
+    backward: bool,
     failed: bool,
     slots: PhantomData<fn() -> T>,
 }
@@ -371,9 +390,32 @@ impl<'a, T: FixedWidth, B: BlockStore> FixedIter<'a, T, B> {
             end,
             piece: Vec::new(),
             at: 0,
+            backward: false,
             failed: false,
             slots: PhantomData,
         }
+    }
+
+    /// The element before `end`, reading the piece that ends at it when the one read
+    /// last is used up.
+    fn next_back_piece(&mut self) -> Option<Result<T, Error>> {
+        if self.at == 0 {
+            let per_piece = (PIECE / T::WIDTH).max(1) as u64;
+            let count = per_piece.min(self.end - self.next);
+            let offset = (self.end - count) * T::WIDTH as u64;
+            match self.reader.read_vec(offset, count as usize * T::WIDTH) {
+                Ok(piece) => self.piece = piece,
+                Err(err) => {
+                    self.failed = true;
+                    return Some(Err(err));
+                }
+            }
+            self.at = self.piece.len();
+        }
+        self.at -= T::WIDTH;
+        let value = T::decode(&self.piece[self.at..self.at + T::WIDTH]);
+        self.end -= 1;
+        Some(Ok(value))
     }
 }
 
@@ -383,6 +425,9 @@ impl<T: FixedWidth, B: BlockStore> Iterator for FixedIter<'_, T, B> {
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.next >= self.end {
             return None;
+        }
+        if self.backward {
+            return self.next_back_piece();
         }
         if self.at >= self.piece.len() {
             let per_piece = (PIECE / T::WIDTH).max(1) as u64;
@@ -421,6 +466,7 @@ impl<T, B: BlockStore> fmt::Debug for FixedIter<'_, T, B> {
             .field("key", &self.reader.key())
             .field("next", &self.next)
             .field("end", &self.end)
+            .field("backward", &self.backward)
             .finish_non_exhaustive()
     }
 }

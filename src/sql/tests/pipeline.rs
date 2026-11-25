@@ -236,7 +236,7 @@ fn create_plan_gives_the_plan_execute_runs_and_edits_nothing() {
         "DROP TABLE main.users",
         "DROP TABLE system.tables",
         "INSERT INTO users VALUES ('x')",
-        "UPDATE users SET a = 1 LIMIT 1",
+        "UPDATE users SET a = 1 LIMIT -1",
         "DELETE FROM nope",
         "CREATE TABLE USERS (a INTEGER)",
         "CREATE TABLE x (a INTEGER CHECK (a > 0))",

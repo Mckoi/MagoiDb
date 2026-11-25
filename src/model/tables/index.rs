@@ -674,9 +674,27 @@ impl Ix {
         S::Store: 's,
     {
         if self.prefixed {
-            self.range_as::<_, Prefixed>(s, shape, from, to)
+            self.range_as::<_, Prefixed>(s, shape, from, to, false)
         } else {
-            self.range_as::<_, u64>(s, shape, from, to)
+            self.range_as::<_, u64>(s, shape, from, to, false)
+        }
+    }
+
+    /// The row ids [`range`](Self::range) gives, last to first.
+    pub(crate) fn range_rev<'s, S: Snapshot>(
+        &self,
+        s: &'s S,
+        shape: &Shape,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexRows<'s>, magoi::Error>
+    where
+        S::Store: 's,
+    {
+        if self.prefixed {
+            self.range_as::<_, Prefixed>(s, shape, from, to, true)
+        } else {
+            self.range_as::<_, u64>(s, shape, from, to, true)
         }
     }
 
@@ -686,6 +704,7 @@ impl Ix {
         shape: &Shape,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
+        backward: bool,
     ) -> Result<IndexRows<'s>, magoi::Error>
     where
         S::Store: 's,
@@ -706,10 +725,13 @@ impl Ix {
             Bound::Excluded(key) => bound(key, false)?,
             Bound::Unbounded => self.list::<T>().len(s).map_err(stored)?,
         };
-        let slots = self
-            .list::<T>()
-            .range(s, start..end.max(start))
-            .map_err(stored)?;
+        let list = self.list::<T>();
+        let slots = if backward {
+            list.range_rev(s, start..end.max(start))
+        } else {
+            list.range(s, start..end.max(start))
+        }
+        .map_err(stored)?;
         Ok(IndexRows {
             rows: Box::new(slots.map(|slot| slot.map(|s| s.parts().1).map_err(stored))),
         })

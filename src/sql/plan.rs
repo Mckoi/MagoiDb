@@ -9,6 +9,7 @@
 //! refused after it is planned.
 
 pub(super) mod index;
+mod order;
 mod query;
 mod schema;
 mod write;
@@ -46,7 +47,8 @@ pub(super) enum Node {
     /// `DROP INDEX` of the index of this stored name, from its table.
     DropIndex { table: Table, index: String },
     /// A query on one source: its rows read by `access`, those whose filter is TRUE
-    /// kept, and the outputs of each made a result row.
+    /// kept, sorted by `order` and cut to `window`, and the outputs of each made a
+    /// result row.
     Query {
         source: Source,
         access: Access,
@@ -54,6 +56,10 @@ pub(super) enum Node {
         /// once the ranges answer their conjuncts.
         filter: Option<Bound>,
         output: Vec<Output>,
+        /// The sort keys of the `ORDER BY`, those that fold to a constant left out.
+        order: Vec<Key>,
+        /// The `LIMIT` and its `OFFSET`.
+        window: Option<Window>,
     },
     /// `INSERT`: the rows, each a value for each column of `table` in order.
     Insert { table: Target, rows: Rows },
@@ -65,6 +71,9 @@ pub(super) enum Node {
         /// As a query's.
         filter: Option<Bound>,
         set: Vec<(String, Bound)>,
+        /// As a query's: the rows of the window are the ones written.
+        order: Vec<Key>,
+        window: Option<Window>,
     },
     /// `DELETE`: the rows `access` reads and `filter` keeps.
     Delete {
@@ -72,6 +81,9 @@ pub(super) enum Node {
         access: Access,
         /// As a query's.
         filter: Option<Bound>,
+        /// As a query's: the rows of the window are the ones deleted.
+        order: Vec<Key>,
+        window: Option<Window>,
     },
     /// `IF NOT EXISTS` on something there, or `IF EXISTS` on something missing.
     Nothing,
@@ -151,23 +163,24 @@ pub(super) enum Access {
     },
 }
 
-/// What a plan needs of the row ids an index's ranges give (section 7). A plan states a
-/// need only when something in it has one, and the executor is free where it states
-/// none.
+/// What a plan needs of the row ids an index's ranges give (section 7;
+/// `docs/sql-order-limit-plan.md`, section 14). A plan states a need only when
+/// something in it has one, and the executor is free where it states none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ids {
     /// Nothing: the executor reads the rows whichever way is cheaper, and their order is
-    /// whichever that gives. Every plan of this build asks for this.
+    /// whichever that gives. A statement with no `ORDER BY` and no `LIMIT`.
     Any,
-    /// A sorted set: the rows come in row id order. For a plan that joins sets of ids.
+    /// A sorted set: the rows come in row id order. A statement that sorts, and a
+    /// `LIMIT` with no `ORDER BY`, which takes the rows of lowest id.
     Sorted,
     /// The index's order: the rows come in it, each read by its id, and no id is held.
-    /// For an `ORDER BY` the index answers, or a `LIMIT` that stops early.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no plan asks for it yet; the tests run it")
-    )]
+    /// An `ORDER BY` the index holds, with a `LIMIT`: the read stops early, or gives up
+    /// past a budget and sorts.
     InIndexOrder,
+    /// The index's order reversed, each range last to first and the ranges last to
+    /// first: an `ORDER BY ... DESC` the index holds, with a `LIMIT`.
+    InReverseOrder,
 }
 
 /// A range of an index: the two bounds `tables::Tx::index_range` is given, each a key
@@ -176,6 +189,32 @@ pub(super) enum Ids {
 pub(super) struct Range {
     pub(super) from: ops::Bound<Vec<Value>>,
     pub(super) to: ops::Bound<Vec<Value>>,
+}
+
+/// A sort key (`docs/sql-order-limit-plan.md`, sections 3 and 4): its value for a
+/// row, the collation a TEXT one is compared by, and whether it is `DESC`, the exact
+/// reverse of the ascending order.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Key {
+    pub(super) value: Bound,
+    pub(super) collation: Option<String>,
+    pub(super) descending: bool,
+}
+
+/// `LIMIT count OFFSET offset`, settled when the plan is made: the rows from `offset`
+/// on, `count` of them at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Window {
+    pub(super) offset: u64,
+    pub(super) count: u64,
+}
+
+impl Window {
+    /// The rows wanted: how many rows the filter must keep before nothing after them
+    /// can be in the window, `offset + count`, saturating.
+    pub(super) fn wanted(self) -> u64 {
+        self.offset.saturating_add(self.count)
+    }
 }
 
 /// A result column: its name, its type (`None` for an untyped NULL), and its value.

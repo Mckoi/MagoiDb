@@ -8,11 +8,17 @@
 //! the conversion. A NULL for a NOT NULL column is `tables`' refusal, when the
 //! statement runs.
 //!
-//! **The order of refusals.** What is not run first, reading nothing: a write's
-//! `ORDER BY` and `LIMIT`, a source query's parts, then the forms of every expression
-//! in the order written. Then the target. Then the column list of an `INSERT`, or the
-//! assignments of an `UPDATE`, each column and then its value, from left to right.
-//! Then the `WHERE`. A value no parameter used is refused last, by the dispatch.
+//! **The order of refusals.** What is not run first, reading nothing: a source query's
+//! parts, then the forms of every expression in the order written, an `UPDATE`'s or a
+//! `DELETE`'s tail last (`docs/sql-order-limit-plan.md`: a position in `ORDER BY`, at
+//! its item). Then the target. Then the column list of an `INSERT`, or the assignments
+//! of an `UPDATE`, each column and then its value, from left to right. Then the
+//! `WHERE`, then each sort key, then the `LIMIT` and the `OFFSET`. A value no parameter
+//! used is refused last, by the dispatch.
+//!
+//! **A write's tail** takes the rows a query with the same tail would: the window of
+//! the rows the `WHERE` keeps, sorted by the keys, or, with no `ORDER BY`, the rows of
+//! lowest id. A sort key names the target's columns: there is no select list.
 
 use sqlparse::Span;
 use sqlparse::ast::{
@@ -20,7 +26,8 @@ use sqlparse::ast::{
     SelectItem, Update,
 };
 
-use super::{Access, Node, Output, Rows, Target, index, query};
+use super::index::Picked;
+use super::{Access, Key, Node, Output, Rows, Target, Window, index, order, query};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
@@ -105,13 +112,13 @@ pub(super) fn update<C: Connector>(
     params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
-    check_order_limit(&update.order_by, update.limit.as_ref())?;
     for assignment in &update.assignments {
         check_supported(&assignment.value)?;
     }
     if let Some(selection) = &update.selection {
         check_supported(selection)?;
     }
+    order::check_forms(&update.order_by, update.limit.as_ref())?;
     let table = target(tx, &update.table)?;
     let columns = table.columns();
     let mut binder = Binder::new(tx.db().collations(), columns, table.name(), params, uses);
@@ -132,12 +139,16 @@ pub(super) fn update<C: Connector>(
         set.push((name.to_string(), *typed.bound));
     }
     let collations = tx.db().collations();
-    let (access, filter) = selection(&table, collations, &mut binder, update.selection.as_ref())?;
+    let picked = selection(&table, collations, &mut binder, update.selection.as_ref())?;
+    let tail = (update.order_by.as_slice(), update.limit.as_ref());
+    let read = tail_of(&table, collations, binder, picked, tail)?;
     Ok(Node::Update {
         table: Target(table.clone()),
-        access,
-        filter,
+        access: read.access,
+        filter: read.filter,
         set,
+        order: read.order,
+        window: read.window,
     })
 }
 
@@ -148,38 +159,54 @@ pub(super) fn delete<C: Connector>(
     params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
-    check_order_limit(&delete.order_by, delete.limit.as_ref())?;
     if let Some(selection) = &delete.selection {
         check_supported(selection)?;
     }
+    order::check_forms(&delete.order_by, delete.limit.as_ref())?;
     let table = target(tx, &delete.table)?;
     let columns = table.columns();
     let mut binder = Binder::new(tx.db().collations(), columns, table.name(), params, uses);
     let collations = tx.db().collations();
-    let (access, filter) = selection(&table, collations, &mut binder, delete.selection.as_ref())?;
+    let picked = selection(&table, collations, &mut binder, delete.selection.as_ref())?;
+    let tail = (delete.order_by.as_slice(), delete.limit.as_ref());
+    let read = tail_of(&table, collations, binder, picked, tail)?;
     Ok(Node::Delete {
         table: Target(table.clone()),
-        access,
-        filter,
+        access: read.access,
+        filter: read.filter,
+        order: read.order,
+        window: read.window,
     })
 }
 
-/// A write's `ORDER BY` and `LIMIT`, refused as a query's are: the layer has no sort,
-/// and a `LIMIT` alone would take the rows in the order of the read.
-fn check_order_limit(order_by: &[OrderByItem], limit: Option<&Limit>) -> Result<(), Error> {
-    if let Some(first) = order_by.first() {
-        return Err(Error::Unsupported {
-            what: "ORDER BY",
-            span: Some(first.expr.span),
-        });
-    }
-    if let Some(limit) = limit {
-        return Err(Error::Unsupported {
-            what: "LIMIT",
-            span: Some(limit.count.span),
-        });
-    }
-    Ok(())
+/// How a write reads its rows once its tail is planned.
+struct Read {
+    access: Access,
+    filter: Option<Bound>,
+    order: Vec<Key>,
+    window: Option<Window>,
+}
+
+/// What a write's tail makes of its read: the sort keys bound by `binder`, the
+/// target's, then the `LIMIT` and the `OFFSET` bound against no columns with the same
+/// parameters, and the read `picked` as the tail asks it.
+fn tail_of(
+    table: &Table,
+    collations: &Collations,
+    mut binder: Binder<'_>,
+    picked: Picked,
+    (order_by, limit): (&[OrderByItem], Option<&Limit>),
+) -> Result<Read, Error> {
+    let keys = order::keys(&mut binder, collations, order_by, &[])?;
+    let mut binder = binder.without_columns();
+    let window = order::window(&mut binder, collations, limit)?;
+    let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);
+    Ok(Read {
+        access,
+        filter,
+        order,
+        window,
+    })
 }
 
 /// The table of the partition a write names: a qualifier is [`NameError::NoSchema`],
@@ -227,9 +254,13 @@ fn selection(
     collations: &Collations,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
-) -> Result<(Access, Option<Bound>), Error> {
+) -> Result<Picked, Error> {
     let Some(selection) = selection else {
-        return Ok((Access::Scan, None));
+        return Ok(Picked {
+            access: Access::Scan,
+            filter: None,
+            fixed: Vec::new(),
+        });
     };
     let filter = query::selection_of(binder, selection)?;
     Ok(index::pick(table, collations, filter))

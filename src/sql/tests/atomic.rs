@@ -178,6 +178,23 @@ fn a_refused_update_changes_nothing() {
         ),
         "{err:?}"
     );
+    // A sort key that fails at the last row: the gather fails, and nothing is written.
+    match refused(
+        &mut tx,
+        "UPDATE t SET big = 'v' ORDER BY 6 / (3 - id) LIMIT 1",
+        &none,
+    ) {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
+    match refused(
+        &mut tx,
+        "DELETE FROM t WHERE id > 0 ORDER BY 6 / (3 - id) LIMIT 1",
+        &none,
+    ) {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
     let err = db_err(refused(&mut tx, "UPDATE t SET k = big", &none));
     assert!(
         matches!(&err, tables::Error::NotNull(n) if n == "k"),

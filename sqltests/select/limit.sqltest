@@ -1,0 +1,228 @@
+# LIMIT and OFFSET (docs/sql-order-limit-plan.md, sections 5 to 7): INTEGER constants
+# settled when the plan is made; the rows from the offset on, the count of them at
+# most. A LIMIT with no ORDER BY takes the rows of lowest row id, by a scan and through
+# an index alike. The outputs are evaluated for the rows returned alone; the sort keys
+# for every row the WHERE keeps.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50);
+}
+
+@setup t
+test counts {
+    SELECT id FROM t LIMIT 0;
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM t LIMIT 1;
+    @columns id INTEGER
+    @rows ordered {
+        1
+    }
+    SELECT id FROM t LIMIT 5;
+    @columns id INTEGER
+    @rows ordered {
+        1
+        2
+        3
+        4
+        5
+    }
+    SELECT id FROM t LIMIT 6;
+    @columns id INTEGER
+    @rows ordered {
+        1
+        2
+        3
+        4
+        5
+    }
+    SELECT id FROM t LIMIT 9223372036854775807;
+    @columns id INTEGER
+    @rows ordered {
+        1
+        2
+        3
+        4
+        5
+    }
+}
+
+@setup t
+test offsets {
+    SELECT id FROM t LIMIT 2 OFFSET 0;
+    @columns id INTEGER
+    @rows ordered {
+        1
+        2
+    }
+    SELECT id FROM t LIMIT 2 OFFSET 3;
+    @columns id INTEGER
+    @rows ordered {
+        4
+        5
+    }
+    SELECT id FROM t LIMIT 2 OFFSET 4;
+    @columns id INTEGER
+    @rows ordered {
+        5
+    }
+    SELECT id FROM t LIMIT 2 OFFSET 5;
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM t LIMIT 0 OFFSET 2;
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM t LIMIT 9223372036854775807 OFFSET 9223372036854775807;
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM t LIMIT 9223372036854775807 OFFSET 4;
+    @columns id INTEGER
+    @rows ordered {
+        5
+    }
+    SELECT a FROM t ORDER BY a DESC LIMIT 2 OFFSET 1;
+    @columns a INTEGER
+    @rows ordered {
+        40
+        30
+    }
+    SELECT a FROM t ORDER BY a DESC LIMIT 9223372036854775807 OFFSET 3;
+    @columns a INTEGER
+    @rows ordered {
+        20
+        10
+    }
+}
+
+# The rows of lowest row id: here the key's order is not the order the rows were
+# inserted in, and a scan and a read through the key's index give the same rows.
+test a-limit-alone-takes-the-rows-of-lowest-id {
+    CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER);
+    INSERT INTO u VALUES (5, 1), (1, 2), (4, 3), (2, 4), (3, 5);
+    SELECT id FROM u LIMIT 2;
+    @columns id INTEGER
+    @rows ordered {
+        5
+        1
+    }
+    SELECT id FROM u WHERE id > 1 LIMIT 2;
+    @columns id INTEGER
+    @rows ordered {
+        5
+        4
+    }
+    SELECT id FROM u WHERE id + 0 > 1 LIMIT 2;
+    @columns id INTEGER
+    @rows ordered {
+        5
+        4
+    }
+    SELECT id FROM u WHERE id IN (1, 2, 3) LIMIT 2 OFFSET 1;
+    @columns id INTEGER
+    @rows ordered {
+        2
+        3
+    }
+    SELECT id FROM u WHERE id + 0 IN (1, 2, 3) LIMIT 2 OFFSET 1;
+    @columns id INTEGER
+    @rows ordered {
+        2
+        3
+    }
+    SELECT id FROM u WHERE a IN (2, 3, 4) LIMIT 2 OFFSET 1;
+    @columns id INTEGER
+    @rows ordered {
+        4
+        2
+    }
+}
+
+@setup t
+test values-refused {
+    SELECT id FROM t LIMIT -1;
+                           ^^
+    @error Invalid "`LIMIT` is below zero"
+    SELECT id FROM t LIMIT 2 - 3;
+                           ^^^^^
+    @error Invalid "`LIMIT` is below zero"
+    SELECT id FROM t LIMIT 1 OFFSET -1;
+                                    ^^
+    @error Invalid "`OFFSET` is below zero"
+    SELECT id FROM t LIMIT NULL;
+                           ^^^^
+    @error Invalid "`LIMIT` is NULL"
+    SELECT id FROM t LIMIT CAST(NULL AS INTEGER);
+                           ^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "`LIMIT` is NULL"
+    SELECT id FROM t LIMIT 1 OFFSET NULL;
+                                    ^^^^
+    @error Invalid "`OFFSET` is NULL"
+    SELECT id FROM t LIMIT 1.5;
+                           ^^^
+    @error Type "`LIMIT` takes an INTEGER" REAL
+    SELECT id FROM t LIMIT TRUE;
+                           ^^^^
+    @error Type "`LIMIT` takes an INTEGER" BOOLEAN
+    SELECT id FROM t LIMIT 1 OFFSET '1';
+                                    ^^^
+    @error Type "`OFFSET` takes an INTEGER" TEXT
+    SELECT id FROM t LIMIT a;
+                           ^
+    @error Name NoColumn "a"
+    SELECT id FROM t LIMIT t.a;
+                             ^
+    @error Name NoColumn "a"
+    SELECT id FROM t LIMIT 1 / 0;
+                           ^^^^^
+    @error Evaluation "division by zero"
+    SELECT id FROM t LIMIT 9223372036854775807 + 1;
+                           ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "integer overflow"
+}
+
+# The count is computed when the plan is made: a table with no rows fails as one with
+# many.
+test a-count-that-cannot-be-computed-on-no-rows {
+    CREATE TABLE e (a INTEGER);
+    SELECT a FROM e LIMIT 1 OFFSET 1 / 0;
+                                   ^^^^^
+    @error Evaluation "division by zero"
+}
+
+# The outputs are evaluated for the rows returned; the WHERE for the rows read until
+# the window is full; a sort key for every row the WHERE keeps.
+@setup t
+test what-is-evaluated-for-which-rows {
+    SELECT 100 / (a - 30) FROM t LIMIT 2;
+    @columns "100 / (a - 30)" INTEGER
+    @rows ordered {
+        -5
+        -10
+    }
+    SELECT 100 / (a - 30) FROM t LIMIT 3;
+           ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT 100 / (a - 30) FROM t ORDER BY a DESC LIMIT 2;
+    @columns "100 / (a - 30)" INTEGER
+    @rows ordered {
+        5
+        10
+    }
+    SELECT 100 / (a - 30) FROM t ORDER BY a DESC LIMIT 3;
+           ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT a FROM t WHERE 100 / (40 - a) > 0 LIMIT 3;
+    @columns a INTEGER
+    @rows ordered {
+        10
+        20
+        30
+    }
+    SELECT a FROM t WHERE 100 / (40 - a) > 0 LIMIT 4;
+                          ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT a FROM t ORDER BY 100 / (a - 30) LIMIT 1;
+                             ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}

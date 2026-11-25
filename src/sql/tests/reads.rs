@@ -5,6 +5,7 @@
 //! first id or after the last, by a count of what `Tx::rows` gave.
 
 use std::cell::Cell;
+use std::ops::ControlFlow;
 
 use super::support::{Sim, model_err, query, run, setup_tables};
 use crate::model::tables::{self, Table, Tx, Value, rows_key};
@@ -90,7 +91,12 @@ fn the_choice_in_the_order_of_the_rows() {
         .unwrap();
     assert_eq!(ints(&query(&mut tx, "SELECT id FROM one WHERE a = 1")), [7]);
     assert!(query(&mut tx, "SELECT id FROM one WHERE a = 2").is_empty());
-    for ids in [Ids::Any, Ids::Sorted, Ids::InIndexOrder] {
+    for ids in [
+        Ids::Any,
+        Ids::Sorted,
+        Ids::InIndexOrder,
+        Ids::InReverseOrder,
+    ] {
         for factor in [0, WALK_FACTOR, u64::MAX] {
             let result = run_plan(&mut tx, "SELECT id FROM one WHERE a >= 1", ids, factor);
             assert_eq!(ints(result.rows()), [7], "{ids:?} {factor}");
@@ -159,6 +165,19 @@ fn the_two_reads_agree() {
         let mut any = run_plan(&mut tx, &text, Ids::Any, 0).rows().to_vec();
         any.sort_by_key(|r| ints(std::slice::from_ref(r))[0]);
         assert_eq!(any, scan, "{text}");
+        // The index's order and its reverse: `a`, then the row id, which is `id`'s
+        // order here; and the same, reversed.
+        let mut in_order = scan.clone();
+        let int = |v: &Value| match v {
+            Value::Integer(i) => *i,
+            v => unreachable!("{v:?}"),
+        };
+        in_order.sort_by_key(|r| (int(&r[1]), int(&r[0])));
+        let forward = run_plan(&mut tx, &text, Ids::InIndexOrder, 0);
+        assert_eq!(forward.rows(), in_order, "{text}");
+        in_order.reverse();
+        let backward = run_plan(&mut tx, &text, Ids::InReverseOrder, 0);
+        assert_eq!(backward.rows(), in_order, "{text}");
         walked += by_walk.len();
     }
     assert!(walked > 100, "{walked}");
@@ -205,7 +224,7 @@ fn a_walk_reads_from_the_first_id_to_the_last() {
         let rows = counted(&tx, &table, ids[0], &count);
         walk(rows, &ids, &table, |id, values| {
             given.push((id.unwrap(), values));
-            Ok(())
+            Ok(ControlFlow::Continue(()))
         })
         .unwrap();
         let want: Vec<(u64, Vec<Value>)> = ids
@@ -234,7 +253,9 @@ fn a_walk_reads_from_the_first_id_to_the_last() {
         vec![row_ids[48], past],
     ] {
         let rows = tx.rows(&table, ids[0]).unwrap();
-        let err = model_err(walk(rows, &ids, &table, |_, _| Ok(())));
+        let err = model_err(walk(rows, &ids, &table, |_, _| {
+            Ok(ControlFlow::Continue(()))
+        }));
         assert_no_row(err, &table);
     }
     // And read by its id.

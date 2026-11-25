@@ -299,3 +299,35 @@ fn the_plan_of_an_insert_from_a_query() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A source query with a tail: its plan holds the keys and the window, and its rows
+/// are inserted in its order, so that their row ids rise with it.
+#[test]
+fn a_source_query_with_a_tail() {
+    let (_c, _magoi, db) = setup_tables("sql_insert_tail");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE s (k INTEGER, v TEXT)").unwrap();
+    run(
+        &mut tx,
+        "INSERT INTO s VALUES (3, 'c'), (1, 'a'), (4, 'd'), (2, 'b')",
+    )
+    .unwrap();
+    run(&mut tx, "CREATE TABLE u (k INTEGER, v TEXT)").unwrap();
+    let text = "INSERT INTO u SELECT k, v FROM s ORDER BY k DESC LIMIT 3 OFFSET 0";
+    let prepared = sql::prepare(text).unwrap();
+    let plan = format!(
+        "{:?}",
+        sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
+    );
+    assert!(
+        plan.contains("descending: true }], window: Some(Window { offset: 0, count: 3 }) }"),
+        "{plan}"
+    );
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    let stored = rows(&tx, "u");
+    let ids: Vec<u64> = stored.iter().map(|(id, _)| *id).collect();
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+    let values: Vec<Vec<Value>> = stored.into_iter().map(|(_, v)| v).collect();
+    let want = [(4, "d"), (3, "c"), (2, "b")].map(|(k, v)| vec![Value::Integer(k), Value::text(v)]);
+    assert_eq!(values, want);
+}

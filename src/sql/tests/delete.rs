@@ -32,11 +32,11 @@ fn the_plan_of_a_delete() {
         plan(&tx, "DELETE FROM t WHERE id = 5"),
         "Delete { table: Table(\"t\"), access: Index { index: \"t_pkey\", ranges: [Range { \
          from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: \
-         None }"
+         None, order: [], window: None }"
     );
     assert_eq!(
         plan(&tx, "DELETE FROM t"),
-        "Delete { table: Table(\"t\"), access: Scan, filter: None }"
+        "Delete { table: Table(\"t\"), access: Scan, filter: None, order: [], window: None }"
     );
     let debug = plan(&tx, "DELETE FROM t WHERE id > 2 AND v = 'x'");
     assert!(
@@ -48,7 +48,7 @@ fn the_plan_of_a_delete() {
         plan(&tx, "DELETE FROM t WHERE v = 'x'"),
         "Delete { table: Table(\"t\"), access: Scan, filter: Some(Compare { op: Eq, left: \
          Column(1), right: Const(Text(\"x\")), by: Index(Some(\"binary\")), span: Span { \
-         start: 20, end: 27 } }) }"
+         start: 20, end: 27 } }), order: [], window: None }"
     );
 }
 
@@ -136,7 +136,13 @@ fn build_with_rows_whatever_the_rows() {
     tx.commit().unwrap();
     let mut tx = db.begin().unwrap();
     run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
-    for text in ["DELETE FROM t WHERE FALSE", "DELETE FROM t"] {
+    // `LIMIT 0` reads nothing, and still makes its empty batch call.
+    for text in [
+        "DELETE FROM t WHERE FALSE",
+        "DELETE FROM t",
+        "DELETE FROM t LIMIT 0",
+        "UPDATE t SET a = 2 ORDER BY a LIMIT 0",
+    ] {
         let err = model_err(run(&mut tx, text));
         assert!(
             matches!(&err, tables::Error::BuildWithRows(n) if n == "t"),
@@ -198,4 +204,49 @@ fn columns_a_created_table_and_parameters() {
     // The table was created in this transaction: no lease, so the commit lands on the
     // head it began from.
     assert_eq!(tx.commit().unwrap().index, base.index + 1);
+}
+
+/// A tail on a `DELETE`: an index picked for the order alone, read whole; the window's
+/// rows deleted and counted; a LIMIT alone through an index taking the rows of lowest
+/// row id, by id and by a walk.
+#[test]
+fn a_delete_with_a_tail() {
+    let (_c, _magoi, db) = setup_tables("sql_delete_tail");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    let values: Vec<String> = (1..=20).rev().map(|i| format!("({i}, 'v{i}')")).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let prepared = sql::prepare("DELETE FROM t ORDER BY id LIMIT 2").unwrap();
+    let tx = db.begin().unwrap();
+    let debug = format!(
+        "{:?}",
+        sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
+    );
+    assert!(
+        debug.contains(
+            "access: Index { index: \"t_pkey\", ranges: [Range { from: Unbounded, to: \
+             Unbounded }], ids: InIndexOrder }"
+        ),
+        "{debug}"
+    );
+    drop(tx);
+    let id =
+        |rows: Vec<Vec<Value>>| -> Vec<Value> { rows.into_iter().map(|r| r[0].clone()).collect() };
+    for factor in [0, u64::MAX] {
+        let mut tx = db.begin().unwrap();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        assert_eq!(run_with(&mut tx, plan, factor).unwrap().rows_changed(), 2);
+        let text = sql::prepare("DELETE FROM t WHERE id > 10 LIMIT 3").unwrap();
+        let plan = sql::create_plan(&tx, &text, &Params::new()).unwrap();
+        assert_eq!(run_with(&mut tx, plan, factor).unwrap().rows_changed(), 3);
+        // Inserted from 20 down: the rows of lowest row id over 10 are 20, 19 and 18.
+        let left = id(query(&mut tx, "SELECT id FROM t ORDER BY id"));
+        let want: Vec<Value> = (3..=17).map(Value::Integer).collect();
+        assert_eq!(left, want, "{factor}");
+    }
 }

@@ -17,14 +17,24 @@
 //! read by its id is a binary search of the record, some twenty entries read to return
 //! one. A few ids are read each by its id; many are sorted and read by one walk of the
 //! record from the first to the last, as a scan reads it. [`WALK_FACTOR`] decides.
+//!
+//! **A statement with a tail** (`docs/sql-order-limit-plan.md`, section 7) takes its
+//! rows through [`order::rows`]: read, filter, sort keys, sort, window, and only then
+//! the outputs, the assignments or the ids, for the window's rows alone. A statement
+//! with no tail takes the path here, as before. Every read can be told to stop: its
+//! `each` answers [`ControlFlow::Break`] once it has what it needs.
+
+mod order;
+
+use std::ops::{self, ControlFlow};
 
 use super::expr::Bound;
 use super::expr::eval::{eval, is_true};
 use super::names;
-use super::plan::{Access, Ids, Node, Output, Plan, Range, Rows, Source};
+use super::plan::{Access, Ids, Key, Node, Plan, Range, Rows, Source, Window};
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
-use crate::model::tables::{self, Table, TableDef, Tx, Value};
+use crate::model::tables::{self, Collations, Table, TableDef, Tx, Value};
 
 /// How many times fewer than the table's rows the ids gathered must be for each to be
 /// read by its id: set from the turns of one search of the rows record
@@ -71,24 +81,41 @@ pub(super) fn run_with<C: Connector>(
             tx.drop_table(&name)?;
             Ok(ResultSet::empty())
         }
-        Node::Query {
-            source,
-            access,
-            filter,
-            output,
-        } => query(tx, &source, &access, factor, filter.as_ref(), &output),
+        node @ Node::Query { .. } => query(tx, &node, factor),
         Node::Insert { table, rows } => insert(tx, &table.0, rows, factor),
         Node::Update {
             table,
             access,
             filter,
             set,
-        } => update(tx, &table.0, &access, factor, filter.as_ref(), &set),
+            order,
+            window,
+        } => {
+            let read = Read {
+                access: &access,
+                factor,
+                filter: filter.as_ref(),
+                order: &order,
+                window,
+            };
+            update(tx, &table.0, &read, &set)
+        }
         Node::Delete {
             table,
             access,
             filter,
-        } => delete(tx, &table.0, &access, factor, filter.as_ref()),
+            order,
+            window,
+        } => {
+            let read = Read {
+                access: &access,
+                factor,
+                filter: filter.as_ref(),
+                order: &order,
+                window,
+            };
+            delete(tx, &table.0, &read)
+        }
         Node::Nothing => Ok(ResultSet::empty()),
     }
 }
@@ -118,16 +145,7 @@ fn insert<C: Connector>(
             query: node,
             places,
         } => {
-            let Node::Query {
-                source,
-                access,
-                filter,
-                output,
-            } = *node
-            else {
-                unreachable!("an INSERT's source is a query");
-            };
-            let result = query(tx, &source, &access, factor, filter.as_ref(), &output)?;
+            let result = query(tx, &node, factor)?;
             result
                 .into_rows()
                 .into_iter()
@@ -147,25 +165,68 @@ fn insert<C: Connector>(
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
-/// An `UPDATE`: for each row the read gives and the filter keeps, its id and each
-/// assignment's value, evaluated against the row as read; then one `Tx::update_rows`.
+/// What a statement reads, and what it keeps of it: the access, the factor of the
+/// two reads, the filter, and the tail.
+struct Read<'a> {
+    access: &'a Access,
+    factor: u64,
+    filter: Option<&'a Bound>,
+    order: &'a [Key],
+    window: Option<Window>,
+}
+
+impl Read<'_> {
+    /// Whether the statement has an `ORDER BY` or a `LIMIT`.
+    fn has_tail(&self) -> bool {
+        !self.order.is_empty() || self.window.is_some()
+    }
+}
+
+/// The rows of `source` that `read` takes, each given to `each` with its id: with no
+/// tail as the access reads them, every row the filter keeps; with one, the window's
+/// rows in their order ([`order::rows`]).
+fn taken<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    if read.has_tail() {
+        for (id, row) in order::rows(tx, source, read)? {
+            each(id, row)?;
+        }
+        return Ok(());
+    }
+    let collations = tx.db().collations();
+    self::read(tx, source, read.access, read.factor, |id, row| {
+        if keeps(read.filter, &row, collations)? {
+            each(id, row)?;
+        }
+        Ok(ControlFlow::Continue(()))
+    })
+}
+
+/// Whether `filter` keeps `row`: no filter keeps every row, and one keeps a row it
+/// makes TRUE.
+fn keeps(filter: Option<&Bound>, row: &[Value], collations: &Collations) -> Result<bool, Error> {
+    match filter {
+        Some(filter) => is_true(filter, row, collations).map_err(|e| *e),
+        None => Ok(true),
+    }
+}
+
+/// An `UPDATE`: for each row it takes, its id and each assignment's value, evaluated
+/// against the row as read; then one `Tx::update_rows`.
 fn update<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
-    access: &Access,
-    factor: u64,
-    filter: Option<&Bound>,
+    read: &Read<'_>,
     set: &[(String, Bound)],
 ) -> Result<ResultSet, Error> {
     let collations = tx.db().collations();
     let mut gathered = Vec::new();
     let source = Source::Table(table.clone());
-    read(tx, &source, access, factor, |id, row| {
-        if let Some(filter) = filter
-            && !is_true(filter, &row, collations).map_err(|e| *e)?
-        {
-            return Ok(());
-        }
+    taken(tx, &source, read, |id, row| {
         let values = set
             .iter()
             .map(|(_, value)| match eval(value, &row, collations) {
@@ -181,24 +242,15 @@ fn update<C: Connector>(
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
-/// A `DELETE`: the id of each row the read gives and the filter keeps; then one
-/// `Tx::delete_rows`.
+/// A `DELETE`: the id of each row it takes; then one `Tx::delete_rows`.
 fn delete<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
-    access: &Access,
-    factor: u64,
-    filter: Option<&Bound>,
+    read: &Read<'_>,
 ) -> Result<ResultSet, Error> {
-    let collations = tx.db().collations();
     let mut gathered = Vec::new();
     let source = Source::Table(table.clone());
-    read(tx, &source, access, factor, |id, row| {
-        if let Some(filter) = filter
-            && !is_true(filter, &row, collations).map_err(|e| *e)?
-        {
-            return Ok(());
-        }
+    taken(tx, &source, read, |id, _row| {
         gathered.push(id.expect("a table's rows have ids"));
         Ok(())
     })?;
@@ -206,24 +258,30 @@ fn delete<C: Connector>(
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
-/// A query: the rows of `source` read by `access` that `filter` keeps, each made from
-/// `output`. A query that fails gives no rows: the error is the result.
-fn query<C: Connector>(
-    tx: &Tx<C>,
-    source: &Source,
-    access: &Access,
-    factor: u64,
-    filter: Option<&Bound>,
-    output: &[Output],
-) -> Result<ResultSet, Error> {
+/// A query, `node`, a [`Node::Query`]: the rows of its source it takes, each made
+/// from its outputs. A query that fails gives no rows: the error is the result.
+fn query<C: Connector>(tx: &Tx<C>, node: &Node, factor: u64) -> Result<ResultSet, Error> {
+    let Node::Query {
+        source,
+        access,
+        filter,
+        output,
+        order,
+        window,
+    } = node
+    else {
+        unreachable!("a query plans as a query");
+    };
+    let read = Read {
+        access,
+        factor,
+        filter: filter.as_ref(),
+        order,
+        window: *window,
+    };
     let collations = tx.db().collations();
     let mut rows = Vec::new();
-    read(tx, source, access, factor, |_id, row| {
-        if let Some(filter) = filter
-            && !is_true(filter, &row, collations).map_err(|e| *e)?
-        {
-            return Ok(());
-        }
+    taken(tx, source, &read, |_id, row| {
         let made = output
             .iter()
             .map(|o| match eval(&o.value, &row, collations) {
@@ -247,24 +305,31 @@ fn query<C: Connector>(
 ///   schemas, in the order its module gives.
 /// - **An index's ranges** ([`read_index`]): the rows of their ids, as the plan's
 ///   [`Ids`] asks.
+///
+/// The read ends as soon as `each` answers [`ControlFlow::Break`].
 fn read<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     access: &Access,
     factor: u64,
-    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<(), Error>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     match (source, access) {
         (Source::Table(table), Access::Scan) => {
             for item in tx.rows(table, 0)? {
                 let (id, values) = item?;
-                each(Some(id), values)?;
+                note::walked();
+                if each(Some(id), values)?.is_break() {
+                    break;
+                }
             }
         }
         (Source::System(table), Access::Scan) => {
             let schemas = names::schemas(tx, table.reads_schemas())?;
             for row in table.rows(&schemas) {
-                each(None, row)?;
+                if each(None, row)?.is_break() {
+                    break;
+                }
             }
         }
         (Source::Table(table), Access::Index { index, ranges, ids }) => {
@@ -281,6 +346,8 @@ fn read<C: Connector>(
 ///
 /// - **`InIndexOrder`**: each range's ids in turn, and each id's row read by `Tx::get`
 ///   as it comes; no id is held.
+/// - **`InReverseOrder`**: its mirror, the ranges last to first and each range's ids
+///   last to first, by `Tx::index_range_rev`.
 /// - **`Sorted`**: every range's ids gathered and sorted, then read as [`by_id`] says,
 ///   in row id order either way.
 /// - **`Any`**: every range's ids gathered and counted. If [`by_id`], each read by its
@@ -293,18 +360,35 @@ fn read_index<C: Connector>(
     ranges: &[Range],
     ids: Ids,
     factor: u64,
-    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<(), Error>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
+    if let Ids::InIndexOrder | Ids::InReverseOrder = ids {
+        let backward = ids == Ids::InReverseOrder;
+        let mut in_turn: Vec<&Range> = ranges.iter().collect();
+        if backward {
+            in_turn.reverse();
+        }
+        for range in in_turn {
+            let (from, to) = bounds(range);
+            let ids = if backward {
+                tx.index_range_rev(table, index, from, to)?
+            } else {
+                tx.index_range(table, index, from, to)?
+            };
+            for id in ids {
+                let id = id?;
+                if each(Some(id), get(tx, table, id)?)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut gathered = Vec::new();
     for range in ranges {
-        let from = range.from.as_ref().map(Vec::as_slice);
-        let to = range.to.as_ref().map(Vec::as_slice);
+        let (from, to) = bounds(range);
         for id in tx.index_range(table, index, from, to)? {
-            let id = id?;
-            match ids {
-                Ids::InIndexOrder => each(Some(id), get(tx, table, id)?)?,
-                Ids::Sorted | Ids::Any => gathered.push(id),
-            }
+            gathered.push(id?);
         }
     }
     if gathered.is_empty() {
@@ -321,7 +405,9 @@ fn read_index<C: Connector>(
     }
     if by_id {
         for id in gathered {
-            each(Some(id), get(tx, table, id)?)?;
+            if each(Some(id), get(tx, table, id)?)?.is_break() {
+                break;
+            }
         }
         Ok(())
     } else {
@@ -329,8 +415,16 @@ fn read_index<C: Connector>(
     }
 }
 
+/// A range's two bounds, as `Tx::index_range` takes them.
+fn bounds(range: &Range) -> (ops::Bound<&[Value]>, ops::Bound<&[Value]>) {
+    let from = range.from.as_ref().map(Vec::as_slice);
+    let to = range.to.as_ref().map(Vec::as_slice);
+    (from, to)
+}
+
 /// The values of the row `id`, which an index gave.
 pub(super) fn get<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Result<Vec<Value>, Error> {
+    note::by_id();
     tx.get(table, id)?.ok_or_else(|| no_row(table))
 }
 
@@ -342,13 +436,14 @@ pub(super) fn by_id(ids: u64, rows: u64, factor: u64) -> bool {
 
 /// The rows of `ids`, sorted and each once, by one walk of `rows`, the table's rows
 /// from the first of them on: each row whose id is among them given to `each`, the
-/// others passed over, and nothing read after the last. An id the walk passes without
-/// meeting its row is [`no_row`].
+/// others passed over, and nothing read after the last, or after `each` answers
+/// [`ControlFlow::Break`]. An id the walk passes without meeting its row is
+/// [`no_row`].
 pub(super) fn walk(
     rows: impl Iterator<Item = Result<(u64, Vec<Value>), magoi::Error>>,
     ids: &[u64],
     table: &Table,
-    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<(), Error>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     let mut wanted = ids.iter().copied().peekable();
     if wanted.peek().is_none() {
@@ -356,6 +451,7 @@ pub(super) fn walk(
     }
     for item in rows {
         let (id, values) = item?;
+        note::walked();
         let Some(&next) = wanted.peek() else {
             unreachable!("the walk ends at the last id");
         };
@@ -366,8 +462,7 @@ pub(super) fn walk(
             return Err(no_row(table));
         }
         wanted.next();
-        each(Some(id), values)?;
-        if wanted.peek().is_none() {
+        if each(Some(id), values)?.is_break() || wanted.peek().is_none() {
             return Ok(());
         }
     }
@@ -388,4 +483,35 @@ fn no_row(table: &Table) -> Error {
 /// `[table u32][kind u8][part u24][low u64]`, the kind of a rows record 2.
 fn rows_record(table: &Table) -> RecordKey {
     RecordKey::from_u128(u128::from(table.id()) << 96 | 2 << 88)
+}
+
+/// What this thread's reads took, for the tests: the rows read by id, and the rows
+/// `Tx::rows` gave to a scan or a walk. Nothing outside the tests.
+pub(super) mod note {
+    #[cfg(test)]
+    use std::cell::Cell;
+
+    #[cfg(test)]
+    thread_local! {
+        static BY_ID: Cell<u64> = const { Cell::new(0) };
+        static WALKED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A row read by its id.
+    pub(super) fn by_id() {
+        #[cfg(test)]
+        BY_ID.with(|n| n.set(n.get() + 1));
+    }
+
+    /// A row `Tx::rows` gave.
+    pub(super) fn walked() {
+        #[cfg(test)]
+        WALKED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The rows read by id and walked since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn take() -> (u64, u64) {
+        (BY_ID.replace(0), WALKED.replace(0))
+    }
 }

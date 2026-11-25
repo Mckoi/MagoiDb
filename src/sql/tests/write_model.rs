@@ -12,12 +12,17 @@
 //! evaluates every row, finds a `WHERE` that fails, the layer may instead write the
 //! rows whose `WHERE` is TRUE, through an index (`docs/index-picking-plan.md`,
 //! section 9): the model then takes that outcome.
+//!
+//! One `UPDATE` or `DELETE` in two has a tail, as `write_oracle` makes them
+//! (`docs/sql-order-limit-plan.md`, section 12): the model takes the rows its
+//! reference says, in row id order, which is the order of the model's rows.
 
 use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, K, e, truth, write};
 use super::oracle::random_where;
 use super::support::{Sim, setup_tables};
+use super::write_oracle::{Tail, taken};
 use crate::model::tables::{self, Index, Table, Tx, Type, Value};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -189,6 +194,8 @@ struct Seen {
     through_an_index: u64,
     /// The model's scan fails on a `WHERE`, and the layer, through an index, wrote.
     index_ran_where_scan_fails: u64,
+    /// Statements with a tail that changed rows.
+    with_a_tail: u64,
 }
 
 #[test]
@@ -314,25 +321,27 @@ fn random_writes_against_a_model() {
                         text.push_str(" WHERE ");
                         write(filter, &mut text);
                     }
-                    // The model reads every row: what the `WHERE` and the assignments
-                    // give for each.
+                    let tail = Tail::random(&mut g, 2);
+                    if let Some(tail) = &tail {
+                        tail.write(&mut text);
+                    }
+                    // The rows the statement takes, the model's rows being in row id
+                    // order: by a scan, which fails where a `WHERE` it evaluates fails;
+                    // and passing over those, as an index may.
+                    let values: Vec<&Vec<Value>> = rows.iter().collect();
+                    let keep = |row: &[Value]| match &filter {
+                        None => Some(true),
+                        Some(f) => model::eval(f, row).ok().map(|v| truth(&v) == Some(true)),
+                    };
+                    let scanned = taken(&values, tail.as_ref(), keep, false);
+                    let where_fails = scanned.is_none();
+                    let taken_rows = taken(&values, tail.as_ref(), keep, true)
+                        .expect("a WHERE passed over never fails");
+                    // What the assignments give for each row taken.
                     let mut fails = false;
-                    let mut where_fails = false;
                     let mut kept: Vec<(usize, Vec<Value>)> = Vec::new();
-                    for (k, row) in rows.iter().enumerate() {
-                        let keep = match &filter {
-                            None => true,
-                            Some(f) => match model::eval(f, row) {
-                                Ok(v) => truth(&v) == Some(true),
-                                Err(_) => {
-                                    where_fails = true;
-                                    continue;
-                                }
-                            },
-                        };
-                        if !keep {
-                            continue;
-                        }
+                    for k in taken_rows {
+                        let row = &rows[k];
                         let mut new = row.clone();
                         for (c, x) in &set {
                             match model::eval(x, row) {
@@ -341,6 +350,9 @@ fn random_writes_against_a_model() {
                             }
                         }
                         kept.push((k, new));
+                    }
+                    if tail.is_some() && !where_fails && !fails && !kept.is_empty() {
+                        seen.with_a_tail += 1;
                     }
                     // What writing the kept rows gives.
                     let written = || {
@@ -418,6 +430,7 @@ fn random_writes_against_a_model() {
         seen.evaluation > 8 && seen.through_an_index > 80 && seen.index_ran_where_scan_fails > 0,
         "{seen:?}"
     );
+    assert!(seen.with_a_tail > 15, "{seen:?}");
     for why in [
         "NotNull id",
         "Duplicate w_pkey",

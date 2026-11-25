@@ -59,7 +59,7 @@ assert_eq!(all, [(7, 31)]);
 
 | Class | Elements | Order | Calls |
 | --- | --- | --- | --- |
-| `FixedList<T>` | fixed-width | as inserted | `len`, `is_empty`, `get`, `set`, `insert_at`, `remove_at`, `push`, `iter`, `range`, `search_by`, `upper_bound_by` |
+| `FixedList<T>` | fixed-width | as inserted | `len`, `is_empty`, `get`, `set`, `insert_at`, `remove_at`, `push`, `iter`, `range`, `range_rev`, `search_by`, `upper_bound_by` |
 | `SortedList<T>` | fixed-width | `T`'s, duplicates kept | `insert`, `remove`, `contains`, `index_of`, `len`, `is_empty`, `get`, `iter`, `range` |
 | `SortedSet<T>` | fixed-width | `T`'s, duplicates refused | as `SortedList`; `insert` says whether it added |
 | `SortedMap<K, V>` | a key and a value | by `K`, one slot a key | `insert`, `get`, `remove`, `len`, `is_empty`, `get_at`, `iter`, `range` |
@@ -86,6 +86,10 @@ assert_eq!(all, [(7, 31)]);
   range that ends past the length is `OutOfRange`, and one that starts past its end is
   empty. On `SortedMap` it takes keys (any range of `K`), and makes two searches before
   the first pair is read; a range that starts past its end is empty there too.
+- `FixedList::range_rev` gives what `range` gives for the same range, last to first,
+  reading backward in pieces of up to 4,096 bytes, each the one that ends where the
+  last began; it refuses a range as `range` does. Its iterator is a `FixedIter`, as
+  `range`'s.
 - `get` and `get_at` past the end give `None`, and so does `DelimitedList::get_at` at
   the record's length; an offset inside an entry, or past the length, is `NotAnEntry`.
   An edit by index past the end is `OutOfRange`.

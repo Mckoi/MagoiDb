@@ -11,7 +11,8 @@
 //!   `Ids` set in the plan the planner made, through `exec::run_with`: `Sorted` by id
 //!   always (a factor of 0) and by a walk always (the largest), both in the scan's
 //!   order; `InIndexOrder` in the index's order (the values of the index's columns by
-//!   `reference_cmp`, then the row id); `Any` with a factor of 0 in the index's order,
+//!   `reference_cmp`, then the row id), and `InReverseOrder` in its exact reverse;
+//!   `Any` with a factor of 0 in the index's order,
 //!   with the largest in the scan's, and with `WALK_FACTOR` in one of the two.
 //! - **Where the scan fails, the index plan** fails with an error the reference gives
 //!   for some row, or gives exactly the rows whose `WHERE` is TRUE, none of them a row
@@ -326,6 +327,8 @@ fn an_index_plan_gives_what_the_scan_gives() {
             .collect();
         let mut in_order = in_scan_order.clone();
         in_index_order(&mut in_order, &index, &by_id);
+        let mut in_reverse = in_order.clone();
+        in_reverse.reverse();
         // A row whose `WHERE` is TRUE and whose outputs fail.
         let outputs_fail = rows.iter().zip(&outcomes).any(|(row, o)| {
             matches!(o, Outcome::Fails(_))
@@ -339,10 +342,12 @@ fn an_index_plan_gives_what_the_scan_gives() {
             (Err(_), Ok(rows)) => rows == kept && !outputs_fail,
         };
         let (scan_order, index_order) = (&in_scan_order, &in_order);
-        let reads: [Read<'_>; 6] = [
+        let reverse_order = &in_reverse;
+        let reads: [Read<'_>; 7] = [
             (Ids::Sorted, 0, &[scan_order]),
             (Ids::Sorted, u64::MAX, &[scan_order]),
             (Ids::InIndexOrder, WALK_FACTOR, &[index_order]),
+            (Ids::InReverseOrder, WALK_FACTOR, &[reverse_order]),
             (Ids::Any, 0, &[index_order]),
             (Ids::Any, u64::MAX, &[scan_order]),
             (Ids::Any, WALK_FACTOR, &[index_order, scan_order]),

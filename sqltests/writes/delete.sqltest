@@ -1,6 +1,6 @@
 # DELETE (docs/sql-writes-plan.md, section 9): every row, the rows a WHERE keeps, read
-# through an index or by a scan, and what is refused, each table read back with a
-# SELECT.
+# through an index or by a scan, an ORDER BY and a LIMIT, and what is refused, each
+# table read back with a SELECT.
 
 setup people {
     CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, UNIQUE (name));
@@ -114,4 +114,62 @@ test names-the-statement-refuses {
     @error Name NoTable "q"
     DELETE FROM p WHERE p.id = 1;
     @changed 1
+}
+
+# A tail takes the rows a query with it would (docs/sql-order-limit-plan.md, section
+# 12), through an index or by a scan.
+@setup people
+test an-order-by-and-a-limit {
+    DELETE FROM p ORDER BY name DESC LIMIT 2;
+    @changed 2
+    SELECT id FROM p;
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        4
+    }
+    DELETE FROM p WHERE city = 'Oslo' LIMIT 1;
+    @changed 1
+    SELECT id FROM p;
+    @columns id INTEGER
+    @rows {
+        2
+        4
+    }
+    DELETE FROM p LIMIT 0;
+    @changed 0
+    DELETE FROM p WHERE id > 0 ORDER BY id DESC LIMIT 1 OFFSET 1;
+    @changed 1
+    SELECT id FROM p;
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    DELETE FROM p ORDER BY nope LIMIT 1;
+                           ^^^^
+    @error Name NoColumn "nope"
+}
+
+# A LIMIT alone takes the rows of lowest row id, whichever way the WHERE reads.
+test a-limit-alone-deletes-the-rows-of-lowest-id {
+    CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER);
+    INSERT INTO u VALUES (5, 1), (1, 2), (4, 3), (2, 4), (3, 5);
+    DELETE FROM u WHERE id > 1 LIMIT 2;
+    @changed 2
+    SELECT id FROM u;
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+    }
+    DELETE FROM u WHERE id + 0 > 0 LIMIT 1;
+    @changed 1
+    SELECT id FROM u;
+    @columns id INTEGER
+    @rows {
+        2
+        3
+    }
 }

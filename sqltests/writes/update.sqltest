@@ -1,6 +1,6 @@
 # UPDATE (docs/sql-writes-plan.md, sections 7 and 8): assignments, the WHERE through
 # an index and not, a unique key shifted and swapped, a row written though unchanged,
-# and what is refused, each table read back with a SELECT.
+# an ORDER BY and a LIMIT, and what is refused, each table read back with a SELECT.
 
 setup people {
     CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, score REAL, UNIQUE (name));
@@ -208,5 +208,67 @@ test the-order-of-refusals {
     SELECT id, city FROM p WHERE city = 'Paris';
     @rows {
         3, 'Paris'
+    }
+}
+
+# A tail takes the rows a query with it would (docs/sql-order-limit-plan.md, section
+# 12): the window of the rows sorted by the keys, or with no ORDER BY the rows of
+# lowest id; `@changed` counts the window's rows.
+@setup people
+test an-order-by-and-a-limit {
+    UPDATE p SET score = 0.0 ORDER BY score DESC LIMIT 2;
+    @changed 2
+    SELECT id, score FROM p;
+    @columns id INTEGER, score REAL
+    @rows {
+        1, 1.0
+        2, 0.0
+        3, NULL
+        4, 0.0
+    }
+    UPDATE p SET score = -1.0 WHERE city = 'Oslo' LIMIT 1;
+    @changed 1
+    UPDATE p SET name = 'x' WHERE id > 0 ORDER BY id LIMIT 0;
+    @changed 0
+    UPDATE p SET score = 9.0 ORDER BY name LIMIT 2 OFFSET 1;
+    @changed 2
+    SELECT id, score FROM p;
+    @columns id INTEGER, score REAL
+    @rows {
+        1, 9.0
+        2, 9.0
+        3, NULL
+        4, 0.0
+    }
+    UPDATE p SET score = 1.0 ORDER BY name LIMIT 1 OFFSET 9;
+    @changed 0
+}
+
+# The keys and the window are settled before the first edit: a key shifted by the
+# assignment is sorted as read, and a key that fails changes nothing.
+@setup people
+test the-tail-sees-the-rows-as-read {
+    UPDATE p SET id = id + 10 ORDER BY id DESC LIMIT 2;
+    @changed 2
+    SELECT id FROM p;
+    @columns id INTEGER
+    @rows {
+        1
+        13
+        14
+        2
+    }
+    UPDATE p SET score = 0.0 ORDER BY 1 / (id - 1) LIMIT 1;
+                                      ^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    UPDATE p SET name = 'Ann' ORDER BY id LIMIT 2;
+    @error Db Duplicate { index: "p_name_key", row: 1 }
+    SELECT id, name, score FROM p;
+    @columns id INTEGER, name TEXT, score REAL
+    @rows {
+        1, 'Ann', 1.0
+        13, 'Cy', NULL
+        14, NULL, 4.5
+        2, 'bob', 2.0
     }
 }

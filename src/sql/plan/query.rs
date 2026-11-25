@@ -1,18 +1,23 @@
 //! Planning a query (`docs/sql-expressions-plan.md`, sections 2, 3 and 11): one
 //! `SELECT` on one table of the partition or one system table, with select items of
-//! `*`, `t.*` and expressions, and an optional `WHERE`. Its rows are read through an
-//! index if the `WHERE` names an indexed column as [`index`] says, and by a scan of
-//! every row otherwise (`docs/index-picking-plan.md`).
+//! `*`, `t.*` and expressions, an optional `WHERE`, and an optional `ORDER BY`,
+//! `LIMIT` and `OFFSET` ([`order`], `docs/sql-order-limit-plan.md`). Its rows are read
+//! through an index if the `WHERE` names an indexed column as [`index`] says, or if an
+//! index holds the order of a `LIMIT`'s keys, and by a scan of every row otherwise
+//! (`docs/index-picking-plan.md`).
 //!
 //! **The order of refusals.** What is not supported, by a walk that reads nothing:
 //! the parts of the query in the order written, then the forms of its expressions,
-//! the select items' and then the `WHERE`'s. Then the table. Then the select items and
-//! the `WHERE`, each bound from left to right. A value no parameter used is refused
-//! last, by the dispatch.
+//! the select items', the `WHERE`'s, the `ORDER BY` items' (a position among them, at
+//! its item), the `LIMIT`'s and the `OFFSET`'s. Then the table. Then the select items,
+//! the `WHERE` and each sort key, bound from left to right; then the `LIMIT` and the
+//! `OFFSET`. A value no parameter used is refused last, by the dispatch.
 
 use sqlparse::Span;
 use sqlparse::ast::{Expr, ExprKind, QualifiedName, Query, Select, SelectItem, TableRef};
 
+use super::index::Picked;
+use super::order::{self, Alias};
 use super::{Access, Node, Output, Source, index};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Tx, Type};
@@ -38,7 +43,8 @@ pub(super) fn query<C: Connector>(
 /// order written, then the forms of its expressions.
 pub(super) fn check(query: &Query) -> Result<(), Error> {
     check_parts(query)?;
-    check_forms(&query.select)
+    check_forms(&query.select)?;
+    order::check_forms(&query.order_by, query.limit.as_ref())
 }
 
 /// Plans `query`, which [`check`] has let through.
@@ -59,25 +65,51 @@ pub(super) fn checked<C: Connector>(
         None => source.name().to_string(),
     };
     let columns = source.columns();
-    let mut binder = Binder::new(tx.db().collations(), &columns, &goes_by, params, uses);
+    let collations = tx.db().collations();
+    let mut binder = Binder::new(collations, &columns, &goes_by, params, uses);
     let mut output = Vec::new();
+    // The aliased items, kept for the `ORDER BY` alone.
+    let mut aliases = (!query.order_by.is_empty()).then(Vec::new);
     for item in &select.projection {
-        items(&mut binder, text, &columns, &goes_by, item, &mut output)?;
+        items(
+            &mut binder,
+            text,
+            &columns,
+            &goes_by,
+            item,
+            &mut output,
+            &mut aliases,
+        )?;
     }
     let filter = match &select.selection {
         Some(selection) => Some(selection_of(&mut binder, selection)?),
         None => None,
     };
+    let aliases = aliases.unwrap_or_default();
+    let keys = order::keys(&mut binder, collations, &query.order_by, &aliases)?;
+    let mut binder = binder.without_columns();
+    let window = order::window(&mut binder, collations, query.limit.as_ref())?;
     // A system table has no index, and is always scanned.
-    let (access, filter) = match (&source, filter) {
-        (Source::Table(table), Some(filter)) => index::pick(table, tx.db().collations(), filter),
-        (_, filter) => (Access::Scan, filter),
+    let table = match &source {
+        Source::Table(table) => Some(table),
+        Source::System(_) => None,
     };
+    let picked = match (table, filter) {
+        (Some(table), Some(filter)) => index::pick(table, collations, filter),
+        (_, filter) => Picked {
+            access: Access::Scan,
+            filter,
+            fixed: Vec::new(),
+        },
+    };
+    let (access, filter, order) = order::access(table, collations, picked, keys, window);
     Ok(Node::Query {
         source,
         access,
         filter,
         output,
+        order,
+        window,
     })
 }
 
@@ -122,12 +154,6 @@ fn check_parts(query: &Query) -> Result<(), Error> {
     if !query.compounds.is_empty() {
         return unsupported("UNION", None);
     }
-    if let Some(first) = query.order_by.first() {
-        return unsupported("ORDER BY", Some(first.expr.span));
-    }
-    if let Some(limit) = &query.limit {
-        return unsupported("LIMIT", Some(limit.count.span));
-    }
     Ok(())
 }
 
@@ -161,7 +187,8 @@ fn source<C: Connector>(tx: &Tx<C>, name: &QualifiedName) -> Result<Source, Erro
     }
 }
 
-/// The result columns of one select item, pushed to `output`.
+/// The result columns of one select item, pushed to `output`; and an item named with
+/// `AS`, pushed to `aliases` if it is `Some`.
 fn items(
     binder: &mut Binder<'_>,
     text: &str,
@@ -169,6 +196,7 @@ fn items(
     goes_by: &str,
     item: &SelectItem,
     output: &mut Vec<Output>,
+    aliases: &mut Option<Vec<Alias>>,
 ) -> Result<(), Error> {
     match item {
         SelectItem::Wildcard => output.extend(all(columns)),
@@ -185,11 +213,19 @@ fn items(
                 }
                 (None, _) => text_of(text, expr),
             };
-            output.push(Output {
-                name,
-                ty: typed.ty,
-                value: *typed.bound,
-            });
+            let ty = typed.ty;
+            let value = match (alias, aliases.as_mut()) {
+                (Some(alias), Some(aliases)) => {
+                    let value = (*typed.bound).clone();
+                    aliases.push(Alias {
+                        name: alias.clone(),
+                        typed,
+                    });
+                    value
+                }
+                _ => *typed.bound,
+            };
+            output.push(Output { name, ty, value });
         }
     }
     Ok(())

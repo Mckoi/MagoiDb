@@ -157,7 +157,8 @@ fn the_plans_debug_form() {
         span: Span { start: 39, end: 48 } }] }), \
         output: [Output { name: \"a\", ty: Some(Integer), value: Column(0) }, \
         Output { name: \"b + 1\", ty: Some(Integer), value: Arithmetic { op: Add, \
-        left: Column(1), right: Const(Integer(1)), span: Span { start: 10, end: 15 } } }] }";
+        left: Column(1), right: Const(Integer(1)), span: Span { start: 10, end: 15 } } }], \
+        order: [], window: None }";
     assert_eq!(format!("{plan:?}"), want);
     assert!(format!("{plan:#?}").contains("source: Table(\n        \"t\",\n    ),"));
     let prepared =
@@ -176,7 +177,7 @@ fn the_plans_debug_form() {
     let want = "Query { source: Table(\"k\"), access: Index { index: \"k_pkey\", ranges: [\
         Range { from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, \
         filter: None, output: [Output { name: \"id\", ty: Some(Integer), value: Column(0) }, \
-        Output { name: \"v\", ty: Some(Text), value: Column(1) }] }";
+        Output { name: \"v\", ty: Some(Text), value: Column(1) }], order: [], window: None }";
     assert_eq!(format!("{plan:?}"), want);
     assert_eq!(
         Span::new(39, 48),

@@ -103,6 +103,29 @@ impl Typed {
             collation: None,
         }
     }
+
+    /// The collation a sort key of this value is compared by: the comparison's rule
+    /// with one operand (`docs/sql-order-limit-plan.md`, section 3). For TEXT a written
+    /// `COLLATE`, else the column's own if the value is a column, else `binary`;
+    /// `None` for any other type. One the handle lacks is [`NameError::NoCollation`],
+    /// at `span`, the sort key's.
+    pub(in crate::sql) fn key_collation(
+        &self,
+        collations: &Collations,
+        span: Span,
+    ) -> Result<Option<String>, Error> {
+        if self.ty != Some(Type::Text) {
+            return Ok(None);
+        }
+        let name = match self.collation.as_deref() {
+            Some(Origin::Written { name, .. } | Origin::Column(name)) => name.as_str(),
+            None => DEFAULT_COLLATION,
+        };
+        if !collations.contains(name) {
+            return Err(Error::name(NameError::NoCollation, name, span));
+        }
+        Ok(Some(name.to_string()))
+    }
 }
 
 /// What binding a form gives.
@@ -132,6 +155,15 @@ impl<'a> Binder<'a> {
             goes_by,
             params,
             uses,
+        }
+    }
+
+    /// The binder for what names no column, a `LIMIT` and its `OFFSET`: the same name
+    /// to go by, collations and parameters, and no columns.
+    pub(in crate::sql) fn without_columns(self) -> Self {
+        Self {
+            columns: &[],
+            ..self
         }
     }
 

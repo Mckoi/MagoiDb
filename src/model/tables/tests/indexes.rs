@@ -296,7 +296,7 @@ fn ids(iter: Result<crate::model::tables::IndexRows<'_>, crate::magoi::Error>) -
 }
 
 /// Every read of every index against the model: the whole order, the length, a
-/// position, and a range from random bounds.
+/// position, and a range from random bounds, forwards and backwards.
 fn check(reads: &impl Reads, table: &Table, rows: &Rows, rng: &mut Rng) {
     for index in table.indexes() {
         let order = expected(table, index, rows);
@@ -360,6 +360,18 @@ fn check(reads: &impl Reads, table: &Table, rows: &Rows, rng: &mut Rng) {
             expected,
             "index {name} from {from:?} to {to:?}"
         );
+        let mut reversed = expected;
+        reversed.reverse();
+        assert_eq!(
+            reads.range_rev(
+                table,
+                name,
+                from.as_ref().map(Vec::as_slice),
+                to.as_ref().map(Vec::as_slice)
+            ),
+            reversed,
+            "index {name} backwards from {from:?} to {to:?}"
+        );
         let from_key: Vec<u64> = order
             .iter()
             .copied()
@@ -383,6 +395,13 @@ trait Reads {
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
     ) -> Vec<u64>;
+    fn range_rev(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Vec<u64>;
     fn len(&self, table: &Table, index: &str) -> u64;
     fn at(&self, table: &Table, index: &str, position: u64) -> Option<u64>;
 }
@@ -393,6 +412,15 @@ impl Reads for crate::model::tables::Tx<Sim> {
     }
     fn range(&self, t: &Table, i: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> Vec<u64> {
         ids(self.index_range(t, i, from, to))
+    }
+    fn range_rev(
+        &self,
+        t: &Table,
+        i: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Vec<u64> {
+        ids(self.index_range_rev(t, i, from, to))
     }
     fn len(&self, table: &Table, index: &str) -> u64 {
         self.index_len(table, index).unwrap()
@@ -408,6 +436,15 @@ impl Reads for crate::model::tables::View<Sim> {
     }
     fn range(&self, t: &Table, i: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> Vec<u64> {
         ids(self.index_range(t, i, from, to))
+    }
+    fn range_rev(
+        &self,
+        t: &Table,
+        i: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Vec<u64> {
+        ids(self.index_range_rev(t, i, from, to))
     }
     fn len(&self, table: &Table, index: &str) -> u64 {
         self.index_len(table, index).unwrap()

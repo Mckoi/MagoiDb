@@ -1218,6 +1218,21 @@ impl<C: Connector> Tx<C> {
         ix.range(&self.tx, &shape, from, to)
     }
 
+    /// The row ids [`index_range`](Self::index_range) gives for the same bounds, last
+    /// to first: the index's order reversed, read backward in pieces of up to 4,096
+    /// bytes, each the one that ends where the last began.
+    pub fn index_range_rev(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexRows<'_>, magoi::Error> {
+        let shape = self.open(table)?;
+        let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
+        ix.range_rev(&self.tx, &shape, from, to)
+    }
+
     /// How many rows the index named `index` holds: every row of the table.
     pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, magoi::Error> {
         self.open(table)?;
@@ -1564,6 +1579,20 @@ impl<C: Connector> View<C> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.range(&self.view, &table.shape(), from, to)
+    }
+
+    /// The row ids of the index named `index` between two bounds, last to first, as
+    /// [`Tx::index_range_rev`] gives them.
+    pub fn index_range_rev(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexRows<'_>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
+        ix.range_rev(&self.view, &table.shape(), from, to)
     }
 
     /// How many rows the index named `index` holds.

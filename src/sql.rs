@@ -1,5 +1,6 @@
 //! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
-//! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`): a statement
+//! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
+//! `docs/sql-order-limit-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -50,16 +51,25 @@
 //! `system.indexes` and `system.index_columns`. They list themselves, and none can be
 //! written.
 //!
-//! **Queries.** `SELECT <items> FROM [system.]<table> [[AS] alias] [WHERE <expression>]`:
-//! one table, read through one index if the `WHERE` compares an indexed column with a
-//! constant, the index picked by a rule from the schema alone and the rest of the
-//! `WHERE` kept as a filter, and read whole by a scan otherwise; both give the same
-//! rows, in an order not promised (`docs/index-picking-plan.md`). Every expression is
+//! **Queries.** `SELECT <items> FROM [system.]<table> [[AS] alias] [WHERE <expression>]
+//! [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]`: one table, read through one index
+//! if the `WHERE` compares an indexed column with a constant, the index picked by a rule
+//! from the schema alone and the rest of the `WHERE` kept as a filter, and read whole by
+//! a scan otherwise; both give the same rows (`docs/index-picking-plan.md`). The rows
+//! the `WHERE` keeps are sorted by the order an index keeps, `DESC` its exact reverse,
+//! and cut to the window, and only then are the select items evaluated, for the rows
+//! returned. A `LIMIT` and an `OFFSET` are INTEGER constants settled when the plan is
+//! made; a `LIMIT` with no `ORDER BY` takes the rows of lowest row id; with an `ORDER
+//! BY` and a `LIMIT`, an index that holds the order is read in it, forwards or
+//! backwards, and stops early, under a budget of rows read by id past which it sorts
+//! (`docs/sql-order-limit-plan.md`). Rows that tie in every key come in no promised
+//! order; with neither part, no order is promised. Every expression is
 //! given a type when the plan is made, and nothing converts by itself ([`Error::Type`]); NULL is
 //! three-valued, and `WHERE` keeps a row whose value is TRUE; two values of one type
 //! compare as an index of `tables` orders them (`tables::Collations::compare`), an
 //! INTEGER and a REAL exactly as numbers. A value that cannot be computed is an error
-//! when a row reaches it ([`Error::Evaluation`]). A parameter takes its value, and its
+//! when a row reaches it ([`Error::Evaluation`]), or for a `LIMIT` or an `OFFSET` when
+//! the plan is made. A parameter takes its value, and its
 //! value's type, when the plan is made ([`Params`]).
 //!
 //! **Writes.** `INSERT INTO t [(columns)] VALUES (...), ...` or `INSERT ... query`,
@@ -73,8 +83,8 @@
 //! `update_rows`, `delete_rows`), which checks the whole statement, each unique key as
 //! the statement leaves the table, before its first edit. So a write refused anywhere
 //! changes nothing, an `UPDATE` never reads a row it wrote, and `SET id = id + 1` runs.
-//! [`ResultSet::rows_changed`] counts the rows written. A write's `ORDER BY` and `LIMIT`
-//! are refused.
+//! [`ResultSet::rows_changed`] counts the rows written. An `UPDATE` and a `DELETE` take
+//! a query's `ORDER BY` and `LIMIT`, and write the window's rows.
 //!
 //! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
 //! one table, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is

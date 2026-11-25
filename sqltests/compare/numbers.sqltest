@@ -68,3 +68,47 @@ test constants {
         2, 1.5
     }
 }
+
+# Sorted, each column is in its own type's order; with INTEGER ties, the REALs at
+# their edges in `total_cmp`'s order.
+@setup pairs
+test sorted-by-both {
+    SELECT i, r FROM p ORDER BY i, r;
+    @columns i INTEGER, r REAL
+    @rows ordered {
+        -9223372036854775808, -inf
+        -9223372036854775808, -9.223372036854776e18
+        -2, -1.5
+        -1, -1.5
+        0, -0.0
+        0, 0.0
+        1, NULL
+        1, -NaN
+        1, inf
+        1, NaN
+        2, 1.5
+        9007199254740992, 9007199254740992.0
+        9007199254740993, 9007199254740992.0
+        9223372036854775807, 9.223372036854775e18
+        9223372036854775807, 9.223372036854776e18
+    }
+    SELECT i, r FROM p ORDER BY r DESC, i;
+    @columns i INTEGER, r REAL
+    @rows ordered {
+        1, NaN
+        1, inf
+        9223372036854775807, 9.223372036854776e18
+        9223372036854775807, 9.223372036854775e18
+        9007199254740992, 9007199254740992.0
+        9007199254740993, 9007199254740992.0
+        2, 1.5
+        0, 0.0
+        0, -0.0
+        -2, -1.5
+        -1, -1.5
+        -9223372036854775808, -9.223372036854776e18
+        -9223372036854775808, -inf
+        1, -NaN
+        1, NULL
+    }
+}

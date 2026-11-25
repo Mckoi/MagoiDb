@@ -13,13 +13,23 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
-None. The last plan, writing rows through SQL (`docs/sql-writes-plan.md`: `INSERT`, `UPDATE` and
+One: functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's order), written
+on 25 November 2026 and not started. The user confirmed its seventeen assumptions as written
+the same day, so it is ready to build from its step 1.
+
+The last plan built, `ORDER BY`, `LIMIT` and `OFFSET` (`docs/sql-order-limit-plan.md`, step 2
+of section 7's order, on a query and on an `UPDATE` and a `DELETE`, with a backward read of an
+index added to `tables` and `collections`), was built on 25 November 2026, every step. At its step 4
+gate the user kept the budget of the index path at `n / WALK_FACTOR` rows read by id. Its
+section 19 lists what it leaves for later.
+
+The plan before it, writing rows through SQL (`docs/sql-writes-plan.md`: `INSERT`, `UPDATE` and
 `DELETE` in `db::sql`, step 1 of section 7's order, on three batch calls new in `tables`,
 `insert_rows`, `update_rows` and `delete_rows`, so that a refused statement of several rows
 changes nothing), was built on 25 November 2026, every step; at its step 1 gate the user took the
 batch calls as built. Its section 18 lists what it leaves for later.
 
-The plan before it, the single-server system (`docs/single-server-plan.md`), was
+Before that, the single-server system (`docs/single-server-plan.md`), was
 built on 24 November 2026: at its step 2 gate the user kept the preset's three settings at their
 defaults, and at its step 4 gate kept `write_linked`. Its section 14 lists what it leaves for
 later (section 5 below).
@@ -32,8 +42,14 @@ later (section 5 below).
 
 ## 3. Waiting for the user's decision
 
-Nothing at present. The fifteen assumptions of `docs/sql-writes-plan.md` were answered on 25
-November 2026 (section 1). Before them, the last item, the sync-thread plan's step 5 (the lookup service and the
+None. The seventeen assumptions of `docs/sql-functions-plan.md` were answered on 25 November
+2026, all confirmed as written: the list of functions, `LIKE` compared by a column's collation,
+and the two calls it asks of `tables::Collations` among them.
+
+The budget of an index read in a statement's order (`docs/sql-order-limit-plan.md`, step
+4 gate) was answered on 25 November 2026: it stays at `n / WALK_FACTOR` rows read by id.
+
+The fifteen assumptions of `docs/sql-writes-plan.md` were answered on 25 November 2026. Before them, the last item, the sync-thread plan's step 5 (the lookup service and the
 partition server syncing through jobs like the block server), which its missed step 4 gate left
 to the user, was decided on 24 November 2026: it is kept (`docs/sync-thread-plan.md`). The one
 before it, a failed apply inside a record handle's `write` or `append` (raised by the append
@@ -179,7 +195,17 @@ one (the user, 23 November 2026: later work), which nothing in the dialect can d
 as a list of their own in the schema; `EXPLAIN` and a call that runs a plan made by `create_plan`;
 plans kept across calls; what a read of a system table costs (every schema at each read), a
 filter taken into the read, more system tables, and stored ones, which the user set aside; syntax
-for an index's form of slots; and a scenario in the load tool.
+for an index's form of slots; and a scenario in the load tool. `ORDER BY`, `LIMIT` and `OFFSET`
+are built (`docs/sql-order-limit-plan.md`), and its section 19 lists what it leaves: a count of a
+range, so that the planner can weigh the `WHERE`'s index against one that holds the order (it keeps
+the `WHERE`'s); the order as a line of the picking rule; an index that holds only the first keys,
+with a sort inside each group; keys past a unique index's columns dropped; carrying on from where
+an index read gave up in place of starting again; an index path without a `LIMIT`, for a result
+read as the caller asks; ties settled by the row id; `NULLS FIRST`, `NULLS LAST`, a column's
+position and `LIMIT a, b`; indexes in descending order; a sort larger than memory; a read of chosen
+columns; a key compared without finding its collation by name each time; `DISTINCT`, `GROUP BY`
+and aggregates, whose `ORDER BY` sorts the rows they make; `@plan` in the script files; and a
+scenario in the load tool, with `WALK_FACTOR`'s number, which the budget now leans on too.
 
 **Index intersection**, two indexes for one `AND` (index picking, section 14; talked through with
 the user on 24 November 2026). For `WHERE a = 10 AND b = 50` with an index on each column, a plan
@@ -275,12 +301,17 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    which checks the whole statement, each unique key as the statement leaves the table, before
    its first edit. A column an `INSERT` leaves out is NULL until `DEFAULT` exists; the application
    makes its keys (the guide's "Making keys"). The `ORDER BY ... LIMIT` of an `UPDATE` or a
-   `DELETE` waits for step 2, and the plan's section 18 lists the rest left for later.
-2. **`ORDER BY`, `LIMIT` and `OFFSET`.** The planner and the executor. `Ids::InIndexOrder` is
-   there for an index to give the order and for a read that stops early, built by no plan; the
-   executor has no sort. A wide range read in the index's order is a search for every row, which
-   the choice weighs against sorting the result (index picking, section 14).
-3. **Functions and `LIKE`.** The planner and the evaluator. There is no machinery for functions:
+   `DELETE` came with step 2, and the plan's section 18 lists the rest left for later.
+2. **`ORDER BY`, `LIMIT` and `OFFSET`.** Built (`docs/sql-order-limit-plan.md`, 25 November
+   2026), on a query and on an `UPDATE` and a `DELETE`: a sort by the order an index keeps, a
+   window settled when the plan is made, a `LIMIT` alone in row id order, and with a `LIMIT` an
+   index that holds the order read in it, forwards or backwards (`Tx::index_range_rev`, new in
+   `tables`, on `FixedList::range_rev`), under a budget of `n / WALK_FACTOR` rows read by id past
+   which it sorts. The user kept that budget at its step 4 gate, and its section 19 lists the rest
+   left for later: a count of a range to weigh one index against another, an index that holds
+   only the first keys, carrying on in place of starting again, and others.
+3. **Functions and `LIKE`.** Planned (`docs/sql-functions-plan.md`, 25 November 2026), not
+   started, its seventeen assumptions confirmed. The planner and the evaluator. There is no machinery for functions:
    every call is refused, `count(*)` included. Aggregates are functions of a kind, so the names,
    the types of the arguments and of the results are settled here first. `LIKE 'ab%'` can then
    read a prefix of text through an index (index picking, section 14).

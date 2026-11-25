@@ -174,3 +174,55 @@ test a-value-of-the-wrong-type {
         1
     }
 }
+
+# A LIMIT and an OFFSET take parameters, numbered after the WHERE's and the sort
+# keys'; a parameter as a sort key is a value, which orders nothing.
+@setup one
+test in-a-limit-and-an-offset {
+    INSERT INTO one VALUES (2, 'b'), (3, 'c'), (4, 'd');
+    @params 1, 2, 1
+    SELECT x FROM one WHERE x > ? ORDER BY x DESC LIMIT ? OFFSET ?;
+    @columns x INTEGER
+    @rows ordered {
+        3
+        2
+    }
+    @params 1, 'c', 2, 1
+    SELECT x FROM one WHERE x > ?1 ORDER BY t < ?, x LIMIT ? OFFSET ?;
+    @columns x INTEGER
+    @rows ordered {
+        4
+        2
+    }
+    @params 2
+    SELECT x FROM one LIMIT ?1 OFFSET ?1;
+    @columns x INTEGER
+    @rows ordered {
+        3
+        4
+    }
+    @params 'x'
+    SELECT x FROM one ORDER BY ?;
+    @columns x INTEGER
+    @rows ordered {
+        1
+        2
+        3
+        4
+    }
+    @params NULL
+    SELECT x FROM one LIMIT ?;
+                            ^
+    @error Invalid "`LIMIT` is NULL"
+    @params 'x'
+    SELECT x FROM one LIMIT 1 OFFSET ?;
+                                     ^
+    @error Type "`OFFSET` takes an INTEGER" TEXT
+    SELECT x FROM one LIMIT ?;
+                            ^
+    @error Parameter NoValue ?1
+    @params 1, 2
+    SELECT x FROM one LIMIT ?2;
+    @error Parameter Unused ?1
+    @span none
+}

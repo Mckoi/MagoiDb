@@ -1,0 +1,390 @@
+//! The scan as the oracle of a tail (`docs/sql-order-limit-plan.md`, sections 13 and
+//! 16, `order_oracle`): `oracle`'s twins and `model`'s rows, random `WHERE`s as
+//! `oracle` makes them, random sort keys (an index's columns in order, other columns,
+//! `model`'s random expressions, both directions, a written collation now and then),
+//! and a random `LIMIT` and `OFFSET` two times in three.
+//!
+//! - **The scan gives the reference's rows**: `model`'s evaluator and a stable sort the
+//!   test writes with `reference_cmp`, over the rows in row id order, then cut; or the
+//!   same error, raised in the order the executor evaluates (the filter and the keys of
+//!   each row in turn, then the outputs of the window's rows; a `LIMIT` alone stops the
+//!   filter once the window is full). Ties come as the stable sort leaves them.
+//! - **With `id` as the last key**, the order is total: the indexed twin gives the
+//!   scan's rows, at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`; where the scan
+//!   fails, an error some row gives, or the rows of the reference that passes over a
+//!   row whose `WHERE` fails.
+//! - **Without it**, the rule for ties: the window's rows have the reference's keys
+//!   place by place, a row that ties with none outside the window is among them, and
+//!   each is a row the `WHERE` keeps, with its own outputs.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, write};
+use super::oracle::{indexes, random_where, twins};
+use super::support::setup_tables;
+use crate::model::tables::{Type, Value};
+use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::{self, Error, Params};
+use crate::test_support::{Rng, reference_cmp};
+
+/// A sort key: its expression, whether its TEXT is compared under `nocase`, and
+/// whether it is `DESC`.
+struct Key {
+    x: E,
+    nocase: bool,
+    descending: bool,
+}
+
+/// Random keys: an index's first columns in order, one direction, one time in three;
+/// else one to three of bare columns, columns with a written collation and random
+/// expressions of `model`'s generator. Then `id`, if `total`.
+fn random_keys(g: &mut Gen, total: bool) -> Vec<Key> {
+    let mut keys = Vec::new();
+    let column = |c: usize| e(K::Col(c));
+    if g.rng.one_in(3) {
+        let all = indexes();
+        let index = &all[g.rng.below(all.len() as u64) as usize];
+        let n = 1 + g.rng.below(index.columns().len() as u64) as usize;
+        let descending = g.rng.one_in(2);
+        for name in &index.columns()[..n] {
+            let c = COLUMNS.iter().position(|col| col.0 == name).unwrap();
+            keys.push((column(c), descending));
+        }
+    } else {
+        for _ in 0..1 + g.rng.below(3) {
+            let c = g.rng.below(COLUMNS.len() as u64) as usize;
+            let x = match g.rng.below(6) {
+                0..=2 => column(c),
+                3 if COLUMNS[c].1 == Type::Text => e(K::Collate(
+                    Box::new(column(c)),
+                    g.pick(&["binary", "nocase"]),
+                )),
+                _ => {
+                    let ty = g.any_type();
+                    let x = g.of(ty, 2);
+                    // A bare INTEGER is a position, refused: make it an expression.
+                    if x.is_integer_literal() {
+                        e(K::Neg(Box::new(x)))
+                    } else {
+                        x
+                    }
+                }
+            };
+            keys.push((x, g.rng.one_in(2)));
+        }
+    }
+    if total {
+        keys.push((column(0), g.rng.one_in(2)));
+    }
+    keys.into_iter()
+        .map(|(x, descending)| Key {
+            nocase: key_collation(&x) == "nocase",
+            x,
+            descending,
+        })
+        .collect()
+}
+
+/// Two rows' key values compared, key by key.
+fn compare(keys: &[Key], a: &[Value], b: &[Value]) -> Ordering {
+    for (key, (x, y)) in keys.iter().zip(a.iter().zip(b)) {
+        let o = reference_cmp(key.nocase, x, y);
+        let o = if key.descending { o.reverse() } else { o };
+        if o.is_ne() {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// A row the reference keeps: its id, its key values and its row.
+struct Kept<'a> {
+    id: i64,
+    keys: Vec<Value>,
+    row: &'a [Value],
+}
+
+fn id_of(row: &[Value]) -> i64 {
+    match row[0] {
+        Value::Integer(i) => i,
+        _ => unreachable!(),
+    }
+}
+
+/// What the reference gives for the statement: its window of rows, each the `id` and
+/// the outputs, with the key values of each, and every row kept, sorted; or the first
+/// error in the executor's order. `alone` for a plan whose keys all fold to constants,
+/// a `LIMIT` alone, which stops the `WHERE` once the window is full. With
+/// `skip_failing`, a row whose `WHERE` fails is passed over.
+#[allow(clippy::type_complexity)]
+fn reference<'a>(
+    rows: &'a [Vec<Value>],
+    filter: Option<&E>,
+    keys: &[Key],
+    outputs: &[E],
+    window: Option<(u64, u64)>,
+    alone: bool,
+    skip_failing: bool,
+) -> Result<(Vec<Vec<Value>>, Vec<Vec<Value>>, Vec<Kept<'a>>), Failure> {
+    let mut kept: Vec<Kept<'a>> = Vec::new();
+    let alone = alone && window.is_some();
+    if window.is_none_or(|(_, count)| count > 0) {
+        for row in rows {
+            if let Some((offset, count)) = window
+                && alone
+                && kept.len() as u64 == offset + count
+            {
+                break;
+            }
+            if let Some(filter) = filter {
+                match model::eval(filter, row) {
+                    Err(_) if skip_failing => continue,
+                    Err(f) => return Err(f),
+                    Ok(v) if truth(&v) != Some(true) => continue,
+                    Ok(_) => {}
+                }
+            }
+            let values = keys
+                .iter()
+                .map(|k| model::eval(&k.x, row))
+                .collect::<Result<_, _>>()?;
+            kept.push(Kept {
+                id: id_of(row),
+                keys: values,
+                row,
+            });
+        }
+    }
+    kept.sort_by(|a, b| compare(keys, &a.keys, &b.keys));
+    let (offset, count) = window.unwrap_or((0, u64::MAX));
+    let (offset, count) = (offset as usize, count.min(usize::MAX as u64) as usize);
+    let in_window: Vec<&Kept<'a>> = kept.iter().skip(offset).take(count).collect();
+    let mut made = Vec::new();
+    let mut key_values = Vec::new();
+    for k in &in_window {
+        let mut out = vec![Value::Integer(k.id)];
+        for o in outputs {
+            out.push(model::eval(o, k.row)?);
+        }
+        made.push(out);
+        key_values.push(k.keys.clone());
+    }
+    Ok((made, key_values, kept))
+}
+
+/// The rows of a run, or its evaluation error.
+fn result(run: Result<sql::ResultSet, Error>, text: &str) -> Result<Vec<Vec<Value>>, Failure> {
+    match run {
+        Ok(result) => Ok(result.rows().to_vec()),
+        Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// Every error any row can give, of its `WHERE`, its keys or its outputs.
+fn every_failure(
+    rows: &[Vec<Value>],
+    filter: Option<&E>,
+    keys: &[Key],
+    outputs: &[E],
+) -> BTreeSet<Failure> {
+    let mut all = BTreeSet::new();
+    for row in rows {
+        let xs = filter
+            .into_iter()
+            .chain(keys.iter().map(|k| &k.x))
+            .chain(outputs);
+        for x in xs {
+            if let Err(f) = model::eval(x, row) {
+                all.insert(f);
+            }
+        }
+    }
+    all
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    statements: u64,
+    total: u64,
+    windows: u64,
+    scan_failed: u64,
+    in_index_order: BTreeMap<&'static str, u64>,
+    ties_at_the_edge: u64,
+    index_ran_where_scan_failed: u64,
+    rows: u64,
+}
+
+#[test]
+fn a_tail_through_an_index_gives_what_the_scan_gives() {
+    let (_c, _magoi, db) = setup_tables("sql_order_oracle");
+    let mut rng = Rng::new(811);
+    let rows = model::rows(&mut rng, 60);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    let mut seen = Seen::default();
+    let indexes = indexes();
+    for _ in 0..800 {
+        let mut g = Gen { rng: &mut rng };
+        let mut filter = (!g.rng.one_in(5)).then(|| random_where(&mut g, &indexes));
+        let total = g.rng.one_in(2);
+        let mut keys = random_keys(&mut g, total);
+        let window = (!g.rng.one_in(3)).then(|| {
+            let count = g.rng.below(9);
+            let offset = if g.rng.one_in(2) { 0 } else { g.rng.below(5) };
+            (offset, count)
+        });
+        let mut outputs: Vec<E> = (0..g.rng.below(3))
+            .map(|_| {
+                let ty = g.any_type();
+                g.of(ty, 2)
+            })
+            .collect();
+        let mut text = String::from("SELECT id");
+        for o in &mut outputs {
+            text.push_str(", ");
+            write(o, &mut text);
+        }
+        let from = text.len();
+        text.push_str(" FROM sc");
+        if let Some(filter) = &mut filter {
+            text.push_str(" WHERE ");
+            write(filter, &mut text);
+        }
+        text.push_str(" ORDER BY ");
+        for (i, key) in keys.iter_mut().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            write(&mut key.x, &mut text);
+            if key.descending {
+                text.push_str(" DESC");
+            }
+        }
+        if let Some((offset, count)) = window {
+            text.push_str(&format!(" LIMIT {count} OFFSET {offset}"));
+        }
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        seen.statements += 1;
+        seen.total += u64::from(total);
+        seen.windows += u64::from(window.is_some());
+        // The scan, against the reference.
+        let prepared = sql::prepare(&text).unwrap();
+        let scan_plan = format!(
+            "{:?}",
+            sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
+        );
+        let alone = scan_plan.contains(", order: [], ");
+        let want = reference(
+            &rows,
+            filter.as_ref(),
+            &keys,
+            &outputs,
+            window,
+            alone,
+            false,
+        );
+        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        match (&scan, &want) {
+            (Ok(got), Ok((made, _, _))) => assert_eq!(got, made, "{text}"),
+            (Err(f), Err(g)) => assert_eq!(f, g, "{text}"),
+            other => panic!("{text}: {:?}", other.0),
+        }
+        seen.scan_failed += u64::from(scan.is_err());
+        // The indexed twin, three ways.
+        let prepared = sql::prepare(&on_index).unwrap();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let debug = format!("{plan:?}");
+        for ids in ["InIndexOrder", "InReverseOrder"] {
+            if debug.contains(&format!("ids: {ids}")) {
+                *seen.in_index_order.entry(ids).or_default() += 1;
+            }
+        }
+        let failures = every_failure(&rows, filter.as_ref(), &keys, &outputs);
+        let alternative = reference(&rows, filter.as_ref(), &keys, &outputs, window, alone, true);
+        let keyed = reference(&rows, filter.as_ref(), &keys, &[], window, alone, true);
+        for factor in [0, WALK_FACTOR, u64::MAX] {
+            let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+            let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+            let context = format!("{on_index} with {factor}");
+            match (&scan, &got) {
+                (_, Err(f)) => {
+                    assert!(
+                        scan.is_err() || !total,
+                        "{context}: failed where the scan ran"
+                    );
+                    assert!(failures.contains(f), "{context}: {f:?}");
+                }
+                (Ok(scanned), Ok(got)) if total => assert_eq!(got, scanned, "{context}"),
+                (Err(_), Ok(got)) if total => {
+                    let Ok((made, _, _)) = &alternative else {
+                        panic!("{context}: ran where every reading fails: {got:?}");
+                    };
+                    assert_eq!(got, made, "{context}");
+                    seen.index_ran_where_scan_failed += u64::from(factor == 0);
+                }
+                (_, Ok(got)) => {
+                    // Ties: by the rule, against the reference that passes over a row
+                    // whose `WHERE` fails, which is the scan's where it runs. Its
+                    // outputs are left out: a tied row the index keeps in place of
+                    // another may give its outputs where the other fails.
+                    let Ok((made, key_values, kept)) = &keyed else {
+                        panic!("{context}: ran where every reading fails: {got:?}");
+                    };
+                    assert_eq!(got.len(), made.len(), "{context}");
+                    seen.index_ran_where_scan_failed += u64::from(factor == 0 && scan.is_err());
+                    let by_id: BTreeMap<i64, &Kept<'_>> = kept.iter().map(|k| (k.id, k)).collect();
+                    for (place, row) in got.iter().enumerate() {
+                        let k = by_id
+                            .get(&id_of(row))
+                            .unwrap_or_else(|| panic!("{context}: {row:?}"));
+                        assert_eq!(
+                            compare(&keys, &k.keys, &key_values[place]),
+                            Ordering::Equal,
+                            "{context}: {row:?} at {place}"
+                        );
+                        let outputs: Vec<Value> = outputs
+                            .iter()
+                            .map(|o| model::eval(o, k.row).unwrap())
+                            .collect();
+                        assert_eq!(row[1..], outputs, "{context}");
+                    }
+                    // A row of the window that ties with no row outside it is given.
+                    let (offset, count) = window.unwrap_or((0, u64::MAX));
+                    let outside: Vec<&Kept<'_>> = (kept.iter().enumerate())
+                        .filter(|(i, _)| {
+                            (*i as u64) < offset || *i as u64 >= offset.saturating_add(count)
+                        })
+                        .map(|(_, k)| k)
+                        .collect();
+                    let given: BTreeSet<i64> = got.iter().map(|r| id_of(r)).collect();
+                    for (row, values) in made.iter().zip(key_values) {
+                        let ties = outside
+                            .iter()
+                            .any(|o| compare(&keys, &o.keys, values).is_eq());
+                        if ties {
+                            seen.ties_at_the_edge += u64::from(factor == 0);
+                        } else {
+                            assert!(given.contains(&id_of(row)), "{context}: {row:?} left out");
+                        }
+                    }
+                }
+            }
+            if let Ok(got) = &got {
+                seen.rows += got.len() as u64;
+            }
+        }
+    }
+    eprintln!("order_oracle: {seen:?}");
+    assert!(seen.total > 300 && seen.windows > 450, "{seen:?}");
+    assert!(
+        seen.in_index_order.values().all(|&n| n > 15) && seen.in_index_order.len() == 2,
+        "{seen:?}"
+    );
+    assert!(
+        seen.scan_failed > 30 && seen.index_ran_where_scan_failed > 3 && seen.ties_at_the_edge > 20,
+        "{seen:?}"
+    );
+    assert!(seen.rows > 5_000, "{seen:?}");
+}

@@ -314,3 +314,29 @@ test what-a-source-query-must-give {
         1, NULL
     }
 }
+
+# A source query with a tail inserts the rows it gives, in its order, so that their
+# row ids rise with it; a LIMIT alone, read back, gives them in row id order.
+test a-source-query-with-a-tail {
+    CREATE TABLE s (k INTEGER, v TEXT);
+    INSERT INTO s VALUES (3, 'c'), (1, 'a'), (4, 'd'), (2, 'b');
+    CREATE TABLE u (k INTEGER, v TEXT);
+    INSERT INTO u SELECT k, v FROM s ORDER BY k DESC LIMIT 3;
+    @changed 3
+    SELECT k, v FROM u LIMIT 9;
+    @columns k INTEGER, v TEXT
+    @rows ordered {
+        4, 'd'
+        3, 'c'
+        2, 'b'
+    }
+    INSERT INTO u (v) SELECT v FROM s WHERE k > 1 ORDER BY v LIMIT 1 OFFSET 1;
+    @changed 1
+    SELECT k, v FROM u LIMIT 9 OFFSET 3;
+    @columns k INTEGER, v TEXT
+    @rows ordered {
+        NULL, 'c'
+    }
+    INSERT INTO u SELECT k, v FROM s LIMIT 0;
+    @changed 0
+}

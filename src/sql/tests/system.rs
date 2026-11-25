@@ -470,11 +470,15 @@ fn every_other_form_of_query_is_refused() {
             None,
         ),
         (
-            "SELECT * FROM system.tables ORDER BY name",
-            "ORDER BY",
-            Some("name"),
+            "SELECT * FROM system.tables ORDER BY 2",
+            "a column's position in ORDER BY",
+            Some("2"),
         ),
-        ("SELECT * FROM system.tables LIMIT 1", "LIMIT", Some("1")),
+        (
+            "SELECT * FROM system.tables ORDER BY name, (3) LIMIT 1",
+            "a column's position in ORDER BY",
+            Some("(3)"),
+        ),
         (
             "SELECT * FROM (SELECT * FROM system.tables) s",
             "a subquery in FROM",
@@ -495,6 +499,7 @@ fn every_other_form_of_query_is_refused() {
         "SELECT * FROM system.tables t",
         "SELECT * FROM system.tables AS x",
         "SELECT * FROM system.tables WHERE name = 'x'",
+        "SELECT * FROM system.tables ORDER BY name DESC LIMIT 1 OFFSET 1",
         "SELECT * FROM t",
     ] {
         run(&mut tx, text).unwrap();

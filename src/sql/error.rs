@@ -26,7 +26,8 @@ pub enum Error {
         name: String,
         span: Span,
     },
-    /// A statement that contradicts itself, or asks for what the layer refuses to do.
+    /// A statement that contradicts itself, or asks for what the layer refuses to do: a
+    /// `LIMIT` or an `OFFSET` below zero or NULL among them.
     Invalid { what: &'static str, span: Span },
     /// An expression of the wrong type, found when the plan is made. `what` says what
     /// was wanted (`` `WHERE` takes a BOOLEAN ``, `` `=` takes two values of one type
@@ -38,9 +39,9 @@ pub enum Error {
         found: Vec<Option<Type>>,
         span: Span,
     },
-    /// A value that cannot be computed, found when a row reaches it: `integer
-    /// overflow`, `division by zero`, a cast whose value does not convert. The span
-    /// is the form's.
+    /// A value that cannot be computed, found when a row reaches it, or for a `LIMIT`
+    /// or an `OFFSET` when the plan is made: `integer overflow`, `division by zero`, a
+    /// cast whose value does not convert. The span is the form's.
     Evaluation { what: &'static str, span: Span },
     /// A parameter of the statement with no value, or a value no parameter used.
     /// `name` is the parameter as numbered or named (`?2`, `:a`); `span` is the

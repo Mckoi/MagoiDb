@@ -12,16 +12,25 @@
 //!   or writes exactly the rows whose `WHERE` is TRUE (`docs/index-picking-plan.md`,
 //!   section 9).
 //!
+//! Half the statements have a tail (`docs/sql-order-limit-plan.md`, section 13): a
+//! `LIMIT` alone, or random bare columns and then `id` as the keys, so that the order
+//! is total, with a `LIMIT` and an `OFFSET`. The reference takes the rows a scan would:
+//! with keys every row the `WHERE` keeps, sorted and cut; with a `LIMIT` alone the rows
+//! of lowest id, the `WHERE` evaluated until the window is full. The index's plan is
+//! run at a factor of `WALK_FACTOR` too, where its budget can run out.
+//!
 //! `sc` has no unique key, and no statement assigns `id`, so no key is refused here;
 //! `write_model` has those.
+
+use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, truth, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
-use crate::sql::exec::run_with;
+use crate::sql::exec::{WALK_FACTOR, run_with};
 use crate::sql::{self, Error, Params};
-use crate::test_support::Rng;
+use crate::test_support::{Rng, reference_cmp};
 
 /// A twin's rows, each with its id.
 type Rows = Vec<(u64, Vec<Value>)>;
@@ -53,32 +62,151 @@ fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>
     (got, read(&tx, name), indexed)
 }
 
-/// The rows the reference gives for the statement: for each row whose `WHERE` is TRUE,
-/// its new values, or none for a `DELETE`; the others as they are. `None` if a row's
-/// `WHERE`, or a kept row's assignment, fails; with `skip_failing`, a row whose `WHERE`
-/// fails is left as it is instead.
+/// A write's tail, which `write_model` takes too: bare columns of `COLUMNS` as its keys, `id` last, or none for a
+/// `LIMIT` alone; and the window.
+#[derive(Debug, Clone)]
+pub(super) struct Tail {
+    /// Each key's column and whether it is `DESC`.
+    keys: Vec<(usize, bool)>,
+    offset: u64,
+    count: u64,
+}
+
+impl Tail {
+    /// A random tail one time in `one_in`: a `LIMIT` alone one time in three, else `id`
+    /// alone, or one or two other columns and then `id`; a count from 0 to 6 and an
+    /// offset from 0 to 3.
+    pub(super) fn random(g: &mut Gen, one_in: u64) -> Option<Tail> {
+        if !g.rng.one_in(one_in) {
+            return None;
+        }
+        let mut keys = Vec::new();
+        if !g.rng.one_in(3) {
+            // `id` alone one time in three, else other columns before it.
+            let others = if g.rng.one_in(3) {
+                0
+            } else {
+                1 + g.rng.below(2)
+            };
+            for _ in 0..others {
+                keys.push((
+                    1 + g.rng.below(COLUMNS.len() as u64 - 1) as usize,
+                    g.rng.one_in(2),
+                ));
+            }
+            keys.push((0, g.rng.one_in(2)));
+        }
+        let count = g.rng.below(7);
+        let offset = if g.rng.one_in(2) { 0 } else { g.rng.below(4) };
+        Some(Tail {
+            keys,
+            offset,
+            count,
+        })
+    }
+
+    /// The tail as SQL, after a space.
+    pub(super) fn write(&self, text: &mut String) {
+        if !self.keys.is_empty() {
+            let keys: Vec<String> = self
+                .keys
+                .iter()
+                .map(|&(c, desc)| format!("{}{}", COLUMNS[c].0, if desc { " DESC" } else { "" }))
+                .collect();
+            text.push_str(" ORDER BY ");
+            text.push_str(&keys.join(", "));
+        }
+        text.push_str(&format!(" LIMIT {} OFFSET {}", self.count, self.offset));
+    }
+
+    fn compare(&self, a: &[Value], b: &[Value]) -> Ordering {
+        for &(c, desc) in &self.keys {
+            let o = reference_cmp(COLUMNS[c].2 == Some("nocase"), &a[c], &b[c]);
+            let o = if desc { o.reverse() } else { o };
+            if o.is_ne() {
+                return o;
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+/// The positions among `rows`, which are in row id order, of the rows a statement
+/// with `tail` takes, `keep` saying whether a row's `WHERE` is TRUE (`None` where it
+/// fails): with no tail every row it keeps; with keys every row it keeps, sorted by a
+/// stable sort and cut to the window; with a `LIMIT` alone the first it keeps, the
+/// `WHERE` evaluated until the window is full. `None` if a `WHERE` evaluated fails,
+/// unless `skip_failing`, which passes over such a row.
+pub(super) fn taken(
+    rows: &[&Vec<Value>],
+    tail: Option<&Tail>,
+    mut keep: impl FnMut(&[Value]) -> Option<bool>,
+    skip_failing: bool,
+) -> Option<Vec<usize>> {
+    let mut kept = Vec::new();
+    if tail.is_some_and(|t| t.count == 0) {
+        return Some(kept);
+    }
+    let alone = tail.filter(|t| t.keys.is_empty());
+    for (k, row) in rows.iter().enumerate() {
+        if alone.is_some_and(|t| kept.len() as u64 == t.offset + t.count) {
+            break;
+        }
+        match keep(row) {
+            None if skip_failing => {}
+            None => return None,
+            Some(true) => kept.push(k),
+            Some(false) => {}
+        }
+    }
+    if let Some(tail) = tail {
+        kept.sort_by(|&a, &b| tail.compare(rows[a], rows[b]));
+        let (offset, count) = (tail.offset as usize, tail.count as usize);
+        kept = kept.into_iter().skip(offset).take(count).collect();
+    }
+    Some(kept)
+}
+
+/// The `Debug` form of the plan of `text` on `db`'s head.
+fn plan_of(db: &Db<Sim>, text: &str) -> String {
+    let tx = db.begin().unwrap();
+    let prepared = sql::prepare(text).unwrap();
+    format!(
+        "{:?}",
+        sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
+    )
+}
+
+/// The rows the reference gives for the statement: for each row it takes, its new
+/// values, or none for a `DELETE`; the others as they are. `None` if a row's `WHERE`,
+/// or a taken row's assignment, fails; with `skip_failing`, a row whose `WHERE` fails
+/// is left as it is instead.
 fn reference(
     rows: &[(u64, Vec<Value>)],
     filter: &E,
     set: Option<&[(usize, E)]>,
+    tail: Option<&Tail>,
     skip_failing: bool,
 ) -> Option<(u64, Rows)> {
-    let mut out = Vec::new();
-    let mut n = 0;
-    for (id, row) in rows {
-        match model::eval(filter, row) {
-            Err(_) if skip_failing => out.push((*id, row.clone())),
-            Err(_) => return None,
-            Ok(v) if truth(&v) != Some(true) => out.push((*id, row.clone())),
-            Ok(_) => {
-                n += 1;
-                let Some(set) = set else { continue };
-                let mut new = row.clone();
-                for (c, x) in set {
-                    new[*c] = model::eval(x, row).ok()?;
-                }
-                out.push((*id, new));
-            }
+    let values: Vec<&Vec<Value>> = rows.iter().map(|(_, row)| row).collect();
+    let keep = |row: &[Value]| {
+        model::eval(filter, row)
+            .ok()
+            .map(|v| truth(&v) == Some(true))
+    };
+    let taken = taken(&values, tail, keep, skip_failing)?;
+    let n = taken.len() as u64;
+    let Some(set) = set else {
+        let out = (rows.iter().enumerate())
+            .filter(|(k, _)| !taken.contains(k))
+            .map(|(_, row)| row.clone())
+            .collect();
+        return Some((n, out));
+    };
+    let mut out = rows.to_vec();
+    for &k in &taken {
+        for (c, x) in set {
+            out[k].1[*c] = model::eval(x, &rows[k].1).ok()?;
         }
     }
     Some((n, out))
@@ -92,6 +220,8 @@ struct Seen {
     index_failed_too: u64,
     index_ran_where_scan_failed: u64,
     rows_changed: u64,
+    with_a_tail: u64,
+    in_index_order: u64,
 }
 
 #[test]
@@ -106,7 +236,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     assert_eq!(base, read(&db.begin().unwrap(), "ix"));
     let indexes = indexes();
     let mut seen = Seen::default();
-    for _ in 0..300 {
+    for _ in 0..400 {
         let mut g = Gen { rng: &mut rng };
         let mut filter = random_where(&mut g, &indexes);
         let update = g.rng.one_in(2);
@@ -133,11 +263,17 @@ fn an_index_write_does_what_the_scan_write_does() {
         };
         text.push_str(" WHERE ");
         write(&mut filter, &mut text);
+        let tail = Tail::random(&mut g, 2);
+        if let Some(tail) = &tail {
+            tail.write(&mut text);
+            seen.with_a_tail += 1;
+        }
+        let tail = tail.as_ref();
         let on_index = text.replacen(" sc", " ix", 1);
         seen.statements += 1;
         let set = update.then_some(set.as_slice());
         let (scan, scanned, _) = run_on(&db, &text, "sc", 0);
-        let want = reference(&base, &filter, set, false);
+        let want = reference(&base, &filter, set, tail, false);
         match (&scan, &want) {
             (Ok(n), Some((m, rows))) => {
                 assert_eq!((n, &scanned), (m, rows), "{text}");
@@ -145,9 +281,12 @@ fn an_index_write_does_what_the_scan_write_does() {
             (Err(()), None) => assert_eq!(scanned, base, "{text}"),
             other => panic!("{text}: {other:?}"),
         }
-        let alternative = reference(&base, &filter, set, true);
-        for factor in [0, u64::MAX] {
+        let alternative = reference(&base, &filter, set, tail, true);
+        for factor in [0, WALK_FACTOR, u64::MAX] {
             let (got, after, indexed) = run_on(&db, &on_index, "ix", factor);
+            if factor == 0 && plan_of(&db, &on_index).contains("Order }") {
+                seen.in_index_order += 1;
+            }
             seen.through_an_index += u64::from(indexed && factor == 0);
             match (&scan, &got) {
                 (Ok(n), Ok(m)) => {
@@ -178,6 +317,10 @@ fn an_index_write_does_what_the_scan_write_does() {
     );
     assert!(
         seen.scan_failed > 10 && seen.index_failed_too > 3 && seen.index_ran_where_scan_failed > 3,
+        "{seen:?}"
+    );
+    assert!(
+        seen.with_a_tail > 100 && seen.in_index_order > 8,
         "{seen:?}"
     );
 }

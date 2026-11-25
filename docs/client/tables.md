@@ -145,6 +145,7 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `large(&table, row, column)` | A `Record` on a large value, to read part of it. Empty if the value is not large. |
 | `index_from(&table, index, &key)` | Row ids in the index's order from the first row whose values are not below `key`. |
 | `index_range(&table, index, from, to)` | Row ids between two `Bound<&[Value]>`s (section 5). |
+| `index_range_rev(&table, index, from, to)` | The same row ids, last to first: the index's order reversed, read backward in pieces of up to 4,096 bytes, each the one that ends where the last began. |
 | `index_len(&table, index)`, `index_at(&table, index, i)` | How many rows; the row id at position `i`. |
 | `commit()` | Writes the log and commits. A transaction that changed nothing sends nothing. |
 | `base()`, `db()` | The entry the transaction began from, and its handle. |
@@ -171,7 +172,8 @@ leaves the transaction refusing to commit (`Interrupted`). Drop it and start aga
 ### A view: `tables::View`
 
 `table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `large`, `index_from`,
-`index_range`, `index_len`, `index_at` and `head`, as on a transaction.
+`index_range`, `index_range_rev`, `index_len`, `index_at` and `head`, as on a
+transaction.
 
 ### Definitions and values
 
@@ -255,7 +257,10 @@ let ids: Vec<u64> = view
 `Included(k)` as the start begins at the first row holding `k`, and `Excluded(k)` after
 the last; as the end, `Included(k)` ends after the last row holding `k`, and
 `Excluded(k)` before the first. `index_from(t, i, &k)` is `Included(k)` to the end, and
-an empty key is every row.
+an empty key is every row. `index_range_rev` takes the same bounds with the same
+meaning and gives the same ids last to first, rows that tie in the index's columns in
+descending row id order: for the last rows of a range it reads one piece, where
+`index_range` would read every slot before them.
 
 **An index's name is unique in the partition**, not only in its table: `create_table`,
 `load_table` and `create_index` refuse a name any index has (`IndexExists`), before
@@ -487,18 +492,23 @@ doubt instead of being added.
 ## 9. What a call costs
 
 Measured on the second machine (an older laptop), with the default settings (a 16 MiB
-block client cache, a 64 MiB tree memory budget) and syncing on, medians:
+block client cache, a 64 MiB tree memory budget) and syncing on, medians; a range is
+the spread of four runs, given where they differ by more than a tenth:
 
 | Call | 10,000 rows | 100,000 | 1,000,000 |
 | --- | --- | --- | --- |
-| A row by id | 16 µs | 28 µs | 2.3 ms |
-| An insert, no index | 15 µs | 70 µs | 133 µs |
-| An index read, INTEGER with its prefix | 20 to 50 µs | 83 µs | 0.2 to 0.8 ms |
-| An index read, TEXT with a prefix | 92 to 141 µs | 216 µs | 4.3 ms |
-| An index read, TEXT without | 280 µs | 459 µs | 48 ms |
-| An insert into an INTEGER index with its prefix | 19 µs | 122 µs | 0.5 ms |
-| An insert into a TEXT index without a prefix | 237 µs | 410 µs | 50 ms |
-| A commit of one insert | 8 ms | 9 ms | 11 to 14 ms |
+| A row by id | 16 to 43 µs | 30 µs | 0.60 to 0.67 ms |
+| An insert, no index | 46 to 65 µs | 24 to 99 µs | 135 µs |
+| An index read, INTEGER with its prefix | 12 to 54 µs | 21 to 87 µs | 170 µs |
+| An index read, TEXT with a prefix | 33 to 141 µs | 215 µs | 1.2 to 5.3 ms |
+| An index read, TEXT without | 290 µs | 470 µs | 46 to 51 ms |
+| An insert into an INTEGER index with its prefix | 61 to 83 µs | 85 to 130 µs | 290 to 325 µs |
+| An insert into a TEXT index without a prefix | 240 µs | 425 µs | 15 to 51 ms |
+| A commit of one insert | 6 to 7 ms | 7 to 8 ms | 17 ms |
+
+The cheapest calls vary from run to run by up to four and a half times on this machine,
+and earlier runs measured some of them lower (an insert with no index at 15 µs into
+10,000 rows), so read a cell as its order of magnitude.
 
 A batch call makes the searches and edits of its rows written one call at a time, and a
 check of each unique key's new values against each other, sorted in memory; it has not
@@ -532,8 +542,9 @@ it to a few seconds.
 ## 10. What it does not do
 
 - Joins, aggregates or sorting beyond an index's order. `db::sql` runs the schema
-  statements, queries and writes on one table, with expressions, read through one
-  index its planner picks by rule or by a scan ([`sql.md`](sql.md)).
+  statements, queries and writes on one table, with expressions, `ORDER BY` and
+  `LIMIT`, read through one index its planner picks by rule or by a scan
+  ([`sql.md`](sql.md)).
 - Renaming a table, a column or an index; changing a column's type or collation;
   dropping a column with its indexes in one call.
 - Reclaiming a dropped column's space: its values stay until each row is written again.

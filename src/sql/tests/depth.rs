@@ -3,7 +3,9 @@
 //! with `{:?}` and `{:#?}`, cloned, compared and dropped, on a thread of 1 MiB. The
 //! binder, the evaluator and the derived traits of `Bound` all recurse on the
 //! expression, whose height the parser bounds at 128. The writes take the same
-//! expressions, as values, assignments, `WHERE`s and source queries.
+//! expressions, as values, assignments, `WHERE`s and source queries; and a tail
+//! (`docs/sql-order-limit-plan.md`, section 16) as a sort key, a `LIMIT` and an
+//! `OFFSET`, of a query, a write and a source query.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -75,7 +77,31 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     });
     // A flat list: as long as asked for, one level tall.
     out.push(("a chain of AND", n, text));
+    out.extend(tails());
     out.extend(writes());
+    out
+}
+
+/// The tallest expressions in a query's tail: a sort key, a `LIMIT` and an `OFFSET`,
+/// which fold to one value.
+fn tails() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t ORDER BY o{}", " BETWEEN o AND o".repeat(n))
+    });
+    out.push(("a sort key: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t ORDER BY {}i DESC", "- ".repeat(n))
+    });
+    out.push(("a sort key: unary `-` nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t LIMIT 1{}", " + 0".repeat(n))
+    });
+    out.push(("a LIMIT: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t LIMIT 1 OFFSET {}0", "- ".repeat(n))
+    });
+    out.push(("an OFFSET: unary `-` nested", n, text));
     out
 }
 
@@ -115,9 +141,38 @@ fn writes() -> Vec<(&'static str, usize, String)> {
     });
     out.push(("a source query's WHERE: a chain of BETWEEN", n, text));
     let (n, text) = tallest(200, |n| {
+        format!("UPDATE t SET i = 0 ORDER BY i{} LIMIT 1", " + i".repeat(n))
+    });
+    out.push(("an UPDATE's sort key: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "UPDATE t SET i = 0 ORDER BY i LIMIT 1 OFFSET 0{}",
+            " * 0".repeat(n)
+        )
+    });
+    out.push(("an UPDATE's OFFSET: a chain of `*`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "INSERT INTO t (i) SELECT i FROM t ORDER BY o{} LIMIT 1",
+            " BETWEEN o AND o".repeat(n)
+        )
+    });
+    out.push(("a source query's sort key: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "INSERT INTO t (i) SELECT i FROM t LIMIT {}1",
+            "- - ".repeat(n)
+        )
+    });
+    out.push(("a source query's LIMIT: unary `-` nested", n, text));
+    let (n, text) = tallest(200, |n| {
         format!("DELETE FROM t WHERE o{}", " BETWEEN o AND o".repeat(n))
     });
     out.push(("a DELETE's WHERE: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("DELETE FROM t ORDER BY {}i LIMIT 1", "- ".repeat(n))
+    });
+    out.push(("a DELETE's sort key: unary `-` nested", n, text));
     out
 }
 
@@ -130,8 +185,10 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
             .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
         let short = format!("{plan:?}");
         let pretty = format!("{plan:#?}");
-        // `VALUES` folds its constants whole, to one value.
-        let folded = what.starts_with("VALUES");
+        // `VALUES` folds its constants whole, to one value, and so do a `LIMIT` and
+        // an `OFFSET`.
+        let folded =
+            what.starts_with("VALUES") || what.contains("LIMIT") || what.contains("OFFSET");
         assert!(
             (folded || short.len() > n) && pretty.len() > short.len(),
             "{what}"
@@ -169,6 +226,10 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a chain of IS TRUE", 127),
             ("a chain of COLLATE", 127),
             ("a chain of AND", 200),
+            ("a sort key: a chain of BETWEEN", 127),
+            ("a sort key: unary `-` nested", 63),
+            ("a LIMIT: a chain of `+`", 127),
+            ("an OFFSET: unary `-` nested", 63),
             ("VALUES: a chain of `+`", 127),
             ("VALUES: unary `-` nested", 63),
             ("an assignment: a chain of `+`", 127),
@@ -176,7 +237,12 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a write's WHERE: NOT nested", 63),
             ("a source query: a chain of `+`", 127),
             ("a source query's WHERE: a chain of BETWEEN", 127),
+            ("an UPDATE's sort key: a chain of `+`", 127),
+            ("an UPDATE's OFFSET: a chain of `*`", 127),
+            ("a source query's sort key: a chain of BETWEEN", 127),
+            ("a source query's LIMIT: unary `-` nested", 31),
             ("a DELETE's WHERE: a chain of BETWEEN", 127),
+            ("a DELETE's sort key: unary `-` nested", 63),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

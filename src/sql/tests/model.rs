@@ -63,6 +63,13 @@ pub(super) fn e(kind: K) -> E {
     E { kind, span: (0, 0) }
 }
 
+impl E {
+    /// Whether it is an INTEGER literal, which `ORDER BY` takes for a column's position.
+    pub(super) fn is_integer_literal(&self) -> bool {
+        matches!(self.kind, K::Lit(Value::Integer(_)))
+    }
+}
+
 /// Where a TEXT operand's collation comes from, as the reference sees it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Origin {
@@ -89,6 +96,11 @@ fn collation(a: &E, b: &E) -> &'static str {
         (Origin::Column(c), _) | (_, Origin::Column(c)) => c,
         _ => "binary",
     }
+}
+
+/// The collation a sort key of `x` is compared by: the rule with one operand.
+pub(super) fn key_collation(x: &E) -> &'static str {
+    collation(x, x)
 }
 
 /// Makes `b` agree with `a` on its collation, by a `COLLATE`, if the two would

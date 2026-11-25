@@ -1280,3 +1280,31 @@ byte.
 
 After the fixes `cargo test` passes (924 tests in `db`'s library), and so do
 `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check`.
+
+### The `tables` scenario on the laptop server (25 November 2026)
+
+The single calls now run through the batch code, so the load tool's `tables` scenario
+ran on the laptop server with its defaults (10,000, 100,000 and 1,000,000 rows, three
+servers of each kind) for eab46d4, before the batch calls, and 4510513, this plan as
+committed: alternating, two runs each, with a `dd` probe of 4 KiB synced writes before
+and after each run (2.0 to 3.2 MB/s). Nothing moved. Over the 22 insert rows of each size
+(each table with the cache of probed rows off, on and off again), the geometric mean of
+4510513's p50 over eab46d4's was:
+
+| | 10,000 rows | 100,000 | 1,000,000 |
+| --- | --- | --- | --- |
+| The insert call alone | 1.00 | 0.98 | 0.98 |
+| Its transaction (the commit) | 0.99 | 0.99 | 1.01 |
+| The reads (19 rows), which the plan left alone | 0.99 | 0.98 | 1.06 |
+
+The medians are 0.99 to 1.01, but for the transactions and the reads at a million rows
+(1.02 and 1.04). The rows that move by more, up to 1.6 either way, move as much between
+the two runs of one binary: at a million rows a call on `t`, `k_np` or `three` takes 10
+to 30 ms in one run and 40 to 65 ms in another, on either binary.
+
+Both binaries measured slower than `docs/client/tables.md` section 9 on some rows, an
+insert with no index into 10,000 rows taking 46 to 65 µs against its 15 µs, taken on 21
+November. That is older than this plan: the runs of the single-server plan's step 4, on
+24 November, gave one binary 15 to 65 µs for the same call across its runs. At the
+user's word the section's table now holds the spread of these four runs (the two
+binaries measured alike), with a line saying the cheapest calls vary from run to run.

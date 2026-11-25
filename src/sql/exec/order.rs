@@ -1,0 +1,279 @@
+//! Running a statement's tail (`docs/sql-order-limit-plan.md`, sections 7 and 9): the
+//! rows a query, an `UPDATE` or a `DELETE` with an `ORDER BY` or a `LIMIT` takes, in
+//! order, before their outputs, assignments or ids are made.
+//!
+//! - **The sort path**: the rows the access reads (by id order, `Ids::Sorted`, where it
+//!   is an index), each the filter keeps held with its keys, then sorted by a stable
+//!   sort; with a `LIMIT`, at most `offset + count` rows are held at a time, in a heap
+//!   ordered by the keys and then by the order the rows arrived, which gives what the
+//!   stable sort followed by a cut would.
+//! - **A `LIMIT` alone**: the rows come in the order of the read, row id order, and the
+//!   read stops once the window is full.
+//! - **The index path**: an index that holds the order, read in it (`InIndexOrder` or
+//!   `InReverseOrder`), each row by its id, stopping once the window is full. Under a
+//!   budget: past `n / factor` rows read by id, `n` the table's rows, it gives up and
+//!   starts again on the sort path, the same ranges read as `Ids::Sorted`, or the scan
+//!   for an index read whole.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::ops::{Bound as Edge, ControlFlow};
+
+use super::{Read, by_id, keeps};
+use crate::magoi::Connector;
+use crate::model::tables::{Collations, Tx, Value};
+use crate::sql::Error;
+use crate::sql::expr::eval::eval;
+use crate::sql::plan::{Access, Ids, Key, Range, Source, Window};
+
+/// A row a statement takes: its id (`None` for a system table's) and its values.
+pub(super) type Taken = (Option<u64>, Vec<Value>);
+
+/// The rows `read` takes of `source`, a statement with a tail: the window of the rows
+/// the filter keeps, in the order of the keys, or in row id order with none. `LIMIT 0`
+/// reads nothing.
+pub(super) fn rows<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+) -> Result<Vec<Taken>, Error> {
+    if read.window.is_some_and(|w| w.count == 0) {
+        return Ok(Vec::new());
+    }
+    if let (
+        Source::Table(table),
+        Access::Index {
+            index,
+            ranges,
+            ids: Ids::InIndexOrder | Ids::InReverseOrder,
+        },
+        Some(window),
+    ) = (source, read.access, read.window)
+    {
+        let rows = tx.index_len(table, index)?;
+        if by_id(window.wanted(), rows, read.factor)
+            && let Some(taken) = in_order(tx, source, read, window, rows)?
+        {
+            return Ok(taken);
+        }
+        // The sort path of the same ranges; of an index read whole, the scan.
+        let whole = matches!(
+            ranges.as_slice(),
+            [Range {
+                from: Edge::Unbounded,
+                to: Edge::Unbounded
+            }]
+        );
+        let access = if whole {
+            Access::Scan
+        } else {
+            Access::Index {
+                index: index.clone(),
+                ranges: ranges.clone(),
+                ids: Ids::Sorted,
+            }
+        };
+        let read = Read {
+            access: &access,
+            ..*read
+        };
+        return sorted(tx, source, &read);
+    }
+    if read.order.is_empty() {
+        let window = read.window.expect("a tail with no keys has a LIMIT");
+        return first(tx, source, read, window);
+    }
+    sorted(tx, source, read)
+}
+
+/// The index path: the rows read in the access's order until the window is full, or
+/// `None` if the rows read by id reach the budget first, in a table of `rows` rows.
+fn in_order<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+    window: Window,
+    rows: u64,
+) -> Result<Option<Vec<Taken>>, Error> {
+    let collations = tx.db().collations();
+    let wanted = window.wanted();
+    let (mut kept, mut seen) = (0u64, 0u64);
+    let mut taken = Vec::new();
+    let mut gave_up = false;
+    super::read(tx, source, read.access, read.factor, |id, row| {
+        seen += 1;
+        if keeps(read.filter, &row, collations)? {
+            kept += 1;
+            if kept > window.offset {
+                taken.push((id, row));
+            }
+            if kept == wanted {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        if !by_id(seen + 1, rows, read.factor) {
+            gave_up = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok((!gave_up).then_some(taken))
+}
+
+/// A `LIMIT` with no key: the rows the filter keeps in the order of the read, from the
+/// offset on, the read stopped once the window is full.
+fn first<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+    window: Window,
+) -> Result<Vec<Taken>, Error> {
+    let collations = tx.db().collations();
+    let wanted = window.wanted();
+    let mut kept = 0u64;
+    let mut taken = Vec::new();
+    super::read(tx, source, read.access, read.factor, |id, row| {
+        if !keeps(read.filter, &row, collations)? {
+            return Ok(ControlFlow::Continue(()));
+        }
+        kept += 1;
+        if kept > window.offset {
+            taken.push((id, row));
+        }
+        Ok(if kept == wanted {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        })
+    })?;
+    Ok(taken)
+}
+
+/// The sort path: every row the filter keeps, keyed, sorted, and cut to the window.
+fn sorted<C: Connector>(tx: &Tx<C>, source: &Source, read: &Read<'_>) -> Result<Vec<Taken>, Error> {
+    let collations = tx.db().collations();
+    let order = Order {
+        keys: read.order,
+        collations,
+    };
+    let mut held = Held::new(&order, read.window.map(Window::wanted));
+    super::read(tx, source, read.access, read.factor, |id, row| {
+        if keeps(read.filter, &row, collations)? {
+            let values = read
+                .order
+                .iter()
+                .map(|key| match eval(&key.value, &row, collations) {
+                    Ok(value) => Ok(value.into_owned()),
+                    Err(err) => Err(*err),
+                })
+                .collect::<Result<_, Error>>()?;
+            held.push(values, (id, row));
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    let rows = held.into_sorted();
+    let offset = read.window.map_or(0, |w| w.offset);
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    Ok(rows.into_iter().skip(skip).collect())
+}
+
+/// How two rows' keys compare: key by key, left to right, each by
+/// `Collations::compare` in its collation, reversed for `DESC`.
+#[derive(Clone, Copy)]
+struct Order<'a> {
+    keys: &'a [Key],
+    collations: &'a Collations,
+}
+
+impl Order<'_> {
+    fn compare(&self, a: &[Value], b: &[Value]) -> Ordering {
+        for (key, (x, y)) in self.keys.iter().zip(a.iter().zip(b)) {
+            let o = self
+                .collations
+                .compare(key.collation.as_deref(), x, y)
+                .expect("a key's values are of its type, in a collation the handle has");
+            let o = if key.descending { o.reverse() } else { o };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
+    }
+}
+
+/// A row held for the sort: its keys' values, the order it arrived in, and the row.
+struct Entry<'a> {
+    keys: Vec<Value>,
+    arrived: u64,
+    row: Taken,
+    order: Order<'a>,
+}
+
+impl Ord for Entry<'_> {
+    /// By the keys, then by the order of arrival: a total order, so that ties come as
+    /// a stable sort leaves them.
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.order
+            .compare(&self.keys, &other.keys)
+            .then(self.arrived.cmp(&other.arrived))
+    }
+}
+
+impl PartialOrd for Entry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Entry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Entry<'_> {}
+
+/// The rows held for a sort: every row with no `LIMIT`; with one, at most the rows
+/// wanted, the last in the order dropped as each row past them comes.
+struct Held<'a> {
+    order: &'a Order<'a>,
+    /// The most rows held, for a `LIMIT`.
+    most: Option<u64>,
+    heap: BinaryHeap<Entry<'a>>,
+    arrived: u64,
+}
+
+impl<'a> Held<'a> {
+    fn new(order: &'a Order<'a>, most: Option<u64>) -> Self {
+        Self {
+            order,
+            most,
+            heap: BinaryHeap::new(),
+            arrived: 0,
+        }
+    }
+
+    fn push(&mut self, keys: Vec<Value>, row: Taken) {
+        let entry = Entry {
+            keys,
+            arrived: self.arrived,
+            row,
+            order: *self.order,
+        };
+        self.arrived += 1;
+        self.heap.push(entry);
+        if self.most.is_some_and(|most| self.heap.len() as u64 > most) {
+            // The greatest is last in the order: no row after it can be in the window.
+            self.heap.pop();
+        }
+    }
+
+    /// The rows held, in the order of the keys, ties in the order they arrived.
+    fn into_sorted(self) -> Vec<Taken> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|entry| entry.row)
+            .collect()
+    }
+}

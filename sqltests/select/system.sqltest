@@ -62,3 +62,29 @@ test a-system-table-compares-by-binary {
         'a'
     }
 }
+
+# A system table's rows sorted and cut, as a table's are: in the order its module
+# gives them (schema, then name), from the offset on.
+test an-order-and-a-limit-on-a-system-table {
+    SELECT name FROM system.tables ORDER BY name DESC;
+    @columns name TEXT
+    @rows ordered {
+        'tables'
+        'indexes'
+        'index_columns'
+        'columns'
+    }
+    SELECT name FROM system.tables WHERE schema = 'system' LIMIT 2 OFFSET 1;
+    @columns name TEXT
+    @rows ordered {
+        'index_columns'
+        'indexes'
+    }
+    SELECT table_name, name FROM system.columns ORDER BY position DESC, table_name LIMIT 3;
+    @columns table_name TEXT, name TEXT
+    @rows ordered {
+        'columns', 'collation'
+        'indexes', 'has_prefix'
+        'columns', 'nullable'
+    }
+}

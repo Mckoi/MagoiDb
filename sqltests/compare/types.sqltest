@@ -199,3 +199,36 @@ test with-a-null {
     SELECT b FROM o WHERE b = NULL OR x = NULL;
     @rows {}
 }
+
+# A sort is in the same order: the REALs by `f64::total_cmp`, so `-0.0` before `0.0`,
+# the NaN with its sign set first of the numbers and the other last, NULL first; and
+# DESC the exact reverse.
+@setup reals
+test reals-sorted {
+    SELECT a FROM r ORDER BY a;
+    @columns a REAL
+    @rows ordered {
+        NULL
+        -NaN
+        -inf
+        -1.5
+        -0.0
+        0.0
+        2.5
+        inf
+        NaN
+    }
+    SELECT a FROM r ORDER BY a DESC;
+    @columns a REAL
+    @rows ordered {
+        NaN
+        inf
+        2.5
+        0.0
+        -0.0
+        -1.5
+        -inf
+        -NaN
+        NULL
+    }
+}

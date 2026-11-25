@@ -26,15 +26,21 @@ use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, 
 use crate::sql::expr::eval::integer_against_real;
 use crate::sql::expr::{Bound, By, CompareOp};
 
+/// What [`pick`] chose: how the rows are read, the filter left for them, and, for an
+/// index, the positions among its columns that every range holds to one point
+/// (`docs/sql-order-limit-plan.md`, section 8), in the index's order.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Picked {
+    pub(in crate::sql) access: Access,
+    pub(in crate::sql) filter: Option<Bound>,
+    pub(in crate::sql) fixed: Vec<usize>,
+}
+
 /// How a query on `table` reads its rows, and the filter left for them (section 6):
 /// the best index by the rule, with the conjuncts its ranges answer taken out of
 /// `filter`; or, if no index the handle can open takes anything, the scan with the
 /// whole filter. It reads the table's handle and the handle's collations, nothing else.
-pub(in crate::sql) fn pick(
-    table: &Table,
-    collations: &Collations,
-    filter: Bound,
-) -> (Access, Option<Bound>) {
+pub(in crate::sql) fn pick(table: &Table, collations: &Collations, filter: Bound) -> Picked {
     let columns = table.columns();
     let best = {
         let written: Vec<&Bound> = match &filter {
@@ -62,8 +68,16 @@ pub(in crate::sql) fn pick(
         best.map(|(_, index, walk)| (index.name().to_string(), walk))
     };
     let Some((index, walk)) = best else {
-        return (Access::Scan, Some(filter));
+        return Picked {
+            access: Access::Scan,
+            filter: Some(filter),
+            fixed: Vec::new(),
+        };
     };
+    let fixed = (walk.points.iter().enumerate())
+        .filter(|(_, points)| points.len() == 1)
+        .map(|(i, _)| i)
+        .collect();
     let ranges = ranges(&walk);
     let mut residual: Vec<Bound> = conjuncts(filter)
         .into_iter()
@@ -79,9 +93,13 @@ pub(in crate::sql) fn pick(
             operands: residual,
         }),
     };
-    // Nothing in a query on one table with a `WHERE` needs the ids one way or the other.
+    // What a tail needs of the ids is settled after the pick, by `plan/order.rs`.
     let ids = Ids::Any;
-    (Access::Index { index, ranges, ids }, filter)
+    Picked {
+        access: Access::Index { index, ranges, ids },
+        filter,
+        fixed,
+    }
 }
 
 /// The conjuncts of a bound `WHERE`: the operands of its top `AND`, or the whole of it.
@@ -98,7 +116,7 @@ pub(in crate::sql) fn conjuncts(filter: Bound) -> Vec<Bound> {
 
 /// Whether the handle can open `index`: it has the collation of every TEXT column of
 /// it, as `tables` needs to open the index at all.
-fn can_open(index: &Index, columns: &[Column], collations: &Collations) -> bool {
+pub(in crate::sql) fn can_open(index: &Index, columns: &[Column], collations: &Collations) -> bool {
     index.columns().iter().all(|name| {
         columns
             .iter()
@@ -373,7 +391,7 @@ fn reversed(op: CompareOp) -> CompareOp {
 }
 
 /// The collation of `column`'s order: its own for TEXT, `None` for the other types.
-fn own_collation(column: &Column) -> Option<&str> {
+pub(in crate::sql) fn own_collation(column: &Column) -> Option<&str> {
     (column.ty() == Type::Text).then(|| column.collation().unwrap_or(DEFAULT_COLLATION))
 }
 

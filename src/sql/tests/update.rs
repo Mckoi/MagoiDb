@@ -2,7 +2,8 @@
 //! `sqltests/writes/` cannot hold: the plan's `Debug` form with its access,
 //! `create_plan` reading no row and editing nothing, versions and the log, large values
 //! kept and replaced, a dropped and an added column, a table created in the
-//! transaction, and `BuildWithRows` both ways.
+//! transaction, `BuildWithRows` both ways, and a tail (`docs/sql-order-limit-plan.md`,
+//! section 12): its plan, its rows and `rows_changed`.
 
 use super::support::{Sim, make_tables, model_err, query, run, setup_tables};
 use crate::model::tables::{self, Column, Tx, Type, Value};
@@ -30,14 +31,14 @@ fn the_plan_of_an_update() {
         plan(&tx, "UPDATE t SET ID = id + 1"),
         "Update { table: Table(\"t\"), access: Scan, filter: None, set: [(\"id\", Arithmetic \
          { op: Add, left: Column(0), right: Const(Integer(1)), span: Span { start: 18, end: \
-         24 } })] }"
+         24 } })], order: [], window: None }"
     );
     assert_eq!(
         plan(&tx, "UPDATE t SET id = id + 1 WHERE id > 0"),
         "Update { table: Table(\"t\"), access: Index { index: \"t_pkey\", ranges: [Range { \
          from: Excluded([Integer(0)]), to: Unbounded }], ids: Any }, filter: None, set: \
          [(\"id\", Arithmetic { op: Add, left: Column(0), right: Const(Integer(1)), span: \
-         Span { start: 18, end: 24 } })] }"
+         Span { start: 18, end: 24 } })], order: [], window: None }"
     );
     assert_eq!(
         run(&mut tx, "UPDATE t SET id = id + 1")
@@ -230,4 +231,63 @@ fn build_with_rows_both_ways() {
         matches!(&err, tables::Error::BuildWithRows(n) if n == "t"),
         "{err:?}"
     );
+}
+
+/// A tail on an `UPDATE`: the keys and the window in the plan, the ids the access asks
+/// for, the window's rows written and counted, and `LIMIT 0` writing nothing.
+#[test]
+fn an_update_with_a_tail() {
+    let (_c, _magoi, db) = setup_tables("sql_update_tail");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    run(
+        &mut tx,
+        "INSERT INTO t VALUES (3, 'c'), (1, 'a'), (2, 'b'), (4, 'd')",
+    )
+    .unwrap();
+    let debug = plan(
+        &tx,
+        "UPDATE t SET v = 'x' WHERE id > 0 ORDER BY id DESC LIMIT 2",
+    );
+    assert!(
+        debug.contains("ids: InReverseOrder")
+            && debug.ends_with(
+                "order: [Key { value: Column(0), collation: None, descending: true }], \
+                 window: Some(Window { offset: 0, count: 2 }) }"
+            ),
+        "{debug}"
+    );
+    let debug = plan(&tx, "UPDATE t SET v = 'x' WHERE id > 0 LIMIT 2");
+    assert!(
+        debug.contains("ids: Sorted") && debug.contains("order: []"),
+        "{debug}"
+    );
+    let changed = |tx: &mut Tx<Sim>, text: &str| run(tx, text).unwrap().rows_changed();
+    assert_eq!(
+        changed(
+            &mut tx,
+            "UPDATE t SET v = 'x' WHERE id > 0 ORDER BY id DESC LIMIT 2"
+        ),
+        2
+    );
+    // A LIMIT alone: the rows of lowest row id, the first inserted.
+    assert_eq!(
+        changed(
+            &mut tx,
+            "UPDATE t SET v = 'y' WHERE id > 0 LIMIT 1 OFFSET 1"
+        ),
+        1
+    );
+    assert_eq!(
+        changed(&mut tx, "UPDATE t SET v = 'z' ORDER BY v LIMIT 0"),
+        0
+    );
+    assert_eq!(
+        changed(&mut tx, "UPDATE t SET v = 'z' ORDER BY v LIMIT 9 OFFSET 4"),
+        0
+    );
+    let rows = query(&mut tx, "SELECT id, v FROM t ORDER BY id");
+    let want = [(1, "y"), (2, "b"), (3, "x"), (4, "x")]
+        .map(|(id, v)| vec![Value::Integer(id), Value::text(v)]);
+    assert_eq!(rows, want);
 }

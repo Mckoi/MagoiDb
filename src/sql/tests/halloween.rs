@@ -1,8 +1,9 @@
 //! An `UPDATE` never reads what it wrote (`docs/sql-writes-plan.md`, section 3): through
 //! an index on the column it changes each row moves once; `SET id = id + 1` through the
 //! primary key runs whether the rows come in the index's order or in row id order;
-//! every assignment sees the row as read; and `INSERT INTO t SELECT ... FROM t` reads
-//! `t` whole before it inserts.
+//! every assignment sees the row as read; `INSERT INTO t SELECT ... FROM t` reads `t`
+//! whole before it inserts; and an `UPDATE` with an `ORDER BY` and a `LIMIT` read in
+//! the order of the index it changes moves only the window's rows.
 
 use super::support::{Sim, query, run, setup_tables};
 use crate::model::tables::{Tx, Value};
@@ -151,4 +152,48 @@ fn an_insert_from_its_own_table() {
         assert_eq!(query(&mut tx, "SELECT a FROM t").len(), expected);
     }
     tx.commit().unwrap();
+}
+
+/// `SET a = a + 100 ORDER BY a LIMIT 3` through the index on `a`, read in its order by
+/// id (a factor of 0) and sorted (the largest): the three lowest move once each,
+/// though their new places are ahead of the read.
+#[test]
+fn an_ordered_update_through_the_index_it_changes() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_ordered");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+    )
+    .unwrap();
+    run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
+    let values: Vec<String> = (1..=60).map(|i| format!("({i}, {})", 61 - i)).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    for (factor, text) in [
+        (0, "UPDATE t SET a = a + 100 ORDER BY a LIMIT 3"),
+        (u64::MAX, "UPDATE t SET a = a + 100 ORDER BY a LIMIT 3"),
+        (0, "UPDATE t SET a = a + 100 WHERE a > 0 ORDER BY a LIMIT 3"),
+        (
+            u64::MAX,
+            "UPDATE t SET a = a + 100 WHERE a > 0 ORDER BY a LIMIT 3",
+        ),
+    ] {
+        let mut tx = db.begin().unwrap();
+        assert_eq!(run_through(&mut tx, text, "t_a", factor), 3);
+        let moved = ints(query(
+            &mut tx,
+            "SELECT id, a FROM t WHERE a > 100 ORDER BY id",
+        ));
+        assert_eq!(
+            moved,
+            [vec![58, 103], vec![59, 102], vec![60, 101]],
+            "{text}"
+        );
+        assert_eq!(query(&mut tx, "SELECT a FROM t WHERE a <= 100").len(), 57);
+    }
 }

@@ -27,9 +27,15 @@ fn check(
     let b = a + rng.upto(want.len() as u64 - a);
     let (from, to) = (a as usize, b as usize);
     assert_eq!(all(list.range(s, a..b)), &want[from..to]);
+    let reversed = |slice: &[u32]| slice.iter().rev().copied().collect::<Vec<_>>();
+    assert_eq!(all(list.range_rev(s, a..b)), reversed(&want[from..to]));
     if a < b {
         let bounds = (Bound::Excluded(a), Bound::Included(b - 1));
         assert_eq!(all(list.range(s, bounds)), &want[from + 1..to]);
+        assert_eq!(
+            all(list.range_rev(s, bounds)),
+            reversed(&want[from + 1..to])
+        );
     }
 }
 
@@ -299,6 +305,75 @@ fn iterators_read_forward_in_pieces_of_at_most_4096_bytes() {
         all(narrow.range(&view, 1364..1367)),
         &want_narrow[1364..1367]
     );
+}
+
+/// `range_rev` gives what `range` gives, reversed, reading backward in the same
+/// pieces: from the range's end, each piece the one that ends where the last began.
+#[test]
+fn range_rev_reads_backward_in_the_same_pieces() {
+    let (_c, _magoi, db) = setup("coll_fixed_pieces_rev", PLAIN);
+    let list: FixedList<u64> = FixedList::at(rk(1));
+    let narrow: FixedList<[u8; 3]> = FixedList::at(rk(2));
+    let n = 2000;
+    let mut tx = db.begin().unwrap();
+    let want_narrow = put_pieces(&mut tx, n);
+    tx.commit().unwrap();
+    let view = db.view().unwrap();
+    counter::take();
+    assert_eq!(
+        all(list.range_rev(&view, ..)),
+        (0..n).rev().collect::<Vec<_>>()
+    );
+    let read = counter::take();
+    assert_eq!((read.opens, read.reads, read.bytes), (1, 4, n * 8));
+    // The last element alone reads one piece, the one that ends at it.
+    let mut iter = list.range_rev(&view, ..1500).unwrap();
+    assert_eq!(iter.next().unwrap().unwrap(), 1499);
+    drop(iter);
+    let read = counter::take();
+    assert_eq!((read.reads, read.bytes), (1, 4096));
+    // Across a piece's edge, one slot either side of it, and at both ends.
+    for (from, to) in [
+        (700, 1900),
+        (0, 512),
+        (0, 513),
+        (1, 513),
+        (1487, 2000),
+        (1999, 2000),
+        (5, 5),
+    ] {
+        let want: Vec<u64> = (from..to).rev().collect();
+        assert_eq!(all(list.range_rev(&view, from..to)), want, "{from}..{to}");
+        let read = counter::take();
+        let pieces = (to - from).div_ceil(512);
+        assert_eq!(
+            (read.reads, read.bytes),
+            (pieces, (to - from) * 8),
+            "{from}..{to}"
+        );
+    }
+    // Slots that do not divide a piece: 1,365 of three bytes.
+    let mut want: Vec<[u8; 3]> = want_narrow.clone();
+    want.reverse();
+    assert_eq!(all(narrow.range_rev(&view, ..)), want);
+    let read = counter::take();
+    assert_eq!((read.reads, read.bytes), (2, n * 3));
+    for (from, to) in [(0, 1366), (634, 2000), (633, 1999), (1364, 1367)] {
+        let want: Vec<[u8; 3]> = want_narrow[from..to].iter().rev().copied().collect();
+        assert_eq!(
+            all(narrow.range_rev(&view, from as u64..to as u64)),
+            want,
+            "{from}..{to}"
+        );
+    }
+    // A range refused as `range` refuses it, and one that starts past its end empty.
+    assert_eq!(
+        err(list.range_rev(&view, ..=n)),
+        Error::OutOfRange { index: n, len: n }
+    );
+    #[allow(clippy::reversed_empty_ranges)]
+    let backwards = 9..3;
+    assert!(all(list.range_rev(&view, backwards)).is_empty());
 }
 
 #[test]

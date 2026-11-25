@@ -1,0 +1,275 @@
+# An ORDER BY with a LIMIT read through an index that holds its order
+# (docs/sql-order-limit-plan.md, sections 8, 9 and 11): every key a bare column, those
+# on a column every range holds to one point dropped, the rest of one direction and
+# the first of the index's columns after the fixed ones; and an index picked for the
+# order alone when the WHERE names none. Each statement gives the rows a sort would,
+# its keys unique among the rows where a LIMIT cuts, since rows that tie come in no
+# promised order. A small table is always sorted (the budget, n / 16 rows read by id,
+# is less than the rows wanted), so the last test grows one past it. A script cannot
+# see the plan, so these hold the rows alone; the plans are pinned by the Rust tests of
+# `src/sql/tests/held.rs`.
+
+setup e {
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, d TEXT, n TEXT COLLATE nocase);
+    CREATE INDEX e_abc ON e (a, b, c);
+    CREATE INDEX e_n ON e (n);
+    INSERT INTO e VALUES
+        (8, 1, 2, 5, 'x', 'b'),
+        (3, 1, 1, 9, 'y', 'A'),
+        (6, 2, 7, 1, 'x', NULL),
+        (1, 1, 4, 4, 'y', 'e'),
+        (9, 1, NULL, 3, 'x', 'C'),
+        (2, 2, 1, 6, 'y', 'F'),
+        (7, 1, 9, 2, 'x', 'g'),
+        (4, 3, 5, 5, 'y', 'd'),
+        (5, 1, 6, 6, 'x', 'h');
+}
+
+# Section 8's table, held: by the index's order or its reverse, the fixed columns
+# dropped, through several ranges.
+@setup e
+test an-index-that-holds-the-order {
+    SELECT id, b FROM e WHERE a = 1 ORDER BY b LIMIT 4;
+    @columns id INTEGER, b INTEGER
+    @rows ordered {
+        9, NULL
+        3, 1
+        8, 2
+        1, 4
+    }
+    SELECT id, b, c FROM e WHERE a = 1 ORDER BY b, c LIMIT 3 OFFSET 1;
+    @columns id INTEGER, b INTEGER, c INTEGER
+    @rows ordered {
+        3, 1, 9
+        8, 2, 5
+        1, 4, 4
+    }
+    SELECT id, b FROM e WHERE a = 1 ORDER BY a DESC, b LIMIT 3;
+    @columns id INTEGER, b INTEGER
+    @rows ordered {
+        9, NULL
+        3, 1
+        8, 2
+    }
+    SELECT id, b FROM e WHERE a = 1 AND b > 1 ORDER BY b DESC LIMIT 3;
+    @columns id INTEGER, b INTEGER
+    @rows ordered {
+        7, 9
+        5, 6
+        1, 4
+    }
+    SELECT id, a, b FROM e WHERE a > 0 ORDER BY a, b LIMIT 5;
+    @columns id INTEGER, a INTEGER, b INTEGER
+    @rows ordered {
+        9, 1, NULL
+        3, 1, 1
+        8, 1, 2
+        1, 1, 4
+        5, 1, 6
+    }
+    SELECT id, a, b FROM e WHERE a IN (1, 2) ORDER BY a DESC, b DESC LIMIT 4;
+    @columns id INTEGER, a INTEGER, b INTEGER
+    @rows ordered {
+        6, 2, 7
+        2, 2, 1
+        7, 1, 9
+        5, 1, 6
+    }
+    SELECT id, b FROM e WHERE a = 1 AND d = 'x' ORDER BY b DESC LIMIT 2;
+    @columns id INTEGER, b INTEGER
+    @rows ordered {
+        7, 9
+        5, 6
+    }
+    SELECT id FROM e WHERE a = 1 AND b = 2 ORDER BY c DESC LIMIT 1;
+    @columns id INTEGER
+    @rows ordered {
+        8
+    }
+}
+
+# Section 8's table, not held: the statement sorts, and gives the same rows.
+@setup e
+test an-index-that-does-not-hold-the-order {
+    SELECT id, a, b FROM e WHERE a IN (1, 2) ORDER BY b, id LIMIT 3;
+    @columns id INTEGER, a INTEGER, b INTEGER
+    @rows ordered {
+        9, 1, NULL
+        2, 2, 1
+        3, 1, 1
+    }
+    SELECT id, c FROM e WHERE a = 1 ORDER BY c LIMIT 3;
+    @columns id INTEGER, c INTEGER
+    @rows ordered {
+        7, 2
+        9, 3
+        1, 4
+    }
+    SELECT id, b, c FROM e WHERE a = 1 ORDER BY b, c DESC LIMIT 3;
+    @columns id INTEGER, b INTEGER, c INTEGER
+    @rows ordered {
+        9, NULL, 3
+        3, 1, 9
+        8, 2, 5
+    }
+    SELECT id, b FROM e WHERE a = 1 ORDER BY b + 0, id LIMIT 3;
+    @columns id INTEGER, b INTEGER
+    @rows ordered {
+        9, NULL
+        3, 1
+        8, 2
+    }
+    SELECT id, b, d FROM e WHERE a = 1 ORDER BY b, d LIMIT 3;
+    @columns id INTEGER, b INTEGER, d TEXT
+    @rows ordered {
+        9, NULL, 'x'
+        3, 1, 'y'
+        8, 2, 'x'
+    }
+    SELECT id, n FROM e WHERE n > 'a' ORDER BY n COLLATE binary LIMIT 3;
+    @columns id INTEGER, n TEXT
+    @rows ordered {
+        9, 'C'
+        2, 'F'
+        8, 'b'
+    }
+}
+
+# Section 11: an index picked for the order alone, read forwards or backwards, with
+# the WHERE, if there is one, as the filter.
+@setup e
+test an-index-for-the-order-alone {
+    SELECT id FROM e ORDER BY id DESC LIMIT 3;
+    @columns id INTEGER
+    @rows ordered {
+        9
+        8
+        7
+    }
+    SELECT id FROM e ORDER BY id LIMIT 2 OFFSET 2;
+    @columns id INTEGER
+    @rows ordered {
+        3
+        4
+    }
+    SELECT id, n FROM e ORDER BY n LIMIT 4;
+    @columns id INTEGER, n TEXT
+    @rows ordered {
+        6, NULL
+        3, 'A'
+        8, 'b'
+        9, 'C'
+    }
+    SELECT id, n FROM e ORDER BY n DESC LIMIT 4;
+    @columns id INTEGER, n TEXT
+    @rows ordered {
+        5, 'h'
+        7, 'g'
+        2, 'F'
+        1, 'e'
+    }
+    SELECT id, a, b FROM e WHERE d = 'y' ORDER BY a DESC, b DESC LIMIT 3;
+    @columns id INTEGER, a INTEGER, b INTEGER
+    @rows ordered {
+        4, 3, 5
+        2, 2, 1
+        1, 1, 4
+    }
+    SELECT id, a, b, c FROM e ORDER BY a, b, c LIMIT 9223372036854775807;
+    @columns id INTEGER, a INTEGER, b INTEGER, c INTEGER
+    @rows ordered {
+        9, 1, NULL, 3
+        3, 1, 1, 9
+        8, 1, 2, 5
+        1, 1, 4, 4
+        5, 1, 6, 6
+        7, 1, 9, 2
+        2, 2, 1, 6
+        6, 2, 7, 1
+        4, 3, 5, 5
+    }
+}
+
+# A LIMIT with no ORDER BY takes the rows of lowest row id, through an index as by a
+# scan.
+@setup e
+test a-limit-alone-through-an-index {
+    SELECT id FROM e WHERE a = 1 LIMIT 3;
+    @columns id INTEGER
+    @rows ordered {
+        8
+        3
+        1
+    }
+    SELECT id FROM e WHERE a + 0 = 1 LIMIT 3;
+    @columns id INTEGER
+    @rows ordered {
+        8
+        3
+        1
+    }
+    SELECT id FROM e WHERE id > 2 LIMIT 2 OFFSET 1;
+    @columns id INTEGER
+    @rows ordered {
+        3
+        6
+    }
+    SELECT id FROM e WHERE id + 0 > 2 LIMIT 2 OFFSET 1;
+    @columns id INTEGER
+    @rows ordered {
+        3
+        6
+    }
+    SELECT id, b FROM e WHERE a = 1 ORDER BY a LIMIT 3;
+    @columns id INTEGER, b INTEGER
+    @rows ordered {
+        8, 2
+        3, 1
+        1, 4
+    }
+}
+
+# 128 rows, so that the index path reads up to 8 rows by id before it gives up: a
+# filter that keeps a row early stops the read; one that keeps none gives up and sorts.
+test a-table-large-enough-for-the-index-path {
+    CREATE TABLE g (a INTEGER, b INTEGER, c INTEGER);
+    CREATE INDEX g_a_b ON g (a, b);
+    INSERT INTO g VALUES (1, 0, 0), (2, 1, 1), (1, 2, 2), (2, 3, 3), (1, 4, 4), (2, 5, 5), (1, 6, 6), (2, 7, 7);
+    INSERT INTO g SELECT a, b + 8, c + 8 FROM g;
+    INSERT INTO g SELECT a, b + 16, c + 16 FROM g;
+    INSERT INTO g SELECT a, b + 32, c + 32 FROM g;
+    INSERT INTO g SELECT a, b + 64, c + 64 FROM g;
+    SELECT b FROM g WHERE a = 1 ORDER BY b DESC LIMIT 3;
+    @columns b INTEGER
+    @rows ordered {
+        126
+        124
+        122
+    }
+    SELECT b FROM g WHERE a = 2 ORDER BY b LIMIT 2 OFFSET 1;
+    @columns b INTEGER
+    @rows ordered {
+        3
+        5
+    }
+    SELECT b FROM g WHERE a = 1 AND c < 20 ORDER BY b DESC LIMIT 2;
+    @columns b INTEGER
+    @rows ordered {
+        18
+        16
+    }
+    SELECT b FROM g WHERE a = 1 AND c > 1000 ORDER BY b DESC LIMIT 2;
+    @rows ordered {}
+    SELECT a, b FROM g ORDER BY a DESC, b DESC LIMIT 2;
+    @columns a INTEGER, b INTEGER
+    @rows ordered {
+        2, 127
+        2, 125
+    }
+    SELECT a, b FROM g WHERE c IN (3, 100) ORDER BY a, b LIMIT 2;
+    @columns a INTEGER, b INTEGER
+    @rows ordered {
+        1, 100
+        2, 3
+    }
+}

@@ -1,0 +1,336 @@
+# ORDER BY (docs/sql-order-limit-plan.md, sections 3 and 4): the rows sorted by the
+# order an index keeps, key by key from the left: NULL first, INTEGERs and REALs as
+# numbers, BOOLEAN false first, BLOBs as bytes, TEXT by its collation; DESC the exact
+# reverse, NULL last. A bare name finds a select item's alias before a column; a key
+# that folds to a constant orders nothing; rows that tie in every key come in no
+# promised order (by a scan, in row id order).
+
+setup t {
+    CREATE TABLE t (id INTEGER, i INTEGER, r REAL, b BOOLEAN, s TEXT, n TEXT COLLATE nocase, x BLOB);
+    INSERT INTO t VALUES
+        (1, 3, 2.5, TRUE, 'b', 'b', x'01'),
+        (2, NULL, -1.5, FALSE, 'B', 'A', x''),
+        (3, -7, NULL, NULL, 'a', 'B', x'00ff'),
+        (4, 3, 0.0, TRUE, NULL, NULL, NULL),
+        (5, 10, -0.0, FALSE, 'ab', 'a', x'ff');
+}
+
+@setup t
+test integers-and-reals {
+    SELECT id, i FROM t ORDER BY i, id;
+    @columns id INTEGER, i INTEGER
+    @rows ordered {
+        2, NULL
+        3, -7
+        1, 3
+        4, 3
+        5, 10
+    }
+    SELECT id, i FROM t ORDER BY i DESC, id;
+    @columns id INTEGER, i INTEGER
+    @rows ordered {
+        5, 10
+        1, 3
+        4, 3
+        3, -7
+        2, NULL
+    }
+    SELECT id, r FROM t ORDER BY r;
+    @columns id INTEGER, r REAL
+    @rows ordered {
+        3, NULL
+        2, -1.5
+        5, -0.0
+        4, 0.0
+        1, 2.5
+    }
+    SELECT id, r FROM t ORDER BY r DESC;
+    @columns id INTEGER, r REAL
+    @rows ordered {
+        1, 2.5
+        4, 0.0
+        5, -0.0
+        2, -1.5
+        3, NULL
+    }
+}
+
+@setup t
+test booleans-blobs-and-texts {
+    SELECT id, b FROM t ORDER BY b, id;
+    @columns id INTEGER, b BOOLEAN
+    @rows ordered {
+        3, NULL
+        2, FALSE
+        5, FALSE
+        1, TRUE
+        4, TRUE
+    }
+    SELECT id, x FROM t ORDER BY x;
+    @columns id INTEGER, x BLOB
+    @rows ordered {
+        4, NULL
+        2, x''
+        3, x'00ff'
+        1, x'01'
+        5, x'ff'
+    }
+    SELECT id, x FROM t ORDER BY x DESC;
+    @columns id INTEGER, x BLOB
+    @rows ordered {
+        5, x'ff'
+        1, x'01'
+        3, x'00ff'
+        2, x''
+        4, NULL
+    }
+    SELECT id, s FROM t ORDER BY s;
+    @columns id INTEGER, s TEXT
+    @rows ordered {
+        4, NULL
+        2, 'B'
+        3, 'a'
+        5, 'ab'
+        1, 'b'
+    }
+    SELECT id, s FROM t ORDER BY s DESC;
+    @columns id INTEGER, s TEXT
+    @rows ordered {
+        1, 'b'
+        5, 'ab'
+        3, 'a'
+        2, 'B'
+        4, NULL
+    }
+}
+
+@setup t
+test several-keys {
+    SELECT id, b, i FROM t ORDER BY b DESC, i, id;
+    @columns id INTEGER, b BOOLEAN, i INTEGER
+    @rows ordered {
+        1, TRUE, 3
+        4, TRUE, 3
+        2, FALSE, NULL
+        5, FALSE, 10
+        3, NULL, -7
+    }
+    SELECT id, i, r FROM t ORDER BY i DESC, r DESC;
+    @columns id INTEGER, i INTEGER, r REAL
+    @rows ordered {
+        5, 10, -0.0
+        1, 3, 2.5
+        4, 3, 0.0
+        3, -7, NULL
+        2, NULL, -1.5
+    }
+    SELECT id FROM t ORDER BY b, n DESC, id DESC;
+    @columns id INTEGER
+    @rows ordered {
+        3
+        5
+        2
+        1
+        4
+    }
+}
+
+# A key can be any expression over the table's columns, and need not be among the
+# select items.
+@setup t
+test expressions-as-keys {
+    SELECT id FROM t ORDER BY -i, id;
+    @columns id INTEGER
+    @rows ordered {
+        2
+        5
+        1
+        4
+        3
+    }
+    SELECT id FROM t ORDER BY id * -1;
+    @columns id INTEGER
+    @rows ordered {
+        5
+        4
+        3
+        2
+        1
+    }
+    SELECT id, i FROM t ORDER BY i IS NULL, i DESC, id;
+    @columns id INTEGER, i INTEGER
+    @rows ordered {
+        5, 10
+        1, 3
+        4, 3
+        3, -7
+        2, NULL
+    }
+    SELECT id FROM t ORDER BY CAST(i AS TEXT), id;
+    @columns id INTEGER
+    @rows ordered {
+        2
+        3
+        5
+        1
+        4
+    }
+}
+
+@setup t
+test an-alias-before-a-column {
+    SELECT id, -i AS i FROM t ORDER BY i, id;
+    @columns id INTEGER, i INTEGER
+    @rows ordered {
+        2, NULL
+        5, -10
+        1, -3
+        4, -3
+        3, 7
+    }
+    SELECT id AS i, i AS id FROM t ORDER BY i DESC;
+    @columns i INTEGER, id INTEGER
+    @rows ordered {
+        5, 10
+        4, 3
+        3, -7
+        2, NULL
+        1, 3
+    }
+    SELECT id, -i AS neg FROM t ORDER BY NEG DESC, id;
+    @columns id INTEGER, neg INTEGER
+    @rows ordered {
+        3, 7
+        1, -3
+        4, -3
+        5, -10
+        2, NULL
+    }
+    # An alias is seen only as the whole key, and never with a qualifier.
+    SELECT id, -i AS i FROM t ORDER BY i + 0, id;
+    @columns id INTEGER, i INTEGER
+    @rows ordered {
+        2, NULL
+        3, 7
+        1, -3
+        4, -3
+        5, -10
+    }
+    SELECT id, -i AS i FROM t ORDER BY t.i, id;
+    @columns id INTEGER, i INTEGER
+    @rows ordered {
+        2, NULL
+        3, 7
+        1, -3
+        4, -3
+        5, -10
+    }
+    # Quoted, a name finds only an alias spelled as written.
+    SELECT id, -i AS neg FROM t ORDER BY "NEG";
+                                         ^^^^^
+    @error Name NoColumn "NEG"
+    SELECT i AS k, id AS k FROM t ORDER BY k;
+                                           ^
+    @error Name Ambiguous "k"
+    SELECT i AS k, id AS K FROM t ORDER BY k;
+    @columns k INTEGER, K INTEGER
+    @rows ordered {
+        NULL, 2
+        -7, 3
+        3, 1
+        3, 4
+        10, 5
+    }
+    SELECT i AS Ab, id AS aB FROM t ORDER BY ab;
+                                             ^^
+    @error Name Ambiguous "ab"
+}
+
+# A key that folds to a constant orders nothing: the rows come as the read gives
+# them. One whose fold fails stays, and fails at the first row that reaches it.
+@setup t
+test a-constant-key {
+    SELECT id FROM t ORDER BY 'x', i DESC, 1 + 1, NULL, id;
+    @columns id INTEGER
+    @rows ordered {
+        5
+        1
+        4
+        3
+        2
+    }
+    SELECT id FROM t ORDER BY -9223372036854775808, i;
+    @columns id INTEGER
+    @rows ordered {
+        2
+        3
+        1
+        4
+        5
+    }
+    SELECT id FROM t ORDER BY 1 / 0;
+                              ^^^^^
+    @error Evaluation "division by zero"
+    SELECT id FROM t WHERE id > 9 ORDER BY 1 / 0;
+    @rows ordered {}
+}
+
+# Rows that tie in every key: by a scan they come in row id order, which nothing
+# promises; a unique column as the last key settles the order.
+@setup t
+test ties {
+    SELECT id, b FROM t ORDER BY b;
+    @columns id INTEGER, b BOOLEAN
+    @rows ordered {
+        3, NULL
+        2, FALSE
+        5, FALSE
+        1, TRUE
+        4, TRUE
+    }
+    SELECT id, n FROM t ORDER BY n;
+    @columns id INTEGER, n TEXT
+    @rows ordered {
+        4, NULL
+        2, 'A'
+        5, 'a'
+        1, 'b'
+        3, 'B'
+    }
+    SELECT id, n FROM t ORDER BY n DESC;
+    @columns id INTEGER, n TEXT
+    @rows ordered {
+        1, 'b'
+        3, 'B'
+        2, 'A'
+        5, 'a'
+        4, NULL
+    }
+}
+
+# A key that fails for a row the WHERE keeps fails the statement, whatever the row.
+@setup t
+test a-key-that-fails {
+    SELECT id FROM t ORDER BY 10 / (i - 3);
+                              ^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT id FROM t WHERE i <> 3 ORDER BY 10 / (i - 3);
+    @columns id INTEGER
+    @rows ordered {
+        3
+        5
+    }
+    SELECT id FROM t ORDER BY i + s;
+                                  ^
+    @error Type "`+` takes two numbers" TEXT
+    SELECT id FROM t ORDER BY nope;
+                              ^^^^
+    @error Name NoColumn "nope"
+}
+
+test an-empty-table {
+    CREATE TABLE e (a INTEGER);
+    SELECT a FROM e ORDER BY a DESC;
+    @columns a INTEGER
+    @rows ordered {}
+}
