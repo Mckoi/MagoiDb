@@ -5,7 +5,12 @@
 //! - **A reference evaluator, written apart** from the layer's, from the plan's
 //!   sections 5 to 9: the same rows, or the same error at the same span. It compares
 //!   an INTEGER with a REAL by the REAL's exact binary value in `i128`, does INTEGER
-//!   arithmetic in `i128`, and reads text by its characters.
+//!   arithmetic in `i128`, and reads text by its characters. It runs the functions of
+//!   `docs/sql-functions-plan.md` on `Vec<char>`, and `LIKE` by a matcher that recurses
+//!   and tries every split for a `%`, slow and plainly right. A pattern is a constant
+//!   of a small alphabet, or a column's value, which holds patterns too, so that a
+//!   pattern read once and one read for each row are held to the same answer and the
+//!   same error.
 //! - **The partition check**: for a random BOOLEAN `e`, the rows of `WHERE e`, of
 //!   `WHERE NOT e` and of `WHERE e IS NULL` are each row of the table exactly once, or
 //!   all three queries fail.
@@ -57,6 +62,10 @@ pub(super) enum K {
     Arith(char, Box<E>, Box<E>),
     Cast(Box<E>, Type),
     Collate(Box<E>, &'static str),
+    /// A call of a function by its name, and its arguments.
+    Call(&'static str, Vec<E>),
+    /// `value [NOT] LIKE pattern [ESCAPE escape]`, and whether `NOT` is written.
+    Like(Box<E>, Box<E>, Option<Box<E>>, bool),
 }
 
 pub(super) fn e(kind: K) -> E {
@@ -153,7 +162,7 @@ impl Gen<'_> {
             ])),
             Type::Text => Value::text(self.pick(&[
                 "", "a", "A", "b", "B", "ab", "12", "-3", "1.5", "true", "FALSE", " 1", "1e999",
-                "x'y", "é",
+                "x'y", "é", "a%", "_b", "%", "!", "a!%",
             ])),
             Type::Blob => Value::blob(self.pick(&[&b""[..], b"a", &[0xff], b"ab", &[0]])),
             Type::Boolean => Value::Boolean(self.rng.one_in(2)),
@@ -170,7 +179,9 @@ impl Gen<'_> {
         }
         let d = depth - 1;
         match ty {
-            Type::Boolean => match self.rng.below(10) {
+            Type::Boolean => match self.rng.below(13) {
+                10 | 11 => self.like_form(d),
+                12 => self.call(Type::Boolean, d),
                 0 => e(K::Not(Box::new(self.of(Type::Boolean, d)))),
                 1 => {
                     let n = 2 + self.rng.below(3);
@@ -217,7 +228,8 @@ impl Gen<'_> {
                     e(K::Cast(Box::new(self.of(from, d)), Type::Boolean))
                 }
             },
-            Type::Integer => match self.rng.below(4) {
+            Type::Integer => match self.rng.below(5) {
+                4 => self.call(Type::Integer, d),
                 0 => e(K::Neg(Box::new(self.of(Type::Integer, d)))),
                 1 | 2 => e(K::Arith(
                     self.pick(&['+', '-', '*', '/']),
@@ -229,7 +241,8 @@ impl Gen<'_> {
                     e(K::Cast(Box::new(self.of(from, d)), Type::Integer))
                 }
             },
-            Type::Real => match self.rng.below(4) {
+            Type::Real => match self.rng.below(5) {
+                4 => self.call(Type::Real, d),
                 0 => e(K::Neg(Box::new(self.of(Type::Real, d)))),
                 1 | 2 => {
                     let (l, r) = self.pick(&[
@@ -248,7 +261,8 @@ impl Gen<'_> {
                     e(K::Cast(Box::new(self.of(from, d)), Type::Real))
                 }
             },
-            Type::Text => match self.rng.below(3) {
+            Type::Text => match self.rng.below(5) {
+                3 | 4 => self.call(Type::Text, d),
                 0 => e(K::Collate(
                     Box::new(self.of(Type::Text, d)),
                     self.pick(&["binary", "nocase"]),
@@ -259,10 +273,114 @@ impl Gen<'_> {
                 }
             },
             Type::Blob => {
+                if self.rng.one_in(3) {
+                    return self.call(Type::Blob, d);
+                }
                 let from = self.pick(&[Type::Text, Type::Blob]);
                 e(K::Cast(Box::new(self.of(from, d)), Type::Blob))
             }
         }
+    }
+
+    /// A call of a function that gives `ty`, its arguments of the types it takes
+    /// exactly, or untyped NULLs (`docs/sql-functions-plan.md`, section 4).
+    fn call(&mut self, ty: Type, d: u32) -> E {
+        let (name, args): (&'static str, Vec<E>) = match (ty, self.rng.below(7)) {
+            (Type::Integer, 0) => {
+                let of = self.pick(&[Type::Text, Type::Blob]);
+                ("length", vec![self.stored(of, d)])
+            }
+            (Type::Integer, 1) => ("instr", self.args(&[Type::Text, Type::Text], d)),
+            (Type::Integer, 2) => ("mod", self.args(&[Type::Integer, Type::Integer], d)),
+            (Type::Integer, 3) => ("abs", self.args(&[Type::Integer], d)),
+            (Type::Real, 0 | 1) => ("abs", self.args(&[Type::Real], d)),
+            (Type::Real, 2 | 3) => {
+                let name = self.pick(&["round", "floor", "ceil"]);
+                (name, self.args(&[Type::Real], d))
+            }
+            (Type::Text, 0) => {
+                let name = self.pick(&["lower", "upper"]);
+                (name, self.args(&[Type::Text], d))
+            }
+            (Type::Text | Type::Blob, 1 | 2) => {
+                let mut args = self.args(&[ty, Type::Integer], d);
+                if self.rng.one_in(2) {
+                    args.push(self.stored(Type::Integer, d));
+                }
+                ("substr", args)
+            }
+            (Type::Text, 3) => {
+                let name = self.pick(&["trim", "ltrim", "rtrim"]);
+                let n = 1 + self.rng.below(2) as usize;
+                (name, self.args(&[Type::Text, Type::Text][..n], d))
+            }
+            (Type::Text, 4) => {
+                if self.rng.one_in(2) {
+                    let args = self.args(&[Type::Text; 3], d);
+                    ("replace", args)
+                } else {
+                    let n = 2 + self.rng.below(3) as usize;
+                    ("concat", self.args(&[Type::Text; 4][..n], d))
+                }
+            }
+            (_, k) if k % 2 == 0 => {
+                let n = 2 + self.rng.below(2) as usize;
+                let args = (0..n).map(|_| self.stored(ty, d)).collect();
+                ("coalesce", args)
+            }
+            _ => {
+                // `nullif`: the second compared with the first as `=` compares.
+                let a = self.stored(ty, d);
+                let other = match ty {
+                    Type::Integer | Type::Real => self.pick(&[Type::Integer, Type::Real]),
+                    ty => ty,
+                };
+                let b = self.stored(other, d);
+                let b = agree(&a, b);
+                ("nullif", vec![a, b])
+            }
+        };
+        e(K::Call(name, args))
+    }
+
+    /// Arguments of these types exactly, or untyped NULLs.
+    fn args(&mut self, types: &[Type], d: u32) -> Vec<E> {
+        types.iter().map(|ty| self.stored(*ty, d)).collect()
+    }
+
+    /// A `LIKE`: a TEXT value, a pattern that is a constant of a small alphabet or any
+    /// TEXT (a column's value among them), their collations made to agree, and now and
+    /// then an escape, one character or not.
+    fn like_form(&mut self, d: u32) -> E {
+        let value = self.stored(Type::Text, d);
+        let pattern = if self.rng.one_in(2) {
+            let p = self.pick(&[
+                "a%", "%", "_", "A_", "%b", "a", "ab%", "a!%", "%a%", "", "é_", "_%_", "%!%",
+                "!_%", "A%B", "a!",
+            ]);
+            e(K::Lit(Value::text(p)))
+        } else {
+            self.stored(Type::Text, d)
+        };
+        let pattern = agree(&value, pattern);
+        let escape = if self.rng.one_in(3) {
+            let escape = if self.rng.one_in(2) {
+                e(K::Lit(Value::text(
+                    self.pick(&["!", "!", "a", "%", "", "!!"]),
+                )))
+            } else {
+                self.stored(Type::Text, d)
+            };
+            Some(Box::new(escape))
+        } else {
+            None
+        };
+        e(K::Like(
+            Box::new(value),
+            Box::new(pattern),
+            escape,
+            self.rng.one_in(3),
+        ))
     }
 
     fn leaf(&mut self, ty: Type) -> E {
@@ -336,7 +454,21 @@ pub(super) fn type_of(x: &E) -> Option<Type> {
         },
         K::Cast(_, to) => Some(*to),
         K::Collate(..) => Some(Type::Text),
-        _ => Some(Type::Boolean),
+        K::Call(name, args) => match *name {
+            "length" | "instr" | "mod" => Some(Type::Integer),
+            "round" | "floor" | "ceil" => Some(Type::Real),
+            "substr" | "abs" | "nullif" => type_of(&args[0]),
+            "coalesce" => args.iter().find_map(type_of),
+            _ => Some(Type::Text),
+        },
+        K::Not(_)
+        | K::Logic(..)
+        | K::Cmp(..)
+        | K::IsNull(..)
+        | K::IsBool(..)
+        | K::Between(..)
+        | K::In(..)
+        | K::Like(..) => Some(Type::Boolean),
     }
 }
 
@@ -430,6 +562,28 @@ pub(super) fn write(x: &mut E, out: &mut String) {
             out.push('(');
             write(a, out);
             out.push_str(&format!(" COLLATE {name})"));
+        }
+        K::Call(name, args) => {
+            out.push_str(name);
+            out.push('(');
+            for (k, a) in args.iter_mut().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                write(a, out);
+            }
+            out.push(')');
+        }
+        K::Like(value, pattern, escape, negated) => {
+            out.push('(');
+            write(value, out);
+            out.push_str(if *negated { " NOT LIKE " } else { " LIKE " });
+            write(pattern, out);
+            if let Some(escape) = escape {
+                out.push_str(" ESCAPE ");
+                write(escape, out);
+            }
+            out.push(')');
         }
     }
     x.span = (start, out.len());
@@ -592,6 +746,256 @@ pub(super) fn eval(x: &E, row: &[Value]) -> R {
             Ok(v) => v,
             Err(what) => return fail(what),
         },
+        K::Call(name, args) => {
+            // Whatever the function, a result past the limit fails.
+            let v = call(name, args, row, x.span)?;
+            let len = match &v {
+                Value::Text(s) => s.len(),
+                Value::Blob(b) => b.len(),
+                _ => 0,
+            };
+            if len > MAX_TEXT {
+                return fail("a value too long");
+            }
+            v
+        }
+        K::Like(value, pattern, escape, negated) => {
+            let v = eval(value, row)?;
+            let p = eval(pattern, row)?;
+            let esc = match escape {
+                Some(escape) => Some(eval(escape, row)?),
+                None => None,
+            };
+            let (Value::Text(v), Value::Text(p)) = (v, p) else {
+                return Ok(Value::Null);
+            };
+            let esc = match esc {
+                None => None,
+                Some(Value::Text(e)) => {
+                    let chars: Vec<char> = e.chars().collect();
+                    if chars.len() != 1 {
+                        return fail("a LIKE escape that is not one character");
+                    }
+                    Some(chars[0])
+                }
+                Some(_) => return Ok(Value::Null),
+            };
+            let mut tokens = Vec::new();
+            let mut chars = p.chars();
+            while let Some(c) = chars.next() {
+                tokens.push(if Some(c) == esc {
+                    match chars.next() {
+                        Some(next) => Token::Literal(next),
+                        None => return fail("a LIKE pattern that ends in its escape"),
+                    }
+                } else if c == '%' {
+                    Token::Any
+                } else if c == '_' {
+                    Token::One
+                } else {
+                    Token::Literal(c)
+                });
+            }
+            let nocase = collation(value, pattern) == "nocase";
+            let v: Vec<char> = v.chars().collect();
+            Value::Boolean(like_matches(&v, &tokens, nocase) != *negated)
+        }
+    })
+}
+
+/// A part of a `LIKE` pattern, as the reference reads it.
+#[derive(Debug, Clone, Copy)]
+enum Token {
+    Literal(char),
+    One,
+    Any,
+}
+
+/// Whether `value` matches `pattern`, by trying every split for each `%`: slow, and
+/// plainly right. A literal matches a character equal to it, under `nocase` with ASCII
+/// letters in either case.
+fn like_matches(value: &[char], pattern: &[Token], nocase: bool) -> bool {
+    match pattern.split_first() {
+        None => value.is_empty(),
+        Some((Token::Any, rest)) => {
+            (0..=value.len()).any(|k| like_matches(&value[k..], rest, nocase))
+        }
+        Some((Token::One, rest)) => !value.is_empty() && like_matches(&value[1..], rest, nocase),
+        Some((Token::Literal(c), rest)) => {
+            let equal = |a: char, b: char| {
+                a == b || nocase && a.is_ascii() && b.is_ascii() && a.eq_ignore_ascii_case(&b)
+            };
+            !value.is_empty() && equal(*c, value[0]) && like_matches(&value[1..], rest, nocase)
+        }
+    }
+}
+
+/// The longest value a function makes, in bytes.
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+
+/// A call, by the plan's sections 4 to 6: every argument evaluated from left to right,
+/// then NULL if one is NULL, but `coalesce`, which stops at its first that is not NULL,
+/// and `nullif`, which runs with a NULL second argument.
+fn call(name: &str, args: &[E], row: &[Value], span: (usize, usize)) -> R {
+    let fail = |what| Err((what, span));
+    if name == "coalesce" {
+        for a in args {
+            let v = eval(a, row)?;
+            if !v.is_null() {
+                return Ok(v);
+            }
+        }
+        return Ok(Value::Null);
+    }
+    let mut values = Vec::new();
+    for a in args {
+        values.push(eval(a, row)?);
+    }
+    if name == "nullif" {
+        let equal = order(&values[0], &values[1], collation(&args[0], &args[1]));
+        return Ok(if equal == Some(Ordering::Equal) {
+            Value::Null
+        } else {
+            values[0].clone()
+        });
+    }
+    if values.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let chars = |v: &Value| -> Vec<char> {
+        match v {
+            Value::Text(s) => s.chars().collect(),
+            other => panic!("not TEXT: {other:?}"),
+        }
+    };
+    let int = |v: &Value| match v {
+        Value::Integer(i) => *i,
+        other => panic!("not an INTEGER: {other:?}"),
+    };
+    let real = |v: &Value| match v {
+        Value::Real(r) => *r,
+        other => panic!("not a REAL: {other:?}"),
+    };
+    let text = |c: Vec<char>| Value::Text(c.into_iter().collect());
+    let long = |c: &[char]| c.iter().map(|c| c.len_utf8()).sum::<usize>() > MAX_TEXT;
+    Ok(match name {
+        "length" => match &values[0] {
+            Value::Blob(b) => Value::Integer(b.len() as i64),
+            v => Value::Integer(chars(v).len() as i64),
+        },
+        "lower" => text(
+            chars(&values[0])
+                .iter()
+                .map(char::to_ascii_lowercase)
+                .collect(),
+        ),
+        "upper" => text(
+            chars(&values[0])
+                .iter()
+                .map(char::to_ascii_uppercase)
+                .collect(),
+        ),
+        "substr" => {
+            let start = i128::from(int(&values[1]));
+            let count = values.get(2).map(int);
+            if count.is_some_and(|n| n < 0) {
+                return fail("a negative length");
+            }
+            let keep = |p: usize| {
+                let p = p as i128;
+                start <= p && count.is_none_or(|n| p < start + i128::from(n))
+            };
+            match &values[0] {
+                Value::Blob(b) => Value::Blob(
+                    (1..=b.len())
+                        .filter(|p| keep(*p))
+                        .map(|p| b[p - 1])
+                        .collect(),
+                ),
+                v => {
+                    let c = chars(v);
+                    text(
+                        (1..=c.len())
+                            .filter(|p| keep(*p))
+                            .map(|p| c[p - 1])
+                            .collect(),
+                    )
+                }
+            }
+        }
+        "trim" | "ltrim" | "rtrim" => {
+            let mut c = chars(&values[0]);
+            let set = values.get(1).map_or(vec![' '], chars);
+            if name != "rtrim" {
+                while c.first().is_some_and(|x| set.contains(x)) {
+                    c.remove(0);
+                }
+            }
+            if name != "ltrim" {
+                while c.last().is_some_and(|x| set.contains(x)) {
+                    c.pop();
+                }
+            }
+            text(c)
+        }
+        "replace" => {
+            let (s, from, to) = (chars(&values[0]), chars(&values[1]), chars(&values[2]));
+            if from.is_empty() {
+                return Ok(values[0].clone());
+            }
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < s.len() {
+                if s[i..].starts_with(&from) {
+                    out.extend(&to);
+                    i += from.len();
+                } else {
+                    out.push(s[i]);
+                    i += 1;
+                }
+            }
+            if long(&out) {
+                return fail("a value too long");
+            }
+            text(out)
+        }
+        "instr" => {
+            let (s, part) = (chars(&values[0]), chars(&values[1]));
+            let at = (0..=s.len()).find(|&i| s[i..].starts_with(&part));
+            Value::Integer(at.map_or(0, |i| i as i64 + 1))
+        }
+        "concat" => {
+            let out: Vec<char> = values.iter().flat_map(chars).collect();
+            if long(&out) {
+                return fail("a value too long");
+            }
+            text(out)
+        }
+        "abs" => match &values[0] {
+            Value::Integer(i) if *i == i64::MIN => return fail("integer overflow"),
+            Value::Integer(i) => Value::Integer(i.abs()),
+            v => Value::Real(f64::from_bits(real(v).to_bits() & !(1 << 63))),
+        },
+        "round" => {
+            let r = real(&values[0]);
+            if !r.is_finite() {
+                Value::Real(r)
+            } else {
+                let whole = r.trunc();
+                let half = (r - whole).abs() >= 0.5;
+                Value::Real(if half { whole + r.signum() } else { whole })
+            }
+        }
+        "floor" => Value::Real(real(&values[0]).floor()),
+        "ceil" => Value::Real(real(&values[0]).ceil()),
+        "mod" => {
+            let (a, b) = (i128::from(int(&values[0])), i128::from(int(&values[1])));
+            if b == 0 {
+                return fail("division by zero");
+            }
+            Value::Integer((a % b) as i64)
+        }
+        other => panic!("no function {other}"),
     })
 }
 
@@ -795,6 +1199,12 @@ fn text_real(t: &str) -> Option<f64> {
 
 // The table and the checks.
 
+/// The names of the functions the generator calls.
+const FUNCTION_NAMES: [&str; 17] = [
+    "length", "lower", "upper", "substr", "trim", "ltrim", "rtrim", "replace", "instr", "concat",
+    "abs", "round", "floor", "ceil", "mod", "coalesce", "nullif",
+];
+
 pub(super) fn rows(rng: &mut Rng, n: i64) -> Vec<Vec<Value>> {
     let mut g = Gen { rng };
     (0..n)
@@ -873,6 +1283,8 @@ fn the_layer_agrees_with_a_reference() {
     let rows = rows(&mut rng, 14);
     setup(&mut tx, &rows);
     let (mut failed, mut kept) = (0, 0);
+    let (mut calls, mut likes) = (0, 0);
+    let mut errors: std::collections::BTreeMap<&str, usize> = Default::default();
     for _ in 0..600 {
         let mut g = Gen { rng: &mut rng };
         let mut filter = g.of(Type::Boolean, 4);
@@ -897,12 +1309,33 @@ fn the_layer_agrees_with_a_reference() {
         assert_eq!(got, want, "{text}");
         match got {
             Ok(rows) => kept += rows.len(),
-            Err(_) => failed += 1,
+            Err((what, _)) => {
+                failed += 1;
+                *errors.entry(what).or_default() += 1;
+            }
         }
+        calls += usize::from(
+            FUNCTION_NAMES
+                .iter()
+                .any(|f| text.contains(&format!("{f}("))),
+        );
+        likes += usize::from(text.contains(" LIKE "));
     }
-    // Both outcomes are reached often.
-    eprintln!("reference: {failed} of 600 failed, {kept} rows kept");
+    // Both outcomes are reached often, and the calls and `LIKE`s with them.
+    eprintln!(
+        "reference: {failed} of 600 failed, {kept} rows kept, {calls} with calls, {likes} with LIKE"
+    );
+    eprintln!("reference: {errors:?}");
     assert!(failed > 30 && kept > 300, "failed {failed}, kept {kept}");
+    assert!(calls > 300 && likes > 100, "calls {calls}, likes {likes}");
+    for what in [
+        "a LIKE escape that is not one character",
+        "a LIKE pattern that ends in its escape",
+        "a negative length",
+        "division by zero",
+    ] {
+        assert!(errors.contains_key(what), "{what}: {errors:?}");
+    }
 }
 
 #[test]

@@ -17,9 +17,11 @@
 //! since `Error` is 112 bytes; and [`Typed`] is three words, its collation boxed.
 
 use sqlparse::Span;
-use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, UnaryOp};
+use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, FunctionArgs, UnaryOp};
 
 use super::eval::eval;
+use super::func::{FUNCTIONS, Named, Takes};
+use super::like::Pattern;
 use super::{ArithmeticOp, Bound, By, CompareOp, Fails, cast};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Type, Value};
 use crate::sql::names;
@@ -27,9 +29,10 @@ use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, Params};
 
 /// Refuses the first form of expression in `expr` the layer does not run, in the
-/// order written: a function call, `LIKE`, `REGEXP`, a scalar subquery, `EXISTS`,
-/// `IN (subquery)`. It reads nothing, and walks with a list of its own, not by
-/// recursion.
+/// order written: an aggregate function, `REGEXP`, a scalar subquery, `EXISTS`, `IN
+/// (subquery)`. It goes into a call's arguments and a `LIKE`'s operands, so that a form
+/// inside one is refused first, as inside any other form. It reads nothing, and walks with a
+/// list of its own, not by recursion.
 pub(in crate::sql) fn check_supported(expr: &Expr) -> Result<(), Error> {
     let mut stack = vec![expr];
     while let Some(expr) = stack.pop() {
@@ -56,6 +59,19 @@ pub(in crate::sql) fn check_supported(expr: &Expr) -> Result<(), Error> {
             ExprKind::Between {
                 expr, low, high, ..
             } => stack.extend([&**expr, &**low, &**high]),
+            ExprKind::Function {
+                args: FunctionArgs::List(args),
+                ..
+            } => stack.extend(args),
+            ExprKind::Like {
+                expr,
+                pattern,
+                escape,
+                ..
+            } => {
+                stack.extend([&**expr, &**pattern]);
+                stack.extend(escape.as_deref());
+            }
             _ => {}
         }
         stack[at..].reverse();
@@ -63,17 +79,28 @@ pub(in crate::sql) fn check_supported(expr: &Expr) -> Result<(), Error> {
     Ok(())
 }
 
-/// What is refused of a form of expression, or `None` for one the layer runs.
+/// What is refused of a form of expression, or `None` for one the layer runs. A call
+/// is refused if its name is an aggregate's, found by the rule of names; a scalar
+/// function's, or a name the table lacks, passes, for the binder.
 fn unsupported(kind: &ExprKind) -> Option<&'static str> {
     Some(match kind {
-        ExprKind::Function { .. } => "a function",
-        ExprKind::Like { .. } => "LIKE",
+        ExprKind::Function { name, .. } if is_aggregate(name) => "an aggregate function",
         ExprKind::Regexp { .. } => "REGEXP",
         ExprKind::Subquery(_) => "a subquery",
         ExprKind::Exists(_) => "EXISTS",
         ExprKind::InSubquery { .. } => "IN (subquery)",
         _ => return None,
     })
+}
+
+/// Whether `name` is an aggregate's in the table of functions, by the rule of names.
+fn is_aggregate(name: &sqlparse::ast::Ident) -> bool {
+    let aggregates = FUNCTIONS
+        .iter()
+        .filter(|(_, named)| *named == Named::Aggregate)
+        .map(|(name, _)| *name);
+    // No two names of the table differ only in case, so none is ambiguous.
+    matches!(names::find(name, aggregates), Ok(Some(_)))
 }
 
 /// A bound expression, its type (`None` for an untyped NULL) and where its collation
@@ -187,6 +214,8 @@ impl<'a> Binder<'a> {
             ExprKind::Collate { .. } => Self::collate,
             ExprKind::IsNull { .. } => Self::is_null,
             ExprKind::IsBoolean { .. } => Self::is_boolean,
+            ExprKind::Function { .. } => Self::call,
+            ExprKind::Like { .. } => Self::like,
             _ => Self::refused,
         };
         form(self, expr)
@@ -487,6 +516,126 @@ impl<'a> Binder<'a> {
         Ok(self.fold(bound, Some(Type::Boolean)))
     }
 
+    /// A call of a scalar function (`docs/sql-functions-plan.md`, section 3): its name,
+    /// then `*`, `DISTINCT` and the number of arguments, all before any argument is
+    /// bound; then each argument bound and its type checked from left to right, as
+    /// soon as it is known. Its result has no collation.
+    fn call(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Function {
+            name,
+            distinct,
+            args,
+        } = &expr.kind
+        else {
+            unreachable!("call() is given a call");
+        };
+        let function = match names::function(name)? {
+            Named::Scalar(function) => function,
+            Named::Aggregate => return self.refused(expr),
+        };
+        let FunctionArgs::List(args) = args else {
+            return Err(invalid(
+                "`*` as the argument of a function that is not `count`",
+                expr.span,
+            ));
+        };
+        if *distinct {
+            return Err(invalid(
+                "`DISTINCT` in a function that is not an aggregate",
+                expr.span,
+            ));
+        }
+        let spec = function.spec();
+        if args.len() < spec.min || spec.max.is_some_and(|max| args.len() > max) {
+            return Err(invalid(spec.count, expr.span));
+        }
+        let mut typed: Vec<Typed> = Vec::with_capacity(args.len());
+        let mut by = None;
+        for (i, arg) in args.iter().enumerate() {
+            let t = self.bind(arg)?;
+            match function.takes(i) {
+                // `coalesce`: of the type of the typed arguments before it.
+                Takes::Agreeing => {
+                    let agreed = typed.iter().find_map(|t| t.ty);
+                    if let (Some(agreed), Some(ty)) = (agreed, t.ty)
+                        && agreed != ty
+                    {
+                        return Err(Box::new(Error::Type {
+                            what: spec.types,
+                            found: vec![Some(agreed), Some(ty)],
+                            span: expr.span,
+                        }));
+                    }
+                }
+                // `nullif`: the second compared with the first, as `=` compares.
+                Takes::Comparable => {
+                    if let Some(first) = typed.first() {
+                        by = Some(Box::new(self.by(first, &t, spec.types, expr.span)?));
+                    }
+                }
+                takes => {
+                    if let Some(ty) = t.ty
+                        && !takes.holds(ty)
+                    {
+                        return Err(Box::new(Error::Type {
+                            what: spec.types,
+                            found: vec![t.ty],
+                            span: arg.span,
+                        }));
+                    }
+                }
+            }
+            typed.push(t);
+        }
+        let types: Vec<Option<Type>> = typed.iter().map(|t| t.ty).collect();
+        let bound = Bound::Call {
+            function,
+            args: typed.into_iter().map(|t| *t.bound).collect(),
+            by,
+            span: expr.span,
+        };
+        Ok(self.fold(bound, function.result(&types)))
+    }
+
+    /// `value [NOT] LIKE pattern [ESCAPE escape]` (`docs/sql-functions-plan.md`, sections
+    /// 8 and 11): each of the three bound and checked TEXT or an untyped NULL, from left
+    /// to right, and then the collation found from the value and the pattern as a
+    /// comparison's is. A pattern and an escape that are constants are read now, if they
+    /// read; one that does not is left to fail at a row.
+    fn like(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Like {
+            expr: value,
+            pattern,
+            escape,
+            negated,
+        } = &expr.kind
+        else {
+            unreachable!("like() is given a LIKE");
+        };
+        let what = "`LIKE` takes TEXT";
+        let v = self.bind(value)?;
+        check(&v, is_text, what, value.span)?;
+        let p = self.bind(pattern)?;
+        check(&p, is_text, what, pattern.span)?;
+        let escape = match escape {
+            Some(escape) => {
+                let e = self.bind(escape)?;
+                check(&e, is_text, what, escape.span)?;
+                Some(e.bound)
+            }
+            None => None,
+        };
+        let collation = self.collation(&v, &p, expr.span)?;
+        let bound = Bound::Like {
+            value: v.bound,
+            pattern: Box::new(Pattern::of(p.bound, escape)),
+            negated: *negated,
+            collation,
+            span: expr.span,
+        };
+        Ok(self.fold(bound, Some(Type::Boolean)))
+    }
+
     /// A form the walk refuses, should the binder meet one.
     fn refused(&mut self, expr: &Expr) -> Bind {
         Err(Box::new(Error::Unsupported {
@@ -572,6 +721,10 @@ impl<'a> Binder<'a> {
     }
 }
 
+fn invalid(what: &'static str, span: Span) -> Box<Error> {
+    Box::new(Error::Invalid { what, span })
+}
+
 /// Refuses `typed` unless `ok` holds of its type, an untyped NULL always passing:
 /// `what`, at `span`, the operand's.
 fn check(typed: &Typed, ok: fn(Type) -> bool, what: &'static str, span: Span) -> Fails<()> {
@@ -615,6 +768,16 @@ fn foldable(bound: &Bound) -> bool {
         } => operand.is_const() && low.is_const() && high.is_const(),
         Bound::In { operand, list, .. } => {
             operand.is_const() && list.iter().all(|(e, _)| e.is_const())
+        }
+        Bound::Call { args, .. } => args.iter().all(Bound::is_const),
+        Bound::Like { value, pattern, .. } => {
+            value.is_const()
+                && match &**pattern {
+                    Pattern::Read(_) => true,
+                    Pattern::Operands { pattern, escape } => {
+                        pattern.is_const() && escape.as_deref().is_none_or(Bound::is_const)
+                    }
+                }
         }
     }
 }

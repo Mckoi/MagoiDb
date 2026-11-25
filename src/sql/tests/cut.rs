@@ -246,6 +246,7 @@ fn the_cut_through_an_index() {
                     let usable = Usable {
                         column,
                         gives: gives(op, Cut::of(ty, k).unwrap()).unwrap(),
+                        leaves: true,
                     };
                     let walk = walk(index, table.columns(), &[Some(usable)], &collations).unwrap();
                     let mut by_index = Vec::new();

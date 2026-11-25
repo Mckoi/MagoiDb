@@ -20,11 +20,15 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::ops::Bound as Edge;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::support::{Sim, setup_tables};
-use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
+use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::expr::Bound;
+use crate::sql::expr::like::{Pattern, stem};
+use crate::sql::plan::index::conjuncts;
 use crate::sql::plan::{Access, Ids, Node, Plan};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -82,13 +86,17 @@ pub(super) fn twins(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) -> (Table, Table) {
 /// A conjunct on column `c` that an index may answer, or one of the forms that it
 /// cannot: a comparison with a constant on either side, `IS NULL`, `IS NOT NULL`,
 /// `BETWEEN`, `IN` (NULLs among their constants), a NULL constant, `<>`, `NOT`, `NOT
-/// BETWEEN`, `NOT IN`, and on TEXT a written collation. A number column's constants are
-/// of the other number type now and then.
+/// BETWEEN`, `NOT IN`, and on TEXT a written collation and a `LIKE` with a random stem
+/// (`docs/sql-functions-plan.md`, section 10). A number column's constants are of the
+/// other number type now and then.
 fn conjunct(g: &mut Gen, c: usize) -> E {
     let ty = COLUMNS[c].1;
     let mut column = e(K::Col(c));
     if ty == Type::Text && g.rng.one_in(4) {
         column = e(K::Collate(Box::new(column), g.pick(&["binary", "nocase"])));
+    }
+    if ty == Type::Text && g.rng.one_in(3) {
+        return like_conjunct(g, column);
     }
     // A number column is compared with the other number type one time in three.
     let of = |g: &mut Gen| match ty {
@@ -133,6 +141,71 @@ fn conjunct(g: &mut Gen, c: usize) -> E {
             e(K::In(Box::new(column), list, negated))
         }
     }
+}
+
+/// A `LIKE` of `column` with a constant pattern: a stem of the rows' text and a
+/// wildcard after it now and then, or no stem; an escape now and then; `NOT LIKE` too.
+fn like_conjunct(g: &mut Gen, column: E) -> E {
+    let stems = [
+        "a", "A", "ab", "aB", "1", "-", "x'", "é", "t", "TRUE", "", "a!", "%",
+    ];
+    let stem = g.pick(&stems);
+    let (stem, escape) = if stem.contains(['!', '%']) {
+        (stem.replace('!', "!!").replace('%', "!%"), true)
+    } else {
+        (stem.to_string(), g.rng.one_in(6))
+    };
+    let tail = g.pick(&["%", "%", "", "_", "_%", "%b", "%_"]);
+    let pattern = e(K::Lit(Value::text(format!("{stem}{tail}"))));
+    let escape = escape.then(|| Box::new(e(K::Lit(Value::text("!")))));
+    let negated = g.rng.one_in(6);
+    e(K::Like(
+        Box::new(column),
+        Box::new(pattern),
+        escape,
+        negated,
+    ))
+}
+
+/// Whether `plan` reads a `LIKE`'s stem: one of its ranges runs from the stem of a
+/// `LIKE` of a column its filter keeps, included, to the stem's end in the `LIKE`'s
+/// collation, not included, as the last column of the range's keys.
+fn reads_a_stem(plan: &Plan, collations: &Collations) -> bool {
+    let Node::Query {
+        access: Access::Index { ranges, .. },
+        filter: Some(filter),
+        ..
+    } = &plan.0
+    else {
+        return false;
+    };
+    let stems: Vec<(String, String)> = conjuncts(filter.clone())
+        .iter()
+        .filter_map(|c| match c {
+            Bound::Like {
+                value,
+                pattern,
+                negated: false,
+                collation,
+                ..
+            } if matches!(**value, Bound::Column(_)) => match &**pattern {
+                Pattern::Read(parts) => Some((stem(parts), collation.clone())),
+                Pattern::Operands { .. } => None,
+            },
+            _ => None,
+        })
+        .filter(|(stem, _)| !stem.is_empty())
+        .collect();
+    ranges.iter().any(|range| {
+        stems.iter().any(|(stem, collation)| {
+            let Some(Some(end)) = collations.stem_end(collation, stem) else {
+                return false;
+            };
+            let from = matches!(&range.from, Edge::Included(k) if k.last() == Some(&Value::text(stem.as_str())));
+            let to = matches!(&range.to, Edge::Excluded(k) if k.last() == Some(&Value::text(end.as_str())));
+            from && to
+        })
+    })
 }
 
 /// A random `WHERE`: one to four conjuncts, most on the columns of one index, and now
@@ -249,6 +322,9 @@ struct Seen {
     no_ranges: usize,
     index_ran: usize,
     rows: usize,
+    /// Plans that read a `LIKE`'s stem: a range from the stem of a `LIKE` the filter
+    /// keeps, included, to that stem's end, not included.
+    like_through_an_index: usize,
 }
 
 #[test]
@@ -317,6 +393,9 @@ fn an_index_plan_gives_what_the_scan_gives() {
             continue;
         };
         *seen.by_index.entry(index.name().to_string()).or_default() += 1;
+        if reads_a_stem(&plan, tx.db().collations()) {
+            seen.like_through_an_index += 1;
+        }
         let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
         let in_scan_order: Vec<Vec<Value>> = outcomes
             .iter()
@@ -399,4 +478,5 @@ fn an_index_plan_gives_what_the_scan_gives() {
         seen.scan_failed > 10 && seen.index_failed_too > 5,
         "{seen:?}"
     );
+    assert!(seen.like_through_an_index > 30, "{seen:?}");
 }

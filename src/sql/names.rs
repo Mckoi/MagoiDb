@@ -13,6 +13,7 @@
 use sqlparse::ast::{Ident, QualifiedName};
 
 use super::error::{Error, NameError};
+use super::expr::func::{FUNCTIONS, Named};
 use super::system::{Schemas, SystemTable};
 use crate::magoi::Connector;
 use crate::model::tables::{self, CATALOG, Collations, Column, Table, Tx};
@@ -128,6 +129,17 @@ pub(super) fn collation_in(collations: &Collations, ident: &Ident) -> Result<Str
         Some(name) => Ok(name.to_string()),
         None => Err(Error::name(NameError::NoCollation, &ident.name, ident.span)),
     }
+}
+
+/// What the function `ident` names is, in the table of functions
+/// ([`NameError::NoFunction`]). It reads nothing.
+pub(super) fn function(ident: &Ident) -> Result<Named, Error> {
+    let found = find(ident, FUNCTIONS.iter().map(|(name, _)| *name))?;
+    FUNCTIONS
+        .iter()
+        .find(|(name, _)| Some(*name) == found)
+        .map(|(_, named)| *named)
+        .ok_or_else(|| Error::name(NameError::NoFunction, &ident.name, ident.span))
 }
 
 /// The position of the column `ident` names among a query's source's `columns`

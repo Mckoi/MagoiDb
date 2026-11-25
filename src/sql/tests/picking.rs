@@ -935,3 +935,206 @@ fn a_table_made_and_indexed_in_one_transaction() {
     tx.commit().unwrap();
     run_committed(&db, "DROP TABLE w").unwrap();
 }
+
+/// A `LIKE` (`docs/sql-functions-plan.md`, section 10): the access of each form from
+/// the plan's `Debug` form, and the filter left, which keeps the `LIKE` wherever its
+/// stem's range is read.
+#[test]
+fn a_like_and_its_range() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_like");
+    make(&db, SCHEMA);
+    make(
+        &db,
+        &[
+            "CREATE TABLE u (k INTEGER, s TEXT)",
+            "CREATE INDEX u_ks ON u (k, s)",
+        ],
+    );
+    let tx = db.begin().unwrap();
+    let plan =
+        |w: &str, params: &Params| plan_with(&tx, &format!("SELECT * FROM t WHERE {w}"), params);
+    let text = |s: &str| format!("[Text({s:?})]");
+    let range = |index: &str, from: &str, to: &str| {
+        one(
+            index,
+            &format!("Included({})", text(from)),
+            &format!("Excluded({})", text(to)),
+        )
+    };
+    let none = Params::new();
+    let cases: Vec<(&str, Params, String)> = vec![
+        ("s LIKE 'ann%'", Params::new(), range("t_s", "ann", "ano")),
+        // `nocase`'s end is made from the stem in lower case.
+        ("n LIKE 'ANN%'", Params::new(), range("t_n", "ANN", "ano")),
+        ("n LIKE '@%'", Params::new(), range("t_n", "@", "A")),
+        // The stem stops at the first wildcard.
+        ("s LIKE 'a_c%'", Params::new(), range("t_s", "a", "b")),
+        ("s LIKE 'ab%c'", Params::new(), range("t_s", "ab", "ac")),
+        // A pattern with no wildcard reads its stem's range, not a point.
+        ("s LIKE 'ann'", Params::new(), range("t_s", "ann", "ano")),
+        // An escaped wildcard is a literal of the stem.
+        (
+            "s LIKE 'a!%b%' ESCAPE '!'",
+            Params::new(),
+            range("t_s", "a%b", "a%c"),
+        ),
+        // A parameter is a constant when the plan is made.
+        (
+            "s LIKE ?",
+            Params::positional([Value::text("x%")]),
+            range("t_s", "x", "y"),
+        ),
+        // A written `COLLATE` of the column's own.
+        (
+            "s COLLATE binary LIKE 'a%'",
+            Params::new(),
+            range("t_s", "a", "b"),
+        ),
+        (
+            "n LIKE 'a%' COLLATE nocase",
+            Params::new(),
+            range("t_n", "a", "b"),
+        ),
+        // A stem with no end: from the stem up.
+        (
+            "s LIKE '\u{10FFFF}%'",
+            Params::new(),
+            one(
+                "t_s",
+                &format!("Included({})", text("\u{10FFFF}")),
+                "Unbounded",
+            ),
+        ),
+    ];
+    for (w, params, want) in &cases {
+        let debug = plan(w, params);
+        assert_eq!(access(&debug), want, "{w}");
+        assert!(
+            filter(&debug).starts_with("Some(Like {"),
+            "{w}: the LIKE stays: {debug}"
+        );
+    }
+    // No stem, `NOT LIKE`, another collation, a pattern not read when the plan is made:
+    // a scan, the `LIKE` in the filter.
+    let scans = [
+        "s LIKE '%son'",
+        "s LIKE '_nn%'",
+        "s LIKE ''",
+        "s LIKE '%'",
+        "s NOT LIKE 'a%'",
+        "NOT s LIKE 'a%'",
+        "s COLLATE nocase LIKE 'a%'",
+        "n LIKE 'a%' COLLATE binary",
+        "s LIKE NULL",
+        "s LIKE s",
+        "s LIKE concat('a', s)",
+        "s LIKE 'a!' ESCAPE '!'",
+        "s LIKE 'a%' ESCAPE s",
+        "lower(s) LIKE 'a%'",
+        "'abc' LIKE s",
+        "s LIKE 'a%' OR s LIKE 'b%'",
+    ];
+    for w in scans {
+        let debug = plan(w, &none);
+        assert_eq!(access(&debug), "Scan", "{w}");
+        assert!(filter(&debug).starts_with("Some("), "{w}: {debug}");
+    }
+    let debug = plan("s LIKE ?", &Params::positional([Value::Null]));
+    assert_eq!(access(&debug), "Scan");
+    // No index holds a function of a column; a call of constants folds, and does.
+    assert_eq!(picked(&tx, "t", "lower(s) = 'ann'"), "scan");
+    let debug = plan("s = lower(?)", &Params::positional([Value::text("ANN")]));
+    assert_eq!(
+        access(&debug),
+        one(
+            "t_s",
+            "Included([Text(\"ann\")])",
+            "Included([Text(\"ann\")])"
+        )
+    );
+    // Beside points on an earlier column: one range on the next.
+    let debug = plan_with(&tx, "SELECT * FROM u WHERE k = 1 AND s LIKE 'ab%'", &none);
+    assert_eq!(
+        access(&debug),
+        one(
+            "u_ks",
+            "Included([Integer(1), Text(\"ab\")])",
+            "Excluded([Integer(1), Text(\"ac\")])"
+        )
+    );
+    assert!(filter(&debug).starts_with("Some(Like {"), "{debug}");
+    // Beside a comparison on the same column: the tightest bounds; the comparison
+    // leaves the filter whether it is tighter or looser, the `LIKE` stays.
+    for w in ["s LIKE 'a%' AND s >= 'ab'", "s >= 'ab' AND s LIKE 'a%'"] {
+        let debug = plan(w, &none);
+        assert_eq!(access(&debug), range("t_s", "ab", "b"), "{w}");
+        assert!(filter(&debug).starts_with("Some(Like {"), "{w}: {debug}");
+        assert!(!filter(&debug).contains("Compare"), "{w}: {debug}");
+    }
+    let debug = plan("s LIKE 'ab%' AND s > 'a' AND s < 'z'", &none);
+    assert_eq!(access(&debug), range("t_s", "ab", "ac"));
+    assert!(filter(&debug).starts_with("Some(Like {"), "{debug}");
+    assert!(!filter(&debug).contains("Compare"), "{debug}");
+    // Points on the column come first, and the key of a unique index before a range.
+    let debug = plan("s LIKE 'ann%' AND s = 'annie'", &none);
+    assert_eq!(
+        access(&debug),
+        one(
+            "t_s",
+            "Included([Text(\"annie\")])",
+            "Included([Text(\"annie\")])"
+        )
+    );
+    assert!(filter(&debug).starts_with("Some(Like {"), "{debug}");
+    assert_eq!(picked(&tx, "t", "s LIKE 'ann%' AND id = 5"), "t_pkey");
+    // A collation with no end function: the `LIKE` runs by the filter alone.
+    let no_end = Collations::new().with("nocase", AsciiCaseInsensitive);
+    let no_end = Db::with_collations(db.partition(), no_end).unwrap();
+    let tx = no_end.begin().unwrap();
+    let debug = plan_with(&tx, "SELECT * FROM t WHERE n LIKE 'a%'", &none);
+    assert_eq!(access(&debug), "Scan");
+    let debug = plan_with(&tx, "SELECT * FROM t WHERE s LIKE 'a%'", &none);
+    assert_eq!(access(&debug), range("t_s", "a", "b"));
+}
+
+/// A stem's range reads the rows a scan gives, through each collation: the value made a
+/// call, which no index answers, for the scan.
+#[test]
+fn a_like_reads_the_scans_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_like_rows");
+    make(&db, SCHEMA);
+    let mut tx = db.begin().unwrap();
+    let values = [
+        "Ann", "ann", "anna", "annie", "Bob", "@x", "[x", "`x", "a", "ano", "A_c", "a%",
+    ];
+    for (i, s) in values.iter().enumerate() {
+        let text = format!("INSERT INTO t (id, s, n) VALUES ({i}, '{s}', '{s}')");
+        run(&mut tx, &text).unwrap();
+    }
+    run(&mut tx, "INSERT INTO t (id) VALUES (99)").unwrap();
+    let patterns = [
+        "ann%", "ANN%", "a%", "@%", "ann", "a_n%", "anna%", "`%", "b%", "A!_%", "a!%",
+    ];
+    for (column, collation) in [("s", "binary"), ("n", "nocase")] {
+        for pattern in patterns {
+            let escape = if pattern.contains('!') {
+                " ESCAPE '!'"
+            } else {
+                ""
+            };
+            let like = format!("{column} LIKE '{pattern}'{escape}");
+            let indexed = format!("SELECT id FROM t WHERE {like} ORDER BY id");
+            let scanned = format!(
+                "SELECT id FROM t WHERE concat({column}, '') COLLATE {collation} \
+                 LIKE '{pattern}'{escape} ORDER BY id"
+            );
+            assert_ne!(picked(&tx, "t", &like), "scan", "{like}");
+            assert_eq!(access(&plan_with(&tx, &scanned, &Params::new())), "Scan");
+            assert_eq!(
+                query(&mut tx, &indexed),
+                query(&mut tx, &scanned),
+                "{indexed}"
+            );
+        }
+    }
+}

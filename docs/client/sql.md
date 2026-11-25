@@ -6,16 +6,18 @@ It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
 [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]`, on a table of the partition or a
 system table, which reads the schema as rows; and the three writes, `INSERT`, `UPDATE`
 and `DELETE`, on one table of the partition, an `UPDATE` and a `DELETE` with the same
-`ORDER BY` and `LIMIT`. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an
-indexed column with a constant reads through that index, and one whose `ORDER BY` an
-index holds, with a `LIMIT`, can read in that index's order and stop; any other reads
-its whole table. Every other statement parses and is refused. The calls of `tables.md` work beside it, in the same transaction if
+`ORDER BY` and `LIMIT`. Their expressions take seventeen scalar functions and `LIKE`
+(sections 5.8 and 5.9). A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an
+indexed column with a constant, or matches it with a pattern that starts with literal
+text, reads through that index, and one whose `ORDER BY` an index holds, with a
+`LIMIT`, can read in that index's order and stop; any other reads its whole table.
+Every other statement parses and is refused. The calls of `tables.md` work beside it, in the same transaction if
 you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
-`docs/index-picking-plan.md`, `docs/sql-writes-plan.md` and
-`docs/sql-order-limit-plan.md` are the design. The dialect the parser takes is in
+`docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
+`docs/sql-order-limit-plan.md` and `docs/sql-functions-plan.md` are the design. The dialect the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
@@ -128,10 +130,10 @@ through the unique key's index, `users_name_key`.
 | --- | --- |
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
 | `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`DISTINCT`, `UNION`). |
-| `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
+| `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, a call with another number of arguments than its function takes, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
-| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow`, `division by zero`, a cast whose value does not convert. The span is the form's. |
+| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow`, `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
 | `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read; and of a write, a NULL for a NOT NULL column (`NotNull`, naming the column), a key a row the statement leaves alone holds (`Duplicate`, naming that row's id), a key two rows of the statement would take (`DuplicateRows`, naming their positions among the rows the statement writes, counted from 0: for an `INSERT` its rows in order, for an `UPDATE` the rows in the order its read gave them, which is not promised and names no row), a row too long (`RowTooLong`), a lease of row ids in doubt (`LeaseInDoubt`). None has a span. `tables::Error::of(&err)` finds the model's own. |
 
@@ -192,15 +194,17 @@ What is not listed is refused, `Unsupported`, with its span.
   untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
 - **Refused**, `Unsupported`: `DISTINCT`, a second table in `FROM`, a join, a subquery
   in `FROM`, `GROUP BY`, `HAVING`, `UNION`; a column's position as a sort key
-  (`ORDER BY 2`); a function call of any name (`count(*)` included), `LIKE`, `REGEXP`,
-  a scalar subquery, `EXISTS` and `IN (subquery)`.
+  (`ORDER BY 2`); an aggregate function (`count`, `sum`, `avg`, `min`, `max`, `count(*)`
+  included), `REGEXP`, a scalar subquery, `EXISTS` and `IN (subquery)`, inside a call's
+  arguments or a `LIKE` too.
 - **The order of refusals**: the parts of the query in the order written, then the
   forms of its expressions in the order written (the select items', the `WHERE`'s, the
   sort keys', a position among them, the `LIMIT`'s and the `OFFSET`'s), all before any
   name is looked up; then the table; then the select items, the `WHERE` and each sort
-  key, from left to right, the first name that finds nothing, parameter with no value
-  or wrong type; then the `LIMIT` and the `OFFSET`; and last a value no parameter
-  used.
+  key, from left to right, the first name that finds nothing (a function's among the
+  columns'), parameter with no value or wrong type; then the `LIMIT` and the `OFFSET`;
+  and last a value no parameter used. So `SELECT f(a) FROM nope` is `NoTable`, and
+  `SELECT count(a) FROM nope` the aggregate.
 - **What a query costs**, read by a scan: one read of the table's schema, then the
   whole rows record and the record of every large value in it, whether or not the
   query names its column. Through an index, what "Reading through an index" below
@@ -275,6 +279,7 @@ conjuncts, and finds those an index can answer:
 | `c IN (k1, k2, ...)` | A point for each element that is not NULL; each value once |
 | `c IS NULL` | The point NULL |
 | `c IS NOT NULL` | The bound "after NULL" |
+| `c LIKE 'stem%'`, any pattern with a stem | The stem's range: from the stem, included, to its end, not included. The `LIKE` stays in the filter |
 
 - **`k` is a constant**: a literal, a parameter, or an expression of constants that
   folds (`2 + 3`). It is never NULL: `c = NULL` and `c = ?` given NULL are NULL for
@@ -285,9 +290,27 @@ conjuncts, and finds those an index can answer:
   placed in the column's order (`int_col > 1.5` reads from 2). A written `COLLATE`
   other than the column's uses no index (`name COLLATE binary = 'x'` on a `nocase`
   column), nor does an `IN` with one element in another collation.
-- **No index answers** `<>`, `NOT` of anything (`NOT BETWEEN`, `NOT IN`), `OR`, two
-  columns compared, a column inside arithmetic, a `CAST` or a `COLLATE` of another
-  order (`a + 0 = 5`), a bare BOOLEAN column (`WHERE flag`), `IS TRUE` or `IS FALSE`.
+- **No index answers** `<>`, `NOT` of anything (`NOT BETWEEN`, `NOT IN`, `NOT LIKE`),
+  `OR`, two columns compared, a column inside arithmetic, a `CAST`, a call or a
+  `COLLATE` of another order (`a + 0 = 5`, `lower(name) = 'ann'`), a bare BOOLEAN
+  column (`WHERE flag`), `IS TRUE` or `IS FALSE`. A call of constants folds, so `name =
+  lower(?)` does read the index.
+- **A `LIKE`'s stem** is its pattern's characters before the first wildcard, an escaped
+  one being a character (`'a!%b%' ESCAPE '!'` has the stem `a%b`): `'ann%'` has `ann`,
+  `'a_c%'` has `a`, and `'%son'`, `'_nn%'` and `''` have none and use no index. An index
+  on the column reads the stem's range when the `LIKE` is not negated, its value is the
+  column alone, its pattern and escape are constants (a parameter is one) that read, its
+  collation is the column's own (a written `COLLATE` of another uses none), and that
+  collation has an end function (`tables.md`, section 5): `binary` and `nocase` do, and
+  one added with `Collations::with` or `with_prefix` has none, so its `LIKE` runs by the
+  filter alone. The range ranks as a range of two bounds, or one for a stem with no
+  end, on the column after the points: `city = 'Leeds' AND name LIKE 'ann%'` on `(city,
+  name)` is one range.
+- **The `LIKE` stays in the filter**: its range holds every row the pattern matches and
+  may hold others, those the rest of the pattern refuses (`'a_c%'` reads every `a`),
+  and under `nocase` a few more (the range of `'@%'` holds the strings that begin with
+  `[` to `` ` ``). A pattern with no wildcard (`name LIKE 'ann'`) reads its stem's range
+  too, not a point.
 - **An index's ranges**: for its columns in order, the points of each column that has
   a points conjunct (the first written), and then at most one range on the next
   column, from its tightest bounds. `a = 1 AND b > 2` on an index `(a, b)` is one
@@ -302,9 +325,9 @@ conjuncts, and finds those an index can answer:
   it holds every row. An index on a TEXT column whose collation the handle lacks is
   passed over. No index of a system table, which is always scanned.
 - **What leaves the `WHERE`**: each conjunct the ranges answer: the points conjunct of
-  each column that has points, and every bound on the range's column, the looser ones
-  too (the ranges hold the tightest of each side, so a looser one is TRUE for every row
-  they give). The rest are a filter on the rows the ranges give, in the order written:
+  each column that has points, and every bound on the range's column but a `LIKE`'s,
+  the looser ones too (the ranges hold the tightest of each side, so a looser one is TRUE
+  for every row they give). The rest are a filter on the rows the ranges give, in the order written:
   a second conjunct on a column that had its points (`a = 1 AND a > 0`), anything past
   the index's reach, and anything no index answers.
 - **How the rows are read.** The ids of the ranges are gathered and counted. A few
@@ -494,7 +517,7 @@ drop(tx); // Rolled back: the snippets below see rows 1 and 2 alone.
 The refused `INSERT` wrote neither of its rows, and the transaction went on.
 
 **Making keys.** A row's id is not seen in SQL, and nothing in the dialect makes a key:
-there is no column that numbers itself, no `RETURNING` and no function. The
+there is no column that numbers itself, no `RETURNING` and no function that makes one. The
 application makes each key and passes it, normally as a parameter, into a column it
 declared `PRIMARY KEY` or `UNIQUE`:
 
@@ -585,6 +608,8 @@ conversion, and an INTEGER against a REAL the one comparison of two types.
 | Unary `-` | INTEGER or REAL | The same |
 | `COLLATE name` | TEXT | TEXT |
 | `CAST(.. AS type)` | Section 5.5's table | The type |
+| `[NOT] LIKE pattern [ESCAPE escape]` | TEXT, each (section 5.8) | BOOLEAN |
+| `name(arguments)` | Section 5.9's table | Section 5.9's table |
 | `WHERE` | BOOLEAN | |
 
 - **BOOLEAN is a type of its own**: `WHERE 1`, `TRUE = 1` and `NOT 0` are `Type`
@@ -659,6 +684,12 @@ sorts by `nocase`. A sort key is ordered as this section compares two values of 
 type, its collation by the rule with one operand (section 4, "Sorting and the
 window").
 
+**A function's TEXT result has no collation**, as a cast's has none:
+`coalesce(name, '') = 'ANN'` on a `nocase` column compares by `binary`, and `lower(name)
+COLLATE nocase` gives it one. The rule also gives the collation a `LIKE` matches by
+(section 5.8), from its value and its pattern, and the one `nullif` compares by: so a
+`LIKE` on a `nocase` column ignores ASCII case, and on a `binary` column does not.
+
 ### 5.4 Arithmetic
 
 `+`, `-`, `*`, `/` and unary `-`, on INTEGER and REAL.
@@ -699,9 +730,10 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
 
 - **An error is raised only if the operand that fails is evaluated**, and which
   operands are is not promised by the dialect. This build goes from left to right, and
-  `AND`, `OR`, `BETWEEN` and `IN` stop when their result is decided: `x <> 0 AND 10 /
-  x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row where `x` is
-  0. **A query read through an index evaluates only the rows of its ranges**, so it can
+  `AND`, `OR`, `BETWEEN`, `IN` and `coalesce` stop when their result is decided: `x <>
+  0 AND 10 / x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row
+  where `x` is 0; `coalesce(a, 1 / 0)` fails only for a row whose `a` is NULL. Every
+  other call evaluates all its arguments, and a `LIKE` its value, pattern and escape. **A query read through an index evaluates only the rows of its ranges**, so it can
   give rows where the same query through a scan fails: with a key on `id`, `WHERE 1 /
   (id - 3) = 1 AND id = 4` reads row 4 alone and gives it, where a scan reaches row 3
   and fails. It fails only with an error a scan's evaluation of some row gives, and
@@ -753,6 +785,160 @@ match sql::execute(&mut tx, &query, &Params::positional([Value::Integer(1)])) {
 }
 ```
 
+### 5.8 `LIKE`
+
+`value [NOT] LIKE pattern [ESCAPE escape]`. Each of the three is TEXT or an untyped
+NULL, checked from left to right, each at its own span (`` `LIKE` takes TEXT ``), and
+then the collation is found: a BLOB is refused, `CAST` it. The result is a BOOLEAN, and `NOT LIKE` is the `NOT` of
+`LIKE`.
+
+| In the pattern | Matches |
+| --- | --- |
+| `%` | Any characters, none included |
+| `_` | Any one character |
+| The escape, then any character | That character, as a literal: so `%`, `_` and the escape itself can be matched |
+| Any other character | One character equal to it in the collation, the two compared as strings of one character |
+
+- **The whole value must match**: `'ann' LIKE 'ann'` is TRUE and `'anna' LIKE 'ann'`
+  FALSE.
+- **Characters are Unicode scalar values**, as `length` counts them: `_` matches `é`
+  written as one code point, and only half of it written as `e` and a combining accent.
+- **The collation** is a comparison's, by section 5.3's rule from the value and the
+  pattern: written, else a column's, else `binary`; two columns of different
+  collations are `Invalid` (write `COLLATE`), and one the handle lacks `NoCollation`.
+  The escape has no part in it. Under `binary` a character matches the same code
+  point; under `nocase` an ASCII letter matches itself in either case, and nothing else
+  changes (`'É' LIKE 'é'` is FALSE); under a collation an application added, whatever
+  its order calls equal.
+- **There is no escape character unless `ESCAPE` gives one**: a backslash is a
+  backslash. The escape must be one character, found in the pattern exactly, by code
+  point, whatever the collation; else an `Evaluation` error, `a LIKE escape that is not
+  one character`, at the `LIKE`. A pattern that ends in its escape is `a LIKE pattern
+  that ends in its escape`.
+- **NULL**: a NULL value, pattern or escape gives NULL, and comes before the two errors
+  of the escape: `NULL LIKE 'a' ESCAPE 'xy'` is NULL.
+- **A constant pattern is read once**, when the plan is made: one whose pattern and
+  escape are constants (a parameter is one). One that cannot be read is left to fail
+  when a row reaches it, so a table with no rows gives no error. A pattern from a column
+  or a call is read for each row; either gives the same answer and the same error. The
+  match costs at most the value's length times the pattern's, however many `%` it has.
+- **Through an index**: a pattern with a stem reads the stem's range, and the `LIKE`
+  stays in the filter (section 4, "Reading through an index").
+- `REGEXP` is refused.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+// `name` is `nocase`: `a%` finds `Ann`. A written `binary` does not.
+let rows = run(&mut tx, "SELECT id FROM users WHERE name LIKE 'a%'")?;
+assert_eq!(rows.rows(), [[Value::Integer(1)]]);
+assert!(run(&mut tx, "SELECT id FROM users WHERE name LIKE 'a%' COLLATE binary")?.is_empty());
+let rows = run(&mut tx, "SELECT '50%' LIKE '50!%' ESCAPE '!', 'ab' LIKE 'a_' FROM users WHERE id = 1")?;
+assert_eq!(rows.rows(), [[Value::Boolean(true), Value::Boolean(true)]]);
+match run(&mut tx, "SELECT id FROM users WHERE name LIKE 'a!' ESCAPE '!'") {
+    Err(Error::Evaluation { what, .. }) => assert_eq!(what, "a LIKE pattern that ends in its escape"),
+    other => panic!("{other:?}"),
+}
+drop(tx);
+```
+
+### 5.9 Functions
+
+A call is `name(arguments)`. The name is found by the rule of names (section 6), the
+functions' names being lower case: `LENGTH(x)`, `Length(x)` and `"length"(x)` are
+`length`, and `"LENGTH"(x)` is `NoFunction`. A name the layer does not know is `Name`,
+`NoFunction`, at the name, found in the order written among the other names, after the
+table. No name here is a reserved word.
+
+| Function | Takes | Gives |
+| --- | --- | --- |
+| `length(x)` | TEXT or BLOB | INTEGER: the characters of TEXT, the bytes of a BLOB |
+| `lower(s)`, `upper(s)` | TEXT | TEXT: the ASCII letters changed, every other character as it is |
+| `substr(x, start)` | TEXT or BLOB, INTEGER | `x`'s type: from position `start` to the end |
+| `substr(x, start, count)` | and INTEGER | `x`'s type: the positions `p` with `start <= p < start + count` |
+| `trim(s)`, `ltrim(s)`, `rtrim(s)` | TEXT | TEXT: the spaces (U+0020) gone from both ends, the start, the end |
+| `trim(s, chars)`, `ltrim`, `rtrim` | TEXT, TEXT | TEXT: every character that is in `chars`, exactly, gone from that end |
+| `replace(s, from, to)` | TEXT, TEXT, TEXT | TEXT: each occurrence of `from`, exactly, from the left and not overlapping, replaced by `to` |
+| `instr(s, part)` | TEXT, TEXT | INTEGER: the position of the first occurrence of `part`, exactly; 0 if there is none |
+| `concat(a, b, ...)` | Two or more TEXT | TEXT: the arguments joined |
+| `abs(n)` | INTEGER or REAL | `n`'s type |
+| `round(r)`, `floor(r)`, `ceil(r)` | REAL | REAL: the nearest whole number with a half going away from zero, the one below, the one above |
+| `mod(a, b)` | INTEGER, INTEGER | INTEGER: what `a / b` leaves, with the sign of `a` |
+| `coalesce(a, b, ...)` | Two or more of one type | That type: the first argument that is not NULL |
+| `nullif(a, b)` | As `=` takes them | `a`'s type: NULL if `a = b` is TRUE, else `a` |
+
+- **Positions and counts** are in characters for TEXT and in bytes for a BLOB, the
+  first position 1. "Exactly" is by code point, whatever collation a column has: no
+  function reads a collation but `nullif`, which compares as `=` does.
+- **`substr`** allows a `start` below 1, and the positions that do not exist give
+  nothing: `substr('hello', 0, 3)` is `he`, `substr('hello', 4, 10)` `lo` and
+  `substr('hello', 9)` the empty string. A `count` below zero is `a negative length`.
+- **`trim` with an empty `chars`**, and `replace` with an empty `from`, give `s`;
+  `instr(s, '')` is 1.
+- **`abs`** of the smallest INTEGER is `integer overflow`; of a REAL it clears the sign,
+  of a zero and a NaN too. **`round`, `floor` and `ceil`** take a REAL alone, a NaN and
+  an infinity giving themselves: `round(5)` is a `Type` error, and
+  `CAST(round(r) AS INTEGER)` gives an INTEGER. **`mod`** of a zero `b` is `division by
+  zero`, and `mod(-9223372036854775808, -1)` is 0.
+- **What the grammar lacks**: `concat` joins text, there being no `||`; `mod` is the
+  remainder, there being no `%`; `coalesce` and `nullif` go to and from NULL, there being
+  no `CASE`. `count`, `sum`, `avg`, `min` and `max` are the aggregates' names, refused
+  (`an aggregate function`), so there is no scalar `min(a, b)`.
+- **Types are strict**: each argument is of a type the function takes, or an untyped
+  NULL, checked from left to right as soon as it is bound (`` `length` takes TEXT or a
+  BLOB ``, at the argument); `coalesce`'s arguments are of one type, an INTEGER and a REAL
+  being two (`` `coalesce` takes values of one type ``, at the call: `CAST` one). A
+  result whose type follows an argument's (`abs`, `substr`, `coalesce`, `nullif`) has
+  none when every such argument is an untyped NULL. A function's TEXT result has no
+  collation (section 5.3).
+- **NULL**: a NULL argument gives NULL, in any place, but in `coalesce`, which is for
+  them, and as the second argument of `nullif` (`nullif(1, NULL)` is 1). `concat(a,
+  NULL)` is NULL: `coalesce(b, '')` inside it keeps the rest. NULL comes before a
+  function's own error: `substr(NULL, 1, -1)` and `mod(NULL, 0)` are NULL.
+- **Evaluation**: the arguments are evaluated from left to right, all of them, but in
+  `coalesce`, which stops at its first that is not NULL (section 5.6). An error is
+  `Evaluation`, at the call's span. **A result longer than `sql::MAX_TEXT`**, 16 MiB, is
+  `a value too long`, whatever the function: only `replace` and `concat` make a value
+  longer than their arguments, and work out its length before they make it, but a
+  stored value or a parameter can be longer already, and then `upper`, `substr` or
+  `coalesce` of it fails too where what it would give is past the limit. `length` and
+  `instr` of it, a comparison and a `LIKE` read it as it is.
+- **Every function gives the same result for the same arguments**, so a call whose
+  arguments are constants is folded when the plan is made, and one that fails is left
+  to fail when a row reaches it (`SELECT abs(-9223372036854775808) FROM t` on a table
+  with no rows gives no rows and no error). None makes a key, or reads a clock or a
+  random number.
+- **The refusals of a call**, in order: an aggregate's name, by the walk, before any
+  name is looked up; then the name (`NoFunction`); `f(*)` (`Invalid`, `` `*` as the
+  argument of a function that is not `count` ``); `f(DISTINCT ...)` (`Invalid`, ``
+  `DISTINCT` in a function that is not an aggregate ``); the number of arguments
+  (`Invalid`, the function's own text: `` `substr` takes two or three arguments ``),
+  all before any argument is bound; then each argument from left to right.
+- **No index holds a function of a column**: `lower(name) = 'ann'` reads by a scan.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+let rows = run(
+    &mut tx,
+    "SELECT upper(name), length(name), substr(name, 2), coalesce(nullif(id, 1), 0) FROM users ORDER BY id",
+)?;
+assert_eq!(rows.columns()[0], "upper(name)");
+assert_eq!(
+    rows.rows()[0],
+    [Value::text("ANN"), Value::Integer(3), Value::text("nn"), Value::Integer(0)]
+);
+match run(&mut tx, "SELECT substr(name, 1, -1) FROM users") {
+    Err(Error::Evaluation { what, .. }) => assert_eq!(what, "a negative length"),
+    other => panic!("{other:?}"),
+}
+match run(&mut tx, "SELECT round(id) FROM users") {
+    Err(Error::Type { what, .. }) => assert_eq!(what, "`round` takes a REAL"),
+    other => panic!("{other:?}"),
+}
+drop(tx);
+```
+
 ## 6. Names
 
 - **A quoted name matches exactly.** `"Users"` finds `Users`, and `"users"` does not.
@@ -766,8 +952,9 @@ match sql::execute(&mut tx, &query, &Params::positional([Value::Integer(1)])) {
   `TableExists`. A table against the tables, a column against the statement's columns
   before it, an index against every index of the database. A table and an index can
   share a name.
-- The rule holds for tables, columns, indexes, collations, the schema `system` and its
-  tables, and for the qualifier of `t.c` and `t.*` against the name the table goes by.
+- The rule holds for tables, columns, indexes, collations, functions, the schema
+  `system` and its tables, and for the qualifier of `t.c` and `t.*` against the name the
+  table goes by.
   `system` is the only schema: any other qualifier is `NoSchema`, and `system` on a
   schema statement is `Invalid`. A name with no qualifier never finds a system table,
   so a table can be called `tables`, and `SELECT * FROM tables` reads it.
@@ -899,13 +1086,17 @@ rows 1, 2 and 3:
 - A write too large for memory: a statement holds every row it writes until it ends,
   and a `DELETE` reads every row it deletes, with its large values.
 - More than one index a query: `OR` as several ranges, two indexes for one `AND`, a
-  prefix of text (`LIKE 'ab%'`), a read of an index alone, a choice by the size of a
-  range (between the index a `WHERE` uses and one that holds the order, too), and a way
-  to turn picking off for one query. An index that holds only the first sort keys, a
-  read in an index's order without a `LIMIT`, indexes in descending order, and a sort
-  larger than memory. `NULLS FIRST` and `NULLS LAST`, a column's position in `ORDER
-  BY`, and `LIMIT a, b`. `DISTINCT`, `GROUP BY` and aggregates, joins, subqueries,
-  `UNION`, functions and `LIKE`.
+  read of an index alone, a choice by the size of a range (between the index a `WHERE`
+  uses and one that holds the order, too), and a way to turn picking off for one query.
+  A `LIKE` that leaves the filter, one with no wildcard read as a point, and a stem from
+  a pattern that is not a constant. An index on a function of a column. An index that
+  holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
+  in descending order, and a sort larger than memory. `NULLS FIRST` and `NULLS LAST`, a
+  column's position in `ORDER BY`, and `LIMIT a, b`. `DISTINCT`, `GROUP BY` and
+  aggregates, joins, subqueries, `UNION`, `REGEXP`, `||`, `%` and `CASE`.
+- More functions: a function that makes a key or reads a clock or a random number,
+  functions an application adds, a number of digits for `round`, `sign`, `power`,
+  `sqrt`, `least`, `greatest`, `hex`, `typeof`, `lower` and `upper` past ASCII, dates.
 - Reading only the columns a query names: a large value is read whether or not it is
   used.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
@@ -938,3 +1129,6 @@ rows 1, 2 and 3:
 9. Store a value of its column's type: `CAST` an INTEGER for a REAL column.
 10. Name a unique column as the last sort key wherever the rows must be the same every
     time, and above all for an `UPDATE` or a `DELETE` with a `LIMIT`.
+11. Mind a column's collation in a `LIKE`: on a `nocase` column it ignores ASCII case,
+    and on a `binary` one it does not; write `COLLATE` to choose. Write `COLLATE` after a
+    function's TEXT result to compare it by anything but `binary`.

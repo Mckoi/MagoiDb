@@ -1,0 +1,186 @@
+# Calls of the text functions (docs/sql-functions-plan.md, section 4): TEXT counted in
+# characters and a BLOB in bytes, positions from 1, ASCII letters alone changed, a
+# call as a select item named by its text, and the name found by the rule of names.
+
+setup words {
+    CREATE TABLE words (id INTEGER PRIMARY KEY, w TEXT, n TEXT COLLATE nocase, b BLOB);
+    INSERT INTO words VALUES
+        (1, 'héllo', 'Ann', x'01020304'),
+        (2, '  pad  ', 'bob', x''),
+        (3, '', 'CY', x'ff'),
+        (4, NULL, NULL, NULL);
+}
+
+# The statement of the plan's step 2: a call in a select item, and two in a WHERE, one
+# of a parameter.
+test calls-on-a-system-table {
+    CREATE TABLE abc (a INTEGER);
+    CREATE TABLE de (a INTEGER);
+    @params 2
+    SELECT coalesce(name, '') FROM system.tables WHERE length(name) > abs(?);
+    @columns "coalesce(name, '')" TEXT
+    @rows {
+        'abc'
+        'columns'
+        'index_columns'
+        'indexes'
+        'tables'
+    }
+}
+
+@setup words
+test length-counts-characters-and-bytes {
+    SELECT id, length(w), length(b) FROM words ORDER BY id;
+    @columns id INTEGER, "length(w)" INTEGER, "length(b)" INTEGER
+    @rows {
+        1, 5, 4
+        2, 7, 0
+        3, 0, 1
+        4, NULL, NULL
+    }
+}
+
+@setup words
+test lower-and-upper-change-ascii-letters-alone {
+    SELECT lower(n), upper(w) FROM words WHERE id = 1;
+    @columns "lower(n)" TEXT, "upper(w)" TEXT
+    @rows {
+        'ann', 'HéLLO'
+    }
+    SELECT upper('éa1_z'), lower('ÉA1_Z') FROM words WHERE id = 1;
+    @columns "upper('éa1_z')" TEXT, "lower('ÉA1_Z')" TEXT
+    @rows {
+        'éA1_Z', 'Éa1_z'
+    }
+}
+
+@setup words
+test substr-takes-the-positions-that-exist {
+    SELECT substr(w, 2, 3), substr(w, 0, 2), substr(w, 4), substr(w, 9) FROM words WHERE id = 1;
+    @columns "substr(w, 2, 3)" TEXT, "substr(w, 0, 2)" TEXT, "substr(w, 4)" TEXT, "substr(w, 9)" TEXT
+    @rows {
+        'éll', 'h', 'lo', ''
+    }
+    SELECT substr(b, 2, 2), substr(b, -1, 3), substr(b, 5) FROM words WHERE id = 1;
+    @columns "substr(b, 2, 2)" BLOB, "substr(b, -1, 3)" BLOB, "substr(b, 5)" BLOB
+    @rows {
+        x'0203', x'01', x''
+    }
+    SELECT substr(w, 1, 0) FROM words WHERE id = 1;
+    @columns "substr(w, 1, 0)" TEXT
+    @rows {
+        ''
+    }
+}
+
+@setup words
+test substr-of-a-negative-length-fails-at-a-row {
+    SELECT substr(w, 1, -1) FROM words;
+           ^^^^^^^^^^^^^^^^
+    @error Evaluation "a negative length"
+    SELECT substr(w, 1, -1) FROM words WHERE id = 4;
+    @columns "substr(w, 1, -1)" TEXT
+    @rows {
+        NULL
+    }
+    SELECT substr(w, 1, id - 2) FROM words WHERE id >= 2 AND id <= 3;
+    @columns "substr(w, 1, id - 2)" TEXT
+    @rows {
+        ''
+        ''
+    }
+}
+
+@setup words
+test the-trims {
+    SELECT trim(w), ltrim(w), rtrim(w) FROM words WHERE id = 2;
+    @columns "trim(w)" TEXT, "ltrim(w)" TEXT, "rtrim(w)" TEXT
+    @rows {
+        'pad', 'pad  ', '  pad'
+    }
+    SELECT trim('xyaxy', 'yx'), ltrim('éa', 'é'), rtrim('aAa', 'a'), trim('ab', '') FROM words WHERE id = 1;
+    @columns "trim('xyaxy', 'yx')" TEXT, "ltrim('éa', 'é')" TEXT, "rtrim('aAa', 'a')" TEXT, "trim('ab', '')" TEXT
+    @rows {
+        'a', 'a', 'aA', 'ab'
+    }
+}
+
+@setup words
+test replace-instr-and-concat {
+    SELECT replace(w, 'l', 'L'), instr(w, 'l'), instr(w, 'z'), instr(w, '') FROM words WHERE id = 1;
+    @columns "replace(w, 'l', 'L')" TEXT, "instr(w, 'l')" INTEGER, "instr(w, 'z')" INTEGER, "instr(w, '')" INTEGER
+    @rows {
+        'héLLo', 3, 0, 1
+    }
+    SELECT replace('aaaa', 'aa', 'a'), replace('abc', '', 'x'), replace('aBc', 'b', 'x') FROM words WHERE id = 1;
+    @columns "replace('aaaa', 'aa', 'a')" TEXT, "replace('abc', '', 'x')" TEXT, "replace('aBc', 'b', 'x')" TEXT
+    @rows {
+        'aa', 'abc', 'aBc'
+    }
+    SELECT concat(n, '-', w) FROM words ORDER BY id;
+    @columns "concat(n, '-', w)" TEXT
+    @rows {
+        'Ann-héllo'
+        'bob-  pad  '
+        'CY-'
+        NULL
+    }
+    SELECT concat(coalesce(n, '?'), '-', coalesce(w, '?')) AS joined FROM words WHERE id = 4;
+    @columns joined TEXT
+    @rows {
+        '?-?'
+    }
+}
+
+@setup words
+test the-name-by-the-rule-of-names {
+    SELECT LENGTH(w), Length(w), "length"(w) FROM words WHERE id = 1;
+    @columns "LENGTH(w)" INTEGER, "Length(w)" INTEGER, """length""(w)" INTEGER
+    @rows {
+        5, 5, 5
+    }
+    SELECT "LENGTH"(w) FROM words;
+           ^^^^^^^^
+    @error Name NoFunction "LENGTH"
+    SELECT lenght(w) FROM words;
+           ^^^^^^
+    @error Name NoFunction "lenght"
+}
+
+@setup words
+test calls-in-the-where-and-the-order {
+    SELECT id FROM words WHERE length(w) > 0 ORDER BY length(w) DESC;
+    @columns id INTEGER
+    @rows {
+        2
+        1
+    }
+    SELECT id, upper(n) AS u FROM words WHERE n IS NOT NULL ORDER BY u;
+    @columns id INTEGER, u TEXT
+    @rows {
+        1, 'ANN'
+        2, 'BOB'
+        3, 'CY'
+    }
+}
+
+@setup words
+test the-types-of-an-argument {
+    SELECT length(id) FROM words;
+                  ^^
+    @error Type "`length` takes TEXT or a BLOB" INTEGER
+    SELECT upper(b) FROM words;
+                 ^
+    @error Type "`upper` takes TEXT" BLOB
+    SELECT substr(w, '1') FROM words;
+                     ^^^
+    @error Type "`substr` takes TEXT or a BLOB, then INTEGERs" TEXT
+    SELECT concat(w, id) FROM words;
+                     ^^
+    @error Type "`concat` takes TEXT" INTEGER
+    SELECT replace(w, NULL, 'x'), instr(NULL, w) FROM words WHERE id = 1;
+    @columns "replace(w, NULL, 'x')" TEXT, "instr(NULL, w)" INTEGER
+    @rows {
+        NULL, NULL
+    }
+}

@@ -68,6 +68,8 @@ pub enum NameError {
     DuplicateColumn,
     NoCollation,
     NoSchema,
+    /// A name the table of functions lacks: `f(x)` for an `f` the layer does not know.
+    NoFunction,
     /// An unquoted name that matches several stored names that differ only in ASCII
     /// case, none of them spelled as written: only names made through the Rust API can
     /// be so.
@@ -123,6 +125,7 @@ impl fmt::Display for Error {
                     NameError::DuplicateColumn => write!(f, "two columns named {name:?}"),
                     NameError::NoCollation => write!(f, "no collation {name:?}"),
                     NameError::NoSchema => write!(f, "no schema {name:?}"),
+                    NameError::NoFunction => write!(f, "no function {name:?}"),
                     NameError::Ambiguous => {
                         write!(f, "{name:?} matches several names that differ only in case")
                     }

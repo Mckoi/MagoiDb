@@ -437,3 +437,178 @@ fn slots_are_never_given_back_and_names_are() {
     ));
     assert!(Schema::decode(&schema.encode()).is_some());
 }
+
+/// `compare_text` is `compare` on two TEXT values, without the values.
+#[test]
+fn compare_text_is_compare_without_the_values() {
+    let set = Collations::new().with("reverse", |a: &str, b: &str| b.cmp(a));
+    let strings = [
+        "",
+        "a",
+        "A",
+        "ab",
+        "aB",
+        "b",
+        "@",
+        "[",
+        "é",
+        "É",
+        "\u{10FFFF}",
+    ];
+    for name in ["binary", "nocase", "reverse"] {
+        for a in strings {
+            for b in strings {
+                let values = set.compare(Some(name), &Value::text(a), &Value::text(b));
+                assert_eq!(set.compare_text(name, a, b), values, "{name}: {a:?} {b:?}");
+            }
+        }
+    }
+    assert_eq!(set.compare_text("other", "a", "a"), None);
+}
+
+/// The alphabet the end function's contract is tested over: ASCII letters of both
+/// cases, the characters either side of the letters in ASCII, a two-byte and a
+/// four-byte character, the edges of the surrogates and the last code point.
+const STEM_ALPHABET: [char; 15] = [
+    'a',
+    'A',
+    'b',
+    'B',
+    'z',
+    'Z',
+    '@',
+    '[',
+    '`',
+    '{',
+    'é',
+    '\u{1F600}',
+    '\u{D7FF}',
+    '\u{E000}',
+    '\u{10FFFF}',
+];
+
+/// Whether `s` begins with `stem` in the collation `name`: at least as many characters,
+/// each of its first ones equal to the stem's as strings of one character.
+fn begins_with(set: &Collations, name: &str, s: &str, stem: &str) -> bool {
+    let mut chars = s.chars();
+    stem.chars().all(|c| {
+        chars.next().is_some_and(|d| {
+            let (c, d) = (c.to_string(), d.to_string());
+            set.compare_text(name, &c, &d) == Some(Ordering::Equal)
+        })
+    })
+}
+
+/// The end function's contract (`docs/sql-functions-plan.md`, section 9; the gate of
+/// its step 5): for random stems and strings, in `binary` and `nocase`, a string that
+/// begins with the stem is at or above it and below its end; under `binary` the range
+/// holds no other string.
+#[test]
+fn the_stem_end_keeps_its_contract() {
+    let set = Collations::new();
+    let mut rng = Rng::new(901);
+    let pick = |rng: &mut Rng| STEM_ALPHABET[rng.below(STEM_ALPHABET.len() as u64) as usize];
+    let (mut begun, mut outside, mut no_end, mut extra) = (0, 0, 0, 0);
+    for _ in 0..20_000 {
+        let stem: String = (0..1 + rng.below(3)).map(|_| pick(&mut rng)).collect();
+        // Half the strings begin with the stem, its letters' case changed now and then.
+        let mut s = String::new();
+        if rng.one_in(2) {
+            for c in stem.chars() {
+                let c = if rng.one_in(2) {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                s.push(c);
+            }
+        }
+        for _ in 0..rng.below(4) {
+            s.push(pick(&mut rng));
+        }
+        for name in ["binary", "nocase"] {
+            let end = set.stem_end(name, &stem).expect("an end function");
+            let at_or_above = set.compare_text(name, &s, &stem).unwrap() != Ordering::Less;
+            let below_end = end
+                .as_deref()
+                .is_none_or(|end| set.compare_text(name, &s, end).unwrap() == Ordering::Less);
+            let in_range = at_or_above && below_end;
+            let begins = begins_with(&set, name, &s, &stem);
+            if begins {
+                assert!(in_range, "{name}: {s:?} begins with {stem:?}, end {end:?}");
+                begun += 1;
+            } else if name == "binary" {
+                assert!(
+                    !in_range,
+                    "{name}: {s:?} in the range of {stem:?}, end {end:?}"
+                );
+                outside += 1;
+            } else if in_range {
+                extra += 1;
+            }
+            if end.is_none() {
+                no_end += 1;
+            }
+        }
+    }
+    eprintln!("stem ends: {begun} begun, {outside} outside, {no_end} no end, {extra} extra");
+    assert!(
+        begun > 10_000 && outside > 10_000 && no_end > 20,
+        "{begun} {outside} {no_end}"
+    );
+}
+
+/// The edges of the library's end functions, by hand.
+#[test]
+fn the_stem_ends_at_their_edges() {
+    let set = Collations::new();
+    let end = |name: &str, stem: &str| set.stem_end(name, stem).expect("an end function");
+    let some = |s: &str| Some(s.to_string());
+    assert_eq!(end("binary", "a"), some("b"));
+    assert_eq!(end("binary", "ann"), some("ano"));
+    assert_eq!(end("binary", "aZ"), some("a["));
+    assert_eq!(end("binary", "a\u{10FFFF}"), some("b"));
+    assert_eq!(end("binary", "a\u{10FFFF}\u{10FFFF}"), some("b"));
+    assert_eq!(end("binary", "\u{10FFFF}"), None);
+    assert_eq!(end("binary", "\u{10FFFF}\u{10FFFF}"), None);
+    assert_eq!(end("binary", ""), None);
+    assert_eq!(end("binary", "\u{D7FF}"), some("\u{E000}"));
+    assert_eq!(end("binary", "x\u{D7FF}"), some("x\u{E000}"));
+    assert_eq!(end("binary", "é"), some("ê"));
+    // `nocase` steps the stem in lower case: the end of `@` is `A`, which `nocase`
+    // reads as `a`, so the range of `@` holds the strings from `[` to `` ` `` too.
+    assert_eq!(end("nocase", "@"), some("A"));
+    assert_eq!(end("nocase", "AnN"), some("ano"));
+    assert_eq!(end("nocase", "Z"), some("{"));
+    assert_eq!(end("nocase", "\u{10FFFF}"), None);
+    for s in ["[", "\\", "`"] {
+        assert_eq!(set.compare_text("nocase", s, "@"), Some(Ordering::Greater));
+        assert_eq!(set.compare_text("nocase", s, "A"), Some(Ordering::Less));
+    }
+}
+
+/// A collation added by `with` or `with_prefix` has no end function, nor one the set
+/// lacks; `with_stem_end` gives one, and a later `with` of the name drops it.
+#[test]
+fn an_added_collation_has_no_end_function() {
+    let reverse = |a: &str, b: &str| b.cmp(a);
+    let set = Collations::new().with("reverse", reverse).with_prefix(
+        "zeros",
+        crate::collections::Bytewise,
+        |_: &str| [0; 8],
+    );
+    assert_eq!(set.stem_end("reverse", "a"), None);
+    assert_eq!(set.stem_end("zeros", "a"), None);
+    assert_eq!(set.stem_end("other", "a"), None);
+    let set = set.with_stem_end("zeros", |s: &str| Some(format!("{s}\u{10FFFF}")));
+    assert_eq!(set.stem_end("zeros", "a"), Some(Some("a\u{10FFFF}".into())));
+    let set = set.with("binary", crate::collections::Bytewise);
+    assert_eq!(set.stem_end("binary", "a"), None);
+    assert_eq!(set.stem_end("nocase", "a"), Some(Some("b".into())));
+}
+
+#[test]
+#[should_panic(expected = "no collation \"other\"")]
+fn an_end_function_for_a_collation_not_there_panics() {
+    let _ = Collations::new().with_stem_end("other", |_: &str| None);
+}

@@ -5,7 +5,10 @@
 //! expression, whose height the parser bounds at 128. The writes take the same
 //! expressions, as values, assignments, `WHERE`s and source queries; and a tail
 //! (`docs/sql-order-limit-plan.md`, section 16) as a sort key, a `LIMIT` and an
-//! `OFFSET`, of a query, a write and a source query.
+//! `OFFSET`, of a query, a write and a source query. Calls (`docs/sql-functions-plan.md`,
+//! section 13) nested as deep as the parser takes, as a call's argument and as each
+//! operand of a `LIKE`, and the tallest TEXT expressions as a `LIKE`'s value, pattern
+//! and escape.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -77,8 +80,92 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     });
     // A flat list: as long as asked for, one level tall.
     out.push(("a chain of AND", n, text));
+    out.extend(calls());
     out.extend(tails());
     out.extend(writes());
+    out
+}
+
+/// Calls and `LIKE`: calls nested, alone, as a call's argument and as each operand of a
+/// `LIKE`; the tallest TEXT expressions as a `LIKE`'s value, pattern and escape.
+fn calls() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let nested = |f: &str, inner: &str, n: usize| {
+        format!("{}{inner}{}", format!("{f}(").repeat(n), ")".repeat(n))
+    };
+    let (n, text) = tallest(200, |n| format!("SELECT {} FROM t", nested("abs", "i", n)));
+    out.push(("calls nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT coalesce(s, {}) FROM t", nested("lower", "s", n))
+    });
+    out.push(("calls nested as a call's argument", n, text));
+    let (n, text) = tallest(200, |n| format!("SELECT abs(i{}) FROM t", " + i".repeat(n)));
+    out.push(("a call's argument: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE {} LIKE 'a%'",
+            nested("upper", "s", n)
+        )
+    });
+    out.push(("calls nested as a LIKE's value", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT o FROM t WHERE s LIKE {}", nested("lower", "s", n))
+    });
+    out.push(("calls nested as a LIKE's pattern", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE s LIKE 'a%' ESCAPE {}",
+            nested("trim", "'!'", n)
+        )
+    });
+    out.push(("calls nested as a LIKE's escape", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE s{} LIKE 'a%'",
+            " COLLATE nocase".repeat(n)
+        )
+    });
+    out.push(("a LIKE's value: a chain of COLLATE", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE s LIKE 'a%'{}",
+            " COLLATE binary".repeat(n)
+        )
+    });
+    out.push(("a LIKE's pattern: a chain of COLLATE", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE s LIKE 'a%' ESCAPE '!'{}",
+            " COLLATE nocase".repeat(n)
+        )
+    });
+    out.push(("a LIKE's escape: a chain of COLLATE", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE s LIKE {}s{}",
+            "CAST(".repeat(n),
+            " AS TEXT)".repeat(n)
+        )
+    });
+    out.push(("a LIKE's pattern: CAST nested", n, text));
+    // A `LIKE` inside a `LIKE`, through a cast of its BOOLEAN to TEXT: as the value,
+    // and as a pattern read for each row, a `Bound` inside a `Pattern` each level.
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE {}s{}",
+            "CAST(".repeat(n),
+            " LIKE 'a' AS TEXT)".repeat(n)
+        ) + " LIKE 'a'"
+    });
+    out.push(("LIKE nested as a LIKE's value", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE {}s{}",
+            "s LIKE CAST(".repeat(n),
+            " AS TEXT)".repeat(n)
+        )
+    });
+    out.push(("LIKE nested as a LIKE's pattern", n, text));
     out
 }
 
@@ -209,7 +296,8 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let statements = statements();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
-    // binary or keyword operators, and 63 nested prefixes. Each chain goes through
+    // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
+    // a call around a chain takes one level of it. Each chain goes through
     // another function of the binder and the evaluator; `COLLATE` through the binder
     // alone.
     assert_eq!(
@@ -226,6 +314,18 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a chain of IS TRUE", 127),
             ("a chain of COLLATE", 127),
             ("a chain of AND", 200),
+            ("calls nested", 31),
+            ("calls nested as a call's argument", 30),
+            ("a call's argument: a chain of `+`", 126),
+            ("calls nested as a LIKE's value", 31),
+            ("calls nested as a LIKE's pattern", 31),
+            ("calls nested as a LIKE's escape", 31),
+            ("a LIKE's value: a chain of COLLATE", 126),
+            ("a LIKE's pattern: a chain of COLLATE", 126),
+            ("a LIKE's escape: a chain of COLLATE", 126),
+            ("a LIKE's pattern: CAST nested", 62),
+            ("LIKE nested as a LIKE's value", 62),
+            ("LIKE nested as a LIKE's pattern", 31),
             ("a sort key: a chain of BETWEEN", 127),
             ("a sort key: unary `-` nested", 63),
             ("a LIMIT: a chain of `+`", 127),

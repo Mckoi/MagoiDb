@@ -1,12 +1,15 @@
-//! Evaluation (`docs/sql-expressions-plan.md`, sections 5 to 7 and 9): a bound
-//! expression's value for a row, with three-valued logic, comparison in the index's
-//! order (an INTEGER against a REAL exactly), and arithmetic.
+//! Evaluation (`docs/sql-expressions-plan.md`, sections 5 to 7 and 9, and
+//! `docs/sql-functions-plan.md`, sections 6 and 8): a bound expression's value for a
+//! row, with three-valued logic, comparison in the index's order (an INTEGER against a
+//! REAL exactly), arithmetic, calls and `LIKE`.
 //!
 //! **The order.** Operands are evaluated from left to right. `AND` and `OR` stop at
 //! the first operand that decides them; `BETWEEN` is `x >= low AND x <= high`, and
 //! does not evaluate `high` when `x >= low` is FALSE; `IN` evaluates nothing with an
 //! empty list, no element when the operand is NULL, and no element after the first
-//! equal one. Every other form evaluates all its operands. An error is raised only by
+//! equal one; `coalesce` no argument after the first that is not NULL. Every other form
+//! evaluates all its operands, a call all its arguments and a `LIKE` its value, pattern
+//! and escape. An error is raised only by
 //! an operand that is evaluated.
 //!
 //! **The stack.** [`eval`] recurses once for each level of the expression: it picks
@@ -20,6 +23,9 @@ use std::cmp::Ordering;
 use sqlparse::Span;
 use sqlparse::ast::LogicalOp;
 
+use super::func::{self, Function};
+use super::like::{self, Pattern};
+use super::text;
 use super::{ArithmeticOp, Bound, By, CompareOp, Fails, cast};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
@@ -48,6 +54,8 @@ pub(in crate::sql) fn eval<'a>(
         Bound::IsBoolean { .. } => is_boolean,
         Bound::Arithmetic { .. } => arithmetic,
         Bound::Cast { .. } => cast,
+        Bound::Call { .. } => call,
+        Bound::Like { .. } => like,
     };
     form(bound, row, collations)
 }
@@ -374,4 +382,103 @@ fn cast<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Eval
         return Ok(value);
     }
     Ok(Cow::Owned(cast::value(&value, *to, *span)?))
+}
+
+/// A call (`docs/sql-functions-plan.md`, section 6): its arguments evaluated from left
+/// to right, all of them, then NULL if one is NULL, else the function run once, by one
+/// call that does not recurse. `coalesce` stops at its first argument that is not
+/// NULL; `nullif` runs with a NULL second argument, and gives its first. Whatever the
+/// function, a result longer than `MAX_TEXT` is `a value too long`. This frame is on
+/// the stack once for each level of nested calls, so it holds no function's work.
+fn call<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Call {
+        function,
+        args,
+        by,
+        span,
+    } = bound
+    else {
+        unreachable!("call() is given a call");
+    };
+    if *function == Function::Coalesce {
+        for arg in args {
+            let value = eval(arg, row, collations)?;
+            if !value.is_null() {
+                return within(value, *span);
+            }
+        }
+        return Ok(Cow::Owned(Value::Null));
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        values.push(eval(arg, row, collations)?);
+    }
+    if *function == Function::Nullif {
+        let by = by
+            .as_deref()
+            .expect("the binder gives `nullif` how it compares");
+        return within(nullif(values, by, *span, collations)?, *span);
+    }
+    if values.iter().any(|v| v.is_null()) {
+        return Ok(Cow::Owned(Value::Null));
+    }
+    within(Cow::Owned(func::run(*function, &values, *span)?), *span)
+}
+
+/// A call's result, or `a value too long` at `span` if it is longer than `MAX_TEXT`.
+fn within(value: Cow<'_, Value>, span: Span) -> Evaluated<'_> {
+    if text::too_long(&value) {
+        return Err(Box::new(Error::Evaluation {
+            what: "a value too long",
+            span,
+        }));
+    }
+    Ok(value)
+}
+
+/// `nullif(a, b)`: NULL if `a = b` is TRUE, else `a`, so NULL for a NULL `a` and `a`
+/// for a NULL `b`.
+fn nullif<'a>(
+    mut values: Vec<Cow<'a, Value>>,
+    by: &By,
+    span: Span,
+    collations: &Collations,
+) -> Evaluated<'a> {
+    let (Some(b), Some(a)) = (values.pop(), values.pop()) else {
+        unreachable!("`nullif` has two arguments");
+    };
+    match order(by, &a, &b, span, collations)? {
+        Some(Ordering::Equal) => Ok(Cow::Owned(Value::Null)),
+        _ => Ok(a),
+    }
+}
+
+/// `value [NOT] LIKE pattern [ESCAPE escape]` (`docs/sql-functions-plan.md`, section
+/// 8): the value, the pattern and the escape evaluated, in that order, all three; NULL
+/// if one is NULL, before the pattern is read; then the pattern read, unless it was when
+/// the plan was made, and matched. `NOT LIKE` is the `NOT` of `LIKE`.
+fn like<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+    let Bound::Like {
+        value,
+        pattern,
+        negated,
+        collation,
+        span,
+    } = bound
+    else {
+        unreachable!("like() is given a LIKE");
+    };
+    let v = eval(value, row, collations)?;
+    let matched = match &**pattern {
+        Pattern::Read(parts) => like::run(&v, parts, collation, collations, *span)?,
+        Pattern::Operands { pattern, escape } => {
+            let p = eval(pattern, row, collations)?;
+            let e = match escape {
+                Some(escape) => Some(eval(escape, row, collations)?),
+                None => None,
+            };
+            like::read_and_run(&v, &p, e.as_deref(), collation, collations, *span)?
+        }
+    };
+    boolean(matched.map(|m| m != *negated))
 }

@@ -1,0 +1,129 @@
+# NULL through the functions (docs/sql-functions-plan.md, sections 5 and 6): a NULL
+# argument gives NULL, but in `coalesce`, which is for them, and as the second argument
+# of `nullif`; `coalesce` alone stops at its first argument that is not NULL. The
+# grammar has no `CASE`: `coalesce` and `nullif` are the ways to and from NULL.
+
+setup v {
+    CREATE TABLE v (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, s TEXT, n TEXT COLLATE nocase);
+    INSERT INTO v VALUES
+        (1, 1, 2, 'x', 'X'),
+        (2, NULL, 2, NULL, 'y'),
+        (3, NULL, NULL, 'z', NULL),
+        (4, 5, 5, 'Q', 'q');
+}
+
+@setup v
+test coalesce-takes-the-first-that-is-not-null {
+    SELECT id, coalesce(a, b), coalesce(a, b, 0), coalesce(s, n) FROM v ORDER BY id;
+    @columns id INTEGER, "coalesce(a, b)" INTEGER, "coalesce(a, b, 0)" INTEGER, "coalesce(s, n)" TEXT
+    @rows {
+        1, 1, 1, 'x'
+        2, 2, 2, 'y'
+        3, NULL, 0, 'z'
+        4, 5, 5, 'Q'
+    }
+    SELECT coalesce(NULL, NULL) FROM v WHERE id = 1;
+    @columns "coalesce(NULL, NULL)" NULL
+    @rows {
+        NULL
+    }
+}
+
+# `coalesce` evaluates an argument only while those before it are NULL.
+@setup v
+test coalesce-stops {
+    SELECT id, coalesce(b, 1 / 0) FROM v WHERE id <> 3 ORDER BY id;
+    @columns id INTEGER, "coalesce(b, 1 / 0)" INTEGER
+    @rows {
+        1, 2
+        2, 2
+        4, 5
+    }
+    SELECT coalesce(b, 1 / 0) FROM v WHERE id = 3;
+                       ^^^^^
+    @error Evaluation "division by zero"
+}
+
+@setup v
+test coalesce-takes-values-of-one-type {
+    SELECT coalesce(a, s) FROM v;
+           ^^^^^^^^^^^^^^
+    @error Type "`coalesce` takes values of one type" INTEGER, TEXT
+    SELECT coalesce(a, 1.5) FROM v;
+           ^^^^^^^^^^^^^^^^
+    @error Type "`coalesce` takes values of one type" INTEGER, REAL
+    SELECT coalesce(a, CAST(1.5 AS INTEGER)) FROM v WHERE id = 2;
+    @columns "coalesce(a, CAST(1.5 AS INTEGER))" INTEGER
+    @rows {
+        1
+    }
+}
+
+@setup v
+test nullif-is-null-where-the-two-are-equal {
+    SELECT id, nullif(a, b), nullif(b, a), nullif(a, 1.0) FROM v ORDER BY id;
+    @columns id INTEGER, "nullif(a, b)" INTEGER, "nullif(b, a)" INTEGER, "nullif(a, 1.0)" INTEGER
+    @rows {
+        1, 1, 2, NULL
+        2, NULL, 2, NULL
+        3, NULL, NULL, NULL
+        4, NULL, NULL, 5
+    }
+}
+
+# `nullif` compares as `=` does: TEXT by the collation rule, a column's or one
+# written, and two columns of different collations need `COLLATE`.
+@setup v
+test nullif-compares-by-the-collation {
+    SELECT id, nullif(s, 'x'), nullif(n, 'x'), nullif(s COLLATE nocase, 'X') FROM v ORDER BY id;
+    @columns id INTEGER, "nullif(s, 'x')" TEXT, "nullif(n, 'x')" TEXT, "nullif(s COLLATE nocase, 'X')" TEXT
+    @rows {
+        1, NULL, NULL, NULL
+        2, NULL, 'y', NULL
+        3, 'z', NULL, 'z'
+        4, 'Q', 'q', 'Q'
+    }
+    SELECT nullif(s, n) FROM v;
+           ^^^^^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT nullif(s, a) FROM v;
+           ^^^^^^^^^^^^
+    @error Type "`nullif` takes two values of one type" TEXT, INTEGER
+}
+
+# A NULL argument, in any place, gives NULL without running the function, so NULL
+# comes before a function's own error; an argument after it is still evaluated.
+@setup v
+test null-through-each-function {
+    SELECT length(s), lower(s), upper(s), trim(s), ltrim(s, 'a'), rtrim('a', s) FROM v WHERE id = 2;
+    @columns "length(s)" INTEGER, "lower(s)" TEXT, "upper(s)" TEXT, "trim(s)" TEXT, "ltrim(s, 'a')" TEXT, "rtrim('a', s)" TEXT
+    @rows {
+        NULL, NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT substr(s, 1), substr('ab', a), substr('ab', 1, a), replace(s, 'a', 'b'), instr('a', s), concat('a', s, 'b') FROM v WHERE id = 2;
+    @columns "substr(s, 1)" TEXT, "substr('ab', a)" TEXT, "substr('ab', 1, a)" TEXT, "replace(s, 'a', 'b')" TEXT, "instr('a', s)" INTEGER, "concat('a', s, 'b')" TEXT
+    @rows {
+        NULL, NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT abs(a), round(CAST(a AS REAL)), mod(a, 0), mod(7, a), substr(s, 1, -1) FROM v WHERE id = 2;
+    @columns "abs(a)" INTEGER, "round(CAST(a AS REAL))" REAL, "mod(a, 0)" INTEGER, "mod(7, a)" INTEGER, "substr(s, 1, -1)" TEXT
+    @rows {
+        NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT mod(a, 1 / 0) FROM v WHERE id = 2;
+                  ^^^^^
+    @error Evaluation "division by zero"
+}
+
+# `concat` gives NULL for a NULL argument: `coalesce` inside it keeps the rest.
+@setup v
+test concat-and-coalesce {
+    SELECT id, concat(s, '+', n), concat(coalesce(s, ''), '+', coalesce(n, '')) FROM v ORDER BY id;
+    @columns id INTEGER, "concat(s, '+', n)" TEXT, "concat(coalesce(s, ''), '+', coalesce(n, ''))" TEXT
+    @rows {
+        1, 'x+X', 'x+X'
+        2, NULL, '+y'
+        3, NULL, 'z+'
+        4, 'Q+q', 'Q+q'
+    }
+}

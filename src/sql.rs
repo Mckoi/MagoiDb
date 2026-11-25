@@ -1,6 +1,6 @@
 //! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 //! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
-//! `docs/sql-order-limit-plan.md`): a statement
+//! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -72,6 +72,19 @@
 //! the plan is made. A parameter takes its value, and its
 //! value's type, when the plan is made ([`Params`]).
 //!
+//! **Functions and `LIKE`** (`docs/sql-functions-plan.md`). Seventeen scalar functions,
+//! found by the rule of names (`length`, `lower`, `upper`, `substr`, `trim`, `ltrim`,
+//! `rtrim`, `replace`, `instr`, `concat`, `abs`, `round`, `floor`, `ceil`, `mod`,
+//! `coalesce`, `nullif`), each taking the types it names and nothing converted; a NULL
+//! argument gives NULL, but in `coalesce`, which alone stops at its first argument that
+//! is not NULL, and as `nullif`'s second; a call of constants is folded, and a value
+//! longer than [`MAX_TEXT`] is an error. The aggregates' names (`count`, `sum`, `avg`,
+//! `min`, `max`) are refused. `value [NOT] LIKE pattern [ESCAPE escape]` matches by the
+//! collation a comparison of the value and the pattern would use, with no escape
+//! character unless `ESCAPE` gives one; a constant pattern is read once, and its stem,
+//! its characters before the first wildcard, is read as a range of an index on the
+//! value's column, the `LIKE` kept as a filter. `REGEXP` is refused.
+//!
 //! **Writes.** `INSERT INTO t [(columns)] VALUES (...), ...` or `INSERT ... query`,
 //! `UPDATE t SET column = expression, ... [WHERE ...]` and `DELETE FROM t [WHERE ...]`, on
 //! one table of the partition. A write is planned as a query is, every name resolved and
@@ -103,6 +116,7 @@ mod system;
 mod tests;
 
 pub use error::{Error, NameError, ParameterError};
+pub use expr::text::MAX_TEXT;
 pub use params::Params;
 pub use plan::Plan;
 pub use result::ResultSet;

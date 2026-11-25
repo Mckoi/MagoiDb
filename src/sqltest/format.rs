@@ -287,7 +287,7 @@ pub(super) const PARAMETER_ERRORS: [ParameterError; 2] =
     [ParameterError::NoValue, ParameterError::Unused];
 
 /// The kinds of `NameError`, by name.
-pub(super) const NAME_ERRORS: [NameError; 9] = [
+pub(super) const NAME_ERRORS: [NameError; 10] = [
     NameError::NoTable,
     NameError::TableExists,
     NameError::NoIndex,
@@ -296,6 +296,7 @@ pub(super) const NAME_ERRORS: [NameError; 9] = [
     NameError::DuplicateColumn,
     NameError::NoCollation,
     NameError::NoSchema,
+    NameError::NoFunction,
     NameError::Ambiguous,
 ];
 

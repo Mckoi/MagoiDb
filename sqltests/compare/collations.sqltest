@@ -179,3 +179,69 @@ test the-collation-of-a-sort-key {
                                        ^^^^^^^
     @error Name NoCollation "klingon"
 }
+
+# A function's TEXT result has no collation, as a cast's has none
+# (docs/sql-functions-plan.md, section 5): compared with a constant it is compared by
+# `binary`, and with a column by the column's. `COLLATE` after the call gives it one.
+test a-function-result-has-no-collation {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, n TEXT COLLATE nocase);
+    INSERT INTO f VALUES (1, 'Ann'), (2, NULL), (3, 'bob');
+    SELECT id FROM f WHERE coalesce(n, '') = 'ANN';
+    @rows {}
+    SELECT id FROM f WHERE coalesce(n, '') COLLATE nocase = 'ANN';
+    @rows {
+        1
+    }
+    SELECT id FROM f WHERE lower(n) = n;
+    @rows {
+        1
+        3
+    }
+    SELECT id FROM f WHERE lower(n) = 'ann';
+    @rows {
+        1
+    }
+    SELECT id FROM f ORDER BY upper(n), id;
+    @rows {
+        2
+        1
+        3
+    }
+}
+
+# The collation of a LIKE (docs/sql-functions-plan.md, section 8) is found as a
+# comparison's is, from the value and the pattern: written, else a column's, else
+# `binary`. The escape has no part in it.
+test the-collation-of-a-like {
+    CREATE TABLE l (id INTEGER PRIMARY KEY, b TEXT, n TEXT COLLATE nocase, e TEXT);
+    INSERT INTO l VALUES (1, 'Ann', 'Ann', '!'), (2, 'ann', 'ann', '!');
+    SELECT id FROM l WHERE b LIKE 'a%';
+    @rows {
+        2
+    }
+    SELECT id FROM l WHERE n LIKE 'a%';
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM l WHERE 'ANN' LIKE b;
+    @rows {}
+    SELECT id FROM l WHERE 'ANN' LIKE n;
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM l WHERE n LIKE 'A!%' ESCAPE e;
+    @rows {}
+    SELECT id FROM l WHERE b LIKE 'A%' COLLATE nocase;
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM l WHERE b COLLATE nocase LIKE 'A%' COLLATE binary;
+                                                              ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT id FROM l WHERE n LIKE b;
+                           ^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+}

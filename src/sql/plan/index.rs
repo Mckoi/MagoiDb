@@ -3,9 +3,14 @@
 //!
 //! - **A usable conjunct** (section 3) compares one column of the table with a
 //!   constant that is not NULL, in the order the column's index keeps: `=`, `<`, `<=`,
-//!   `>`, `>=` (a constant on either side), `BETWEEN`, `IN`, `IS NULL`, `IS NOT NULL`.
-//!   Recognising one is one `match` on the conjunct and its operands' nodes: nothing
-//!   recurses.
+//!   `>`, `>=` (a constant on either side), `BETWEEN`, `IN`, `IS NULL`, `IS NOT NULL`;
+//!   or is a `LIKE` of a column whose pattern was read when the plan was made and has a
+//!   stem, in the column's own collation, which has an end function
+//!   (`docs/sql-functions-plan.md`, section 10). Recognising one is one `match` on the
+//!   conjunct and its operands' nodes: nothing recurses.
+//! - **A `LIKE` stays in the filter.** Its stem's range holds every row the pattern
+//!   matches and may hold others, so it gives bounds and is not answered; every other
+//!   usable conjunct the walk takes leaves the filter.
 //! - **A constant's cut** (section 5) is its place in the order of the column's type,
 //!   so that an INTEGER column compared with a REAL, and the reverse, gives bounds as a
 //!   constant of the column's own type does.
@@ -24,6 +29,7 @@ use sqlparse::ast::LogicalOp;
 use super::{Access, Ids, Range};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, Type, Value};
 use crate::sql::expr::eval::integer_against_real;
+use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::expr::{Bound, By, CompareOp};
 
 /// What [`pick`] chose: how the rows are read, the filter left for them, and, for an
@@ -50,7 +56,10 @@ pub(in crate::sql) fn pick(table: &Table, collations: &Collations, filter: Bound
             } => operands.iter().collect(),
             other => vec![other],
         };
-        let usable: Vec<Option<Usable>> = written.iter().map(|c| usable(c, columns)).collect();
+        let usable: Vec<Option<Usable>> = written
+            .iter()
+            .map(|c| usable(c, columns, collations))
+            .collect();
         let mut best: Option<(Rank, &Index, Walk)> = None;
         for index in table.indexes() {
             if !can_open(index, columns, collations) {
@@ -287,16 +296,23 @@ pub(in crate::sql) fn gives(op: CompareOp, cut: Cut) -> Option<Gives> {
     })
 }
 
-/// A usable conjunct: the position of its column among the table's columns, and what
-/// it gives there.
+/// A usable conjunct: the position of its column among the table's columns, what it
+/// gives there, and whether it leaves the filter when the walk takes it: every form
+/// does but a `LIKE`, whose range may hold rows the pattern does not match.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) struct Usable {
     pub(in crate::sql) column: usize,
     pub(in crate::sql) gives: Gives,
+    pub(in crate::sql) leaves: bool,
 }
 
-/// `conjunct` as a usable conjunct on one of `columns`, the table's, or `None`.
-pub(in crate::sql) fn usable(conjunct: &Bound, columns: &[Column]) -> Option<Usable> {
+/// `conjunct` as a usable conjunct on one of `columns`, the table's, or `None`. The
+/// `collations` give a `LIKE`'s stem its end.
+pub(in crate::sql) fn usable(
+    conjunct: &Bound,
+    columns: &[Column],
+    collations: &Collations,
+) -> Option<Usable> {
     let (column, gives) = match conjunct {
         Bound::Compare {
             op,
@@ -374,9 +390,43 @@ pub(in crate::sql) fn usable(conjunct: &Bound, columns: &[Column]) -> Option<Usa
             };
             (*c, gives)
         }
+        // A `LIKE` whose pattern was read, with a stem, in the column's own collation:
+        // from the stem, included, to its end, not included, or with no end, up.
+        Bound::Like {
+            value,
+            pattern,
+            negated: false,
+            collation,
+            ..
+        } => {
+            let (Bound::Column(c), Pattern::Read(parts)) = (&**value, &**pattern) else {
+                return None;
+            };
+            if own_collation(&columns[*c]) != Some(collation.as_str()) {
+                return None;
+            }
+            let stem = stem(parts);
+            if stem.is_empty() {
+                return None;
+            }
+            let lower = Limit::included(Value::text(stem.as_str()));
+            let gives = match collations.stem_end(collation, &stem)? {
+                Some(end) => Gives::Both(lower, Limit::excluded(Value::text(end))),
+                None => Gives::Lower(lower),
+            };
+            return Some(Usable {
+                column: *c,
+                gives,
+                leaves: false,
+            });
+        }
         _ => return None,
     };
-    Some(Usable { column, gives })
+    Some(Usable {
+        column,
+        gives,
+        leaves: true,
+    })
 }
 
 /// `op` with its operands swapped: `k < c` is `c > k`.
@@ -433,7 +483,7 @@ pub(in crate::sql) struct Walk {
     pub(in crate::sql) lower: Option<Limit>,
     pub(in crate::sql) upper: Option<Limit>,
     /// The positions of the conjuncts the ranges answer, which leave the filter, in
-    /// the order written.
+    /// the order written: a `LIKE` that gives a bound is not among them.
     pub(in crate::sql) answered: Vec<usize>,
 }
 
@@ -471,13 +521,19 @@ pub(in crate::sql) fn walk(
                 .expect("values of the column's type, in a collation the handle has")
         };
         let on_column = || {
-            usable.iter().enumerate().filter_map(move |(i, u)| {
-                u.as_ref().filter(|u| u.column == c).map(|u| (i, &u.gives))
-            })
+            usable
+                .iter()
+                .enumerate()
+                .filter_map(move |(i, u)| u.as_ref().filter(|u| u.column == c).map(|u| (i, u)))
         };
         // The first conjunct written that gives points.
-        if let Some((i, Gives::Points(points))) =
-            on_column().find(|(_, gives)| matches!(gives, Gives::Points(_)))
+        if let Some((
+            i,
+            Usable {
+                gives: Gives::Points(points),
+                ..
+            },
+        )) = on_column().find(|(_, u)| matches!(u.gives, Gives::Points(_)))
         {
             let mut points = points.clone();
             points.sort_by(order);
@@ -490,14 +546,15 @@ pub(in crate::sql) fn walk(
             walk.answered.push(i);
             continue;
         }
-        // The tightest bounds. Every bound on the column leaves the filter: the ranges
-        // hold the tightest of each side exactly, and give no row that is NULL in the
-        // column, so every looser bound, a `BETWEEN`'s included, is TRUE for every row
-        // they give.
+        // The tightest bounds. Every bound on the column leaves the filter but a
+        // `LIKE`'s: the ranges hold the tightest of each side exactly, and give no row
+        // that is NULL in the column, so every looser bound, a `BETWEEN`'s included, is
+        // TRUE for every row they give. A `LIKE`'s range may hold rows its pattern does
+        // not match, so it stays (`docs/sql-functions-plan.md`, section 10).
         let mut lower: Option<&Limit> = None;
         let mut upper: Option<&Limit> = None;
-        for (i, gives) in on_column() {
-            let (lo, hi) = match gives {
+        for (i, u) in on_column() {
+            let (lo, hi) = match &u.gives {
                 Gives::Lower(lo) => (Some(lo), None),
                 Gives::Upper(hi) => (None, Some(hi)),
                 Gives::Both(lo, hi) => (Some(lo), Some(hi)),
@@ -513,7 +570,9 @@ pub(in crate::sql) fn walk(
             {
                 upper = Some(hi);
             }
-            walk.answered.push(i);
+            if u.leaves {
+                walk.answered.push(i);
+            }
         }
         walk.lower = lower.cloned();
         walk.upper = upper.cloned();

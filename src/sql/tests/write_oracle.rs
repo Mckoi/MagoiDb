@@ -236,7 +236,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     assert_eq!(base, read(&db.begin().unwrap(), "ix"));
     let indexes = indexes();
     let mut seen = Seen::default();
-    for _ in 0..400 {
+    for _ in 0..500 {
         let mut g = Gen { rng: &mut rng };
         let mut filter = random_where(&mut g, &indexes);
         let update = g.rng.one_in(2);

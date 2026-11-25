@@ -1,7 +1,9 @@
 # Every part of a query and every form of expression the layer does not run, and the
 # order in which they are checked: the parts in the order written, then the forms in
 # the order written (a column's position in ORDER BY among them, at its item), all
-# before any name is looked up.
+# before any name is looked up. A call of a scalar function is a form the layer runs;
+# an aggregate is refused by its name, and a name no function has is a name, found in
+# the order written after the table.
 
 setup t {
     CREATE TABLE t (a INTEGER);
@@ -45,15 +47,21 @@ test a-table-that-is-not-there-before-a-where {
 }
 
 test the-forms-of-an-expression {
-    SELECT f(a) FROM t;
-           ^^^^
-    @error Unsupported "a function"
+    SELECT count(a) FROM t;
+           ^^^^^^^^
+    @error Unsupported "an aggregate function"
     SELECT count(*) FROM t;
            ^^^^^^^^
-    @error Unsupported "a function"
-    SELECT * FROM t WHERE a LIKE 'x%';
-                          ^^^^^^^^^^^
-    @error Unsupported "LIKE"
+    @error Unsupported "an aggregate function"
+    SELECT COUNT(DISTINCT a), Sum(a) FROM t;
+           ^^^^^^^^^^^^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT length(a) + avg(a) FROM t;
+                       ^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT * FROM t WHERE MIN(a) = MAX(a);
+                          ^^^^^^
+    @error Unsupported "an aggregate function"
     SELECT * FROM t WHERE a NOT REGEXP 'x';
                           ^^^^^^^^^^^^^^^^
     @error Unsupported "REGEXP"
@@ -66,6 +74,90 @@ test the-forms-of-an-expression {
     SELECT * FROM t WHERE a IN (SELECT a FROM u);
                           ^^^^^^^^^^^^^^^^^^^^^^
     @error Unsupported "IN (subquery)"
+    SELECT lower((SELECT 1 FROM u)) FROM t;
+                 ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery"
+    SELECT f(a, a REGEXP 'x') FROM t;
+                ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT coalesce(a, 1, sum(a)) FROM t;
+                          ^^^^^^
+    @error Unsupported "an aggregate function"
+}
+
+# The names of the table of functions are lower case, found by the rule of names; a
+# quoted name matches exactly, so "COUNT" is no aggregate and no function.
+test a-quoted-name-is-matched-exactly {
+    SELECT "COUNT"(a) FROM system.tables;
+           ^^^^^^^
+    @error Name NoFunction "COUNT"
+    SELECT "count"(a) FROM system.tables;
+           ^^^^^^^^^^
+    @error Unsupported "an aggregate function"
+}
+
+# The refusals of a call of a scalar function, in this order: its name, `*`, `DISTINCT`
+# and the number of arguments, before any argument is bound; then each argument from
+# left to right.
+@setup t
+test the-refusals-of-a-call {
+    SELECT f(a) FROM t;
+           ^
+    @error Name NoFunction "f"
+    SELECT "LENGTH"(a) FROM t;
+           ^^^^^^^^
+    @error Name NoFunction "LENGTH"
+    SELECT f(nocol) FROM t;
+           ^
+    @error Name NoFunction "f"
+    SELECT length(*) FROM t;
+           ^^^^^^^^^
+    @error Invalid "`*` as the argument of a function that is not `count`"
+    SELECT length(DISTINCT a) FROM t;
+           ^^^^^^^^^^^^^^^^^^
+    @error Invalid "`DISTINCT` in a function that is not an aggregate"
+    SELECT length(DISTINCT a, nocol) FROM t;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "`DISTINCT` in a function that is not an aggregate"
+    SELECT length() FROM t;
+           ^^^^^^^^
+    @error Invalid "`length` takes one argument"
+    SELECT length(nocol, 1) FROM t;
+           ^^^^^^^^^^^^^^^^
+    @error Invalid "`length` takes one argument"
+    SELECT abs('a', nocol) FROM t;
+           ^^^^^^^^^^^^^^^
+    @error Invalid "`abs` takes one argument"
+    SELECT substr(5, nocol) FROM t;
+                  ^
+    @error Type "`substr` takes TEXT or a BLOB, then INTEGERs" INTEGER
+    SELECT substr('a', nocol) FROM t;
+                       ^^^^^
+    @error Name NoColumn "nocol"
+    SELECT coalesce(1, 'a') FROM t;
+           ^^^^^^^^^^^^^^^^
+    @error Type "`coalesce` takes values of one type" INTEGER, TEXT
+    SELECT coalesce(1, 'a', nocol) FROM t;
+           ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`coalesce` takes values of one type" INTEGER, TEXT
+}
+
+# An unknown function's name is found by the binder, in the order written among the
+# other names: after the table, and after a column to its left.
+@setup t
+test an-unknown-name-in-the-order-written {
+    SELECT f(a) FROM nope;
+                     ^^^^
+    @error Name NoTable "nope"
+    SELECT nocol, f(a) FROM t;
+           ^^^^^
+    @error Name NoColumn "nocol"
+    SELECT f(nocol), nocol FROM t;
+           ^
+    @error Name NoFunction "f"
+    SELECT a FROM t WHERE f(a) = nocol;
+                          ^
+    @error Name NoFunction "f"
 }
 
 @setup t
@@ -100,15 +192,18 @@ test parts-before-forms-before-names {
     SELECT nope FROM nope WHERE a = 1 ORDER BY 1;
                                                ^
     @error Unsupported "a column's position in ORDER BY"
-    SELECT f(a) FROM nope WHERE b LIKE 'x';
-           ^^^^
-    @error Unsupported "a function"
-    SELECT a FROM nope WHERE b LIKE 'x';
-                             ^^^^^^^^^^
-    @error Unsupported "LIKE"
-    SELECT a + f(b, c LIKE d) FROM nope;
-               ^^^^^^^^^^^^^^
-    @error Unsupported "a function"
+    SELECT count(a) FROM nope WHERE b REGEXP 'x';
+           ^^^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT a FROM nope WHERE b REGEXP 'x';
+                             ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT a + f(b, c REGEXP d) FROM nope;
+                    ^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT a + f(b, c) FROM nope;
+                            ^^^^
+    @error Name NoTable "nope"
     SELECT a FROM other.nope WHERE (SELECT 1 FROM t) = 1;
                                    ^^^^^^^^^^^^^^^^^
     @error Unsupported "a subquery"
@@ -120,27 +215,33 @@ test parts-before-forms-before-names {
 # OFFSET; a value no parameter used last.
 @setup t
 test the-tail-in-the-order-of-refusals {
-    SELECT f(a) FROM t ORDER BY 1;
-           ^^^^
-    @error Unsupported "a function"
-    SELECT a FROM t WHERE a LIKE 'x' ORDER BY 1;
-                          ^^^^^^^^^^
-    @error Unsupported "LIKE"
-    SELECT a FROM t ORDER BY f(a), 2;
-                             ^^^^
-    @error Unsupported "a function"
-    SELECT a FROM t ORDER BY 2, f(a);
+    SELECT count(a) FROM t ORDER BY 1;
+           ^^^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT a FROM t WHERE a REGEXP 'x' ORDER BY 1;
+                          ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT a FROM t ORDER BY max(a), 2;
+                             ^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT a FROM t ORDER BY 2, max(a);
                              ^
     @error Unsupported "a column's position in ORDER BY"
-    SELECT a FROM t ORDER BY a LIMIT f(1) OFFSET 1;
-                                     ^^^^
-    @error Unsupported "a function"
-    SELECT a FROM t LIMIT 1 OFFSET f(1);
-                                   ^^^^
-    @error Unsupported "a function"
-    SELECT a FROM nope ORDER BY f(a);
-                                ^^^^
-    @error Unsupported "a function"
+    SELECT a FROM t ORDER BY a LIMIT sum(1) OFFSET 1;
+                                     ^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT a FROM t LIMIT 1 OFFSET avg(1);
+                                   ^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT a FROM nope ORDER BY min(a);
+                                ^^^^^^
+    @error Unsupported "an aggregate function"
+    SELECT a FROM t ORDER BY f(a);
+                             ^
+    @error Name NoFunction "f"
+    SELECT a FROM t ORDER BY a LIMIT f(1);
+                                     ^
+    @error Name NoFunction "f"
     SELECT a FROM nope ORDER BY nope;
                   ^^^^
     @error Name NoTable "nope"

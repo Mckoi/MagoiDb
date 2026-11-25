@@ -1,0 +1,105 @@
+# The number functions (docs/sql-functions-plan.md, section 4): `abs`, `round`,
+# `floor`, `ceil` and `mod`, their edges and their errors. Types are strict: `round`
+# takes a REAL alone, `mod` INTEGERs, and nothing converts to fit.
+
+setup n {
+    CREATE TABLE n (id INTEGER PRIMARY KEY, i INTEGER, r REAL);
+    INSERT INTO n VALUES
+        (1, -7, -2.5),
+        (2, 7, 2.5),
+        (3, 0, -0.0),
+        (4, -9223372036854775808, 1e300),
+        (5, NULL, NULL);
+}
+
+@setup n
+test abs-keeps-its-type {
+    SELECT id, abs(i), abs(r) FROM n WHERE id <> 4 ORDER BY id;
+    @columns id INTEGER, "abs(i)" INTEGER, "abs(r)" REAL
+    @rows {
+        1, 7, 2.5
+        2, 7, 2.5
+        3, 0, 0.0
+        5, NULL, NULL
+    }
+    SELECT abs(i) FROM n WHERE id = 4;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT abs(r) FROM n WHERE id = 4;
+    @columns "abs(r)" REAL
+    @rows {
+        1e300
+    }
+    SELECT abs(-9223372036854775807), abs(NULL) FROM n WHERE id = 1;
+    @columns "abs(-9223372036854775807)" INTEGER, "abs(NULL)" NULL
+    @rows {
+        9223372036854775807, NULL
+    }
+}
+
+@setup n
+test round-floor-and-ceil {
+    SELECT id, round(r), floor(r), ceil(r) FROM n WHERE id <> 4 ORDER BY id;
+    @columns id INTEGER, "round(r)" REAL, "floor(r)" REAL, "ceil(r)" REAL
+    @rows {
+        1, -3.0, -3.0, -2.0
+        2, 3.0, 2.0, 3.0
+        3, -0.0, -0.0, -0.0
+        5, NULL, NULL, NULL
+    }
+    SELECT round(0.49999999999999994), round(1.5), round(-0.5), floor(1e300) FROM n WHERE id = 1;
+    @columns "round(0.49999999999999994)" REAL, "round(1.5)" REAL, "round(-0.5)" REAL, "floor(1e300)" REAL
+    @rows {
+        0.0, 2.0, -1.0, 1e300
+    }
+    SELECT round(i) FROM n;
+                 ^
+    @error Type "`round` takes a REAL" INTEGER
+    SELECT CAST(round(r) AS INTEGER) FROM n WHERE id = 2;
+    @columns "CAST(round(r) AS INTEGER)" INTEGER
+    @rows {
+        3
+    }
+}
+
+@setup n
+test mod-has-the-sign-of-a {
+    SELECT id, mod(i, 2), mod(i, -2), mod(i, 3) FROM n ORDER BY id;
+    @columns id INTEGER, "mod(i, 2)" INTEGER, "mod(i, -2)" INTEGER, "mod(i, 3)" INTEGER
+    @rows {
+        1, -1, -1, -1
+        2, 1, 1, 1
+        3, 0, 0, 0
+        4, 0, 0, -2
+        5, NULL, NULL, NULL
+    }
+    SELECT mod(i, -1) FROM n WHERE id = 4;
+    @columns "mod(i, -1)" INTEGER
+    @rows {
+        0
+    }
+    SELECT mod(i, id - 3) FROM n WHERE id >= 2;
+           ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT mod(NULL, 0), mod(i, 0) FROM n WHERE id = 5;
+    @columns "mod(NULL, 0)" INTEGER, "mod(i, 0)" INTEGER
+    @rows {
+        NULL, NULL
+    }
+    SELECT mod(r, 2) FROM n;
+               ^
+    @error Type "`mod` takes INTEGERs" REAL
+}
+
+# A constant that fails is folded no more than one that does not: it is left to fail
+# when a row reaches it, so a table with no rows gives none.
+test a-constant-that-fails-on-no-rows {
+    CREATE TABLE e (a INTEGER);
+    SELECT abs(-9223372036854775808), mod(1, 0) FROM e;
+    @columns "abs(-9223372036854775808)" INTEGER, "mod(1, 0)" INTEGER
+    @rows {}
+    INSERT INTO e VALUES (1);
+    SELECT mod(1, 0) FROM e;
+           ^^^^^^^^^
+    @error Evaluation "division by zero"
+}

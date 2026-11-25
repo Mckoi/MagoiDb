@@ -6,24 +6,29 @@ model, the data-model plan and the SQL parser's plans, the first piece of the SQ
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
 (`docs/sql-expressions-plan.md`), the SQL test suite (`docs/sql-test-suite-plan.md`) and index
 picking (`docs/index-picking-plan.md`), the planner's second section, every step; the single-server
-plan (`docs/single-server-plan.md`) is built too, every step, and so is writing rows through SQL
-(`docs/sql-writes-plan.md`, every step, not yet committed). Nothing here is
+plan (`docs/single-server-plan.md`) is built too, every step, and so are writing rows through SQL
+(`docs/sql-writes-plan.md`), `ORDER BY` and `LIMIT` (`docs/sql-order-limit-plan.md`) and
+functions and `LIKE` (`docs/sql-functions-plan.md`, every step, not yet committed). Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-One: functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's order), written
-on 25 November 2026 and not started. The user confirmed its seventeen assumptions as written
-the same day, so it is ready to build from its step 1.
+None.
 
-The last plan built, `ORDER BY`, `LIMIT` and `OFFSET` (`docs/sql-order-limit-plan.md`, step 2
+The last plan built, functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's
+order: seventeen scalar functions, the aggregates' names and types settled and still refused,
+`LIKE` with `ESCAPE` matched by a collation, and a pattern's stem read through an index by two
+calls new in `tables::Collations`, `compare_text` and an end function), was built on 25 November
+2026, every step; no step had a gate for the user. Its section 16 lists what it leaves for later.
+
+The plan before it, `ORDER BY`, `LIMIT` and `OFFSET` (`docs/sql-order-limit-plan.md`, step 2
 of section 7's order, on a query and on an `UPDATE` and a `DELETE`, with a backward read of an
 index added to `tables` and `collections`), was built on 25 November 2026, every step. At its step 4
 gate the user kept the budget of the index path at `n / WALK_FACTOR` rows read by id. Its
 section 19 lists what it leaves for later.
 
-The plan before it, writing rows through SQL (`docs/sql-writes-plan.md`: `INSERT`, `UPDATE` and
+Before it, writing rows through SQL (`docs/sql-writes-plan.md`: `INSERT`, `UPDATE` and
 `DELETE` in `db::sql`, step 1 of section 7's order, on three batch calls new in `tables`,
 `insert_rows`, `update_rows` and `delete_rows`, so that a refused statement of several rows
 changes nothing), was built on 25 November 2026, every step; at its step 1 gate the user took the
@@ -44,7 +49,7 @@ later (section 5 below).
 
 None. The seventeen assumptions of `docs/sql-functions-plan.md` were answered on 25 November
 2026, all confirmed as written: the list of functions, `LIKE` compared by a column's collation,
-and the two calls it asks of `tables::Collations` among them.
+and the two calls it asks of `tables::Collations` among them; the plan is built.
 
 The budget of an index read in a statement's order (`docs/sql-order-limit-plan.md`, step
 4 gate) was answered on 25 November 2026: it stays at `n / WALK_FACTOR` rows read by id.
@@ -175,14 +180,14 @@ Its section 14 lists what it leaves: a count of a range before it is read (so th
 could be weighed by cost); a walk that skips between far clusters of ids; `ORDER BY` and `LIMIT`
 on `Ids::InIndexOrder`; `OR` as several ranges, and two indexes for one `AND` (below), on
 `Ids::Sorted`;
-a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for `LIKE`; a read
-of an index alone; `@plan` in the script files and a way to turn picking off for one query;
+a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for `LIKE` (built by
+the functions plan); a read of an index alone; `@plan` in the script files and a way to turn picking off for one query;
 and a scenario in the load tool on the second machine, which would give `WALK_FACTOR` its
 number (step 3's first look, on the development PC, put a row read by id at about 40 rows
 walked, not 16). The expressions plan's section 18 lists what it leaves: in an order to choose (section 7 gives one), `ORDER BY`,
 `LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and its read of rows
 (`exec::read`, so that they pick an index as a query does); functions and
-`LIKE`; aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
+`LIKE` (built); aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
 chosen columns in `tables` (a query reads every large value of its rows), a result read as the
 caller asks, a comparison resolved once in place of a collation found by name for each row, a
 filter taken into the read of a system table, a query on a `tables::View`, a parameter's type
@@ -206,6 +211,18 @@ position and `LIMIT a, b`; indexes in descending order; a sort larger than memor
 columns; a key compared without finding its collation by name each time; `DISTINCT`, `GROUP BY`
 and aggregates, whose `ORDER BY` sorts the rows they make; `@plan` in the script files; and a
 scenario in the load tool, with `WALK_FACTOR`'s number, which the budget now leans on too.
+Functions and `LIKE` are built (`docs/sql-functions-plan.md`), and its section 16 lists what it
+leaves: aggregates with `GROUP BY`, `HAVING` and `DISTINCT` (step 4 below, from its section 7's
+table); a function that makes a key, or reads a clock or a random number, each needing a rule for
+folding and for a transaction run again; functions an application adds, and
+`system.functions`; more functions (a number of digits for `round`, `sign`, `power`, `sqrt`,
+`least`, `greatest`, `hex`, `typeof`, `lower` and `upper` past ASCII, dates); `||`, `%` and
+`CASE` in the grammar; `REGEXP`, with an engine written here; a `LIKE` that leaves the filter
+where its collation's range is exact, one with no wildcard read as a point, and a stem from a
+pattern that is not a constant (ranges made when the plan runs, which joins make first); an
+index on a function of a column; a collation resolved once; a call simplified when only some
+arguments are constants; a function's result carrying a collation; and `@plan` and a scenario in
+the load tool.
 
 **Index intersection**, two indexes for one `AND` (index picking, section 14; talked through with
 the user on 24 November 2026). For `WHERE a = 10 AND b = 50` with an index on each column, a plan
@@ -310,11 +327,15 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    which it sorts. The user kept that budget at its step 4 gate, and its section 19 lists the rest
    left for later: a count of a range to weigh one index against another, an index that holds
    only the first keys, carrying on in place of starting again, and others.
-3. **Functions and `LIKE`.** Planned (`docs/sql-functions-plan.md`, 25 November 2026), not
-   started, its seventeen assumptions confirmed. The planner and the evaluator. There is no machinery for functions:
-   every call is refused, `count(*)` included. Aggregates are functions of a kind, so the names,
-   the types of the arguments and of the results are settled here first. `LIKE 'ab%'` can then
-   read a prefix of text through an index (index picking, section 14).
+3. **Functions and `LIKE`.** Built (`docs/sql-functions-plan.md`, 25 November 2026): a table
+   of seventeen scalar functions (`length`, `lower`, `upper`, `substr`, the three `trim`s,
+   `replace`, `instr`, `concat`, `abs`, `round`, `floor`, `ceil`, `mod`, `coalesce`, `nullif`),
+   strictly typed, folded when their arguments are constants; the five aggregates' names and
+   types settled and still refused (`an aggregate function`); `LIKE` with `ESCAPE`, matched by
+   the collation a comparison of its operands would use; and a constant pattern's stem read as a
+   range of an index on its column, the `LIKE` kept in the filter, through
+   `tables::Collations::compare_text` and an end function the library's two collations have.
+   `REGEXP` stays refused. Its section 16 lists the rest left for later.
 4. **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`**, on one table, with step 3's functions and
    step 2's sort.
 5. **Joins**: inner and cross joins first (the comma form among them), then `LEFT`. The largest

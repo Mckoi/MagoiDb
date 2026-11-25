@@ -1,6 +1,8 @@
-//! Expressions (`docs/sql-expressions-plan.md`, sections 4 to 9): an expression of a
-//! statement bound to a source's columns and given a type when the plan is made
-//! ([`bind`]), then evaluated for each row ([`eval`]).
+//! Expressions (`docs/sql-expressions-plan.md`, sections 4 to 9, and
+//! `docs/sql-functions-plan.md`): an expression of a statement bound to a source's
+//! columns and given a type when the plan is made ([`bind`]), then evaluated for each
+//! row ([`eval`]). A call of a function names one of the table of functions ([`func`]),
+//! run by [`text`]; `LIKE` reads its pattern and matches by a collation ([`like`]).
 //!
 //! - **Types are strict and settled when the plan is made.** Every expression has one
 //!   of the five types of `tables`, or is an untyped NULL. Nothing converts by itself;
@@ -10,8 +12,8 @@
 //!   INTEGER against a REAL is compared exactly, as numbers.
 //! - **NULL is three-valued**, and `WHERE` keeps a row only when its value is TRUE.
 //! - **An error is raised only if the operand that fails is evaluated.** The operands
-//!   are evaluated from left to right, and `AND`, `OR`, `BETWEEN` and `IN` stop when
-//!   their result is decided. Constants are folded when the plan is made, and one that
+//!   are evaluated from left to right, and `AND`, `OR`, `BETWEEN`, `IN` and `coalesce`
+//!   stop when their result is decided. Constants are folded when the plan is made, and one that
 //!   fails is left to fail when a row reaches it, so folding cannot be seen.
 //!
 //! **Adding a form of expression**: an arm of [`bind::Binder::bind`]'s `match` that
@@ -25,12 +27,17 @@
 pub(super) mod bind;
 pub(super) mod cast;
 pub(super) mod eval;
+pub(super) mod func;
+pub(super) mod like;
+pub(super) mod text;
 
 use sqlparse::Span;
 use sqlparse::ast::LogicalOp;
 
 use crate::model::tables::{Type, Value};
 use crate::sql::Error;
+use func::Function;
+use like::Pattern;
 
 /// What the binder and the evaluator give: their error is boxed, since an `Error` is
 /// 112 bytes and a result of each is held in a frame at every level of an expression.
@@ -99,6 +106,23 @@ pub(super) enum Bound {
     Cast {
         operand: Box<Bound>,
         to: Type,
+        span: Span,
+    },
+    /// A call of a scalar function, its arguments in the order written; `by` is how
+    /// `nullif` compares its two, and `None` for every other function.
+    Call {
+        function: Function,
+        args: Vec<Bound>,
+        by: Option<Box<By>>,
+        span: Span,
+    },
+    /// `value [NOT] LIKE pattern [ESCAPE escape]`, compared by the collation of this
+    /// stored name; the pattern read when the plan was made if it could be.
+    Like {
+        value: Box<Bound>,
+        pattern: Box<Pattern>,
+        negated: bool,
+        collation: String,
         span: Span,
     },
 }

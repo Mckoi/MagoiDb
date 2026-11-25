@@ -256,3 +256,189 @@ fn cast_what(from: &str, to: &str) -> &'static str {
         other => panic!("not a type error: {other:?}"),
     }
 }
+
+/// What a function takes at an argument, by the plan's section 4, written apart from
+/// the layer's table: `None` for an argument checked against the others (`coalesce`,
+/// `nullif`).
+fn function_takes(name: &str, i: usize) -> Option<fn(Type) -> bool> {
+    fn text(t: Type) -> bool {
+        t == Type::Text
+    }
+    fn text_or_blob(t: Type) -> bool {
+        matches!(t, Type::Text | Type::Blob)
+    }
+    fn integer(t: Type) -> bool {
+        t == Type::Integer
+    }
+    fn real(t: Type) -> bool {
+        t == Type::Real
+    }
+    fn number(t: Type) -> bool {
+        matches!(t, Type::Integer | Type::Real)
+    }
+    Some(match (name, i) {
+        ("length", _) | ("substr", 0) => text_or_blob,
+        ("substr", _) | ("mod", _) => integer,
+        ("abs", _) => number,
+        ("round" | "floor" | "ceil", _) => real,
+        ("coalesce" | "nullif", _) => return None,
+        _ => text,
+    })
+}
+
+/// The refusal of an argument's type, by the plan's section 3.
+fn function_what(name: &str) -> &'static str {
+    match name {
+        "length" => "`length` takes TEXT or a BLOB",
+        "lower" => "`lower` takes TEXT",
+        "upper" => "`upper` takes TEXT",
+        "substr" => "`substr` takes TEXT or a BLOB, then INTEGERs",
+        "trim" => "`trim` takes TEXT",
+        "ltrim" => "`ltrim` takes TEXT",
+        "rtrim" => "`rtrim` takes TEXT",
+        "replace" => "`replace` takes TEXT",
+        "instr" => "`instr` takes TEXT",
+        "concat" => "`concat` takes TEXT",
+        "abs" => "`abs` takes a number",
+        "round" => "`round` takes a REAL",
+        "floor" => "`floor` takes a REAL",
+        "ceil" => "`ceil` takes a REAL",
+        "mod" => "`mod` takes INTEGERs",
+        "coalesce" => "`coalesce` takes values of one type",
+        _ => "`nullif` takes two values of one type",
+    }
+}
+
+/// The type of a call's result, by the plan's sections 4 and 5.
+fn function_result(name: &str, args: &[Option<Type>]) -> Option<Type> {
+    match name {
+        "length" | "instr" | "mod" => Some(Type::Integer),
+        "round" | "floor" | "ceil" => Some(Type::Real),
+        "substr" | "abs" | "nullif" => args[0],
+        "coalesce" => args.iter().find_map(|t| *t),
+        _ => Some(Type::Text),
+    }
+}
+
+/// Every function of the plan's section 4, at each number of arguments it takes (and
+/// three for those that take more), for every type of each argument: accepted with its
+/// result type, or the first argument refused from left to right, or two that disagree
+/// at the call.
+#[test]
+fn every_function_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_functions");
+    let mut tx = db.begin().unwrap();
+    let create = "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)";
+    sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    let calls: [(&str, &[usize]); 17] = [
+        ("length", &[1]),
+        ("lower", &[1]),
+        ("upper", &[1]),
+        ("substr", &[2, 3]),
+        ("trim", &[1, 2]),
+        ("ltrim", &[1, 2]),
+        ("rtrim", &[1, 2]),
+        ("replace", &[3]),
+        ("instr", &[2]),
+        ("concat", &[2, 3]),
+        ("abs", &[1]),
+        ("round", &[1]),
+        ("floor", &[1]),
+        ("ceil", &[1]),
+        ("mod", &[2]),
+        ("coalesce", &[2, 3]),
+        ("nullif", &[2]),
+    ];
+    let mut checked = 0;
+    for (name, counts) in calls {
+        for &n in counts {
+            let combinations = OPERANDS.len().pow(n as u32);
+            for c in 0..combinations {
+                let args: Vec<(&str, Option<Type>)> = (0..n)
+                    .map(|k| OPERANDS[c / OPERANDS.len().pow(k as u32) % OPERANDS.len()])
+                    .collect();
+                let written: Vec<&str> = args.iter().map(|(x, _)| *x).collect();
+                let types: Vec<Option<Type>> = args.iter().map(|(_, t)| *t).collect();
+                let expr = format!("{name}({})", written.join(", "));
+                let what = function_what(name);
+                let mut want = None;
+                for (k, (x, ty)) in args.iter().enumerate() {
+                    let Some(ty) = ty else { continue };
+                    match function_takes(name, k) {
+                        Some(ok) if !ok(*ty) => {
+                            want = Some(Want::Type(what, vec![Some(*ty)], x.to_string()));
+                        }
+                        Some(_) => {}
+                        None if name == "coalesce" => {
+                            let agreed = types[..k].iter().find_map(|t| *t);
+                            if agreed.is_some_and(|a| a != *ty) {
+                                want =
+                                    Some(Want::Type(what, vec![agreed, Some(*ty)], expr.clone()));
+                            }
+                        }
+                        None => {
+                            if k == 1 && !comparable(types[0], types[1]) {
+                                want = Some(Want::Type(what, types.clone(), expr.clone()));
+                            }
+                        }
+                    }
+                    if want.is_some() {
+                        break;
+                    }
+                }
+                let want = want.unwrap_or_else(|| Want::Ok(function_result(name, &types)));
+                let text = format!("SELECT {expr} FROM t");
+                assert_eq!(got(&mut tx, &text, &expr), want, "{text}");
+                checked += 1;
+            }
+        }
+    }
+    // 6, 36 and 216 combinations at one, two and three arguments: seven functions of
+    // one, the three `trim`s at one and two, `instr`, `mod` and `nullif` at two,
+    // `substr`, `concat` and `coalesce` at two and three, and `replace` at three.
+    let ones = 7 + 3;
+    let twos = 3 + 3 + 3;
+    let threes = 3 + 1;
+    assert_eq!(checked, ones * 6 + twos * 36 + threes * 216);
+}
+
+/// `LIKE`, `NOT LIKE` and `LIKE ... ESCAPE` for every type of each operand: each TEXT
+/// or an untyped NULL, the first refused from left to right at its own span; the result
+/// a BOOLEAN.
+#[test]
+fn like_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_like");
+    let mut tx = db.begin().unwrap();
+    let create = "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)";
+    sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    let text_or_null = |t: Option<Type>| matches!(t, None | Some(Type::Text));
+    let what = "`LIKE` takes TEXT";
+    let mut checked = 0;
+    for (x, tx_) in OPERANDS {
+        for (y, ty) in OPERANDS {
+            let first_wrong = |operands: &[(&str, Option<Type>)]| {
+                operands
+                    .iter()
+                    .find(|(_, t)| !text_or_null(*t))
+                    .map(|(name, t)| Want::Type(what, vec![*t], name.to_string()))
+            };
+            for form in ["LIKE", "NOT LIKE"] {
+                let expr = format!("{x} {form} {y}");
+                let want =
+                    first_wrong(&[(x, tx_), (y, ty)]).unwrap_or(Want::Ok(Some(Type::Boolean)));
+                let text = format!("SELECT {expr} FROM t");
+                assert_eq!(got(&mut tx, &text, &expr), want, "{text}");
+                checked += 1;
+            }
+            for (z, tz) in OPERANDS {
+                let expr = format!("{x} LIKE {y} ESCAPE {z}");
+                let want = first_wrong(&[(x, tx_), (y, ty), (z, tz)])
+                    .unwrap_or(Want::Ok(Some(Type::Boolean)));
+                let text = format!("SELECT {expr} FROM t");
+                assert_eq!(got(&mut tx, &text, &expr), want, "{text}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 36 * 2 + 216);
+}

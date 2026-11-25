@@ -13,7 +13,9 @@
 //! - **No id comes twice**, and the ids are in the index's order.
 //!
 //! A number column is compared with constants of the other number type too, through
-//! their cuts.
+//! their cuts. A TEXT column gets `LIKE` conjuncts (`docs/sql-functions-plan.md`,
+//! section 10), whose stem's range holds every row the pattern matches: none is lost,
+//! and a `LIKE` is never among the answered.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -151,6 +153,56 @@ fn random_index(rng: &mut Rng, name: String) -> Index {
     }
 }
 
+/// A `LIKE` pattern over the values' alphabet, with its escape if it has one: stems of
+/// one character and more, none, and with no wildcard; a few match often.
+fn like_pattern(rng: &mut Rng) -> (Value, Option<Value>) {
+    const PATTERNS: [&str; 20] = [
+        "a%",
+        "A%",
+        "ab%",
+        "aB%",
+        "a_%",
+        "a",
+        "ab",
+        "abc%",
+        "é%",
+        "%b",
+        "_",
+        "b%",
+        "B%",
+        "abcdefghij%",
+        "ABCDEFGH%",
+        "%",
+        "",
+        "a%b",
+        "A_",
+        "b",
+    ];
+    if rng.one_in(8) {
+        let pattern = ["a!%%", "a!_", "!%", "ab!!%"][rng.below(4) as usize];
+        return (Value::text(pattern), Some(Value::text("!")));
+    }
+    let pattern = PATTERNS[rng.below(PATTERNS.len() as u64) as usize];
+    (Value::text(pattern), None)
+}
+
+/// A `LIKE` of column `c`, its pattern (and escape) among `values`.
+fn like_of(rng: &mut Rng, c: usize, values: &mut Vec<Value>, negated: bool) -> String {
+    let (pattern, escape) = like_pattern(rng);
+    values.push(pattern);
+    let mut text = format!(
+        "{} {}LIKE ?{}",
+        COLUMNS[c].0,
+        if negated { "NOT " } else { "" },
+        values.len()
+    );
+    if let Some(escape) = escape {
+        values.push(escape);
+        text.push_str(&format!(" ESCAPE ?{}", values.len()));
+    }
+    text
+}
+
 /// A `WHERE` and its parameters: conjuncts on the index's columns that the walk can
 /// take (points of `=`, `IS NULL` or `IN`, or one or two bounds of a comparison, `IS
 /// NOT NULL` or `BETWEEN`), and others on any column, usable or not, in a random
@@ -174,6 +226,13 @@ fn random_where(rng: &mut Rng, index: &[usize]) -> (String, Params) {
         format!("?{}", values.len())
     };
     let ops = ["<", "<=", ">", ">="];
+    // A TEXT column's `LIKE` among the bounds, on its own too.
+    if let Some(&c) = index.first()
+        && COLUMNS[c].1 == Type::Text
+        && rng.one_in(3)
+    {
+        parts.push(like_of(rng, c, &mut values, false));
+    }
     let flipped = |op: &str| match op {
         "<" => ">",
         "<=" => ">=",
@@ -216,6 +275,9 @@ fn random_where(rng: &mut Rng, index: &[usize]) -> (String, Params) {
             2 | 3 => {
                 for _ in 0..1 + rng.below(2) {
                     match rng.below(6) {
+                        0 if COLUMNS[c].1 == Type::Text && rng.one_in(2) => {
+                            parts.push(like_of(rng, c, &mut values, false))
+                        }
                         0 => parts.push(format!("{name} IS NOT NULL")),
                         1 => {
                             let low = constant(rng, c, &mut values);
@@ -255,6 +317,11 @@ fn random_where(rng: &mut Rng, index: &[usize]) -> (String, Params) {
                 let other = constant(rng, c, &mut values);
                 format!("{name} BETWEEN {k} AND {other} COLLATE nocase")
             }
+            11 if COLUMNS[c].1 == Type::Text => match rng.below(3) {
+                0 => like_of(rng, c, &mut values, true),
+                1 => format!("{name} COLLATE nocase LIKE {k}"),
+                _ => like_of(rng, c, &mut values, false),
+            },
             _ => {
                 let op = ops[rng.below(4) as usize];
                 written(rng, c, op, k)
@@ -364,6 +431,9 @@ struct Seen {
     no_ranges: usize,
     numbers: usize,
     rows: usize,
+    /// Walks with a `LIKE`'s bound, and with a bound beside a `LIKE`'s on its column.
+    like_bounds: usize,
+    like_and_other: usize,
 }
 
 fn check_index(
@@ -385,7 +455,7 @@ fn check_index(
         let conjuncts = conjuncts(bind_where(tx, table, &text, &params));
         let usable: Vec<_> = conjuncts
             .iter()
-            .map(|c| usable(c, table.columns()))
+            .map(|c| usable(c, table.columns(), collations))
             .collect();
         let Some(walk) = walk(index, table.columns(), &usable, collations) else {
             seen.none += 1;
@@ -464,6 +534,24 @@ fn check_index(
         {
             seen.numbers += 1;
         }
+        // A `LIKE` gives bounds and is never answered.
+        for &i in &walk.answered {
+            assert!(
+                !matches!(conjuncts[i], Bound::Like { .. }),
+                "a LIKE answered: {what}"
+            );
+        }
+        let like_bound = usable.iter().zip(&conjuncts).any(|(u, c)| {
+            matches!(c, Bound::Like { .. })
+                && u.as_ref()
+                    .is_some_and(|u| Some(&u.column) == positions.get(walk.points.len()))
+        });
+        if like_bound && (walk.lower.is_some() || walk.upper.is_some()) {
+            seen.like_bounds += 1;
+            if !walk.answered.is_empty() {
+                seen.like_and_other += 1;
+            }
+        }
     }
 }
 
@@ -508,4 +596,8 @@ fn the_ranges_agree_with_the_evaluator() {
     assert!(seen.left_in_filter > 100 && seen.none > 20, "{seen:?}");
     assert!(seen.several_ranges > 50 && seen.no_ranges > 20, "{seen:?}");
     assert!(seen.numbers > 100, "{seen:?}");
+    assert!(
+        seen.like_bounds > 50 && seen.like_and_other > 10,
+        "{seen:?}"
+    );
 }

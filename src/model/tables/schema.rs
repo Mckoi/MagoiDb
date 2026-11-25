@@ -886,18 +886,25 @@ pub(crate) type Order = Arc<dyn Collation + Send + Sync>;
 /// Equal prefixes say nothing.
 pub(crate) type PrefixFn = Arc<dyn Fn(&str) -> [u8; 8] + Send + Sync>;
 
+/// A function that gives a collation's end of a stem: a string above every string
+/// that begins with the stem, or `None` if no string is above them all
+/// ([`Collations::with_stem_end`]).
+type StemEndFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 struct Entry {
     order: Order,
     prefix: Option<PrefixFn>,
+    stem_end: Option<StemEndFn>,
 }
 
 /// The collations a handle and a merge function know, by name: `"binary"`
 /// ([`Bytewise`]) and `"nocase"` ([`AsciiCaseInsensitive`]) to begin with, each with a
-/// prefix function, and any the application adds. A schema stores a collation's name,
-/// and the code is found here, so the clients and the partition servers must have the
-/// same set ([`register_with`](super::register_with)). A collation's order, and its
-/// prefix function, must never change once an index uses it: nothing can check it.
+/// prefix function and an end function, and any the application adds. A schema stores
+/// a collation's name, and the code is found here, so the clients and the partition
+/// servers must have the same set ([`register_with`](super::register_with)). A
+/// collation's order, and its prefix function, must never change once an index uses
+/// it: nothing can check it.
 #[derive(Clone)]
 pub struct Collations {
     set: BTreeMap<String, Entry>,
@@ -906,19 +913,25 @@ pub struct Collations {
 impl Collations {
     /// The two collations of the library. `"binary"`'s prefix is a string's first 8
     /// bytes, and `"nocase"`'s the first 8 with ASCII letters in lower case, each
-    /// padded with zeros.
+    /// padded with zeros. Each has an end function ([`with_stem_end`](Self::with_stem_end)):
+    /// `"binary"`'s steps the stem's last character to the next code point, the
+    /// surrogates passed over, and drops a last U+10FFFF to step the one before;
+    /// `"nocase"`'s does the same to the stem with its ASCII letters in lower case.
     pub fn new() -> Self {
         Self {
             set: BTreeMap::new(),
         }
         .with_prefix("binary", Bytewise, |s: &str| first_eight(s.bytes()))
+        .with_stem_end("binary", binary_stem_end)
         .with_prefix("nocase", AsciiCaseInsensitive, |s: &str| {
             first_eight(s.bytes().map(|b| b.to_ascii_lowercase()))
         })
+        .with_stem_end("nocase", |s: &str| binary_stem_end(&s.to_ascii_lowercase()))
     }
 
-    /// The same set with `collation` under `name`, with no prefix function, in place of
-    /// any there: an index on a TEXT column of this collation cannot ask for a prefix.
+    /// The same set with `collation` under `name`, with no prefix function and no end
+    /// function, in place of any there: an index on a TEXT column of this collation
+    /// cannot ask for a prefix.
     pub fn with(
         mut self,
         name: impl Into<String>,
@@ -929,14 +942,16 @@ impl Collations {
             Entry {
                 order: Arc::new(collation),
                 prefix: None,
+                stem_end: None,
             },
         );
         self
     }
 
     /// The same set with `collation` under `name`, and `prefix`, its prefix function,
-    /// in place of any there. If `prefix(a)` is below `prefix(b)` as bytes, `a` must be
-    /// below `b` in the collation's order; all zeros is always a correct prefix.
+    /// in place of any there, with no end function. If `prefix(a)` is below `prefix(b)`
+    /// as bytes, `a` must be below `b` in the collation's order; all zeros is always a
+    /// correct prefix.
     pub fn with_prefix(
         mut self,
         name: impl Into<String>,
@@ -948,8 +963,35 @@ impl Collations {
             Entry {
                 order: Arc::new(collation),
                 prefix: Some(Arc::new(prefix)),
+                stem_end: None,
             },
         );
+        self
+    }
+
+    /// The same set with `stem_end` as the end function of the collation `name`, which
+    /// must be in the set (it panics otherwise); a later [`with`](Self::with) or
+    /// [`with_prefix`](Self::with_prefix) of the name drops it. The SQL layer reads a
+    /// `LIKE` pattern's stem, its characters before the first wildcard, as one range of
+    /// an index through it ([`stem_end`](Self::stem_end)).
+    ///
+    /// Its contract is the collation's author's to keep, and nothing can check it. A
+    /// string *begins with* a stem when it has at least as many characters and each of
+    /// its first ones is equal to the stem's, compared as strings of one character in
+    /// the collation. Every string that begins with the stem must be at or above the
+    /// stem in the collation's order, and below `stem_end(stem)` where that gives a
+    /// string: `None` says no string is above them all. The range may hold other strings
+    /// too; it may not lose one that begins with the stem.
+    pub fn with_stem_end(
+        mut self,
+        name: &str,
+        stem_end: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        let entry = self
+            .set
+            .get_mut(name)
+            .unwrap_or_else(|| panic!("no collation {name:?} to give an end function"));
+        entry.stem_end = Some(Arc::new(stem_end));
         self
     }
 
@@ -989,6 +1031,22 @@ impl Collations {
         Some(compare_value(order, a, b))
     }
 
+    /// How the strings `a` and `b` compare in the collation named `name`: what
+    /// [`compare`](Self::compare) gives for two TEXT values, without the values. `None`
+    /// if the set has no collation of that name.
+    pub fn compare_text(&self, name: &str, a: &str, b: &str) -> Option<Ordering> {
+        Some(self.get(name)?.compare(a, b))
+    }
+
+    /// The end of `stem` in the collation named `name`, by its end function
+    /// ([`with_stem_end`](Self::with_stem_end)): `Some(Some(end))`, a string above every
+    /// string that begins with the stem; `Some(None)`, no string is above them all; and
+    /// `None` if the set has no collation of that name, or it has no end function.
+    pub fn stem_end(&self, name: &str, stem: &str) -> Option<Option<String>> {
+        let stem_end = self.set.get(name)?.stem_end.as_ref()?;
+        Some(stem_end(stem))
+    }
+
     /// The prefix function of the collation named `name`, if it has one.
     pub(crate) fn prefix(&self, name: &str) -> Option<&PrefixFn> {
         self.set.get(name)?.prefix.as_ref()
@@ -998,6 +1056,27 @@ impl Collations {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.set.keys().map(String::as_str)
     }
+}
+
+/// The end of `stem` in the order of code points, which is [`Bytewise`]'s: the stem
+/// with its last character stepped to the next code point, the surrogates passed over;
+/// a last U+10FFFF, which has no next, dropped first and the one before it stepped.
+/// `None` for a stem of nothing but U+10FFFF, the empty one included, since no string
+/// is above every string that begins with it.
+fn binary_stem_end(stem: &str) -> Option<String> {
+    let mut end = stem.to_string();
+    while let Some(last) = end.pop() {
+        let next = match last {
+            '\u{D7FF}' => Some('\u{E000}'),
+            char::MAX => None,
+            c => char::from_u32(u32::from(c) + 1),
+        };
+        if let Some(next) = next {
+            end.push(next);
+            return Some(end);
+        }
+    }
+    None
 }
 
 /// The first 8 bytes, padded with zeros.

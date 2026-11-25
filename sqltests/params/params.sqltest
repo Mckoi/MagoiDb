@@ -153,9 +153,13 @@ test the-order-of-refusals {
                   ^^^^
     @error Name NoTable "nope"
     @params 1, 2
+    SELECT count(?) FROM nope;
+           ^^^^^^^^
+    @error Unsupported "an aggregate function"
+    @params 1, 2
     SELECT f(?) FROM nope;
-           ^^^^
-    @error Unsupported "a function"
+                     ^^^^
+    @error Name NoTable "nope"
 }
 
 @setup one
@@ -225,4 +229,55 @@ test in-a-limit-and-an-offset {
     SELECT x FROM one LIMIT ?2;
     @error Parameter Unused ?1
     @span none
+}
+
+# A parameter as a function's argument: a constant of its value's type when the plan
+# is made, so the call folds, and its type is checked as a literal's is.
+@setup one
+test a-parameter-as-an-argument {
+    @params 'héllo', 2
+    SELECT length(?), substr(?1, ?, 3) FROM one;
+    @columns "length(?)" INTEGER, "substr(?1, ?, 3)" TEXT
+    @rows {
+        5, 'éll'
+    }
+    @params 5
+    SELECT x FROM one WHERE abs(?) > x;
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 1
+    SELECT upper(?) FROM one;
+                 ^
+    @error Type "`upper` takes TEXT" INTEGER
+    @params NULL
+    SELECT upper(?), coalesce(?1, t) FROM one;
+    @columns "upper(?)" TEXT, "coalesce(?1, t)" TEXT
+    @rows {
+        NULL, 'a'
+    }
+}
+
+# A parameter as a LIKE pattern: a constant when the plan is made, read once.
+@setup one
+test a-parameter-as-a-pattern {
+    @params 'a%'
+    SELECT x FROM one WHERE t LIKE ?;
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 'b%'
+    SELECT x FROM one WHERE t LIKE ?;
+    @columns x INTEGER
+    @rows {}
+    @params 'a!', '!'
+    SELECT x FROM one WHERE t LIKE ? ESCAPE ?;
+                            ^^^^^^^^^^^^^^^^^
+    @error Evaluation "a LIKE pattern that ends in its escape"
+    @params 1
+    SELECT x FROM one WHERE t LIKE ?;
+                                   ^
+    @error Type "`LIKE` takes TEXT" INTEGER
 }

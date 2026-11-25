@@ -1,0 +1,177 @@
+# LIKE through an index (docs/sql-functions-plan.md, section 10): a pattern that starts
+# with literal text reads its stem's range, and the LIKE stays in the filter; the forms
+# with no stem read every row. A script cannot see a plan, so each case gives the rows
+# the scan gives (the value made a call, which no index answers).
+
+setup people {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, nick TEXT COLLATE nocase, city TEXT, UNIQUE (nick));
+    CREATE INDEX p_name ON p (name);
+    CREATE INDEX p_city_name ON p (city, name);
+    INSERT INTO p VALUES
+        (1, 'ann', 'Ann', 'Oslo'),
+        (2, 'Ann', 'annie', 'Oslo'),
+        (3, 'anna', 'ANNA', 'Rome'),
+        (4, 'anne', '@nn', 'Oslo'),
+        (5, 'ano', '[x', 'Rome'),
+        (6, 'bob', 'bob', 'Oslo'),
+        (7, 'a_c', 'a_c', 'Lima'),
+        (8, 'a%', 'a%', 'Lima'),
+        (9, NULL, NULL, 'Oslo'),
+        (10, 'é', 'É', NULL);
+}
+
+# A stem through a key under `binary`: exactly the strings that begin with it.
+@setup people
+test a-stem-under-binary {
+    SELECT id FROM p WHERE name LIKE 'ann%';
+    @rows {
+        1
+        3
+        4
+    }
+    SELECT id FROM p WHERE concat(name, '') LIKE 'ann%';
+    @rows {
+        1
+        3
+        4
+    }
+    SELECT id FROM p WHERE name LIKE 'ann';
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE name LIKE 'an_%';
+    @rows {
+        1
+        3
+        4
+        5
+    }
+    SELECT id FROM p WHERE name LIKE 'a!_%' ESCAPE '!';
+    @rows {
+        7
+    }
+    SELECT id FROM p WHERE name LIKE 'a!%' ESCAPE '!';
+    @rows {
+        8
+    }
+    SELECT id FROM p WHERE name LIKE 'é%';
+    @rows {
+        10
+    }
+}
+
+# A unique key under `nocase`: its range can hold a few strings more, which the LIKE,
+# kept in the filter, refuses.
+@setup people
+test a-stem-under-nocase {
+    SELECT id FROM p WHERE nick LIKE 'ann%';
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM p WHERE concat(nick, '') COLLATE nocase LIKE 'ann%';
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM p WHERE nick LIKE 'ANN';
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE nick LIKE '@%';
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE nick LIKE 'é%';
+    @rows {}
+}
+
+# An index of two columns: points on the first, the stem's range on the second.
+@setup people
+test points-then-a-stem {
+    SELECT id FROM p WHERE city = 'Oslo' AND name LIKE 'an%';
+    @rows {
+        1
+        4
+    }
+    SELECT id FROM p WHERE city IN ('Oslo', 'Rome') AND name LIKE 'ann%';
+    @rows {
+        1
+        3
+        4
+    }
+    SELECT id FROM p WHERE city = 'Rome' AND name LIKE 'ann%' AND name > 'anna';
+    @rows {}
+    SELECT id FROM p WHERE city = 'Oslo' AND name LIKE 'an%' AND name < 'anne';
+    @rows {
+        1
+    }
+}
+
+# The forms with no stem, NOT LIKE, another collation: every row read, and the same
+# rows.
+@setup people
+test the-forms-with-no-stem {
+    SELECT id FROM p WHERE name LIKE '%n';
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM p WHERE name LIKE '_nn%';
+    @rows {
+        1
+        2
+        3
+        4
+    }
+    SELECT id FROM p WHERE name NOT LIKE 'a%';
+    @rows {
+        2
+        6
+        10
+    }
+    SELECT id FROM p WHERE name COLLATE nocase LIKE 'ann';
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM p WHERE nick LIKE 'ann%' COLLATE binary;
+    @rows {
+        2
+    }
+}
+
+# With an ORDER BY and a LIMIT, the range read in the index's order.
+@setup people
+test a-stem-in-order-with-a-limit {
+    SELECT name FROM p WHERE name LIKE 'an%' ORDER BY name LIMIT 2;
+    @rows {
+        'ann'
+        'anna'
+    }
+    SELECT name FROM p WHERE name LIKE 'an%' ORDER BY name DESC LIMIT 2;
+    @rows {
+        'ano'
+        'anne'
+    }
+    SELECT nick FROM p WHERE nick LIKE 'A%' ORDER BY nick LIMIT 2 OFFSET 1;
+    @rows {
+        'a_c'
+        'Ann'
+    }
+}
+
+# Writes take the same reads.
+@setup people
+test a-write-through-a-stem {
+    UPDATE p SET city = 'X' WHERE name LIKE 'ann%' AND city = 'Oslo';
+    @changed 2
+    DELETE FROM p WHERE nick LIKE 'ANN%';
+    @changed 3
+    SELECT id, city FROM p WHERE city = 'X' OR id < 5;
+    @rows {
+        4, 'X'
+    }
+}

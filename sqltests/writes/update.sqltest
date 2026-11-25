@@ -183,9 +183,9 @@ test names-the-statement-refuses {
 # the order of the text.
 @setup people
 test the-order-of-refusals {
-    UPDATE nope SET x = 1 WHERE lower(x) = 'a';
-                                ^^^^^^^^
-    @error Unsupported "a function"
+    UPDATE nope SET x = 1 WHERE x REGEXP 'a';
+                                ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
     UPDATE nope SET x = 'a' WHERE y;
            ^^^^
     @error Name NoTable "nope"
@@ -270,5 +270,42 @@ test the-tail-sees-the-rows-as-read {
         13, 'Cy', NULL
         14, NULL, 4.5
         2, 'bob', 2.0
+    }
+}
+
+# A call in an assignment and in the WHERE (docs/sql-functions-plan.md), each against
+# the row as read.
+@setup people
+test a-call-in-an-assignment-and-a-where {
+    UPDATE p SET name = upper(name), city = concat(city, '!') WHERE length(name) = 3;
+    @changed 2
+    UPDATE p SET score = coalesce(score, 0.0) + 1.0 WHERE instr(city, 'o') > 0;
+    @changed 3
+    SELECT id, name, city, score FROM p;
+    @rows {
+        1, 'ANN', 'Oslo!', 2.0
+        2, 'BOB', 'Rome!', 3.0
+        3, 'Cy', 'Oslo', 1.0
+        4, NULL, 'Lima', 4.5
+    }
+    UPDATE p SET score = abs(id);
+                         ^^^^^^^
+    @error Type "a value for a REAL column" INTEGER
+    UPDATE p SET id = mod(id, id - 2);
+                      ^^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}
+
+# A LIKE in the WHERE, by the column's collation.
+@setup people
+test a-like-in-the-where {
+    UPDATE p SET city = 'Bergen' WHERE name LIKE 'A%';
+    @changed 1
+    UPDATE p SET score = 9.0 WHERE city LIKE 'o%';
+    @changed 0
+    SELECT id, city FROM p WHERE city LIKE '%e%';
+    @rows {
+        1, 'Bergen'
+        2, 'Rome'
     }
 }

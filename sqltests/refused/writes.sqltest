@@ -21,18 +21,24 @@ test a-position-in-order-by {
 # then the OFFSET.
 @setup t
 test the-tail-in-the-order-of-refusals {
-    DELETE FROM nope WHERE lower(a) ORDER BY 1 LIMIT 1;
+    DELETE FROM nope WHERE count(a) ORDER BY 1 LIMIT 1;
                            ^^^^^^^^
-    @error Unsupported "a function"
+    @error Unsupported "an aggregate function"
+    UPDATE nope SET x = sum(1) ORDER BY 1 LIMIT 1;
+                        ^^^^^^
+    @error Unsupported "an aggregate function"
     UPDATE nope SET x = lower(1) ORDER BY 1 LIMIT 1;
-                        ^^^^^^^^
-    @error Unsupported "a function"
+                                          ^
+    @error Unsupported "a column's position in ORDER BY"
     DELETE FROM nope ORDER BY 1 LIMIT 1;
                               ^
     @error Unsupported "a column's position in ORDER BY"
+    DELETE FROM nope ORDER BY a LIMIT max(1);
+                                      ^^^^^^
+    @error Unsupported "an aggregate function"
     DELETE FROM nope ORDER BY a LIMIT f(1);
-                                      ^^^^
-    @error Unsupported "a function"
+                ^^^^
+    @error Name NoTable "nope"
     UPDATE t SET a = nope ORDER BY nope2 LIMIT 1;
                      ^^^^
     @error Name NoColumn "nope"
@@ -55,15 +61,21 @@ test the-tail-in-the-order-of-refusals {
 
 @setup t
 test forms-not-run {
-    DELETE FROM t WHERE b LIKE 'a%';
-                        ^^^^^^^^^^^
-    @error Unsupported "LIKE"
-    UPDATE t SET a = abs(a) WHERE b LIKE 'a%';
-                     ^^^^^^
-    @error Unsupported "a function"
-    INSERT INTO t VALUES (1, 'a'), (2, upper('b'));
-                                       ^^^^^^^^^^
-    @error Unsupported "a function"
+    DELETE FROM t WHERE b REGEXP 'a%';
+                        ^^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    UPDATE t SET a = count(a) WHERE b REGEXP 'a%';
+                     ^^^^^^^^
+    @error Unsupported "an aggregate function"
+    INSERT INTO t VALUES (1, 'a'), (2, min('b'));
+                                       ^^^^^^^^
+    @error Unsupported "an aggregate function"
+    UPDATE t SET a = abs(a, 1) WHERE b = 'a';
+                     ^^^^^^^^^
+    @error Invalid "`abs` takes one argument"
+    DELETE FROM t WHERE f(b);
+                        ^
+    @error Name NoFunction "f"
 }
 
 # A source query is refused as a query is.
@@ -75,28 +87,34 @@ test the-parts-of-a-source-query {
     INSERT INTO t SELECT a, b FROM t ORDER BY 1;
                                               ^
     @error Unsupported "a column's position in ORDER BY"
-    INSERT INTO nope SELECT a, b FROM t LIMIT f(1);
-                                              ^^^^
-    @error Unsupported "a function"
+    INSERT INTO nope SELECT a, b FROM t LIMIT sum(1);
+                                              ^^^^^^
+    @error Unsupported "an aggregate function"
     INSERT INTO t SELECT DISTINCT a, b FROM t;
     @error Unsupported "DISTINCT"
     @span none
     INSERT INTO t SELECT t.a, u.b FROM t, t AS u;
                                           ^
     @error Unsupported "a second table in FROM"
+    INSERT INTO nope SELECT avg(a) FROM t;
+                            ^^^^^^
+    @error Unsupported "an aggregate function"
     INSERT INTO nope SELECT lower(a) FROM t;
-                            ^^^^^^^^
-    @error Unsupported "a function"
+                ^^^^
+    @error Name NoTable "nope"
 }
 
 # The forms of every expression come before the target: a write refuses nothing of
 # its table until every part it does not run has been looked for.
 @setup t
 test forms-come-before-the-target {
-    DELETE FROM nope WHERE a LIKE 'x';
-                           ^^^^^^^^^^
-    @error Unsupported "LIKE"
-    INSERT INTO nope (x) VALUES (abs(1));
+    DELETE FROM nope WHERE a REGEXP 'x';
+                           ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    INSERT INTO nope (x) VALUES (max(1));
                                  ^^^^^^
-    @error Unsupported "a function"
+    @error Unsupported "an aggregate function"
+    INSERT INTO nope (x) VALUES (f(1));
+                ^^^^
+    @error Name NoTable "nope"
 }

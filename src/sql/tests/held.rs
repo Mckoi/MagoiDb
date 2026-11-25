@@ -418,3 +418,54 @@ fn several_ranges_nulls_and_backwards() {
         }
     }
 }
+
+/// A `LIKE`'s stem is a range as a `BETWEEN`'s is (`docs/sql-functions-plan.md`,
+/// section 10): an index that holds the order is read in it, forwards and backwards,
+/// the `LIKE` in the filter, and gives the sort's rows at three factors.
+#[test]
+fn a_like_read_in_the_indexs_order() {
+    let (_c, _magoi, db) = setup_tables("sql_held_like");
+    table_t(&db);
+    let mut tx = db.begin().unwrap();
+    let cases = [
+        ("n LIKE 'B%'", "n", "t_n InIndexOrder"),
+        ("n LIKE 'b%'", "n DESC", "t_n InReverseOrder"),
+        ("n LIKE 'b%' OR n LIKE 'c%'", "n", "t_n InIndexOrder"),
+        ("a = 1 AND b LIKE 'c%'", "b", "t_abc InIndexOrder"),
+        (
+            "a = 1 AND b LIKE 'c%'",
+            "b DESC, c DESC",
+            "t_abc InReverseOrder",
+        ),
+        ("a = 1 AND b LIKE '_'", "b, c", "t_abc InIndexOrder"),
+        ("a = 1 AND b LIKE 'c%'", "c", "t_abc Sorted"),
+    ];
+    for (selection, keys, want) in cases {
+        let columns = keys.replace(" DESC", "");
+        let sorted = query(
+            &mut tx,
+            &format!("SELECT {columns} FROM t WHERE {selection} ORDER BY {keys}"),
+        );
+        // `n` holds each of four letters six times; `b` after `a = 1` each letter once.
+        let fewest = if selection.contains("b LIKE 'c%'") {
+            1
+        } else {
+            3
+        };
+        assert!(sorted.len() >= fewest, "{selection}: {sorted:?}");
+        for (tail, offset, count) in [("LIMIT 3", 0, 3), ("LIMIT 2 OFFSET 1", 1, 2)] {
+            let text = format!("SELECT {columns} FROM t WHERE {selection} ORDER BY {keys} {tail}");
+            let ids = ids_of(&tx, &text);
+            // An `OR` of two is no usable conjunct: the index for the order alone.
+            assert_eq!(ids, want, "{text}");
+            let want: Vec<Vec<Value>> = sorted.iter().skip(offset).take(count).cloned().collect();
+            for factor in [0, 16, u64::MAX] {
+                assert_eq!(
+                    run_with(&mut tx, &text, factor).rows(),
+                    want,
+                    "{text} at {factor}"
+                );
+            }
+        }
+    }
+}

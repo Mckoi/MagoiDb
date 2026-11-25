@@ -300,6 +300,25 @@ change once an index uses it: nothing can check it, and an index sorted one way 
 searched another gives wrong answers. A handle or a server without a collation an index
 uses refuses to use the index (`NoCollation`, or a conflict with no detail).
 
+`Collations::compare_text(name, a, b)` gives a collation's order of two strings, as
+`compare` does for two TEXT values, without the values (`None` for a name the set
+lacks). **An end function**, optional as the prefix function is, lets the SQL layer read
+a `LIKE` pattern's stem, its characters before the first wildcard, as one range of an
+index ([`sql.md`](sql.md), section 4): `.with_stem_end(name, f)` gives the collation
+already under `name` one (it panics if the set lacks the name), and `stem_end(name,
+stem)` reads it: `Some(Some(end))`, `Some(None)` for a stem with no end, `None` for a
+collation with no end function or a name the set lacks. Its contract is the collation's author's to keep, and
+nothing can check it: a string *begins with* a stem when its first characters are each
+equal to the stem's, compared as strings of one character in the collation; every
+string that begins with the stem must be at or above it in the collation's order, and
+below `f(stem)` where that gives a string (`None` saying no string is above them all).
+The range may hold other strings; it may lose none. `"binary"`'s steps the stem's last
+character to the next code point, the surrogates passed over, and drops a last U+10FFFF
+to step the one before; `"nocase"`'s does the same to the stem in ASCII lower case, so
+its range can hold a few strings more (that of `@` holds those that begin with `[` to
+`` ` ``). `with` and `with_prefix` leave a collation with no end function, so a `LIKE`
+on a column of it runs by its filter alone.
+
 ## 6. Changing a schema
 
 Four calls on a transaction change a table's schema. Each returns the table's new

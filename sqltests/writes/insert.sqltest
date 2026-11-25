@@ -217,9 +217,9 @@ test a-key-refused-refuses-every-row {
 # list, then each row from left to right.
 @setup t
 test the-order-of-refusals {
-    INSERT INTO nope (x) VALUES (1, lower('a'));
-                                    ^^^^^^^^^^
-    @error Unsupported "a function"
+    INSERT INTO nope (x) VALUES (1, max('a'));
+                                    ^^^^^^^^
+    @error Unsupported "an aggregate function"
     INSERT INTO nope (x) VALUES (1, 2);
                 ^^^^
     @error Name NoTable "nope"
@@ -339,4 +339,30 @@ test a-source-query-with-a-tail {
     }
     INSERT INTO u SELECT k, v FROM s LIMIT 0;
     @changed 0
+}
+
+# A call in a value (docs/sql-functions-plan.md): its result's type is checked against
+# the column's, as any value's is.
+@setup t
+test a-call-in-a-value {
+    INSERT INTO t (id, name, score) VALUES (abs(-1), upper('ann'), round(2.5)), (mod(7, 5), concat('b', 'o', 'b'), NULL);
+    @changed 2
+    SELECT id, name, score FROM t;
+    @rows {
+        1, 'ANN', 3.0
+        2, 'bob', NULL
+    }
+    INSERT INTO t (id, name) VALUES (3, length('abc'));
+                                        ^^^^^^^^^^^^^
+    @error Type "a value for a TEXT column" INTEGER
+    INSERT INTO t (id) VALUES (abs(-9223372036854775808));
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "integer overflow"
+    INSERT INTO t (id, name) SELECT id + 10, concat(lower(name), '2') FROM t;
+    @changed 2
+    SELECT id, name FROM t WHERE id > 10;
+    @rows {
+        11, 'ann2'
+        12, 'bob2'
+    }
 }

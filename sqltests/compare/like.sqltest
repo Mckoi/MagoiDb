@@ -1,0 +1,205 @@
+# LIKE (docs/sql-functions-plan.md, section 8): `%` any characters, none included,
+# `_` any one character, any other character one equal to it in the collation, which
+# is found as a comparison's is; the whole value must match. There is no escape
+# character unless `ESCAPE` gives one.
+
+setup names {
+    CREATE TABLE names (id INTEGER PRIMARY KEY, b TEXT, n TEXT COLLATE nocase);
+    INSERT INTO names VALUES
+        (1, 'Ann', 'Ann'),
+        (2, 'anna', 'anna'),
+        (3, 'Bob', 'Bob'),
+        (4, 'éa', 'ÉA'),
+        (5, '50%', '50%'),
+        (6, NULL, NULL);
+}
+
+# The plan's step 4: a column's collation changes what a pattern matches.
+@setup names
+test a-columns-collation-changes-the-match {
+    SELECT id FROM names WHERE b LIKE 'A%';
+    @rows {
+        1
+    }
+    SELECT id FROM names WHERE n LIKE 'A%';
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM names WHERE b LIKE 'A%' COLLATE nocase;
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM names WHERE n COLLATE binary LIKE 'a%';
+    @rows {
+        2
+    }
+}
+
+@setup names
+test the-wildcards {
+    SELECT id FROM names WHERE b LIKE '%n%';
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM names WHERE b LIKE '_nn';
+    @rows {
+        1
+    }
+    SELECT id FROM names WHERE b LIKE '___';
+    @rows {
+        1
+        3
+        5
+    }
+    SELECT id FROM names WHERE b LIKE '__';
+    @rows {
+        4
+    }
+    SELECT id FROM names WHERE b LIKE 'ann';
+    @rows {}
+    SELECT id FROM names WHERE n LIKE 'ann';
+    @rows {
+        1
+    }
+    SELECT id FROM names WHERE b LIKE '%';
+    @rows {
+        1
+        2
+        3
+        4
+        5
+    }
+    SELECT id FROM names WHERE b LIKE '';
+    @rows {}
+}
+
+# `nocase` ignores the case of ASCII letters alone.
+@setup names
+test nocase-and-a-character-outside-ascii {
+    SELECT id FROM names WHERE n LIKE 'éa';
+    @rows {}
+    SELECT id FROM names WHERE n LIKE 'É_';
+    @rows {
+        4
+    }
+}
+
+@setup names
+test not-like {
+    SELECT id FROM names WHERE b NOT LIKE '%n%';
+    @rows {
+        3
+        4
+        5
+    }
+    SELECT id, b NOT LIKE 'A%' FROM names WHERE id >= 5;
+    @columns id INTEGER, "b NOT LIKE 'A%'" BOOLEAN
+    @rows {
+        5, TRUE
+        6, NULL
+    }
+}
+
+@setup names
+test the-escape {
+    SELECT id FROM names WHERE b LIKE '%!%' ESCAPE '!';
+    @rows {
+        5
+    }
+    SELECT id FROM names WHERE b LIKE '%\%';
+    @rows {}
+    SELECT id FROM names WHERE b LIKE '50!%' ESCAPE '!' OR b LIKE 'A!nn' ESCAPE '!';
+    @rows {
+        1
+        5
+    }
+    SELECT 'a!' LIKE 'a!!' ESCAPE '!', 'a_' LIKE 'a$_' ESCAPE '$', 'ab' LIKE 'a$_' ESCAPE '$' FROM names WHERE id = 1;
+    @columns "'a!' LIKE 'a!!' ESCAPE '!'" BOOLEAN, "'a_' LIKE 'a$_' ESCAPE '$'" BOOLEAN, "'ab' LIKE 'a$_' ESCAPE '$'" BOOLEAN
+    @rows {
+        TRUE, TRUE, FALSE
+    }
+}
+
+# An escape that is not one character, and a pattern that ends in its escape, fail when
+# a row reaches the LIKE; with a NULL among its three, nothing is read.
+@setup names
+test the-errors-of-an-escape {
+    SELECT id FROM names WHERE b LIKE 'a' ESCAPE 'xy';
+                               ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a LIKE escape that is not one character"
+    SELECT id FROM names WHERE b LIKE 'a' ESCAPE '';
+                               ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a LIKE escape that is not one character"
+    SELECT id FROM names WHERE b LIKE 'a!' ESCAPE '!';
+                               ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a LIKE pattern that ends in its escape"
+    SELECT id FROM names WHERE id = 6 AND b LIKE 'a!' ESCAPE '!';
+    @rows {}
+    SELECT NULL LIKE 'a' ESCAPE 'xy', b LIKE NULL ESCAPE 'xy' FROM names WHERE id = 1;
+    @columns "NULL LIKE 'a' ESCAPE 'xy'" BOOLEAN, "b LIKE NULL ESCAPE 'xy'" BOOLEAN
+    @rows {
+        NULL, NULL
+    }
+}
+
+@setup names
+test null-in-each-place {
+    SELECT b LIKE 'a', 'a' LIKE b, 'a' LIKE 'a' ESCAPE b FROM names WHERE id = 6;
+    @columns "b LIKE 'a'" BOOLEAN, "'a' LIKE b" BOOLEAN, "'a' LIKE 'a' ESCAPE b" BOOLEAN
+    @rows {
+        NULL, NULL, NULL
+    }
+}
+
+# A pattern from a column, and from a call, read for each row.
+@setup names
+test a-pattern-from-a-column-and-a-call {
+    SELECT id FROM names WHERE 'Annabel' LIKE concat(b, '%');
+    @rows {
+        1
+    }
+    SELECT id FROM names WHERE 'ANNABEL' LIKE concat(n, '%') COLLATE nocase;
+    @rows {
+        1
+        2
+    }
+    SELECT x.id FROM names x WHERE b LIKE b;
+    @rows {
+        1
+        2
+        3
+        4
+        5
+    }
+}
+
+@setup names
+test the-types-and-the-collations {
+    SELECT id FROM names WHERE id LIKE '1';
+                               ^^
+    @error Type "`LIKE` takes TEXT" INTEGER
+    SELECT id FROM names WHERE b LIKE x'41';
+                                      ^^^^^
+    @error Type "`LIKE` takes TEXT" BLOB
+    SELECT id FROM names WHERE b LIKE 'a' ESCAPE 1;
+                                                 ^
+    @error Type "`LIKE` takes TEXT" INTEGER
+    SELECT id FROM names WHERE b LIKE n;
+                               ^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT id FROM names WHERE b LIKE n ESCAPE 5;
+                                               ^
+    @error Type "`LIKE` takes TEXT" INTEGER
+    SELECT id FROM names WHERE b LIKE n ESCAPE nope;
+                                               ^^^^
+    @error Name NoColumn "nope"
+    SELECT id FROM names WHERE b LIKE 'a' COLLATE nope;
+                                                  ^^^^
+    @error Name NoCollation "nope"
+    SELECT id FROM names WHERE b REGEXP 'a';
+                               ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+}

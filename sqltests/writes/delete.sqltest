@@ -173,3 +173,31 @@ test a-limit-alone-deletes-the-rows-of-lowest-id {
         3
     }
 }
+
+# A call in the WHERE (docs/sql-functions-plan.md).
+@setup people
+test a-call-in-the-where {
+    DELETE FROM p WHERE lower(name) = 'bob' OR coalesce(city, '') = '';
+    @changed 2
+    SELECT id FROM p;
+    @rows {
+        1
+        3
+        4
+    }
+    DELETE FROM p WHERE substr(city, 1, id - 4) = 'x';
+                        ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a negative length"
+}
+
+# A LIKE in the WHERE.
+@setup people
+test a-like-in-the-where {
+    DELETE FROM p WHERE name LIKE 'a%' OR city LIKE '%m%';
+    @changed 3
+    SELECT id FROM p;
+    @rows {
+        3
+        5
+    }
+}
