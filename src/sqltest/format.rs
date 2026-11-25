@@ -141,6 +141,8 @@ pub(super) struct Insert {
 pub(super) enum Expect {
     /// It succeeds and returns no columns.
     Nothing,
+    /// `@changed <n>`: it returns no columns, and changed `n` rows.
+    Changed(u64),
     /// It returns these columns, if given, and these rows.
     Result {
         columns: Option<Columns>,
@@ -386,6 +388,7 @@ impl Pending {
 #[derive(Default)]
 struct Parts {
     rows: Option<Rows>,
+    changed: Option<u64>,
     columns: Option<Columns>,
     error: Option<(Variant, Option<Detail>)>,
     span: Option<SpanExpect>,
@@ -626,7 +629,7 @@ impl<'a> Parser<'a> {
                     steps.push(transaction_step(name, rest, line)?);
                     self.at += 1;
                 }
-                "@rows" | "@count" | "@columns" | "@error" | "@span" | "@bless" => {
+                "@rows" | "@count" | "@changed" | "@columns" | "@error" | "@span" | "@bless" => {
                     return err(
                         line,
                         format!("`{name}`, an expectation with no statement directly above it"),
@@ -773,6 +776,15 @@ impl<'a> Parser<'a> {
                         .parse::<usize>()
                         .map_err(|_| bad(format!("not a count: `{rest}`")))?;
                     parts.rows = Some(Rows::Count(n));
+                }
+                "@changed" => {
+                    if parts.changed.is_some() {
+                        return twice();
+                    }
+                    let n = rest
+                        .parse::<u64>()
+                        .map_err(|_| bad(format!("not a count of rows: `{rest}`")))?;
+                    parts.changed = Some(n);
                 }
                 "@columns" => {
                     if parts.columns.is_some() {
@@ -1313,17 +1325,21 @@ fn expect_of(
     let bad = |m: &str| err(line, m.to_string());
     let has_rows = parts.rows.is_some() || parts.columns.is_some();
     let has_error = parts.error.is_some() || parts.span.is_some();
-    if setup && (has_rows || has_error || parts.bless || !marks.is_empty()) {
+    let changed = parts.changed.is_some();
+    if setup && (has_rows || has_error || changed || parts.bless || !marks.is_empty()) {
         return bad("a statement of a setup has no expectation: it must succeed");
     }
     if parts.bless {
-        if has_rows || has_error || !marks.is_empty() {
+        if has_rows || has_error || changed || !marks.is_empty() {
             return bad("`@bless` stands alone, with no other expectation and no carets");
         }
         return Ok(Expect::Bless);
     }
     if has_rows && has_error {
         return bad("two expectations: rows and an error");
+    }
+    if changed && (has_rows || has_error) {
+        return bad("two expectations: `@changed` and rows or an error");
     }
     if !has_error && !marks.is_empty() {
         return bad("carets with no `@error`");
@@ -1351,12 +1367,13 @@ fn expect_of(
             span,
         }));
     }
-    match parts.rows {
-        Some(rows) => Ok(Expect::Result {
+    match (parts.rows, parts.changed) {
+        (Some(rows), _) => Ok(Expect::Result {
             columns: parts.columns,
             rows,
         }),
-        None if parts.columns.is_some() => bad("`@columns` needs `@rows` or `@count`"),
-        None => Ok(Expect::Nothing),
+        (None, _) if parts.columns.is_some() => bad("`@columns` needs `@rows` or `@count`"),
+        (None, Some(n)) => Ok(Expect::Changed(n)),
+        (None, None) => Ok(Expect::Nothing),
     }
 }

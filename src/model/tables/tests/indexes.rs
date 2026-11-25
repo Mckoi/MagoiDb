@@ -1,6 +1,6 @@
 //! Indexes: the prefix rule for random values of every type under both collations;
 //! every type with both forms of slot, after random inserts, updates and deletes,
-//! against a sorted model, with each read; NULLs and the lowest INTEGER, whose
+//! single and in batches, against a sorted model, with each read; NULLs and the lowest INTEGER, whose
 //! prefixes are equal; uniqueness; what a definition refuses; and an index whose
 //! prefix decides reading no row.
 
@@ -439,10 +439,140 @@ fn holder(rows: &Rows, value: &Value, except: Option<u64>) -> Option<u64> {
         .map(|(id, _)| *id)
 }
 
-/// Random inserts, updates and deletes on a table of every index form, checked against
-/// a sorted model after random calls and through a view of each head. A key the unique
-/// index holds for another row is refused, as the model says, and the transaction goes
-/// on.
+/// The first two of `keys` that are one value, not NULL, as positions: the first whose
+/// value an earlier one has, and the earliest of those.
+fn twice(keys: &[(usize, Value)]) -> Option<(usize, usize)> {
+    for (j, (pj, b)) in keys.iter().enumerate() {
+        if let Some((pi, _)) = keys[..j].iter().find(|(_, a)| !a.is_null() && a == b) {
+            return Some((*pi, *pj));
+        }
+    }
+    None
+}
+
+/// One random batch call: `insert_rows`, `update_rows` or `delete_rows` of up to four
+/// rows, applied to `rows` if the model says it runs, and otherwise refused as the model
+/// says (a key of `u` held by a row that keeps it, or taken twice), changing nothing.
+/// Returns how many were refused.
+fn batch_call(
+    tx: &mut crate::model::tables::Tx<Sim>,
+    table: &Table,
+    rows: &mut Rows,
+    rng: &mut Rng,
+) -> Result<u32, crate::magoi::Error> {
+    let mut ids: Vec<u64> = rows.keys().copied().collect();
+    for i in (1..ids.len()).rev() {
+        ids.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    ids.truncate(1 + rng.below(4) as usize);
+    let expect = |moved: &[(usize, u64, Value)], rows: &Rows| -> Option<Error> {
+        let leaving: Vec<u64> = moved.iter().map(|m| m.1).collect();
+        for (_, _, value) in moved {
+            if let Some(h) = holder(rows, value, None)
+                && !leaving.contains(&h)
+            {
+                return Some(Error::Duplicate {
+                    index: "u".into(),
+                    row: h,
+                });
+            }
+        }
+        let keys: Vec<(usize, Value)> = moved.iter().map(|m| (m.0, m.2.clone())).collect();
+        twice(&keys).map(|(first, second)| Error::DuplicateRows {
+            index: "u".into(),
+            first,
+            second,
+        })
+    };
+    let outcome = match rng.below(3) {
+        0 => {
+            let mut new: Vec<Vec<Value>> = (0..1 + rng.below(4)).map(|_| random_row(rng)).collect();
+            // Now and then two rows of the batch take one key of `u`, which no row of
+            // the table holds.
+            if new.len() > 1 && rng.one_in(2) {
+                let u = Value::Integer(100 + rng.below(4) as i64);
+                new[0][6] = u.clone();
+                let last = new.len() - 1;
+                new[last][6] = u;
+            }
+            let moved: Vec<(usize, u64, Value)> = new
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i, 0, r[6].clone()))
+                .collect();
+            match expect(&moved, rows) {
+                Some(err) => Err((err, model_err(tx.insert_rows(table, &new)))),
+                None => {
+                    let got = tx.insert_rows(table, &new)?;
+                    rows.extend(got.into_iter().zip(new));
+                    Ok(())
+                }
+            }
+        }
+        1 => {
+            let names = ["i", "r", "b", "t", "n", "x", "u"];
+            let columns: Vec<usize> = (0..names.len()).filter(|_| rng.one_in(3)).collect();
+            let mut batch: Vec<(u64, Vec<Value>)> = ids
+                .iter()
+                .map(|&id| {
+                    let new = random_row(rng);
+                    (id, columns.iter().map(|&c| new[c].clone()).collect())
+                })
+                .collect();
+            // Now and then the first and last rows take one key of `u`.
+            if let Some(at) = columns.iter().position(|&c| c == 6)
+                && batch.len() > 1
+                && rng.one_in(2)
+            {
+                let u = Value::Integer(100 + rng.below(4) as i64);
+                batch[0].1[at] = u.clone();
+                let last = batch.len() - 1;
+                batch[last].1[at] = u;
+            }
+            let mut after = rows.clone();
+            for (id, values) in &batch {
+                let row = after.get_mut(id).unwrap();
+                for (&c, v) in columns.iter().zip(values) {
+                    row[c] = v.clone();
+                }
+            }
+            let moved: Vec<(usize, u64, Value)> = batch
+                .iter()
+                .enumerate()
+                .filter(|(_, (id, _))| after[id][6] != rows[id][6])
+                .map(|(i, (id, _))| (i, *id, after[id][6].clone()))
+                .collect();
+            let names: Vec<&str> = columns.iter().map(|&c| names[c]).collect();
+            match expect(&moved, rows) {
+                Some(err) => Err((err, model_err(tx.update_rows(table, &names, &batch)))),
+                None => {
+                    tx.update_rows(table, &names, &batch)?;
+                    *rows = after;
+                    Ok(())
+                }
+            }
+        }
+        _ => {
+            tx.delete_rows(table, &ids)?;
+            for id in &ids {
+                rows.remove(id);
+            }
+            Ok(())
+        }
+    };
+    match outcome {
+        Ok(()) => Ok(0),
+        Err((expected, got)) => {
+            assert_eq!(format!("{got:?}"), format!("{expected:?}"));
+            Ok(1)
+        }
+    }
+}
+
+/// Random inserts, updates and deletes on a table of every index form, single and in
+/// batches, checked against a sorted model after random calls and through a view of
+/// each head. A key the unique index holds for another row, or that two rows of a batch
+/// take, is refused, as the model says, and the transaction goes on.
 #[test]
 fn every_form_of_index_keeps_its_order_against_a_model() {
     index_model("tables_indexes_model", false);
@@ -497,7 +627,7 @@ fn index_model(name: &str, cache: bool) {
     );
     let mut rng = Rng::new(43);
     let mut model = Rows::new();
-    let mut refused = 0;
+    let (mut refused, mut batch_refused) = (0, 0);
     for _ in 0..16 {
         db.reserve_ids(&table, 10).unwrap();
         let seed = rng.next();
@@ -505,6 +635,15 @@ fn index_model(name: &str, cache: bool) {
             let mut rng = Rng::new(seed);
             let mut rows = model.clone();
             for _ in 0..10 {
+                if rng.one_in(4) {
+                    let n = batch_call(tx, &table, &mut rows, &mut rng)?;
+                    refused += n;
+                    batch_refused += n;
+                    if rng.one_in(3) {
+                        check(&*tx, &table, &rows, &mut rng);
+                    }
+                    continue;
+                }
                 let pick_row = rows.keys().nth(rng.below(rows.len() as u64) as usize).copied();
                 match (rng.below(6), pick_row) {
                     (0..=2, _) | (_, None) => {
@@ -568,8 +707,8 @@ fn index_model(name: &str, cache: bool) {
     }
     assert_eq!(hits > 0, cache, "{hits} probes answered by the cache");
     assert!(
-        model.len() > 20 && refused > 0,
-        "{} rows, {refused} refused",
+        model.len() > 20 && refused > batch_refused && batch_refused > 0,
+        "{} rows, {refused} refused, {batch_refused} of them batches",
         model.len()
     );
 }

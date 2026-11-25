@@ -1,18 +1,25 @@
 # Remaining work
 
-What is left to do, as of 24 November 2026. Every item of the original request (the throughput,
+What is left to do, as of 25 November 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
 (`docs/sql-expressions-plan.md`), the SQL test suite (`docs/sql-test-suite-plan.md`) and index
 picking (`docs/index-picking-plan.md`), the planner's second section, every step; the single-server
-plan (`docs/single-server-plan.md`) is built too, every step. Nothing here is
+plan (`docs/single-server-plan.md`) is built too, every step, and so is writing rows through SQL
+(`docs/sql-writes-plan.md`, every step, not yet committed). Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-Nothing at present. The last plan, the single-server system (`docs/single-server-plan.md`), was
+None. The last plan, writing rows through SQL (`docs/sql-writes-plan.md`: `INSERT`, `UPDATE` and
+`DELETE` in `db::sql`, step 1 of section 7's order, on three batch calls new in `tables`,
+`insert_rows`, `update_rows` and `delete_rows`, so that a refused statement of several rows
+changes nothing), was built on 25 November 2026, every step; at its step 1 gate the user took the
+batch calls as built. Its section 18 lists what it leaves for later.
+
+The plan before it, the single-server system (`docs/single-server-plan.md`), was
 built on 24 November 2026: at its step 2 gate the user kept the preset's three settings at their
 defaults, and at its step 4 gate kept `write_linked`. Its section 14 lists what it leaves for
 later (section 5 below).
@@ -25,7 +32,8 @@ later (section 5 below).
 
 ## 3. Waiting for the user's decision
 
-Nothing at present. The last item, the sync-thread plan's step 5 (the lookup service and the
+Nothing at present. The fifteen assumptions of `docs/sql-writes-plan.md` were answered on 25
+November 2026 (section 1). Before them, the last item, the sync-thread plan's step 5 (the lookup service and the
 partition server syncing through jobs like the block server), which its missed step 4 gate left
 to the user, was decided on 24 November 2026: it is kept (`docs/sync-thread-plan.md`). The one
 before it, a failed apply inside a record handle's `write` or `append` (raised by the append
@@ -155,7 +163,7 @@ a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for 
 of an index alone; `@plan` in the script files and a way to turn picking off for one query;
 and a scenario in the load tool on the second machine, which would give `WALK_FACTOR` its
 number (step 3's first look, on the development PC, put a row read by id at about 40 rows
-walked, not 16). The expressions plan's section 18 lists what it leaves: in an order to choose, `ORDER BY`,
+walked, not 16). The expressions plan's section 18 lists what it leaves: in an order to choose (section 7 gives one), `ORDER BY`,
 `LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and its read of rows
 (`exec::read`, so that they pick an index as a query does); functions and
 `LIKE`; aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
@@ -254,3 +262,67 @@ user said it is closer to the hardware the system will run on.
   needs `ulimit -n 65536` (the single-server plan's scripts set it).
 - Its disk's random 32 KiB reads: about 2,339 a second one at a time, about 17,000 with 12 or more
   under way.
+
+## 7. Working through the SQL features
+
+The order in which to take up the SQL features the layer does not run, talked through with the
+user on 24 November 2026. It is an order, not a schedule: each step is still for the user to take
+up, and each would get a plan of its own. Most of what it covers parses already and is refused by
+the planner (`Unsupported`); a step that needs the grammar or `tables` first says so.
+
+1. **`INSERT`, `UPDATE` and `DELETE`.** Built (`docs/sql-writes-plan.md`, 25 November 2026). A
+   statement gathers what it writes and applies it with one of three batch calls new in `tables`,
+   which checks the whole statement, each unique key as the statement leaves the table, before
+   its first edit. A column an `INSERT` leaves out is NULL until `DEFAULT` exists; the application
+   makes its keys (the guide's "Making keys"). The `ORDER BY ... LIMIT` of an `UPDATE` or a
+   `DELETE` waits for step 2, and the plan's section 18 lists the rest left for later.
+2. **`ORDER BY`, `LIMIT` and `OFFSET`.** The planner and the executor. `Ids::InIndexOrder` is
+   there for an index to give the order and for a read that stops early, built by no plan; the
+   executor has no sort. A wide range read in the index's order is a search for every row, which
+   the choice weighs against sorting the result (index picking, section 14).
+3. **Functions and `LIKE`.** The planner and the evaluator. There is no machinery for functions:
+   every call is refused, `count(*)` included. Aggregates are functions of a kind, so the names,
+   the types of the arguments and of the results are settled here first. `LIKE 'ab%'` can then
+   read a prefix of text through an index (index picking, section 14).
+4. **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`**, on one table, with step 3's functions and
+   step 2's sort.
+5. **Joins**: inner and cross joins first (the comma form among them), then `LEFT`. The largest
+   single piece. One table is assumed in two places, `Binder` (one source's columns and the name
+   it goes by) and `names::qualifier` (a qualifier checked against that one name), and both become
+   a list of sources. A join that looks up an index for each outer row needs something new in the
+   executor: **ranges made when the plan runs**, from values the plan does not hold. Today a
+   plan's ranges are made with the plan, since `create_plan` reads no row.
+6. **Subqueries**: uncorrelated ones first (a scalar subquery, `IN (SELECT ...)`, `EXISTS`), then
+   correlated ones, then a subquery in `FROM`. A correlated subquery sees the columns of the query
+   around it, through step 5's list of sources. `IN (SELECT ...)` has its values only once the
+   subquery has run, so it reads through an index with step 5's ranges made when the plan runs. A
+   subquery in `FROM` puts a query where a table stands, as a view will, so it comes last of them,
+   just before views (below).
+7. **`UNION` and `UNION ALL`.** `INTERSECT` and `EXCEPT` are refused by the parser.
+
+**Why aggregates come before joins.** Joins are the largest piece, and `count(*)` and `GROUP BY`
+on one table are needed as often, for far less work. Building aggregates first makes joins no
+harder: what assumes one table is the two places step 5 names, and aggregates add nothing to them.
+
+**Why subqueries come straight after joins.** They need two things joins make: the list of
+sources, for a correlated subquery's outer references, and ranges made when the plan runs, for
+`IN (SELECT ...)`. Built once for joins, both serve subqueries.
+
+**The other choice.** Uncorrelated subqueries could come before joins: they are cheaper, and
+`WHERE id IN (SELECT user_id FROM orders)` gives much of what a join is wanted for. The ranges
+made when the plan runs would then be designed for subqueries, and joins would adapt them. Joins
+stay first because how several tables share one row is the harder design, and the subqueries'
+scope is better built on it.
+
+**Outside the order:**
+
+- `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` are the layer's alone (`Tx::add_column`, which
+  takes a fill value, and `Tx::drop_column`) and could come at any point; the renames have no call
+  in `tables`.
+- `DEFAULT`, `CHECK`, foreign keys, views, and indexes in descending order or with a `WHERE` each
+  need something in `tables` first (the layer's plan, section 15). Dropping a constraint has no
+  statement in the dialect, and dropping a column a key names no way through (the user, 23
+  November 2026: later work).
+- Not in the grammar: `SELECT` without `FROM`, `CASE`, `||`, `%`, `IS DISTINCT FROM`, `VALUES` as
+  a query, `RETURNING` and `ON CONFLICT`, and type names other than the five. Each is a change to
+  `sqlparse` and `docs/sqlparse.md` before the layer.

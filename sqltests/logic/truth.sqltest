@@ -3,26 +3,24 @@
 
 setup pairs {
     CREATE TABLE v (p BOOLEAN, q BOOLEAN);
-    @insert v {
-        TRUE, TRUE
-        TRUE, FALSE
-        TRUE, NULL
-        FALSE, TRUE
-        FALSE, FALSE
-        FALSE, NULL
-        NULL, TRUE
-        NULL, FALSE
-        NULL, NULL
-    }
+    INSERT INTO v VALUES
+        (TRUE, TRUE),
+        (TRUE, FALSE),
+        (TRUE, NULL),
+        (FALSE, TRUE),
+        (FALSE, FALSE),
+        (FALSE, NULL),
+        (NULL, TRUE),
+        (NULL, FALSE),
+        (NULL, NULL);
 }
 
 setup three {
     CREATE TABLE b3 (b BOOLEAN);
-    @insert b3 {
-        TRUE
-        FALSE
-        NULL
-    }
+    INSERT INTO b3 VALUES
+        (TRUE),
+        (FALSE),
+        (NULL);
 }
 
 @setup pairs

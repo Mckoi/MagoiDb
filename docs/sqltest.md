@@ -123,12 +123,17 @@ under it with no statement, which is an error of the file.
 | `@rows { ... }` | It returns exactly these rows, in any order, each as many times as written |
 | `@rows ordered { ... }` | The same, in this order |
 | `@count <n>` | It returns this many rows |
+| `@changed <n>` | It returns no columns, and `ResultSet::rows_changed` is `n`: the rows a write inserted, updated or deleted |
 | `@columns <name> [<type>], ...` | With `@rows` or `@count`: the result's columns have these names, in order, and these types if given |
 | `@error <Variant> [<detail>]` | It fails with this error (section 5) |
 | `@bless` | Never, until a run that blesses writes one of the above in its place (section 8) |
 
 - **A query needs `@rows` or `@count`**: one with neither fails, and so does `@rows`
   or `@count` on a statement that returns no columns.
+- **A write needs nothing**: with no expectation the rows it changed are not
+  checked, so a setup or a step that fills a table with `INSERT` takes none.
+  `@changed` goes with no other expectation, and fails on a statement that returns
+  columns.
 - **A row** is a line of values separated by commas, a value for each column. A TEXT
   value can run over lines, the line feed part of it. `@rows {}` is no rows.
 - **A column's name** in `@columns` is written bare if it is ASCII letters, digits and
@@ -217,9 +222,10 @@ name with letters outside ASCII has fewer carets than bytes.
 - **Each setup is a transaction of its own**, committed before the test begins.
 - **`@insert <table> { rows }`** puts each row into the table of that stored name
   (bare, or in double quotes) with `tables::Tx::insert`, in the transaction a statement
-  would run in. It is how a table gets rows while SQL has no `INSERT`, and after that
-  how it gets a value SQL cannot write. A row `tables` refuses, or a table that is not
-  there, fails the step.
+  would run in. A table gets its rows by `INSERT`; `@insert` is for a value no
+  statement writes the same on every processor, a NaN of a given sign, and for the
+  runner's own tests. A row `tables` refuses, or a table that is not there, fails the
+  step.
 - **A query reads the rows a test's transaction sees**: those of its setups, and
   those its own `@insert`s and statements wrote before it.
 
@@ -302,8 +308,9 @@ someone read it. `SQLTEST_BLESS=1` has the runner write it:
   failed**: an error in full (its detail, and its carets, or its `@span`); or
   `@columns`, with the types, and `@rows`, the rows sorted by their text, so that a change in the order a
   query returns them changes no file. `@rows ordered` keeps the order given, a `@count`
-  stays a count, and the expectation of a statement that now succeeds with no columns
-  is removed.
+  stays a count, a write that changed at least one row gets `@changed` with its count,
+  and the expectation of any other statement that now succeeds with no columns is
+  removed.
 - **The test goes on** after a step it blessed, so one run blesses every step of a
   file.
 - **Nothing else in the file is touched**: every other line keeps its bytes and its
@@ -360,7 +367,7 @@ fails, the rest of its test is not run; the other tests of the file are.
 | `grammar/` | `@parse` steps, a file a kind of statement: its forms, and the errors a writer of SQL most often meets, each with its message and span. A sample, not a copy of the parser's tests |
 | `schema/` | `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`: what each makes, read back through the system tables; the rule of names; invented names; each refusal |
 | `system/` | The four system tables, on an empty database and after schema statements |
-| `refused/` | Every statement, every part of a query and every form of expression the layer does not run, and the order they are refused in |
+| `refused/` | Every statement, every part of a query or a write and every form of expression the layer does not run (a write's `ORDER BY` and `LIMIT`, a source query's parts), and the order they are refused in |
 | `select/` | The form of a query: `*`, `t.*`, columns and expressions as items, the names and types of the result's columns, an alias on the table, the rule of names over columns and qualifiers, a system table with a column list and a `WHERE` |
 | `logic/` | Three-valued logic: `NOT`, `AND`, `OR`, the `IS` forms, `WHERE` keeping TRUE alone, `BETWEEN` and `IN` with NULLs in every place and the empty list |
 | `compare/` | Each type's order, the REAL order (the zeros, NaNs, infinities), an INTEGER against a REAL, the collation rule, and comparisons of two types refused |
@@ -368,7 +375,8 @@ fails, the rest of its test is not run; the other tests of the file are.
 | `arithmetic/` | The four operators and unary `-` on each pair of types, overflow at each end, division and its rounding, REAL results that are an infinity or a NaN, an error only where a row reaches it |
 | `cast/` | Every cell of the cast table, and text that is nearly a number |
 | `index/` | Queries read through an index: a primary key, a unique key under `nocase` and an index of two columns, each form an index answers and some it does not, the filter left, NULL constants, a REAL index, each number type against the other, and a query that fails through a scan and gives rows through an index. The rows alone: which index a query picks is a plan's `Debug` form, pinned in `src/sql/tests/picking.rs` |
-| `transactions/` | The unnamed transaction (a statement sees the ones before it, a failed statement leaves it usable, `@rollback`, `@commit` read back), and two transactions from one head: every row of `docs/client/sql.md` section 8's table, and the rows of `docs/client/tables.md` section 8's that insert, create or drop |
+| `transactions/` | The unnamed transaction (a statement sees the ones before it, a failed statement leaves it usable, `@rollback`, `@commit` read back), and two transactions from one head: every row of `docs/client/sql.md` section 8's tables, and of `docs/client/tables.md` section 8's, those that update and delete written as statements, a `WHERE` another commit changed the answer of, and a refused write that leaves its transaction usable |
+| `writes/` | `INSERT`, `UPDATE` and `DELETE`, a file each: each form, the column list and the columns it leaves out, the type of a stored value, a source query, assignments, the `WHERE` through an index and not, a unique key shifted and swapped, a row written though unchanged, each refusal and the order they come in, each table read back with a `SELECT` |
 
 **What a test costs.** Each file has a cluster of its own and each test a partition of
 its own on it; a test grows dearer as partitions gather on one cluster, so keep a file

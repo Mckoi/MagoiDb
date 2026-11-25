@@ -2,21 +2,23 @@
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
 It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
-`DROP INDEX`, and queries on one table: `SELECT <items> FROM <table> [WHERE
-<expression>]`, on a table of the partition or a system table, which reads the schema
-as rows. A query whose `WHERE` compares an indexed column with a constant reads through
-that index; any other reads its whole table. Every other statement parses and is
-refused. Rows are still written through the calls of `tables.md`, in the same
-transaction if you wish.
+`DROP INDEX`; queries on one table, `SELECT <items> FROM <table> [WHERE <expression>]`,
+on a table of the partition or a system table, which reads the schema as rows; and the
+three writes, `INSERT`, `UPDATE` and `DELETE`, on one table of the partition. A query,
+an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column with a constant
+reads through that index; any other reads its whole table. Every other statement parses
+and is refused. The calls of `tables.md` work beside it, in the same transaction if
+you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
-`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md` and
-`docs/index-picking-plan.md` are the design. The dialect the parser takes is in
+`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
+`docs/index-picking-plan.md` and `docs/sql-writes-plan.md` are the design. The dialect the parser takes is in
 `docs/sqlparse.md`.
 
-Every snippet here was compiled and run as written on a local system on 24 November
-2026. The rows of the two-client table in section 8 are run by the tests in
-`src/sql/tests/concurrent.rs`, on a simulated cluster.
+Every snippet here was compiled and run as written on a local system on 25 November
+2026. The rows of the two-client tables in section 8 are run by the tests in
+`src/sql/tests/concurrent.rs` and the script files of `sqltests/transactions/`, on a
+simulated cluster.
 
 ## 1. The model
 
@@ -30,16 +32,25 @@ Every snippet here was compiled and run as written on a local system on 24 Novem
   all. `COMMIT` and `ROLLBACK` are refused: drop the transaction to roll it back.
 - **A statement that is refused changes nothing**, and the transaction goes on. Every
   name is resolved and everything the planner checks is checked before the first edit,
-  and each `tables` call checks what is its own before it edits.
+  and each `tables` call checks what is its own before it edits. A write of many rows
+  keeps it too: it **gathers, then applies**. It first reads every row it needs and
+  evaluates every expression, editing nothing; then it makes one batch call on
+  `tables` (`insert_rows`, `update_rows`, `delete_rows`), which checks every row, and
+  each unique key as the statement leaves the table, before its first edit. Only a
+  failure inside `tables`' own edits (a block that could not be read) marks the
+  transaction, as with the Rust API (section 8).
 - **A schema statement is one call on `tables`**: `create_table`, `drop_table`,
   `create_index`, `drop_index`. Their costs, their limits and their conflicts are
-  those of `tables.md`, sections 6 and 9.
+  those of `tables.md`, sections 6 and 9. **A write is one batch call**, and writes
+  what the same rows written one call at a time write: its conflicts and its rules
+  (`BuildWithRows`, leases of row ids) are the Rust API's.
 - **A query reads through one index, or its whole table.** If its `WHERE` compares a
   column with a constant in a way an index of the table answers, it reads the rows of
   ranges of that index (`tables::Tx::index_range`), one index picked by a rule from the
   schema alone; otherwise every row, with `tables::Tx::rows`. Either way it keeps the
   rows its `WHERE` makes TRUE and makes a result row of each from the select items,
-  and gives the same rows (section 4, "Reading through an index").
+  and gives the same rows (section 4, "Reading through an index"). An `UPDATE` and a
+  `DELETE` read their rows the same way.
 - **Types are strict and settled when the plan is made** (section 5). Nothing
   converts by itself: `int_col = '12'` and `WHERE 1` are refused before any row is
   read, and `CAST` is the one conversion.
@@ -70,9 +81,9 @@ let params = Params::new();
 let mut tx = db.begin()?;
 let result = sql::execute(&mut tx, &create, &params)?;
 assert!(result.is_empty()); // A schema statement returns no rows.
-let users = tx.table("users")?.expect("made above");
-tx.insert(&users, &[Value::Integer(1), Value::text("Ann")])?; // The Rust API, in the same transaction.
-tx.insert(&users, &[Value::Integer(2), Value::text("Bob")])?;
+let insert = sql::prepare("INSERT INTO users (id, name) VALUES (1, 'Ann'), (2, 'Bob')")?;
+let result = sql::execute(&mut tx, &insert, &params)?;
+assert_eq!(result.rows_changed(), 2); // A write returns no rows, and counts them.
 tx.commit()?;
 
 let mut tx = db.begin()?;
@@ -103,7 +114,7 @@ through the unique key's index, `users_name_key`.
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. |
 | `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read, no index opened and nothing edited. A plan has a `Debug` form, which shows the index a query reads (section 4), and no other call yet. |
-| `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows. |
+| `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
 
@@ -114,11 +125,11 @@ through the unique key's index, `users_name_key`.
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
 | `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`DISTINCT`, `UNION`). |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system`, `DROP INDEX` of a constraint's index, two collations in one comparison. |
-| `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column. |
+| `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
 | `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it: `integer overflow`, `division by zero`, a cast whose value does not convert. The span is the form's. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
-| `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read. `tables::Error::of(&err)` finds the model's own. |
+| `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read; and of a write, a NULL for a NOT NULL column (`NotNull`, naming the column), a key a row the statement leaves alone holds (`Duplicate`, naming that row's id), a key two rows of the statement would take (`DuplicateRows`, naming their positions among the rows the statement writes, counted from 0: for an `INSERT` its rows in order, for an `UPDATE` the rows in the order its read gave them, which is not promised and names no row), a row too long (`RowTooLong`), a lease of row ids in doubt (`LeaseInDoubt`). None has a span. `tables::Error::of(&err)` finds the model's own. |
 
 A span is a byte range of the text (`sql::Span`, the parser's). An error prints as the
 parser's do, with the byte it starts at. `sql::ParseError` and `sql::Span` are the
@@ -249,7 +260,8 @@ conjuncts, and finds those an index can answer:
   passed over. The result is held whole, as for a scan.
 - **The same rows as a scan**, for every query a scan runs without an error. A query
   that fails through a scan can give rows through an index, which evaluates fewer rows
-  (section 5.6).
+  (section 5.6). All of this holds for the `WHERE` of an `UPDATE` and a `DELETE`: they
+  write the same rows through an index as by a scan, wherever the scan runs.
 - **The plan's `Debug` form** shows the index (`create_plan`):
 
 ```text
@@ -264,6 +276,129 @@ output: [..] }
   an index on it was built with (`tables::Collations::with` in place of `with_prefix`)
   picks the index, and the query fails with `tables::Error::NoCollation`, as `Db`,
   where a scan would run. Such a handle cannot insert into the table either.
+
+**`INSERT INTO table [(column, ...)] VALUES (expression, ...), ...`** and **`INSERT
+INTO table [(column, ...)] query`**
+
+| Part | What it does |
+| --- | --- |
+| `table` | A table of the partition, by the rule of names. `system.` is `Invalid`, another qualifier `NoSchema`. |
+| No column list | A value for each column of the table, in order. |
+| `(column, ...)` | The columns the values go to, in the order listed; each found by the rule of names (`NoColumn`), none twice (`DuplicateColumn`). A column the list leaves out is NULL. |
+| `VALUES (..), (..)` | One row each, with a value for each column of the list (or of the table): else `Invalid`, at the row. An expression of `VALUES` names no column. |
+| `query` | A query as section 4's `SELECT` (one table, a `WHERE`, no `ORDER BY` or `LIMIT` yet); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
+
+- **A column the list leaves out is NULL**, and one that is NOT NULL is refused when
+  the plan is made (`Invalid`, at the list), whatever the rows. There is no `DEFAULT`
+  yet. A column added with a fill value (`tables::Tx::add_column`) is NULL in a row
+  inserted after: the fill is what rows written before it read as, not a default.
+- **Each value is of its column's type** (section 5.1), checked when the plan is made:
+  a value of `VALUES` at its expression, a result column of a query at its select
+  item, or at the table's name for a column of `*`.
+- **A NULL for a NOT NULL column** is `tables`' refusal, `Db`, `NotNull`, when the
+  statement runs, before any row is written. It names the column, not the row.
+- **The rows are inserted in order**, each given the next row id: from the handle's
+  cache for a table of the transaction's base, which a lease fills (one lease commit a
+  statement at most, of 256 ids or as many as the statement lacks, unless another
+  transaction of the same handle takes ids from the cache meanwhile); from the table's
+  own counter for a table the transaction created ([`tables.md`](tables.md), section
+  7). A row id is never shown in SQL.
+- **The source query is read whole before the first row is inserted**, so `INSERT
+  INTO t SELECT a + 10 FROM t` inserts one row for each row that was there.
+- **What it costs**: for each row, what `tables::Tx::insert` costs, a search of each
+  index for its place; for a source query, what the query costs. Every row is held in
+  memory until the statement ends.
+
+**`UPDATE table SET column = expression, ... [WHERE expression]`**
+
+| Part | What it does |
+| --- | --- |
+| `table` | As for `INSERT`. It takes no alias, and goes by its stored name: `t.a` is allowed in an expression. |
+| `column = expression` | The column, by the rule of names, none twice (`DuplicateColumn`); the value, bound against the table's columns and of the column's type. |
+| `WHERE expression` | As a query's: the rows it makes TRUE are written, read through an index where the same `WHERE` in a query reads through one. With no `WHERE`, every row. |
+
+- **Every assignment sees the row as read**: `SET a = b, b = a` swaps the two.
+- **The read is over before the first edit**, so an `UPDATE` never reads a row it
+  wrote: `SET a = a + 1 WHERE a > 0`, read through an index on `a`, moves each row
+  once.
+- **A unique key is checked as the statement leaves the table**, not row by row: `SET
+  id = id + 1` runs, whatever order the rows are read in, and so does a swap of two
+  rows' keys. A new key that a row the statement leaves alone holds is `Duplicate`,
+  naming that row; one that two of its rows would take, `DuplicateRows`.
+- **Every row the `WHERE` keeps is written and counted**, whether or not its values
+  differ: its version goes up once a transaction, and it is in the commit's log, so
+  `UPDATE t SET a = a WHERE id = 1` holds the row against other commits, which a read
+  does not do (section 8).
+- **A large value the statement does not assign** is read, as every value of a row is,
+  but not written again.
+- **What it costs**: the read, as a query's through an index or by a scan, every
+  large value of each row read; then for each row written what `tables::Tx::update`
+  costs. Each row's id and new values are held in memory until the statement ends.
+
+**`DELETE FROM table [WHERE expression]`**: deletes the rows the `WHERE` makes TRUE,
+read as an `UPDATE` reads them; with no `WHERE`, every row, each read with its large
+values and then deleted, one by one. The table, its schema and its indexes stay: it is
+not `DROP TABLE`.
+
+- **`ORDER BY` and `LIMIT`** on an `UPDATE` or a `DELETE` are refused (`Unsupported`):
+  the layer has no sort, and a `LIMIT` alone would take whichever rows the read gave
+  first.
+- **The order of refusals** of a write: its `ORDER BY` and `LIMIT`; a source query's
+  parts; the forms of every expression, in the order written; all before any name is
+  looked up. Then the table; then the column list of an `INSERT`, or the assignments of
+  an `UPDATE` from left to right, each column and then its value; then each row of
+  `VALUES`, its width and then each value; then the `WHERE`; and last a value no
+  parameter used. Parameters are numbered in the order of the text.
+- **A transaction that built an index on a table of its base writes no rows of it**,
+  and one that wrote rows of it builds no index (`Db`, `BuildWithRows`), as with the
+  Rust API. The write is refused when it runs, whatever its `WHERE` keeps: `DELETE
+  FROM t WHERE FALSE` too. An `UPDATE` or `DELETE` that kept no row wrote none, and an
+  index can be built after it.
+- **The plan's `Debug` form** shows a write's read as a query's:
+
+```text
+Delete { table: Table("users"), access: Index { index: "users_pkey", ranges: [Range {
+from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: None }
+```
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+assert_eq!(run(&mut tx, "INSERT INTO users VALUES (3, 'Cy'), (4, 'Dee')")?.rows_changed(), 2);
+assert_eq!(run(&mut tx, "UPDATE users SET id = id + 1 WHERE id >= 3")?.rows_changed(), 2);
+assert_eq!(run(&mut tx, "DELETE FROM users WHERE name = 'CY'")?.rows_changed(), 1);
+match run(&mut tx, "INSERT INTO users VALUES (6, 'Eve'), (7, 'ann')") {
+    Err(Error::Db(err)) => assert!(matches!(
+        tables::Error::of(&err),
+        Some(tables::Error::Duplicate { index, row: 1 }) if index == "users_name_key"
+    )),
+    other => panic!("{other:?}"),
+}
+let ids = run(&mut tx, "SELECT id FROM users")?;
+assert_eq!(ids.rows(), [[Value::Integer(1)], [Value::Integer(2)], [Value::Integer(5)]]);
+drop(tx); // Rolled back: the snippets below see rows 1 and 2 alone.
+```
+
+The refused `INSERT` wrote neither of its rows, and the transaction went on.
+
+**Making keys.** A row's id is not seen in SQL, and nothing in the dialect makes a key:
+there is no column that numbers itself, no `RETURNING` and no function. The
+application makes each key and passes it, normally as a parameter, into a column it
+declared `PRIMARY KEY` or `UNIQUE`:
+
+- **A key made apart from the database**, a random INTEGER of 63 bits or a UUID as
+  TEXT or BLOB, is the one to use: two transactions that insert at the same time both
+  merge ([`tables.md`](tables.md), section 8). If two ever make the same key, the
+  second is refused at its `INSERT` if it sees the first, or at its commit as a
+  constraint violation if it does not.
+- **A counter kept in a row** works: `UPDATE counters SET next = next + 1 WHERE name =
+  'orders'`, then `SELECT next FROM counters WHERE name = 'orders'`, in the transaction
+  that inserts. It gives dense numbers at the price of one writer at a time: every
+  transaction that takes a number writes the same row, and of two at the same time the
+  second is a serialization failure, to run again.
+- **Not `max(id) + 1`**: there are no aggregates, and a read is not guarded at the
+  commit, so two transactions would read the same maximum, and the second would be a
+  constraint violation, which is not worth another attempt.
 
 **`CREATE TABLE [IF NOT EXISTS] name (column, ... [, constraint, ...])`**
 
@@ -303,8 +438,8 @@ name is unique in the database. **The index of a primary key, or of a `UNIQUE` o
 constraint, short of dropping its table. One that `CREATE UNIQUE INDEX` made is
 dropped like any other. The Rust API drops them all.
 
-**Every other statement** is `Unsupported` with no span: `INSERT`, `UPDATE`, `DELETE`,
-`ALTER TABLE`, `CREATE VIEW`, `DROP VIEW`, `COMMIT` and `ROLLBACK`. A value given to a
+**Every other statement** is `Unsupported` with no span: `ALTER TABLE`, `CREATE VIEW`,
+`DROP VIEW`, `COMMIT` and `ROLLBACK`. A value given to a
 statement with no parameters is `Parameter`, `Unused`, after anything else is refused.
 
 Each schema statement is checked whole before its name is: `IF NOT EXISTS` does
@@ -349,6 +484,16 @@ conversion, and an INTEGER against a REAL the one comparison of two types.
 - **The operands are bound and checked from left to right**: an operand that is
   wrong alone (`'a' + 1`) is refused at its span before the next is looked at; two
   that disagree (`id = 'a'`) at the whole form's span.
+
+**The type of a stored value.** A value an `INSERT` or an `UPDATE` stores, a value of
+`VALUES`, a result column of a source query or an assignment, is of its column's type,
+or an untyped NULL; anything else is a `Type` error when the plan is made (`a value for
+a REAL column`, at the expression). **An INTEGER is not stored in a REAL column**:
+`INSERT INTO t (price) VALUES (5)` is refused; write `5.0` or `CAST(5 AS REAL)`. A REAL
+holds the integers exactly only up to 2^53, so a silent conversion could store another
+number than the one written. A parameter is of its value's type, so a REAL column takes
+`Value::Real`. A `COLLATE` changes nothing stored: a stored value has no collation, and
+its column's orders it.
 
 ### 5.2 NULL and logic
 
@@ -451,6 +596,10 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
 - **Constants are folded when the plan is made**, and one that fails is left to fail
   when a row reaches it: `WHERE 1 / 0 = 1` on a table with no rows gives no rows and no
   error. So `create_plan` never gives an `Evaluation` error.
+- **Every expression of a write is evaluated before its first edit**: the values of
+  `VALUES`, the source query, the `WHERE` of each row read, and the assignments of each
+  row it keeps. An `Evaluation` error at the last row changes nothing. As for a query,
+  an `UPDATE` or a `DELETE` through an index evaluates only the rows of its ranges.
 
 ### 5.7 Parameters
 
@@ -580,6 +729,14 @@ TEXT columns have the collation `binary`.
   transaction wrote through the Rust API, and nobody sees them until the commit.
 - **A query is not guarded at the commit**, as no read of `tables` is: a transaction
   that ran a query and then wrote commits beside a change it did not see.
+- **A write's commit is the rows it wrote**, each in the log with the version it read,
+  as the Rust API's. The merge refuses the commit if another commit wrote one of them
+  meanwhile (a serialization failure of the row), or holds a unique key it wrote (a
+  constraint violation). Nothing of the statement is logged.
+- **The `WHERE` of a write is a read, and is not guarded**: a row another commit made
+  match it is not written, and the commit merges all the same; a row another commit
+  made fail it was still written by this one, so its commit is a serialization failure
+  of the row. The source query of an `INSERT` is not guarded either.
 - **A failure inside `tables`' own edits** (a block that could not be read) marks the
   transaction, and its commit is refused `Interrupted`, as with the Rust API.
 
@@ -595,9 +752,29 @@ Both begin from the same head; A commits first, then B:
 | `CREATE INDEX i ON t (a)` | Rows of `u` through the Rust API | Merged |
 | `CREATE INDEX i ON t (a)` | `SELECT * FROM system.indexes`, then rows of `u` through the Rust API | Merged: B read no `i`, and its read is not guarded |
 
+And for writes, on a table `t (id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INTEGER)` of
+rows 1, 2 and 3:
+
+| A runs | B runs | B's commit |
+| --- | --- | --- |
+| `INSERT INTO t ...` | `INSERT INTO t ...`, other keys | Merged |
+| `UPDATE t SET v = 11 WHERE id = 1` | `UPDATE t SET v = 21 WHERE id = 2` | Merged |
+| `UPDATE t SET v = 11 WHERE id = 1` | `UPDATE t SET k = 'z' WHERE id = 1` | Serialization failure, row 1 |
+| `DELETE FROM t WHERE id = 1` | `UPDATE t SET v = 0 WHERE id = 1` | Serialization failure, row 1 |
+| `DELETE FROM t WHERE k = 'a'` | `INSERT INTO t VALUES (4, 'a', 0)` | Refused at B's `INSERT`, `Duplicate`: B's tree still has the row |
+| `UPDATE t SET id = id + 10` | `INSERT INTO t VALUES (12, 'd', 0)` | Constraint violation |
+| `UPDATE t SET v = 99 WHERE id = 3` | `UPDATE t SET k = 'big' WHERE v > 50`: no row | Merged: B wrote nothing, and its `WHERE` is not guarded |
+| `UPDATE t SET v = 0 WHERE id = 2` | `UPDATE t SET k = 'x' WHERE v = 20`: row 2 | Serialization failure, row 2 |
+| `UPDATE t SET v = 11 WHERE id = 1` | `SELECT v FROM t WHERE id = 1`, then `UPDATE t SET v = 21 WHERE id = 2` | Merged: reads are not checked |
+
 ## 9. What it does not do
 
-- `INSERT`, `UPDATE`, `DELETE`: write rows through `tables::Tx`.
+- `ORDER BY`, `LIMIT` and `OFFSET` on an `UPDATE` or a `DELETE`; `DEFAULT`;
+  `RETURNING`; a column that numbers itself; `INSERT OR ...`, `ON CONFLICT` and
+  `REPLACE`; `UPDATE ... FROM`, and a write whose `WHERE` holds a subquery. A key is
+  the application's to make ("Making keys", section 4).
+- A write too large for memory: a statement holds every row it writes until it ends,
+  and a `DELETE` reads every row it deletes, with its large values.
 - More than one index a query: `OR` as several ranges, two indexes for one `AND`, an
   index for `ORDER BY` or a `LIMIT` that stops early, a prefix of text (`LIKE 'ab%'`),
   a read of an index alone, a choice by the size of a range, and a way to turn picking
@@ -627,3 +804,6 @@ Both begin from the same head; A commits first, then B:
 6. Write `COLLATE` to compare two TEXT columns of different collations, and `CAST` to
    compare values of two types other than an INTEGER and a REAL.
 7. Do not rely on the order of rows, nor on which operand's error a query raises.
+8. Make your keys yourself, apart from the database, or keep a counter in a row; not
+   `max(id) + 1`.
+9. Store a value of its column's type: `CAST` an INTEGER for a REAL column.

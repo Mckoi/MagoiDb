@@ -597,9 +597,19 @@ pub(super) fn check(
     let got = || report::render(text, &report::expect_of(outcome, expect));
     match (expect, outcome) {
         (Expect::Bless, _) => Err(Problem::Bless),
-        (Expect::Nothing | Expect::Result { .. }, Err(_)) => Err(Problem::Failed(got())),
-        (Expect::Nothing, Ok(result)) if result.columns().is_empty() => Ok(()),
-        (Expect::Nothing, Ok(_)) => Err(Problem::Unchecked(got())),
+        (Expect::Nothing | Expect::Changed(_) | Expect::Result { .. }, Err(_)) => {
+            Err(Problem::Failed(got()))
+        }
+        (Expect::Nothing | Expect::Changed(_), Ok(result)) if !result.columns().is_empty() => {
+            Err(Problem::Unchecked(got()))
+        }
+        // With no `@changed`, the count is not checked.
+        (Expect::Nothing, Ok(_)) => Ok(()),
+        (Expect::Changed(n), Ok(result)) if result.rows_changed() == *n => Ok(()),
+        (Expect::Changed(n), Ok(result)) => Err(Problem::Changed {
+            expected: *n,
+            got: result.rows_changed(),
+        }),
         (Expect::Result { .. }, Ok(result)) if result.columns().is_empty() => {
             Err(Problem::NoColumns)
         }

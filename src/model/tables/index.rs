@@ -291,6 +291,35 @@ impl Ix {
         self.prefixed
     }
 
+    /// Whether the index is unique.
+    pub(crate) fn is_unique(&self) -> bool {
+        self.unique
+    }
+
+    /// Two of `keys`, each a key of the index with a position in a batch, that are one
+    /// key in the index's order, as their positions: the first position whose key an
+    /// earlier one has, and the earliest of those. A key with a NULL in it is equal to
+    /// no other.
+    pub(crate) fn held_twice(&self, keys: &[(usize, &[Value])]) -> Option<(usize, usize)> {
+        if keys.len() < 2 {
+            return None;
+        }
+        let mut sorted: Vec<&(usize, &[Value])> = keys
+            .iter()
+            .filter(|(_, key)| !key.iter().any(Value::is_null))
+            .collect();
+        sorted.sort_by(|a, b| self.compare_values(a.1, b.1).then(a.0.cmp(&b.0)));
+        let mut pair: Option<(usize, usize)> = None;
+        for run in sorted.chunk_by(|a, b| self.compare_values(a.1, b.1) == Ordering::Equal) {
+            if let [a, b, ..] = run
+                && pair.is_none_or(|(_, second)| b.0 < second)
+            {
+                pair = Some((a.0, b.0));
+            }
+        }
+        pair
+    }
+
     /// The prefix of a value of the first column.
     pub(crate) fn prefix_of(&self, value: &Value) -> [u8; 8] {
         prefix(value, self.text_prefix.as_ref())

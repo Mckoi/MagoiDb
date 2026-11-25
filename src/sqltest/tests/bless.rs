@@ -1,5 +1,6 @@
 //! Blessing (section 8): a file with `@bless` steps and failing expectations rewritten
 //! to one that passes, byte for byte against an expected text, for both line endings;
+//! a write blessed with `@changed`, and one that changed no row with nothing;
 //! rows written sorted, but under `ordered`; an expectation that is no longer needed
 //! removed; a second blessing changes nothing; and a TEXT over lines.
 
@@ -43,7 +44,16 @@ test blessed {
     CREATE TABLE u (a INTEGER);
     @rows {}
 
-    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    @bless
+
+    INSERT INTO t VALUES (3);
+    @bless
+
+    DELETE FROM t WHERE a = 2;
+    @changed 2
+
+    DELETE FROM t WHERE a > 100;
     @bless
 
     SELECT a,
@@ -108,14 +118,24 @@ test blessed {
 
     CREATE TABLE u (a INTEGER);
 
-    INSERT INTO t VALUES (1);
-    @error Unsupported "INSERT"
-    @span none
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    @changed 2
+
+    INSERT INTO t VALUES (3);
+                          ^
+    @error Invalid "a row of VALUES does not have a value for each column"
+
+    DELETE FROM t WHERE a = 2;
+    @changed 1
+
+    DELETE FROM t WHERE a > 100;
 
     SELECT a,
            b FROM t;
     @columns a INTEGER, b TEXT
-    @rows {}
+    @rows {
+        1, 'x'
+    }
 
     SELECT * FROM system.index_columns;
     @rows {

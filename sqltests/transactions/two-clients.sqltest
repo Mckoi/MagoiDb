@@ -100,9 +100,7 @@ test an-index-beside-rows-of-another-table {
     @in a
     CREATE INDEX i ON t (a);
     @in b
-    @insert u {
-        1
-    }
+    INSERT INTO u VALUES (1);
     @commit a
     @commit b
     SELECT name, table_name FROM system.indexes;
@@ -130,9 +128,7 @@ test a-read-of-a-system-table-is-not-guarded {
     @columns schema TEXT, name TEXT, table_name TEXT, is_unique BOOLEAN, is_primary BOOLEAN, is_constraint BOOLEAN, has_prefix BOOLEAN
     @rows {}
     @in b
-    @insert u {
-        1
-    }
+    INSERT INTO u VALUES (1);
     @commit a
     @commit b
     SELECT name, table_name FROM system.indexes;

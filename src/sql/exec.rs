@@ -4,6 +4,14 @@
 //! one index), evaluates the filter for each, and makes the outputs of each row the
 //! filter keeps.
 //!
+//! **A write gathers, then applies** (`docs/sql-writes-plan.md`, section 3). The
+//! gather reads every row and evaluates every expression, and edits nothing; the apply
+//! is one batch call on `tables` (`insert_rows`, `update_rows`, `delete_rows`), which
+//! checks the whole statement before its first edit. So a statement refused anywhere
+//! changes nothing, an `UPDATE` never reads a row it wrote, and every assignment sees
+//! the row as read. The batch call is made whatever the gather found, an empty batch
+//! included, so that what it checks of the table does not depend on the rows.
+//!
 //! **Reading an index's rows** (`docs/index-picking-plan.md`, section 8). A table's rows
 //! are one record in row id order with nothing that maps an id to its place, so a row
 //! read by its id is a binary search of the record, some twenty entries read to return
@@ -13,7 +21,7 @@
 use super::expr::Bound;
 use super::expr::eval::{eval, is_true};
 use super::names;
-use super::plan::{Access, Ids, Node, Output, Plan, Range, Source};
+use super::plan::{Access, Ids, Node, Output, Plan, Range, Rows, Source};
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
 use crate::model::tables::{self, Table, TableDef, Tx, Value};
@@ -69,8 +77,133 @@ pub(super) fn run_with<C: Connector>(
             filter,
             output,
         } => query(tx, &source, &access, factor, filter.as_ref(), &output),
+        Node::Insert { table, rows } => insert(tx, &table.0, rows, factor),
+        Node::Update {
+            table,
+            access,
+            filter,
+            set,
+        } => update(tx, &table.0, &access, factor, filter.as_ref(), &set),
+        Node::Delete {
+            table,
+            access,
+            filter,
+        } => delete(tx, &table.0, &access, factor, filter.as_ref()),
         Node::Nothing => Ok(ResultSet::empty()),
     }
+}
+
+/// An `INSERT`: every row gathered, each value evaluated or the source query run
+/// whole, and then one `Tx::insert_rows`.
+fn insert<C: Connector>(
+    tx: &mut Tx<C>,
+    table: &Table,
+    rows: Rows,
+    factor: u64,
+) -> Result<ResultSet, Error> {
+    let collations = tx.db().collations();
+    let gathered: Vec<Vec<Value>> = match rows {
+        Rows::Values(rows) => rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|value| match eval(value, &[], collations) {
+                        Ok(value) => Ok(value.into_owned()),
+                        Err(err) => Err(*err),
+                    })
+                    .collect::<Result<_, _>>()
+            })
+            .collect::<Result<_, _>>()?,
+        Rows::Query {
+            query: node,
+            places,
+        } => {
+            let Node::Query {
+                source,
+                access,
+                filter,
+                output,
+            } = *node
+            else {
+                unreachable!("an INSERT's source is a query");
+            };
+            let result = query(tx, &source, &access, factor, filter.as_ref(), &output)?;
+            result
+                .into_rows()
+                .into_iter()
+                .map(|mut row| {
+                    places
+                        .iter()
+                        .map(|place| match place {
+                            Some(i) => std::mem::replace(&mut row[*i], Value::Null),
+                            None => Value::Null,
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+    };
+    tx.insert_rows(table, &gathered)?;
+    Ok(ResultSet::changed(gathered.len() as u64))
+}
+
+/// An `UPDATE`: for each row the read gives and the filter keeps, its id and each
+/// assignment's value, evaluated against the row as read; then one `Tx::update_rows`.
+fn update<C: Connector>(
+    tx: &mut Tx<C>,
+    table: &Table,
+    access: &Access,
+    factor: u64,
+    filter: Option<&Bound>,
+    set: &[(String, Bound)],
+) -> Result<ResultSet, Error> {
+    let collations = tx.db().collations();
+    let mut gathered = Vec::new();
+    let source = Source::Table(table.clone());
+    read(tx, &source, access, factor, |id, row| {
+        if let Some(filter) = filter
+            && !is_true(filter, &row, collations).map_err(|e| *e)?
+        {
+            return Ok(());
+        }
+        let values = set
+            .iter()
+            .map(|(_, value)| match eval(value, &row, collations) {
+                Ok(value) => Ok(value.into_owned()),
+                Err(err) => Err(*err),
+            })
+            .collect::<Result<_, Error>>()?;
+        gathered.push((id.expect("a table's rows have ids"), values));
+        Ok(())
+    })?;
+    let columns: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
+    tx.update_rows(table, &columns, &gathered)?;
+    Ok(ResultSet::changed(gathered.len() as u64))
+}
+
+/// A `DELETE`: the id of each row the read gives and the filter keeps; then one
+/// `Tx::delete_rows`.
+fn delete<C: Connector>(
+    tx: &mut Tx<C>,
+    table: &Table,
+    access: &Access,
+    factor: u64,
+    filter: Option<&Bound>,
+) -> Result<ResultSet, Error> {
+    let collations = tx.db().collations();
+    let mut gathered = Vec::new();
+    let source = Source::Table(table.clone());
+    read(tx, &source, access, factor, |id, row| {
+        if let Some(filter) = filter
+            && !is_true(filter, &row, collations).map_err(|e| *e)?
+        {
+            return Ok(());
+        }
+        gathered.push(id.expect("a table's rows have ids"));
+        Ok(())
+    })?;
+    tx.delete_rows(table, &gathered)?;
+    Ok(ResultSet::changed(gathered.len() as u64))
 }
 
 /// A query: the rows of `source` read by `access` that `filter` keeps, each made from

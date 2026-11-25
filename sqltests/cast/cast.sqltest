@@ -4,9 +4,7 @@
 
 setup one {
     CREATE TABLE one (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN);
-    @insert one {
-        5, 2.7, '12', x'6162', TRUE
-    }
+    INSERT INTO one VALUES (5, 2.7, '12', x'6162', TRUE);
 }
 
 @setup one

@@ -5,25 +5,20 @@
 
 setup nums {
     CREATE TABLE nums (i INTEGER, r REAL);
-    @insert nums {
-        7, 2.0
-    }
+    INSERT INTO nums VALUES (7, 2.0);
 }
 
 setup ends {
     CREATE TABLE ends (mx INTEGER, mn INTEGER);
-    @insert ends {
-        9223372036854775807, -9223372036854775808
-    }
+    INSERT INTO ends VALUES (9223372036854775807, -9223372036854775808);
 }
 
 setup zs {
     CREATE TABLE z (x INTEGER);
     CREATE TABLE empty (x INTEGER);
-    @insert z {
-        0
-        5
-    }
+    INSERT INTO z VALUES
+        (0),
+        (5);
 }
 
 @setup nums

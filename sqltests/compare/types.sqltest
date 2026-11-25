@@ -5,18 +5,19 @@
 
 setup integers {
     CREATE TABLE i (a INTEGER);
-    @insert i {
-        -9223372036854775808
-        -1
-        0
-        1
-        9223372036854775807
-        NULL
-    }
+    INSERT INTO i VALUES
+        (-9223372036854775808),
+        (-1),
+        (0),
+        (1),
+        (9223372036854775807),
+        (NULL);
 }
 
 setup reals {
     CREATE TABLE r (a REAL);
+    # `@insert`, not `INSERT`: a NaN of a given sign, which no statement writes the
+    # same on every processor.
     @insert r {
         -NaN
         -inf
@@ -32,26 +33,24 @@ setup reals {
 
 setup others {
     CREATE TABLE o (b BOOLEAN, x BLOB);
-    @insert o {
-        FALSE, x''
-        TRUE, x'00'
-        NULL, x'0001'
-        FALSE, x'01'
-        TRUE, x'ff'
-        NULL, NULL
-    }
+    INSERT INTO o VALUES
+        (FALSE, x''),
+        (TRUE, x'00'),
+        (NULL, x'0001'),
+        (FALSE, x'01'),
+        (TRUE, x'ff'),
+        (NULL, NULL);
 }
 
 setup texts {
     CREATE TABLE s (t TEXT, n TEXT COLLATE nocase);
-    @insert s {
-        '', ''
-        'B', 'B'
-        'a', 'a'
-        'ab', 'ab'
-        'b', 'b'
-        NULL, NULL
-    }
+    INSERT INTO s VALUES
+        ('', ''),
+        ('B', 'B'),
+        ('a', 'a'),
+        ('ab', 'ab'),
+        ('b', 'b'),
+        (NULL, NULL);
 }
 
 @setup integers

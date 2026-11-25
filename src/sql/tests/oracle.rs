@@ -30,7 +30,7 @@ use crate::test_support::{Rng, reference_cmp};
 
 /// The indexed twin's indexes: one to three columns, every type, both collations, both
 /// forms of slots, unique and not.
-fn indexes() -> Vec<Index> {
+pub(super) fn indexes() -> Vec<Index> {
     vec![
         Index::new("ix_id", &["id"]).unique(),
         Index::new("ix_i", &["i"]),
@@ -45,7 +45,7 @@ fn indexes() -> Vec<Index> {
 
 /// The twins, `ix` with the indexes and `sc` with none, each given `rows`. Their
 /// names are of one length, so that a query's spans are the same on both.
-fn twins(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) -> (Table, Table) {
+pub(super) fn twins(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) -> (Table, Table) {
     let columns: Vec<Column> = COLUMNS
         .iter()
         .map(|(name, ty, collation)| match collation {
@@ -136,7 +136,7 @@ fn conjunct(g: &mut Gen, c: usize) -> E {
 
 /// A random `WHERE`: one to four conjuncts, most on the columns of one index, and now
 /// and then a random BOOLEAN of `model`'s generator.
-fn random_where(g: &mut Gen, indexes: &[Index]) -> E {
+pub(super) fn random_where(g: &mut Gen, indexes: &[Index]) -> E {
     let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
     let focus: Vec<usize> = index
         .columns()

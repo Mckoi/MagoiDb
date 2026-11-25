@@ -16,6 +16,7 @@ use sqlparse::ast::{Expr, ExprKind, QualifiedName, Query, Select, SelectItem, Ta
 use super::{Access, Node, Output, Source, index};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Tx, Type};
+use crate::sql::expr::Bound;
 use crate::sql::expr::bind::{Binder, check_supported};
 use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, Params, names};
@@ -29,9 +30,26 @@ pub(super) fn query<C: Connector>(
     params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
-    let select = &query.select;
+    check(query)?;
+    checked(tx, text, query, params, uses)
+}
+
+/// Refuses what the layer does not run in `query`, reading nothing: its parts in the
+/// order written, then the forms of its expressions.
+pub(super) fn check(query: &Query) -> Result<(), Error> {
     check_parts(query)?;
-    check_forms(select)?;
+    check_forms(&query.select)
+}
+
+/// Plans `query`, which [`check`] has let through.
+pub(super) fn checked<C: Connector>(
+    tx: &Tx<C>,
+    text: &str,
+    query: &Query,
+    params: &Params,
+    uses: &mut Uses,
+) -> Result<Node, Error> {
+    let select = &query.select;
     let TableRef::Table { name, alias } = &select.from[0].table else {
         unreachable!("check_parts refuses a subquery in FROM");
     };
@@ -47,17 +65,7 @@ pub(super) fn query<C: Connector>(
         items(&mut binder, text, &columns, &goes_by, item, &mut output)?;
     }
     let filter = match &select.selection {
-        Some(selection) => {
-            let typed = binder.bind(selection).map_err(|e| *e)?;
-            if !matches!(typed.ty, None | Some(Type::Boolean)) {
-                return Err(Error::Type {
-                    what: "`WHERE` takes a BOOLEAN",
-                    found: vec![typed.ty],
-                    span: selection.span,
-                });
-            }
-            Some(*typed.bound)
-        }
+        Some(selection) => Some(selection_of(&mut binder, selection)?),
         None => None,
     };
     // A system table has no index, and is always scanned.
@@ -71,6 +79,20 @@ pub(super) fn query<C: Connector>(
         filter,
         output,
     })
+}
+
+/// A `WHERE`, of a query or a write, bound: BOOLEAN or an untyped NULL, else
+/// [`Error::Type`].
+pub(super) fn selection_of(binder: &mut Binder<'_>, selection: &Expr) -> Result<Bound, Error> {
+    let typed = binder.bind(selection).map_err(|e| *e)?;
+    if !matches!(typed.ty, None | Some(Type::Boolean)) {
+        return Err(Error::Type {
+            what: "`WHERE` takes a BOOLEAN",
+            found: vec![typed.ty],
+            span: selection.span,
+        });
+    }
+    Ok(*typed.bound)
 }
 
 /// Refuses the first part of the query the layer does not run, in the order written.

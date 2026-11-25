@@ -4,6 +4,7 @@
 
 mod alter;
 mod alter_merge;
+mod batch;
 mod catalog;
 mod catch_up;
 mod codec;

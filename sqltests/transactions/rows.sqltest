@@ -1,6 +1,6 @@
 # Rows written by two transactions from one head, A committed first and then B: the
 # rows of `docs/client/tables.md`, section 8, that insert, create or drop. Rows are
-# written with `@insert`, through the Rust API.
+# written with `INSERT`.
 
 setup t-u {
     CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE);
@@ -12,13 +12,9 @@ test inserts-into-one-table {
     @begin a
     @begin b
     @in a
-    @insert t {
-        1, 'x'
-    }
+    INSERT INTO t VALUES (1, 'x');
     @in b
-    @insert t {
-        2, 'y'
-    }
+    INSERT INTO t VALUES (2, 'y');
     @commit a
     @commit b
     SELECT * FROM t;
@@ -34,13 +30,9 @@ test inserts-into-two-tables {
     @begin a
     @begin b
     @in a
-    @insert t {
-        1, 'x'
-    }
+    INSERT INTO t VALUES (1, 'x');
     @in b
-    @insert u {
-        1
-    }
+    INSERT INTO u VALUES (1);
     @commit a
     @commit b
     SELECT * FROM t;
@@ -60,13 +52,9 @@ test one-unique-key-inserted-twice {
     @begin a
     @begin b
     @in a
-    @insert t {
-        1, 'k'
-    }
+    INSERT INTO t VALUES (1, 'k');
     @in b
-    @insert t {
-        2, 'k'
-    }
+    INSERT INTO t VALUES (2, 'k');
     @commit a
     @commit b rejected constraint t index 2 row 2
     SELECT * FROM t;
@@ -81,13 +69,9 @@ test one-primary-key-inserted-twice {
     @begin a
     @begin b
     @in a
-    @insert t {
-        1, 'x'
-    }
+    INSERT INTO t VALUES (1, 'x');
     @in b
-    @insert t {
-        1, 'y'
-    }
+    INSERT INTO t VALUES (1, 'y');
     @commit a
     @commit b rejected constraint t index 1 row 2
     SELECT * FROM t;
@@ -125,9 +109,7 @@ test a-table-created-beside-rows {
     @in a
     CREATE TABLE x (a INTEGER);
     @in b
-    @insert u {
-        1
-    }
+    INSERT INTO u VALUES (1);
     @commit a
     @commit b
     SELECT name FROM system.tables WHERE schema = '';
@@ -153,9 +135,7 @@ test rows-of-a-table-dropped {
     @in a
     DROP TABLE u;
     @in b
-    @insert u {
-        1
-    }
+    INSERT INTO u VALUES (1);
     @commit a
     @commit b rejected serialization u row 0
     SELECT name FROM system.tables WHERE schema = '';

@@ -161,3 +161,60 @@ fn a_read_of_a_system_table_is_not_guarded() {
     assert_eq!(view.index_names().unwrap(), ["i"]);
     assert_eq!(view.rows(&u, 0).unwrap().count(), 1);
 }
+
+/// The rows of `docs/client/tables.md`, section 8, that insert, written as statements
+/// (`docs/sql-writes-plan.md`, section 15; the rows that update and delete are in
+/// `sqltests/transactions/writes.sqltest`).
+#[test]
+fn the_two_client_rows_that_insert_written_as_statements() {
+    let (_c, _magoi, db, _) = setup("sql_concurrent_inserts", false);
+    run_committed(&db, "CREATE TABLE k (a INTEGER UNIQUE)").unwrap();
+    let count = |db: &Db<Sim>, name: &str| {
+        let view = db.view().unwrap();
+        let table = view.table(name).unwrap().unwrap();
+        view.rows(&table, 0).unwrap().count()
+    };
+    race(
+        &db,
+        &sql("INSERT INTO t VALUES (1)"),
+        &sql("INSERT INTO t VALUES (2), (3)"),
+    )
+    .unwrap();
+    assert_eq!(count(&db, "t"), 3);
+    race(
+        &db,
+        &sql("INSERT INTO t VALUES (4)"),
+        &sql("INSERT INTO u VALUES (4)"),
+    )
+    .unwrap();
+    assert_eq!((count(&db, "t"), count(&db, "u")), (4, 1));
+    let err = race(
+        &db,
+        &sql("INSERT INTO k VALUES (5)"),
+        &sql("INSERT INTO k VALUES (6), (5)"),
+    )
+    .unwrap_err();
+    let k = db.view().unwrap().table("k").unwrap().unwrap();
+    assert!(
+        matches!(Rejection::of(&err), Some(Rejection::Constraint { table, index: 1, .. }) if table == k.id()),
+        "{err:?}"
+    );
+    match &err {
+        magoi::Error::Rejected { reason, .. } => assert!(!worth_another_attempt(reason)),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(count(&db, "k"), 1);
+    race(
+        &db,
+        &sql("CREATE TABLE x (a INTEGER)"),
+        &sql("INSERT INTO t VALUES (7)"),
+    )
+    .unwrap();
+    assert_eq!(count(&db, "t"), 5);
+    let t = db.view().unwrap().table("t").unwrap().unwrap();
+    let err = race(&db, &sql("DROP TABLE t"), &sql("INSERT INTO t VALUES (8)")).unwrap_err();
+    assert!(
+        matches!(Rejection::of(&err), Some(Rejection::Serialization { table, .. }) if table == t.id() || table == 0),
+        "{err:?}"
+    );
+}

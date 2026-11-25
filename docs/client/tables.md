@@ -3,8 +3,10 @@
 `db::model::tables` is the second data model of the library, the type `"tables"`: named
 tables of typed rows in one partition, with a schema, indexes and unique keys, whose
 commits made at the same time merge row by row. It is the foundation for a relational
-database: `db::sql` ([`sql.md`](sql.md)) runs its schema statements in SQL, but there
-is no query language for rows, planner, join or expression, only the calls below. Everything in [`introduction.md`](introduction.md) about systems,
+database: `db::sql` ([`sql.md`](sql.md)) runs SQL on it, the schema statements, queries
+on one table and `INSERT`, `UPDATE` and `DELETE`, each through the calls below; the
+model itself has no query language, planner, join or expression. Everything in
+[`introduction.md`](introduction.md) about systems,
 partitions, views and commits in doubt holds for it; this file says what is its own.
 
 The rustdoc in `src/model/tables.rs` and `src/model/tables/` is the reference for each
@@ -107,13 +109,14 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | --- | --- |
 | `WrongType` | `Db::new` on a partition of another type. |
 | `TableExists`, `NoTable`, `TableChanged` | A name taken; no such table; a `Table` handle whose table's schema has changed since, or that names another table now. |
-| `BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`, `NoIndex` | A definition refused; a column, collation or index that is not there. |
+| `BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`, `NoIndex` | A definition refused, or `update_rows` given a column twice; a column, collation or index that is not there. |
 | `IndexExists` | An index's name that an index of the partition has, on any table (section 5). |
 | `ColumnInUse { column, index }` | `drop_column` of a column the index names. |
 | `BuildWithRows` | A transaction both built an index on a table of its base and wrote rows of it (section 6). |
 | `ColumnCount`, `WrongValue`, `NotNull`, `RowTooLong` | Values that do not fit the schema or the row. |
 | `Duplicate { index, row }` | A unique index of the transaction's tree holds the key, for `row`. |
-| `NoRow`, `LastVersion` | No such row; a row written 4 billion times. |
+| `DuplicateRows { index, first, second }` | Two rows of a batch would hold one key of the unique index, at these positions in the batch, counted from 0: `second` is the first row whose key an earlier row would hold, and `first` the earliest of those. |
+| `NoRow`, `RowTwice`, `LastVersion` | No such row; a batch that names a row twice; a row written 4 billion times. |
 | `LeaseInDoubt` | A lease of row ids still in doubt at its last attempt. |
 | `Interrupted` | `commit` after a call failed part way. |
 | `Uncovered` | `commit` found an edit its log does not cover: a bug in the handle. |
@@ -133,8 +136,11 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `table(name)`, `tables()` | A table's handle, if it exists; every table's name. |
 | `index_table(name)`, `index_names()` | The handle of the table that has the index of this name, if any; every index's name in the partition, in byte order. |
 | `insert(&table, &values)` | Inserts a row of one value for each column, and returns its id. |
-| `update(&table, row, &[(column, value)])` | Changes the named columns of a row. `NoRow`, `NoColumn`. |
+| `update(&table, row, &[(column, value)])` | Changes the named columns of a row; a column named twice takes the last value. `NoRow`, `NoColumn`. |
 | `delete(&table, row)` | Deletes a row, and says whether it was there. |
+| `insert_rows(&table, &rows)` | Inserts each of `rows`, a `Vec<Value>` each, and returns their ids in order: one call, checked whole. |
+| `update_rows(&table, &columns, &rows)` | Changes the columns named `columns` of each of `rows`, each `(row, values)` with a value for each of `columns`: one call, checked whole. `NoColumn`, `DuplicateColumn`; `NoRow`, `RowTwice`, and `ColumnCount` for a row of the wrong number of values. |
+| `delete_rows(&table, &rows)` | Deletes the rows of these ids: one call, checked whole. `NoRow` for a row the table lacks (where `delete` says `false`), `RowTwice`. |
 | `get(&table, row)`, `rows(&table, from)` | A row's values; the rows from id `from` on, in id order. |
 | `large(&table, row, column)` | A `Record` on a large value, to read part of it. Empty if the value is not large. |
 | `index_from(&table, index, &key)` | Row ids in the index's order from the first row whose values are not below `key`. |
@@ -147,6 +153,17 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 `NotNull`), the unique indexes against this transaction's tree (`Duplicate`, naming the
 row that holds the key) and the row's length (`RowTooLong`), all before they change
 anything: a refused call leaves the transaction as it was, and it can still commit.
+
+**Batches.** `insert_rows`, `update_rows` and `delete_rows` do what the single calls do
+for each row in turn, but check every row of the batch before the first edit, so a
+refused batch changes nothing, whichever row was wrong. A unique key is checked as the
+batch leaves the table, not row by row: rows of one `update_rows` may shift their keys
+(each key one up) or swap them, in any order, and a key a row of the batch leaves may be
+taken by another. A new key that a row keeping its key holds is `Duplicate`, naming that
+row; one that two rows of the batch would take is `DuplicateRows`, naming their
+positions in the batch. A batch writes what the same rows written one call at a time
+write, record for record, and an empty batch checks the handle and edits nothing. The
+batch is held in memory until the call ends.
 
 A call that fails part way, after it began to edit (a block could not be read, say),
 leaves the transaction refusing to commit (`Interrupted`). Drop it and start again.
@@ -369,6 +386,11 @@ wrote its tables (section 8).
   accepted on the head.
 - **A table created in a transaction** takes ids from its own counter until it is
   committed, with no lease.
+- **`insert_rows`** takes all its ids after its checks; when the cache runs out part
+  way, one lease of the larger of 256 and the ids still lacking fills it, so a batch
+  makes one lease commit at most, unless another user of the handle's cache takes ids
+  meanwhile. A refused batch takes no id: if the lease fails (`LeaseInDoubt` among
+  others), the ids it took go back to the cache.
 - **`load_table`** fills a new table in one call, writing the records whole, sorted in
   memory: 4 to 8 seconds a table of a million rows on the second machine, where
   inserts one by one into an index without a prefix would take hours. It holds every
@@ -478,6 +500,10 @@ block client cache, a 64 MiB tree memory budget) and syncing on, medians:
 | An insert into a TEXT index without a prefix | 237 µs | 410 µs | 50 ms |
 | A commit of one insert | 8 ms | 9 ms | 11 to 14 ms |
 
+A batch call makes the searches and edits of its rows written one call at a time, and a
+check of each unique key's new values against each other, sorted in memory; it has not
+been measured apart.
+
 At a million rows a table's records outgrow the block client's cache, and every row an
 index search reads is a read from a block server: an index without a prefix costs tens
 of milliseconds a call. The cache of probed rows (`with_probe_cache(true)`) saves the
@@ -506,8 +532,8 @@ it to a few seconds.
 ## 10. What it does not do
 
 - Joins, aggregates or sorting beyond an index's order. `db::sql` runs the schema
-  statements and queries on one table, with expressions, read through one index its
-  planner picks by rule or by a scan ([`sql.md`](sql.md)).
+  statements, queries and writes on one table, with expressions, read through one
+  index its planner picks by rule or by a scan ([`sql.md`](sql.md)).
 - Renaming a table, a column or an index; changing a column's type or collation;
   dropping a column with its indexes in one call.
 - Reclaiming a dropped column's space: its values stay until each row is written again.

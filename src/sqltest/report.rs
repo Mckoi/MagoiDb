@@ -58,6 +58,11 @@ pub(super) enum Problem {
         expected: usize,
         got: usize,
     },
+    /// `@changed`: another count of rows changed.
+    Changed {
+        expected: u64,
+        got: u64,
+    },
     Columns {
         expected: Vec<String>,
         got: Vec<String>,
@@ -158,6 +163,9 @@ fn write_problem(f: &mut fmt::Formatter<'_>, problem: &Problem) -> fmt::Result {
         }
         Problem::Count { expected, got } => {
             writeln!(f, "  {got} rows, where {expected} were expected")
+        }
+        Problem::Changed { expected, got } => {
+            writeln!(f, "  changed {got} rows, where {expected} were expected")
         }
         Problem::Columns { expected, got } => {
             writeln!(f, "  columns {got:?}, where {expected:?} were expected")
@@ -324,6 +332,10 @@ fn span_of_marks(text: &str, marks: &[(usize, &str)]) -> Result<Span, String> {
 pub(super) fn expect_of(outcome: &Result<ResultSet, sql::Error>, like: &Expect) -> Expect {
     let result = match outcome {
         Err(err) => return Expect::Error(error_expect(err)),
+        // A write that changed a row is blessed with its count.
+        Ok(result) if result.columns().is_empty() && result.rows_changed() > 0 => {
+            return Expect::Changed(result.rows_changed());
+        }
         Ok(result) if result.columns().is_empty() => return Expect::Nothing,
         Ok(result) => result,
     };
@@ -554,6 +566,7 @@ pub(super) fn write_expect(text: &str, expect: &Expect) -> (Vec<(usize, String)>
     let mut lines = Vec::new();
     match expect {
         Expect::Nothing => {}
+        Expect::Changed(n) => lines.push(format!("@changed {n}")),
         Expect::Bless => lines.push("@bless".to_string()),
         Expect::Result { columns, rows } => {
             if let Some(columns) = columns {

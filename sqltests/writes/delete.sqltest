@@ -1,0 +1,117 @@
+# DELETE (docs/sql-writes-plan.md, section 9): every row, the rows a WHERE keeps, read
+# through an index or by a scan, and what is refused, each table read back with a
+# SELECT.
+
+setup people {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, UNIQUE (name));
+    CREATE INDEX p_city ON p (city);
+    INSERT INTO p VALUES (1, 'Ann', 'Oslo'), (2, 'bob', 'Rome'), (3, 'Cy', 'Oslo'), (4, NULL, 'Lima'), (5, 'Eve', NULL);
+}
+
+@setup people
+test the-rows-a-where-keeps {
+    DELETE FROM p WHERE id = 3;
+    @changed 1
+    DELETE FROM p WHERE city = 'Oslo' OR name = 'BOB';
+    @changed 2
+    DELETE FROM p WHERE id = 3;
+    DELETE FROM p WHERE id > 100;
+    @changed 0
+    SELECT id FROM p;
+    @rows {
+        4
+        5
+    }
+}
+
+# Through each index, and by a scan: the same rows go.
+@setup people
+test through-an-index-and-not {
+    DELETE FROM p WHERE name = 'cy';
+    @changed 1
+    DELETE FROM p WHERE city IS NULL;
+    @changed 1
+    DELETE FROM p WHERE id BETWEEN 1 AND 2 AND city = 'Oslo';
+    @changed 1
+    DELETE FROM p WHERE length_of_nothing IS NULL;
+                        ^^^^^^^^^^^^^^^^^
+    @error Name NoColumn "length_of_nothing"
+    SELECT id, name, city FROM p;
+    @rows {
+        2, 'bob', 'Rome'
+        4, NULL, 'Lima'
+    }
+}
+
+@setup people
+test every-row {
+    DELETE FROM p;
+    @changed 5
+    DELETE FROM p;
+    @changed 0
+    SELECT * FROM p;
+    @rows {}
+    # The table and its indexes stay.
+    SELECT name FROM system.indexes WHERE table_name = 'p';
+    @rows {
+        'p_city'
+        'p_name_key'
+        'p_pkey'
+    }
+    INSERT INTO p VALUES (1, 'ann', NULL);
+    SELECT * FROM p WHERE name = 'ANN';
+    @rows {
+        1, 'ann', NULL
+    }
+}
+
+@setup people
+test a-where-that-keeps-nothing-or-null {
+    DELETE FROM p WHERE FALSE;
+    @changed 0
+    DELETE FROM p WHERE NULL;
+    @changed 0
+    DELETE FROM p WHERE name = NULL;
+    @changed 0
+    @params 'Oslo'
+    DELETE FROM p WHERE city = ?;
+    @changed 2
+    SELECT id FROM p;
+    @rows {
+        2
+        4
+        5
+    }
+}
+
+# The `WHERE` is a query's: BOOLEAN, and evaluated for each row the read gives, so a
+# row that fails stops the statement with nothing deleted.
+@setup people
+test the-where-is-checked-and-evaluated {
+    DELETE FROM p WHERE id;
+                        ^^
+    @error Type "`WHERE` takes a BOOLEAN" INTEGER
+    DELETE FROM p WHERE 10 / (id - 3) > 0;
+                        ^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT id FROM p;
+    @count 5
+}
+
+@setup people
+test names-the-statement-refuses {
+    DELETE FROM nope;
+                ^^^^
+    @error Name NoTable "nope"
+    DELETE FROM main.p;
+                ^^^^
+    @error Name NoSchema "main"
+    DELETE FROM system.tables;
+                ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    DELETE FROM p WHERE q.id = 1;
+                        ^
+    @error Name NoTable "q"
+    DELETE FROM p WHERE p.id = 1;
+    @changed 1
+}

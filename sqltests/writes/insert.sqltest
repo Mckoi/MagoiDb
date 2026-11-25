@@ -1,0 +1,316 @@
+# INSERT (docs/sql-writes-plan.md, sections 6 and 7): each form, the column list and
+# the columns it leaves out, the type of a stored value, several rows, and what is
+# refused, each table read back with a SELECT.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, score REAL, ok BOOLEAN, data BLOB, UNIQUE (name));
+}
+
+@setup t
+test values-for-every-column {
+    INSERT INTO t VALUES (1, 'Ann', 1.5, TRUE, x'01');
+    @changed 1
+    INSERT INTO t VALUES (2, 'Bob', -0.25, FALSE, x''), (3, 'Cy', NULL, NULL, NULL);
+    @changed 2
+    SELECT * FROM t;
+    @columns id INTEGER, name TEXT, score REAL, ok BOOLEAN, data BLOB
+    @rows {
+        1, 'Ann', 1.5, TRUE, x'01'
+        2, 'Bob', -0.25, FALSE, x''
+        3, 'Cy', NULL, NULL, NULL
+    }
+}
+
+@setup t
+test a-column-list-in-any-order {
+    INSERT INTO t (name, id) VALUES ('Ann', 1), ('Bob', 2);
+    @changed 2
+    INSERT INTO t (ok, ID, Score) VALUES (TRUE, 3, 2.0);
+    @changed 1
+    SELECT * FROM t;
+    @rows {
+        1, 'Ann', NULL, NULL, NULL
+        2, 'Bob', NULL, NULL, NULL
+        3, NULL, 2.0, TRUE, NULL
+    }
+}
+
+@setup t
+test expressions-are-evaluated {
+    @params 7, 'Dee'
+    INSERT INTO t (id, name, score, ok) VALUES (? * 2, ?, 1.0 / 4.0, 3 > 2);
+    @changed 1
+    INSERT INTO t (id, score) VALUES (-(5), CAST(3 AS REAL)), (CAST('6' AS INTEGER), CAST(NULL AS REAL));
+    @changed 2
+    SELECT id, name, score, ok FROM t;
+    @rows {
+        14, 'Dee', 0.25, TRUE
+        -5, NULL, 3.0, NULL
+        6, NULL, NULL, NULL
+    }
+}
+
+# A stored value has no collation: `COLLATE` changes nothing, and the column's own
+# orders it.
+@setup t
+test a-collate-changes-nothing-stored {
+    INSERT INTO t (id, name) VALUES (1, 'b' COLLATE binary);
+    @changed 1
+    INSERT INTO t (id, name) VALUES (2, 'B');
+    @error Db Duplicate { index: "t_name_key", row: 1 }
+    SELECT id FROM t WHERE name = 'B';
+    @rows {
+        1
+    }
+}
+
+@setup t
+test a-long-string-is-stored-and-read-back {
+    INSERT INTO t (id, name) VALUES (1, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    @changed 1
+    SELECT id FROM t WHERE name = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    @rows {
+        1
+    }
+}
+
+# Nothing converts by itself: an INTEGER into a REAL column is refused, and `CAST`
+# is the conversion.
+@setup t
+test a-value-is-of-its-columns-type {
+    INSERT INTO t (id, score) VALUES (1, 5);
+                                         ^
+    @error Type "a value for a REAL column" INTEGER
+    INSERT INTO t (id) VALUES (1.0);
+                               ^^^
+    @error Type "a value for an INTEGER column" REAL
+    INSERT INTO t (id, name) VALUES (1, 2);
+                                        ^
+    @error Type "a value for a TEXT column" INTEGER
+    INSERT INTO t (id, ok) VALUES (1, 'yes');
+                                      ^^^^^
+    @error Type "a value for a BOOLEAN column" TEXT
+    INSERT INTO t (id, data) VALUES (1, 'x');
+                                        ^^^
+    @error Type "a value for a BLOB column" TEXT
+    @params 1.5
+    INSERT INTO t (id) VALUES (?);
+                               ^
+    @error Type "a value for an INTEGER column" REAL
+    INSERT INTO t (id, score) VALUES (1, CAST(5 AS REAL));
+    @changed 1
+    SELECT id, score FROM t;
+    @rows {
+        1, 5.0
+    }
+}
+
+# A column the list leaves out is NULL, and one that is NOT NULL is refused when the
+# plan is made, at the list.
+@setup t
+test a-column-left-out {
+    INSERT INTO t (name) VALUES ('Ann');
+                   ^^^^
+    @error Invalid "the column list leaves out a column that is NOT NULL"
+    INSERT INTO t (score, ok) VALUES (1.0, TRUE);
+                   ^^^^^^^^^
+    @error Invalid "the column list leaves out a column that is NOT NULL"
+    CREATE TABLE u (a INTEGER, b TEXT NOT NULL);
+    INSERT INTO u (a) VALUES (1);
+                   ^
+    @error Invalid "the column list leaves out a column that is NOT NULL"
+    INSERT INTO u (b) VALUES ('x');
+    @changed 1
+    SELECT * FROM u;
+    @rows {
+        NULL, 'x'
+    }
+}
+
+# A NULL for a NOT NULL column is the table model's refusal, when the statement runs.
+@setup t
+test a-null-for-a-not-null-column {
+    INSERT INTO t VALUES (NULL, 'Ann', NULL, NULL, NULL);
+    @error Db NotNull("id")
+    @params NULL
+    INSERT INTO t (id) VALUES (?);
+    @error Db NotNull("id")
+    SELECT * FROM t;
+    @rows {}
+}
+
+@setup t
+test a-row-of-the-wrong-width {
+    INSERT INTO t VALUES (1, 'Ann');
+                          ^^^^^^^^
+    @error Invalid "a row of VALUES does not have a value for each column"
+    INSERT INTO t (id, name) VALUES (1, 'Ann'), (2, 'Bob', 3.0);
+                                                 ^^^^^^^^^^^^^
+    @error Invalid "a row of VALUES does not have a value for each column"
+    INSERT INTO t (id) VALUES (1), (2, 3);
+                                    ^^^^
+    @error Invalid "a row of VALUES does not have a value for each column"
+}
+
+@setup t
+test names-the-statement-refuses {
+    INSERT INTO nope VALUES (1);
+                ^^^^
+    @error Name NoTable "nope"
+    INSERT INTO main.t VALUES (1);
+                ^^^^
+    @error Name NoSchema "main"
+    INSERT INTO system.tables VALUES ('', 'x');
+                ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    INSERT INTO t (id, nope) VALUES (1, 2);
+                       ^^^^
+    @error Name NoColumn "nope"
+    INSERT INTO t (id, name, ID) VALUES (1, 'a', 2);
+                             ^^
+    @error Name DuplicateColumn "ID"
+    INSERT INTO t (id) VALUES (id);
+                               ^^
+    @error Name NoColumn "id"
+    INSERT INTO t (id) VALUES (t.id);
+                                 ^^
+    @error Name NoColumn "id"
+}
+
+# Every expression is evaluated before the first row is written, so a value that
+# cannot be computed changes nothing.
+@setup t
+test a-value-that-cannot-be-computed {
+    INSERT INTO t (id) VALUES (1), (2), (1 / 0);
+                                         ^^^^^
+    @error Evaluation "division by zero"
+    INSERT INTO t (id) VALUES (CAST('x' AS INTEGER));
+                               ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT * FROM t;
+    @rows {}
+}
+
+# A key refused is refused for the whole statement: no row of it is written.
+@setup t
+test a-key-refused-refuses-every-row {
+    INSERT INTO t (id, name) VALUES (1, 'Ann');
+    @changed 1
+    INSERT INTO t (id, name) VALUES (2, 'Bob'), (3, 'Cy'), (1, 'Dee');
+    @error Db Duplicate { index: "t_pkey", row: 1 }
+    INSERT INTO t (id, name) VALUES (2, 'Bob'), (3, 'Cy'), (4, 'bob');
+    @error Db DuplicateRows { index: "t_name_key", first: 0, second: 2 }
+    INSERT INTO t (id, name) VALUES (2, 'Bob'), (3, 'Cy'), (4, 'ANN');
+    @error Db Duplicate { index: "t_name_key", row: 1 }
+    INSERT INTO t (id, name) VALUES (2, 'Bob'), (3, NULL), (4, NULL);
+    @changed 3
+    SELECT id, name FROM t;
+    @rows {
+        1, 'Ann'
+        2, 'Bob'
+        3, NULL
+        4, NULL
+    }
+}
+
+# What is refused first: the forms the layer does not run, then the target, then the
+# list, then each row from left to right.
+@setup t
+test the-order-of-refusals {
+    INSERT INTO nope (x) VALUES (1, lower('a'));
+                                    ^^^^^^^^^^
+    @error Unsupported "a function"
+    INSERT INTO nope (x) VALUES (1, 2);
+                ^^^^
+    @error Name NoTable "nope"
+    INSERT INTO t (x) VALUES ('a', 'b');
+                   ^
+    @error Name NoColumn "x"
+    INSERT INTO t (id, id) VALUES (1);
+                       ^^
+    @error Name DuplicateColumn "id"
+    INSERT INTO t (id) VALUES ('a'), (1, 2);
+                               ^^^
+    @error Type "a value for an INTEGER column" TEXT
+    @params 1, 2
+    INSERT INTO t (id) VALUES (?), (?, ?);
+                                    ^^^^
+    @error Invalid "a row of VALUES does not have a value for each column"
+    @params 1, 2
+    INSERT INTO t (id) VALUES (?);
+    @error Parameter Unused ?2
+    @span none
+}
+
+# A query as the source: its result columns go to the columns by position, never by
+# name; it can read the target itself, or a system table.
+@setup t
+test a-query-as-the-source {
+    INSERT INTO t (id, name) VALUES (1, 'Ann'), (2, 'Bob');
+    INSERT INTO t (name, id) SELECT name, id + 10 FROM t WHERE id = 1;
+    @error Db Duplicate { index: "t_name_key", row: 1 }
+    INSERT INTO t (id, name) SELECT id + 10, NULL FROM t;
+    @changed 2
+    CREATE TABLE names (n TEXT, k INTEGER NOT NULL);
+    INSERT INTO names SELECT name, id FROM system.tables AS s, t WHERE FALSE;
+                                                               ^
+    @error Unsupported "a second table in FROM"
+    INSERT INTO names (k, n) SELECT 0, name FROM system.tables WHERE schema = '';
+    @changed 2
+    INSERT INTO names SELECT * FROM names;
+    @changed 2
+    INSERT INTO names (k) SELECT id FROM t WHERE id > 100;
+    @changed 0
+    SELECT * FROM names;
+    @rows {
+        'names', 0
+        'names', 0
+        't', 0
+        't', 0
+    }
+    SELECT id, name FROM t;
+    @rows {
+        1, 'Ann'
+        2, 'Bob'
+        11, NULL
+        12, NULL
+    }
+}
+
+# The query gives a value for each column, of its column's type: a select item's at its
+# expression, a column of `*` at the target's name.
+@setup t
+test what-a-source-query-must-give {
+    INSERT INTO t SELECT id FROM t;
+                ^
+    @error Invalid "the query does not give a value for each column"
+    INSERT INTO t (id, name) SELECT * FROM t;
+                ^
+    @error Invalid "the query does not give a value for each column"
+    INSERT INTO t (id, score) SELECT id, id FROM t;
+                                         ^^
+    @error Type "a value for a REAL column" INTEGER
+    CREATE TABLE u (a REAL, b TEXT);
+    INSERT INTO u SELECT * FROM t;
+                ^
+    @error Invalid "the query does not give a value for each column"
+    CREATE TABLE v (a INTEGER, b INTEGER, c REAL, d BOOLEAN, e BLOB);
+    INSERT INTO v SELECT * FROM t;
+                ^
+    @error Type "a value for an INTEGER column" TEXT
+    INSERT INTO t (id, name) SELECT 1, NULL FROM system.tables WHERE name = 'tables';
+    @changed 1
+    INSERT INTO t (name) SELECT name FROM t;
+                   ^^^^
+    @error Invalid "the column list leaves out a column that is NOT NULL"
+    INSERT INTO t (id) SELECT nope FROM t;
+                              ^^^^
+    @error Name NoColumn "nope"
+    INSERT INTO t (id) SELECT 1 / 0 FROM t;
+                              ^^^^^
+    @error Evaluation "division by zero"
+    SELECT id, name FROM t;
+    @rows {
+        1, NULL
+    }
+}

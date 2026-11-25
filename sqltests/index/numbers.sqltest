@@ -6,6 +6,8 @@
 setup scores {
     CREATE TABLE s (id INTEGER PRIMARY KEY, score REAL);
     CREATE INDEX s_score ON s (score);
+    # `@insert`, not `INSERT`: a NaN of a given sign, which no statement writes the
+    # same on every processor.
     @insert s {
         1, 1.5
         2, NULL

@@ -7,16 +7,15 @@
 setup people {
     CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, age INTEGER, UNIQUE (name));
     CREATE INDEX p_city_age ON p (city, age);
-    @insert p {
-        1, 'Ann', 'Oslo', 30
-        2, 'bob', 'Oslo', 25
-        3, 'Cy', 'Rome', 30
-        4, 'dee', NULL, 41
-        5, NULL, 'Rome', NULL
-        6, 'Eve', 'Oslo', NULL
-        7, 'fay', 'Lima', 19
-        8, NULL, 'Oslo', 30
-    }
+    INSERT INTO p VALUES
+        (1, 'Ann', 'Oslo', 30),
+        (2, 'bob', 'Oslo', 25),
+        (3, 'Cy', 'Rome', 30),
+        (4, 'dee', NULL, 41),
+        (5, NULL, 'Rome', NULL),
+        (6, 'Eve', 'Oslo', NULL),
+        (7, 'fay', 'Lima', 19),
+        (8, NULL, 'Oslo', 30);
 }
 
 @setup people
@@ -338,11 +337,10 @@ test the-index-reads-fewer-rows-than-the-scan {
 
 test a-table-made-and-indexed-in-one-transaction {
     CREATE TABLE w (a INTEGER, b TEXT);
-    @insert w {
-        1, 'x'
-        2, 'y'
-        1, 'z'
-    }
+    INSERT INTO w VALUES
+        (1, 'x'),
+        (2, 'y'),
+        (1, 'z');
     CREATE INDEX w_a ON w (a);
     SELECT b FROM w WHERE a = 1;
     @rows {

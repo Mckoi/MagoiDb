@@ -2,13 +2,17 @@
 //! `docs/sql-expressions-plan.md`, section 15), on the simulated cluster. What a script
 //! file of `sqltests/` can hold is written there, not here.
 
+mod atomic;
 mod cast;
 mod compare;
 mod concurrent;
 mod create_table;
 mod cut;
+mod delete;
 mod depth;
+mod halloween;
 mod indexes;
+mod insert;
 mod model;
 mod names;
 mod oracle;
@@ -21,3 +25,6 @@ mod select;
 mod support;
 mod system;
 mod types;
+mod update;
+mod write_model;
+mod write_oracle;

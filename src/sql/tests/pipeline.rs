@@ -147,8 +147,12 @@ fn values_given_to_a_statement_with_no_parameters_are_refused() {
     // Nothing was dropped, and a statement the layer does not run is refused as that
     // first, values or not.
     assert_eq!(tx.tables().unwrap(), ["t"]);
-    let insert = sql::prepare("INSERT INTO t VALUES (?)").unwrap();
-    assert_unsupported(sql::execute(&mut tx, &insert, &positional), "INSERT", None);
+    let alter = sql::prepare("ALTER TABLE t ADD COLUMN b INTEGER").unwrap();
+    assert_unsupported(
+        sql::execute(&mut tx, &alter, &positional),
+        "ALTER TABLE",
+        None,
+    );
     sql::execute(&mut tx, &prepared, &Params::new()).unwrap();
     tx.commit().unwrap();
     assert!(table_names(&db).is_empty());
@@ -159,9 +163,6 @@ fn statements_the_layer_does_not_run_are_refused() {
     let (_c, _magoi, db) = setup_tables("sql_pipeline_unsupported");
     make_tables(&db, &["t"]);
     let cases = [
-        ("INSERT INTO t VALUES (1)", "INSERT"),
-        ("UPDATE t SET a = 1", "UPDATE"),
-        ("DELETE FROM t", "DELETE"),
         ("ALTER TABLE t ADD COLUMN b TEXT", "ALTER TABLE"),
         ("ALTER TABLE t DROP COLUMN a", "ALTER TABLE"),
         ("CREATE VIEW v AS SELECT * FROM t", "CREATE VIEW"),
@@ -198,7 +199,7 @@ fn a_statement_refused_leaves_the_transaction_usable() {
         "nope",
         Span::new(11, 15),
     );
-    assert!(run(&mut tx, "UPDATE t SET a = 1").is_err());
+    assert!(run(&mut tx, "UPDATE t SET a = 'x'").is_err());
     run(&mut tx, "DROP TABLE t").unwrap();
     tx.commit().unwrap();
     assert!(table_names(&db).is_empty());
@@ -234,7 +235,9 @@ fn create_plan_gives_the_plan_execute_runs_and_edits_nothing() {
         "DROP TABLE \"users\"",
         "DROP TABLE main.users",
         "DROP TABLE system.tables",
-        "INSERT INTO users VALUES (1)",
+        "INSERT INTO users VALUES ('x')",
+        "UPDATE users SET a = 1 LIMIT 1",
+        "DELETE FROM nope",
         "CREATE TABLE USERS (a INTEGER)",
         "CREATE TABLE x (a INTEGER CHECK (a > 0))",
         "CREATE TABLE x (a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY)",

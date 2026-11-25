@@ -1,0 +1,212 @@
+# Writes through SQL by two transactions from one head, A committed first and then B:
+# the rows of `docs/client/tables.md`, section 8, that update and delete, a `WHERE`
+# another commit changed the answer of, and a refused write that leaves its
+# transaction usable. A row is the unit of conflict, and a `WHERE` is a read, which
+# no commit guards.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INTEGER);
+    INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30);
+}
+
+@setup t
+test updates-of-two-rows {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 11 WHERE id = 1;
+    @changed 1
+    @in b
+    UPDATE t SET v = 21 WHERE id = 2;
+    @changed 1
+    @commit a
+    @commit b
+    SELECT id, v FROM t;
+    @rows {
+        1, 11
+        2, 21
+        3, 30
+    }
+}
+
+@setup t
+test updates-of-one-row {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 11 WHERE id = 1;
+    @in b
+    UPDATE t SET k = 'z' WHERE id = 1;
+    @commit a
+    @commit b rejected serialization t row 1
+    SELECT * FROM t WHERE id = 1;
+    @rows {
+        1, 'a', 11
+    }
+}
+
+# A row changed and changed back by later commits is still a row another commit wrote.
+@setup t
+test a-row-changed-and-changed-back {
+    @begin b
+    @begin a
+    @in a
+    UPDATE t SET v = 11 WHERE id = 1;
+    @commit a
+    @begin c
+    @in c
+    UPDATE t SET v = 10 WHERE id = 1;
+    @commit c
+    @in b
+    UPDATE t SET v = 12 WHERE id = 1;
+    @commit b rejected serialization t row 1
+}
+
+@setup t
+test a-delete-and-an-update {
+    @begin a
+    @begin b
+    @in a
+    DELETE FROM t WHERE id = 1;
+    @changed 1
+    @in b
+    UPDATE t SET v = 0 WHERE id = 1;
+    @changed 1
+    @commit a
+    @commit b rejected serialization t row 1
+    SELECT id FROM t;
+    @rows {
+        2
+        3
+    }
+}
+
+@setup t
+test two-deletes-of-one-row {
+    @begin a
+    @begin b
+    @in a
+    DELETE FROM t WHERE v > 15;
+    @changed 2
+    @in b
+    DELETE FROM t WHERE id = 3;
+    @commit a
+    @commit b rejected serialization t row 3
+}
+
+# B's tree still has the row A deletes, so B's key is refused at its statement.
+@setup t
+test a-key-freed-and-taken {
+    @begin a
+    @begin b
+    @in a
+    DELETE FROM t WHERE k = 'a';
+    @in b
+    INSERT INTO t VALUES (4, 'a', 0);
+    @error Db Duplicate { index: "t_k_key", row: 1 }
+    @commit a
+    @rollback b
+    INSERT INTO t VALUES (4, 'a', 0);
+    @changed 1
+}
+
+# A key A's shift takes and B inserts is a constraint violation at B's commit.
+@setup t
+test a-shifted-key-and-an-insert {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET id = id + 10;
+    @changed 3
+    @in b
+    INSERT INTO t VALUES (12, 'd', 0);
+    @changed 1
+    @commit a
+    @commit b rejected constraint t
+    SELECT id FROM t;
+    @rows {
+        11
+        12
+        13
+    }
+}
+
+@setup t
+test a-read-is-not-guarded {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 11 WHERE id = 1;
+    @in b
+    SELECT v FROM t WHERE id = 1;
+    @rows {
+        10
+    }
+    @in b
+    UPDATE t SET v = 21 WHERE id = 2;
+    @commit a
+    @commit b
+    SELECT id, v FROM t;
+    @rows {
+        1, 11
+        2, 21
+        3, 30
+    }
+}
+
+# A row another commit made match B's `WHERE` is not written by B, and B merges.
+@setup t
+test a-where-another-commit-made-true {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 99 WHERE id = 3;
+    @in b
+    UPDATE t SET k = 'big' WHERE v > 50;
+    @changed 0
+    @commit a
+    @commit b
+    SELECT * FROM t WHERE id = 3;
+    @rows {
+        3, 'c', 99
+    }
+}
+
+# A row another commit made fail B's `WHERE` is still written by B: a serialization
+# failure of the row.
+@setup t
+test a-where-another-commit-made-false {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 0 WHERE id = 2;
+    @in b
+    UPDATE t SET k = 'x' WHERE v = 20;
+    @changed 1
+    @commit a
+    @commit b rejected serialization t row 2
+}
+
+@setup t
+test a-refused-write-leaves-the-transaction-usable {
+    @begin a
+    @in a
+    INSERT INTO t VALUES (4, 'a', 0);
+    @error Db Duplicate { index: "t_k_key", row: 1 }
+    @in a
+    UPDATE t SET id = 3 WHERE id = 1;
+    @error Db Duplicate { index: "t_pkey", row: 3 }
+    @in a
+    UPDATE t SET v = 1 / (v - 30);
+    @error Evaluation "division by zero"
+    @in a
+    UPDATE t SET v = v + 1;
+    @changed 3
+    @commit a
+    SELECT id, v FROM t;
+    @rows {
+        1, 11
+        2, 21
+        3, 31
+    }
+}

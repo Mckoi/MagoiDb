@@ -5,11 +5,10 @@
 
 setup c {
     CREATE TABLE c (b TEXT, n TEXT COLLATE nocase, m TEXT COLLATE nocase);
-    @insert c {
-        'a', 'A', 'a'
-        'B', 'b', 'B'
-        'c', 'x', 'X'
-    }
+    INSERT INTO c VALUES
+        ('a', 'A', 'a'),
+        ('B', 'b', 'B'),
+        ('c', 'x', 'X');
 }
 
 @setup c

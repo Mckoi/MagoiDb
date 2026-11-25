@@ -292,12 +292,13 @@ pub enum Error {
     TableChanged(String),
     /// A table definition that is not one, for the reason given.
     BadDefinition(&'static str),
-    /// A table definition with two columns of this name.
+    /// A table definition with two columns of this name, or `update_rows` given this
+    /// column twice.
     DuplicateColumn(String),
     /// A collation the handle's set does not have.
     NoCollation(String),
-    /// No column of this name: in `update`, in an index's definition, or given to
-    /// `drop_column`.
+    /// No column of this name: in `update` or `update_rows`, in an index's definition,
+    /// or given to `drop_column`.
     NoColumn(String),
     /// `drop_column`: the index named here names the column.
     ColumnInUse { column: String, index: String },
@@ -312,13 +313,24 @@ pub enum Error {
     IndexExists(String),
     /// A unique index already holds the key for the row named here.
     Duplicate { index: String, row: u64 },
-    /// `update`: the table has no row of this id.
+    /// `insert_rows` or `update_rows`: two rows of the batch, at these positions in it,
+    /// counted from 0, would hold one key of the unique index named here. `second` is
+    /// the first row of the batch whose key an earlier row would hold, and `first` the
+    /// earliest of those.
+    DuplicateRows {
+        index: String,
+        first: usize,
+        second: usize,
+    },
+    /// `update`, `update_rows` or `delete_rows`: the table has no row of this id.
     NoRow(u64),
-    /// `update`: the row of this id is at its last version.
+    /// `update_rows` or `delete_rows`: the batch names the row of this id twice.
+    RowTwice(u64),
+    /// `update` or `update_rows`: the row of this id is at its last version.
     LastVersion(u64),
-    /// `insert` or `Db::reserve_ids`: the last attempt at a lease of row ids ended in
-    /// doubt. Nothing of the caller's transaction was sent; it may be committed later,
-    /// once a lease goes through.
+    /// `insert`, `insert_rows` or `Db::reserve_ids`: the last attempt at a lease of row
+    /// ids ended in doubt. Nothing of the caller's transaction was sent; it may be
+    /// committed later, once a lease goes through.
     LeaseInDoubt,
     /// `commit`: a call of this transaction failed part way, and may have left a record
     /// edited without its log entry, so the transaction cannot be committed. The call
@@ -386,7 +398,17 @@ impl fmt::Display for Error {
             Error::Duplicate { index, row } => {
                 write!(f, "the unique index {index:?} holds the key for row {row}")
             }
+            Error::DuplicateRows {
+                index,
+                first,
+                second,
+            } => write!(
+                f,
+                "rows {first} and {second} of the batch would hold one key of the unique \
+                 index {index:?}"
+            ),
             Error::NoRow(row) => write!(f, "no row {row}"),
+            Error::RowTwice(row) => write!(f, "the batch names row {row} twice"),
             Error::LastVersion(row) => write!(f, "row {row} is at its last version"),
             Error::LeaseInDoubt => write!(f, "a lease of row ids ended in doubt"),
             Error::Interrupted => write!(f, "a call of the transaction failed part way"),

@@ -5,6 +5,8 @@
 
 setup pairs {
     CREATE TABLE p (i INTEGER, r REAL);
+    # `@insert`, not `INSERT`: a NaN of a given sign, which no statement writes the
+    # same on every processor.
     @insert p {
         9007199254740993, 9007199254740992.0
         9007199254740992, 9007199254740992.0

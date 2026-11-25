@@ -1,7 +1,7 @@
 //! Scripts that must fail, each test of them asserting the failure it reports
 //! (section 12): rows, values, counts, columns, statements that fail or succeed where
 //! they should not, errors by their variant, detail and span, a setup that fails, a
-//! `@bless` left in, the types of `@columns`, and `@insert` and `@params` that fail
+//! `@bless` left in, the types of `@columns`, `@changed`, and `@insert` and `@params` that fail
 //! (named transactions are in `named`). Every
 //! test of a script fails, so each failure is the runner's to report: the first
 //! failure of a file does not end its run.
@@ -125,6 +125,23 @@ test rows-of-a-statement-that-is-no-query {
     CREATE TABLE u (a INTEGER);
     @rows {}
 }
+
+@setup t
+test a-wrong-count-of-rows-changed {
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    @changed 3
+}
+
+test rows-changed-of-a-query {
+    SELECT * FROM system.tables;
+    @changed 0
+}
+
+@setup t
+test rows-changed-of-a-statement-that-fails {
+    INSERT INTO t VALUES (1);
+    @changed 1
+}
 "#;
 
 #[test]
@@ -190,6 +207,21 @@ fn rows_and_values() {
         problem(&run, "rows-of-a-statement-that-is-no-query").1,
         &Problem::NoColumns
     );
+    assert_eq!(
+        problem(&run, "a-wrong-count-of-rows-changed").1,
+        &Problem::Changed {
+            expected: 3,
+            got: 2
+        }
+    );
+    assert!(matches!(
+        problem(&run, "rows-changed-of-a-query").1,
+        Problem::Unchecked(_)
+    ));
+    assert!(matches!(
+        problem(&run, "rows-changed-of-a-statement-that-fails").1,
+        Problem::Failed(_)
+    ));
     let failure = failure(&run, "a-wrong-value");
     assert_eq!(
         (failure.file.as_str(), failure.line, failure.step.as_str()),
@@ -253,7 +285,7 @@ test span-none-on-an-error-with-a-span {
 }
 
 test a-span-on-an-error-with-none {
-    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN b TEXT;
     @error Unsupported
     @span 0..6
 }

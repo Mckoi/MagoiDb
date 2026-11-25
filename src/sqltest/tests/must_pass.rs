@@ -88,9 +88,25 @@ test an-error-by-its-kind {
 }
 
 test an-error-with-no-span {
-    INSERT INTO t VALUES (1);
-    @error Unsupported "INSERT"
+    ALTER TABLE t ADD COLUMN b TEXT;
+    @error Unsupported "ALTER TABLE"
     @span none
+}
+
+@setup t
+test rows-changed {
+    INSERT INTO t VALUES (1, 'a'), (2, 'b');
+    @changed 2
+    # With no `@changed`, the count is not checked.
+    INSERT INTO t VALUES (3, 'c');
+    DELETE FROM t WHERE a > 100;
+    @changed 0
+    SELECT a FROM t;
+    @rows {
+        1
+        2
+        3
+    }
 }
 
 test a-span-in-bytes {
@@ -234,7 +250,7 @@ lines'
 fn every_case_written_right_passes() {
     let mut env = Env::new("sqltest-must-pass");
     let run = run_in(&mut env, PASSES, &Options::default());
-    assert_passed(&run, 24);
+    assert_passed(&run, 25);
     assert_eq!(
         run.skipped,
         [("a-skipped-test".to_string(), "a reason".to_string())]

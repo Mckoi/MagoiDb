@@ -261,6 +261,17 @@ impl Gen<'_> {
         e(K::Col(self.pick(&columns)))
     }
 
+    /// An expression of type `ty` exactly, or an untyped NULL, as a stored value takes:
+    /// [`of`](Self::of) can give the other number type, as `7 + NULL` for a REAL.
+    pub(super) fn stored(&mut self, ty: Type, depth: u32) -> E {
+        loop {
+            let x = self.of(ty, depth);
+            if type_of(&x).is_none_or(|t| t == ty) {
+                return x;
+            }
+        }
+    }
+
     pub(super) fn any_type(&mut self) -> Type {
         self.pick(&[
             Type::Integer,
@@ -301,7 +312,7 @@ impl Gen<'_> {
 }
 
 /// The type the test gave `x`, `None` for an untyped NULL, by the plan's table.
-fn type_of(x: &E) -> Option<Type> {
+pub(super) fn type_of(x: &E) -> Option<Type> {
     match &x.kind {
         K::Lit(v) => v.type_of(),
         K::Col(c) => Some(COLUMNS[*c].1),

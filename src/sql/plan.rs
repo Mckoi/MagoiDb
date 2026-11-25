@@ -11,6 +11,7 @@
 pub(super) mod index;
 mod query;
 mod schema;
+mod write;
 
 use std::fmt;
 use std::ops;
@@ -54,8 +55,40 @@ pub(super) enum Node {
         filter: Option<Bound>,
         output: Vec<Output>,
     },
+    /// `INSERT`: the rows, each a value for each column of `table` in order.
+    Insert { table: Target, rows: Rows },
+    /// `UPDATE`: the rows `access` reads and `filter` keeps, each given `set`, a value
+    /// for each column of this stored name, bound against the row as read.
+    Update {
+        table: Target,
+        access: Access,
+        /// As a query's.
+        filter: Option<Bound>,
+        set: Vec<(String, Bound)>,
+    },
+    /// `DELETE`: the rows `access` reads and `filter` keeps.
+    Delete {
+        table: Target,
+        access: Access,
+        /// As a query's.
+        filter: Option<Bound>,
+    },
     /// `IF NOT EXISTS` on something there, or `IF EXISTS` on something missing.
     Nothing,
+}
+
+/// Where the rows of an `INSERT` come from.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Rows {
+    /// `VALUES`: each row a value for each column of the table in order, `Const(Null)`
+    /// for a column the list leaves out, bound against no columns.
+    Values(Vec<Vec<Bound>>),
+    /// A query: its plan, a [`Node::Query`], and for each column of the table the
+    /// result column it takes, `None` for a column the list leaves out.
+    Query {
+        query: Box<Node>,
+        places: Vec<Option<usize>>,
+    },
 }
 
 /// The table a query reads.
@@ -90,6 +123,17 @@ impl fmt::Debug for Source {
             Source::Table(table) => f.debug_tuple("Table").field(&table.name()).finish(),
             Source::System(table) => f.debug_tuple("System").field(&table.name()).finish(),
         }
+    }
+}
+
+/// The table a write changes, a table of the partition: a `Debug` form of its name
+/// alone, as a query's source has.
+#[derive(Clone, PartialEq)]
+pub(super) struct Target(pub(super) Table);
+
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Table").field(&self.0.name()).finish()
     }
 }
 
@@ -163,9 +207,9 @@ pub(super) fn plan<C: Connector>(
         Statement::CreateIndex(create) => schema::create_index(tx, create),
         Statement::DropIndex(drop) => schema::drop_index(tx, drop),
         Statement::Query(query) => query::query(tx, text, query, params, &mut uses),
-        Statement::Insert(_) => unsupported("INSERT"),
-        Statement::Update(_) => unsupported("UPDATE"),
-        Statement::Delete(_) => unsupported("DELETE"),
+        Statement::Insert(insert) => write::insert(tx, text, insert, params, &mut uses),
+        Statement::Update(update) => write::update(tx, update, params, &mut uses),
+        Statement::Delete(delete) => write::delete(tx, delete, params, &mut uses),
         Statement::AlterTable(_) => unsupported("ALTER TABLE"),
         Statement::CreateView(_) => unsupported("CREATE VIEW"),
         Statement::DropView(_) => unsupported("DROP VIEW"),

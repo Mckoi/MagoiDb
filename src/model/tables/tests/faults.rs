@@ -1,7 +1,7 @@
 //! The model test with faults (`docs/table-model-plan.md`, section 13): rounds of
-//! clients that open transactions from one head, write rows of two tables at random
-//! (inserts, updates and deletes, through a unique index and an index that reads rows,
-//! with large values), and commit in a random order, while partition servers stop
+//! clients that open transactions from one head, write rows of two tables at random,
+//! by the single calls and in batches (inserts, updates and deletes, through a unique
+//! index and an index that reads rows, with large values), and commit in a random order, while partition servers stop
 //! and start, the primary among them, and now and then a commit ends in doubt and is
 //! resumed. Each commit's answer is checked against a model in memory: an accepted
 //! commit must have seen every row it wrote as the model has it (so the entry is a
@@ -140,6 +140,10 @@ fn client(tx: &mut Tx<Sim>, tables: &[Table], schemas: &[Schema], rng: &mut Rng)
         let which = rng.below(tables.len() as u64) as usize;
         let t = &tables[which];
         let rows: Vec<u64> = tx.rows(t, 0).unwrap().map(|r| r.unwrap().0).collect();
+        if rng.one_in(4) {
+            batch_client(tx, t, which, &schemas[which], &rows, rng, &mut touched);
+            continue;
+        }
         let pick = (!rows.is_empty()).then(|| rows[rng.below(rows.len() as u64) as usize]);
         match (rng.below(4), pick) {
             (0, _) | (_, None) => {
@@ -185,6 +189,80 @@ fn client(tx: &mut Tx<Sim>, tables: &[Table], schemas: &[Schema], rng: &mut Rng)
         }
     }
     touched
+}
+
+/// One random batch call on table `which`: `insert_rows` of up to three rows, or
+/// `update_rows` or `delete_rows` of up to two; a refusal of a unique key (held, or
+/// taken twice in the batch) is left out, as an application would.
+fn batch_client(
+    tx: &mut Tx<Sim>,
+    t: &Table,
+    which: usize,
+    schema: &Schema,
+    rows: &[u64],
+    rng: &mut Rng,
+    touched: &mut Touched,
+) {
+    let mut picked = rows.to_vec();
+    for i in (1..picked.len()).rev() {
+        picked.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    picked.truncate(1 + rng.below(2) as usize);
+    let refused = |err: &magoi::Error| {
+        assert!(
+            matches!(
+                tables::Error::of(err),
+                Some(Error::Duplicate { .. } | Error::DuplicateRows { .. })
+            ),
+            "{err:?}"
+        )
+    };
+    match rng.below(3) {
+        0 => {
+            let new: Vec<Vec<Value>> = (0..1 + rng.below(3))
+                .map(|_| random_values(rng, schema.added))
+                .collect();
+            match tx.insert_rows(t, &new) {
+                Ok(ids) => {
+                    for (row, values) in ids.into_iter().zip(new) {
+                        touched.insert((which, row), (None, Some(values)));
+                    }
+                }
+                Err(err) => refused(&err),
+            }
+        }
+        1 => {
+            let seen: Vec<u32> = picked.iter().map(|&row| version(tx, t, row)).collect();
+            let names = ["k", "name", "data"];
+            let columns: Vec<usize> = (0..names.len()).filter(|_| rng.one_in(2)).collect();
+            let batch: Vec<(u64, Vec<Value>)> = picked
+                .iter()
+                .map(|&row| {
+                    let new = random_values(rng, 0);
+                    (row, columns.iter().map(|&c| new[c].clone()).collect())
+                })
+                .collect();
+            let names: Vec<&str> = columns.iter().map(|&c| names[c]).collect();
+            match tx.update_rows(t, &names, &batch) {
+                Ok(()) => {
+                    for (&row, seen) in picked.iter().zip(seen) {
+                        let after = tx.get(t, row).unwrap();
+                        let entry = touched.entry((which, row)).or_insert((Some(seen), None));
+                        entry.1 = after;
+                    }
+                }
+                Err(err) => refused(&err),
+            }
+        }
+        _ => {
+            let seen: Vec<u32> = picked.iter().map(|&row| version(tx, t, row)).collect();
+            tx.delete_rows(t, &picked).unwrap();
+            for (&row, seen) in picked.iter().zip(seen) {
+                let entry = touched.entry((which, row)).or_insert((Some(seen), None));
+                entry.1 = None;
+            }
+        }
+    }
 }
 
 /// A change of schema to one table, at random: a build of the extra index if the table

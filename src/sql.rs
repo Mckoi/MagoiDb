@@ -1,4 +1,5 @@
-//! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`): a statement
+//! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
+//! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -61,9 +62,23 @@
 //! when a row reaches it ([`Error::Evaluation`]). A parameter takes its value, and its
 //! value's type, when the plan is made ([`Params`]).
 //!
-//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, and a
-//! query on one table. Every other statement parses and is refused
-//! ([`Error::Unsupported`]).
+//! **Writes.** `INSERT INTO t [(columns)] VALUES (...), ...` or `INSERT ... query`,
+//! `UPDATE t SET column = expression, ... [WHERE ...]` and `DELETE FROM t [WHERE ...]`, on
+//! one table of the partition. A write is planned as a query is, every name resolved and
+//! every expression typed; a value stored is of its column's type or an untyped NULL,
+//! and a column an `INSERT` leaves out is NULL. When it runs it first gathers
+//! everything it will write, reading rows (an `UPDATE`'s and a `DELETE`'s `WHERE` read
+//! through an index as a query's would) and evaluating every expression against the
+//! rows as read, and then applies it with one batch call on `tables` (`insert_rows`,
+//! `update_rows`, `delete_rows`), which checks the whole statement, each unique key as
+//! the statement leaves the table, before its first edit. So a write refused anywhere
+//! changes nothing, an `UPDATE` never reads a row it wrote, and `SET id = id + 1` runs.
+//! [`ResultSet::rows_changed`] counts the rows written. A write's `ORDER BY` and `LIMIT`
+//! are refused.
+//!
+//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
+//! one table, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is
+//! refused ([`Error::Unsupported`]).
 
 mod error;
 mod exec;

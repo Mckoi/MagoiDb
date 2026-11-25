@@ -5,9 +5,7 @@
 
 setup one {
     CREATE TABLE one (x INTEGER, t TEXT);
-    @insert one {
-        1, 'a'
-    }
+    INSERT INTO one VALUES (1, 'a');
 }
 
 @setup one

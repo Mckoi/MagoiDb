@@ -2,7 +2,8 @@
 //! tallest trees the parser gives that pass the types, each planned, run, formatted
 //! with `{:?}` and `{:#?}`, cloned, compared and dropped, on a thread of 1 MiB. The
 //! binder, the evaluator and the derived traits of `Bound` all recurse on the
-//! expression, whose height the parser bounds at 128.
+//! expression, whose height the parser bounds at 128. The writes take the same
+//! expressions, as values, assignments, `WHERE`s and source queries.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -74,6 +75,49 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     });
     // A flat list: as long as asked for, one level tall.
     out.push(("a chain of AND", n, text));
+    out.extend(writes());
+    out
+}
+
+/// The writes (`docs/sql-writes-plan.md`, section 15): the tallest expressions as a
+/// value of `VALUES`, as an assignment, as a write's `WHERE`, and in the source query of
+/// an `INSERT`, which the parser reaches below the statement. Run after the queries,
+/// since they add rows, and the `DELETE` last.
+fn writes() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        format!("INSERT INTO t (i) VALUES (0{})", " + 0".repeat(n))
+    });
+    out.push(("VALUES: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("INSERT INTO t (i) VALUES ({}0)", "- ".repeat(n))
+    });
+    out.push(("VALUES: unary `-` nested", n, text));
+    let (n, text) = tallest(200, |n| format!("UPDATE t SET i = i{}", " + i".repeat(n)));
+    out.push(("an assignment: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("UPDATE t SET o = o{}", " BETWEEN o AND o".repeat(n))
+    });
+    out.push(("an assignment: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("UPDATE t SET i = 0 WHERE {}o", "NOT ".repeat(n))
+    });
+    out.push(("a write's WHERE: NOT nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("INSERT INTO t (i) SELECT i{} FROM t", " + i".repeat(n))
+    });
+    out.push(("a source query: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "INSERT INTO t (i) SELECT i FROM t WHERE o{}",
+            " BETWEEN o AND o".repeat(n)
+        )
+    });
+    out.push(("a source query's WHERE: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("DELETE FROM t WHERE o{}", " BETWEEN o AND o".repeat(n))
+    });
+    out.push(("a DELETE's WHERE: a chain of BETWEEN", n, text));
     out
 }
 
@@ -86,7 +130,12 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
             .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
         let short = format!("{plan:?}");
         let pretty = format!("{plan:#?}");
-        assert!(short.len() > n && pretty.len() > short.len(), "{what}");
+        // `VALUES` folds its constants whole, to one value.
+        let folded = what.starts_with("VALUES");
+        assert!(
+            (folded || short.len() > n) && pretty.len() > short.len(),
+            "{what}"
+        );
         let copy = plan.0.clone();
         assert!(copy == plan.0, "{what}");
         drop(copy);
@@ -120,6 +169,14 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a chain of IS TRUE", 127),
             ("a chain of COLLATE", 127),
             ("a chain of AND", 200),
+            ("VALUES: a chain of `+`", 127),
+            ("VALUES: unary `-` nested", 63),
+            ("an assignment: a chain of `+`", 127),
+            ("an assignment: a chain of BETWEEN", 127),
+            ("a write's WHERE: NOT nested", 63),
+            ("a source query: a chain of `+`", 127),
+            ("a source query's WHERE: a chain of BETWEEN", 127),
+            ("a DELETE's WHERE: a chain of BETWEEN", 127),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

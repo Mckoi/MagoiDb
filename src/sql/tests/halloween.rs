@@ -1,0 +1,154 @@
+//! An `UPDATE` never reads what it wrote (`docs/sql-writes-plan.md`, section 3): through
+//! an index on the column it changes each row moves once; `SET id = id + 1` through the
+//! primary key runs whether the rows come in the index's order or in row id order;
+//! every assignment sees the row as read; and `INSERT INTO t SELECT ... FROM t` reads
+//! `t` whole before it inserts.
+
+use super::support::{Sim, query, run, setup_tables};
+use crate::model::tables::{Tx, Value};
+use crate::sql::exec::run_with;
+use crate::sql::{self, Params};
+
+fn ints(rows: Vec<Vec<Value>>) -> Vec<Vec<i64>> {
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|v| match v {
+                    Value::Integer(i) => i,
+                    v => panic!("{v:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Runs `text` with `factor`, asserting its plan reads through `index`.
+fn run_through(tx: &mut Tx<Sim>, text: &str, index: &str, factor: u64) -> u64 {
+    let prepared = sql::prepare(text).unwrap();
+    let plan = sql::create_plan(tx, &prepared, &Params::new()).unwrap();
+    let debug = format!("{plan:?}");
+    assert!(debug.contains(&format!("index: \"{index}\"")), "{debug}");
+    run_with(tx, plan, factor).unwrap().rows_changed()
+}
+
+/// Through an index on the column it changes, read by id and by a walk: each row moves
+/// once, though its new place in the index is ahead of the read.
+#[test]
+fn an_update_through_the_index_it_changes_moves_each_row_once() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_index");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)",
+    )
+    .unwrap();
+    run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
+    let values: Vec<String> = (1..=60).map(|i| format!("({i}, {i})")).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    for factor in [0, u64::MAX] {
+        let mut tx = db.begin().unwrap();
+        let changed = run_through(&mut tx, "UPDATE t SET a = a + 5 WHERE a > 0", "t_a", factor);
+        assert_eq!(changed, 60);
+        let rows = ints(query(&mut tx, "SELECT id, a FROM t"));
+        assert_eq!(rows, (1..=60).map(|i| vec![i, i + 5]).collect::<Vec<_>>());
+        let changed = run_through(
+            &mut tx,
+            "UPDATE t SET a = a - 100 WHERE a < 1000",
+            "t_a",
+            factor,
+        );
+        assert_eq!(changed, 60);
+        let rows = ints(query(&mut tx, "SELECT id, a FROM t WHERE a < 0"));
+        assert_eq!(rows, (1..=60).map(|i| vec![i, i - 95]).collect::<Vec<_>>());
+    }
+}
+
+/// `SET id = id + 1` through the primary key: with a factor of 0 the rows come in the
+/// index's order, each read by its id; with `u64::MAX` in row id order, by a walk; and
+/// the rows were inserted in descending key order, so the two differ. Either way each
+/// key moves up once, checked as the statement leaves the table.
+#[test]
+fn a_key_shifted_in_either_order() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_shift");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)",
+    )
+    .unwrap();
+    let values: Vec<String> = (1..=30).rev().map(|i| format!("({i}, {i})")).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    for factor in [0, u64::MAX] {
+        let mut tx = db.begin().unwrap();
+        for step in [1, -1, 7] {
+            let text = format!("UPDATE t SET id = id + ({step}) WHERE id > -100");
+            assert_eq!(run_through(&mut tx, &text, "t_pkey", factor), 30);
+        }
+        let mut rows = ints(query(&mut tx, "SELECT id, v FROM t"));
+        rows.sort();
+        assert_eq!(rows, (1..=30).map(|i| vec![i + 7, i]).collect::<Vec<_>>());
+        // And by a scan.
+        run(&mut tx, "UPDATE t SET id = id - 7").unwrap();
+        let mut rows = ints(query(&mut tx, "SELECT id, v FROM t"));
+        rows.sort();
+        assert_eq!(rows, (1..=30).map(|i| vec![i, i]).collect::<Vec<_>>());
+        tx.commit().unwrap();
+    }
+}
+
+/// Every assignment sees the row as read: two columns swap, both of them unique keys,
+/// and a column assigned from itself and from the other sees the old values.
+#[test]
+fn a_swap_of_two_columns() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_swap");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (a INTEGER UNIQUE, b INTEGER UNIQUE)",
+    )
+    .unwrap();
+    run(&mut tx, "INSERT INTO t VALUES (1, 2), (2, 3), (3, 1)").unwrap();
+    run(&mut tx, "UPDATE t SET a = b, b = a").unwrap();
+    assert_eq!(
+        ints(query(&mut tx, "SELECT a, b FROM t")),
+        [[2, 1], [3, 2], [1, 3]]
+    );
+    run(
+        &mut tx,
+        "UPDATE t SET a = a * 10 + b, b = b * 10 + a WHERE b > 0",
+    )
+    .unwrap();
+    assert_eq!(
+        ints(query(&mut tx, "SELECT a, b FROM t")),
+        [[21, 12], [32, 23], [13, 31]]
+    );
+    tx.commit().unwrap();
+}
+
+/// `INSERT INTO t SELECT ... FROM t` reads `t` whole before it inserts: the rows it
+/// inserts are those that were there, once each.
+#[test]
+fn an_insert_from_its_own_table() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_insert");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE t (a INTEGER)").unwrap();
+    run(&mut tx, "INSERT INTO t VALUES (1), (2), (3)").unwrap();
+    for (n, expected) in [(3, 6), (6, 12), (12, 24)] {
+        let changed = run(&mut tx, "INSERT INTO t SELECT a + 10 FROM t")
+            .unwrap()
+            .rows_changed();
+        assert_eq!(changed, n);
+        assert_eq!(query(&mut tx, "SELECT a FROM t").len(), expected);
+    }
+    tx.commit().unwrap();
+}

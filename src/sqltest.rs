@@ -60,6 +60,7 @@ folders!(
     select,
     system,
     transactions,
+    writes,
 );
 
 /// `sqltests/`, at the root of the crate.

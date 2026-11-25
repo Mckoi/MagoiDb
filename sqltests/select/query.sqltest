@@ -3,20 +3,18 @@
 
 setup people {
     CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT, age INTEGER);
-    @insert people {
-        1, 'Ann', 31
-        2, 'Bob', NULL
-        3, 'Cy', 17
-    }
+    INSERT INTO people VALUES
+        (1, 'Ann', 31),
+        (2, 'Bob', NULL),
+        (3, 'Cy', 17);
 }
 
 setup t {
     CREATE TABLE t (a INTEGER, b TEXT);
-    @insert t {
-        1, 'x'
-        1, NULL
-        2, 'y'
-    }
+    INSERT INTO t VALUES
+        (1, 'x'),
+        (1, NULL),
+        (2, 'y');
 }
 
 @setup people
@@ -80,9 +78,7 @@ test an-empty-table {
 
 @setup people
 test rows-the-transaction-inserted {
-    @insert people {
-        4, 'Di', 40
-    }
+    INSERT INTO people VALUES (4, 'Di', 40);
     SELECT name FROM people WHERE id > 2;
     @rows {
         'Cy'

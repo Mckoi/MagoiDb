@@ -11,9 +11,7 @@ setup t {
 test a-statement-sees-the-ones-before-it {
     CREATE TABLE u (a INTEGER PRIMARY KEY, b TEXT);
     CREATE INDEX u_b ON u (b);
-    @insert u {
-        1, 'x'
-    }
+    INSERT INTO u VALUES (1, 'x');
     SELECT name FROM system.indexes WHERE table_name = 'u';
     @columns name TEXT
     @rows {
@@ -31,10 +29,9 @@ test a-statement-sees-the-ones-before-it {
 # transaction usable, and changes nothing in it.
 test a-failed-statement-leaves-the-transaction-usable {
     CREATE TABLE u (a INTEGER);
-    @insert u {
-        1
-        1
-    }
+    INSERT INTO u VALUES
+        (1),
+        (1);
     SELECT a FROM;
                  ^
     @error Parse "expected a table name, found end of input"
@@ -55,8 +52,8 @@ test a-failed-statement-leaves-the-transaction-usable {
     SELECT name FROM system.indexes;
     @columns name TEXT
     @rows {}
-    INSERT INTO u VALUES (2);
-    @error Unsupported "INSERT"
+    ALTER TABLE u ADD b TEXT;
+    @error Unsupported "ALTER TABLE"
     @span none
     DROP TABLE nope;
                ^^^^
@@ -78,9 +75,7 @@ test a-failed-statement-leaves-the-transaction-usable {
 @setup t
 test a-rollback-drops-what-it-did {
     CREATE TABLE u (a INTEGER);
-    @insert t {
-        1, 'x'
-    }
+    INSERT INTO t VALUES (1, 'x');
     @rollback
     SELECT name FROM system.tables WHERE schema = '';
     @columns name TEXT
@@ -95,9 +90,7 @@ test a-rollback-drops-what-it-did {
 @setup t
 test a-commit-is-read-back {
     CREATE TABLE u (a INTEGER);
-    @insert t {
-        1, 'x'
-    }
+    INSERT INTO t VALUES (1, 'x');
     @commit
     SELECT name FROM system.tables WHERE schema = '';
     @columns name TEXT

@@ -61,10 +61,9 @@ test what-create-index-refuses {
 
 @setup t
 test a-unique-index-the-rows-break {
-    @insert t {
-        1, 'x', 1.5
-        2, 'X', 1.5
-    }
+    INSERT INTO t VALUES
+        (1, 'x', 1.5),
+        (2, 'X', 1.5);
     @commit
     CREATE UNIQUE INDEX t_c ON t (c);
     @error Db Duplicate { index: "t_c", row: 1 }
@@ -75,9 +74,7 @@ test a-unique-index-the-rows-break {
 
 @setup t
 test a-build-in-a-transaction-that-wrote-rows {
-    @insert t {
-        1, 'x', 1.5
-    }
+    INSERT INTO t VALUES (1, 'x', 1.5);
     CREATE INDEX t_c ON t (c);
     @error Db BuildWithRows("t")
 }

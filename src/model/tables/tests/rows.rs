@@ -75,6 +75,13 @@ fn rows_are_inserted_updated_deleted_and_read() {
         ],
     )
     .unwrap();
+    // A column named twice takes the last value.
+    tx.update(
+        &t,
+        1,
+        &[("name", Value::text("p")), ("name", Value::text("x"))],
+    )
+    .unwrap();
     assert!(tx.delete(&t, 3).unwrap());
     assert!(!tx.delete(&t, 3).unwrap());
     assert_eq!(tx.get(&t, 3).unwrap(), None);
@@ -241,6 +248,15 @@ fn a_rows_version_goes_up_once_for_each_transaction_that_writes_it() {
     let head = tx.commit().unwrap();
     assert_eq!(version(&db.view_at(head.index).unwrap(), &t, id), 5);
 
+    // Two batches that write the row, in one transaction: one version up.
+    let mut tx = db.begin().unwrap();
+    for name in ["d", "e"] {
+        tx.update_rows(&t, &["name"], &[(id, vec![Value::text(name)])])
+            .unwrap();
+    }
+    let head = tx.commit().unwrap();
+    assert_eq!(version(&db.view_at(head.index).unwrap(), &t, id), 6);
+
     // A transaction that only reads writes nothing.
     let tx = db.begin().unwrap();
     let base = tx.base();
@@ -259,7 +275,8 @@ fn random_row(rng: &mut Rng) -> Vec<Value> {
         .collect()
 }
 
-/// Random transactions on two tables through the tests' commit loop, with leases of
+/// Random transactions on two tables through the tests' commit loop, by the single
+/// calls and in batches (one call in three), with leases of
 /// eight ids, so that many transactions lease part way: each such commit is off the
 /// head its lease made, and is merged by the whole-table path, never run again. After
 /// each commit the head is checked against the model, and against the head before it:
@@ -273,7 +290,7 @@ fn random_transactions_keep_the_version_rule() {
     let mut models = [Model::new(), Model::new()];
     let mut rng = Rng::new(31);
     let mut last = db.view().unwrap().head();
-    let (mut reruns, mut merged) = (0, 0);
+    let (mut reruns, mut merged, mut batches) = (0, 0, 0);
     for _ in 0..24 {
         let seed = rng.next();
         let mut runs = 0;
@@ -287,6 +304,11 @@ fn random_transactions_keep_the_version_rule() {
                 let existing: Vec<u64> = model.keys().copied().collect();
                 let pick = (!existing.is_empty())
                     .then(|| existing[rng.below(existing.len() as u64) as usize]);
+                if rng.one_in(3) {
+                    batch(tx, t, model, &existing, &mut rng)?;
+                    batches += 1;
+                    continue;
+                }
                 match (rng.below(4), pick) {
                     (0, _) | (_, None) => {
                         let values = random_row(&mut rng);
@@ -346,6 +368,59 @@ fn random_transactions_keep_the_version_rule() {
     }
     assert_eq!(reruns, 0, "a transaction was run again");
     assert!(merged > 3, "few transactions leased part way: {merged}");
+    assert!(batches > 10, "few batch calls: {batches}");
+}
+
+/// One random batch call on `t`: `insert_rows` of up to three rows, `update_rows` of up
+/// to three rows on some of the columns, or `delete_rows` of up to two, applied to the
+/// model too. The table has no unique index, so none is refused.
+fn batch(
+    tx: &mut crate::model::tables::Tx<Sim>,
+    t: &Table,
+    model: &mut Model,
+    existing: &[u64],
+    rng: &mut Rng,
+) -> Result<(), crate::magoi::Error> {
+    let mut picked = existing.to_vec();
+    for i in (1..picked.len()).rev() {
+        picked.swap(i, rng.below(i as u64 + 1) as usize);
+    }
+    match rng.below(3) {
+        0 => {
+            let rows: Vec<Vec<Value>> = (0..1 + rng.below(3)).map(|_| random_row(rng)).collect();
+            let ids = tx.insert_rows(t, &rows)?;
+            for (id, values) in ids.into_iter().zip(rows) {
+                assert!(model.insert(id, values).is_none(), "an id used twice");
+            }
+        }
+        1 => {
+            picked.truncate(1 + rng.below(3) as usize);
+            let names = ["k", "name", "data", "flag", "score"];
+            let columns: Vec<usize> = (0..names.len()).filter(|_| rng.one_in(2)).collect();
+            let rows: Vec<(u64, Vec<Value>)> = picked
+                .iter()
+                .map(|&id| {
+                    let values = random_row(rng);
+                    (id, columns.iter().map(|&c| values[c].clone()).collect())
+                })
+                .collect();
+            let names: Vec<&str> = columns.iter().map(|&c| names[c]).collect();
+            tx.update_rows(t, &names, &rows)?;
+            for (id, values) in &rows {
+                for (&c, v) in columns.iter().zip(values) {
+                    model.get_mut(id).unwrap()[c] = v.clone();
+                }
+            }
+        }
+        _ => {
+            picked.truncate(1 + rng.below(2) as usize);
+            tx.delete_rows(t, &picked)?;
+            for id in &picked {
+                model.remove(id);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// An update refused for its length, of a row whose indexed column it also changes,

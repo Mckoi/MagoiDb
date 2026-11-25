@@ -38,7 +38,7 @@
 //! `drop_table` the table's, which it reads from the table's schema. Only a change of
 //! schema writes it, so `Create`, `Drop` and `Alter` cover it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::{Bound, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -421,14 +421,27 @@ impl<C: Connector> Db<C> {
         lease::lease(&self.partition, &self.shared.cache, table, n)
     }
 
-    /// The next row id of `table`, leasing a run first if the cache holds none.
-    fn take_id(&self, table: &Table) -> Result<u64, magoi::Error> {
-        loop {
-            if let Some(id) = self.shared.cache.take(table.id) {
-                return Ok(id);
+    /// The next `n` row ids of `table`. When the cache runs out, a lease of the larger
+    /// of the lease size and the ids still lacking fills it, so the call makes one
+    /// lease commit at most, unless another user of the cache takes ids meanwhile. If a
+    /// lease fails, the ids taken so far go back to the cache: a failed call takes none.
+    fn take_ids(&self, table: &Table, n: usize) -> Result<Vec<u64>, magoi::Error> {
+        let cache = &self.shared.cache;
+        let mut ids = Vec::with_capacity(n);
+        while ids.len() < n {
+            match cache.take(table.id) {
+                Some(id) => ids.push(id),
+                None => {
+                    let lacking = (n - ids.len()) as u64;
+                    let size = self.lease_size.max(lacking);
+                    if let Err(err) = lease::lease(&self.partition, cache, table, size) {
+                        cache.give_back(table.id, &ids);
+                        return Err(err);
+                    }
+                }
             }
-            lease::lease(&self.partition, &self.shared.cache, table, self.lease_size)?;
         }
+        Ok(ids)
     }
 
     /// The cache, for the tests.
@@ -808,49 +821,109 @@ impl<C: Connector> Tx<C> {
     ///
     /// The id comes from the handle's cache, which a lease commit fills when it is
     /// empty; a table created in this transaction takes ids from its own sequence.
+    /// [`insert_rows`](Self::insert_rows) of one row does the same.
     pub fn insert(&mut self, table: &Table, values: &[Value]) -> Result<u64, magoi::Error> {
-        let shape = self.open(table)?;
-        self.check_not_built(table)?;
-        table.schema.check_row(values)?;
-        let values = &table.schema.expand(values);
-        let indexes = self.indexes(table)?;
-        for ix in &indexes {
-            check_unique(&self.tx, &shape, ix, &ix.key_of(values), None)?;
-        }
-        let created = self.is_created(table.id);
-        let row = if created {
-            None
-        } else {
-            Some(self.db.take_id(table)?)
-        };
-        let cells: Vec<Cell> = values.iter().cloned().map(Cell::Value).collect();
-        // The row must fit before the sequence is edited: a refusal changes nothing.
-        let placed = shape.place(1, &cells)?;
-        let (row, large) = self.steps(|tx| {
-            let row = match row {
-                Some(row) => row,
-                None => Sequence::at(sequence_key(table.id))
-                    .next(tx)
-                    .map_err(stored)?,
-            };
-            let large = shape.put_placed(tx, row, &cells, &placed, None)?;
-            for ix in &indexes {
-                ix.put_in(tx, &shape, row, &ix.key_of(values))?;
-            }
-            Ok((row, large))
-        })?;
-        self.forget(table, row);
-        self.touched.insert((table.id, row), None);
-        self.note_large(table.id, row, large);
-        Ok(row)
+        Ok(self.insert_batch(table, &[values])?[0])
     }
 
-    /// Changes the named columns of a row, each to its value. Refused, changing
-    /// nothing, if the table has no such row ([`Error::NoRow`]) or column
-    /// ([`Error::NoColumn`]), and as [`insert`](Self::insert) refuses values. The row's
-    /// version goes up by one the first time this transaction changes it. Each index
-    /// whose values for the row changed takes the row out, before the row changes, and
-    /// puts it in again, after.
+    /// Inserts `rows`, each a value for each column in order, and returns their ids, in
+    /// order: what [`insert`](Self::insert) does for each row in turn, checked whole
+    /// before the first edit.
+    ///
+    /// Refused, changing nothing, for any row [`insert`](Self::insert) would refuse
+    /// ([`Error::ColumnCount`], [`Error::WrongValue`], [`Error::NotNull`],
+    /// [`Error::RowTooLong`]); for a key a unique index holds ([`Error::Duplicate`]);
+    /// for a key of a unique index two rows of the batch would hold
+    /// ([`Error::DuplicateRows`], naming their positions in `rows`); and, after every
+    /// other check, for a lease in doubt ([`Error::LeaseInDoubt`]). A table of the base
+    /// takes all the batch's ids from the handle's cache after the checks; when the
+    /// cache runs out, one lease of the larger of the lease size and the ids still
+    /// lacking fills it, so a batch makes one lease commit at most, unless another user
+    /// of the cache takes ids meanwhile. A refused batch takes no id, `LeaseInDoubt`
+    /// included: the ids it took before the lease go back. An empty batch checks the handle and edits
+    /// nothing.
+    pub fn insert_rows(
+        &mut self,
+        table: &Table,
+        rows: &[Vec<Value>],
+    ) -> Result<Vec<u64>, magoi::Error> {
+        self.insert_batch(table, rows)
+    }
+
+    /// [`insert_rows`](Self::insert_rows), for rows held any way.
+    fn insert_batch<R: AsRef<[Value]>>(
+        &mut self,
+        table: &Table,
+        rows: &[R],
+    ) -> Result<Vec<u64>, magoi::Error> {
+        let shape = self.open(table)?;
+        self.check_not_built(table)?;
+        let mut news = Vec::with_capacity(rows.len());
+        for values in rows {
+            let values = values.as_ref();
+            table.schema.check_row(values)?;
+            news.push(table.schema.expand(values));
+        }
+        if news.is_empty() {
+            return Ok(Vec::new());
+        }
+        let indexes = self.indexes(table)?;
+        for ix in indexes.iter().filter(|ix| ix.is_unique()) {
+            let keys: Vec<Vec<Value>> = news.iter().map(|values| ix.key_of(values)).collect();
+            let keys: Vec<(usize, &[Value])> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| (i, key.as_slice()))
+                .collect();
+            check_batch_keys(&self.tx, &shape, ix, &keys, |_| false)?;
+        }
+        let cells: Vec<Vec<Cell>> = news
+            .iter()
+            .map(|values| values.iter().cloned().map(Cell::Value).collect())
+            .collect();
+        // Each row must fit before the sequence is edited: a refusal changes nothing.
+        let placed = cells
+            .iter()
+            .map(|cells| shape.place(1, cells))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ids = if self.is_created(table.id) {
+            None
+        } else {
+            Some(self.db.take_ids(table, news.len())?)
+        };
+        let mut written = Vec::with_capacity(news.len());
+        let result = self.steps(|tx| {
+            let mut large = Vec::with_capacity(news.len());
+            for (i, values) in news.iter().enumerate() {
+                let row = match &ids {
+                    Some(ids) => ids[i],
+                    None => Sequence::at(sequence_key(table.id))
+                        .next(tx)
+                        .map_err(stored)?,
+                };
+                written.push(row);
+                large.push(shape.put_placed(tx, row, &cells[i], &placed[i], None)?);
+                for ix in &indexes {
+                    ix.put_in(tx, &shape, row, &ix.key_of(values))?;
+                }
+            }
+            Ok(large)
+        });
+        self.forget_rows(table, &written);
+        for (&row, large) in written.iter().zip(result?) {
+            self.touched.insert((table.id, row), None);
+            self.note_large(table.id, row, large);
+        }
+        Ok(written)
+    }
+
+    /// Changes the named columns of a row, each to its value; a column named twice
+    /// takes the last. Refused, changing nothing, if the table has no such row
+    /// ([`Error::NoRow`]) or column ([`Error::NoColumn`]), and as
+    /// [`insert`](Self::insert) refuses values. The row's version goes up by one the
+    /// first time this transaction changes it. Each index whose values for the row
+    /// changed takes the row out, before the row changes, and puts it in again, after.
+    /// [`update_rows`](Self::update_rows) of one row does the same.
     pub fn update(
         &mut self,
         table: &Table,
@@ -862,93 +935,259 @@ impl<C: Connector> Tx<C> {
         let Some(old) = shape.get(&self.tx, row)? else {
             return Err(Error::NoRow(row).into());
         };
-        let mut cells = old.cells.clone();
-        // A dropped column's value goes when the row is written again, and its large
-        // value's record with it.
-        for (cell, slot) in cells.iter_mut().zip(&table.schema.slots) {
-            if slot.dropped {
-                *cell = Cell::Value(Value::Null);
-            }
-        }
-        let mut changed = vec![false; cells.len()];
+        let mut positions: Vec<usize> = Vec::with_capacity(changes.len());
+        let mut values: Vec<Value> = Vec::with_capacity(changes.len());
         for (name, value) in changes {
             let Some(i) = table.schema.position(name) else {
                 return Err(Error::NoColumn(name.to_string()).into());
             };
             table.schema.check_value(i, value)?;
-            cells[i] = Cell::Value(value.clone());
-            changed[i] = true;
+            match positions.iter().position(|&p| p == i) {
+                Some(j) => values[j] = value.clone(),
+                None => {
+                    positions.push(i);
+                    values.push(value.clone());
+                }
+            }
         }
-        let indexes = self.indexes(table)?;
-        // The indexes whose values for the row change, with the old and new values.
-        let mut moved = Vec::new();
-        for ix in indexes {
+        self.update_read(table, &shape, &positions, &[(row, old, &values)])
+    }
+
+    /// Changes the columns named `columns` of each row of `rows`: a row's id, and a
+    /// value for each of `columns`, in order. What [`update`](Self::update) does for
+    /// each row in turn, checked whole before the first edit, with each unique key
+    /// checked as the batch leaves the table: rows may shift or swap their keys.
+    ///
+    /// Refused, changing nothing, for a column the table lacks ([`Error::NoColumn`]) or
+    /// named twice ([`Error::DuplicateColumn`]); a row named twice ([`Error::RowTwice`])
+    /// or that the table lacks ([`Error::NoRow`]); a row without a value for each of
+    /// `columns` ([`Error::ColumnCount`]); a value [`update`](Self::update) would refuse
+    /// ([`Error::WrongValue`], [`Error::NotNull`]); a new key of a unique index that a
+    /// row keeping its key holds ([`Error::Duplicate`]), or that two rows of the batch
+    /// would take ([`Error::DuplicateRows`], naming their positions in `rows`); a row
+    /// at its last version ([`Error::LastVersion`]) or too long ([`Error::RowTooLong`]).
+    /// An empty batch checks the handle and the columns, and edits nothing.
+    pub fn update_rows(
+        &mut self,
+        table: &Table,
+        columns: &[&str],
+        rows: &[(u64, Vec<Value>)],
+    ) -> Result<(), magoi::Error> {
+        let shape = self.open(table)?;
+        self.check_not_built(table)?;
+        let mut positions = Vec::with_capacity(columns.len());
+        for name in columns {
+            let Some(i) = table.schema.position(name) else {
+                return Err(Error::NoColumn(name.to_string()).into());
+            };
+            if positions.contains(&i) {
+                return Err(Error::DuplicateColumn(name.to_string()).into());
+            }
+            positions.push(i);
+        }
+        check_rows_once(rows.iter().map(|(row, _)| *row))?;
+        let mut read = Vec::with_capacity(rows.len());
+        for (row, values) in rows {
+            let Some(old) = shape.get(&self.tx, *row)? else {
+                return Err(Error::NoRow(*row).into());
+            };
+            if values.len() != positions.len() {
+                return Err(Error::ColumnCount {
+                    given: values.len(),
+                    expected: positions.len(),
+                }
+                .into());
+            }
+            for (&p, value) in positions.iter().zip(values) {
+                table.schema.check_value(p, value)?;
+            }
+            read.push((*row, old, values.as_slice()));
+        }
+        if read.is_empty() {
+            return Ok(());
+        }
+        self.update_read(table, &shape, &positions, &read)
+    }
+
+    /// The rest of an update of `rows`, each read and its values checked: each row's id,
+    /// as stored, and its new values for the slots `positions`. The unique keys, the
+    /// versions and the rows' placement are checked, then the edits made in three
+    /// stages: every moved row taken out of each index it moves in, while the rows
+    /// record holds the old values; every row written; every moved row put in.
+    fn update_read(
+        &mut self,
+        table: &Table,
+        shape: &Shape,
+        positions: &[usize],
+        rows: &[(u64, Stored, &[Value])],
+    ) -> Result<(), magoi::Error> {
+        let mut changed = vec![false; table.schema.slots.len()];
+        for &p in positions {
+            changed[p] = true;
+        }
+        let news: Vec<Vec<Cell>> = rows
+            .iter()
+            .map(|(_, old, values)| {
+                let mut cells = old.cells.clone();
+                // A dropped column's value goes when the row is written again, and its
+                // large value's record with it.
+                for (cell, slot) in cells.iter_mut().zip(&table.schema.slots) {
+                    if slot.dropped {
+                        *cell = Cell::Value(Value::Null);
+                    }
+                }
+                for (&p, value) in positions.iter().zip(*values) {
+                    cells[p] = Cell::Value(value.clone());
+                }
+                cells
+            })
+            .collect();
+        // The indexes some row moves in, each with its moved rows: a position in
+        // `rows`, the old key and the new.
+        type Moves = Vec<(usize, Vec<Value>, Vec<Value>)>;
+        let mut moved: Vec<(Ix, Moves)> = Vec::new();
+        for ix in self.indexes(table)? {
             if !ix.positions().any(|p| changed[p]) {
                 continue;
             }
-            let before = key_at(&self.tx, &shape, row, &old.cells, &ix)?;
-            let after = key_at(&self.tx, &shape, row, &cells, &ix)?;
-            if before != after {
-                check_unique(&self.tx, &shape, &ix, &after, Some(row))?;
-                moved.push((ix, before, after));
+            let mut moves = Vec::new();
+            for (i, ((row, old, _), cells)) in rows.iter().zip(&news).enumerate() {
+                let before = key_at(&self.tx, shape, *row, &old.cells, &ix)?;
+                let after = key_at(&self.tx, shape, *row, cells, &ix)?;
+                if before != after {
+                    moves.push((i, before, after));
+                }
+            }
+            if !moves.is_empty() {
+                moved.push((ix, moves));
             }
         }
-        let first = !self.touched.contains_key(&(table.id, row));
-        let version = if first {
-            old.version.checked_add(1).ok_or(Error::LastVersion(row))?
-        } else {
-            old.version
-        };
-        // The row must fit before any index is edited: a refusal changes nothing.
-        let placed = shape.place(version, &cells)?;
-        self.forget(table, row);
-        let large = self.steps(|tx| {
-            for (ix, before, _) in &moved {
-                ix.take_out(tx, &shape, row, before)?;
+        for (ix, moves) in &moved {
+            if !ix.is_unique() {
+                continue;
             }
-            let large = shape.put_placed(tx, row, &cells, &placed, Some(&old))?;
-            for (ix, _, after) in &moved {
-                ix.put_in(tx, &shape, row, after)?;
+            // A row moved in this index leaves its old key.
+            let leaving: HashSet<u64> = moves.iter().map(|(i, _, _)| rows[*i].0).collect();
+            let keys: Vec<(usize, &[Value])> = moves
+                .iter()
+                .map(|(i, _, after)| (*i, after.as_slice()))
+                .collect();
+            check_batch_keys(&self.tx, shape, ix, &keys, |row| leaving.contains(&row))?;
+        }
+        let mut placed = Vec::with_capacity(rows.len());
+        for ((row, old, _), cells) in rows.iter().zip(&news) {
+            let version = if self.touched.contains_key(&(table.id, *row)) {
+                old.version
+            } else {
+                old.version.checked_add(1).ok_or(Error::LastVersion(*row))?
+            };
+            // The row must fit before any index is edited: a refusal changes nothing.
+            placed.push(shape.place(version, cells)?);
+        }
+        let ids: Vec<u64> = rows.iter().map(|(row, _, _)| *row).collect();
+        self.forget_rows(table, &ids);
+        let probes = self.probes.clone();
+        let result = self.steps(|tx| {
+            for (ix, moves) in &moved {
+                for (i, before, _) in moves {
+                    ix.take_out(tx, shape, ids[*i], before)?;
+                }
+            }
+            // The searches above read the old values of rows of the batch, which are
+            // written next: the searches below must read them again.
+            forget_in(&probes, table, &ids);
+            let mut large = Vec::with_capacity(rows.len());
+            for (((row, old, _), cells), placed) in rows.iter().zip(&news).zip(&placed) {
+                large.push(shape.put_placed(tx, *row, cells, placed, Some(old))?);
+            }
+            for (ix, moves) in &moved {
+                for (i, _, after) in moves {
+                    ix.put_in(tx, shape, ids[*i], after)?;
+                }
             }
             Ok(large)
         });
-        self.forget(table, row);
-        let large = large?;
-        self.touched
-            .entry((table.id, row))
-            .or_insert(Some(old.version));
-        self.note_large(table.id, row, large);
+        self.forget_rows(table, &ids);
+        for ((row, old, _), large) in rows.iter().zip(result?) {
+            self.touched
+                .entry((table.id, *row))
+                .or_insert(Some(old.version));
+            self.note_large(table.id, *row, large);
+        }
         Ok(())
     }
 
     /// Deletes a row, and returns whether the table had it. Every index takes the row
-    /// out first.
+    /// out first. [`delete_rows`](Self::delete_rows) of one row the table has does the
+    /// same.
     pub fn delete(&mut self, table: &Table, row: u64) -> Result<bool, magoi::Error> {
         let shape = self.open(table)?;
         self.check_not_built(table)?;
         let Some(old) = shape.get(&self.tx, row)? else {
             return Ok(false);
         };
-        let mut keys = Vec::new();
-        for ix in self.indexes(table)? {
-            let key = key_at(&self.tx, &shape, row, &old.cells, &ix)?;
-            keys.push((ix, key));
-        }
-        let removed = self.steps(|tx| {
-            for (ix, key) in &keys {
-                ix.take_out(tx, &shape, row, key)?;
-            }
-            shape
-                .remove(tx, row)?
-                .ok_or_else(|| Error::malformed(rows_key(table.id), "a row read and gone"))
-        });
-        self.forget(table, row);
-        let (old, large) = removed?;
-        self.touched
-            .entry((table.id, row))
-            .or_insert(Some(old.version));
-        self.note_large(table.id, row, large);
+        self.delete_read(table, &shape, vec![(row, old)])?;
         Ok(true)
+    }
+
+    /// Deletes the rows of these ids: what [`delete`](Self::delete) does for each row
+    /// in turn, checked whole before the first edit. Refused, changing nothing, for a
+    /// row named twice ([`Error::RowTwice`]) or that the table lacks
+    /// ([`Error::NoRow`]). An empty batch checks the handle and edits nothing.
+    pub fn delete_rows(&mut self, table: &Table, rows: &[u64]) -> Result<(), magoi::Error> {
+        let shape = self.open(table)?;
+        self.check_not_built(table)?;
+        check_rows_once(rows.iter().copied())?;
+        let mut read = Vec::with_capacity(rows.len());
+        for &row in rows {
+            let Some(old) = shape.get(&self.tx, row)? else {
+                return Err(Error::NoRow(row).into());
+            };
+            read.push((row, old));
+        }
+        if read.is_empty() {
+            return Ok(());
+        }
+        self.delete_read(table, &shape, read)
+    }
+
+    /// The rest of a delete of `rows`, each read: each index's key of each row, then,
+    /// for each row in turn, the row taken out of every index and removed.
+    fn delete_read(
+        &mut self,
+        table: &Table,
+        shape: &Shape,
+        rows: Vec<(u64, Stored)>,
+    ) -> Result<(), magoi::Error> {
+        let indexes = self.indexes(table)?;
+        let mut keys = Vec::with_capacity(rows.len() * indexes.len());
+        for (row, old) in &rows {
+            for ix in &indexes {
+                keys.push(key_at(&self.tx, shape, *row, &old.cells, ix)?);
+            }
+        }
+        let result =
+            self.steps(|tx| {
+                let mut removed = Vec::with_capacity(rows.len());
+                for (j, (row, _)) in rows.iter().enumerate() {
+                    for (k, ix) in indexes.iter().enumerate() {
+                        ix.take_out(tx, shape, *row, &keys[j * indexes.len() + k])?;
+                    }
+                    removed.push(shape.remove(tx, *row)?.ok_or_else(|| {
+                        Error::malformed(rows_key(table.id), "a row read and gone")
+                    })?);
+                }
+                Ok(removed)
+            });
+        let ids: Vec<u64> = rows.iter().map(|(row, _)| *row).collect();
+        self.forget_rows(table, &ids);
+        for (&row, (old, large)) in ids.iter().zip(result?) {
+            self.touched
+                .entry((table.id, row))
+                .or_insert(Some(old.version));
+            self.note_large(table.id, row, large);
+        }
+        Ok(())
     }
 
     /// The row ids of the index named `index`, in its order, from the first row whose
@@ -1007,11 +1246,9 @@ impl<C: Connector> Tx<C> {
         )
     }
 
-    /// Forgets `row` in the cache of probed rows: the transaction is writing it.
-    fn forget(&self, table: &Table, row: u64) {
-        if let Some(probes) = &self.probes {
-            probes.forget_row(table.id, row);
-        }
+    /// Forgets `rows` in the cache of probed rows: the transaction is writing them.
+    fn forget_rows(&self, table: &Table, rows: &[u64]) {
+        forget_in(&self.probes, table, rows);
     }
 
     /// The cache of probed rows, for the tests.
@@ -1377,22 +1614,63 @@ fn key_at<S: Snapshot>(
         .collect()
 }
 
-/// Refuses `key` in a unique index that holds it for a row other than `except`.
-fn check_unique<S: Snapshot>(
+/// Refuses the new keys of a batch in a unique index, as the batch leaves the index:
+/// `keys`, each with its row's position in the batch, must not be held in `s` by a row
+/// that keeps its key, which every row does but those `leaving` names
+/// ([`Error::Duplicate`]), nor be one key twice ([`Error::DuplicateRows`]).
+fn check_batch_keys<S: Snapshot>(
     s: &S,
     shape: &Shape,
     ix: &Ix,
-    key: &[Value],
-    except: Option<u64>,
+    keys: &[(usize, &[Value])],
+    leaving: impl Fn(u64) -> bool,
 ) -> Result<(), magoi::Error> {
-    if let Some(row) = ix.holder(s, shape, key, except)? {
-        return Err(Error::Duplicate {
+    if !ix.is_unique() {
+        return Ok(());
+    }
+    for (_, key) in keys {
+        if let Some(row) = ix.holder(s, shape, key, None)?
+            && !leaving(row)
+        {
+            return Err(Error::Duplicate {
+                index: ix.name.clone(),
+                row,
+            }
+            .into());
+        }
+    }
+    if let Some((first, second)) = ix.held_twice(keys) {
+        return Err(Error::DuplicateRows {
             index: ix.name.clone(),
-            row,
+            first,
+            second,
         }
         .into());
     }
     Ok(())
+}
+
+/// Refuses a batch that names a row twice ([`Error::RowTwice`]), the first repeated.
+fn check_rows_once(rows: impl ExactSizeIterator<Item = u64>) -> Result<(), magoi::Error> {
+    if rows.len() < 2 {
+        return Ok(());
+    }
+    let mut seen = HashSet::with_capacity(rows.len());
+    for row in rows {
+        if !seen.insert(row) {
+            return Err(Error::RowTwice(row).into());
+        }
+    }
+    Ok(())
+}
+
+/// Forgets `rows` of `table` in `probes`, if there is a cache.
+fn forget_in(probes: &Option<Arc<Probes>>, table: &Table, rows: &[u64]) {
+    if let Some(probes) = probes {
+        for &row in rows {
+            probes.forget_row(table.id, row);
+        }
+    }
 }
 
 impl<C: Connector> fmt::Debug for View<C> {

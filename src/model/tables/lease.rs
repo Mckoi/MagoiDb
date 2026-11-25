@@ -53,6 +53,22 @@ impl Cache {
             .push_back((first, last));
     }
 
+    /// Gives `ids` of `table`, taken from the cache in this order, back to its front, so
+    /// that they are the next taken: a call that took them failed before using them.
+    pub(crate) fn give_back(&self, table: u32, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut runs = self.lock();
+        let queue = runs.entry(table).or_default();
+        for &id in ids.iter().rev() {
+            match queue.front_mut() {
+                Some((first, _)) if *first == id + 1 => *first = id,
+                _ => queue.push_front((id, id)),
+            }
+        }
+    }
+
     /// How many ids of `table` the cache holds.
     #[cfg(test)]
     pub(crate) fn held(&self, table: u32) -> u64 {

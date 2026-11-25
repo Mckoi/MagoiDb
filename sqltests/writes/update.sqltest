@@ -1,0 +1,212 @@
+# UPDATE (docs/sql-writes-plan.md, sections 7 and 8): assignments, the WHERE through
+# an index and not, a unique key shifted and swapped, a row written though unchanged,
+# and what is refused, each table read back with a SELECT.
+
+setup people {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, score REAL, UNIQUE (name));
+    CREATE INDEX p_city ON p (city);
+    INSERT INTO p VALUES (1, 'Ann', 'Oslo', 1.0), (2, 'bob', 'Rome', 2.0), (3, 'Cy', 'Oslo', NULL), (4, NULL, 'Lima', 4.5);
+}
+
+@setup people
+test assignments {
+    UPDATE p SET city = 'Bergen' WHERE id = 1;
+    @changed 1
+    UPDATE p SET score = score * 2.0, name = name WHERE city = 'Oslo' OR city = 'Rome';
+    @changed 2
+    UPDATE p SET score = NULL;
+    @changed 4
+    UPDATE p SET Score = 0.5, CITY = 'X' WHERE name = 'CY';
+    @changed 1
+    SELECT * FROM p;
+    @rows {
+        1, 'Ann', 'Bergen', NULL
+        2, 'bob', 'Rome', NULL
+        3, 'Cy', 'X', 0.5
+        4, NULL, 'Lima', NULL
+    }
+}
+
+# Every assignment sees the row as read: two columns swap.
+@setup people
+test every-assignment-sees-the-row-as-read {
+    UPDATE p SET name = city, city = name WHERE id <= 2;
+    @changed 2
+    SELECT id, name, city FROM p WHERE id <= 2;
+    @rows {
+        1, 'Oslo', 'Ann'
+        2, 'Rome', 'bob'
+    }
+}
+
+# A unique key is checked as the statement leaves the table: a shift of the primary
+# key runs, by a scan and through the key's index, and so does a swap of two names.
+@setup people
+test a-key-shifted-and-swapped {
+    UPDATE p SET id = id + 1;
+    @changed 4
+    UPDATE p SET id = id + 10 WHERE id > 0;
+    @changed 4
+    UPDATE p SET id = id - 11 WHERE id >= 12 AND id <= 13;
+    @changed 2
+    SELECT id, name FROM p;
+    @rows {
+        1, 'Ann'
+        2, 'bob'
+        14, 'Cy'
+        15, NULL
+    }
+    UPDATE p SET name = CASE_NOT_HERE;
+                        ^^^^^^^^^^^^^
+    @error Name NoColumn "CASE_NOT_HERE"
+    UPDATE p SET name = 'BOB' WHERE id = 1;
+    @error Db Duplicate { index: "p_name_key", row: 2 }
+    UPDATE p SET name = CAST(id AS TEXT) WHERE id <= 2;
+    @changed 2
+    SELECT id, name FROM p WHERE id <= 2;
+    @rows {
+        1, '1'
+        2, '2'
+    }
+}
+
+# Two rows taking one key, and a key held by a row the statement leaves alone.
+@setup people
+test a-key-taken-twice-or-held {
+    UPDATE p SET name = 'Zed' WHERE id IN (1, 2);
+    @error Db DuplicateRows { index: "p_name_key", first: 0, second: 1 }
+    UPDATE p SET id = 4 WHERE id = 1;
+    @error Db Duplicate { index: "p_pkey", row: 4 }
+    UPDATE p SET id = id + 1 WHERE id < 4;
+    @error Db Duplicate { index: "p_pkey", row: 4 }
+    UPDATE p SET name = NULL WHERE id IN (1, 2);
+    @changed 2
+    SELECT id FROM p WHERE name IS NULL;
+    @rows {
+        1
+        2
+        4
+    }
+}
+
+# Every row the `WHERE` keeps is written and counted, whether or not its values
+# differ.
+@setup people
+test a-row-written-though-unchanged {
+    UPDATE p SET city = city;
+    @changed 4
+    UPDATE p SET name = 'ann' WHERE id = 1;
+    @changed 1
+    UPDATE p SET city = 'Oslo' WHERE city = 'Oslo';
+    @changed 2
+    UPDATE p SET city = 'Nowhere' WHERE FALSE;
+    @changed 0
+    SELECT id, name FROM p WHERE name = 'ANN';
+    @rows {
+        1, 'ann'
+    }
+}
+
+@setup people
+test a-value-is-of-its-columns-type {
+    UPDATE p SET score = 1;
+                         ^
+    @error Type "a value for a REAL column" INTEGER
+    UPDATE p SET id = score;
+                      ^^^^^
+    @error Type "a value for an INTEGER column" REAL
+    UPDATE p SET city = 1 = 1;
+                        ^^^^^
+    @error Type "a value for a TEXT column" BOOLEAN
+    UPDATE p SET score = CAST(id AS REAL), city = NULL WHERE id = 1;
+    @changed 1
+    UPDATE p SET id = NULL WHERE id = 2;
+    @error Db NotNull("id")
+    SELECT id, city, score FROM p WHERE id <= 2;
+    @rows {
+        1, NULL, 1.0
+        2, 'Rome', 2.0
+    }
+}
+
+# Every assignment of every row is evaluated before the first edit, so a value that
+# cannot be computed at the last row read changes nothing.
+@setup people
+test a-value-that-cannot-be-computed {
+    UPDATE p SET score = 1.0, id = 100 / (4 - id);
+                                   ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT id, score FROM p;
+    @rows {
+        1, 1.0
+        2, 2.0
+        3, NULL
+        4, 4.5
+    }
+    UPDATE p SET score = 1.0, id = 100 / (4 - id) WHERE id < 4;
+    @changed 3
+    SELECT id, score FROM p;
+    @rows {
+        4, 4.5
+        33, 1.0
+        50, 1.0
+        100, 1.0
+    }
+}
+
+@setup people
+test names-the-statement-refuses {
+    UPDATE nope SET a = 1;
+           ^^^^
+    @error Name NoTable "nope"
+    UPDATE main.p SET a = 1;
+           ^^^^
+    @error Name NoSchema "main"
+    UPDATE system.tables SET name = 'x';
+           ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    UPDATE p SET nope = 1;
+                 ^^^^
+    @error Name NoColumn "nope"
+    UPDATE p SET city = 'a', CITY = 'b';
+                             ^^^^
+    @error Name DuplicateColumn "CITY"
+    UPDATE p SET city = q.city;
+                        ^
+    @error Name NoTable "q"
+    UPDATE p SET city = p.name WHERE p.id = 3;
+    @changed 1
+}
+
+# What is refused first: the forms not run, then the target, then each assignment from
+# left to right, its column and then its value, then the `WHERE`; and parameters in
+# the order of the text.
+@setup people
+test the-order-of-refusals {
+    UPDATE nope SET x = 1 WHERE lower(x) = 'a';
+                                ^^^^^^^^
+    @error Unsupported "a function"
+    UPDATE nope SET x = 'a' WHERE y;
+           ^^^^
+    @error Name NoTable "nope"
+    UPDATE p SET x = 'a', city = 1 WHERE y;
+                 ^
+    @error Name NoColumn "x"
+    UPDATE p SET city = 1, x = 'a' WHERE y;
+                        ^
+    @error Type "a value for a TEXT column" INTEGER
+    UPDATE p SET city = 'a' WHERE y;
+                                  ^
+    @error Name NoColumn "y"
+    @params 'Paris', 3
+    UPDATE p SET city = ? WHERE id = ?;
+    @changed 1
+    @params 'Paris', 3, 4
+    UPDATE p SET city = ? WHERE id = ?;
+    @error Parameter Unused ?3
+    @span none
+    SELECT id, city FROM p WHERE city = 'Paris';
+    @rows {
+        3, 'Paris'
+    }
+}

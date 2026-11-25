@@ -262,6 +262,22 @@ fn every_form_is_read() {
     assert_eq!(script.tests[1].skip.as_deref(), Some("not yet"));
 }
 
+/// `@changed <n>`, and a write with no expectation.
+#[test]
+fn changed_is_read() {
+    let script = parse(
+        "test t {
+    DELETE FROM t;
+    @changed 12
+    INSERT INTO t VALUES (1);
+}
+",
+    );
+    let steps = &script.tests[0].steps;
+    assert_eq!(statement(&steps[0]).expect, Expect::Changed(12));
+    assert_eq!(statement(&steps[1]).expect, Expect::Nothing);
+}
+
 #[test]
 fn either_line_ending_reads_the_same() {
     let crlf = EVERY_FORM.replace('\n', "\r\n");
@@ -396,6 +412,46 @@ fn errors_of_the_format() {
             "test t {\n    SELECT 1;\n    @error Parse\n    @error Parse\n}\n",
             4,
             "two expectations",
+        ),
+        (
+            "test t {\n    DELETE FROM t;\n    @changed 1\n    @changed 1\n}\n",
+            4,
+            "two expectations",
+        ),
+        (
+            "test t {\n    DELETE FROM t;\n    @changed one\n}\n",
+            3,
+            "not a count of rows",
+        ),
+        (
+            "test t {\n    DELETE FROM t;\n    @changed -1\n}\n",
+            3,
+            "not a count of rows",
+        ),
+        (
+            "test t {\n    DELETE FROM t;\n    @changed 1\n    @count 1\n}\n",
+            2,
+            "`@changed` and rows or an error",
+        ),
+        (
+            "test t {\n    DELETE FROM t;\n    @changed 1\n    @error Parse\n}\n",
+            2,
+            "`@changed` and rows or an error",
+        ),
+        (
+            "test t {\n    DELETE FROM t;\n    @changed 1\n    @bless\n}\n",
+            2,
+            "`@bless` stands alone",
+        ),
+        (
+            "test t {\n    @changed 1\n}\n",
+            2,
+            "an expectation with no statement",
+        ),
+        (
+            "setup s {\n    DELETE FROM t;\n    @changed 1\n}\n",
+            2,
+            "a statement of a setup has no expectation",
         ),
         (
             "test t {\n    SELECT 1;\n    @bless\n    @count 1\n}\n",

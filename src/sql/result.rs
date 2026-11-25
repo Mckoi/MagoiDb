@@ -5,7 +5,8 @@ use crate::model::tables::{Type, Value};
 /// A statement's result, owned: it borrows nothing from the transaction, so the
 /// caller can commit with it in hand. A schema statement gives no columns, no rows and
 /// 0 rows changed, whether or not it did anything; a query gives its columns' names
-/// and types, and its rows, and changes 0 rows.
+/// and types, and its rows, and changes 0 rows; a write gives no columns and no rows,
+/// and the rows it inserted, updated or deleted.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResultSet {
     columns: Vec<String>,
@@ -37,6 +38,19 @@ impl ResultSet {
         }
     }
 
+    /// A write's result: no columns, no rows, and `n` rows changed.
+    pub(super) fn changed(n: u64) -> Self {
+        Self {
+            rows_changed: n,
+            ..Self::default()
+        }
+    }
+
+    /// The rows, taken.
+    pub(super) fn into_rows(self) -> Vec<Vec<Value>> {
+        self.rows
+    }
+
     /// The names of the result's columns, in order. A column of the table is named by
     /// its stored name, an item with `AS` by its alias as written, and any other
     /// expression by its text in the statement. Two columns can have one name.
@@ -64,7 +78,9 @@ impl ResultSet {
         self.rows.is_empty()
     }
 
-    /// How many rows of a table the statement inserted, changed or deleted.
+    /// How many rows of a table the statement changed: for an `INSERT` the rows
+    /// inserted; for an `UPDATE` the rows its `WHERE` kept, each written whether or not
+    /// its values differ; for a `DELETE` the rows deleted. 0 for any other statement.
     pub fn rows_changed(&self) -> u64 {
         self.rows_changed
     }
