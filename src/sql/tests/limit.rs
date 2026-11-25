@@ -134,7 +134,9 @@ fn values_refused_when_the_plan_is_made() {
         plan("SELECT a FROM t LIMIT ? OFFSET 1 + 2", &two).unwrap()
     );
     assert!(
-        debug.ends_with("window: Some(Window { offset: 3, count: 2 }) }"),
+        debug.ends_with(
+            "window: Some(Window { offset: 3, count: 2 }), group: None, distinct: None }"
+        ),
         "{debug}"
     );
 }

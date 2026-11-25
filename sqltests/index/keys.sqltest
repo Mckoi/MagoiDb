@@ -352,3 +352,53 @@ test a-table-made-and-indexed-in-one-transaction {
         'y'
     }
 }
+
+# An aggregate query through an index (docs/sql-aggregates-plan.md, sections 12 and
+# 13): its rows read in row id order whatever the access, so it gives the scan's rows
+# in the scan's order, a column of the row a group shows among them. `OR FALSE` keeps
+# the same WHERE off the index.
+@setup people
+test an-aggregate-query-through-an-index {
+    SELECT city, name, count(*) FROM p WHERE age > 0 GROUP BY city ORDER BY count(*) DESC, city LIMIT 3;
+    @columns city TEXT, name TEXT, "count(*)" INTEGER
+    @rows ordered {
+        'Oslo', 'Ann', 3
+        NULL, 'dee', 1
+        'Lima', 'fay', 1
+    }
+    SELECT city, name, count(*) FROM p WHERE age > 0 OR FALSE GROUP BY city ORDER BY count(*) DESC, city LIMIT 3;
+    @columns city TEXT, name TEXT, "count(*)" INTEGER
+    @rows ordered {
+        'Oslo', 'Ann', 3
+        NULL, 'dee', 1
+        'Lima', 'fay', 1
+    }
+    SELECT city, name, max(age) FROM p WHERE city >= 'L' GROUP BY city;
+    @columns city TEXT, name TEXT, "max(age)" INTEGER
+    @rows {
+        'Lima', 'fay', 19
+        'Oslo', 'Ann', 30
+        'Rome', 'Cy', 30
+    }
+    SELECT city, name, max(age) FROM p WHERE city >= 'L' OR FALSE GROUP BY city;
+    @columns city TEXT, name TEXT, "max(age)" INTEGER
+    @rows {
+        'Lima', 'fay', 19
+        'Oslo', 'Ann', 30
+        'Rome', 'Cy', 30
+    }
+    SELECT DISTINCT city FROM p WHERE age > 20 ORDER BY id DESC;
+    @columns city TEXT
+    @rows ordered {
+        NULL
+        'Rome'
+        'Oslo'
+    }
+    SELECT DISTINCT city FROM p WHERE age > 20 OR FALSE ORDER BY id DESC;
+    @columns city TEXT
+    @rows ordered {
+        NULL
+        'Rome'
+        'Oslo'
+    }
+}

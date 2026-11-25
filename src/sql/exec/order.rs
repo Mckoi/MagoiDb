@@ -14,6 +14,9 @@
 //!   budget: past `n / factor` rows read by id, `n` the table's rows, it gives up and
 //!   starts again on the sort path, the same ranges read as `Ids::Sorted`, or the scan
 //!   for an index read whole.
+//!
+//! The sort itself, [`Held`], is apart from the read, so that an aggregate query and a
+//! `SELECT DISTINCT` (`exec/group.rs`) sort the rows they make by it.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -152,29 +155,28 @@ fn first<C: Connector>(
 /// The sort path: every row the filter keeps, keyed, sorted, and cut to the window.
 fn sorted<C: Connector>(tx: &Tx<C>, source: &Source, read: &Read<'_>) -> Result<Vec<Taken>, Error> {
     let collations = tx.db().collations();
-    let order = Order {
-        keys: read.order,
-        collations,
-    };
-    let mut held = Held::new(&order, read.window.map(Window::wanted));
+    let mut held = Held::new(read.order, collations, read.window);
     super::read(tx, source, read.access, read.factor, |id, row| {
         if keeps(read.filter, &row, collations)? {
-            let values = read
-                .order
-                .iter()
-                .map(|key| match eval(&key.value, &row, collations) {
-                    Ok(value) => Ok(value.into_owned()),
-                    Err(err) => Err(*err),
-                })
-                .collect::<Result<_, Error>>()?;
-            held.push(values, (id, row));
+            held.push(key_values(read.order, &row, collations)?, (id, row));
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    let rows = held.into_sorted();
-    let offset = read.window.map_or(0, |w| w.offset);
-    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-    Ok(rows.into_iter().skip(skip).collect())
+    Ok(held.into_window())
+}
+
+/// The values of `keys` for `row`, from left to right.
+pub(super) fn key_values(
+    keys: &[Key],
+    row: &[Value],
+    collations: &Collations,
+) -> Result<Vec<Value>, Error> {
+    keys.iter()
+        .map(|key| match eval(&key.value, row, collations) {
+            Ok(value) => Ok(value.into_owned()),
+            Err(err) => Err(*err),
+        })
+        .collect()
 }
 
 /// How two rows' keys compare: key by key, left to right, each by
@@ -202,14 +204,14 @@ impl Order<'_> {
 }
 
 /// A row held for the sort: its keys' values, the order it arrived in, and the row.
-struct Entry<'a> {
+struct Entry<'a, T> {
     keys: Vec<Value>,
     arrived: u64,
-    row: Taken,
+    row: T,
     order: Order<'a>,
 }
 
-impl Ord for Entry<'_> {
+impl<T> Ord for Entry<'_, T> {
     /// By the keys, then by the order of arrival: a total order, so that ties come as
     /// a stable sort leaves them.
     fn cmp(&self, other: &Self) -> Ordering {
@@ -219,60 +221,67 @@ impl Ord for Entry<'_> {
     }
 }
 
-impl PartialOrd for Entry<'_> {
+impl<T> PartialOrd for Entry<'_, T> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq for Entry<'_> {
+impl<T> PartialEq for Entry<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == Ordering::Equal
     }
 }
 
-impl Eq for Entry<'_> {}
+impl<T> Eq for Entry<'_, T> {}
 
-/// The rows held for a sort: every row with no `LIMIT`; with one, at most the rows
-/// wanted, the last in the order dropped as each row past them comes.
-struct Held<'a> {
-    order: &'a Order<'a>,
-    /// The most rows held, for a `LIMIT`.
-    most: Option<u64>,
-    heap: BinaryHeap<Entry<'a>>,
+/// The rows held for a sort by `keys`, each with its keys' values: every row with no
+/// `LIMIT`; with one, at most the rows wanted, the last in the order dropped as each
+/// row past them comes. What it gives is what a stable sort of every row, cut to the
+/// window, gives.
+pub(super) struct Held<'a, T> {
+    order: Order<'a>,
+    window: Option<Window>,
+    heap: BinaryHeap<Entry<'a, T>>,
     arrived: u64,
 }
 
-impl<'a> Held<'a> {
-    fn new(order: &'a Order<'a>, most: Option<u64>) -> Self {
+impl<'a, T> Held<'a, T> {
+    pub(super) fn new(keys: &'a [Key], collations: &'a Collations, window: Option<Window>) -> Self {
         Self {
-            order,
-            most,
+            order: Order { keys, collations },
+            window,
             heap: BinaryHeap::new(),
             arrived: 0,
         }
     }
 
-    fn push(&mut self, keys: Vec<Value>, row: Taken) {
+    /// Holds `row`, whose keys' values are `keys`, after the rows pushed before it.
+    pub(super) fn push(&mut self, keys: Vec<Value>, row: T) {
         let entry = Entry {
             keys,
             arrived: self.arrived,
             row,
-            order: *self.order,
+            order: self.order,
         };
         self.arrived += 1;
         self.heap.push(entry);
-        if self.most.is_some_and(|most| self.heap.len() as u64 > most) {
+        let most = self.window.map(Window::wanted);
+        if most.is_some_and(|most| self.heap.len() as u64 > most) {
             // The greatest is last in the order: no row after it can be in the window.
             self.heap.pop();
         }
     }
 
-    /// The rows held, in the order of the keys, ties in the order they arrived.
-    fn into_sorted(self) -> Vec<Taken> {
+    /// The rows of the window, in the order of the keys, ties in the order they
+    /// arrived.
+    pub(super) fn into_window(self) -> Vec<T> {
+        let offset = self.window.map_or(0, |w| w.offset);
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
         self.heap
             .into_sorted_vec()
             .into_iter()
+            .skip(skip)
             .map(|entry| entry.row)
             .collect()
     }

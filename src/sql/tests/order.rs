@@ -221,7 +221,10 @@ fn positions_and_constant_keys() {
         };
         let debug = plan(&tx, text, p);
         assert_eq!(order(&debug), "[]", "{debug}");
-        assert!(debug.ends_with("window: None }"), "{debug}");
+        assert!(
+            debug.ends_with("window: None, group: None, distinct: None }"),
+            "{debug}"
+        );
     }
     // One whose fold fails stays, to fail at a row.
     let debug = plan(&tx, "SELECT a FROM t ORDER BY 1 / 0, a", &Params::new());
@@ -322,4 +325,86 @@ fn create_plan_reads_no_row() {
     assert_eq!(note::take(), (0, 0));
     let rows = query(&mut tx, "SELECT a FROM t ORDER BY a DESC LIMIT 1 OFFSET 1");
     assert_eq!(rows, [[Value::Integer(1)]]);
+}
+
+/// A select item's alias inside a sort key's expression (`docs/sql-aggregates-plan.md`,
+/// section 10, assumption 22): found after a column, in a plain query and in an
+/// aggregate query; as the whole key, before the column; several that match are
+/// `Ambiguous`; the key is the item's bound value copied, which `held` does not take
+/// for a column.
+#[test]
+fn an_alias_inside_a_sort_key() {
+    let (_c, _magoi, db) = setup_tables("sql_order_alias_inside");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        "CREATE INDEX t_a ON t (a)",
+        "INSERT INTO t VALUES (1, 3, 10), (2, 1, 30), (3, 2, 20)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let ids = |tx: &mut Tx<Sim>, text: &str| -> Vec<Value> {
+        query(tx, text).into_iter().map(|r| r[0].clone()).collect()
+    };
+    let int = Value::Integer;
+    // Inside an expression: the alias, where no column has the name.
+    assert_eq!(
+        ids(&mut tx, "SELECT id, a + b AS s FROM t ORDER BY s * -1"),
+        [int(2), int(3), int(1)]
+    );
+    // A column before an alias of its name inside one; the alias first as the whole key.
+    assert_eq!(
+        ids(&mut tx, "SELECT id, b AS a FROM t ORDER BY a + 0"),
+        [int(2), int(3), int(1)]
+    );
+    assert_eq!(
+        ids(&mut tx, "SELECT id, b AS a FROM t ORDER BY a"),
+        [int(1), int(3), int(2)]
+    );
+    // In an aggregate query.
+    assert_eq!(
+        ids(
+            &mut tx,
+            "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY -n, a DESC"
+        ),
+        [int(3), int(2), int(1)]
+    );
+    // Several that match: no exact spelling, two without regard to case.
+    let text = "SELECT a AS ab, b AS AB FROM t ORDER BY Ab + 1";
+    assert_name(
+        run(&mut tx, text),
+        NameError::Ambiguous,
+        "Ab",
+        at(text, "Ab"),
+    );
+    // The key's `Debug` form: the item's bound value, copied.
+    let debug = plan(
+        &tx,
+        "SELECT a + b AS s FROM t ORDER BY s * 2",
+        &Params::new(),
+    );
+    assert_eq!(
+        order(&debug),
+        "[Key { value: Arithmetic { op: Multiply, left: Arithmetic { op: Add, left: \
+         Column(1), right: Column(2), span: Span { start: 7, end: 12 } }, right: \
+         Const(Integer(2)), span: Span { start: 34, end: 39 } }, collation: None, \
+         descending: false }]"
+    );
+    // An alias of a bare column as the whole key is that column, which an index holds;
+    // inside an expression it is not.
+    let debug = plan(
+        &tx,
+        "SELECT a AS x FROM t ORDER BY x LIMIT 1",
+        &Params::new(),
+    );
+    assert!(debug.contains("ids: InIndexOrder"), "{debug}");
+    let debug = plan(
+        &tx,
+        "SELECT a AS x FROM t ORDER BY x + 0 LIMIT 1",
+        &Params::new(),
+    );
+    assert!(debug.contains("access: Scan"), "{debug}");
+    // A write has no alias to find.
+    let text = "DELETE FROM t ORDER BY x + 0 LIMIT 1";
+    assert_name(run(&mut tx, text), NameError::NoColumn, "x", at(text, "x"));
 }

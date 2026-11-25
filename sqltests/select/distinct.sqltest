@@ -1,0 +1,121 @@
+# SELECT DISTINCT (docs/sql-aggregates-plan.md, section 11): equal result rows given
+# once, equal when every column is, TEXT by each column's collation, NULL equal to
+# NULL; the row kept of equal ones is the first read, the row of lowest id, and a sort
+# key, which may be any expression, is that row's. With no ORDER BY the rows come in no
+# promised order.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, n TEXT COLLATE nocase);
+    INSERT INTO t VALUES
+        (1, 1, 30, 'Ann'),
+        (2, 2, 10, 'ANN'),
+        (3, 1, 20, 'bob'),
+        (4, NULL, 40, NULL),
+        (5, 2, 5, 'ann'),
+        (6, NULL, 50, 'Bob');
+}
+
+@setup t
+test equal-rows-once {
+    SELECT DISTINCT a FROM t;
+    @columns a INTEGER
+    @rows {
+        1
+        2
+        NULL
+    }
+    SELECT DISTINCT a, n FROM t;
+    @columns a INTEGER, n TEXT
+    @rows {
+        1, 'Ann'
+        1, 'bob'
+        2, 'ANN'
+        NULL, 'Bob'
+        NULL, NULL
+    }
+    SELECT DISTINCT n FROM t;
+    @columns n TEXT
+    @rows {
+        'Ann'
+        'bob'
+        NULL
+    }
+    SELECT DISTINCT n COLLATE binary FROM t;
+    @columns "n COLLATE binary" TEXT
+    @rows {
+        'ANN'
+        'Ann'
+        'Bob'
+        'ann'
+        'bob'
+        NULL
+    }
+    SELECT ALL a FROM t;
+    @columns a INTEGER
+    @rows {
+        1
+        1
+        2
+        2
+        NULL
+        NULL
+    }
+}
+
+# Each `a` placed by the `b` of its row of lowest id: 1 by 30, 2 by 10, NULL by 40.
+@setup t
+test a-sort-key-of-the-row-kept {
+    SELECT DISTINCT a FROM t ORDER BY b;
+    @columns a INTEGER
+    @rows ordered {
+        2
+        1
+        NULL
+    }
+    SELECT DISTINCT a + 1 AS x FROM t WHERE a IS NOT NULL ORDER BY x DESC;
+    @columns x INTEGER
+    @rows ordered {
+        3
+        2
+    }
+    SELECT DISTINCT n FROM t ORDER BY id DESC;
+    @columns n TEXT
+    @rows ordered {
+        NULL
+        'bob'
+        'Ann'
+    }
+    SELECT DISTINCT a FROM t ORDER BY a LIMIT 1 OFFSET 1;
+    @columns a INTEGER
+    @rows ordered {
+        1
+    }
+}
+
+@setup t
+test with-a-group-by {
+    SELECT DISTINCT count(*) FROM t GROUP BY a;
+    @columns "count(*)" INTEGER
+    @rows {
+        2
+    }
+    SELECT DISTINCT count(*) AS c FROM t GROUP BY a HAVING c > 1 ORDER BY max(b);
+    @columns c INTEGER
+    @rows ordered {
+        2
+    }
+}
+
+# Every output is made for every row the WHERE keeps, so one that fails on a row
+# outside the window ends the statement.
+@setup t
+test every-output-is-made {
+    SELECT 10 / (a - 2) FROM t WHERE a IS NOT NULL LIMIT 1;
+    @columns "10 / (a - 2)" INTEGER
+    @rows {
+        -10
+    }
+    SELECT DISTINCT 10 / (a - 2) FROM t WHERE a IS NOT NULL LIMIT 1;
+                    ^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}

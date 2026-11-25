@@ -23,7 +23,12 @@
 //! the outputs, the assignments or the ids, for the window's rows alone. A statement
 //! with no tail takes the path here, as before. Every read can be told to stop: its
 //! `each` answers [`ControlFlow::Break`] once it has what it needs.
+//!
+//! **An aggregate query and `SELECT DISTINCT`** (`docs/sql-aggregates-plan.md`, section
+//! 12) take the path of [`group`]: every row the `WHERE` keeps, read in row id order,
+//! gathered into groups or kept once, and only then sorted and cut.
 
+mod group;
 mod order;
 
 use std::ops::{self, ControlFlow};
@@ -31,7 +36,7 @@ use std::ops::{self, ControlFlow};
 use super::expr::Bound;
 use super::expr::eval::{eval, is_true};
 use super::names;
-use super::plan::{Access, Ids, Key, Node, Plan, Range, Rows, Source, Window};
+use super::plan::{Access, Ids, Key, Node, Output, Plan, Range, Rows, Source, Window};
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
 use crate::model::tables::{self, Collations, Table, TableDef, Tx, Value};
@@ -268,10 +273,15 @@ fn query<C: Connector>(tx: &Tx<C>, node: &Node, factor: u64) -> Result<ResultSet
         output,
         order,
         window,
+        group,
+        distinct,
     } = node
     else {
         unreachable!("a query plans as a query");
     };
+    if group.is_some() || distinct.is_some() {
+        return group::query(tx, node, factor);
+    }
     let read = Read {
         access,
         factor,
@@ -282,19 +292,28 @@ fn query<C: Connector>(tx: &Tx<C>, node: &Node, factor: u64) -> Result<ResultSet
     let collations = tx.db().collations();
     let mut rows = Vec::new();
     taken(tx, source, &read, |_id, row| {
-        let made = output
-            .iter()
-            .map(|o| match eval(&o.value, &row, collations) {
-                Ok(value) => Ok(value.into_owned()),
-                Err(err) => Err(*err),
-            })
-            .collect::<Result<_, _>>()?;
-        rows.push(made);
+        rows.push(outputs(output, &row, collations)?);
         Ok(())
     })?;
+    Ok(result_of(output, rows))
+}
+
+/// The outputs of `row`, a result row.
+fn outputs(output: &[Output], row: &[Value], collations: &Collations) -> Result<Vec<Value>, Error> {
+    output
+        .iter()
+        .map(|o| match eval(&o.value, row, collations) {
+            Ok(value) => Ok(value.into_owned()),
+            Err(err) => Err(*err),
+        })
+        .collect()
+}
+
+/// A query's result: its columns, named and typed by `output`, and `rows`.
+fn result_of(output: &[Output], rows: Vec<Vec<Value>>) -> ResultSet {
     let columns = output.iter().map(|o| o.name.clone()).collect();
     let types = output.iter().map(|o| o.ty).collect();
-    Ok(ResultSet::of(columns, types, rows))
+    ResultSet::of(columns, types, rows)
 }
 
 /// The rows of `source` that `access` reads, each given to `each` with its id (`None`

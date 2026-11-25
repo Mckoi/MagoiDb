@@ -51,8 +51,9 @@
 //! `system.indexes` and `system.index_columns`. They list themselves, and none can be
 //! written.
 //!
-//! **Queries.** `SELECT <items> FROM [system.]<table> [[AS] alias] [WHERE <expression>]
-//! [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]`: one table, read through one index
+//! **Queries.** `SELECT [DISTINCT] <items> FROM [system.]<table> [[AS] alias] [WHERE
+//! <expression>] [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count>
+//! [OFFSET <offset>]]`: one table, read through one index
 //! if the `WHERE` compares an indexed column with a constant, the index picked by a rule
 //! from the schema alone and the rest of the `WHERE` kept as a filter, and read whole by
 //! a scan otherwise; both give the same rows (`docs/index-picking-plan.md`). The rows
@@ -72,14 +73,25 @@
 //! the plan is made. A parameter takes its value, and its
 //! value's type, when the plan is made ([`Params`]).
 //!
+//! **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`** (`docs/sql-aggregates-plan.md`). A
+//! query with a `GROUP BY` or an aggregate (`count`, `sum`, `avg`, `min`, `max`) in a
+//! select item gathers the rows its `WHERE` keeps into groups, the rows equal in every
+//! key in the order an index keeps, and its select items, `HAVING` and sort keys read a
+//! group row: the columns of the row the group shows (its first, the row of lowest id,
+//! or the row of the query's one `min` or `max`) and then its aggregates. With no `GROUP
+//! BY` there is one group, even of no rows. An aggregate anywhere else is
+//! [`Error::Invalid`]. `SELECT DISTINCT` gives equal result rows once, a sort key being
+//! that of the row kept, the first read. Their rows are read in row id order by any
+//! access, so a query gives the same rows in the same order through an index as by a
+//! scan, and nothing of their tail stops the read.
+//!
 //! **Functions and `LIKE`** (`docs/sql-functions-plan.md`). Seventeen scalar functions,
 //! found by the rule of names (`length`, `lower`, `upper`, `substr`, `trim`, `ltrim`,
 //! `rtrim`, `replace`, `instr`, `concat`, `abs`, `round`, `floor`, `ceil`, `mod`,
 //! `coalesce`, `nullif`), each taking the types it names and nothing converted; a NULL
 //! argument gives NULL, but in `coalesce`, which alone stops at its first argument that
 //! is not NULL, and as `nullif`'s second; a call of constants is folded, and a value
-//! longer than [`MAX_TEXT`] is an error. The aggregates' names (`count`, `sum`, `avg`,
-//! `min`, `max`) are refused. `value [NOT] LIKE pattern [ESCAPE escape]` matches by the
+//! longer than [`MAX_TEXT`] is an error. `value [NOT] LIKE pattern [ESCAPE escape]` matches by the
 //! collation a comparison of the value and the pattern would use, with no escape
 //! character unless `ESCAPE` gives one; a constant pattern is read once, and its stem,
 //! its characters before the first wildcard, is read as a range of an index on the

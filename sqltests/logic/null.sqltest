@@ -127,3 +127,55 @@ test concat-and-coalesce {
         4, 'Q+q', 'Q+q'
     }
 }
+
+# NULL through the aggregates (docs/sql-aggregates-plan.md, sections 4, 6, 7 and 9):
+# passed over by all but `count(*)`; `sum` over no value NULL, not 0; the rows whose
+# key is NULL one group; a HAVING that is NULL dropping the group; and the columns of
+# the one group of no rows NULL, a NOT NULL one included.
+@setup v
+test null-through-each-aggregate {
+    SELECT count(*), count(a), sum(a), avg(a), min(a), max(a) FROM v;
+    @columns "count(*)" INTEGER, "count(a)" INTEGER, "sum(a)" INTEGER, "avg(a)" REAL, "min(a)" INTEGER, "max(a)" INTEGER
+    @rows {
+        4, 2, 6, 3.0, 1, 5
+    }
+    SELECT count(*), count(a), sum(a), avg(a), min(s), max(n) FROM v WHERE a IS NULL;
+    @columns "count(*)" INTEGER, "count(a)" INTEGER, "sum(a)" INTEGER, "avg(a)" REAL, "min(s)" TEXT, "max(n)" TEXT
+    @rows {
+        2, 0, NULL, NULL, 'z', 'y'
+    }
+    SELECT count(NULL), sum(NULL), avg(NULL), min(NULL) FROM v;
+    @columns "count(NULL)" INTEGER, "sum(NULL)" NULL, "avg(NULL)" REAL, "min(NULL)" NULL
+    @rows {
+        0, NULL, NULL, NULL
+    }
+}
+
+@setup v
+test the-null-group {
+    SELECT a, count(*) FROM v GROUP BY a;
+    @columns a INTEGER, "count(*)" INTEGER
+    @rows {
+        1, 1
+        5, 1
+        NULL, 2
+    }
+    SELECT a, count(*) FROM v GROUP BY a HAVING sum(a) > 0;
+    @columns a INTEGER, "count(*)" INTEGER
+    @rows {
+        1, 1
+        5, 1
+    }
+    SELECT a, count(*) FROM v GROUP BY a HAVING NULL;
+    @columns a INTEGER, "count(*)" INTEGER
+    @rows {}
+}
+
+test the-columns-of-a-group-of-no-rows {
+    CREATE TABLE e (k INTEGER NOT NULL, s TEXT NOT NULL);
+    SELECT k, s, k + 1, count(*) FROM e;
+    @columns k INTEGER, s TEXT, "k + 1" INTEGER, "count(*)" INTEGER
+    @rows {
+        NULL, NULL, NULL, 0
+    }
+}

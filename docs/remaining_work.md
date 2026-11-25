@@ -7,8 +7,9 @@ model, the data-model plan and the SQL parser's plans, the first piece of the SQ
 (`docs/sql-expressions-plan.md`), the SQL test suite (`docs/sql-test-suite-plan.md`) and index
 picking (`docs/index-picking-plan.md`), the planner's second section, every step; the single-server
 plan (`docs/single-server-plan.md`) is built too, every step, and so are writing rows through SQL
-(`docs/sql-writes-plan.md`), `ORDER BY` and `LIMIT` (`docs/sql-order-limit-plan.md`) and
-functions and `LIKE` (`docs/sql-functions-plan.md`, every step, not yet committed). Nothing here is
+(`docs/sql-writes-plan.md`), `ORDER BY` and `LIMIT` (`docs/sql-order-limit-plan.md`),
+functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, `GROUP BY`,
+`HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step, not yet committed). Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
@@ -16,13 +17,20 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 None.
 
-The last plan built, functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's
+The last plan built, aggregates, `GROUP BY`, `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`,
+step 4 of section 7's order: an aggregate query's group row, the columns of the row a group shows
+and then its aggregates, the five aggregates, a column outside an aggregate taken from that row,
+`HAVING`, and `SELECT DISTINCT`, on one table, the rows under a grouping read in row id order by
+any access), was built on 25 November 2026, every step; no step had a gate for the user. Its
+section 20 lists what it leaves for later.
+
+The plan before it, functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's
 order: seventeen scalar functions, the aggregates' names and types settled and still refused,
 `LIKE` with `ESCAPE` matched by a collation, and a pattern's stem read through an index by two
 calls new in `tables::Collations`, `compare_text` and an end function), was built on 25 November
 2026, every step; no step had a gate for the user. Its section 16 lists what it leaves for later.
 
-The plan before it, `ORDER BY`, `LIMIT` and `OFFSET` (`docs/sql-order-limit-plan.md`, step 2
+Before it, `ORDER BY`, `LIMIT` and `OFFSET` (`docs/sql-order-limit-plan.md`, step 2
 of section 7's order, on a query and on an `UPDATE` and a `DELETE`, with a backward read of an
 index added to `tables` and `collections`), was built on 25 November 2026, every step. At its step 4
 gate the user kept the budget of the index path at `n / WALK_FACTOR` rows read by id. Its
@@ -47,7 +55,16 @@ later (section 5 below).
 
 ## 3. Waiting for the user's decision
 
-None. The seventeen assumptions of `docs/sql-functions-plan.md` were answered on 25 November
+None. The assumptions of `docs/sql-aggregates-plan.md` were answered on 25 November 2026:
+twelve confirmed as written, two carried from the functions plan, one withdrawn, and seven
+decided as SQLite has it, each run on SQLite 3.50.4: a column outside an aggregate is taken from
+its group's first row (the row of lowest id; SQLite's depends on its plan), or from the row that
+holds the query's one `min` or `max`, and none is refused as not grouped, a `GROUP BY` and a `HAVING` find a select item's alias after a column, only a `GROUP BY`
+or an aggregate in a select item makes an aggregate query, and a `SELECT DISTINCT`'s sort key is
+that of the row kept, and a name inside a sort key's expression finds an alias after a column, in
+a plain query too. The plan is built.
+
+The seventeen assumptions of `docs/sql-functions-plan.md` were answered on 25 November
 2026, all confirmed as written: the list of functions, `LIKE` compared by a column's collation,
 and the two calls it asks of `tables::Collations` among them; the plan is built.
 
@@ -241,6 +258,17 @@ a range** first: `Ix::range` finds the positions of a range's two ends before it
 `tables` could give a range's size for two searches, and the planner would weigh the indexes by
 cost at the price of reading.
 
+**Aggregates answered from an index** (`docs/sql-aggregates-plan.md`, section 20 and assumption
+15; the user, 25 November 2026: not in that plan, and noted here). As built, every aggregate
+reads the rows its `WHERE` keeps, so `SELECT count(*) FROM t` reads every row, each large value
+with it. Three shortcuts, each a rule of its own in the planner: `count(*)` with no `WHERE` from
+`Tx::index_len`, for a table that has an index (and, with **a count of a range**, above, a
+`count(*)` under a `WHERE` that an index answers whole); `min` and `max` of an indexed column from
+the index's two ends, a row each by `index_range` and `index_range_rev` (`min`'s the first after
+the NULLs); and a `GROUP BY` an index holds the order of, whose groups then come one after
+another, so that no map is held and a `LIMIT` stops the read. A read of chosen columns (the
+expressions plan, section 18) would spare `count(*)` the large values without any of the three.
+
 ## 6. Measuring
 
 Throughput decisions are taken from the second machine's numbers, not the development PC's: the
@@ -337,7 +365,9 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    `tables::Collations::compare_text` and an end function the library's two collations have.
    `REGEXP` stays refused. Its section 16 lists the rest left for later.
 4. **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`**, on one table, with step 3's functions and
-   step 2's sort.
+   step 2's sort. Built (`docs/sql-aggregates-plan.md`, 25 November 2026, every step): the five
+   aggregates, `GROUP BY`, `HAVING` and `SELECT DISTINCT`, an alias found in a `GROUP BY`, a
+   `HAVING` and inside a sort key. Its section 20 lists the rest left for later.
 5. **Joins**: inner and cross joins first (the comma form among them), then `LEFT`. The largest
    single piece. One table is assumed in two places, `Binder` (one source's columns and the name
    it goes by) and `names::qualifier` (a qualifier checked against that one name), and both become

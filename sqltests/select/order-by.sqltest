@@ -334,3 +334,42 @@ test an-empty-table {
     @columns a INTEGER
     @rows ordered {}
 }
+
+# Inside a sort key's expression a bare name finds a column first, then a select
+# item's alias (docs/sql-aggregates-plan.md, section 10); as the whole key, the alias
+# first.
+@setup t
+test an-alias-inside-a-sort-key {
+    SELECT id, i + r AS z FROM t WHERE i IS NOT NULL AND r IS NOT NULL ORDER BY z * -1;
+    @columns id INTEGER, z REAL
+    @rows ordered {
+        5, 10.0
+        1, 5.5
+        4, 3.0
+    }
+    SELECT id, i AS s FROM t WHERE s IS NOT NULL ORDER BY length(s), id;
+    @columns id INTEGER, s INTEGER
+    @rows ordered {
+        1, 3
+        2, NULL
+        3, -7
+        5, 10
+    }
+    SELECT id, i AS id FROM t ORDER BY id + 0;
+    @columns id INTEGER, id INTEGER
+    @rows ordered {
+        1, 3
+        2, NULL
+        3, -7
+        4, 3
+        5, 10
+    }
+    SELECT id, i AS id FROM t WHERE i IS NOT NULL ORDER BY id DESC;
+    @columns id INTEGER, id INTEGER
+    @rows ordered {
+        5, 10
+        1, 3
+        4, 3
+        3, -7
+    }
+}

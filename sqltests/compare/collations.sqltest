@@ -245,3 +245,57 @@ test the-collation-of-a-like {
                            ^^^^^^^^
     @error Invalid "two columns of different collations compared: write `COLLATE`"
 }
+
+# A collation in an aggregate query (docs/sql-aggregates-plan.md, sections 4, 6 and
+# 11): a group and a DISTINCT by the key's or the column's collation, the spelling of
+# the row of lowest id shown; `min` and `max` by the argument's; their result has none.
+@setup c
+test groups-distinct-min-and-max-by-a-collation {
+    INSERT INTO c VALUES ('A', 'B', 'x');
+    SELECT n, count(*) FROM c GROUP BY n;
+    @columns n TEXT, "count(*)" INTEGER
+    @rows {
+        'A', 1
+        'b', 2
+        'x', 1
+    }
+    SELECT b, count(*) FROM c GROUP BY b;
+    @columns b TEXT, "count(*)" INTEGER
+    @rows {
+        'A', 1
+        'B', 1
+        'a', 1
+        'c', 1
+    }
+    SELECT b COLLATE nocase, count(*) FROM c GROUP BY b COLLATE nocase;
+    @columns "b COLLATE nocase" TEXT, "count(*)" INTEGER
+    @rows {
+        'B', 1
+        'a', 2
+        'c', 1
+    }
+    SELECT DISTINCT m FROM c;
+    @columns m TEXT
+    @rows {
+        'B'
+        'X'
+        'a'
+    }
+    SELECT DISTINCT b COLLATE nocase FROM c;
+    @columns "b COLLATE nocase" TEXT
+    @rows {
+        'B'
+        'a'
+        'c'
+    }
+    SELECT min(b), max(b), min(b COLLATE nocase), max(n) FROM c;
+    @columns "min(b)" TEXT, "max(b)" TEXT, "min(b COLLATE nocase)" TEXT, "max(n)" TEXT
+    @rows {
+        'A', 'c', 'a', 'x'
+    }
+    SELECT max(n) = 'X', max(n) = 'X' COLLATE nocase FROM c;
+    @columns "max(n) = 'X'" BOOLEAN, "max(n) = 'X' COLLATE nocase" BOOLEAN
+    @rows {
+        FALSE, TRUE
+    }
+}

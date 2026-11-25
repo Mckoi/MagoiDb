@@ -6,7 +6,8 @@
 //! against `system.indexes`.
 
 use super::support::{
-    Sim, assert_name, assert_unsupported, at, first, make_tables, run, setup_tables,
+    Sim, assert_invalid, assert_name, assert_unsupported, at, first, make_tables, query, run,
+    setup_tables,
 };
 use crate::model::tables::{Column, Db, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::{NameError, ResultSet, Span};
@@ -443,7 +444,6 @@ fn every_other_form_of_query_is_refused() {
     let mut tx = db.begin().unwrap();
     // The statement, what is refused, and the text its span covers, if it has one.
     let cases: &[(&str, &str, Option<&str>)] = &[
-        ("SELECT DISTINCT * FROM system.tables", "DISTINCT", None),
         (
             "SELECT * FROM system.tables, system.columns",
             "a second table in FROM",
@@ -453,16 +453,6 @@ fn every_other_form_of_query_is_refused() {
             "SELECT * FROM system.tables JOIN system.columns ON 1 = 1",
             "a join",
             Some("columns"),
-        ),
-        (
-            "SELECT * FROM system.tables GROUP BY name",
-            "GROUP BY",
-            Some("name"),
-        ),
-        (
-            "SELECT * FROM system.tables HAVING 1 = 1",
-            "HAVING",
-            Some("1 = 1"),
         ),
         (
             "SELECT * FROM system.tables UNION SELECT * FROM system.tables",
@@ -489,6 +479,21 @@ fn every_other_form_of_query_is_refused() {
         let span = part.map(|part| at(text, part));
         assert_unsupported(run(&mut tx, text), what, span);
     }
+    // What the aggregates plan lifted: `DISTINCT` and `GROUP BY` run on a system table,
+    // each giving its rows here in the order of their first columns, schema and name;
+    // and `HAVING` on a query that groups nothing is refused for that.
+    let all = query(&mut tx, "SELECT * FROM system.tables");
+    assert_eq!(query(&mut tx, "SELECT DISTINCT * FROM system.tables"), all);
+    assert_eq!(
+        query(&mut tx, "SELECT * FROM system.tables GROUP BY schema, name"),
+        all
+    );
+    let text = "SELECT * FROM system.tables HAVING 1 = 1";
+    assert_invalid(
+        run(&mut tx, text),
+        "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items",
+        at(text, "1 = 1"),
+    );
     // What the expressions plan lifted: a column list, `*` beside a name, `*, *`, an
     // alias, a `WHERE` and a table of the partition run; a qualifier or a table that
     // names nothing is a name error.
@@ -634,4 +639,17 @@ fn the_record_of_index_names_agrees_with_system_indexes() {
         tx.commit().unwrap();
     }
     assert!(seen > 20, "the schemas had indexes: {seen}");
+}
+
+/// `count(*)` over each system table: its rows, as a scan reads them.
+#[test]
+fn count_over_each_system_table() {
+    let (_c, _magoi, db) = setup_tables("sql_system_count");
+    make_tables(&db, &["t", "u"]);
+    let mut tx = db.begin().unwrap();
+    for name in ["tables", "columns", "indexes", "index_columns"] {
+        let all = query(&mut tx, &format!("SELECT * FROM system.{name}")).len();
+        let counted = query(&mut tx, &format!("SELECT count(*) FROM system.{name}"));
+        assert_eq!(counted, vec![vec![Value::Integer(all as i64)]], "{name}");
+    }
 }

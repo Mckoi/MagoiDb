@@ -4,11 +4,19 @@
 //! comparison compares, and folds constants.
 //!
 //! **The order of refusals.** The walk for unsupported forms reads nothing and runs
-//! first, over every expression of the query. The binder then binds the operands of
-//! each form from left to right and checks each type as soon as it is known: an
-//! operand that is wrong alone is refused before the next is bound, and two that
-//! disagree once both are. So the first problem in the order written is the one
-//! refused.
+//! first, over every expression of the query, each in its [`Place`]: an aggregate
+//! where none may stand is refused there (`docs/sql-aggregates-plan.md`, section 5).
+//! The binder then binds the operands of each form from left to right and checks each
+//! type as soon as it is known: an operand that is wrong alone is refused before the
+//! next is bound, and two that disagree once both are. So the first problem in the
+//! order written is the one refused.
+//!
+//! **An aggregate query** (`docs/sql-aggregates-plan.md`, sections 8 to 10). Its
+//! aggregates are bound, where the binder is told one may stand ([`Part`]), each to a
+//! position after the source's columns, in the order written, so that an expression
+//! over them reads a group row and a column keeps its position. And where it is told
+//! to, a bare name that is no column finds a select item's alias ([`Alias`]), whose
+//! bound value is copied in, not bound again.
 //!
 //! **The stack.** The binder recurses once for each level of the expression, so its
 //! frames are kept small (the plan's section 12, measured in its step 7): [`Binder::bind`]
@@ -17,10 +25,11 @@
 //! since `Error` is 112 bytes; and [`Typed`] is three words, its collation boxed.
 
 use sqlparse::Span;
-use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, FunctionArgs, UnaryOp};
+use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, UnaryOp};
 
+use super::aggregate::Aggregate;
 use super::eval::eval;
-use super::func::{FUNCTIONS, Named, Takes};
+use super::func::{AggregateFn, FUNCTIONS, Named, Takes};
 use super::like::Pattern;
 use super::{ArithmeticOp, Bound, By, CompareOp, Fails, cast};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Type, Value};
@@ -28,15 +37,73 @@ use crate::sql::names;
 use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, Params};
 
+/// An aggregate inside another's argument, [`Error::Invalid`] at the inner call.
+pub(in crate::sql) const INSIDE: &str = "an aggregate function inside an aggregate function";
+
+/// An aggregate in a place that takes none and is not a query's `WHERE` or a plain
+/// query's `ORDER BY`: a `GROUP BY`, a `LIMIT`, every expression of a write.
+pub(in crate::sql) const OUTSIDE: &str =
+    "an aggregate function outside a select item, `HAVING` and `ORDER BY`";
+
+/// Where an expression the walk is given stands, which says whether an aggregate may
+/// stand in it (`docs/sql-aggregates-plan.md`, section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum Place {
+    /// A select item of a query, and the `HAVING` and the `ORDER BY` of an aggregate
+    /// query: an aggregate runs there, but not inside another.
+    Aggregates,
+    /// A query's `WHERE`.
+    Where,
+    /// The `ORDER BY` of a query that groups nothing.
+    PlainOrder,
+    /// Anywhere else: a `GROUP BY`, a `LIMIT` or an `OFFSET`, every expression of an
+    /// `UPDATE` or a `DELETE`, a value of `VALUES`.
+    Elsewhere,
+}
+
+impl Place {
+    /// The refusal of an aggregate here, outside another aggregate.
+    fn refusal(self) -> Option<&'static str> {
+        match self {
+            Place::Aggregates => None,
+            Place::Where => Some("an aggregate function in `WHERE`"),
+            Place::PlainOrder => {
+                Some("an aggregate function in the `ORDER BY` of a query that groups nothing")
+            }
+            Place::Elsewhere => Some(OUTSIDE),
+        }
+    }
+}
+
 /// Refuses the first form of expression in `expr` the layer does not run, in the
-/// order written: an aggregate function, `REGEXP`, a scalar subquery, `EXISTS`, `IN
-/// (subquery)`. It goes into a call's arguments and a `LIKE`'s operands, so that a form
-/// inside one is refused first, as inside any other form. It reads nothing, and walks with a
-/// list of its own, not by recursion.
-pub(in crate::sql) fn check_supported(expr: &Expr) -> Result<(), Error> {
-    let mut stack = vec![expr];
-    while let Some(expr) = stack.pop() {
-        if let Some(what) = unsupported(&expr.kind) {
+/// order written: `REGEXP`, a scalar subquery, `EXISTS`, `IN (subquery)`, and an
+/// aggregate where `place` takes none, or inside another ([`Error::Invalid`], at the
+/// call). It goes into a call's arguments, an aggregate's included, and a `LIKE`'s
+/// operands, so that a form inside one is refused first, as inside any other form. It
+/// reads nothing, and walks with a list of its own, not by recursion. It gives whether
+/// it met an aggregate, which in a select item makes the query an aggregate query.
+pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Result<bool, Error> {
+    let mut met = false;
+    // Each expression, and whether it is inside an aggregate's argument.
+    let mut stack = vec![(expr, false)];
+    while let Some((expr, mut inside)) = stack.pop() {
+        if let ExprKind::Function { name, .. } = &expr.kind
+            && is_aggregate(name)
+        {
+            let refusal = if inside {
+                Some(INSIDE)
+            } else {
+                place.refusal()
+            };
+            if let Some(what) = refusal {
+                return Err(Error::Invalid {
+                    what,
+                    span: expr.span,
+                });
+            }
+            met = true;
+            inside = true;
+        } else if let Some(what) = unsupported(&expr.kind) {
             return Err(Error::Unsupported {
                 what,
                 span: Some(expr.span),
@@ -44,47 +111,57 @@ pub(in crate::sql) fn check_supported(expr: &Expr) -> Result<(), Error> {
         }
         // The operands, pushed so that the first written is taken first.
         let at = stack.len();
+        let mut push = |e: &'e Expr| stack.push((e, inside));
         match &expr.kind {
-            ExprKind::Unary { operand, .. } => stack.push(operand),
-            ExprKind::Binary { left, right, .. } => stack.extend([&**left, &**right]),
-            ExprKind::Logical { operands, .. } => stack.extend(operands),
+            ExprKind::Unary { operand, .. } => push(operand),
+            ExprKind::Binary { left, right, .. } => {
+                push(left);
+                push(right);
+            }
+            ExprKind::Logical { operands, .. } => operands.iter().for_each(push),
             ExprKind::Cast { expr, .. }
             | ExprKind::Collate { expr, .. }
             | ExprKind::IsNull { expr, .. }
-            | ExprKind::IsBoolean { expr, .. } => stack.push(expr),
+            | ExprKind::IsBoolean { expr, .. } => push(expr),
             ExprKind::InList { expr, list, .. } => {
-                stack.push(expr);
-                stack.extend(list);
+                push(expr);
+                list.iter().for_each(push);
             }
             ExprKind::Between {
                 expr, low, high, ..
-            } => stack.extend([&**expr, &**low, &**high]),
+            } => {
+                push(expr);
+                push(low);
+                push(high);
+            }
             ExprKind::Function {
                 args: FunctionArgs::List(args),
                 ..
-            } => stack.extend(args),
+            } => args.iter().for_each(push),
             ExprKind::Like {
                 expr,
                 pattern,
                 escape,
                 ..
             } => {
-                stack.extend([&**expr, &**pattern]);
-                stack.extend(escape.as_deref());
+                push(expr);
+                push(pattern);
+                if let Some(escape) = escape {
+                    push(escape);
+                }
             }
             _ => {}
         }
         stack[at..].reverse();
     }
-    Ok(())
+    Ok(met)
 }
 
 /// What is refused of a form of expression, or `None` for one the layer runs. A call
-/// is refused if its name is an aggregate's, found by the rule of names; a scalar
-/// function's, or a name the table lacks, passes, for the binder.
+/// passes, for the binder: a scalar function's, an aggregate's (which the walk places)
+/// and a name the table lacks.
 fn unsupported(kind: &ExprKind) -> Option<&'static str> {
     Some(match kind {
-        ExprKind::Function { name, .. } if is_aggregate(name) => "an aggregate function",
         ExprKind::Regexp { .. } => "REGEXP",
         ExprKind::Subquery(_) => "a subquery",
         ExprKind::Exists(_) => "EXISTS",
@@ -97,7 +174,7 @@ fn unsupported(kind: &ExprKind) -> Option<&'static str> {
 fn is_aggregate(name: &sqlparse::ast::Ident) -> bool {
     let aggregates = FUNCTIONS
         .iter()
-        .filter(|(_, named)| *named == Named::Aggregate)
+        .filter(|(_, named)| matches!(named, Named::Aggregate(_)))
         .map(|(name, _)| *name);
     // No two names of the table differ only in case, so none is ambiguous.
     matches!(names::find(name, aggregates), Ok(Some(_)))
@@ -105,8 +182,8 @@ fn is_aggregate(name: &sqlparse::ast::Ident) -> bool {
 
 /// A bound expression, its type (`None` for an untyped NULL) and where its collation
 /// came from (`None` for no collation: a string, a parameter, a cast, an operand that
-/// is not TEXT).
-#[derive(Debug)]
+/// is not TEXT). `Clone`, for an alias, whose item's is copied where it is named.
+#[derive(Debug, Clone)]
 pub(in crate::sql) struct Typed {
     pub(in crate::sql) bound: Box<Bound>,
     pub(in crate::sql) ty: Option<Type>,
@@ -114,7 +191,7 @@ pub(in crate::sql) struct Typed {
 }
 
 /// Where a TEXT operand's collation comes from, for the comparison above it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Origin {
     /// The operand is a column: its collation.
     Column(String),
@@ -158,14 +235,74 @@ impl Typed {
 /// What binding a form gives.
 type Bind = Fails<Typed>;
 
+/// A select item named with `AS`, as a `GROUP BY`, a `HAVING` or a sort key can name
+/// it: the alias as written, the item bound (its type and its collation kept), and
+/// whether it holds an aggregate, so that it reads a group row and not a source row.
+pub(in crate::sql) struct Alias {
+    pub(in crate::sql) name: Ident,
+    pub(in crate::sql) typed: Typed,
+    pub(in crate::sql) aggregate: bool,
+}
+
+/// The select item `name` names by its alias, by the rule of names: an alias spelled as
+/// written is taken, else, unquoted, one that matches without regard to ASCII case;
+/// several of either are [`NameError::Ambiguous`], at the name.
+pub(in crate::sql) fn alias_of<'a>(
+    name: &Ident,
+    aliases: &'a [Alias],
+) -> Result<Option<&'a Alias>, Error> {
+    let one = |matches: Vec<&'a Alias>| match matches.as_slice() {
+        [] => Ok(None),
+        [alias] => Ok(Some(*alias)),
+        _ => Err(Error::name(NameError::Ambiguous, &name.name, name.span)),
+    };
+    let exact: Vec<&Alias> = aliases
+        .iter()
+        .filter(|a| a.name.name == name.name)
+        .collect();
+    if !exact.is_empty() || name.quoted {
+        return one(exact);
+    }
+    one(aliases
+        .iter()
+        .filter(|a| a.name.name.eq_ignore_ascii_case(&name.name))
+        .collect())
+}
+
+/// The part of a query the binder binds next, which says what a call of an aggregate
+/// and a bare name may find there (`docs/sql-aggregates-plan.md`, sections 8 to 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum Part {
+    /// A select item: an aggregate, in an aggregate query.
+    Item,
+    /// A `WHERE`: neither an aggregate nor an alias.
+    Where,
+    /// A `GROUP BY` key: an alias after a column, of an item that holds no aggregate.
+    Key,
+    /// A `HAVING` or a sort key: an aggregate, in an aggregate query, and an alias after
+    /// a column.
+    Having,
+}
+
 /// What expressions are bound against: the source's columns, the name its table goes
-/// by, the collations of the handle, and the values of the parameters.
+/// by, the collations of the handle, and the values of the parameters; for a query, its
+/// aliased items; for an aggregate query, the aggregates bound so far.
 pub(in crate::sql) struct Binder<'a> {
     collations: &'a Collations,
     columns: &'a [Column],
     goes_by: &'a str,
     params: &'a Params,
     uses: &'a mut Uses,
+    /// The aggregates, in the order bound; `None` for a query that groups nothing.
+    aggregates: Option<Vec<Aggregate>>,
+    /// The aliased select items.
+    aliases: Vec<Alias>,
+    /// Whether an aggregate may be bound in the part bound now.
+    may_aggregate: bool,
+    /// Whether a bare name that is no column finds an alias in the part bound now.
+    may_alias: bool,
+    /// Whether the binder is inside an aggregate's argument.
+    inside: bool,
 }
 
 impl<'a> Binder<'a> {
@@ -182,16 +319,65 @@ impl<'a> Binder<'a> {
             goes_by,
             params,
             uses,
+            aggregates: None,
+            aliases: Vec::new(),
+            may_aggregate: false,
+            may_alias: false,
+            inside: false,
         }
     }
 
     /// The binder for what names no column, a `LIMIT` and its `OFFSET`: the same name
-    /// to go by, collations and parameters, and no columns.
+    /// to go by, collations and parameters, and no columns, aggregate or alias.
     pub(in crate::sql) fn without_columns(self) -> Self {
         Self {
             columns: &[],
+            aggregates: None,
+            aliases: Vec::new(),
+            may_aggregate: false,
+            may_alias: false,
             ..self
         }
+    }
+
+    /// Makes the query an aggregate query: an aggregate is bound where its [`Part`]
+    /// lets one stand.
+    pub(in crate::sql) fn grouping(&mut self) {
+        self.aggregates = Some(Vec::new());
+    }
+
+    /// Says which part of the query is bound next.
+    pub(in crate::sql) fn part(&mut self, part: Part) {
+        let grouping = self.aggregates.is_some();
+        (self.may_aggregate, self.may_alias) = match part {
+            Part::Item => (grouping, false),
+            Part::Where => (false, false),
+            Part::Key => (false, true),
+            Part::Having => (grouping, true),
+        };
+    }
+
+    /// Keeps an aliased select item, for the parts that name one.
+    pub(in crate::sql) fn push_alias(&mut self, alias: Alias) {
+        self.aliases.push(alias);
+    }
+
+    /// The aliased select items kept.
+    pub(in crate::sql) fn aliases(&self) -> &[Alias] {
+        &self.aliases
+    }
+
+    /// How many aggregates have been bound.
+    pub(in crate::sql) fn aggregate_count(&self) -> usize {
+        self.aggregates.as_ref().map_or(0, Vec::len)
+    }
+
+    /// The aggregates bound, in the order bound; none for a query that groups nothing.
+    pub(in crate::sql) fn take_aggregates(&mut self) -> Vec<Aggregate> {
+        self.aggregates
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Binds `expr`, which [`check_supported`] has let through.
@@ -251,7 +437,22 @@ impl<'a> Binder<'a> {
         if let Some(table) = table {
             names::qualifier(table, self.goes_by)?;
         }
-        let i = names::column(self.columns, name)?;
+        let i = match names::column(self.columns, name) {
+            Ok(i) => i,
+            Err(err) => {
+                let no_column = matches!(
+                    err,
+                    Error::Name {
+                        kind: NameError::NoColumn,
+                        ..
+                    }
+                );
+                if table.is_none() && no_column && self.may_alias {
+                    return self.alias(name, err);
+                }
+                return Err(Box::new(err));
+            }
+        };
         let column = &self.columns[i];
         let mut typed = Typed::new(Bound::Column(i), Some(column.ty()));
         if column.ty() == Type::Text {
@@ -259,6 +460,21 @@ impl<'a> Binder<'a> {
             typed.collation = Some(Box::new(Origin::Column(collation.to_string())));
         }
         Ok(typed)
+    }
+
+    /// A bare name that is no column, as a select item's alias: the item's bound value
+    /// copied, with its type and its collation. One that holds an aggregate is refused
+    /// where none may stand, at the name; `none`, the column's refusal, is given back
+    /// for a name that is no alias either.
+    fn alias(&self, name: &Ident, none: Error) -> Bind {
+        let Some(alias) = alias_of(name, &self.aliases)? else {
+            return Err(Box::new(none));
+        };
+        if alias.aggregate && !self.may_aggregate {
+            let what = if self.inside { INSIDE } else { OUTSIDE };
+            return Err(invalid(what, name.span));
+        }
+        Ok(alias.typed.clone())
     }
 
     fn unary(&mut self, expr: &Expr) -> Bind {
@@ -519,7 +735,8 @@ impl<'a> Binder<'a> {
     /// A call of a scalar function (`docs/sql-functions-plan.md`, section 3): its name,
     /// then `*`, `DISTINCT` and the number of arguments, all before any argument is
     /// bound; then each argument bound and its type checked from left to right, as
-    /// soon as it is known. Its result has no collation.
+    /// soon as it is known. Its result has no collation. A call of an aggregate is
+    /// bound by [`Self::aggregate`].
     fn call(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Function {
             name,
@@ -531,7 +748,7 @@ impl<'a> Binder<'a> {
         };
         let function = match names::function(name)? {
             Named::Scalar(function) => function,
-            Named::Aggregate => return self.refused(expr),
+            Named::Aggregate(function) => return self.aggregate(expr, function),
         };
         let FunctionArgs::List(args) = args else {
             return Err(invalid(
@@ -595,6 +812,72 @@ impl<'a> Binder<'a> {
             span: expr.span,
         };
         Ok(self.fold(bound, function.result(&types)))
+    }
+
+    /// A call of an aggregate (`docs/sql-aggregates-plan.md`, sections 4 and 8): `*`
+    /// and the number of arguments, at the call; then its argument, bound against the
+    /// source's columns alone with no aggregate in it, its type and, where its values
+    /// are compared, its collation, at the argument. It is pushed to the list, and
+    /// stands for the position after the source's columns and the aggregates before it,
+    /// with the aggregate's type and no collation. It is never folded.
+    fn aggregate(&mut self, expr: &Expr, function: AggregateFn) -> Bind {
+        let ExprKind::Function { distinct, args, .. } = &expr.kind else {
+            unreachable!("aggregate() is given a call");
+        };
+        if !self.may_aggregate {
+            // The walk refuses an aggregate where none may stand, before the binder.
+            let what = if self.inside { INSIDE } else { OUTSIDE };
+            return Err(invalid(what, expr.span));
+        }
+        let arg = match args {
+            FunctionArgs::Wildcard if function == AggregateFn::Count => None,
+            FunctionArgs::Wildcard => {
+                return Err(invalid(
+                    "`*` as the argument of a function that is not `count`",
+                    expr.span,
+                ));
+            }
+            FunctionArgs::List(args) if args.len() == 1 => Some(&args[0]),
+            FunctionArgs::List(_) => return Err(invalid(function.count_text(), expr.span)),
+        };
+        let (arg, ty, collation) = match arg {
+            None => (None, None, None),
+            Some(arg) => {
+                let outer = (self.may_aggregate, self.inside);
+                (self.may_aggregate, self.inside) = (false, true);
+                let typed = self.bind(arg);
+                (self.may_aggregate, self.inside) = outer;
+                let typed = typed?;
+                if let Some(ty) = typed.ty
+                    && let Err(what) = function.takes(ty)
+                {
+                    return Err(Box::new(Error::Type {
+                        what,
+                        found: vec![typed.ty],
+                        span: arg.span,
+                    }));
+                }
+                let collation = if function.orders() || *distinct {
+                    typed.key_collation(self.collations, arg.span)?
+                } else {
+                    None
+                };
+                (Some(*typed.bound), typed.ty, collation)
+            }
+        };
+        let aggregates = self
+            .aggregates
+            .as_mut()
+            .expect("an aggregate may stand only in an aggregate query");
+        let at = self.columns.len() + aggregates.len();
+        aggregates.push(Aggregate {
+            function,
+            arg,
+            distinct: *distinct,
+            collation,
+            span: expr.span,
+        });
+        Ok(Typed::new(Bound::Column(at), function.result(ty)))
     }
 
     /// `value [NOT] LIKE pattern [ESCAPE escape]` (`docs/sql-functions-plan.md`, sections

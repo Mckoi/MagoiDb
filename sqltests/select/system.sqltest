@@ -88,3 +88,26 @@ test an-order-and-a-limit-on-a-system-table {
         'columns', 'nullable'
     }
 }
+
+# count(*) and a GROUP BY over a system table (docs/sql-aggregates-plan.md, section
+# 13): it is scanned, and its first row is the first in its module's order.
+test count-and-group-by-on-a-system-table {
+    SELECT count(*), min(name), max(name) FROM system.tables;
+    @columns "count(*)" INTEGER, "min(name)" TEXT, "max(name)" TEXT
+    @rows {
+        4, 'columns', 'tables'
+    }
+    SELECT table_name, count(*) FROM system.columns WHERE schema = 'system' GROUP BY table_name ORDER BY count(*) DESC, table_name;
+    @columns table_name TEXT, "count(*)" INTEGER
+    @rows ordered {
+        'columns', 7
+        'indexes', 7
+        'index_columns', 5
+        'tables', 2
+    }
+    SELECT DISTINCT schema FROM system.tables;
+    @columns schema TEXT
+    @rows {
+        'system'
+    }
+}

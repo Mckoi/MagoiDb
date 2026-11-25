@@ -1,6 +1,8 @@
 # The parts of a write the layer does not run (docs/sql-writes-plan.md, sections 6 and
 # 10): a column's position in a write's ORDER BY (docs/sql-order-limit-plan.md,
-# section 3), and the parts of a source query; and the order of refusals.
+# section 3), an aggregate in any expression of a write but a source query's select
+# items, HAVING and ORDER BY (docs/sql-aggregates-plan.md, section 5), and the parts of
+# a source query; and the order of refusals.
 
 setup t {
     CREATE TABLE t (a INTEGER, b TEXT);
@@ -23,10 +25,10 @@ test a-position-in-order-by {
 test the-tail-in-the-order-of-refusals {
     DELETE FROM nope WHERE count(a) ORDER BY 1 LIMIT 1;
                            ^^^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     UPDATE nope SET x = sum(1) ORDER BY 1 LIMIT 1;
                         ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     UPDATE nope SET x = lower(1) ORDER BY 1 LIMIT 1;
                                           ^
     @error Unsupported "a column's position in ORDER BY"
@@ -35,7 +37,7 @@ test the-tail-in-the-order-of-refusals {
     @error Unsupported "a column's position in ORDER BY"
     DELETE FROM nope ORDER BY a LIMIT max(1);
                                       ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     DELETE FROM nope ORDER BY a LIMIT f(1);
                 ^^^^
     @error Name NoTable "nope"
@@ -66,16 +68,22 @@ test forms-not-run {
     @error Unsupported "REGEXP"
     UPDATE t SET a = count(a) WHERE b REGEXP 'a%';
                      ^^^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     INSERT INTO t VALUES (1, 'a'), (2, min('b'));
                                        ^^^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     UPDATE t SET a = abs(a, 1) WHERE b = 'a';
                      ^^^^^^^^^
     @error Invalid "`abs` takes one argument"
     DELETE FROM t WHERE f(b);
                         ^
     @error Name NoFunction "f"
+    DELETE FROM t ORDER BY max(a) LIMIT 1;
+                           ^^^^^^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
+    UPDATE t SET a = 1 ORDER BY a LIMIT count(*);
+                                        ^^^^^^^^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
 }
 
 # A source query is refused as a query is.
@@ -89,16 +97,19 @@ test the-parts-of-a-source-query {
     @error Unsupported "a column's position in ORDER BY"
     INSERT INTO nope SELECT a, b FROM t LIMIT sum(1);
                                               ^^^^^^
-    @error Unsupported "an aggregate function"
-    INSERT INTO t SELECT DISTINCT a, b FROM t;
-    @error Unsupported "DISTINCT"
-    @span none
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     INSERT INTO t SELECT t.a, u.b FROM t, t AS u;
                                           ^
     @error Unsupported "a second table in FROM"
+    INSERT INTO nope SELECT a, b FROM t WHERE avg(a) > 1;
+                                              ^^^^^^
+    @error Invalid "an aggregate function in `WHERE`"
+    INSERT INTO nope SELECT a, b FROM t HAVING max(a) > 1;
+                                               ^^^^^^^^^^
+    @error Invalid "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items"
     INSERT INTO nope SELECT avg(a) FROM t;
-                            ^^^^^^
-    @error Unsupported "an aggregate function"
+                ^^^^
+    @error Name NoTable "nope"
     INSERT INTO nope SELECT lower(a) FROM t;
                 ^^^^
     @error Name NoTable "nope"
@@ -113,7 +124,7 @@ test forms-come-before-the-target {
     @error Unsupported "REGEXP"
     INSERT INTO nope (x) VALUES (max(1));
                                  ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     INSERT INTO nope (x) VALUES (f(1));
                 ^^^^
     @error Name NoTable "nope"

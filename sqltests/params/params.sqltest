@@ -153,9 +153,13 @@ test the-order-of-refusals {
                   ^^^^
     @error Name NoTable "nope"
     @params 1, 2
+    SELECT ? FROM nope WHERE count(?) > 1;
+                             ^^^^^^^^
+    @error Invalid "an aggregate function in `WHERE`"
+    @params 1, 2
     SELECT count(?) FROM nope;
-           ^^^^^^^^
-    @error Unsupported "an aggregate function"
+                         ^^^^
+    @error Name NoTable "nope"
     @params 1, 2
     SELECT f(?) FROM nope;
                      ^^^^
@@ -280,4 +284,30 @@ test a-parameter-as-a-pattern {
     SELECT x FROM one WHERE t LIKE ?;
                                    ^
     @error Type "`LIKE` takes TEXT" INTEGER
+}
+
+# Parameters in an aggregate query (docs/sql-aggregates-plan.md, section 8): in a
+# select item, a key, an aggregate's argument and a HAVING, numbered in the order of
+# the text; one in an aliased item numbered once, however often the alias is named.
+@setup one
+test in-an-aggregate-query {
+    INSERT INTO one VALUES (2, 'b'), (3, 'a');
+    @params 10, 2, 1
+    SELECT x / ?, sum(x * ?) FROM one GROUP BY x / ?1 HAVING count(*) >= ?3;
+    @columns "x / ?" INTEGER, "sum(x * ?)" INTEGER
+    @rows {
+        0, 12
+    }
+    @params 2, 0
+    SELECT x / ? AS d, count(*) FROM one GROUP BY d HAVING d > ? ORDER BY -d;
+    @columns d INTEGER, "count(*)" INTEGER
+    @rows ordered {
+        1, 2
+    }
+    @params 1
+    SELECT t, count(*) FROM one GROUP BY t HAVING count(*) > ?;
+    @columns t TEXT, "count(*)" INTEGER
+    @rows {
+        'a', 2
+    }
 }

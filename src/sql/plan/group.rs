@@ -1,0 +1,133 @@
+//! Planning an aggregate query and a `SELECT DISTINCT` (`docs/sql-aggregates-plan.md`,
+//! sections 6 to 13), once [`query`](super::query) has bound their select items and
+//! their `WHERE`: the keys of the `GROUP BY`, the `HAVING`, the sort keys and the
+//! window, and the read.
+//!
+//! - **A key** is bound against the source's columns, a bare name that is no column
+//!   finding a select item's alias (of an item with no aggregate), and its TEXT values
+//!   compared by a sort key's collation rule. A key that is a constant is kept: it
+//!   divides nothing, and the query still has a `GROUP BY`.
+//! - **The `HAVING` and the sort keys** are bound against the group row of an
+//!   aggregate query, an aggregate in them joining it; for a plain `SELECT DISTINCT`
+//!   the sort keys are bound against the source row, as a plain query's.
+//! - **The read**: the `WHERE` picks an index as any `WHERE` does, and its ids are
+//!   read in row id order, [`Ids::Sorted`], so that what depends on the order rows
+//!   arrive in (a group's first row, a REAL `sum`, the row a `DISTINCT` keeps) is the
+//!   same by any access. Nothing of the tail reaches the read: no index is picked for
+//!   an order, and the read never stops early.
+
+use sqlparse::ast::Query;
+
+use super::{Access, Group, Ids, Key, Node, Output, Source, index, order};
+use crate::model::tables::{Collations, Type};
+use crate::sql::Error;
+use crate::sql::expr::Bound;
+use crate::sql::expr::aggregate::Aggregate;
+use crate::sql::expr::bind::{Binder, Part};
+use crate::sql::expr::func::AggregateFn;
+
+/// What [`query`](super::query) made of a query before the `GROUP BY`: whether it is
+/// an aggregate query, its select items, its `WHERE`, and for a `SELECT DISTINCT` the
+/// collation each result column is compared by.
+pub(super) struct Before {
+    pub(super) grouped: bool,
+    pub(super) output: Vec<Output>,
+    pub(super) filter: Option<Bound>,
+    pub(super) distinct: Option<Vec<Option<String>>>,
+}
+
+/// Plans the rest of `query`, an aggregate query or a `SELECT DISTINCT`, on `source`,
+/// with `binder`, which bound what `before` holds.
+pub(super) fn planned(
+    source: Source,
+    mut binder: Binder<'_>,
+    collations: &Collations,
+    query: &Query,
+    before: Before,
+) -> Result<Node, Error> {
+    let Before {
+        grouped,
+        output,
+        filter,
+        distinct,
+    } = before;
+    let select = &query.select;
+    binder.part(Part::Key);
+    let mut keys = Vec::with_capacity(select.group_by.len());
+    for expr in &select.group_by {
+        let typed = binder.bind(expr).map_err(|e| *e)?;
+        let collation = typed.key_collation(collations, expr.span)?;
+        keys.push(Key {
+            value: *typed.bound,
+            collation,
+            descending: false,
+        });
+    }
+    binder.part(Part::Having);
+    let having = match &select.having {
+        Some(having) => {
+            let typed = binder.bind(having).map_err(|e| *e)?;
+            if !matches!(typed.ty, None | Some(Type::Boolean)) {
+                return Err(Error::Type {
+                    what: "`HAVING` takes a BOOLEAN",
+                    found: vec![typed.ty],
+                    span: having.span,
+                });
+            }
+            Some(*typed.bound)
+        }
+        None => None,
+    };
+    let order = order::keys(&mut binder, collations, &query.order_by)?;
+    let aggregates = binder.take_aggregates();
+    let mut binder = binder.without_columns();
+    let window = order::window(&mut binder, collations, query.limit.as_ref())?;
+    let (access, filter) = match (&source, filter) {
+        (Source::Table(table), Some(filter)) => {
+            let picked = index::pick(table, collations, filter);
+            (in_row_id_order(picked.access), picked.filter)
+        }
+        (_, filter) => (Access::Scan, filter),
+    };
+    let group = grouped.then(|| Group {
+        keys,
+        shown: shown(&aggregates),
+        aggregates,
+        having,
+    });
+    Ok(Node::Query {
+        source,
+        access,
+        filter,
+        output,
+        order,
+        window,
+        group,
+        distinct,
+    })
+}
+
+/// The one `min` or `max` among `aggregates` whose row a group shows, if there is
+/// exactly one: each written counts, the same one written twice included.
+fn shown(aggregates: &[Aggregate]) -> Option<usize> {
+    let mut extremes = aggregates
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a.function, AggregateFn::Min | AggregateFn::Max));
+    match (extremes.next(), extremes.next()) {
+        (Some((i, _)), None) => Some(i),
+        _ => None,
+    }
+}
+
+/// `access` with its ids read in row id order.
+fn in_row_id_order(access: Access) -> Access {
+    match access {
+        Access::Index { index, ranges, .. } => Access::Index {
+            index,
+            ranges,
+            ids: Ids::Sorted,
+        },
+        Access::Scan => Access::Scan,
+    }
+}

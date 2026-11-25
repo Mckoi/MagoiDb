@@ -18,103 +18,85 @@
 
 use std::ops::Bound as Edge;
 
-use sqlparse::ast::{Expr, ExprKind, Ident, Limit, OrderByItem, SortOrder};
+use sqlparse::ast::{Expr, ExprKind, Limit, OrderByItem, SortOrder};
 
 use super::index::{Picked, can_open, own_collation};
 use super::{Access, Ids, Key, Range, Window};
 use crate::model::tables::{Collations, Column, Index, Table, Type, Value};
+use crate::sql::Error;
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Binder, Typed, check_supported};
+use crate::sql::expr::bind::{Binder, Place, alias_of, check_supported};
 use crate::sql::expr::eval::eval;
-use crate::sql::{Error, NameError};
-
-/// A select item named with `AS`, as an `ORDER BY` can name it: the alias as written,
-/// and the item bound, its type and its collation kept.
-pub(super) struct Alias {
-    pub(super) name: Ident,
-    pub(super) typed: Typed,
-}
 
 /// Refuses, reading nothing, what the layer does not run in a tail: each item of the
 /// `ORDER BY` in turn (a bare integer, a column's position, at the literal; then its
-/// forms of expression), then the `LIMIT`'s forms, then the `OFFSET`'s. The one
-/// negative literal, `-9223372036854775808`, which the parser makes of a `-` and its
-/// digits, is a negation as `-1` is, and a constant.
-pub(super) fn check_forms(order_by: &[OrderByItem], limit: Option<&Limit>) -> Result<(), Error> {
+/// forms of expression, in `place`: an aggregate query's takes an aggregate, a plain
+/// query's and a write's do not), then the `LIMIT`'s forms, then the `OFFSET`'s. The
+/// one negative literal, `-9223372036854775808`, which the parser makes of a `-` and
+/// its digits, is a negation as `-1` is, and a constant.
+pub(super) fn check_forms(
+    order_by: &[OrderByItem],
+    limit: Option<&Limit>,
+    place: Place,
+) -> Result<(), Error> {
     for item in order_by {
-        if matches!(item.expr.kind, ExprKind::Integer(i) if i >= 0) {
-            return Err(Error::Unsupported {
-                what: "a column's position in ORDER BY",
-                span: Some(item.expr.span),
-            });
-        }
-        check_supported(&item.expr)?;
+        check_position(&item.expr, "a column's position in ORDER BY")?;
+        check_supported(&item.expr, place)?;
     }
     if let Some(limit) = limit {
-        check_supported(&limit.count)?;
+        check_supported(&limit.count, Place::Elsewhere)?;
         if let Some(offset) = &limit.offset {
-            check_supported(offset)?;
+            check_supported(offset, Place::Elsewhere)?;
         }
     }
     Ok(())
 }
 
+/// Refuses a bare integer, a column's position in an `ORDER BY` or a `GROUP BY`, as
+/// `what`, at the literal: parentheses leave no node.
+pub(super) fn check_position(expr: &Expr, what: &'static str) -> Result<(), Error> {
+    if matches!(expr.kind, ExprKind::Integer(i) if i >= 0) {
+        return Err(Error::Unsupported {
+            what,
+            span: Some(expr.span),
+        });
+    }
+    Ok(())
+}
+
 /// The sort keys of `order_by`, from left to right, bound by `binder` against the
-/// source's columns, a bare name first against `aliases`. A key that folds to a
-/// constant is checked and then left out.
+/// source's columns, or an aggregate query's group row. A key that is a bare name with
+/// no qualifier is first found among the binder's aliases, and is then its item; inside
+/// any other key, a bare name finds a column first, then an alias, as the binder does.
+/// A key that folds to a constant is checked and then left out.
 pub(super) fn keys(
     binder: &mut Binder<'_>,
     collations: &Collations,
     order_by: &[OrderByItem],
-    aliases: &[Alias],
 ) -> Result<Vec<Key>, Error> {
     let mut keys = Vec::with_capacity(order_by.len());
     for item in order_by {
-        let bound;
-        let typed = match alias_of(&item.expr, aliases)? {
-            Some(alias) => &alias.typed,
-            None => {
-                bound = binder.bind(&item.expr).map_err(|e| *e)?;
-                &bound
+        let whole = match &item.expr.kind {
+            ExprKind::Column { table: None, name } => {
+                alias_of(name, binder.aliases())?.map(|alias| alias.typed.clone())
             }
+            _ => None,
+        };
+        let typed = match whole {
+            Some(typed) => typed,
+            None => binder.bind(&item.expr).map_err(|e| *e)?,
         };
         let collation = typed.key_collation(collations, item.expr.span)?;
         if typed.bound.is_const() {
             continue;
         }
         keys.push(Key {
-            value: (*typed.bound).clone(),
+            value: *typed.bound,
             collation,
             descending: item.order == SortOrder::Desc,
         });
     }
     Ok(keys)
-}
-
-/// The select item a sort key names by its alias: only a bare name with no qualifier,
-/// the whole of the key, by the rule of names. A name spelled as written is taken,
-/// else, unquoted, one alias that matches it without regard to ASCII case; several of
-/// either are [`NameError::Ambiguous`].
-fn alias_of<'a>(expr: &Expr, aliases: &'a [Alias]) -> Result<Option<&'a Alias>, Error> {
-    let ExprKind::Column { table: None, name } = &expr.kind else {
-        return Ok(None);
-    };
-    let one = |matches: Vec<&'a Alias>| match matches.as_slice() {
-        [] => Ok(None),
-        [alias] => Ok(Some(*alias)),
-        _ => Err(Error::name(NameError::Ambiguous, &name.name, name.span)),
-    };
-    let exact: Vec<&Alias> = aliases
-        .iter()
-        .filter(|a| a.name.name == name.name)
-        .collect();
-    if !exact.is_empty() || name.quoted {
-        return one(exact);
-    }
-    one(aliases
-        .iter()
-        .filter(|a| a.name.name.eq_ignore_ascii_case(&name.name))
-        .collect())
 }
 
 /// The window of `limit`: the count, then the offset, each bound by `binder`, which

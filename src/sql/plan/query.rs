@@ -6,23 +6,30 @@
 //! index holds the order of a `LIMIT`'s keys, and by a scan of every row otherwise
 //! (`docs/index-picking-plan.md`).
 //!
+//! **An aggregate query and `SELECT DISTINCT`** (`docs/sql-aggregates-plan.md`): a
+//! query with a `GROUP BY` or an aggregate in a select item is an aggregate query, and
+//! its select items, `HAVING` and sort keys read a group row. It and a `SELECT
+//! DISTINCT` are planned here up to the `WHERE`, and then by [`group`].
+//!
 //! **The order of refusals.** What is not supported, by a walk that reads nothing:
 //! the parts of the query in the order written, then the forms of its expressions,
-//! the select items', the `WHERE`'s, the `ORDER BY` items' (a position among them, at
-//! its item), the `LIMIT`'s and the `OFFSET`'s. Then the table. Then the select items,
-//! the `WHERE` and each sort key, bound from left to right; then the `LIMIT` and the
-//! `OFFSET`. A value no parameter used is refused last, by the dispatch.
+//! the select items', the `WHERE`'s, the `GROUP BY`'s (a position among them, at its
+//! item), the `HAVING`'s (on a query that groups nothing, the `HAVING` itself), the
+//! `ORDER BY` items' (a position among them, at its item), the `LIMIT`'s and the
+//! `OFFSET`'s, an aggregate refused where none may stand. Then the table. Then the
+//! select items, the `WHERE`, each key of the `GROUP BY`, the `HAVING` and each sort
+//! key, bound from left to right; then the `LIMIT` and the `OFFSET`. A value no
+//! parameter used is refused last, by the dispatch.
 
 use sqlparse::Span;
 use sqlparse::ast::{Expr, ExprKind, QualifiedName, Query, Select, SelectItem, TableRef};
 
 use super::index::Picked;
-use super::order::{self, Alias};
-use super::{Access, Node, Output, Source, index};
+use super::{Access, Node, Output, Source, group, index, order};
 use crate::magoi::Connector;
-use crate::model::tables::{Column, Tx, Type};
+use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Tx, Type};
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Binder, check_supported};
+use crate::sql::expr::bind::{Alias, Binder, Part, Place, check_supported};
 use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, Params, names};
 
@@ -35,23 +42,31 @@ pub(super) fn query<C: Connector>(
     params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
-    check(query)?;
-    checked(tx, text, query, params, uses)
+    let grouped = check(query)?;
+    checked(tx, text, query, grouped, params, uses)
 }
 
 /// Refuses what the layer does not run in `query`, reading nothing: its parts in the
-/// order written, then the forms of its expressions.
-pub(super) fn check(query: &Query) -> Result<(), Error> {
+/// order written, then the forms of its expressions. Gives whether it is an aggregate
+/// query: one with a `GROUP BY`, or an aggregate in a select item.
+pub(super) fn check(query: &Query) -> Result<bool, Error> {
     check_parts(query)?;
-    check_forms(&query.select)?;
-    order::check_forms(&query.order_by, query.limit.as_ref())
+    let grouped = check_forms(&query.select)?;
+    let place = if grouped {
+        Place::Aggregates
+    } else {
+        Place::PlainOrder
+    };
+    order::check_forms(&query.order_by, query.limit.as_ref(), place)?;
+    Ok(grouped)
 }
 
-/// Plans `query`, which [`check`] has let through.
+/// Plans `query`, which [`check`] has let through and found `grouped` or not.
 pub(super) fn checked<C: Connector>(
     tx: &Tx<C>,
     text: &str,
     query: &Query,
+    grouped: bool,
     params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
@@ -67,26 +82,46 @@ pub(super) fn checked<C: Connector>(
     let columns = source.columns();
     let collations = tx.db().collations();
     let mut binder = Binder::new(collations, &columns, &goes_by, params, uses);
-    let mut output = Vec::new();
-    // The aliased items, kept for the `ORDER BY` alone.
-    let mut aliases = (!query.order_by.is_empty()).then(Vec::new);
+    if grouped {
+        binder.grouping();
+    }
+    let mut made = Made {
+        output: Vec::new(),
+        // The aliased items, kept for the parts that can name one.
+        keep_aliases: !query.order_by.is_empty()
+            || !select.group_by.is_empty()
+            || select.having.is_some(),
+        distinct: select.distinct.then(Vec::new),
+        star: name.name.span,
+    };
+    binder.part(Part::Item);
     for item in &select.projection {
         items(
             &mut binder,
+            collations,
             text,
             &columns,
             &goes_by,
             item,
-            &mut output,
-            &mut aliases,
+            &mut made,
         )?;
     }
+    binder.part(Part::Where);
     let filter = match &select.selection {
         Some(selection) => Some(selection_of(&mut binder, selection)?),
         None => None,
     };
-    let aliases = aliases.unwrap_or_default();
-    let keys = order::keys(&mut binder, collations, &query.order_by, &aliases)?;
+    if grouped || made.distinct.is_some() {
+        let before = group::Before {
+            grouped,
+            output: made.output,
+            filter,
+            distinct: made.distinct,
+        };
+        return group::planned(source, binder, collations, query, before);
+    }
+    binder.part(Part::Having);
+    let keys = order::keys(&mut binder, collations, &query.order_by)?;
     let mut binder = binder.without_columns();
     let window = order::window(&mut binder, collations, query.limit.as_ref())?;
     // A system table has no index, and is always scanned.
@@ -107,9 +142,11 @@ pub(super) fn checked<C: Connector>(
         source,
         access,
         filter,
-        output,
+        output: made.output,
         order,
         window,
+        group: None,
+        distinct: None,
     })
 }
 
@@ -130,9 +167,6 @@ pub(super) fn selection_of(binder: &mut Binder<'_>, selection: &Expr) -> Result<
 /// Refuses the first part of the query the layer does not run, in the order written.
 fn check_parts(query: &Query) -> Result<(), Error> {
     let select = &query.select;
-    if select.distinct {
-        return unsupported("DISTINCT", None);
-    }
     // `FROM` in the order written: the first item's table, its joins, then a second
     // item.
     let item = &select.from[0];
@@ -145,12 +179,6 @@ fn check_parts(query: &Query) -> Result<(), Error> {
     if let Some(second) = select.from.get(1) {
         return unsupported("a second table in FROM", Some(table_span(&second.table)));
     }
-    if let Some(first) = select.group_by.first() {
-        return unsupported("GROUP BY", Some(first.span));
-    }
-    if let Some(having) = &select.having {
-        return unsupported("HAVING", Some(having.span));
-    }
     if !query.compounds.is_empty() {
         return unsupported("UNION", None);
     }
@@ -158,17 +186,33 @@ fn check_parts(query: &Query) -> Result<(), Error> {
 }
 
 /// Refuses the first form of expression the layer does not run: in the select items,
-/// then in the `WHERE`.
-fn check_forms(select: &Select) -> Result<(), Error> {
+/// the `WHERE`, the `GROUP BY` and the `HAVING`, in that order. Gives whether the query
+/// is an aggregate query, which a `HAVING` needs: on any other it is refused, at its
+/// expression, before its forms are walked.
+fn check_forms(select: &Select) -> Result<bool, Error> {
+    let mut grouped = !select.group_by.is_empty();
     for item in &select.projection {
         if let SelectItem::Expr { expr, .. } = item {
-            check_supported(expr)?;
+            grouped |= check_supported(expr, Place::Aggregates)?;
         }
     }
     if let Some(selection) = &select.selection {
-        check_supported(selection)?;
+        check_supported(selection, Place::Where)?;
     }
-    Ok(())
+    for key in &select.group_by {
+        order::check_position(key, "a column's position in GROUP BY")?;
+        check_supported(key, Place::Elsewhere)?;
+    }
+    if let Some(having) = &select.having {
+        if !grouped {
+            return Err(Error::Invalid {
+                what: "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items",
+                span: having.span,
+            });
+        }
+        check_supported(having, Place::Aggregates)?;
+    }
+    Ok(grouped)
 }
 
 /// The table `name` names: with no qualifier, a table of the partition; with
@@ -187,24 +231,37 @@ fn source<C: Connector>(tx: &Tx<C>, name: &QualifiedName) -> Result<Source, Erro
     }
 }
 
-/// The result columns of one select item, pushed to `output`; and an item named with
-/// `AS`, pushed to `aliases` if it is `Some`.
+/// What the select items make: the result columns; whether an item named with `AS` is
+/// kept as an [`Alias`] in the binder; for `SELECT DISTINCT`, the collation each result
+/// column is compared by; and the span a collation of `*`'s columns is refused at, the
+/// table's name.
+struct Made {
+    output: Vec<Output>,
+    keep_aliases: bool,
+    distinct: Option<Vec<Option<String>>>,
+    star: Span,
+}
+
+/// The result columns of one select item, pushed to `made`; an item named with `AS`,
+/// kept by the binder if `made` says so; and for `SELECT DISTINCT` the collation of
+/// each, as a sort key's: written, else a column's own, else `binary`.
 fn items(
     binder: &mut Binder<'_>,
+    collations: &Collations,
     text: &str,
     columns: &[Column],
     goes_by: &str,
     item: &SelectItem,
-    output: &mut Vec<Output>,
-    aliases: &mut Option<Vec<Alias>>,
+    made: &mut Made,
 ) -> Result<(), Error> {
     match item {
-        SelectItem::Wildcard => output.extend(all(columns)),
+        SelectItem::Wildcard => all(collations, columns, made.star, made)?,
         SelectItem::QualifiedWildcard(table) => {
             names::qualifier(table, goes_by)?;
-            output.extend(all(columns));
+            all(collations, columns, table.span, made)?;
         }
         SelectItem::Expr { expr, alias } => {
+            let before = binder.aggregate_count();
             let typed = binder.bind(expr).map_err(|e| *e)?;
             let name = match (alias, &expr.kind) {
                 (Some(alias), _) => alias.name.to_string(),
@@ -213,31 +270,58 @@ fn items(
                 }
                 (None, _) => text_of(text, expr),
             };
+            if let Some(distinct) = &mut made.distinct {
+                distinct.push(typed.key_collation(collations, expr.span)?);
+            }
             let ty = typed.ty;
-            let value = match (alias, aliases.as_mut()) {
-                (Some(alias), Some(aliases)) => {
+            let value = match alias {
+                Some(alias) if made.keep_aliases => {
                     let value = (*typed.bound).clone();
-                    aliases.push(Alias {
+                    let aggregate = binder.aggregate_count() > before;
+                    binder.push_alias(Alias {
                         name: alias.clone(),
                         typed,
+                        aggregate,
                     });
                     value
                 }
                 _ => *typed.bound,
             };
-            output.push(Output { name, ty, value });
+            made.output.push(Output { name, ty, value });
         }
     }
     Ok(())
 }
 
-/// Every column of the source, in order, as `*` gives them.
-fn all(columns: &[Column]) -> impl Iterator<Item = Output> + '_ {
-    columns.iter().enumerate().map(|(i, column)| Output {
-        name: column.name().to_string(),
-        ty: Some(column.ty()),
-        value: crate::sql::expr::Bound::Column(i),
-    })
+/// Every column of the source, in order, as `*` gives them, pushed to `made`; for
+/// `SELECT DISTINCT`, each TEXT one's collation, one the handle lacks refused at `span`.
+fn all(
+    collations: &Collations,
+    columns: &[Column],
+    span: Span,
+    made: &mut Made,
+) -> Result<(), Error> {
+    for (i, column) in columns.iter().enumerate() {
+        if let Some(distinct) = &mut made.distinct {
+            let collation = match column.ty() {
+                Type::Text => {
+                    let name = column.collation().unwrap_or(DEFAULT_COLLATION);
+                    if !collations.contains(name) {
+                        return Err(Error::name(NameError::NoCollation, name, span));
+                    }
+                    Some(name.to_string())
+                }
+                _ => None,
+            };
+            distinct.push(collation);
+        }
+        made.output.push(Output {
+            name: column.name().to_string(),
+            ty: Some(column.ty()),
+            value: Bound::Column(i),
+        });
+    }
+    Ok(())
 }
 
 /// An expression's text, as written in the statement.

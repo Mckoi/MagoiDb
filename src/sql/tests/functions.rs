@@ -408,18 +408,20 @@ fn the_name_by_the_rule() {
         "f",
         Span::new(7, 8),
     );
-    // An aggregate is refused by the walk, before the table; an unknown name after it.
-    let text = "SELECT count(*) FROM nope";
-    assert_unsupported(
+    // An aggregate where none may stand is refused by the walk, before the table; one
+    // in a select item, and an unknown name, after it.
+    let text = "SELECT s FROM nope WHERE count(*) > 1";
+    assert_invalid(
         run(&mut tx, text),
-        "an aggregate function",
-        Some(at(text, "count(*)")),
+        "an aggregate function in `WHERE`",
+        at(text, "count(*)"),
     );
     let text = "SELECT MAX(s) FROM nope";
-    assert_unsupported(
+    assert_name(
         run(&mut tx, text),
-        "an aggregate function",
-        Some(at(text, "MAX(s)")),
+        NameError::NoTable,
+        "nope",
+        at(text, "nope"),
     );
     let text = "SELECT f(s) FROM nope";
     assert_name(

@@ -82,7 +82,85 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.push(("a chain of AND", n, text));
     out.extend(calls());
     out.extend(tails());
+    out.extend(aggregates());
     out.extend(writes());
+    out
+}
+
+/// Aggregates (`docs/sql-aggregates-plan.md`, section 17): the tallest expressions as
+/// an aggregate's argument, a chain of aggregates, the tallest as a key of a `GROUP
+/// BY` and as a `HAVING`, and an alias of the tallest item named in a key and in a
+/// `HAVING`, each also under `DISTINCT`.
+fn aggregates() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let mut both = |what: &'static str, n: usize, text: String| {
+        let distinct = text.replacen("SELECT ", "SELECT DISTINCT ", 1);
+        out.push((what, n, text));
+        out.push((what, n, distinct));
+    };
+    let (n, text) = tallest(200, |n| format!("SELECT sum(i{}) FROM t", " + i".repeat(n)));
+    both("an aggregate's argument: a chain of `+`", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT count(o{}) FROM t", " BETWEEN o AND o".repeat(n))
+    });
+    both("an aggregate's argument: a chain of BETWEEN", n, text);
+    let (n, text) = tallest(200, |n| format!("SELECT max({}i) FROM t", "- ".repeat(n)));
+    both("an aggregate's argument: unary `-` nested", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT count(*){} FROM t", " + count(*)".repeat(n))
+    });
+    both("a chain of `+` of aggregates", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT count(*) FROM t GROUP BY i{}", " + i".repeat(n))
+    });
+    both("a key: a chain of `+`", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t GROUP BY o{}",
+            " BETWEEN o AND o".repeat(n)
+        )
+    });
+    both("a key: a chain of BETWEEN", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t GROUP BY i HAVING o{}",
+            " BETWEEN o AND o".repeat(n)
+        )
+    });
+    both("a HAVING: a chain of BETWEEN", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t GROUP BY i HAVING {}count(*) > 0",
+            "NOT ".repeat(n)
+        )
+    });
+    both("a HAVING: NOT nested", n, text);
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i{} AS x, count(*) FROM t GROUP BY x HAVING x IS NOT NULL ORDER BY -x",
+            " + i".repeat(n)
+        )
+    });
+    both(
+        "an alias of a chain of `+` in a key, a HAVING and a sort key",
+        n,
+        text,
+    );
+    // An alias named inside a tall expression: its item's bound value is copied in, so
+    // the bound tree is about twice as tall as the parser lets an expression be.
+    let (n, text) = tallest(200, |n| {
+        let chain = " + i".repeat(n);
+        format!("SELECT i{chain} AS x FROM t ORDER BY x{chain}")
+    });
+    both("an alias inside a sort key's chain of `+`", n, text);
+    let (n, text) = tallest(200, |n| {
+        let chain = " + i".repeat(n);
+        format!(
+            "SELECT i{chain} AS x, count(*) FROM t GROUP BY x{chain} \
+             HAVING sum(x{chain}) IS NOT NULL"
+        )
+    });
+    both("an alias inside the chains of a key and a HAVING", n, text);
     out
 }
 
@@ -330,6 +408,34 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a sort key: unary `-` nested", 63),
             ("a LIMIT: a chain of `+`", 127),
             ("an OFFSET: unary `-` nested", 63),
+            ("an aggregate's argument: a chain of `+`", 126),
+            ("an aggregate's argument: a chain of `+`", 126),
+            ("an aggregate's argument: a chain of BETWEEN", 126),
+            ("an aggregate's argument: a chain of BETWEEN", 126),
+            ("an aggregate's argument: unary `-` nested", 61),
+            ("an aggregate's argument: unary `-` nested", 61),
+            ("a chain of `+` of aggregates", 127),
+            ("a chain of `+` of aggregates", 127),
+            ("a key: a chain of `+`", 127),
+            ("a key: a chain of `+`", 127),
+            ("a key: a chain of BETWEEN", 127),
+            ("a key: a chain of BETWEEN", 127),
+            ("a HAVING: a chain of BETWEEN", 127),
+            ("a HAVING: a chain of BETWEEN", 127),
+            ("a HAVING: NOT nested", 62),
+            ("a HAVING: NOT nested", 62),
+            (
+                "an alias of a chain of `+` in a key, a HAVING and a sort key",
+                127
+            ),
+            (
+                "an alias of a chain of `+` in a key, a HAVING and a sort key",
+                127
+            ),
+            ("an alias inside a sort key's chain of `+`", 127),
+            ("an alias inside a sort key's chain of `+`", 127),
+            ("an alias inside the chains of a key and a HAVING", 125),
+            ("an alias inside the chains of a key and a HAVING", 125),
             ("VALUES: a chain of `+`", 127),
             ("VALUES: unary `-` nested", 63),
             ("an assignment: a chain of `+`", 127),

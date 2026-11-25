@@ -320,7 +320,10 @@ fn a_source_query_with_a_tail() {
         sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
     );
     assert!(
-        plan.contains("descending: true }], window: Some(Window { offset: 0, count: 3 }) }"),
+        plan.contains(
+            "descending: true }], window: Some(Window { offset: 0, count: 3 }), group: None, \
+             distinct: None }"
+        ),
         "{plan}"
     );
     assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
@@ -330,4 +333,46 @@ fn a_source_query_with_a_tail() {
     let values: Vec<Vec<Value>> = stored.into_iter().map(|(_, v)| v).collect();
     let want = [(4, "d"), (3, "c"), (2, "b")].map(|(k, v)| vec![Value::Integer(k), Value::text(v)]);
     assert_eq!(values, want);
+}
+
+/// A source query that groups, and one with `DISTINCT` (`docs/sql-aggregates-plan.md`,
+/// section 14): its rows inserted in the order it gives them; the type of a result
+/// column refused at its select item.
+#[test]
+fn a_grouped_and_a_distinct_source_query() {
+    let (_c, _magoi, db) = setup_tables("sql_insert_grouped");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE s (k INTEGER, v TEXT)",
+        "INSERT INTO s VALUES (1, 'b'), (2, 'a'), (3, 'b'), (4, 'c')",
+        "CREATE TABLE u (v TEXT, n INTEGER)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let text = "INSERT INTO u SELECT v, count(*) FROM s GROUP BY v ORDER BY count(*) DESC, v";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    let values: Vec<Vec<Value>> = rows(&tx, "u").into_iter().map(|(_, v)| v).collect();
+    assert_eq!(
+        values,
+        vec![
+            vec![Value::text("b"), Value::Integer(2)],
+            vec![Value::text("a"), Value::Integer(1)],
+            vec![Value::text("c"), Value::Integer(1)]
+        ]
+    );
+    let text = "INSERT INTO u (v) SELECT DISTINCT v FROM s WHERE k > 1";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    // `max(id) + 1` runs, and makes a key no guard protects.
+    let text = "INSERT INTO u SELECT 'z', max(n) + 1 FROM u";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 1);
+    let text = "INSERT INTO u (n) SELECT avg(k) FROM s";
+    match run(&mut tx, text).unwrap_err() {
+        crate::sql::Error::Type { what, span, .. } => {
+            assert_eq!(
+                (what, &text[span.start..span.end]),
+                ("a value for an INTEGER column", "avg(k)")
+            );
+        }
+        err => panic!("{err:?}"),
+    }
 }

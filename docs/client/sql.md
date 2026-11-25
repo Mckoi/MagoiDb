@@ -2,12 +2,14 @@
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
 It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
-`DROP INDEX`; queries on one table, `SELECT <items> FROM <table> [WHERE <expression>]
-[ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]`, on a table of the partition or a
-system table, which reads the schema as rows; and the three writes, `INSERT`, `UPDATE`
-and `DELETE`, on one table of the partition, an `UPDATE` and a `DELETE` with the same
-`ORDER BY` and `LIMIT`. Their expressions take seventeen scalar functions and `LIKE`
-(sections 5.8 and 5.9). A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an
+`DROP INDEX`; queries on one table, `SELECT [DISTINCT] <items> FROM <table> [WHERE
+<expression>] [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count>
+[OFFSET <offset>]]`, on a table of the partition or a system table, which reads the
+schema as rows, with the five aggregates (`count`, `sum`, `avg`, `min`, `max`); and the
+three writes, `INSERT`, `UPDATE` and `DELETE`, on one table of the partition, an
+`UPDATE` and a `DELETE` with the same `ORDER BY` and `LIMIT`. Their expressions take
+seventeen scalar functions and `LIKE` (sections 5.8 to 5.10). A query, an `UPDATE` or a
+`DELETE` whose `WHERE` compares an
 indexed column with a constant, or matches it with a pattern that starts with literal
 text, reads through that index, and one whose `ORDER BY` an index holds, with a
 `LIMIT`, can read in that index's order and stop; any other reads its whole table.
@@ -17,7 +19,8 @@ you wish.
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
-`docs/sql-order-limit-plan.md` and `docs/sql-functions-plan.md` are the design. The dialect the parser takes is in
+`docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md` and
+`docs/sql-aggregates-plan.md` are the design. The dialect the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
@@ -129,11 +132,11 @@ through the unique key's index, `users_name_key`.
 | Variant | When |
 | --- | --- |
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
-| `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`DISTINCT`, `UNION`). |
+| `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`UNION`). |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, a call with another number of arguments than its function takes, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
-| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow`, `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
+| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
 | `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read; and of a write, a NULL for a NOT NULL column (`NotNull`, naming the column), a key a row the statement leaves alone holds (`Duplicate`, naming that row's id), a key two rows of the statement would take (`DuplicateRows`, naming their positions among the rows the statement writes, counted from 0: for an `INSERT` its rows in order, for an `UPDATE` the rows in the order its read gave them, which is not promised and names no row), a row too long (`RowTooLong`), a lease of row ids in doubt (`LeaseInDoubt`). None has a span. `tables::Error::of(&err)` finds the model's own. |
 
@@ -169,8 +172,9 @@ match sql::execute(&mut tx, &sql::prepare("SELECT 10 / (id - 1) FROM users")?, &
 
 What is not listed is refused, `Unsupported`, with its span.
 
-**`SELECT item, ... FROM [system.]table [[AS] alias] [WHERE expression] [ORDER BY key
-[ASC | DESC], ...] [LIMIT count [OFFSET offset]]`**
+**`SELECT [DISTINCT | ALL] item, ... FROM [system.]table [[AS] alias] [WHERE expression]
+[GROUP BY key, ...] [HAVING expression] [ORDER BY key [ASC | DESC], ...] [LIMIT count
+[OFFSET offset]]`**
 
 | Part | What it does |
 | --- | --- |
@@ -180,31 +184,39 @@ What is not listed is refused, `Unsupported`, with its span.
 | `FROM table` | A table of the partition. With the qualifier `system`, a system table (section 7); any other qualifier is `NoSchema`. A name with no qualifier never finds a system table. |
 | `AS alias` | The name the table goes by in expressions, in place of its own: after `FROM users u`, `users.id` is `NoTable`. Without one it goes by its stored name (`tables` for `system.tables`). |
 | `WHERE expression` | Keeps a row whose value is TRUE: not one whose value is FALSE or NULL. A BOOLEAN, or `Type`. |
+| `GROUP BY key, ...` | Gathers the rows the `WHERE` keeps into groups, one result row each ("Aggregate queries", below). |
+| `HAVING expression` | Keeps a group whose value is TRUE. A BOOLEAN, or `Type`; only on an aggregate query. |
+| `DISTINCT` | Gives equal result rows once ("`SELECT DISTINCT`", below). `ALL` is the default written out. |
 | `ORDER BY key [ASC \| DESC], ...` | Sorts the rows the `WHERE` keeps, by each key in turn, from the left ("Sorting and the window", below). `ASC` unless `DESC` is written. |
 | `LIMIT count` | Keeps at most `count` rows: an INTEGER constant, zero or more. |
 | `OFFSET offset` | Drops the first `offset` rows before the `LIMIT` counts: an INTEGER constant, zero or more. Only after a `LIMIT`. |
 
 - **A column** is found by the rule of names (section 6) among the table's columns,
   and `t.c` checks `t` against the name the table goes by first. A select item's alias
-  names the result's column, and can be a sort key; the `WHERE` cannot use it.
+  names the result's column, and a bare name with no qualifier finds it in a sort key,
+  a `GROUP BY` and a `HAVING` (a column first, but as a whole sort key; "Sorting and
+  the window" and "Aggregate queries"); the `WHERE` cannot use it, nor another select
+  item.
 - **The result's columns** are named: a column by its stored name (`SELECT NAME` gives
   `name`), an item with `AS` by its alias as written, any other expression by its text
   in the statement, parentheses included (`age + 1`, `(age + 1)`, `CAST(id AS TEXT)`).
   Two columns can have one name. Each has the type of its expression, or none for an
   untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
-- **Refused**, `Unsupported`: `DISTINCT`, a second table in `FROM`, a join, a subquery
-  in `FROM`, `GROUP BY`, `HAVING`, `UNION`; a column's position as a sort key
-  (`ORDER BY 2`); an aggregate function (`count`, `sum`, `avg`, `min`, `max`, `count(*)`
-  included), `REGEXP`, a scalar subquery, `EXISTS` and `IN (subquery)`, inside a call's
-  arguments or a `LIKE` too.
+- **Refused**, `Unsupported`: a second table in `FROM`, a join, a subquery in `FROM`,
+  `UNION`; a column's position as a sort key or a key of a `GROUP BY` (`ORDER BY 2`,
+  `GROUP BY 1`); `REGEXP`, a scalar subquery, `EXISTS` and `IN (subquery)`, inside a
+  call's arguments, an aggregate's or a `LIKE` too. `Invalid`: an aggregate where none
+  may stand (section 5.10), and a `HAVING` on a query that groups nothing.
 - **The order of refusals**: the parts of the query in the order written, then the
   forms of its expressions in the order written (the select items', the `WHERE`'s, the
-  sort keys', a position among them, the `LIMIT`'s and the `OFFSET`'s), all before any
-  name is looked up; then the table; then the select items, the `WHERE` and each sort
-  key, from left to right, the first name that finds nothing (a function's among the
-  columns'), parameter with no value or wrong type; then the `LIMIT` and the `OFFSET`;
-  and last a value no parameter used. So `SELECT f(a) FROM nope` is `NoTable`, and
-  `SELECT count(a) FROM nope` the aggregate.
+  `GROUP BY`'s, the `HAVING`'s, the sort keys', a position among them, the `LIMIT`'s
+  and the `OFFSET`'s, an aggregate where none may stand among them), all before any
+  name is looked up; then the table; then the select items, the `WHERE`, each key of
+  the `GROUP BY`, the `HAVING` and each sort key, from left to right, the first name
+  that finds nothing (a function's among the columns'), parameter with no value or
+  wrong type; then the `LIMIT` and the `OFFSET`; and last a value no parameter used.
+  So `SELECT f(a) FROM nope` and `SELECT count(a) FROM nope` are `NoTable`, and `SELECT
+  a FROM nope WHERE count(a) > 1` the aggregate in the `WHERE`.
 - **What a query costs**, read by a scan: one read of the table's schema, then the
   whole rows record and the record of every large value in it, whether or not the
   query names its column. Through an index, what "Reading through an index" below
@@ -217,15 +229,18 @@ What is not listed is refused, `Unsupported`, with its span.
   query through an index in the index's order or in row id order, depending on how many
   rows it found, so the same query can change its order as the table grows. A row's id
   is not its age: ids are leased to a handle 256 at a time, so two clients' rows
-  interleave by run.
+  interleave by run. An aggregate query and a `SELECT DISTINCT` have orders of their
+  own, below.
 
 **Sorting and the window.**
 
 - **A sort key** is an expression over the table's columns, of any type, or a bare
   name with no qualifier that is a select item's alias, which is looked for first: in
-  `SELECT a + 1 AS a FROM t ORDER BY a` the key is `a + 1`. Only the whole key is an
-  alias: in `ORDER BY a + 0`, `a` is the column, and so is `t.a`. Two aliases a name
-  finds are `Ambiguous`. A bare INTEGER is refused (`ORDER BY 2`, `ORDER BY (2)`): it
+  `SELECT a + 1 AS a FROM t ORDER BY a` the key is `a + 1`. Inside a larger key a bare
+  name finds a column first, then an alias: in `ORDER BY a + 0`, `a` is the column (and
+  `t.a` always is), and in `SELECT a + b AS s FROM t ORDER BY s * 2`, where `t` has no
+  column `s`, `s` is the item. Two aliases a name finds are `Ambiguous`. An `UPDATE`
+  and a `DELETE` have no alias. A bare INTEGER is refused (`ORDER BY 2`, `ORDER BY (2)`): it
   is not a column's position here. A key that folds to a constant (`ORDER BY 'x'`,
   `ORDER BY ?`) orders nothing, and is left out.
 - **The order is the one an index keeps** (section 5.3): NULL first, INTEGERs and REALs
@@ -265,6 +280,95 @@ match run(&mut tx, "SELECT id FROM users LIMIT -1") {
     Err(Error::Invalid { what, .. }) => assert_eq!(what, "`LIMIT` is below zero"),
     other => panic!("{other:?}"),
 }
+drop(tx);
+```
+
+**Aggregate queries.** A query with a `GROUP BY`, or an aggregate in a select item
+(section 5.10), is an aggregate query: the rows the `WHERE` keeps are gathered into
+groups, and the select items, the `HAVING` and the sort keys are computed for each
+group, from its **group row**: the columns of the row the group shows, then its
+aggregates. A `HAVING`, or an aggregate in a sort key, does not make one: on any other
+query a `HAVING` is `Invalid` (`` `HAVING` in a query with no `GROUP BY` and no
+aggregate in its select items ``), and so is an aggregate in its `ORDER BY`.
+
+- **A group is the rows equal in every key**, in the order an index keeps (section
+  5.3): NULLs are one group, `-0.0` and `0.0` are two, and a TEXT key compares by a
+  sort key's collation (a written `COLLATE`, else the column's, else `binary`), so a
+  `nocase` key makes `Ann` and `ANN` one group. **With no `GROUP BY` there is one group**,
+  of every row the `WHERE` keeps, there even when no row is: `SELECT count(*) FROM t
+  WHERE FALSE` is one row, `0`. With one, no rows give no groups.
+- **A key** is any expression over the table's columns but an aggregate: `GROUP BY
+  city`, `GROUP BY lower(name)`, `GROUP BY a / 10`. A bare INTEGER is refused
+  (`Unsupported`, `a column's position in GROUP BY`); a constant key (`GROUP BY 'x'`)
+  divides nothing. A bare name finds a column first, then a select item's alias,
+  alone or inside the key (`SELECT a / 10 AS d, count(*) FROM t GROUP BY d`); an alias
+  of an item that holds an aggregate is `Invalid` there.
+- **A column outside an aggregate is the shown row's**, in a select item, the `HAVING`
+  or a sort key, and nothing is refused for not being grouped. **The row a group
+  shows** is, in a query with exactly one `min` or `max` among its aggregates (each
+  written counts, the same one written twice as two), the row that holds that least or
+  greatest value, the first read of rows that tie, or the group's first row if every
+  value is NULL; in any other query, the group's first row, its row of lowest id. So
+  `SELECT name, max(joined) FROM users GROUP BY city` gives the name of each city's
+  latest joiner, and `SELECT name, min(joined), max(joined) ...` the name of each
+  city's first row. Over no rows, the one group shows no row: every column is NULL, a
+  NOT NULL one too. A key shown is the shown row's too, its spelling under `nocase`.
+- **`HAVING`** keeps the groups it makes TRUE; FALSE and NULL drop them. It reads the
+  group row: an aggregate there (`HAVING max(joined) > 100`) is computed though no
+  select item names it, and a bare name finds a column first, then a select item's
+  alias (`count(*) AS n ... HAVING n > 10`), inside an aggregate's argument too. It is
+  not moved into the `WHERE`, and reads no index.
+- **The tail** sorts the group rows: a sort key is bound against the group row, a
+  whole-key alias first, so `ORDER BY count(*) DESC`, `ORDER BY n`, `ORDER BY -n`,
+  `ORDER BY max(a) - min(a)` and `ORDER BY name` (the shown row's) all run. Groups that
+  tie come in the order of their keys. **With no `ORDER BY` the groups come in no
+  promised order**; in this build, the order of their keys, ascending, NULL first, by
+  any access. The window cuts the group rows; a `LIMIT` does not stop the read, and
+  `LIMIT 0` reads nothing.
+- **What it reads and holds**: every row the `WHERE` keeps, in row id order through an
+  index too, so a group's first row, a REAL `sum`, and the result, are the same by any
+  access. Each group holds its keys, its shown row whole with its large values (even
+  when no column of it is asked for), and its aggregates' states, every value that
+  differs for a `DISTINCT` inside one, until the read ends. Groups are found by
+  comparing keys, not by hashing: each row costs about `log g` comparisons among `g`
+  groups. No aggregate is answered from an index: `count(*)` reads every row.
+
+**`SELECT DISTINCT`** gives equal result rows once.
+
+- **Two result rows are equal when every column is**, as two rows of a group are equal
+  in their keys: NULL equals NULL, `-0.0` is not `0.0`, and a TEXT column compares by
+  its item's collation as a sort key's (written, else the column's own for an item that
+  is a column, else `binary`). So `SELECT DISTINCT name` on a `nocase` column gives
+  `Ann` and `ANN` once, in the spelling of the row of lowest id.
+- **The row kept** of equal ones is the first read, the row of lowest id (for an
+  aggregate query, the first group in its keys' order). **A sort key may be any
+  expression**, and is that row's: `SELECT DISTINCT a FROM t ORDER BY b` places each
+  `a` by the `b` of its row of lowest id.
+- **Every select item is made for every row** the `WHERE` keeps (every group the
+  `HAVING` keeps) before the sort and the window, and the window counts the rows that
+  differ. With no `ORDER BY` no order is promised; in this build, the order of the
+  result's columns. On an aggregate query it compares the outputs of the groups.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total REAL)")?;
+run(&mut tx, "INSERT INTO orders VALUES (1, 1, 9.5), (2, 2, 3.0), (3, 1, 0.5), (4, 1, 20.0)")?;
+let rows = run(
+    &mut tx,
+    "SELECT user_id, count(*) AS n, sum(total) FROM orders GROUP BY user_id HAVING n > 1",
+)?;
+assert_eq!(rows.columns(), ["user_id", "n", "sum(total)"]);
+assert_eq!(rows.rows(), [[Value::Integer(1), Value::Integer(3), Value::Real(30.0)]]);
+// With no GROUP BY, one group, there over no rows too.
+let rows = run(&mut tx, "SELECT count(*), sum(total) FROM orders WHERE id > 9")?;
+assert_eq!(rows.rows(), [[Value::Integer(0), Value::Null]]);
+// A column beside one `max` is the row that holds it.
+let rows = run(&mut tx, "SELECT id, max(total) FROM orders")?;
+assert_eq!(rows.rows(), [[Value::Integer(4), Value::Real(20.0)]]);
+// Each user_id placed by the id of its row of lowest id.
+let rows = run(&mut tx, "SELECT DISTINCT user_id FROM orders ORDER BY id DESC")?;
+assert_eq!(rows.rows(), [[Value::Integer(2)], [Value::Integer(1)]]);
 drop(tx);
 ```
 
@@ -346,7 +450,10 @@ conjuncts, and finds those an index can answer:
   passed over. The result is held whole, as for a scan.
 - **Under a sort, and for a `LIMIT` alone**, the ids are always sorted, so that the
   rows come in row id order as a scan gives them; a `LIMIT` alone then stops at the
-  window's last row, though every slot of the ranges was read to sort the ids.
+  window's last row, though every slot of the ranges was read to sort the ids. **So
+  are they under a grouping and a `SELECT DISTINCT`**, which read every row the `WHERE`
+  keeps, whatever their tail: no index is read in its order for them, nor picked for
+  the order alone.
 - **An index that holds the order.** A statement with an `ORDER BY` and a `LIMIT`
   reads through its index in the index's order, or backwards, when the index holds the
   keys' order: every key a bare column, a TEXT one compared by the column's own
@@ -376,8 +483,10 @@ conjuncts, and finds those an index can answer:
 - **The same rows as a scan**, for every query a scan runs without an error, but which
   of the rows that tie at a `LIMIT`'s edge: there, any of the tied rows may be kept. A
   unique column as the last key makes the order total, and every read gives the same
-  rows in the same order. A query that fails through a scan can give rows through an
-  index, which evaluates fewer rows (section 5.6). All of this holds for the `WHERE` of
+  rows in the same order. **An aggregate query and a `SELECT DISTINCT` give the same
+  rows in the same order** through an index as by a scan, ties at a `LIMIT`'s edge
+  included, since both read the rows in row id order. A query that fails through a scan
+  can give rows through an index, which evaluates fewer rows (section 5.6). All of this holds for the `WHERE` of
   an `UPDATE` and a `DELETE`: they write the same rows through an index as by a scan,
   wherever the scan runs.
 - **The plan's `Debug` form** shows the index (`create_plan`):
@@ -385,11 +494,13 @@ conjuncts, and finds those an index can answer:
 ```text
 Query { source: Table("users"), access: Index { index: "users_pkey", ranges: [Range {
 from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: None,
-output: [..], order: [], window: None }
+output: [..], order: [], window: None, group: None, distinct: None }
 ```
 
   `access: Scan` is a scan; `ranges: []` reads nothing (`id IN ()`); `filter` is what
-  is left of the `WHERE`; `order` the sort keys and `window` the `LIMIT` and `OFFSET`.
+  is left of the `WHERE`; `order` the sort keys and `window` the `LIMIT` and `OFFSET`;
+  `group` an aggregate query's keys, aggregates and `HAVING`, and `distinct` the
+  collations a `SELECT DISTINCT` compares its columns by.
   `ids` is `Any` with no `ORDER BY` or `LIMIT` (an `ORDER BY` whose keys all fold to
   constants counts as none), `Sorted` under a sort and for a `LIMIT` alone, and `InIndexOrder` or `InReverseOrder` where the index holds the order. The
   form is for looking at, not part of the API.
@@ -409,7 +520,7 @@ INTO table [(column, ...)] query`**
 | No column list | A value for each column of the table, in order. |
 | `(column, ...)` | The columns the values go to, in the order listed; each found by the rule of names (`NoColumn`), none twice (`DuplicateColumn`). A column the list leaves out is NULL. |
 | `VALUES (..), (..)` | One row each, with a value for each column of the list (or of the table): else `Invalid`, at the row. An expression of `VALUES` names no column. |
-| `query` | A query as section 4's `SELECT` (one table, a `WHERE`, an `ORDER BY` and a `LIMIT`); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
+| `query` | A query as section 4's `SELECT` (one table, `DISTINCT`, a `WHERE`, a `GROUP BY` and a `HAVING`, an `ORDER BY` and a `LIMIT`); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
 
 - **A column the list leaves out is NULL**, and one that is NOT NULL is refused when
   the plan is made (`Invalid`, at the list), whatever the rows. There is no `DEFAULT`
@@ -531,9 +642,10 @@ declared `PRIMARY KEY` or `UNIQUE`:
   that inserts. It gives dense numbers at the price of one writer at a time: every
   transaction that takes a number writes the same row, and of two at the same time the
   second is a serialization failure, to run again.
-- **Not `max(id) + 1`**: there are no aggregates, and a read is not guarded at the
-  commit, so two transactions would read the same maximum, and the second would be a
-  constraint violation, which is not worth another attempt.
+- **Not `max(id) + 1`**: `INSERT INTO t SELECT max(id) + 1, ... FROM t` runs, but a
+  read is not guarded at the commit, so two transactions from one head read the same
+  maximum, and the second is a constraint violation, which is not worth another
+  attempt; with no unique key on the column, both go in.
 
 **`CREATE TABLE [IF NOT EXISTS] name (column, ... [, constraint, ...])`**
 
@@ -690,6 +802,14 @@ COLLATE nocase` gives it one. The rule also gives the collation a `LIKE` matches
 (section 5.8), from its value and its pattern, and the one `nullif` compares by: so a
 `LIKE` on a `nocase` column ignores ASCII case, and on a `binary` column does not.
 
+**A collation also decides which values are one** where an aggregate query and
+`DISTINCT` compare them (section 4, "Aggregate queries"; section 5.10), by a sort key's
+rule: a `GROUP BY name` on a `nocase` column makes `Ann` and `ANN` one group, and so
+does `SELECT DISTINCT name`; `min(name)` and `max(name)` find the least and the
+greatest in it, and `count(DISTINCT name)` counts in it. **An aggregate's TEXT result
+has no collation**, as a function's has none: `max(name)` is found by `nocase`, and
+`ORDER BY max(name)` sorts it by `binary`.
+
 ### 5.4 Arithmetic
 
 `+`, `-`, `*`, `/` and unary `-`, on INTEGER and REAL.
@@ -746,6 +866,20 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   `LIMIT` alone evaluates it only until the window is full, and so does a read in an
   index's order, which can give rows where a sort of the same statement fails on a row
   past the window.
+- **In an aggregate query and a `SELECT DISTINCT`** (section 4):
+
+  | | The `WHERE` | Keys and arguments | The `HAVING` and sort keys | The select items |
+  | --- | --- | --- | --- | --- |
+  | An aggregate query | Every row read | Every row kept | Every group | The window's groups |
+  | A `SELECT DISTINCT` that groups nothing | Every row read | | The sort keys: the row kept of each result row | Every row kept |
+  | A `SELECT DISTINCT` aggregate query | Every row read | Every row kept | The `HAVING`: every group; the sort keys: the group kept of each result row | Every group kept |
+
+  So a `LIMIT` stops no read of theirs, and `SELECT DISTINCT 10 / a FROM t LIMIT 1`
+  fails on a row past the window where `SELECT 10 / a FROM t LIMIT 1` runs. An error
+  comes from the first row read, and in a row the first expression in the order above:
+  each row's keys and then its aggregates' arguments, then each group's aggregates (a
+  `sum` outside `i64`), in the order of the keys, then the `HAVING` of every group,
+  then the sort keys.
 - **Constants are folded when the plan is made**, and one that fails is left to fail
   when a row reaches it: `WHERE 1 / 0 = 1` on a table with no rows gives no rows and no
   error. So `create_plan` gives an `Evaluation` error only for a `LIMIT` or an `OFFSET`,
@@ -882,8 +1016,8 @@ table. No name here is a reserved word.
   zero`, and `mod(-9223372036854775808, -1)` is 0.
 - **What the grammar lacks**: `concat` joins text, there being no `||`; `mod` is the
   remainder, there being no `%`; `coalesce` and `nullif` go to and from NULL, there being
-  no `CASE`. `count`, `sum`, `avg`, `min` and `max` are the aggregates' names, refused
-  (`an aggregate function`), so there is no scalar `min(a, b)`.
+  no `CASE`. `count`, `sum`, `avg`, `min` and `max` are the aggregates' names (section
+  5.10), so there is no scalar `min(a, b)`.
 - **Types are strict**: each argument is of a type the function takes, or an untyped
   NULL, checked from left to right as soon as it is bound (`` `length` takes TEXT or a
   BLOB ``, at the argument); `coalesce`'s arguments are of one type, an INTEGER and a REAL
@@ -908,8 +1042,9 @@ table. No name here is a reserved word.
   to fail when a row reaches it (`SELECT abs(-9223372036854775808) FROM t` on a table
   with no rows gives no rows and no error). None makes a key, or reads a clock or a
   random number.
-- **The refusals of a call**, in order: an aggregate's name, by the walk, before any
-  name is looked up; then the name (`NoFunction`); `f(*)` (`Invalid`, `` `*` as the
+- **The refusals of a call**, in order: an aggregate where none may stand, by the
+  walk, before any name is looked up (section 5.10); then the name (`NoFunction`);
+  `f(*)` (`Invalid`, `` `*` as the
   argument of a function that is not `count` ``); `f(DISTINCT ...)` (`Invalid`, ``
   `DISTINCT` in a function that is not an aggregate ``); the number of arguments
   (`Invalid`, the function's own text: `` `substr` takes two or three arguments ``),
@@ -934,6 +1069,73 @@ match run(&mut tx, "SELECT substr(name, 1, -1) FROM users") {
 }
 match run(&mut tx, "SELECT round(id) FROM users") {
     Err(Error::Type { what, .. }) => assert_eq!(what, "`round` takes a REAL"),
+    other => panic!("{other:?}"),
+}
+drop(tx);
+```
+
+### 5.10 Aggregates
+
+An aggregate computes one value over the rows of a group (section 4, "Aggregate
+queries"). The names are found as a function's (section 5.9): `COUNT(*)` is `count`.
+
+| Aggregate | Takes | Gives |
+| --- | --- | --- |
+| `count(*)` | | INTEGER, never NULL: the rows of the group |
+| `count(x)` | Any type | INTEGER, never NULL: the rows whose `x` is not NULL |
+| `sum(x)` | INTEGER or REAL | `x`'s type: the sum of the `x` that are not NULL; NULL if there is none |
+| `avg(x)` | INTEGER or REAL | REAL: their sum divided by their number; NULL if there is none |
+| `min(x)`, `max(x)` | Any type | `x`'s type: the least and the greatest `x` that is not NULL, in a sort key's order; NULL if there is none |
+
+- **One argument each**, any expression over the table's columns, a constant included
+  (`count(1)`, `sum(2)`); `*` is `count`'s alone. An aggregate is never folded.
+- **NULLs are passed over** by all but `count(*)`: **`sum` over no value is NULL, not
+  0**, and `count` 0. An untyped NULL argument is taken: `count(NULL)` is 0, `sum(NULL)`
+  and `min(NULL)` untyped NULLs, `avg(NULL)` a REAL NULL.
+- **`sum` of INTEGERs is exact**: a running sum may pass `i64`'s edges and come back,
+  and only a sum that ends outside `i64` is `Evaluation`, `integer overflow`, at the
+  call, when the group ends: `sum` over `9223372036854775807`, `1` and `-1` is
+  `9223372036854775807` whatever the order of the rows. **`avg`** divides that exact
+  sum, as REALs, and never overflows. **A REAL `sum`** adds in the order the rows are
+  read, row id order, and never fails: an infinity and a NaN go through as in
+  arithmetic.
+- **`min` and `max`** compare as a sort key orders (section 4): a REAL by
+  `f64::total_cmp`, a NaN included, TEXT by the argument's collation (written, else the
+  column's, else `binary`). Of values that tie (`'a'` and `'A'` under `nocase`) the one
+  read first is given. Their TEXT result has no collation (section 5.3).
+- **`DISTINCT` inside** (`count(DISTINCT x)`) is the aggregate over the values that
+  differ, in that same order: TEXT by the argument's collation, a REAL by its bits. It
+  is allowed in all five, and changes nothing in `min` and `max`.
+- **Each aggregate written is computed**, the same one written twice twice. An alias
+  names one without writing it again: `count(*) AS n ... HAVING n > 10`.
+- **Where one may stand**: a select item of a query, and the `HAVING` and the `ORDER
+  BY` of an aggregate query. Anywhere else it is `Invalid`, at the call, found before
+  the table: `` an aggregate function in `WHERE` ``; `` an aggregate function in the
+  `ORDER BY` of a query that groups nothing ``; `an aggregate function inside an
+  aggregate function`; and `` an aggregate function outside a select item, `HAVING`
+  and `ORDER BY` `` in a `GROUP BY`, a `LIMIT` or an `OFFSET`, every expression of an
+  `UPDATE` or a `DELETE`, and a value of `VALUES`. The source query of an `INSERT` is a
+  query, and takes them. An alias of an item that holds an aggregate is refused, at the
+  name, with the place's text, in a `GROUP BY` and inside an aggregate's argument.
+- **The refusals of a call of one**, where one may stand, in order: `f(*)` for another
+  than `count` (`` `*` as the argument of a function that is not `count` ``); the
+  number of arguments (`` `count` takes one argument or `*` ``, `` `sum` takes one
+  argument ``, and the like), both at the call before the argument is bound; then the
+  argument; its type (`Type`, `` `sum` takes a number ``, `` `avg` takes a number ``,
+  at the argument); and for `min`, `max` and a `DISTINCT` of TEXT, its collation
+  (`NoCollation`, at the argument).
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+let rows = run(&mut tx, "SELECT count(*), max(name), count(DISTINCT lower(name)) FROM users")?;
+assert_eq!(rows.rows(), [[Value::Integer(2), Value::text("Bob"), Value::Integer(2)]]);
+match run(&mut tx, "SELECT id FROM users WHERE count(*) > 1") {
+    Err(Error::Invalid { what, .. }) => assert_eq!(what, "an aggregate function in `WHERE`"),
+    other => panic!("{other:?}"),
+}
+match run(&mut tx, "SELECT sum(name) FROM users") {
+    Err(Error::Type { what, .. }) => assert_eq!(what, "`sum` takes a number"),
     other => panic!("{other:?}"),
 }
 drop(tx);
@@ -1092,8 +1294,16 @@ rows 1, 2 and 3:
   a pattern that is not a constant. An index on a function of a column. An index that
   holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
   in descending order, and a sort larger than memory. `NULLS FIRST` and `NULLS LAST`, a
-  column's position in `ORDER BY`, and `LIMIT a, b`. `DISTINCT`, `GROUP BY` and
-  aggregates, joins, subqueries, `UNION`, `REGEXP`, `||`, `%` and `CASE`.
+  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. Joins,
+  subqueries, `UNION`, `REGEXP`, `||`, `%` and `CASE`.
+- More of grouping: `count(*)` from an index's length and `min` and `max` from its ends;
+  a `GROUP BY` read in an index's order, which a `LIMIT` could stop; a shown row held
+  only as the columns asked for; SQLite's row for several `min` and `max`; a refusal of
+  a column that is not grouped; an aggregate written twice computed once; a `HAVING`
+  on keys moved into the `WHERE`; a `DISTINCT` proved away; more aggregates (`total`,
+  `group_concat`, a variance, `count(DISTINCT a, b)`, `FILTER`), ones an application
+  adds, window functions, `ROLLUP`, `CUBE` and `GROUPING SETS`; a grouping larger than
+  memory.
 - More functions: a function that makes a key or reads a clock or a random number,
   functions an application adds, a number of digits for `round`, `sign`, `power`,
   `sqrt`, `least`, `greatest`, `hex`, `typeof`, `lower` and `upper` past ASCII, dates.
@@ -1132,3 +1342,10 @@ rows 1, 2 and 3:
 11. Mind a column's collation in a `LIKE`: on a `nocase` column it ignores ASCII case,
     and on a `binary` one it does not; write `COLLATE` to choose. Write `COLLATE` after a
     function's TEXT result to compare it by anything but `binary`.
+12. Mind which row a column beside an aggregate comes from: the row of the one `min` or
+    `max`, or else the group's first row; with two of them, not the second's. Group by
+    the column, or take it with an aggregate, when it must be the group's own.
+13. Write `coalesce(sum(x), 0)` where no rows must give 0: `sum` over no value is NULL.
+14. Mind a key's collation: `GROUP BY name` and `DISTINCT name` on a `nocase` column
+    make `Ann` and `ANN` one, shown in the spelling of the first row; write `COLLATE
+    binary` to keep them apart.

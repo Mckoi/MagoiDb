@@ -57,3 +57,35 @@ fn one_statement_with_two_sets_of_values() {
     let nulls = Params::positional([Value::Null]).named(":b", Value::Null);
     assert!(query_with(&mut tx, "SELECT a FROM t WHERE b = :b OR a > ?", &nulls).is_empty());
 }
+
+/// One `Prepared` aggregate query with two sets of values, in a key, an aggregate's
+/// argument and a `HAVING`, bound in the order of the text.
+#[test]
+fn an_aggregate_query_with_two_sets_of_values() {
+    let (_c, _magoi, db) = setup_tables("sql_params_aggregate");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE t (a INTEGER, b TEXT)",
+        "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, 'x'), (4, 'y')",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(text).unwrap(), &Params::new()).unwrap();
+    }
+    let prepared =
+        sql::prepare("SELECT a / ?, sum(a * ?) FROM t GROUP BY a / ? HAVING count(*) >= ?")
+            .unwrap();
+    let rows = |tx: &mut _, p: &Params| sql::execute(tx, &prepared, p).unwrap().rows().to_vec();
+    let int = Value::Integer;
+    let first = Params::positional([int(2), int(1), int(2), int(1)]);
+    assert_eq!(
+        rows(&mut tx, &first),
+        vec![
+            vec![int(0), int(1)],
+            vec![int(1), int(5)],
+            vec![int(2), int(4)]
+        ]
+    );
+    let second = Params::positional([int(10), int(10), int(1), int(2)]);
+    assert_eq!(rows(&mut tx, &second), Vec::<Vec<Value>>::new());
+    let third = Params::positional([int(10), int(10), int(5), int(2)]);
+    assert_eq!(rows(&mut tx, &third), vec![vec![int(0), int(100)]]);
+}

@@ -1,0 +1,233 @@
+//! Running an aggregate query and a `SELECT DISTINCT` (`docs/sql-aggregates-plan.md`,
+//! section 12). Every row the `WHERE` keeps is read, in row id order whatever the
+//! access, since the planner asks an index for `Ids::Sorted`; nothing of the tail
+//! stops the read, but `LIMIT 0`, which reads nothing.
+//!
+//! **An aggregate query**: for each row kept, each key and then each aggregate's
+//! argument is evaluated, from left to right, and the row's group found by its keys, in
+//! an ordered map, by comparison (there is no hashing); a group made by the row keeps
+//! it whole as its shown row, and in a query with one `min` or `max` a row whose value
+//! becomes the group's least or greatest takes that place. When the read ends, each
+//! group in the order of its keys gives its group row, its shown row's columns and then
+//! its aggregates' results (an INTEGER `sum` outside `i64` failing there); the
+//! `HAVING` is evaluated for each; then the sort keys for each kept, the rows sorted
+//! and cut to the window, and the outputs made for the window's rows alone. With no
+//! `GROUP BY` there is one group, there even when no row is, its columns all NULL.
+//!
+//! **`SELECT DISTINCT`** puts a stage after the `WHERE` of a plain query, or after the
+//! `HAVING`: the outputs of each row (or group row), and for a result row not met
+//! before its sort keys, from that row; one equal to a row met before is dropped. The
+//! result rows held, in the order of their columns, are then sorted and cut.
+
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::ops::ControlFlow;
+
+use super::order::{Held, key_values};
+use super::{keeps, outputs, read, result_of};
+use crate::magoi::Connector;
+use crate::model::tables::{Collations, Tx, Value};
+use crate::sql::expr::aggregate::{Ordered, State};
+use crate::sql::expr::eval::eval;
+use crate::sql::plan::{Access, Group, Key, Node, Output, Source, Window};
+use crate::sql::{Error, ResultSet};
+
+/// Runs `node`, a [`Node::Query`] with a grouping or a `DISTINCT`.
+pub(super) fn query<C: Connector>(
+    tx: &Tx<C>,
+    node: &Node,
+    factor: u64,
+) -> Result<ResultSet, Error> {
+    let Node::Query {
+        source,
+        access,
+        filter,
+        output,
+        order,
+        window,
+        group,
+        distinct,
+    } = node
+    else {
+        unreachable!("a query plans as a query");
+    };
+    if window.is_some_and(|w| w.count == 0) {
+        return Ok(result_of(output, Vec::new()));
+    }
+    let collations = tx.db().collations();
+    let mut tail = match distinct {
+        Some(by) => Tail::Distinct {
+            by,
+            found: BTreeMap::new(),
+        },
+        None => Tail::Sort(Held::new(order, collations, *window)),
+    };
+    let stage = Stage {
+        output,
+        order,
+        collations,
+    };
+    match group {
+        Some(group) => {
+            let rows = groups(tx, source, access, factor, filter.as_ref(), group)?;
+            // The `HAVING` for every group, before any sort key.
+            let mut kept = Vec::with_capacity(rows.len());
+            for row in rows {
+                if keeps(group.having.as_ref(), &row, collations)? {
+                    kept.push(row);
+                }
+            }
+            for row in kept {
+                tail.take(&stage, row)?;
+            }
+        }
+        None => read(tx, source, access, factor, |_id, row| {
+            if keeps(filter.as_ref(), &row, collations)? {
+                tail.take(&stage, row)?;
+            }
+            Ok(ControlFlow::Continue(()))
+        })?,
+    }
+    let rows = tail.finish(&stage, *window)?;
+    Ok(result_of(output, rows))
+}
+
+/// What the stages after the groups read of the plan: the outputs, the sort keys, and
+/// the collations.
+struct Stage<'a> {
+    output: &'a [Output],
+    order: &'a [Key],
+    collations: &'a Collations,
+}
+
+/// The rows a query gives once grouped, or once read for a plain `SELECT DISTINCT`.
+enum Tail<'a> {
+    /// Each row held with its sort keys' values; the outputs made for the window's
+    /// rows alone.
+    Sort(Held<'a, Vec<Value>>),
+    /// Each result row that differs, by the collations of `by`, held in the order of
+    /// its columns with the sort keys' values of the row kept, the first met.
+    Distinct {
+        by: &'a [Option<String>],
+        found: BTreeMap<Ordered<'a>, Vec<Value>>,
+    },
+}
+
+impl<'a> Tail<'a> {
+    /// Takes `row`, a source row or a group row.
+    fn take(&mut self, stage: &Stage<'a>, row: Vec<Value>) -> Result<(), Error> {
+        match self {
+            Tail::Sort(held) => held.push(key_values(stage.order, &row, stage.collations)?, row),
+            Tail::Distinct { by, found } => {
+                let made = outputs(stage.output, &row, stage.collations)?;
+                if let Entry::Vacant(slot) = found.entry(Ordered::new(made, by, stage.collations)) {
+                    slot.insert(key_values(stage.order, &row, stage.collations)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The result rows: sorted by the keys, ties in the order taken (for a `DISTINCT`,
+    /// the order of the result's columns), cut to `window`.
+    fn finish(self, stage: &Stage<'a>, window: Option<Window>) -> Result<Vec<Vec<Value>>, Error> {
+        match self {
+            Tail::Sort(held) => held
+                .into_window()
+                .iter()
+                .map(|row| outputs(stage.output, row, stage.collations))
+                .collect(),
+            Tail::Distinct { found, .. } => {
+                let mut held = Held::new(stage.order, stage.collations, window);
+                for (result, keys) in found {
+                    held.push(keys, result.values);
+                }
+                Ok(held.into_window())
+            }
+        }
+    }
+}
+
+/// A group as the read gathers it: its shown row, and each aggregate's state.
+struct Gathered<'a> {
+    row: Vec<Value>,
+    states: Vec<State<'a>>,
+}
+
+/// The group rows of `group`, in the order of its keys: every row of `source` the
+/// access reads and `filter` keeps, gathered by its keys, and each group ended.
+fn groups<'a, C: Connector>(
+    tx: &'a Tx<C>,
+    source: &Source,
+    access: &Access,
+    factor: u64,
+    filter: Option<&crate::sql::expr::Bound>,
+    group: &'a Group,
+) -> Result<Vec<Vec<Value>>, Error> {
+    let collations = tx.db().collations();
+    let by: Vec<Option<String>> = group.keys.iter().map(|k| k.collation.clone()).collect();
+    let begun = || -> Vec<State<'a>> {
+        group
+            .aggregates
+            .iter()
+            .map(|aggregate| State::new(aggregate, collations))
+            .collect()
+    };
+    let mut found: BTreeMap<Ordered<'_>, Gathered<'a>> = BTreeMap::new();
+    read(tx, source, access, factor, |_id, row| {
+        if !keeps(filter, &row, collations)? {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let keys = key_values(&group.keys, &row, collations)?;
+        let mut args = Vec::with_capacity(group.aggregates.len());
+        for aggregate in &group.aggregates {
+            args.push(match &aggregate.arg {
+                Some(arg) => Some(eval(arg, &row, collations).map_err(|e| *e)?.into_owned()),
+                None => None,
+            });
+        }
+        let (gathered, mut shown) = match found.entry(Ordered::new(keys, &by, collations)) {
+            Entry::Vacant(slot) => {
+                let gathered = Gathered {
+                    row: Vec::new(),
+                    states: begun(),
+                };
+                (slot.insert(gathered), true)
+            }
+            Entry::Occupied(slot) => (slot.into_mut(), false),
+        };
+        for (i, (state, arg)) in gathered.states.iter_mut().zip(&args).enumerate() {
+            let extreme = match arg {
+                Some(value) => state.take(value),
+                None => {
+                    state.take_row();
+                    false
+                }
+            };
+            if extreme && group.shown == Some(i) {
+                shown = true;
+            }
+        }
+        if shown {
+            gathered.row = row;
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if found.is_empty() && group.keys.is_empty() {
+        // With no `GROUP BY`, one group even of no rows: it shows no row.
+        let gathered = Gathered {
+            row: vec![Value::Null; source.columns().len()],
+            states: begun(),
+        };
+        found.insert(Ordered::new(Vec::new(), &by, collations), gathered);
+    }
+    let mut rows = Vec::with_capacity(found.len());
+    for gathered in found.into_values() {
+        let mut row = gathered.row;
+        for state in gathered.states {
+            row.push(state.end().map_err(|e| *e)?);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}

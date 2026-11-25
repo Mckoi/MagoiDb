@@ -112,3 +112,33 @@ test sorted-by-both {
         1, NULL
     }
 }
+
+# The zeros and the NaNs as groups (docs/sql-aggregates-plan.md, section 6): a group is
+# the rows equal in the index's order, so -0.0 and 0.0 are two, and a NaN groups with a
+# NaN of the same sign; `min` and `max` of REALs by that order too.
+@setup pairs
+test zeros-and-nans-as-groups {
+    SELECT r, count(*) FROM p WHERE r = 0.0 OR r < 1.0 GROUP BY r;
+    @columns r REAL, "count(*)" INTEGER
+    @rows {
+        -0.0, 1
+        -1.5, 2
+        -9.223372036854776e18, 1
+        -NaN, 1
+        -inf, 1
+        0.0, 1
+    }
+    SELECT DISTINCT r FROM p WHERE i = 1;
+    @columns r REAL
+    @rows {
+        -NaN
+        NULL
+        NaN
+        inf
+    }
+    SELECT min(r), max(r), count(DISTINCT r) FROM p WHERE i = 1;
+    @columns "min(r)" REAL, "max(r)" REAL, "count(DISTINCT r)" INTEGER
+    @rows {
+        -NaN, NaN, 3
+    }
+}

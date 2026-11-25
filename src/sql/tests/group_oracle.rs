@@ -1,0 +1,807 @@
+//! The scan as the oracle of a grouping (`docs/sql-aggregates-plan.md`, sections 12,
+//! 13 and 17, `group_oracle`): `oracle`'s twins and `model`'s rows; random aggregate
+//! queries (a random `WHERE` as `oracle` makes them, none to two keys of columns and
+//! `model`'s typed expressions, select items of aggregates over typed expressions and
+//! of columns outside them, half with a `HAVING` that compares an aggregate or a column
+//! with a constant, some `DISTINCT`, a random `ORDER BY`, a window), and random plain
+//! `SELECT DISTINCT`s.
+//!
+//! - **The scan gives the reference's rows, in its order**, or the same error at the
+//!   same span. The reference is written apart from the layer: `model`'s evaluator;
+//!   groups found by comparing each row with every group by `reference_cmp`; a
+//!   group's first row its row of lowest id and its shown row by the plan's section
+//!   7; the aggregates in plain Rust; the groups in their keys' order; a stable sort.
+//!   Its errors come in the executor's order: each row's `WHERE`, keys and arguments in
+//!   turn; then each group's aggregates (a `sum` outside `i64`), in the keys' order;
+//!   then the `HAVING` of every group; then the sort keys (for a `DISTINCT`, each row's
+//!   outputs and, for a result row not met before, its sort keys).
+//! - **The indexed twin gives the scan's rows, in the scan's order**, at a factor of
+//!   0, of `WALK_FACTOR` and of `u64::MAX`, ties at a `LIMIT`'s edge included (section
+//!   13); where the scan fails, an error some row gives, or the rows of the reference
+//!   that passes over a row whose `WHERE` fails.
+
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, type_of, write};
+use super::oracle::{indexes, random_where, twins};
+use super::support::setup_tables;
+use crate::model::tables::{Type, Value};
+use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::{self, Error, Params};
+use crate::test_support::{Rng, reference_cmp};
+
+/// A call of an aggregate: its name, its argument (`None` for `count(*)`), whether
+/// `DISTINCT` is written inside, whether its TEXT values are compared under `nocase`,
+/// and its span once written.
+struct Agg {
+    f: &'static str,
+    arg: Option<E>,
+    distinct: bool,
+    nocase: bool,
+    span: (usize, usize),
+}
+
+/// A select item: an aggregate (its place among the query's), a column outside one,
+/// or an expression of `model`'s, of the shown row's columns in an aggregate query.
+enum Item {
+    Agg(usize),
+    Col(usize),
+    Expr(E),
+}
+
+/// What a `HAVING` compares with its constant.
+enum Operand {
+    Agg(usize),
+    Col(usize),
+}
+
+/// A sort key: a select item by its alias, an aggregate, or an expression.
+enum SortKey {
+    Alias(usize),
+    Agg(usize),
+    Expr(E),
+}
+
+/// A random query.
+struct Query {
+    distinct: bool,
+    grouped: bool,
+    items: Vec<Item>,
+    filter: Option<E>,
+    keys: Vec<E>,
+    having: Option<(Operand, &'static str, Value)>,
+    order: Vec<(SortKey, bool)>,
+    window: Option<(u64, u64)>,
+    aggs: Vec<Agg>,
+}
+
+/// An expression of `model`'s, of type `ty`, that a `GROUP BY` or an `ORDER BY` does
+/// not take for a position.
+fn not_a_position(g: &mut Gen, ty: Type) -> E {
+    let x = g.of(ty, 2);
+    if x.is_integer_literal() {
+        e(K::Neg(Box::new(x)))
+    } else {
+        x
+    }
+}
+
+/// A random aggregate: `count`, `sum`, `avg`, `min` or `max`, over an expression its
+/// types take, `count(*)` now and then, `DISTINCT` one time in four.
+fn random_agg(g: &mut Gen) -> Agg {
+    let f = g.pick(&["count", "count", "sum", "avg", "min", "max"]);
+    let arg = if f == "count" && g.rng.one_in(3) {
+        None
+    } else {
+        let ty = match f {
+            "sum" | "avg" => g.pick(&[Type::Integer, Type::Integer, Type::Real]),
+            _ => g.any_type(),
+        };
+        Some(if matches!(f, "sum" | "avg") {
+            g.stored(ty, 2)
+        } else {
+            g.of(ty, 2)
+        })
+    };
+    let distinct = arg.is_some() && g.rng.one_in(4);
+    let nocase = arg.as_ref().is_some_and(|x| key_collation(x) == "nocase");
+    Agg {
+        f,
+        arg,
+        distinct,
+        nocase,
+        span: (0, 0),
+    }
+}
+
+/// The type of an aggregate's result, `None` for an untyped NULL.
+fn agg_type(agg: &Agg) -> Option<Type> {
+    match agg.f {
+        "count" => Some(Type::Integer),
+        "avg" => Some(Type::Real),
+        _ => agg.arg.as_ref().and_then(type_of),
+    }
+}
+
+fn random_query(g: &mut Gen) -> Query {
+    let filter = g.rng.one_in(2).then(|| random_where(g, &indexes()));
+    // One in four a plain `SELECT DISTINCT`.
+    if g.rng.one_in(4) {
+        let items = (0..1 + g.rng.below(2))
+            .map(|_| {
+                if g.rng.one_in(2) {
+                    Item::Col(g.rng.below(COLUMNS.len() as u64) as usize)
+                } else {
+                    let ty = g.any_type();
+                    Item::Expr(g.of(ty, 2))
+                }
+            })
+            .collect();
+        let order = random_order(g, 0, &mut Vec::new(), 1);
+        return Query {
+            distinct: true,
+            grouped: false,
+            items,
+            filter,
+            keys: Vec::new(),
+            having: None,
+            order,
+            window: random_window(g),
+            aggs: Vec::new(),
+        };
+    }
+    let mut aggs = Vec::new();
+    let keys: Vec<E> = (0..g.rng.below(3))
+        .map(|_| {
+            if g.rng.one_in(2) {
+                e(K::Col(g.rng.below(COLUMNS.len() as u64) as usize))
+            } else {
+                let ty = g.any_type();
+                not_a_position(g, ty)
+            }
+        })
+        .collect();
+    let mut items = Vec::new();
+    for _ in 0..1 + g.rng.below(3) {
+        match g.rng.below(4) {
+            0 => items.push(Item::Col(g.rng.below(COLUMNS.len() as u64) as usize)),
+            // An expression of the shown row's columns, which can fail: it is made for
+            // the window's groups alone, or for every group under `DISTINCT`.
+            1 => {
+                let ty = g.any_type();
+                items.push(Item::Expr(g.of(ty, 2)));
+            }
+            _ => {
+                items.push(Item::Agg(aggs.len()));
+                aggs.push(random_agg(g));
+            }
+        }
+    }
+    // With no key, an aggregate among the items makes it an aggregate query.
+    if keys.is_empty() && aggs.is_empty() {
+        items.push(Item::Agg(0));
+        aggs.push(random_agg(g));
+    }
+    let having = g.rng.one_in(2).then(|| {
+        let operand = if g.rng.one_in(3) {
+            Operand::Col(g.rng.below(COLUMNS.len() as u64) as usize)
+        } else if !aggs.is_empty() && g.rng.one_in(2) {
+            Operand::Agg(g.rng.below(aggs.len() as u64) as usize)
+        } else {
+            aggs.push(random_agg(g));
+            Operand::Agg(aggs.len() - 1)
+        };
+        let ty = match &operand {
+            Operand::Col(c) => Some(COLUMNS[*c].1),
+            Operand::Agg(a) => agg_type(&aggs[*a]),
+        }
+        .unwrap_or(Type::Integer);
+        let op = g.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        (operand, op, g.literal(ty))
+    });
+    let order = random_order(g, items.len(), &mut aggs, 3);
+    Query {
+        distinct: g.rng.one_in(5),
+        grouped: true,
+        items,
+        filter,
+        keys,
+        having,
+        order,
+        window: random_window(g),
+        aggs,
+    }
+}
+
+/// Random sort keys, none to three: an item by its alias (of `items` items), an
+/// aggregate (pushed to `aggs`, one in `agg_in` times when it may), a column, an
+/// expression of `model`'s.
+fn random_order(
+    g: &mut Gen,
+    items: usize,
+    aggs: &mut Vec<Agg>,
+    agg_in: u64,
+) -> Vec<(SortKey, bool)> {
+    let mut order = Vec::new();
+    for _ in 0..g.rng.below(4) {
+        let key = if items > 0 && g.rng.one_in(3) {
+            SortKey::Alias(g.rng.below(items as u64) as usize)
+        } else if agg_in > 1 && g.rng.one_in(agg_in) {
+            // Its place is given when the text is written.
+            aggs.push(random_agg(g));
+            SortKey::Agg(usize::MAX)
+        } else if g.rng.one_in(2) {
+            SortKey::Expr(e(K::Col(g.rng.below(COLUMNS.len() as u64) as usize)))
+        } else {
+            let ty = g.any_type();
+            SortKey::Expr(not_a_position(g, ty))
+        };
+        order.push((key, g.rng.one_in(2)));
+    }
+    order
+}
+
+fn random_window(g: &mut Gen) -> Option<(u64, u64)> {
+    (!g.rng.one_in(3)).then(|| {
+        let count = g.rng.below(6);
+        let offset = if g.rng.one_in(2) { 0 } else { g.rng.below(4) };
+        (offset, count)
+    })
+}
+
+/// The query's text, on the table `sc`, its spans recorded in its expressions and its
+/// aggregates; the aggregates of the sort keys given their places in `aggs`.
+fn text_of(q: &mut Query) -> String {
+    let mut text = String::from("SELECT ");
+    if q.distinct {
+        text.push_str("DISTINCT ");
+    }
+    // The aggregates are written in the order the binder binds them: the items', the
+    // `HAVING`'s, the sort keys'. Those of the sort keys come last in `aggs`.
+    let sort_aggs = q
+        .order
+        .iter()
+        .filter(|(k, _)| matches!(k, SortKey::Agg(_)))
+        .count();
+    let first_sort_agg = q.aggs.len() - sort_aggs;
+    let mut next_sort_agg = first_sort_agg;
+    for (key, _) in &mut q.order {
+        if let SortKey::Agg(a) = key {
+            *a = next_sort_agg;
+            next_sort_agg += 1;
+        }
+    }
+    let write_agg = |agg: &mut Agg, text: &mut String| {
+        let start = text.len();
+        text.push_str(agg.f);
+        text.push('(');
+        if agg.distinct {
+            text.push_str("DISTINCT ");
+        }
+        match &mut agg.arg {
+            Some(arg) => write(arg, text),
+            None => text.push('*'),
+        }
+        text.push(')');
+        agg.span = (start, text.len());
+    };
+    for (i, item) in q.items.iter_mut().enumerate() {
+        if i > 0 {
+            text.push_str(", ");
+        }
+        match item {
+            Item::Agg(a) => write_agg(&mut q.aggs[*a], &mut text),
+            Item::Col(c) => text.push_str(COLUMNS[*c].0),
+            Item::Expr(x) => write(x, &mut text),
+        }
+        text.push_str(&format!(" AS c{i}"));
+    }
+    text.push_str(" FROM sc");
+    if let Some(filter) = &mut q.filter {
+        text.push_str(" WHERE ");
+        write(filter, &mut text);
+    }
+    if !q.keys.is_empty() {
+        text.push_str(" GROUP BY ");
+        for (i, key) in q.keys.iter_mut().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            write(key, &mut text);
+        }
+    }
+    if let Some((operand, op, value)) = &q.having {
+        let (op, value) = (*op, value.clone());
+        let operand = match operand {
+            Operand::Agg(a) => Ok(*a),
+            Operand::Col(c) => Err(*c),
+        };
+        text.push_str(" HAVING ");
+        match operand {
+            // An aggregate of an item is written again, a second call of its own.
+            Ok(a) if q.items.iter().any(|i| matches!(i, Item::Agg(x) if *x == a)) => {
+                let mut copy = Agg {
+                    f: q.aggs[a].f,
+                    arg: q.aggs[a].arg.clone(),
+                    distinct: q.aggs[a].distinct,
+                    nocase: q.aggs[a].nocase,
+                    span: (0, 0),
+                };
+                write_agg(&mut copy, &mut text);
+                q.aggs.insert(first_sort_agg, copy);
+                for (key, _) in &mut q.order {
+                    if let SortKey::Agg(x) = key {
+                        *x += 1;
+                    }
+                }
+                q.having = Some((Operand::Agg(first_sort_agg), op, value.clone()));
+            }
+            Ok(a) => write_agg(&mut q.aggs[a], &mut text),
+            Err(c) => text.push_str(COLUMNS[c].0),
+        }
+        text.push_str(&format!(" {op} "));
+        write(&mut e(K::Lit(value)), &mut text);
+    }
+    if !q.order.is_empty() {
+        text.push_str(" ORDER BY ");
+        let n = q.order.len();
+        for i in 0..n {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            let (key, descending) = &mut q.order[i];
+            match key {
+                SortKey::Alias(item) => text.push_str(&format!("c{item}")),
+                SortKey::Agg(a) => write_agg(&mut q.aggs[*a], &mut text),
+                SortKey::Expr(x) => write(x, &mut text),
+            }
+            if *descending {
+                text.push_str(" DESC");
+            }
+        }
+    }
+    if let Some((offset, count)) = q.window {
+        text.push_str(&format!(" LIMIT {count} OFFSET {offset}"));
+    }
+    text
+}
+
+/// Whether TEXT of a select item is compared under `nocase`: a column's own, an
+/// expression's by the rule; an aggregate's result has no collation.
+fn item_nocase(item: &Item) -> bool {
+    match item {
+        Item::Agg(_) => false,
+        Item::Col(c) => COLUMNS[*c].2 == Some("nocase"),
+        Item::Expr(x) => key_collation(x) == "nocase",
+    }
+}
+
+fn key_nocase(q: &Query, key: &SortKey) -> bool {
+    match key {
+        SortKey::Alias(i) => item_nocase(&q.items[*i]),
+        SortKey::Agg(_) => false,
+        SortKey::Expr(x) => key_collation(x) == "nocase",
+    }
+}
+
+/// Values compared place by place, each under `nocase` where its flag says, a key's
+/// direction applied where given.
+fn compare(nocase: &[bool], descending: &[bool], a: &[Value], b: &[Value]) -> Ordering {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let o = reference_cmp(nocase[i], x, y);
+        let o = if descending.get(i).copied().unwrap_or(false) {
+            o.reverse()
+        } else {
+            o
+        };
+        if o.is_ne() {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// An aggregate over the values of a group's rows, in the order read, in plain Rust.
+fn aggregate(agg: &Agg, values: &[Option<Value>]) -> Result<Value, Failure> {
+    let Some(_) = &agg.arg else {
+        return Ok(Value::Integer(values.len() as i64));
+    };
+    let mut taken: Vec<&Value> = Vec::new();
+    for v in values.iter().flatten() {
+        if v.is_null() {
+            continue;
+        }
+        if agg.distinct
+            && taken
+                .iter()
+                .any(|t| reference_cmp(agg.nocase, t, v).is_eq())
+        {
+            continue;
+        }
+        taken.push(v);
+    }
+    let n = taken.len();
+    Ok(match agg.f {
+        "count" => Value::Integer(n as i64),
+        _ if n == 0 => Value::Null,
+        "sum" | "avg" => {
+            let reals: Vec<f64> = taken
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Real(r) => Some(*r),
+                    _ => None,
+                })
+                .collect();
+            let ints: i128 = taken
+                .iter()
+                .map(|v| match v {
+                    Value::Integer(i) => i128::from(*i),
+                    _ => 0,
+                })
+                .sum();
+            let real_sum = (!reals.is_empty()).then(|| reals.iter().fold(-0.0, |s, r| s + r));
+            if agg.f == "avg" {
+                Value::Real(real_sum.unwrap_or(ints as f64) / n as f64)
+            } else if let Some(r) = real_sum {
+                Value::Real(r)
+            } else {
+                match i64::try_from(ints) {
+                    Ok(i) => Value::Integer(i),
+                    Err(_) => return Err(("integer overflow", agg.span)),
+                }
+            }
+        }
+        "min" | "max" => {
+            let want = if agg.f == "min" {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+            let mut best = taken[0];
+            for v in &taken[1..] {
+                if reference_cmp(agg.nocase, v, best) == want {
+                    best = v;
+                }
+            }
+            best.clone()
+        }
+        other => unreachable!("{other}"),
+    })
+}
+
+/// A row of a group, and its aggregates' arguments' values (`None` for `count(*)`).
+type Member<'a> = (&'a Vec<Value>, Vec<Option<Value>>);
+
+/// A group row: its shown row and its aggregates' results.
+type GroupRow = (Vec<Value>, Vec<Value>);
+
+/// What the reference gives for `q`, over `rows` in row id order; with
+/// `skip_failing`, a row whose `WHERE` fails is passed over. Its errors come in the
+/// executor's order: one pass over the rows, each row's `WHERE`, then its keys and its
+/// aggregates' arguments (for a plain `SELECT DISTINCT`, its outputs and, for a result
+/// row not met before, its sort keys); then each group's aggregates, in the keys'
+/// order; then the `HAVING` of every group; then, for each group kept, its outputs and
+/// a new result row's sort keys under `DISTINCT`, or else its sort keys, and the
+/// outputs of the window's groups alone, in the window's order.
+fn reference(
+    q: &Query,
+    rows: &[Vec<Value>],
+    skip_failing: bool,
+) -> Result<Vec<Vec<Value>>, Failure> {
+    if q.window.is_some_and(|(_, count)| count == 0) {
+        return Ok(Vec::new());
+    }
+    let nocase: Vec<bool> = q.items.iter().map(item_nocase).collect();
+    let key_nocase_: Vec<bool> = q.order.iter().map(|(k, _)| key_nocase(q, k)).collect();
+    let descending: Vec<bool> = q.order.iter().map(|(_, d)| *d).collect();
+    let kept = |row: &[Value]| -> Result<bool, Failure> {
+        let Some(filter) = &q.filter else {
+            return Ok(true);
+        };
+        match model::eval(filter, row) {
+            Err(_) if skip_failing => Ok(false),
+            Err(f) => Err(f),
+            Ok(v) => Ok(truth(&v) == Some(true)),
+        }
+    };
+    let item_value = |i: usize, row: &[Value], results: &[Value]| -> Result<Value, Failure> {
+        match &q.items[i] {
+            Item::Agg(a) => Ok(results[*a].clone()),
+            Item::Col(c) => Ok(row[*c].clone()),
+            Item::Expr(x) => model::eval(x, row),
+        }
+    };
+    let item_values = |row: &[Value], results: &[Value]| -> Result<Vec<Value>, Failure> {
+        (0..q.items.len())
+            .map(|i| item_value(i, row, results))
+            .collect()
+    };
+    let sort_values = |row: &[Value], results: &[Value]| -> Result<Vec<Value>, Failure> {
+        q.order
+            .iter()
+            .map(|(key, _)| match key {
+                SortKey::Alias(i) => item_value(*i, row, results),
+                SortKey::Agg(a) => Ok(results[*a].clone()),
+                SortKey::Expr(x) => model::eval(x, row),
+            })
+            .collect()
+    };
+    // For a `DISTINCT`, each result row that differs with the sort keys of the row
+    // kept, the first met.
+    let mut results: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+    let mut distinct =
+        |made: Vec<Value>, row: &[Value], aggregates: &[Value]| -> Result<(), Failure> {
+            if !results
+                .iter()
+                .any(|(r, _)| compare(&nocase, &[], r, &made).is_eq())
+            {
+                let keys = sort_values(row, aggregates)?;
+                results.push((made, keys));
+            }
+            Ok(())
+        };
+    // Without `DISTINCT`: each group row kept, with its sort keys.
+    let mut keyed: Vec<(Vec<Value>, GroupRow)> = Vec::new();
+    if q.grouped {
+        let key_nocase_g: Vec<bool> = q
+            .keys
+            .iter()
+            .map(|k| key_collation(k) == "nocase")
+            .collect();
+        // Each group: its key values and its rows with their arguments' values.
+        let mut groups: Vec<(Vec<Value>, Vec<Member<'_>>)> = Vec::new();
+        for row in rows {
+            if !kept(row)? {
+                continue;
+            }
+            let keys = q
+                .keys
+                .iter()
+                .map(|k| model::eval(k, row))
+                .collect::<Result<Vec<_>, _>>()?;
+            let args = q
+                .aggs
+                .iter()
+                .map(|a| a.arg.as_ref().map(|x| model::eval(x, row)).transpose())
+                .collect::<Result<Vec<_>, _>>()?;
+            match groups
+                .iter()
+                .position(|g| compare(&key_nocase_g, &[], &g.0, &keys).is_eq())
+            {
+                Some(at) => groups[at].1.push((row, args)),
+                None => groups.push((keys, vec![(row, args)])),
+            }
+        }
+        if groups.is_empty() && q.keys.is_empty() {
+            groups.push((Vec::new(), Vec::new()));
+        }
+        groups.sort_by(|a, b| compare(&key_nocase_g, &[], &a.0, &b.0));
+        let extremes: Vec<usize> = (0..q.aggs.len())
+            .filter(|&a| matches!(q.aggs[a].f, "min" | "max"))
+            .collect();
+        let shown_by = (extremes.len() == 1).then(|| extremes[0]);
+        let null_row = vec![Value::Null; COLUMNS.len()];
+        let mut held: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+        for (_, members) in &groups {
+            let mut ended = Vec::new();
+            for (a, agg) in q.aggs.iter().enumerate() {
+                let values: Vec<Option<Value>> =
+                    members.iter().map(|(_, args)| args[a].clone()).collect();
+                ended.push(aggregate(agg, &values)?);
+            }
+            let mut shown: &[Value] = members.first().map_or(&null_row, |(row, _)| row);
+            if let Some(a) = shown_by {
+                let agg = &q.aggs[a];
+                let want = if agg.f == "min" {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+                let mut best: Option<&Value> = None;
+                for (row, args) in members {
+                    let Some(v) = &args[a] else { continue };
+                    if v.is_null() {
+                        continue;
+                    }
+                    if best.is_none_or(|b| reference_cmp(agg.nocase, v, b) == want) {
+                        best = Some(v);
+                        shown = row;
+                    }
+                }
+            }
+            held.push((shown.to_vec(), ended));
+        }
+        // The `HAVING`, for every group.
+        if let Some((operand, op, value)) = &q.having {
+            held.retain(|(row, ended)| {
+                let (v, nocase) = match operand {
+                    Operand::Agg(a) => (&ended[*a], false),
+                    Operand::Col(c) => (&row[*c], COLUMNS[*c].2 == Some("nocase")),
+                };
+                if v.is_null() {
+                    return false;
+                }
+                let o = reference_cmp(nocase, v, value);
+                match *op {
+                    "=" => o.is_eq(),
+                    "<>" => o.is_ne(),
+                    "<" => o.is_lt(),
+                    "<=" => o.is_le(),
+                    ">" => o.is_gt(),
+                    _ => o.is_ge(),
+                }
+            });
+        }
+        for (row, ended) in held {
+            if q.distinct {
+                let made = item_values(&row, &ended)?;
+                distinct(made, &row, &ended)?;
+            } else {
+                keyed.push((sort_values(&row, &ended)?, (row, ended)));
+            }
+        }
+    } else {
+        // A plain `SELECT DISTINCT`: its outputs, and a new result row's sort keys, as
+        // each row is read.
+        for row in rows {
+            if !kept(row)? {
+                continue;
+            }
+            let made = item_values(row, &[])?;
+            distinct(made, row, &[])?;
+        }
+    }
+    let (offset, count) = q.window.unwrap_or((0, u64::MAX));
+    let (offset, count) = (offset as usize, count.min(usize::MAX as u64) as usize);
+    if q.distinct {
+        // The result rows in the order of their columns, then a stable sort.
+        results.sort_by(|a, b| compare(&nocase, &[], &a.0, &b.0));
+        results.sort_by(|a, b| compare(&key_nocase_, &descending, &a.1, &b.1));
+        return Ok(results
+            .into_iter()
+            .skip(offset)
+            .take(count)
+            .map(|(made, _)| made)
+            .collect());
+    }
+    keyed.sort_by(|a, b| compare(&key_nocase_, &descending, &a.0, &b.0));
+    keyed
+        .into_iter()
+        .skip(offset)
+        .take(count)
+        .map(|(_, (row, ended))| item_values(&row, &ended))
+        .collect()
+}
+
+/// Every error the query can give: of any row's `WHERE`, keys, arguments, outputs and
+/// sort keys, the row of NULLs included, and a `sum`'s overflow.
+fn every_failure(q: &Query, rows: &[Vec<Value>]) -> BTreeSet<Failure> {
+    let mut all = BTreeSet::new();
+    let null_row = vec![Value::Null; COLUMNS.len()];
+    for row in rows.iter().chain([&null_row]) {
+        let mut xs: Vec<&E> = q.filter.iter().chain(&q.keys).collect();
+        xs.extend(q.aggs.iter().filter_map(|a| a.arg.as_ref()));
+        xs.extend(q.items.iter().filter_map(|i| match i {
+            Item::Expr(x) => Some(x),
+            _ => None,
+        }));
+        xs.extend(q.order.iter().filter_map(|(k, _)| match k {
+            SortKey::Expr(x) => Some(x),
+            _ => None,
+        }));
+        for x in xs {
+            if let Err(f) = model::eval(x, row) {
+                all.insert(f);
+            }
+        }
+    }
+    for agg in &q.aggs {
+        if agg.f == "sum" {
+            all.insert(("integer overflow", agg.span));
+        }
+    }
+    all
+}
+
+/// The rows of a run, or its evaluation error.
+fn result(run: Result<sql::ResultSet, Error>, text: &str) -> Result<Vec<Vec<Value>>, Failure> {
+    match run {
+        Ok(result) => Ok(result.rows().to_vec()),
+        Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+#[derive(Debug, Default)]
+struct Seen {
+    statements: u64,
+    grouped: u64,
+    distinct: u64,
+    having: u64,
+    several_groups: u64,
+    overflow: u64,
+    scan_failed: u64,
+    through_an_index: u64,
+    index_ran_where_scan_failed: u64,
+    rows: u64,
+}
+
+#[test]
+fn a_grouping_through_an_index_gives_what_the_scan_gives() {
+    let (_c, _magoi, db) = setup_tables("sql_group_oracle");
+    let mut rng = Rng::new(4242);
+    let rows = model::rows(&mut rng, 60);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    let mut seen = Seen::default();
+    for _ in 0..800 {
+        let mut g = Gen { rng: &mut rng };
+        let mut q = random_query(&mut g);
+        let text = text_of(&mut q);
+        let from = text.find(" FROM sc").unwrap();
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        seen.statements += 1;
+        seen.grouped += u64::from(q.grouped);
+        seen.distinct += u64::from(q.distinct);
+        seen.having += u64::from(q.having.is_some());
+        // The scan, against the reference.
+        let want = reference(&q, &rows, false);
+        let prepared = sql::prepare(&text).unwrap();
+        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        match (&scan, &want) {
+            (Ok(got), Ok(made)) => assert_eq!(got, made, "{text}"),
+            (Err(f), Err(g)) => assert_eq!(f, g, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+        seen.scan_failed += u64::from(scan.is_err());
+        seen.overflow += u64::from(matches!(&scan, Err(("integer overflow", _))));
+        if q.grouped && scan.as_ref().is_ok_and(|r| r.len() > 1) {
+            seen.several_groups += 1;
+        }
+        // The indexed twin, three ways.
+        let prepared = sql::prepare(&on_index).unwrap();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let debug = format!("{plan:?}");
+        if debug.contains("access: Index") {
+            assert!(debug.contains("ids: Sorted"), "{debug}");
+            seen.through_an_index += 1;
+        }
+        let failures = every_failure(&q, &rows);
+        let alternative = reference(&q, &rows, true);
+        for factor in [0, WALK_FACTOR, u64::MAX] {
+            let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+            let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+            let context = format!("{on_index} with {factor}");
+            match (&scan, &got) {
+                (Ok(scanned), Ok(got)) => assert_eq!(got, scanned, "{context}"),
+                (Ok(_), Err(f)) => panic!("{context}: failed where the scan ran: {f:?}"),
+                (Err(_), Err(f)) => assert!(failures.contains(f), "{context}: {f:?}"),
+                (Err(_), Ok(got)) => {
+                    let Ok(made) = &alternative else {
+                        panic!("{context}: ran where every reading fails: {got:?}");
+                    };
+                    assert_eq!(got, made, "{context}");
+                    seen.index_ran_where_scan_failed += u64::from(factor == 0);
+                }
+            }
+            if let Ok(got) = &got {
+                seen.rows += got.len() as u64;
+            }
+        }
+    }
+    eprintln!("group_oracle: {seen:?}");
+    assert!(
+        seen.grouped > 500 && seen.distinct > 250 && seen.having > 250,
+        "{seen:?}"
+    );
+    assert!(
+        seen.several_groups > 50 && seen.through_an_index > 250,
+        "{seen:?}"
+    );
+    assert!(seen.scan_failed > 50 && seen.overflow > 20, "{seen:?}");
+    assert!(
+        seen.index_ran_where_scan_failed > 2 && seen.rows > 3_000,
+        "{seen:?}"
+    );
+}

@@ -562,8 +562,8 @@ it to a few seconds.
 
 - Joins, aggregates or sorting beyond an index's order. `db::sql` runs the schema
   statements, queries and writes on one table, with expressions, `ORDER BY` and
-  `LIMIT`, read through one index its planner picks by rule or by a scan
-  ([`sql.md`](sql.md)).
+  `LIMIT`, and queries with aggregates, `GROUP BY`, `HAVING` and `DISTINCT`, read
+  through one index its planner picks by rule or by a scan ([`sql.md`](sql.md)).
 - Renaming a table, a column or an index; changing a column's type or collation;
   dropping a column with its indexes in one call.
 - Reclaiming a dropped column's space: its values stay until each row is written again.

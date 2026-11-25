@@ -1,8 +1,10 @@
 # Every part of a query and every form of expression the layer does not run, and the
 # order in which they are checked: the parts in the order written, then the forms in
-# the order written (a column's position in ORDER BY among them, at its item), all
-# before any name is looked up. A call of a scalar function is a form the layer runs;
-# an aggregate is refused by its name, and a name no function has is a name, found in
+# the order written (a column's position in GROUP BY or ORDER BY among them, at its
+# item), all before any name is looked up. A call of a scalar function is a form the
+# layer runs; so is an aggregate in a select item, and in the HAVING and the ORDER BY
+# of an aggregate query, and anywhere else it is refused by the same walk
+# (docs/sql-aggregates-plan.md, section 5). A name no function has is a name, found in
 # the order written after the table.
 
 setup t {
@@ -11,9 +13,6 @@ setup t {
 
 @setup t
 test the-parts-of-a-query {
-    SELECT DISTINCT * FROM system.tables;
-    @error Unsupported "DISTINCT"
-    @span none
     SELECT * FROM system.tables, system.columns;
                                         ^^^^^^^
     @error Unsupported "a second table in FROM"
@@ -23,12 +22,18 @@ test the-parts-of-a-query {
     SELECT * FROM (SELECT * FROM system.tables) x;
                                                 ^
     @error Unsupported "a subquery in FROM"
-    SELECT * FROM system.tables GROUP BY name;
-                                         ^^^^
-    @error Unsupported "GROUP BY"
+    SELECT * FROM system.tables GROUP BY 1;
+                                         ^
+    @error Unsupported "a column's position in GROUP BY"
+    SELECT * FROM system.tables GROUP BY name, (2);
+                                               ^^^
+    @error Unsupported "a column's position in GROUP BY"
     SELECT * FROM system.tables HAVING 1 = 1;
                                        ^^^^^
-    @error Unsupported "HAVING"
+    @error Invalid "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items"
+    SELECT name FROM system.tables HAVING count(*) > 1;
+                                          ^^^^^^^^^^^^
+    @error Invalid "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items"
     SELECT * FROM system.tables UNION SELECT * FROM system.tables;
     @error Unsupported "UNION"
     @span none
@@ -47,21 +52,18 @@ test a-table-that-is-not-there-before-a-where {
 }
 
 test the-forms-of-an-expression {
-    SELECT count(a) FROM t;
-           ^^^^^^^^
-    @error Unsupported "an aggregate function"
-    SELECT count(*) FROM t;
-           ^^^^^^^^
-    @error Unsupported "an aggregate function"
-    SELECT COUNT(DISTINCT a), Sum(a) FROM t;
-           ^^^^^^^^^^^^^^^^^
-    @error Unsupported "an aggregate function"
-    SELECT length(a) + avg(a) FROM t;
-                       ^^^^^^
-    @error Unsupported "an aggregate function"
+    SELECT count(sum(a)) FROM t;
+                 ^^^^^^
+    @error Invalid "an aggregate function inside an aggregate function"
+    SELECT COUNT(DISTINCT a), Sum(abs(max(a))) FROM t;
+                                      ^^^^^^
+    @error Invalid "an aggregate function inside an aggregate function"
+    SELECT length(a) + avg(a) FROM t GROUP BY count(*);
+                                              ^^^^^^^^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     SELECT * FROM t WHERE MIN(a) = MAX(a);
                           ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function in `WHERE`"
     SELECT * FROM t WHERE a NOT REGEXP 'x';
                           ^^^^^^^^^^^^^^^^
     @error Unsupported "REGEXP"
@@ -80,9 +82,61 @@ test the-forms-of-an-expression {
     SELECT f(a, a REGEXP 'x') FROM t;
                 ^^^^^^^^^^^^
     @error Unsupported "REGEXP"
-    SELECT coalesce(a, 1, sum(a)) FROM t;
-                          ^^^^^^
-    @error Unsupported "an aggregate function"
+    SELECT coalesce(a, 1, sum(a REGEXP 'x')) FROM t;
+                              ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT count(a) FROM t ORDER BY max(a) LIMIT sum(1);
+                                                 ^^^^^^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
+    SELECT a FROM t ORDER BY max(a) LIMIT sum(1);
+                             ^^^^^^
+    @error Invalid "an aggregate function in the `ORDER BY` of a query that groups nothing"
+    SELECT a FROM t GROUP BY a HAVING sum(count(a)) > 1;
+                                          ^^^^^^^^
+    @error Invalid "an aggregate function inside an aggregate function"
+}
+
+# The refusals of a call of an aggregate, where one may stand: `*` and the number of
+# arguments, at the call, before the argument is bound; then the argument, its type
+# and (for min, max and a DISTINCT) its collation, at the argument.
+@setup t
+test the-refusals-of-an-aggregate-call {
+    SELECT sum(*) FROM t;
+           ^^^^^^
+    @error Invalid "`*` as the argument of a function that is not `count`"
+    SELECT max(*) FROM t;
+           ^^^^^^
+    @error Invalid "`*` as the argument of a function that is not `count`"
+    SELECT count() FROM t;
+           ^^^^^^^
+    @error Invalid "`count` takes one argument or `*`"
+    SELECT count(a, nocol) FROM t;
+           ^^^^^^^^^^^^^^^
+    @error Invalid "`count` takes one argument or `*`"
+    SELECT sum() FROM t;
+           ^^^^^
+    @error Invalid "`sum` takes one argument"
+    SELECT avg(a, a) FROM t;
+           ^^^^^^^^^
+    @error Invalid "`avg` takes one argument"
+    SELECT min(DISTINCT a, nocol) FROM t;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "`min` takes one argument"
+    SELECT sum(nocol) FROM t;
+               ^^^^^
+    @error Name NoColumn "nocol"
+    SELECT sum('x') FROM t;
+               ^^^
+    @error Type "`sum` takes a number" TEXT
+    SELECT avg(a = 1), nocol FROM t;
+               ^^^^^
+    @error Type "`avg` takes a number" BOOLEAN
+    SELECT sum(DISTINCT x'00') FROM t;
+                        ^^^^^
+    @error Type "`sum` takes a number" BLOB
+    SELECT count(DISTINCT 'a' COLLATE nope) FROM t;
+                                      ^^^^
+    @error Name NoCollation "nope"
 }
 
 # The names of the table of functions are lower case, found by the rule of names; a
@@ -91,9 +145,12 @@ test a-quoted-name-is-matched-exactly {
     SELECT "COUNT"(a) FROM system.tables;
            ^^^^^^^
     @error Name NoFunction "COUNT"
-    SELECT "count"(a) FROM system.tables;
-           ^^^^^^^^^^
-    @error Unsupported "an aggregate function"
+    SELECT * FROM system.tables WHERE "count"(name) > 1;
+                                      ^^^^^^^^^^^^^
+    @error Invalid "an aggregate function in `WHERE`"
+    SELECT "count"(name), "COUNT"(name) FROM system.tables;
+                          ^^^^^^^
+    @error Name NoFunction "COUNT"
 }
 
 # The refusals of a call of a scalar function, in this order: its name, `*`, `DISTINCT`
@@ -162,9 +219,6 @@ test an-unknown-name-in-the-order-written {
 
 @setup t
 test the-first-part-written-is-refused {
-    SELECT DISTINCT name FROM t x WHERE 1 = 1 LIMIT 1;
-    @error Unsupported "DISTINCT"
-    @span none
     SELECT name FROM t, u GROUP BY name;
                         ^
     @error Unsupported "a second table in FROM"
@@ -177,24 +231,36 @@ test the-first-part-written-is-refused {
     SELECT * FROM t JOIN t u ON TRUE, t v;
                          ^
     @error Unsupported "a join"
-    SELECT * FROM t x GROUP BY a HAVING 1 = 1;
-                               ^
-    @error Unsupported "GROUP BY"
+    SELECT DISTINCT * FROM t x GROUP BY a HAVING 1 = 1 UNION SELECT * FROM t;
+    @error Unsupported "UNION"
+    @span none
     SELECT * FROM t UNION SELECT * FROM t ORDER BY 1;
     @error Unsupported "UNION"
     @span none
 }
 
 test parts-before-forms-before-names {
-    SELECT f(a) FROM nope WHERE b LIKE 'x' GROUP BY c;
-                                                    ^
-    @error Unsupported "GROUP BY"
+    SELECT f(a) FROM nope WHERE b LIKE 'x' GROUP BY c, 1;
+                                                       ^
+    @error Unsupported "a column's position in GROUP BY"
     SELECT nope FROM nope WHERE a = 1 ORDER BY 1;
                                                ^
     @error Unsupported "a column's position in ORDER BY"
     SELECT count(a) FROM nope WHERE b REGEXP 'x';
-           ^^^^^^^^
-    @error Unsupported "an aggregate function"
+                                    ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT a FROM nope WHERE count(a) > 1;
+                             ^^^^^^^^
+    @error Invalid "an aggregate function in `WHERE`"
+    SELECT a FROM nope GROUP BY a HAVING b REGEXP 'x';
+                                         ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT a FROM nope HAVING b REGEXP 'x';
+                              ^^^^^^^^^^^^
+    @error Invalid "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items"
+    SELECT count(a) FROM nope;
+                         ^^^^
+    @error Name NoTable "nope"
     SELECT a FROM nope WHERE b REGEXP 'x';
                              ^^^^^^^^^^^^
     @error Unsupported "REGEXP"
@@ -216,26 +282,29 @@ test parts-before-forms-before-names {
 @setup t
 test the-tail-in-the-order-of-refusals {
     SELECT count(a) FROM t ORDER BY 1;
-           ^^^^^^^^
-    @error Unsupported "an aggregate function"
+                                    ^
+    @error Unsupported "a column's position in ORDER BY"
     SELECT a FROM t WHERE a REGEXP 'x' ORDER BY 1;
                           ^^^^^^^^^^^^
     @error Unsupported "REGEXP"
     SELECT a FROM t ORDER BY max(a), 2;
                              ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function in the `ORDER BY` of a query that groups nothing"
     SELECT a FROM t ORDER BY 2, max(a);
                              ^
     @error Unsupported "a column's position in ORDER BY"
     SELECT a FROM t ORDER BY a LIMIT sum(1) OFFSET 1;
                                      ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     SELECT a FROM t LIMIT 1 OFFSET avg(1);
                                    ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     SELECT a FROM nope ORDER BY min(a);
                                 ^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function in the `ORDER BY` of a query that groups nothing"
+    SELECT max(a) FROM nope ORDER BY min(a);
+                       ^^^^
+    @error Name NoTable "nope"
     SELECT a FROM t ORDER BY f(a);
                              ^
     @error Name NoFunction "f"

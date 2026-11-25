@@ -8,6 +8,7 @@
 //! through `Params::value`, with the statement's `Uses`; a value it does not use is
 //! refused after it is planned.
 
+mod group;
 pub(super) mod index;
 mod order;
 mod query;
@@ -20,6 +21,7 @@ use std::ops;
 use sqlparse::ast::Statement;
 
 use super::expr::Bound;
+use super::expr::aggregate::Aggregate;
 use super::system::SystemTable;
 use super::{Error, Params};
 use crate::magoi::Connector;
@@ -60,6 +62,14 @@ pub(super) enum Node {
         order: Vec<Key>,
         /// The `LIMIT` and its `OFFSET`.
         window: Option<Window>,
+        /// The grouping of an aggregate query (`docs/sql-aggregates-plan.md`): `output`,
+        /// `order` and its own `having` are then bound against the group row, the
+        /// source's columns and then the aggregates, and its rows are read in row id
+        /// order.
+        group: Option<Group>,
+        /// `SELECT DISTINCT`: the collation each result column is compared by. `order`
+        /// is bound as without it, and evaluated for the row kept of equal result rows.
+        distinct: Option<Vec<Option<String>>>,
     },
     /// `INSERT`: the rows, each a value for each column of `table` in order.
     Insert { table: Target, rows: Rows },
@@ -199,6 +209,25 @@ pub(super) struct Key {
     pub(super) value: Bound,
     pub(super) collation: Option<String>,
     pub(super) descending: bool,
+}
+
+/// The grouping of an aggregate query (`docs/sql-aggregates-plan.md`, sections 3 to 9
+/// and 15): its rows gathered into groups by `keys`, and for each group a group row,
+/// the columns of the row it shows and then each aggregate's result.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Group {
+    /// Each key's value for a source row, and a TEXT key's collation; never
+    /// `descending`. Two rows are in one group when every key is equal. No key is one
+    /// group of every row, there even when no row is.
+    pub(super) keys: Vec<Key>,
+    /// In the order written: the group row is the shown row's columns, then these.
+    pub(super) aggregates: Vec<Aggregate>,
+    /// The one `min` or `max` among them whose row a group shows, if there is exactly
+    /// one; else a group shows its first row.
+    pub(super) shown: Option<usize>,
+    /// BOOLEAN or an untyped NULL, over the group row: the groups it makes TRUE are
+    /// kept.
+    pub(super) having: Option<Bound>,
 }
 
 /// `LIMIT count OFFSET offset`, settled when the plan is made: the rows from `offset`

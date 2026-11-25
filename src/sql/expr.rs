@@ -2,7 +2,11 @@
 //! `docs/sql-functions-plan.md`): an expression of a statement bound to a source's
 //! columns and given a type when the plan is made ([`bind`]), then evaluated for each
 //! row ([`eval`]). A call of a function names one of the table of functions ([`func`]),
-//! run by [`text`]; `LIKE` reads its pattern and matches by a collation ([`like`]).
+//! run by [`text`]; `LIKE` reads its pattern and matches by a collation ([`like`]). A
+//! call of an aggregate (`docs/sql-aggregates-plan.md`) is bound to a position after the
+//! source's columns, in the group row an aggregate query's later expressions read, and
+//! computed for each group by its state ([`aggregate`]): [`Bound`] has no variant for it,
+//! and the evaluator does not know it.
 //!
 //! - **Types are strict and settled when the plan is made.** Every expression has one
 //!   of the five types of `tables`, or is an untyped NULL. Nothing converts by itself;
@@ -24,6 +28,7 @@
 //! section on expressions; script files in `sqltests/`; and its deepest form in the
 //! depth test, run on the smaller stacks as `.claude/rules/sql.md` says.
 
+pub(super) mod aggregate;
 pub(super) mod bind;
 pub(super) mod cast;
 pub(super) mod eval;

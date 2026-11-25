@@ -213,13 +213,14 @@ test a-key-refused-refuses-every-row {
     }
 }
 
-# What is refused first: the forms the layer does not run, then the target, then the
-# list, then each row from left to right.
+# What is refused first: the forms the layer does not run (an aggregate among them,
+# which a value of VALUES never takes), then the target, then the list, then each row
+# from left to right.
 @setup t
 test the-order-of-refusals {
     INSERT INTO nope (x) VALUES (1, max('a'));
                                     ^^^^^^^^
-    @error Unsupported "an aggregate function"
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
     INSERT INTO nope (x) VALUES (1, 2);
                 ^^^^
     @error Name NoTable "nope"
@@ -364,5 +365,35 @@ test a-call-in-a-value {
     @rows {
         11, 'ann2'
         12, 'bob2'
+    }
+}
+
+# A source query that groups, and one with DISTINCT (docs/sql-aggregates-plan.md,
+# section 14): its rows inserted in the order it gives them.
+@setup t
+test a-grouped-and-a-distinct-source-query {
+    INSERT INTO t VALUES (1, 'Ann', 1.5, TRUE, x'01'), (2, 'Bob', 2.5, TRUE, NULL), (3, 'Cy', 1.5, FALSE, NULL);
+    CREATE TABLE u (ok BOOLEAN, n INTEGER, total REAL);
+    INSERT INTO u SELECT ok, count(*), sum(score) FROM t GROUP BY ok;
+    @changed 2
+    SELECT ok, n, total FROM u;
+    @columns ok BOOLEAN, n INTEGER, total REAL
+    @rows {
+        FALSE, 1, 1.5
+        TRUE, 2, 4.0
+    }
+    INSERT INTO u (total) SELECT DISTINCT score FROM t;
+    @changed 2
+    SELECT count(*), count(total), sum(total) FROM u;
+    @columns "count(*)" INTEGER, "count(total)" INTEGER, "sum(total)" REAL
+    @rows {
+        4, 4, 9.5
+    }
+    INSERT INTO u (n) SELECT max(n) + 1 FROM u;
+    @changed 1
+    SELECT max(n) FROM u;
+    @columns "max(n)" INTEGER
+    @rows {
+        3
     }
 }

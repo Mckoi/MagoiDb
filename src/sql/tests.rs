@@ -2,6 +2,7 @@
 //! `docs/sql-expressions-plan.md`, section 15), on the simulated cluster. What a script
 //! file of `sqltests/` can hold is written there, not here.
 
+mod aggregates;
 mod atomic;
 mod cast;
 mod compare;
@@ -10,7 +11,10 @@ mod create_table;
 mod cut;
 mod delete;
 mod depth;
+mod distinct;
 mod functions;
+mod group;
+mod group_oracle;
 mod halloween;
 mod held;
 mod indexes;

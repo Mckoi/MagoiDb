@@ -6,9 +6,10 @@
 //! - **The names are stored in lower case** and found by the rule of names
 //!   (`names::function`): `LENGTH(x)` is `length`, `"LENGTH"(x)` is no function. No two
 //!   differ only in case, and none is a reserved word.
-//! - **The aggregates are named and refused**: `count`, `sum`, `avg`, `min` and `max`
-//!   are `an aggregate function`, by the walk for unsupported forms, whatever their
-//!   arguments. Their types are settled in the plan's section 7, for its step 4.
+//! - **The aggregates** (`docs/sql-aggregates-plan.md`, section 4): `count`, `sum`,
+//!   `avg`, `min` and `max`, each with [`AggregateFn`]'s count of arguments, the types
+//!   it takes and the type it gives. Where one may stand is the walk's
+//!   (`bind::check_supported`); its state for a group is `aggregate.rs`'s.
 //! - **Types are strict**: an argument is of a type the function names, or an untyped
 //!   NULL; nothing converts to fit.
 //! - **Every function gives the same result for the same arguments**, so a call whose
@@ -49,12 +50,22 @@ pub(in crate::sql) enum Function {
     Nullif,
 }
 
+/// An aggregate of the table (`docs/sql-aggregates-plan.md`, section 4). `Copy`, with
+/// a derived `Debug` and `PartialEq`, as [`Function`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum AggregateFn {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
 /// What a name of the table is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sql) enum Named {
     Scalar(Function),
-    /// An aggregate, refused until the plan's step 4.
-    Aggregate,
+    Aggregate(AggregateFn),
 }
 
 /// The table of functions: each name, in lower case, and what it is.
@@ -76,11 +87,11 @@ pub(in crate::sql) const FUNCTIONS: [(&str, Named); 22] = [
     ("mod", Named::Scalar(Function::Mod)),
     ("coalesce", Named::Scalar(Function::Coalesce)),
     ("nullif", Named::Scalar(Function::Nullif)),
-    ("count", Named::Aggregate),
-    ("sum", Named::Aggregate),
-    ("avg", Named::Aggregate),
-    ("min", Named::Aggregate),
-    ("max", Named::Aggregate),
+    ("count", Named::Aggregate(AggregateFn::Count)),
+    ("sum", Named::Aggregate(AggregateFn::Sum)),
+    ("avg", Named::Aggregate(AggregateFn::Avg)),
+    ("min", Named::Aggregate(AggregateFn::Min)),
+    ("max", Named::Aggregate(AggregateFn::Max)),
 ];
 
 /// A function's numbers of arguments and the texts of its refusals.
@@ -285,6 +296,50 @@ impl Function {
             Function::Round | Function::Floor | Function::Ceil => Some(Type::Real),
             Function::Substr | Function::Abs | Function::Nullif => args[0],
             Function::Coalesce => args.iter().find_map(|ty| *ty),
+        }
+    }
+}
+
+impl AggregateFn {
+    /// The refusal of a call with another number of arguments, `Invalid` at the call:
+    /// one argument each, or `*` for `count`.
+    pub(in crate::sql) fn count_text(self) -> &'static str {
+        match self {
+            AggregateFn::Count => "`count` takes one argument or `*`",
+            AggregateFn::Sum => "`sum` takes one argument",
+            AggregateFn::Avg => "`avg` takes one argument",
+            AggregateFn::Min => "`min` takes one argument",
+            AggregateFn::Max => "`max` takes one argument",
+        }
+    }
+
+    /// Whether an argument of type `ty` is taken, and the refusal of one that is not,
+    /// `Type` at the argument: `sum` and `avg` take a number, the others any type.
+    pub(in crate::sql) fn takes(self, ty: Type) -> Result<(), &'static str> {
+        match self {
+            AggregateFn::Sum if !matches!(ty, Type::Integer | Type::Real) => {
+                Err("`sum` takes a number")
+            }
+            AggregateFn::Avg if !matches!(ty, Type::Integer | Type::Real) => {
+                Err("`avg` takes a number")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the aggregate compares its values, as `min` and `max` do, so that a TEXT
+    /// argument needs its collation.
+    pub(in crate::sql) fn orders(self) -> bool {
+        matches!(self, AggregateFn::Min | AggregateFn::Max)
+    }
+
+    /// The type of its result from its argument's (`None` for `count(*)` and for an
+    /// untyped NULL): `count` an INTEGER, `avg` a REAL, the others the argument's.
+    pub(in crate::sql) fn result(self, arg: Option<Type>) -> Option<Type> {
+        match self {
+            AggregateFn::Count => Some(Type::Integer),
+            AggregateFn::Avg => Some(Type::Real),
+            AggregateFn::Sum | AggregateFn::Min | AggregateFn::Max => arg,
         }
     }
 }

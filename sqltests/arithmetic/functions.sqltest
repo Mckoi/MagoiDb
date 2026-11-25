@@ -103,3 +103,35 @@ test a-constant-that-fails-on-no-rows {
            ^^^^^^^^^
     @error Evaluation "division by zero"
 }
+
+# `sum` and `avg` (docs/sql-aggregates-plan.md, section 4): an INTEGER sum is exact,
+# kept wider than i64, so a running sum that passes an edge and comes back is right,
+# and one that ends outside i64 is `integer overflow`, at the call; `avg` divides that
+# exact sum, as REALs, and never overflows.
+test sum-at-its-edges {
+    CREATE TABLE s (id INTEGER PRIMARY KEY, i INTEGER);
+    INSERT INTO s VALUES (1, 9223372036854775807), (2, 1), (3, -1);
+    SELECT sum(i), avg(i) FROM s;
+    @columns "sum(i)" INTEGER, "avg(i)" REAL
+    @rows {
+        9223372036854775807, 3.0744573456182584e18
+    }
+    SELECT sum(i), avg(i) FROM s WHERE id < 3;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT avg(i) FROM s WHERE id < 3;
+    @columns "avg(i)" REAL
+    @rows {
+        4.611686018427388e18
+    }
+    SELECT sum(i) FROM s WHERE id < 3 LIMIT 0;
+    @columns "sum(i)" INTEGER
+    @rows {}
+    INSERT INTO s VALUES (4, -9223372036854775808), (5, -9223372036854775808);
+    SELECT sum(i) FROM s WHERE id > 3;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT sum(i) FROM s;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+}

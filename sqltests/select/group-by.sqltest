@@ -1,0 +1,221 @@
+# GROUP BY (docs/sql-aggregates-plan.md, sections 6 to 10): the rows gathered by the
+# values of the keys, a TEXT key by its collation, NULLs one group; a column outside an
+# aggregate taken from the row the group shows; a select item's alias found after a
+# column in a key and in a HAVING, and inside a sort key; HAVING keeping the groups it
+# makes TRUE; and the tail over the groups. With no ORDER BY the groups come in no
+# promised order (in this build, their keys'), so the rows here are pinned as a set
+# where no ORDER BY gives their order.
+
+setup users {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, city TEXT, joined INTEGER);
+    INSERT INTO users VALUES
+        (1, 'Ann', 'Leeds', 300),
+        (2, 'Bob', 'Leeds', 100),
+        (3, 'Cy', 'York', 200),
+        (4, 'Dee', 'Leeds', 400);
+}
+
+# The plan's section 7, row by row.
+@setup users
+test the-row-a-group-shows {
+    SELECT city, count(*) FROM users GROUP BY city;
+    @columns city TEXT, "count(*)" INTEGER
+    @rows {
+        'Leeds', 3
+        'York', 1
+    }
+    SELECT name, count(*) FROM users GROUP BY city;
+    @columns name TEXT, "count(*)" INTEGER
+    @rows {
+        'Ann', 3
+        'Cy', 1
+    }
+    SELECT name, max(joined) FROM users GROUP BY city;
+    @columns name TEXT, "max(joined)" INTEGER
+    @rows {
+        'Cy', 200
+        'Dee', 400
+    }
+    SELECT name, min(joined), max(joined) FROM users GROUP BY city;
+    @columns name TEXT, "min(joined)" INTEGER, "max(joined)" INTEGER
+    @rows {
+        'Ann', 100, 400
+        'Cy', 200, 200
+    }
+    SELECT *, count(*) FROM users;
+    @columns id INTEGER, name TEXT, city TEXT, joined INTEGER, "count(*)" INTEGER
+    @rows {
+        1, 'Ann', 'Leeds', 300, 4
+    }
+    SELECT name, count(*) FROM users WHERE joined > 999;
+    @columns name TEXT, "count(*)" INTEGER
+    @rows {
+        NULL, 0
+    }
+}
+
+# One `min` or `max` shows its row, but a second anywhere, the same one written again
+# included, shows the first row; an alias names one without a second.
+@setup users
+test the-row-of-one-min-or-max {
+    SELECT name, max(joined) FROM users GROUP BY city HAVING max(joined) > 0;
+    @columns name TEXT, "max(joined)" INTEGER
+    @rows {
+        'Ann', 400
+        'Cy', 200
+    }
+    SELECT name, max(joined) AS m FROM users GROUP BY city HAVING m > 0;
+    @columns name TEXT, m INTEGER
+    @rows {
+        'Cy', 200
+        'Dee', 400
+    }
+    SELECT name, count(*), max(joined) FROM users GROUP BY city ORDER BY min(joined);
+    @columns name TEXT, "count(*)" INTEGER, "max(joined)" INTEGER
+    @rows ordered {
+        'Ann', 3, 400
+        'Cy', 1, 200
+    }
+    SELECT name FROM users GROUP BY city HAVING max(joined) > 300;
+    @columns name TEXT
+    @rows {
+        'Dee'
+    }
+}
+
+@setup users
+test keys {
+    SELECT joined / 200, count(*) FROM users GROUP BY joined / 200;
+    @columns "joined / 200" INTEGER, "count(*)" INTEGER
+    @rows {
+        0, 1
+        1, 2
+        2, 1
+    }
+    SELECT city, joined > 150, count(*) FROM users GROUP BY city, joined > 150;
+    @columns city TEXT, "joined > 150" BOOLEAN, "count(*)" INTEGER
+    @rows {
+        'Leeds', FALSE, 1
+        'Leeds', TRUE, 2
+        'York', TRUE, 1
+    }
+    SELECT city FROM users GROUP BY city;
+    @columns city TEXT
+    @rows {
+        'Leeds'
+        'York'
+    }
+    SELECT count(*) FROM users GROUP BY 'x';
+    @columns "count(*)" INTEGER
+    @rows {
+        4
+    }
+    SELECT count(*) FROM users WHERE FALSE GROUP BY 'x';
+    @columns "count(*)" INTEGER
+    @rows {}
+}
+
+# A bare name in a GROUP BY finds a column first, then a select item's alias, alone or
+# inside a larger key; a qualified name is always a column.
+@setup users
+test an-alias-as-a-key {
+    SELECT joined / 200 AS d, count(*) FROM users GROUP BY d;
+    @columns d INTEGER, "count(*)" INTEGER
+    @rows {
+        0, 1
+        1, 2
+        2, 1
+    }
+    SELECT joined / 200 AS d, count(*) FROM users GROUP BY -d;
+    @columns d INTEGER, "count(*)" INTEGER
+    @rows {
+        0, 1
+        1, 2
+        2, 1
+    }
+    SELECT name AS city, count(*) FROM users GROUP BY city;
+    @columns city TEXT, "count(*)" INTEGER
+    @rows {
+        'Ann', 3
+        'Cy', 1
+    }
+    SELECT count(*) AS n FROM users GROUP BY n;
+                                             ^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
+    SELECT city AS c FROM users GROUP BY users.c;
+                                               ^
+    @error Name NoColumn "c"
+}
+
+@setup users
+test having {
+    SELECT city, count(*) FROM users GROUP BY city HAVING count(*) > 1;
+    @columns city TEXT, "count(*)" INTEGER
+    @rows {
+        'Leeds', 3
+    }
+    SELECT city, count(*) AS n FROM users GROUP BY city HAVING n = 1;
+    @columns city TEXT, n INTEGER
+    @rows {
+        'York', 1
+    }
+    SELECT city FROM users GROUP BY city HAVING name > 'B';
+    @columns city TEXT
+    @rows {
+        'York'
+    }
+    SELECT city, joined AS j FROM users GROUP BY city HAVING sum(j) > 500;
+    @columns city TEXT, j INTEGER
+    @rows {
+        'Leeds', 300
+    }
+    SELECT count(*) FROM users HAVING count(*) > 3;
+    @columns "count(*)" INTEGER
+    @rows {
+        4
+    }
+    SELECT count(*) FROM users HAVING count(*) > 4;
+    @columns "count(*)" INTEGER
+    @rows {}
+    SELECT city FROM users GROUP BY city HAVING count(*);
+                                                ^^^^^^^^
+    @error Type "`HAVING` takes a BOOLEAN" INTEGER
+}
+
+# The tail sorts the group rows: by a key, an aggregate, an alias, inside an expression
+# too, or a column of the shown row; then the window.
+@setup users
+test the-tail-over-groups {
+    SELECT city, count(*) AS n FROM users GROUP BY city ORDER BY n DESC;
+    @columns city TEXT, n INTEGER
+    @rows ordered {
+        'Leeds', 3
+        'York', 1
+    }
+    SELECT city, count(*) AS n FROM users GROUP BY city ORDER BY -n;
+    @columns city TEXT, n INTEGER
+    @rows ordered {
+        'Leeds', 3
+        'York', 1
+    }
+    SELECT city, max(joined) - min(joined) FROM users GROUP BY city ORDER BY max(joined) - min(joined);
+    @columns city TEXT, "max(joined) - min(joined)" INTEGER
+    @rows ordered {
+        'York', 0
+        'Leeds', 300
+    }
+    SELECT city, max(joined) FROM users GROUP BY city ORDER BY name DESC;
+    @columns city TEXT, "max(joined)" INTEGER
+    @rows ordered {
+        'Leeds', 400
+        'York', 200
+    }
+    SELECT city, count(*) FROM users GROUP BY city ORDER BY city LIMIT 1 OFFSET 1;
+    @columns city TEXT, "count(*)" INTEGER
+    @rows ordered {
+        'York', 1
+    }
+    SELECT count(*) FROM users LIMIT 0;
+    @columns "count(*)" INTEGER
+    @rows {}
+}

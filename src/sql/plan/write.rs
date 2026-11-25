@@ -11,7 +11,8 @@
 //! **The order of refusals.** What is not run first, reading nothing: a source query's
 //! parts, then the forms of every expression in the order written, an `UPDATE`'s or a
 //! `DELETE`'s tail last (`docs/sql-order-limit-plan.md`: a position in `ORDER BY`, at
-//! its item). Then the target. Then the column list of an `INSERT`, or the assignments
+//! its item), an aggregate in any of them among the forms (`docs/sql-aggregates-plan.md`,
+//! section 5: a write's expressions take none). Then the target. Then the column list of an `INSERT`, or the assignments
 //! of an `UPDATE`, each column and then its value, from left to right. Then the
 //! `WHERE`, then each sort key, then the `LIMIT` and the `OFFSET`. A value no parameter
 //! used is refused last, by the dispatch.
@@ -31,7 +32,7 @@ use super::{Access, Key, Node, Output, Rows, Target, Window, index, order, query
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Binder, check_supported};
+use crate::sql::expr::bind::{Binder, Place, check_supported};
 use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, Params, names};
 
@@ -43,14 +44,15 @@ pub(super) fn insert<C: Connector>(
     params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
-    match &insert.source {
+    let grouped = match &insert.source {
         InsertSource::Values(rows) => {
             for expr in rows.iter().flatten() {
-                check_supported(expr)?;
+                check_supported(expr, Place::Elsewhere)?;
             }
+            false
         }
         InsertSource::Query(query) => query::check(query)?,
-    }
+    };
     let table = target(tx, &insert.table)?;
     let places = column_list(&table, &insert.columns)?;
     let columns = table.columns();
@@ -77,7 +79,7 @@ pub(super) fn insert<C: Connector>(
             Rows::Values(rows)
         }
         InsertSource::Query(source) => {
-            let node = query::checked(tx, text, source, params, uses)?;
+            let node = query::checked(tx, text, source, grouped, params, uses)?;
             let Node::Query { output, .. } = &node else {
                 unreachable!("a query plans as a query");
             };
@@ -113,12 +115,12 @@ pub(super) fn update<C: Connector>(
     uses: &mut Uses,
 ) -> Result<Node, Error> {
     for assignment in &update.assignments {
-        check_supported(&assignment.value)?;
+        check_supported(&assignment.value, Place::Elsewhere)?;
     }
     if let Some(selection) = &update.selection {
-        check_supported(selection)?;
+        check_supported(selection, Place::Elsewhere)?;
     }
-    order::check_forms(&update.order_by, update.limit.as_ref())?;
+    order::check_forms(&update.order_by, update.limit.as_ref(), Place::Elsewhere)?;
     let table = target(tx, &update.table)?;
     let columns = table.columns();
     let mut binder = Binder::new(tx.db().collations(), columns, table.name(), params, uses);
@@ -160,9 +162,9 @@ pub(super) fn delete<C: Connector>(
     uses: &mut Uses,
 ) -> Result<Node, Error> {
     if let Some(selection) = &delete.selection {
-        check_supported(selection)?;
+        check_supported(selection, Place::Elsewhere)?;
     }
-    order::check_forms(&delete.order_by, delete.limit.as_ref())?;
+    order::check_forms(&delete.order_by, delete.limit.as_ref(), Place::Elsewhere)?;
     let table = target(tx, &delete.table)?;
     let columns = table.columns();
     let mut binder = Binder::new(tx.db().collations(), columns, table.name(), params, uses);
@@ -197,7 +199,7 @@ fn tail_of(
     picked: Picked,
     (order_by, limit): (&[OrderByItem], Option<&Limit>),
 ) -> Result<Read, Error> {
-    let keys = order::keys(&mut binder, collations, order_by, &[])?;
+    let keys = order::keys(&mut binder, collations, order_by)?;
     let mut binder = binder.without_columns();
     let window = order::window(&mut binder, collations, limit)?;
     let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);

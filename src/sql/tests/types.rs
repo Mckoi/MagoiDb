@@ -442,3 +442,48 @@ fn like_for_every_type() {
     }
     assert_eq!(checked, 36 * 2 + 216);
 }
+
+/// Each aggregate (`docs/sql-aggregates-plan.md`, section 4) for every type of its
+/// argument, and `HAVING` for every type, against a rule written here: `count`, `min`
+/// and `max` take any type, `sum` and `avg` a number; `count` gives an INTEGER, `avg`
+/// a REAL, the others the argument's type; a `HAVING` takes a BOOLEAN.
+#[test]
+fn every_aggregate_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_aggregates");
+    let mut tx = db.begin().unwrap();
+    let create = "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)";
+    sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    let mut checked = 0;
+    for (x, ty) in OPERANDS {
+        for name in ["count", "sum", "avg", "min", "max"] {
+            for distinct in ["", "DISTINCT "] {
+                let expr = format!("{name}({distinct}{x})");
+                let want = match name {
+                    "count" => Want::Ok(Some(Type::Integer)),
+                    "sum" | "avg" if !number_or_null(ty) => {
+                        let what = if name == "sum" {
+                            "`sum` takes a number"
+                        } else {
+                            "`avg` takes a number"
+                        };
+                        Want::Type(what, vec![ty], x.to_string())
+                    }
+                    "avg" => Want::Ok(Some(Type::Real)),
+                    _ => Want::Ok(ty),
+                };
+                let text = format!("SELECT {expr} FROM t");
+                assert_eq!(got(&mut tx, &text, &expr), want, "{text}");
+                checked += 1;
+            }
+        }
+        let text = format!("SELECT count(*) FROM t HAVING {x}");
+        let want = if boolean_or_null(ty) {
+            Want::Ok(Some(Type::Integer))
+        } else {
+            Want::Type("`HAVING` takes a BOOLEAN", vec![ty], x.to_string())
+        };
+        assert_eq!(got(&mut tx, &text, x), want, "{text}");
+        checked += 1;
+    }
+    assert_eq!(checked, 6 * 11);
+}
