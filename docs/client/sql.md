@@ -2,10 +2,11 @@
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
 It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
-`DROP INDEX`; queries on one table, `SELECT [DISTINCT] <items> FROM <table> [WHERE
-<expression>] [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count>
-[OFFSET <offset>]]`, on a table of the partition or a system table, which reads the
-schema as rows, with the five aggregates (`count`, `sum`, `avg`, `min`, `max`); and the
+`DROP INDEX`; queries, `SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>]
+[GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET
+<offset>]]`, on tables of the partition and system tables, which read the schema as
+rows, several joined by a comma, `CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`
+(section 4, "Joins"), with the five aggregates (`count`, `sum`, `avg`, `min`, `max`); and the
 three writes, `INSERT`, `UPDATE` and `DELETE`, on one table of the partition, an
 `UPDATE` and a `DELETE` with the same `ORDER BY` and `LIMIT`. Their expressions take
 seventeen scalar functions and `LIKE` (sections 5.8 to 5.10). A query, an `UPDATE` or a
@@ -19,8 +20,9 @@ you wish.
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
-`docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md` and
-`docs/sql-aggregates-plan.md` are the design. The dialect the parser takes is in
+`docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
+`docs/sql-aggregates-plan.md` and `docs/sql-joins-plan.md` are the design. The dialect
+the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
@@ -60,6 +62,9 @@ simulated cluster.
   `LIMIT`, and makes a result row of each it keeps from the select items, and gives
   the same rows (section 4, "Reading through an index"). An `UPDATE` and a `DELETE`
   read their rows the same way.
+- **A join reads its tables as nested loops**, in an order the planner chooses by an
+  estimate from the tables' lengths: the first read as one table is, each later one
+  looked up through an index for each outer row or held in memory (section 4, "Joins").
 - **Types are strict and settled when the plan is made** (section 5). Nothing
   converts by itself: `int_col = '12'` and `WHERE 1` are refused before any row is
   read, and `CAST` is the one conversion.
@@ -172,17 +177,22 @@ match sql::execute(&mut tx, &sql::prepare("SELECT 10 / (id - 1) FROM users")?, &
 
 What is not listed is refused, `Unsupported`, with its span.
 
-**`SELECT [DISTINCT | ALL] item, ... FROM [system.]table [[AS] alias] [WHERE expression]
+**`SELECT [DISTINCT | ALL] item, ... FROM source [join ...], ... [WHERE expression]
 [GROUP BY key, ...] [HAVING expression] [ORDER BY key [ASC | DESC], ...] [LIMIT count
-[OFFSET offset]]`**
+[OFFSET offset]]`**, a source being `[system.]table [[AS] alias]` and a join `[INNER]
+JOIN source ON expression`, `LEFT [OUTER] JOIN source ON expression`, `RIGHT [OUTER]
+JOIN source ON expression` or `CROSS JOIN source`
 
 | Part | What it does |
 | --- | --- |
-| `*` | Every column of the table, in order. |
-| `t.*` | The same, `t` being the name the table goes by. |
+| `*` | Every column of the table, in order; of a join, every column of each source, in the order written. |
+| `t.*` | The columns of the source that goes by `t`. |
 | `expression [[AS] alias]` | A result column. Expressions are section 5's. |
 | `FROM table` | A table of the partition. With the qualifier `system`, a system table (section 7); any other qualifier is `NoSchema`. A name with no qualifier never finds a system table. |
 | `AS alias` | The name the table goes by in expressions, in place of its own: after `FROM users u`, `users.id` is `NoTable`. Without one it goes by its stored name (`tables` for `system.tables`). |
+| `, source`, `CROSS JOIN source` | A join with no condition ("Joins", below). |
+| `JOIN source ON expression` | A join by the `ON`, a BOOLEAN. `INNER JOIN` is the same. |
+| `LEFT JOIN`, `RIGHT JOIN` | An outer join: rows that match nothing kept, with NULLs. `OUTER` may be written. |
 | `WHERE expression` | Keeps a row whose value is TRUE: not one whose value is FALSE or NULL. A BOOLEAN, or `Type`. |
 | `GROUP BY key, ...` | Gathers the rows the `WHERE` keeps into groups, one result row each ("Aggregate queries", below). |
 | `HAVING expression` | Keeps a group whose value is TRUE. A BOOLEAN, or `Type`; only on an aggregate query. |
@@ -202,17 +212,19 @@ What is not listed is refused, `Unsupported`, with its span.
   in the statement, parentheses included (`age + 1`, `(age + 1)`, `CAST(id AS TEXT)`).
   Two columns can have one name. Each has the type of its expression, or none for an
   untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
-- **Refused**, `Unsupported`: a second table in `FROM`, a join, a subquery in `FROM`,
-  `UNION`; a column's position as a sort key or a key of a `GROUP BY` (`ORDER BY 2`,
+- **Refused**, `Unsupported`: `FULL JOIN`, a subquery in `FROM`, `UNION`; a column's
+  position as a sort key or a key of a `GROUP BY` (`ORDER BY 2`,
   `GROUP BY 1`); `REGEXP`, a scalar subquery, `EXISTS` and `IN (subquery)`, inside a
   call's arguments, an aggregate's or a `LIKE` too. `Invalid`: an aggregate where none
   may stand (section 5.10), and a `HAVING` on a query that groups nothing.
-- **The order of refusals**: the parts of the query in the order written, then the
-  forms of its expressions in the order written (the select items', the `WHERE`'s, the
-  `GROUP BY`'s, the `HAVING`'s, the sort keys', a position among them, the `LIMIT`'s
-  and the `OFFSET`'s, an aggregate where none may stand among them), all before any
-  name is looked up; then the table; then the select items, the `WHERE`, each key of
-  the `GROUP BY`, the `HAVING` and each sort key, from left to right, the first name
+- **The order of refusals**: the parts of the query in the order written (in `FROM`,
+  each source's table and then its kind of join), then the forms of its expressions in
+  the order written (the select items', each `ON`'s, the `WHERE`'s, the `GROUP BY`'s,
+  the `HAVING`'s, the sort keys', a position among them, the `LIMIT`'s and the
+  `OFFSET`'s, an aggregate where none may stand among them), all before any name is
+  looked up; then every table, from left to right, and then two sources of one name;
+  then the select items, each `ON`, the `WHERE`, each key of the `GROUP BY`, the `HAVING`
+  and each sort key, from left to right, the first name
   that finds nothing (a function's among the columns'), parameter with no value or
   wrong type; then the `LIMIT` and the `OFFSET`; and last a value no parameter used.
   So `SELECT f(a) FROM nope` and `SELECT count(a) FROM nope` are `NoTable`, and `SELECT
@@ -372,6 +384,125 @@ assert_eq!(rows.rows(), [[Value::Integer(2)], [Value::Integer(1)]]);
 drop(tx);
 ```
 
+**Joins.** `FROM` takes several sources, each a table of the partition or a system
+table: `FROM a, b`, `a CROSS JOIN b`, `a [INNER] JOIN b ON e`, `a LEFT [OUTER] JOIN b ON
+e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
+
+- **`FROM` is a flat list, each source joined to everything written before it**: a
+  comma and `CROSS JOIN` with no condition; `JOIN` by its `ON`; `LEFT JOIN` keeping each
+  combination before it that finds no row of its table, with NULLs for that table;
+  `RIGHT JOIN` keeping each row of its table that finds no combination before it, with
+  NULLs for every table before it, all at once. So an `ON` after a comma can name a
+  table before the comma, and `FROM a, b RIGHT JOIN c ON c.b_id = b.id` keeps every row
+  of `c`, with NULLs for both `a` and `b` where it finds no pair. `FULL JOIN` and a
+  subquery are refused (`Unsupported`); there is no `USING`, `NATURAL` or parenthesised
+  join, and no join in a write but in an `INSERT`'s query.
+- **The joined row** is the sources' columns side by side in the order written,
+  whatever order they are read in. `*` is every column of it, `t.*` those of the source
+  that goes by `t`, and a column item is named by its stored name: `SELECT a.id, b.id`
+  gives two columns named `id`. A source a row of an outer join matched nothing of is
+  NULL in every column, a NOT NULL one too.
+- **Names** (section 6): `t.c` finds the source that goes by `t`, its alias or else its
+  stored name; a bare `c` finds the one column of that name among every source's, and
+  two sources that have one are `Ambiguous`: qualify it. Two sources cannot go by one
+  name (`Invalid`, `two tables of one name in FROM: give one an alias`), so a table
+  joined to itself takes an alias, and so does a table called `tables` joined to
+  `system.tables`. An `ON` sees the sources written before its table, and its table: a
+  later one is `NoTable` with a qualifier and `NoColumn` without.
+- **`ON`** is a BOOLEAN (else `Type`, `` `ON` takes a BOOLEAN ``) with no aggregate
+  (`Invalid`). Where no outer join comes after it, a `JOIN`'s `ON` and the `WHERE` say
+  the same: `FROM a JOIN b ON b.k = a.k` and `FROM a, b WHERE b.k = a.k` are one plan.
+- **An outer join's `ON` decides which rows match, and drops none**: `a LEFT JOIN b ON
+  b.k = a.k AND a.x = 10` keeps every row of `a`, those of another `x` with NULLs. **The
+  `WHERE` sees the NULLs**: `... WHERE b.y > 100` drops the rows that matched nothing,
+  and `WHERE b.id IS NULL` keeps only them, though `id` is NOT NULL in `b`. `count(*)`
+  counts a row of NULLs, `count(b.id)` does not. An inner join's `ON` written before a
+  `RIGHT JOIN` only decides which combinations its table finds: `a JOIN b ON b.a_id =
+  a.id AND a.x = 20 RIGHT JOIN c ON c.b_id = b.id` keeps every row of `c`.
+- **The order of the loops is the planner's.** A join is read as nested loops, the
+  outermost table first. `FROM` is cut at each `LEFT` and `RIGHT` join into runs of
+  inner-joined tables, and the planner orders each run's tables by an estimate of the
+  rows each order reads, from each table's length, read when the plan is made (the
+  length of its first index; 1,000 for a table with no index; a system table's rows,
+  counted) and a share of rows assumed for each form of conjunct: there are no
+  statistics, so a column whose rows are nearly all of one value is weighed as though
+  they were spread. A `LEFT` join's table comes after the tables written before it, a
+  `RIGHT` join's before them, and no table crosses an outer join. **`CROSS JOIN` fixes
+  an order**: its table is read after every table written before it, though one written
+  after it is free (`FROM a CROSS JOIN b CROSS JOIN c` fixes all three). A plan of one
+  table reads no length; a plan of a join reads the length of each table that has an index
+  the handle can open, and makes a system table's rows to count them, but reads no row of a
+  table of the partition.
+- **A later table is looked up or held.** **Looked up**: through an index that answers
+  a conjunct comparing one of its columns with a column of a table read before it
+  (`u.id = o.user_id`; "Reading through an index", below), its ranges made from each
+  outer row, the rows of the ids read each by its id or by a walk as for one table.
+  **Held**: read once, when the first outer row reaches it (through an index where
+  constants answer one), the rows its own conjuncts keep held in memory in row id order,
+  and each tried against each outer row. The planner weighs the two by its estimate, in
+  rows walked: a lookup a search of the index, about 100, and each row it reads by its id;
+  a held row tried about 0.3 (both measured). So a table whose own conjuncts keep a few
+  hundred rows or fewer is held, and a larger one looked up.
+  **Read again**: held tables take at most 64 MiB together (a value counted at its fixed
+  size, and a TEXT or a BLOB at its bytes besides); a table past what is left is read
+  again for each outer row in place of held, which runs, slowly, and gives the same rows.
+- **What it costs**: a lookup costs a search of the index and a row read for each outer
+  row; a held table one read, and a try of each held row for each outer row, so a join
+  with no index on its column tries every pair: 10,000 rows against 10,000 is 10^8
+  evaluations of the condition. An index on the joined column is the cure. A table no
+  row reaches is not read, and the result is held whole.
+- **The rows come in the loops' order**, each table's rows by row id, the same by any
+  read for one order of the loops. But the order is the planner's, and it can change
+  when a table grows or an index is made, and with it the rows a `LIMIT` alone takes,
+  rows that tie in a sort, a group's first row, the row a `DISTINCT` keeps and a REAL
+  `sum`. Write an `ORDER BY`, or fix the order with `CROSS JOIN`.
+- **The tail** takes the joined rows where it took a table's: the `WHERE`, `GROUP BY`,
+  the aggregates, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT` and `OFFSET`. A group row is
+  the joined row's columns, then the aggregates; with no `GROUP BY` and no row, NULL in
+  every column of every source. No index is read for a join's `ORDER BY`; a `LIMIT` with
+  no `ORDER BY` stops the loops once the window is full, and `LIMIT 0` reads nothing.
+- **Parameters** are numbered in the order of the text: the select items, each `ON`
+  from left to right, the `WHERE` and on.
+- **The plan's `Debug` form** shows the order of the loops, `steps`, the outermost first,
+  each with its source, where its columns start in the joined row, and its read: `Held {
+  access, filter, joining }`, the filter what is left of its own conjuncts and `joining`
+  those that read an outer table too, or `Lookup { index, values, filter, joining }`,
+  `values` the conjuncts the ranges are made from; and `fills`, the groups of the outer
+  joins.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER)")?;
+run(&mut tx, "CREATE INDEX orders_user ON orders (user_id)")?;
+run(&mut tx, "INSERT INTO orders VALUES (10, 1, 5), (11, 1, 7), (12, 3, 2)")?;
+let rows = run(
+    &mut tx,
+    "SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id ORDER BY o.total",
+)?;
+let ann = |total| vec![Value::text("Ann"), Value::Integer(total)];
+assert_eq!(rows.rows(), [ann(5), ann(7)]);
+// Bob has no order: a LEFT JOIN keeps him, with NULLs for the order's columns.
+let rows = run(
+    &mut tx,
+    "SELECT u.name, count(o.id) FROM users u LEFT JOIN orders o ON o.user_id = u.id \
+     GROUP BY u.name ORDER BY u.name",
+)?;
+assert_eq!(rows.rows(), [ann(2), vec![Value::text("Bob"), Value::Integer(0)]]);
+// Order 12's user is not there: a RIGHT JOIN keeps the order, with NULLs for the user.
+let rows = run(
+    &mut tx,
+    "SELECT u.name, o.id FROM users u RIGHT JOIN orders o ON o.user_id = u.id \
+     WHERE u.id IS NULL",
+)?;
+assert_eq!(rows.rows(), [[Value::Null, Value::Integer(12)]]);
+match run(&mut tx, "SELECT id FROM users u, orders o") {
+    Err(Error::Name { kind: NameError::Ambiguous, .. }) => {}
+    other => panic!("{other:?}"),
+}
+drop(tx);
+```
+
 **Reading through an index.** The planner splits the `WHERE` at its top `AND` into
 conjuncts, and finds those an index can answer:
 
@@ -504,6 +635,23 @@ output: [..], order: [], window: None, group: None, distinct: None }
   `ids` is `Any` with no `ORDER BY` or `LIMIT` (an `ORDER BY` whose keys all fold to
   constants counts as none), `Sorted` under a sort and for a `LIMIT` alone, and `InIndexOrder` or `InReverseOrder` where the index holds the order. The
   form is for looking at, not part of the API.
+- **In a join**, the first table of the loops reads through an index as one table does,
+  its ids sorted. A later table's conjunct may compare its column with **a bare column
+  of a table read before it**, an outer column, where a constant stands in the table
+  above, in every form but `LIKE`: `b.k = a.k`, `b.k < a.k`, `b.k BETWEEN a.k AND 5`,
+  `b.k IN (a.k, 3)`, either way round. The index is picked by the same rule over the
+  table's own conjuncts and the joining ones together, and its ranges are made from each
+  outer row by the same cuts, so an INTEGER column joined to a REAL `1.5` finds nothing
+  by `=`. **A NULL outer value reads nothing**, and an `IN`'s NULL is dropped. An
+  expression over outer columns (`b.k = a.k + 1`) is no value: the table is held, and the
+  conjunct tried. The 64 counts an outer column's values before equal ones are dropped.
+  A lookup's ids are sorted, and the table's length is read once a statement. A written
+  `COLLATE` other than the looked-up column's own uses no index, as above.
+- **The same rows by any read, in a join**: for one order of the loops, every plan
+  gives the rows that order gives with every table scanned and held, in the same order,
+  wherever that runs; between two orders, the same rows, each as many times. Where a
+  plan's reads evaluate fewer rows they can give rows where another order fails
+  (section 5.6).
 - **A known limit**: a handle that has a collation's name but not the prefix function
   an index on it was built with (`tables::Collations::with` in place of `with_prefix`)
   picks the index, and the query fails with `tables::Error::NoCollation`, as `Db`,
@@ -520,7 +668,7 @@ INTO table [(column, ...)] query`**
 | No column list | A value for each column of the table, in order. |
 | `(column, ...)` | The columns the values go to, in the order listed; each found by the rule of names (`NoColumn`), none twice (`DuplicateColumn`). A column the list leaves out is NULL. |
 | `VALUES (..), (..)` | One row each, with a value for each column of the list (or of the table): else `Invalid`, at the row. An expression of `VALUES` names no column. |
-| `query` | A query as section 4's `SELECT` (one table, `DISTINCT`, a `WHERE`, a `GROUP BY` and a `HAVING`, an `ORDER BY` and a `LIMIT`); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
+| `query` | A query as section 4's `SELECT` (a join, `DISTINCT`, a `WHERE`, a `GROUP BY` and a `HAVING`, an `ORDER BY` and a `LIMIT`); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
 
 - **A column the list leaves out is NULL**, and one that is NOT NULL is refused when
   the plan is made (`Invalid`, at the list), whatever the rows. There is no `DEFAULT`
@@ -858,6 +1006,16 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   (id - 3) = 1 AND id = 4` reads row 4 alone and gives it, where a scan reaches row 3
   and fails. It fails only with an error a scan's evaluation of some row gives, and
   never where a scan runs.
+- **In a join, a conjunct is evaluated as soon as the tables it reads have their rows**,
+  in the order of the loops, not where it is written; one that must see an outer join's
+  rows or NULLs waits for them. So which of two failing conjuncts raises its error, and
+  whether one is raised at all, follows the plan: `WHERE b.k = 1 AND 10 / a.x > 0` can
+  divide by a row of `a` whose `x` is 0 before any row of `b` is tried. Within one place
+  the conjuncts go in the order written, each `ON`'s before the `WHERE`'s, as an `AND`.
+  A held table's own conjuncts are evaluated once for each of its rows when it is first
+  read; a joining one for each pair tried; one before an outer join's group once for each
+  outer row that reaches it. A table no row reaches is never read, and a conjunct on it
+  that would fail does not.
 - **A query that fails gives no rows**: the error is the result.
 - **The select items are evaluated only for a row the `WHERE` kept**, and with an
   `ORDER BY` or a `LIMIT` only for a row returned: `SELECT 1 / a FROM t LIMIT 2` does
@@ -1162,6 +1320,12 @@ drop(tx);
   so a table can be called `tables`, and `SELECT * FROM tables` reads it.
 - **An index's name is unique in the database**, not only in its table, for the Rust
   API as for SQL: `tables` keeps a record of index names.
+- **In a join** (section 4, "Joins"): a qualifier is found among the names the sources
+  go by, and a bare column among every source's columns by the rule over all of them,
+  a column spelled exactly as written first: two sources that each have the name, or
+  two that match it without regard to case where none is spelled so, are `Ambiguous`.
+  Two sources may not go by one name without regard to case. An `ON` sees the sources
+  written before its table, and its table.
 
 ## 7. The system tables
 
@@ -1228,6 +1392,24 @@ TEXT columns have the collation `binary`.
 - **The order of the rows** is this build's: schema, then name, then position. A
   query with no `ORDER BY` promises none, but a `LIMIT` alone takes them in that order,
   which is a system table's row id order.
+- **They join**, to each other and to the tables of the partition, read whole and held
+  as any table without an index: `schema` is the empty string and not NULL for a table
+  of the partition, so `c.schema = t.schema` matches it.
+
+```rust
+let mut tx = db.begin()?;
+let columns = sql::execute(
+    &mut tx,
+    &sql::prepare(
+        "SELECT t.name, count(c.name) FROM system.tables t JOIN system.columns c \
+         ON c.schema = t.schema AND c.table_name = t.name \
+         WHERE t.schema = '' GROUP BY t.name",
+    )?,
+    &params,
+)?;
+assert_eq!(columns.rows(), [[Value::text("users"), Value::Integer(2)]]);
+drop(tx);
+```
 
 ## 8. Transactions
 
@@ -1294,8 +1476,17 @@ rows 1, 2 and 3:
   a pattern that is not a constant. An index on a function of a column. An index that
   holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
   in descending order, and a sort larger than memory. `NULLS FIRST` and `NULLS LAST`, a
-  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. Joins,
-  subqueries, `UNION`, `REGEXP`, `||`, `%` and `CASE`.
+  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. Subqueries,
+  `UNION`, `REGEXP`, `||`, `%` and `CASE`.
+- More of joins: `FULL JOIN`, `USING`, `NATURAL`, a parenthesised join, `UPDATE ...
+  FROM` and `DELETE ... USING`, and a test of equality that takes two NULLs as equal;
+  statistics for the estimate; an index made for a statement, so that a join with no
+  index on its column tries every pair; a table moved across an outer join; an
+  expression over outer columns, or a `LIKE` pattern from an outer row, as a range's
+  value; lookups kept by their values; a join's `ORDER BY` read in an index's order; an
+  outer join made an inner one where its `WHERE` refuses the NULLs; a held table of
+  only the columns named; a join through the order of two indexes; and a way to see or
+  fix a plan from SQL, but `CROSS JOIN`.
 - More of grouping: `count(*)` from an index's length and `min` and `max` from its ends;
   a `GROUP BY` read in an index's order, which a `LIMIT` could stop; a shown row held
   only as the columns asked for; SQLite's row for several `min` and `max`; a refusal of
@@ -1349,3 +1540,10 @@ rows 1, 2 and 3:
 14. Mind a key's collation: `GROUP BY name` and `DISTINCT name` on a `nocase` column
     make `Ann` and `ANN` one, shown in the spelling of the first row; write `COLLATE
     binary` to keep them apart.
+15. Write an `ORDER BY` wherever a join's rows must come in an order: the planner
+    chooses the order of the loops, and it changes as the tables grow.
+16. Index the joined column of a large table: with none, a join tries every pair.
+17. Put a condition on an outer join's table in its `ON` to keep the rows that match
+    nothing, and in the `WHERE` to drop them.
+18. Write `CROSS JOIN` to fix the order of two tables by hand.
+19. Give a table joined to itself an alias, and qualify a column two sources have.

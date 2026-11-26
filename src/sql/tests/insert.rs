@@ -376,3 +376,75 @@ fn a_grouped_and_a_distinct_source_query() {
         err => panic!("{err:?}"),
     }
 }
+
+/// A source query that is a join (`docs/sql-joins-plan.md`, section 14), and one that
+/// reads its own target: an `INSERT` gathers every row before it writes one.
+#[test]
+fn a_source_query_that_is_a_join() {
+    let (_c, _magoi, db) = super::support::setup_tables("sql_insert_join");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    super::support::run(&mut tx, "CREATE TABLE t (k INTEGER, v INTEGER)").unwrap();
+    let int = Value::Integer;
+    let text = "INSERT INTO t SELECT a.id, b.y FROM a JOIN b ON b.a_id = a.id";
+    assert_eq!(
+        super::support::run(&mut tx, text).unwrap().rows_changed(),
+        3
+    );
+    let text = "INSERT INTO a SELECT a.id * 10 + b.id, b.y FROM a JOIN b ON b.a_id = a.id";
+    assert_eq!(
+        super::support::run(&mut tx, text).unwrap().rows_changed(),
+        3
+    );
+    let got = super::support::query(&mut tx, "SELECT id, x FROM a ORDER BY id");
+    assert_eq!(
+        got,
+        [
+            [int(1), int(10)],
+            [int(2), int(20)],
+            [int(3), int(30)],
+            [int(11), int(100)],
+            [int(12), int(200)],
+            [int(23), int(300)]
+        ]
+    );
+    // A type refused at a select item of the join; a count of columns that differs at
+    // the target, for `*` over several sources too.
+    let text = "INSERT INTO t SELECT a.id, b.id = 1 FROM a, b";
+    match super::support::run(&mut tx, text).unwrap_err() {
+        Error::Type { span, .. } => assert_eq!(span, super::support::at(text, "b.id = 1")),
+        err => panic!("{err:?}"),
+    }
+    // The target's name for a count of columns that differs, with `*` over several
+    // sources too.
+    let target = Span::new(12, 13);
+    for text in [
+        "INSERT INTO t SELECT * FROM a, b",
+        "INSERT INTO t SELECT a.*, s.* FROM a JOIN system.tables s ON FALSE",
+    ] {
+        match super::support::run(&mut tx, text).unwrap_err() {
+            Error::Invalid { span, .. } => assert_eq!(span, target, "{text}"),
+            err => panic!("{err:?}"),
+        }
+    }
+    // A type: at the target's name for a column of `*` or `t.*`, at the item for an
+    // expression, whatever the widths of the sources before it.
+    run_text(
+        &mut tx,
+        "CREATE TABLE w (p INTEGER, q INTEGER, r INTEGER, s TEXT, u TEXT, v INTEGER)",
+    );
+    let text = "INSERT INTO w SELECT b.*, s.*, a.x = 1 FROM a, b, system.tables s";
+    match super::support::run(&mut tx, text).unwrap_err() {
+        Error::Type { span, .. } => assert_eq!(span, super::support::at(text, "a.x = 1")),
+        err => panic!("{err:?}"),
+    }
+    let text = "INSERT INTO w SELECT s.*, b.*, a.x FROM a, b, system.tables s";
+    match super::support::run(&mut tx, text).unwrap_err() {
+        Error::Type { span, .. } => assert_eq!(span, target),
+        err => panic!("{err:?}"),
+    }
+}
+
+fn run_text(tx: &mut Tx<super::support::Sim>, text: &str) {
+    super::support::run(tx, text).unwrap();
+}

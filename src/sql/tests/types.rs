@@ -487,3 +487,48 @@ fn every_aggregate_for_every_type() {
     }
     assert_eq!(checked, 6 * 11);
 }
+
+/// An `ON` (`docs/sql-joins-plan.md`, section 5) of each operand, and of each type of
+/// a column of the joined table: BOOLEAN or an untyped NULL, else `Type` at the `ON`.
+#[test]
+fn an_on_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_on");
+    let mut tx = db.begin().unwrap();
+    for create in [
+        "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+        "CREATE TABLE u (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    }
+    for (operand, ty) in OPERANDS {
+        for column in [operand.to_string(), format!("u.{operand}")] {
+            if column == "u.NULL" {
+                continue;
+            }
+            // A bare name two tables have is ambiguous: the ON names `u`'s or `t`'s.
+            let on = if column.starts_with("u.") || operand == "NULL" {
+                column.clone()
+            } else {
+                format!("t.{operand}")
+            };
+            let text = format!("SELECT t.i FROM t JOIN u ON {on}");
+            let prepared = sql::prepare(&text).unwrap();
+            let got = match sql::execute(&mut tx, &prepared, &Params::new()) {
+                Ok(result) => {
+                    assert!(result.is_empty());
+                    Want::Ok(Some(Type::Boolean))
+                }
+                Err(Error::Type { what, found, span }) => {
+                    Want::Type(what, found, text[span.start..span.end].to_string())
+                }
+                Err(err) => panic!("{text}: {err:?}"),
+            };
+            let want = if boolean_or_null(ty) {
+                Want::Ok(Some(Type::Boolean))
+            } else {
+                Want::Type("`ON` takes a BOOLEAN", vec![ty], on.clone())
+            };
+            assert_eq!(got, want, "{text}");
+        }
+    }
+}

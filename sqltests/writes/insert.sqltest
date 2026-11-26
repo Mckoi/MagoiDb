@@ -254,8 +254,10 @@ test a-query-as-the-source {
     @changed 2
     CREATE TABLE names (n TEXT, k INTEGER NOT NULL);
     INSERT INTO names SELECT name, id FROM system.tables AS s, t WHERE FALSE;
-                                                               ^
-    @error Unsupported "a second table in FROM"
+                             ^^^^
+    @error Name Ambiguous "name"
+    INSERT INTO names SELECT s.name, t.id FROM system.tables AS s, t WHERE FALSE;
+    @changed 0
     INSERT INTO names (k, n) SELECT 0, name FROM system.tables WHERE schema = '';
     @changed 2
     INSERT INTO names SELECT * FROM names;
@@ -395,5 +397,31 @@ test a-grouped-and-a-distinct-source-query {
     @columns "max(n)" INTEGER
     @rows {
         3
+    }
+}
+
+# A source query that is a join (docs/sql-joins-plan.md, section 14), and one that reads
+# the target itself: every row is gathered before one is written.
+@setup t
+test a-join-as-the-source {
+    INSERT INTO t (id, name) VALUES (1, 'Ann'), (2, 'Bob');
+    CREATE TABLE pairs (a TEXT, b TEXT);
+    INSERT INTO pairs SELECT x.name, y.name FROM t x JOIN t y ON y.id > x.id;
+    @changed 1
+    INSERT INTO t (id, name, score) SELECT x.id * 10 + y.id, concat(x.name, y.name), 0.5
+        FROM t x, t y WHERE x.id <> y.id;
+    @changed 2
+    SELECT id, name, score FROM t ORDER BY id;
+    @columns id INTEGER, name TEXT, score REAL
+    @rows ordered {
+        1, 'Ann', NULL
+        2, 'Bob', NULL
+        12, 'AnnBob', 0.5
+        21, 'BobAnn', 0.5
+    }
+    SELECT * FROM pairs;
+    @columns a TEXT, b TEXT
+    @rows {
+        'Ann', 'Bob'
     }
 }

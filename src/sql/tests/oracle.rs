@@ -89,7 +89,7 @@ pub(super) fn twins(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) -> (Table, Table) {
 /// BETWEEN`, `NOT IN`, and on TEXT a written collation and a `LIKE` with a random stem
 /// (`docs/sql-functions-plan.md`, section 10). A number column's constants are of the
 /// other number type now and then.
-fn conjunct(g: &mut Gen, c: usize) -> E {
+pub(super) fn conjunct(g: &mut Gen, c: usize) -> E {
     let ty = COLUMNS[c].1;
     let mut column = e(K::Col(c));
     if ty == Type::Text && g.rng.one_in(4) {

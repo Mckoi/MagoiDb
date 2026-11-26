@@ -1,0 +1,64 @@
+# The system tables joined (docs/sql-joins-plan.md, section 17): to each other on the
+# schema and the name, which is the empty string and never NULL for a table of the
+# partition so that a join can compare it, and to a table of the partition.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER);
+    CREATE INDEX orders_user ON orders (user_id);
+}
+
+# Each table of the partition, with its columns and its indexes' columns.
+@setup shop
+test columns-and-indexes {
+    SELECT t.name, c.name, c.type FROM system.tables t JOIN system.columns c
+        ON c.schema = t.schema AND c.table_name = t.name
+        WHERE t.schema = '' ORDER BY t.name, c.position;
+    @columns name TEXT, name TEXT, type TEXT
+    @rows {
+        'orders', 'id', 'INTEGER'
+        'orders', 'user_id', 'INTEGER'
+        'users', 'id', 'INTEGER'
+        'users', 'name', 'TEXT'
+    }
+    SELECT i.name, k.column_name, i.is_unique FROM system.indexes i
+        JOIN system.index_columns k ON k.schema = i.schema AND k.index_name = i.name
+        WHERE i.schema = '' ORDER BY i.name, k.position;
+    @columns name TEXT, column_name TEXT, is_unique BOOLEAN
+    @rows {
+        'orders_pkey', 'id', TRUE
+        'orders_user', 'user_id', FALSE
+        'users_pkey', 'id', TRUE
+    }
+    SELECT t.name, count(i.name) FROM system.tables t
+        LEFT JOIN system.indexes i ON i.schema = t.schema AND i.table_name = t.name
+        GROUP BY t.schema, t.name ORDER BY t.schema, t.name;
+    @columns name TEXT, "count(i.name)" INTEGER
+    @rows {
+        'columns', 0
+        'index_columns', 0
+        'indexes', 0
+        'orders', 2
+        'tables', 0
+        'users', 1
+    }
+}
+
+# A system table joined to a table of the partition.
+@setup shop
+test a-system-table-and-a-table {
+    INSERT INTO users VALUES (1, 'orders'), (2, 'tables'), (3, 'nobody');
+    SELECT u.id, s.schema FROM users u JOIN system.tables s ON s.name = u.name
+        ORDER BY u.id, s.schema;
+    @columns id INTEGER, schema TEXT
+    @rows {
+        1, ''
+        2, 'system'
+    }
+    SELECT u.id FROM users u LEFT JOIN system.tables s ON s.name = u.name
+        WHERE s.name IS NULL;
+    @columns id INTEGER
+    @rows {
+        3
+    }
+}

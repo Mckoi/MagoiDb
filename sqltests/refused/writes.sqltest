@@ -98,9 +98,9 @@ test the-parts-of-a-source-query {
     INSERT INTO nope SELECT a, b FROM t LIMIT sum(1);
                                               ^^^^^^
     @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
-    INSERT INTO t SELECT t.a, u.b FROM t, t AS u;
-                                          ^
-    @error Unsupported "a second table in FROM"
+    INSERT INTO nope SELECT t.a, u.b FROM t FULL JOIN t AS u ON TRUE;
+                                                      ^
+    @error Unsupported "FULL JOIN"
     INSERT INTO nope SELECT a, b FROM t WHERE avg(a) > 1;
                                               ^^^^^^
     @error Invalid "an aggregate function in `WHERE`"

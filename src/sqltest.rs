@@ -53,6 +53,7 @@ folders!(
     compare,
     grammar,
     index,
+    joins,
     logic,
     params,
     refused,

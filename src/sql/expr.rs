@@ -168,4 +168,50 @@ impl Bound {
     pub(super) fn is_const(&self) -> bool {
         matches!(self, Bound::Const(_))
     }
+
+    /// The positions of the columns it reads, each once, in no promised order
+    /// (`docs/sql-joins-plan.md`, section 5): a walk with a list of its own, which does
+    /// not recurse.
+    pub(super) fn columns(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            match bound {
+                Bound::Const(_) => {}
+                Bound::Column(c) => {
+                    if !found.contains(c) {
+                        found.push(*c);
+                    }
+                }
+                Bound::Not(operand)
+                | Bound::Negate { operand, .. }
+                | Bound::IsNull { operand, .. }
+                | Bound::IsBoolean { operand, .. }
+                | Bound::Cast { operand, .. } => stack.push(operand),
+                Bound::Logical { operands, .. } => stack.extend(operands),
+                Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Bound::Between {
+                    operand, low, high, ..
+                } => stack.extend([&**operand, &**low, &**high]),
+                Bound::In { operand, list, .. } => {
+                    stack.push(operand);
+                    stack.extend(list.iter().map(|(e, _)| e));
+                }
+                Bound::Call { args, .. } => stack.extend(args),
+                Bound::Like { value, pattern, .. } => {
+                    stack.push(value);
+                    if let Pattern::Operands { pattern, escape } = &**pattern {
+                        stack.push(pattern);
+                        if let Some(escape) = escape {
+                            stack.push(escape);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
 }

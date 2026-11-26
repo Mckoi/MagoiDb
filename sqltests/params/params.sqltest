@@ -311,3 +311,26 @@ test in-an-aggregate-query {
         'a', 2
     }
 }
+
+# A join's parameters (docs/sql-joins-plan.md, section 5): numbered in the order of the
+# text, the select items, then each ON from left to right, then the WHERE.
+@setup one
+test in-a-join {
+    INSERT INTO one VALUES (2, 'b'), (3, 'c');
+    @params 'x', 1, 2
+    SELECT ?, o.x, p.x FROM one o JOIN one p ON p.x = o.x + ? WHERE o.x < ?;
+    @columns "?" TEXT, x INTEGER, x INTEGER
+    @rows {
+        'x', 1, 2
+    }
+    @params 10, 'b', 'c'
+    SELECT o.x + ?1, p.t FROM one o JOIN one p ON p.t > ?2 AND p.t <= ?3 WHERE o.x = 1;
+    @columns "o.x + ?1" INTEGER, t TEXT
+    @rows {
+        11, 'c'
+    }
+    @params 1
+    SELECT o.x FROM one o JOIN one p ON p.x = ? JOIN one q ON q.x = ?;
+                                                                    ^
+    @error Parameter NoValue ?2
+}

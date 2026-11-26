@@ -84,6 +84,57 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(tails());
     out.extend(aggregates());
     out.extend(writes());
+    out.extend(joins());
+    out
+}
+
+/// Joins (`docs/sql-joins-plan.md`, section 17): the tallest expressions as an `ON` and
+/// as a `WHERE` over two tables, `t` and `u`, of one row each.
+fn joins() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t JOIN u ON u.o{}",
+            " BETWEEN t.o AND u.o".repeat(n)
+        )
+    });
+    out.push(("an ON: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT count(*) FROM t JOIN u ON {}u.o", "NOT ".repeat(n))
+    });
+    out.push(("an ON: NOT nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t JOIN u ON u.i = t.i{}",
+            " + u.i".repeat(n)
+        )
+    });
+    out.push(("an ON: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t LEFT JOIN u ON u.i = {}t.i",
+            "- ".repeat(n)
+        )
+    });
+    out.push(("a LEFT JOIN's ON: unary `-` nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT count(*) FROM t, u WHERE t.o{}", " = u.o".repeat(n))
+    });
+    out.push(("a WHERE over two tables: a chain of `=`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t, u WHERE t.o{}",
+            " BETWEEN u.o AND t.o".repeat(n)
+        )
+    });
+    out.push(("a WHERE over two tables: a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t RIGHT JOIN u ON TRUE WHERE t.i{} = 0",
+            " + u.i".repeat(n)
+        )
+    });
+    out.push(("a WHERE waiting for a group: a chain of `+`", n, text));
     out
 }
 
@@ -449,19 +500,29 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a source query's LIMIT: unary `-` nested", 31),
             ("a DELETE's WHERE: a chain of BETWEEN", 127),
             ("a DELETE's sort key: unary `-` nested", 63),
+            ("an ON: a chain of BETWEEN", 127),
+            ("an ON: NOT nested", 63),
+            ("an ON: a chain of `+`", 126),
+            ("a LEFT JOIN's ON: unary `-` nested", 62),
+            ("a WHERE over two tables: a chain of `=`", 127),
+            ("a WHERE over two tables: a chain of BETWEEN", 127),
+            ("a WHERE waiting for a group: a chain of `+`", 126),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.
     let (_c, _magoi, db) = setup_tables("sql_depth");
     let mut tx = db.begin().unwrap();
-    let create = sql::prepare("CREATE TABLE t (i INTEGER, o BOOLEAN, s TEXT)").unwrap();
-    sql::execute(&mut tx, &create, &Params::new()).unwrap();
-    let table = tx.table("t").unwrap().unwrap();
-    tx.insert(
-        &table,
-        &[Value::Integer(0), Value::Boolean(true), Value::text("a")],
-    )
-    .unwrap();
+    for name in ["t", "u"] {
+        let create = format!("CREATE TABLE {name} (i INTEGER, o BOOLEAN, s TEXT)");
+        let create = sql::prepare(&create).unwrap();
+        sql::execute(&mut tx, &create, &Params::new()).unwrap();
+        let table = tx.table(name).unwrap().unwrap();
+        tx.insert(
+            &table,
+            &[Value::Integer(0), Value::Boolean(true), Value::text("a")],
+        )
+        .unwrap();
+    }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(stack())

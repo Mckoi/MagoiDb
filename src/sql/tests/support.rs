@@ -121,3 +121,31 @@ pub(super) fn make_tables(db: &Db<Sim>, names: &[&str]) {
 pub(super) fn table_names(db: &Db<Sim>) -> Vec<String> {
     db.begin().unwrap().tables().unwrap()
 }
+
+/// The plan of `text` in `tx`, a join planned by `choices`.
+#[track_caller]
+pub(super) fn plan_with(
+    tx: &Tx<Sim>,
+    text: &str,
+    choices: &crate::sql::plan::Choices,
+) -> crate::sql::Plan {
+    let prepared = sql::prepare(text).unwrap();
+    match sql::create_plan_with(tx, &prepared, &Params::new(), choices) {
+        Ok(plan) => plan,
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// What `text` gives in `tx`, a join planned by `choices` and run with `factor` and
+/// `budget`: its rows, or its error.
+#[track_caller]
+pub(super) fn rows_with(
+    tx: &mut Tx<Sim>,
+    text: &str,
+    choices: &crate::sql::plan::Choices,
+    factor: u64,
+    budget: u64,
+) -> Result<Vec<Vec<Value>>, Error> {
+    let plan = plan_with(tx, text, choices);
+    crate::sql::exec::run_held(tx, plan, factor, budget).map(|r| r.rows().to_vec())
+}

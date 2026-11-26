@@ -9,22 +9,35 @@ picking (`docs/index-picking-plan.md`), the planner's second section, every step
 plan (`docs/single-server-plan.md`) is built too, every step, and so are writing rows through SQL
 (`docs/sql-writes-plan.md`), `ORDER BY` and `LIMIT` (`docs/sql-order-limit-plan.md`),
 functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, `GROUP BY`,
-`HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step, not yet committed). Nothing here is
+`HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step). One plan is written and not
+built: joins (`docs/sql-joins-plan.md`, section 1). Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-None.
+Nothing.
 
-The last plan built, aggregates, `GROUP BY`, `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`,
+The last plan built, joins (`docs/sql-joins-plan.md`, step 5 of section 7's order: `FROM` as a
+flat list of sources, a comma, `CROSS JOIN`, `JOIN ... ON`, `LEFT JOIN ... ON` and `RIGHT JOIN
+... ON`, `FULL` still refused; the joined row the sources' columns side by side in the order
+written; the order of the loops chosen by an estimate from the tables' lengths, no table
+crossing an outer join and `CROSS JOIN` holding its order; each conjunct at its place in the
+loops; a later table held up to 64 MiB, past it read again, or looked up through an index whose
+ranges are made from each outer row; an outer join as a group of tables filled with NULLs; and
+the tail, aggregates and `DISTINCT` over the joined rows), was built on 25 November 2026, every
+step; at its step 8 gate the user set the estimate's `SEARCH` and `TRY` at the measured 100 and
+0.3 rows walked (26 November 2026). Its section 20 lists what it leaves for
+later.
+
+The plan before it, aggregates, `GROUP BY`, `HAVING` and `DISTINCT`, `GROUP BY`, `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`,
 step 4 of section 7's order: an aggregate query's group row, the columns of the row a group shows
 and then its aggregates, the five aggregates, a column outside an aggregate taken from that row,
 `HAVING`, and `SELECT DISTINCT`, on one table, the rows under a grouping read in row id order by
 any access), was built on 25 November 2026, every step; no step had a gate for the user. Its
 section 20 lists what it leaves for later.
 
-The plan before it, functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's
+Before it, functions and `LIKE` (`docs/sql-functions-plan.md`, step 3 of section 7's
 order: seventeen scalar functions, the aggregates' names and types settled and still refused,
 `LIKE` with `ESCAPE` matched by a collation, and a pattern's stem read through an index by two
 calls new in `tables::Collations`, `compare_text` and an end function), was built on 25 November
@@ -55,7 +68,42 @@ later (section 5 below).
 
 ## 3. Waiting for the user's decision
 
-None. The assumptions of `docs/sql-aggregates-plan.md` were answered on 25 November 2026:
+Nothing is waiting.
+
+**The joins plan's step 8 gate** (`docs/sql-joins-plan.md`, step 8 and its Implementation notes)
+was passed on 26 November 2026: the user set `SEARCH` at 100 and `TRY` at 0.3 rows walked, as
+measured (on the laptop server a search of an index about 110 and a held row tried about 0.30;
+the built 0 and 1 always took a lookup, 14 times slower than holding on a table of 10 rows). The
+gate's other questions were not taken up, and stay as built: the shares, `ROWS_A_VALUE`,
+`HOLD_BYTES` and `ROW_BYTES` unmeasured, and statistics and the index made for a statement ideas
+of section 5, not planned.
+
+Nine assumptions of `docs/sql-joins-plan.md`, 20 to 28, which the user's decisions brought
+with them, were answered on 25 November 2026, all confirmed as written. Two change what a
+statement gives: a comma
+before a `RIGHT JOIN` is a join like any other, so `FROM a, b RIGHT JOIN c` fills `a` with
+NULLs too (as SQLite 3.50.4 gave; the grammar's nesting would not); and the plan follows the
+tables' lengths, so with no `ORDER BY` the order of a join's rows, the rows a `LIMIT` alone
+takes, a group's shown row and which error is raised can change as a table grows. The rest
+are the estimate's numbers, none measured: a table with no index taken to have 1,000 rows,
+the share of rows each form of conjunct keeps, the costs until step 8's gate, a budget of
+64 MiB for a statement's held tables, a run of up to eight tables ordered exactly, each run
+ordered for its own cost, and no way outside the crate to give the planner an order but
+`CROSS JOIN`.
+
+The first sixteen assumptions of `docs/sql-joins-plan.md` were answered on 25 November 2026,
+with three questions the first answer raised. Ten stand as written. Decided otherwise, five: the
+planner chooses the order of the tables, as SQLite does, by the tables' lengths read when the
+plan is made (statistics for better estimates: section 5); `RIGHT JOIN` is in the plan (`FULL`
+wanted in time: section 5); a later table is held or looked up by an estimate whose numbers
+are decided at a gate; a held table is held up to a budget of bytes and past it read again;
+and the script tests take a folder of their own, `sqltests/joins/`. Kept as written, with a
+note asked for: no index is made for a statement (section 5). And restated by a decision: a
+join's rows come in the order of the loops, each table by row id. The three raised: the orders
+weighed by the tables' lengths, `CROSS JOIN` holding the order written, and no table crossing
+an outer join.
+
+The assumptions of `docs/sql-aggregates-plan.md` were answered on 25 November 2026:
 twelve confirmed as written, two carried from the functions plan, one withdrawn, and seven
 decided as SQLite has it, each run on SQLite 3.50.4: a column outside an aggregate is taken from
 its group's first row (the row of lowest id; SQLite's depends on its plan), or from the row that
@@ -269,6 +317,46 @@ the NULLs); and a `GROUP BY` an index holds the order of, whose groups then come
 another, so that no map is held and a `LIMIT` stops the read. A read of chosen columns (the
 expressions plan, section 18) would spare `count(*)` the large values without any of the three.
 
+**Statistics for the planner** (`docs/sql-joins-plan.md`, sections 10 and 20 and assumptions 17,
+21 and 22; the user, 25 November 2026: the join planner weighs orders by row counts, and
+statistics for better estimates are to be added). As planned, the planner reads one number for
+each table of a join, its length, by `Tx::index_len`, and guesses the rest: ten rows to a value
+of a column that is not unique on its own (`ROWS_A_VALUE`), a fixed share of rows kept for each
+form of conjunct, 128 bytes a row, and 1,000 rows for a table with no index, which has no
+length to read. So a column whose rows are nearly all of one value is weighed as though they
+were spread, a unique index of several columns counts for nothing until every column has a
+point, and a range is a quarter of a table whatever its ends. What would be kept: a table's
+length whether or not it has an index; for each index, how many values its first column has,
+its first two, and so on (what SQLite keeps in `sqlite_stat1`, as I recall and did not look
+up); perhaps a row's mean size.
+What has to be designed: where they are stored (`tables`, so a stored format and its merge),
+whether they are kept current by each write or gathered by a statement such as `ANALYZE` and
+left to age, and what the planner does with none. **A count of a range** (above) is the other
+half: with it the planner can ask an index how many rows a constant's range holds in place of
+guessing.
+
+**`FULL JOIN`** (`docs/sql-joins-plan.md`, section 20 and assumption 6; the user, 25 November
+2026: `RIGHT` is in the joins plan, and `FULL` is wanted eventually). It parses, and is
+refused as `Unsupported`. Both sides keep their rows with no match. The loops of a `LEFT`
+join give one side's; the other side's are the rows of the group that matched nothing, which
+needs each matched row marked. For a held table that is a flag beside each held row. For a
+table read by lookups, or read again past the budget, there is no row to flag: the ids
+matched are kept, and the table is read once more at the end for the rest. Their place in the
+order of the rows has to be chosen too (after every other row is the plain choice).
+
+**An index made for a statement** (`docs/sql-joins-plan.md`, section 20 and assumption 11; the
+user, 25 November 2026: not in the joins plan, the limit and its cure noted here). The limit as
+planned: a join whose column has no index holds the table and tries every pair, so 10,000 rows
+against 10,000 is 10^8 evaluations of the condition, and the cure a user has is to create an
+index on the column. The addition: the held rows kept in an ordered map by the joined columns
+(`aggregate::Ordered` compares as an index does), where a conjunct is an equality or a bound in
+the column's order, so that each outer row is a search of memory. It is what SQLite's automatic
+index is: run for the plan, SQLite showed `SEARCH b USING AUTOMATIC COVERING INDEX` for the
+same join. It is one more read for the planner to weigh, and the same map could take the place
+of lookups once they have read a share of a table. Step 8 of the joins plan timed the join with
+no index: on the laptop server 1,000 rows against 100,000 took 7.6 s, about 0.28 rows walked
+for each pair tried, where the lookup of the same join took 0.05 s.
+
 ## 6. Measuring
 
 Throughput decisions are taken from the second machine's numbers, not the development PC's: the
@@ -368,12 +456,13 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    step 2's sort. Built (`docs/sql-aggregates-plan.md`, 25 November 2026, every step): the five
    aggregates, `GROUP BY`, `HAVING` and `SELECT DISTINCT`, an alias found in a `GROUP BY`, a
    `HAVING` and inside a sort key. Its section 20 lists the rest left for later.
-5. **Joins**: inner and cross joins first (the comma form among them), then `LEFT`. The largest
-   single piece. One table is assumed in two places, `Binder` (one source's columns and the name
-   it goes by) and `names::qualifier` (a qualifier checked against that one name), and both become
-   a list of sources. A join that looks up an index for each outer row needs something new in the
-   executor: **ranges made when the plan runs**, from values the plan does not hold. Today a
-   plan's ranges are made with the plan, since `create_plan` reads no row.
+5. **Joins**. Built (`docs/sql-joins-plan.md`, 25 November 2026, every step): inner, cross,
+   `LEFT` and `RIGHT` joins, the order of the tables chosen by the planner from their lengths, a
+   later table held or looked up through an index whose ranges are made from each outer row when
+   the plan runs (`index::Template` and `ranges_for`), and the tail over the joined rows. At its
+   step 8 gate the user set the estimate's two costs as measured; its section 20 lists the rest
+   left for later, `FULL
+   JOIN`, statistics and an index made for a statement among them (section 5).
 6. **Subqueries**: uncorrelated ones first (a scalar subquery, `IN (SELECT ...)`, `EXISTS`), then
    correlated ones, then a subquery in `FROM`. A correlated subquery sees the columns of the query
    around it, through step 5's list of sources. `IN (SELECT ...)` has its values only once the

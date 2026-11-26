@@ -642,3 +642,35 @@ fn the_error_of_the_first_row_read() {
         }
     }
 }
+
+/// A grouping over a join (`docs/sql-joins-plan.md`, section 13): the group row the
+/// joined row's columns, then the aggregates; a group's first row its first in the
+/// loops' order, or the row of its one `max`; `HAVING`, sort keys and a window over the
+/// groups.
+#[test]
+fn a_grouping_over_a_join() {
+    let (_c, _magoi, db) = setup_tables("sql_group_join");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    let int = Value::Integer;
+    // `CROSS JOIN` holds the order: each group's first row is its first of `b`.
+    let text = "SELECT a.id, b.id, count(*) FROM a CROSS JOIN b WHERE b.a_id = a.id GROUP BY a.id";
+    assert_eq!(
+        query(&mut tx, text),
+        [[int(1), int(1), int(2)], [int(2), int(3), int(1)]]
+    );
+    let text = "SELECT a.id, b.id, max(b.y) FROM a JOIN b ON b.a_id = a.id GROUP BY a.id";
+    assert_eq!(
+        query(&mut tx, text),
+        [[int(1), int(2), int(200)], [int(2), int(3), int(300)]]
+    );
+    let text = "SELECT a.x, sum(c.z) FROM a JOIN b ON b.a_id = a.id LEFT JOIN c ON c.b_id = b.id \
+        GROUP BY a.x HAVING count(*) > 1 ORDER BY a.x DESC LIMIT 1";
+    assert_eq!(query(&mut tx, text), [[int(10), int(7)]]);
+    let text = "SELECT b.a_id AS k, count(*) FROM a RIGHT JOIN b ON b.a_id = a.id GROUP BY k \
+        ORDER BY count(*) DESC, k";
+    assert_eq!(
+        query(&mut tx, text),
+        [[int(1), int(2)], [Value::Null, int(1)], [int(2), int(1)]]
+    );
+}

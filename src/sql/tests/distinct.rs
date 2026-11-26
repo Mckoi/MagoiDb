@@ -170,3 +170,25 @@ fn every_output_is_made() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `SELECT DISTINCT` over a join (`docs/sql-joins-plan.md`, section 13): the first of
+/// equal result rows in the loops' order kept, with its sort keys.
+#[test]
+fn distinct_over_a_join() {
+    let (_c, _magoi, db) = setup_tables("sql_distinct_join");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    let int = Value::Integer;
+    let text = "SELECT DISTINCT a.x FROM a CROSS JOIN b WHERE b.a_id = a.id ORDER BY b.y DESC";
+    assert_eq!(query(&mut tx, text), [[int(20)], [int(10)]]);
+    let text = "SELECT DISTINCT a.x FROM a CROSS JOIN b WHERE b.a_id = a.id ORDER BY b.y";
+    assert_eq!(query(&mut tx, text), [[int(10)], [int(20)]]);
+    let text = "SELECT DISTINCT * FROM a CROSS JOIN a b WHERE a.x < b.x LIMIT 2";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            [int(1), int(10), int(2), int(20)],
+            [int(1), int(10), int(3), int(30)]
+        ]
+    );
+}

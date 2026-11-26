@@ -8,10 +8,12 @@
 //! through `Params::value`, with the statement's `Uses`; a value it does not use is
 //! refused after it is planned.
 
+pub(super) mod choose;
 mod group;
 pub(super) mod index;
+pub(super) mod join;
 mod order;
-mod query;
+pub(super) mod query;
 mod schema;
 mod write;
 
@@ -26,6 +28,7 @@ use super::system::SystemTable;
 use super::{Error, Params};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Index, Table, Tx, Type, Value};
+use index::Template;
 
 /// What [`execute`](super::execute) runs for a statement in one transaction: every
 /// name resolved to its stored spelling, everything the planner checks checked. Made
@@ -71,6 +74,21 @@ pub(super) enum Node {
         /// is bound as without it, and evaluated for the row kept of equal result rows.
         distinct: Option<Vec<Option<String>>>,
     },
+    /// A query on several sources (`docs/sql-joins-plan.md`): the joined rows its steps
+    /// give, in the loops' order, then as a [`Node::Query`]'s: `output`, `order`, `group`
+    /// and `distinct` bound against the joined row, the sources' columns side by side in
+    /// the order written.
+    Join {
+        /// The sources in the order of the loops, the outermost first.
+        steps: Vec<Step>,
+        /// The groups the outer joins fill with NULLs.
+        fills: Vec<Fill>,
+        output: Vec<Output>,
+        order: Vec<Key>,
+        window: Option<Window>,
+        group: Option<Group>,
+        distinct: Option<Vec<Option<String>>>,
+    },
     /// `INSERT`: the rows, each a value for each column of `table` in order.
     Insert { table: Target, rows: Rows },
     /// `UPDATE`: the rows `access` reads and `filter` keeps, each given `set`, a value
@@ -99,14 +117,109 @@ pub(super) enum Node {
     Nothing,
 }
 
+impl Node {
+    /// A query's result columns, of a [`Node::Query`] or a [`Node::Join`].
+    pub(super) fn output(&self) -> &[Output] {
+        match self {
+            Node::Query { output, .. } | Node::Join { output, .. } => output,
+            other => unreachable!("not a query: {other:?}"),
+        }
+    }
+}
+
+/// A source of a join, at its place in the loops (`docs/sql-joins-plan.md`, sections 7
+/// to 9): the table, where its columns start in the joined row (which is in the order
+/// written), and how its rows are read.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Step {
+    pub(super) source: Source,
+    pub(super) start: usize,
+    pub(super) read: Reading,
+}
+
+/// How a step's rows are read. Every filter is over the joined row, the step's row
+/// written at its start.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Reading {
+    /// Read by `access` (`Ids::Sorted` for an index), the rows `filter` keeps: for the
+    /// first step its rows in turn, and for a later one held (or, past the budget, read
+    /// again for each outer row), each tried against `joining` for each outer row.
+    Held {
+        access: Access,
+        /// What the ranges leave of the conjuncts that read this source alone.
+        filter: Option<Bound>,
+        /// The conjuncts here that read an outer source too.
+        joining: Option<Bound>,
+    },
+    /// Looked up: the index of this stored name read for each outer row at the ranges
+    /// its `values` make from that row, each row read by id and tried against what the
+    /// ranges leave, `filter` and then `joining`.
+    Lookup {
+        index: String,
+        values: Vec<Template>,
+        filter: Option<Bound>,
+        joining: Option<Bound>,
+    },
+}
+
+/// A group an outer join fills with NULLs (`docs/sql-joins-plan.md`, section 11): the
+/// steps `first..=last`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Fill {
+    pub(super) first: usize,
+    pub(super) last: usize,
+    /// The conjuncts inside it that read none of its tables: for the outer row, before
+    /// its first table is tried.
+    pub(super) before: Option<Bound>,
+    /// The conjuncts that wait for it: for the joined row, its rows or its NULLs.
+    pub(super) after: Option<Bound>,
+}
+
+/// What a test gives the planner in place of its choices for a join
+/// (`docs/sql-joins-plan.md`, section 10). Nothing outside the crate can give it one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::sql) struct Choices {
+    pub(in crate::sql) order: LoopOrder,
+    pub(in crate::sql) reads: Reads,
+    /// Each source's length, in the order written, in place of the lengths read.
+    pub(in crate::sql) lengths: Option<Vec<u64>>,
+}
+
+/// The order of the loops.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum LoopOrder {
+    /// The planner's, by its estimate.
+    #[default]
+    Chosen,
+    /// Each run's tables in the order written.
+    Written,
+    /// This order, of the sources' places in the order written: one the runs allow.
+    Given(Vec<usize>),
+}
+
+/// The reads of a join's tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum Reads {
+    /// The planner's, by its estimate.
+    #[default]
+    Chosen,
+    /// Every table scanned, and every later one held: the reference of the order.
+    Held,
+    /// A later table looked up wherever an index answers a conjunct with an outer
+    /// column, held otherwise.
+    Lookups,
+}
+
 /// Where the rows of an `INSERT` come from.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Rows {
     /// `VALUES`: each row a value for each column of the table in order, `Const(Null)`
     /// for a column the list leaves out, bound against no columns.
     Values(Vec<Vec<Bound>>),
-    /// A query: its plan, a [`Node::Query`], and for each column of the table the
-    /// result column it takes, `None` for a column the list leaves out.
+    /// A query: its plan, a [`Node::Query`] or a [`Node::Join`], and for each column of
+    /// the table the result column it takes, `None` for a column the list leaves out.
     Query {
         query: Box<Node>,
         places: Vec<Option<usize>>,
@@ -268,14 +381,25 @@ pub(super) fn plan<C: Connector>(
     statement: &Statement,
     params: &Params,
 ) -> Result<Plan, Error> {
+    plan_with(tx, text, statement, params, &Choices::default())
+}
+
+/// [`plan`], a join planned by `choices` in place of the planner's: for the tests.
+pub(super) fn plan_with<C: Connector>(
+    tx: &Tx<C>,
+    text: &str,
+    statement: &Statement,
+    params: &Params,
+    choices: &Choices,
+) -> Result<Plan, Error> {
     let mut uses = params.uses();
     let node = match statement {
         Statement::DropTable(drop) => schema::drop_table(tx, drop),
         Statement::CreateTable(create) => schema::create_table(tx, create),
         Statement::CreateIndex(create) => schema::create_index(tx, create),
         Statement::DropIndex(drop) => schema::drop_index(tx, drop),
-        Statement::Query(query) => query::query(tx, text, query, params, &mut uses),
-        Statement::Insert(insert) => write::insert(tx, text, insert, params, &mut uses),
+        Statement::Query(query) => query::query(tx, text, query, params, &mut uses, choices),
+        Statement::Insert(insert) => write::insert(tx, text, insert, params, &mut uses, choices),
         Statement::Update(update) => write::update(tx, update, params, &mut uses),
         Statement::Delete(delete) => write::delete(tx, delete, params, &mut uses),
         Statement::AlterTable(_) => unsupported("ALTER TABLE"),

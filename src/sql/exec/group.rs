@@ -24,32 +24,41 @@ use std::collections::btree_map::Entry;
 use std::ops::ControlFlow;
 
 use super::order::{Held, key_values};
-use super::{keeps, outputs, read, result_of};
+use super::{Input, Limits, input_rows, keeps, outputs, result_of};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Tx, Value};
 use crate::sql::expr::aggregate::{Ordered, State};
 use crate::sql::expr::eval::eval;
-use crate::sql::plan::{Access, Group, Key, Node, Output, Source, Window};
+use crate::sql::plan::{Group, Key, Node, Output, Window};
 use crate::sql::{Error, ResultSet};
 
-/// Runs `node`, a [`Node::Query`] with a grouping or a `DISTINCT`.
+/// Runs `node`, a [`Node::Query`] or a [`Node::Join`] with a grouping or a `DISTINCT`,
+/// whose rows `input` gives (`docs/sql-joins-plan.md`, section 13: a join's group row is
+/// the joined row's columns, then the aggregates).
 pub(super) fn query<C: Connector>(
     tx: &Tx<C>,
     node: &Node,
-    factor: u64,
+    input: Input<'_>,
+    limits: Limits,
 ) -> Result<ResultSet, Error> {
-    let Node::Query {
-        source,
-        access,
-        filter,
-        output,
-        order,
-        window,
-        group,
-        distinct,
-    } = node
-    else {
-        unreachable!("a query plans as a query");
+    let (output, order, window, group, distinct) = match node {
+        Node::Query {
+            output,
+            order,
+            window,
+            group,
+            distinct,
+            ..
+        }
+        | Node::Join {
+            output,
+            order,
+            window,
+            group,
+            distinct,
+            ..
+        } => (output, order, window, group, distinct),
+        _ => unreachable!("a query plans as a query"),
     };
     if window.is_some_and(|w| w.count == 0) {
         return Ok(result_of(output, Vec::new()));
@@ -69,7 +78,7 @@ pub(super) fn query<C: Connector>(
     };
     match group {
         Some(group) => {
-            let rows = groups(tx, source, access, factor, filter.as_ref(), group)?;
+            let rows = groups(tx, input, limits, group)?;
             // The `HAVING` for every group, before any sort key.
             let mut kept = Vec::with_capacity(rows.len());
             for row in rows {
@@ -81,10 +90,8 @@ pub(super) fn query<C: Connector>(
                 tail.take(&stage, row)?;
             }
         }
-        None => read(tx, source, access, factor, |_id, row| {
-            if keeps(filter.as_ref(), &row, collations)? {
-                tail.take(&stage, row)?;
-            }
+        None => input_rows(tx, input, limits, |row| {
+            tail.take(&stage, row)?;
             Ok(ControlFlow::Continue(()))
         })?,
     }
@@ -154,14 +161,12 @@ struct Gathered<'a> {
     states: Vec<State<'a>>,
 }
 
-/// The group rows of `group`, in the order of its keys: every row of `source` the
-/// access reads and `filter` keeps, gathered by its keys, and each group ended.
+/// The group rows of `group`, in the order of its keys: every row `input` gives,
+/// gathered by its keys, and each group ended.
 fn groups<'a, C: Connector>(
     tx: &'a Tx<C>,
-    source: &Source,
-    access: &Access,
-    factor: u64,
-    filter: Option<&crate::sql::expr::Bound>,
+    input: Input<'_>,
+    limits: Limits,
     group: &'a Group,
 ) -> Result<Vec<Vec<Value>>, Error> {
     let collations = tx.db().collations();
@@ -174,10 +179,7 @@ fn groups<'a, C: Connector>(
             .collect()
     };
     let mut found: BTreeMap<Ordered<'_>, Gathered<'a>> = BTreeMap::new();
-    read(tx, source, access, factor, |_id, row| {
-        if !keeps(filter, &row, collations)? {
-            return Ok(ControlFlow::Continue(()));
-        }
+    input_rows(tx, input, limits, |row| {
         let keys = key_values(&group.keys, &row, collations)?;
         let mut args = Vec::with_capacity(group.aggregates.len());
         for aggregate in &group.aggregates {
@@ -216,7 +218,7 @@ fn groups<'a, C: Connector>(
     if found.is_empty() && group.keys.is_empty() {
         // With no `GROUP BY`, one group even of no rows: it shows no row.
         let gathered = Gathered {
-            row: vec![Value::Null; source.columns().len()],
+            row: vec![Value::Null; input.width()],
             states: begun(),
         };
         found.insert(Ordered::new(Vec::new(), &by, collations), gathered);

@@ -66,6 +66,10 @@ pub(super) enum K {
     Call(&'static str, Vec<E>),
     /// `value [NOT] LIKE pattern [ESCAPE escape]`, and whether `NOT` is written.
     Like(Box<E>, Box<E>, Option<Box<E>>, bool),
+    /// A column of one of a join's sources (`join_oracle`): the text written for it,
+    /// its position in the joined row, and its column of [`COLUMNS`], whose type and
+    /// collation it has.
+    Field(String, usize, usize),
 }
 
 pub(super) fn e(kind: K) -> E {
@@ -76,6 +80,90 @@ impl E {
     /// Whether it is an INTEGER literal, which `ORDER BY` takes for a column's position.
     pub(super) fn is_integer_literal(&self) -> bool {
         matches!(self.kind, K::Lit(Value::Integer(_)))
+    }
+
+    /// Each of its nodes given to `f`, this one first, then its operands in order.
+    pub(super) fn visit(&mut self, f: &mut dyn FnMut(&mut K)) {
+        f(&mut self.kind);
+        match &mut self.kind {
+            K::Lit(_) | K::Col(_) | K::Field(..) => {}
+            K::Not(a)
+            | K::Neg(a)
+            | K::IsNull(a, _)
+            | K::IsBool(a, ..)
+            | K::Cast(a, _)
+            | K::Collate(a, _) => a.visit(f),
+            K::Logic(_, list) | K::Call(_, list) => list.iter_mut().for_each(|a| a.visit(f)),
+            K::Cmp(_, a, b) | K::Arith(_, a, b) => {
+                a.visit(f);
+                b.visit(f);
+            }
+            K::Between(a, b, c, _) => {
+                a.visit(f);
+                b.visit(f);
+                c.visit(f);
+            }
+            K::In(a, list, _) => {
+                a.visit(f);
+                list.iter_mut().for_each(|x| x.visit(f));
+            }
+            K::Like(a, b, c, _) => {
+                a.visit(f);
+                b.visit(f);
+                if let Some(c) = c {
+                    c.visit(f);
+                }
+            }
+        }
+    }
+
+    /// Each column `K::Col(c)` made the field `f(c)` gives: its text and its position.
+    pub(super) fn qualify(&mut self, f: &mut dyn FnMut(usize) -> (String, usize)) {
+        self.visit(&mut |k| {
+            if let K::Col(c) = k {
+                let (text, at) = f(*c);
+                *k = K::Field(text, at, *c);
+            }
+        });
+    }
+
+    /// Each field's text made what `f` makes of it.
+    pub(super) fn rename(&mut self, f: &dyn Fn(&str) -> String) {
+        self.visit(&mut |k| {
+            if let K::Field(text, ..) = k {
+                *text = f(text);
+            }
+        });
+    }
+
+    /// The operands of its top `AND`, nested ones too, as the parser merges them; or
+    /// itself.
+    pub(super) fn conjuncts(self) -> Vec<E> {
+        match self.kind {
+            K::Logic(true, list) => list.into_iter().flat_map(E::conjuncts).collect(),
+            _ => vec![self],
+        }
+    }
+
+    /// The column of [`COLUMNS`] it is, if it is a field.
+    pub(super) fn field_column(&self) -> Option<usize> {
+        match self.kind {
+            K::Field(_, _, c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The positions in the joined row of the fields it reads.
+    pub(super) fn fields(&self) -> Vec<usize> {
+        let mut found = Vec::new();
+        self.clone().visit(&mut |k| {
+            if let K::Field(_, at, _) = k
+                && !found.contains(at)
+            {
+                found.push(*at);
+            }
+        });
+        found
     }
 }
 
@@ -90,7 +178,7 @@ enum Origin {
 fn origin(x: &E) -> Origin {
     match &x.kind {
         K::Collate(_, name) => Origin::Written(name),
-        K::Col(c) => match COLUMNS[*c].2 {
+        K::Col(c) | K::Field(_, _, c) => match COLUMNS[*c].2 {
             Some(name) => Origin::Column(name),
             None => Origin::None,
         },
@@ -445,7 +533,7 @@ impl Gen<'_> {
 pub(super) fn type_of(x: &E) -> Option<Type> {
     match &x.kind {
         K::Lit(v) => v.type_of(),
-        K::Col(c) => Some(COLUMNS[*c].1),
+        K::Col(c) | K::Field(_, _, c) => Some(COLUMNS[*c].1),
         K::Neg(a) => type_of(a),
         K::Arith(_, a, b) => match (type_of(a), type_of(b)) {
             (Some(Type::Real), _) | (_, Some(Type::Real)) => Some(Type::Real),
@@ -479,6 +567,7 @@ pub(super) fn write(x: &mut E, out: &mut String) {
     match &mut x.kind {
         K::Lit(v) => out.push_str(&literal_text(v)),
         K::Col(c) => out.push_str(COLUMNS[*c].0),
+        K::Field(text, ..) => out.push_str(text),
         K::Not(a) => {
             out.push_str("(NOT ");
             write(a, out);
@@ -640,7 +729,7 @@ pub(super) fn eval(x: &E, row: &[Value]) -> R {
     let fail = |what| Err((what, x.span));
     Ok(match &x.kind {
         K::Lit(v) => v.clone(),
-        K::Col(c) => row[*c].clone(),
+        K::Col(c) | K::Field(_, c, _) => row[*c].clone(),
         K::Collate(a, _) => eval(a, row)?,
         K::Not(a) => from_truth(truth(&eval(a, row)?).map(|b| !b)),
         K::Neg(a) => match eval(a, row)? {

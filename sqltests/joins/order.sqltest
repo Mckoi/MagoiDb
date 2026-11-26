@@ -1,0 +1,148 @@
+# The order of a join's rows (docs/sql-joins-plan.md, sections 6, 7 and 10): with no
+# ORDER BY they come in the order of the loops, each table by row id; the planner
+# chooses the order of a run's tables, and CROSS JOIN holds a table after those written
+# before it, so that the order is fixed by hand. Every read gives the same rows: a
+# table looked up through an index whose ranges are made from each outer row, or held.
+
+setup numbers {
+    CREATE TABLE i (id INTEGER PRIMARY KEY, n INTEGER);
+    CREATE TABLE r (id INTEGER PRIMARY KEY, x REAL);
+    CREATE INDEX i_n ON i (n);
+    CREATE INDEX r_x ON r (x);
+    INSERT INTO i VALUES (1, 1), (2, 2), (3, 0), (4, NULL), (5, 9007199254740993);
+    # `@insert`, not `INSERT`: a NaN of a given sign, which no statement writes the same
+    # on every processor.
+    @insert r {
+        1, 1.0
+        2, 1.5
+        3, 0.0
+        4, -0.0
+        5, NaN
+        6, -NaN
+        7, 9007199254740992.0
+        8, NULL
+    }
+}
+
+# CROSS JOIN fixes the order: the first table's rows outside, each by row id.
+@setup numbers
+test cross-join-fixes-the-order {
+    SELECT i.id, r.id FROM i CROSS JOIN r WHERE r.id < 3 AND i.id < 4;
+    @rows ordered {
+        1, 1
+        1, 2
+        2, 1
+        2, 2
+        3, 1
+        3, 2
+    }
+    SELECT i.id, r.id FROM r CROSS JOIN i WHERE r.id < 3 AND i.id < 4;
+    @rows ordered {
+        1, 1
+        2, 1
+        3, 1
+        1, 2
+        2, 2
+        3, 2
+    }
+}
+
+# An INTEGER joined to a REAL, exactly, as numbers, either way round: 1 and 1.0 match,
+# 1.5 matches nothing, the INTEGER 0 matches 0.0 and not -0.0, a NaN matches nothing,
+# and the INTEGER 2^53 + 1 not the REAL 2^53.
+@setup numbers
+test an-integer-joined-to-a-real {
+    SELECT i.id, r.id FROM i JOIN r ON r.x = i.n;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        3, 3
+    }
+    SELECT i.id, r.id FROM r JOIN i ON i.n = r.x;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        3, 3
+    }
+    SELECT i.id, r.id FROM i CROSS JOIN r WHERE r.x = i.n;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        3, 3
+    }
+    SELECT i.id, r.id FROM i JOIN r ON r.x < i.n AND r.x > 0;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        2, 1
+        2, 2
+        5, 1
+        5, 2
+        5, 7
+    }
+}
+
+# The zeros and the NaNs joined to themselves, as the index orders them: -0.0 is not
+# 0.0, and a NaN is equal to a NaN of its sign.
+@setup numbers
+test the-zeros-and-a-nan {
+    SELECT a.id, b.id FROM r a JOIN r b ON b.x = a.x WHERE a.id > 2;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        3, 3
+        4, 4
+        5, 5
+        6, 6
+        7, 7
+    }
+    SELECT a.id, b.id FROM r a, r b WHERE b.x = a.x AND a.id > 2;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        3, 3
+        4, 4
+        5, 5
+        6, 6
+        7, 7
+    }
+}
+
+# The same rows whether a table is looked up or held: with an index on the joined
+# column, and with none (CAST leaves no index to answer).
+@setup numbers
+test looked-up-or-held {
+    SELECT i.id, j.id FROM i JOIN i j ON j.n = i.n + 0 ORDER BY i.id, j.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        2, 2
+        3, 3
+        5, 5
+    }
+    SELECT i.id, j.id FROM i JOIN i j ON j.n = i.n ORDER BY i.id, j.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        2, 2
+        3, 3
+        5, 5
+    }
+    SELECT i.id, j.id FROM i JOIN i j ON j.n > i.n ORDER BY i.id, j.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 2
+        1, 5
+        2, 5
+        3, 1
+        3, 2
+        3, 5
+    }
+    SELECT i.id, j.id FROM i JOIN i j ON j.n + 0 > i.n ORDER BY i.id, j.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 2
+        1, 5
+        2, 5
+        3, 1
+        3, 2
+        3, 5
+    }
+}

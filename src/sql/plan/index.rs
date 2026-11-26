@@ -47,6 +47,18 @@ pub(in crate::sql) struct Picked {
 /// `filter`; or, if no index the handle can open takes anything, the scan with the
 /// whole filter. It reads the table's handle and the handle's collations, nothing else.
 pub(in crate::sql) fn pick(table: &Table, collations: &Collations, filter: Bound) -> Picked {
+    pick_at(table, 0, collations, filter)
+}
+
+/// [`pick`] for a table whose columns start at `start` in the row the filter reads: a
+/// join's (`docs/sql-joins-plan.md`, section 7), whose filter is over the joined row and
+/// reads this table alone.
+pub(in crate::sql) fn pick_at(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    filter: Bound,
+) -> Picked {
     let columns = table.columns();
     let best = {
         let written: Vec<&Bound> = match &filter {
@@ -58,7 +70,7 @@ pub(in crate::sql) fn pick(table: &Table, collations: &Collations, filter: Bound
         };
         let usable: Vec<Option<Usable>> = written
             .iter()
-            .map(|c| usable(c, columns, collations))
+            .map(|c| usable_at(c, start, columns, collations))
             .collect();
         let mut best: Option<(Rank, &Index, Walk)> = None;
         for index in table.indexes() {
@@ -308,11 +320,34 @@ pub(in crate::sql) struct Usable {
 
 /// `conjunct` as a usable conjunct on one of `columns`, the table's, or `None`. The
 /// `collations` give a `LIKE`'s stem its end.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::sql) fn usable(
     conjunct: &Bound,
     columns: &[Column],
     collations: &Collations,
 ) -> Option<Usable> {
+    usable_at(conjunct, 0, columns, collations)
+}
+
+/// The position among the table's `len` columns of `bound`, if it is a column of the
+/// table, whose columns start at `start` in the row the conjunct reads.
+fn own(bound: &Bound, start: usize, len: usize) -> Option<usize> {
+    match bound {
+        Bound::Column(p) if (start..start + len).contains(p) => Some(p - start),
+        _ => None,
+    }
+}
+
+/// [`usable`] for a table whose columns start at `start` in the row the conjunct reads
+/// (`docs/sql-joins-plan.md`, section 9): a column of another source in the conjunct
+/// leaves it not usable here.
+pub(in crate::sql) fn usable_at(
+    conjunct: &Bound,
+    start: usize,
+    columns: &[Column],
+    collations: &Collations,
+) -> Option<Usable> {
+    let n = columns.len();
     let (column, gives) = match conjunct {
         Bound::Compare {
             op,
@@ -320,10 +355,10 @@ pub(in crate::sql) fn usable(
             right,
             by,
             ..
-        } => match (&**left, &**right) {
-            (Bound::Column(c), Bound::Const(k)) => (*c, gives(*op, cut(&columns[*c], k, by)?)?),
-            (Bound::Const(k), Bound::Column(c)) => {
-                (*c, gives(reversed(*op), cut(&columns[*c], k, by)?)?)
+        } => match (own(left, start, n), &**left, own(right, start, n), &**right) {
+            (Some(c), _, _, Bound::Const(k)) => (c, gives(*op, cut(&columns[c], k, by)?)?),
+            (_, Bound::Const(k), Some(c), _) => {
+                (c, gives(reversed(*op), cut(&columns[c], k, by)?)?)
             }
             _ => return None,
         },
@@ -335,19 +370,19 @@ pub(in crate::sql) fn usable(
             by,
             ..
         } => {
-            let (Bound::Column(c), Bound::Const(lo), Bound::Const(hi)) =
-                (&**operand, &**low, &**high)
+            let (Some(c), Bound::Const(lo), Bound::Const(hi)) =
+                (own(operand, start, n), &**low, &**high)
             else {
                 return None;
             };
-            let column = &columns[*c];
+            let column = &columns[c];
             let Some(Gives::Lower(lower)) = gives(CompareOp::GtEq, cut(column, lo, &by[0])?) else {
                 unreachable!("`>=` gives a lower bound");
             };
             let Some(Gives::Upper(upper)) = gives(CompareOp::LtEq, cut(column, hi, &by[1])?) else {
                 unreachable!("`<=` gives an upper bound");
             };
-            (*c, Gives::Both(lower, upper))
+            (c, Gives::Both(lower, upper))
         }
         Bound::In {
             operand,
@@ -355,10 +390,8 @@ pub(in crate::sql) fn usable(
             negated: false,
             ..
         } => {
-            let Bound::Column(c) = &**operand else {
-                return None;
-            };
-            let column = &columns[*c];
+            let c = own(operand, start, n)?;
+            let column = &columns[c];
             let mut points = Vec::new();
             for (element, by) in list {
                 let Bound::Const(k) = element else {
@@ -377,18 +410,16 @@ pub(in crate::sql) fn usable(
                     Cut::Before(_) | Cut::After(_) => {}
                 }
             }
-            (*c, Gives::Points(points))
+            (c, Gives::Points(points))
         }
         Bound::IsNull { operand, negated } => {
-            let Bound::Column(c) = &**operand else {
-                return None;
-            };
+            let c = own(operand, start, n)?;
             let gives = if *negated {
                 Gives::Lower(Limit::excluded(Value::Null))
             } else {
                 Gives::Points(vec![Value::Null])
             };
-            (*c, gives)
+            (c, gives)
         }
         // A `LIKE` whose pattern was read, with a stem, in the column's own collation:
         // from the stem, included, to its end, not included, or with no end, up.
@@ -399,10 +430,10 @@ pub(in crate::sql) fn usable(
             collation,
             ..
         } => {
-            let (Bound::Column(c), Pattern::Read(parts)) = (&**value, &**pattern) else {
+            let (Some(c), Pattern::Read(parts)) = (own(value, start, n), &**pattern) else {
                 return None;
             };
-            if own_collation(&columns[*c]) != Some(collation.as_str()) {
+            if own_collation(&columns[c]) != Some(collation.as_str()) {
                 return None;
             }
             let stem = stem(parts);
@@ -415,7 +446,7 @@ pub(in crate::sql) fn usable(
                 None => Gives::Lower(lower),
             };
             return Some(Usable {
-                column: *c,
+                column: c,
                 gives,
                 leaves: false,
             });
@@ -638,4 +669,390 @@ fn edge(key: Vec<Value>, included: bool) -> Edge<Vec<Value>> {
     } else {
         Edge::Excluded(key)
     }
+}
+
+// Lookups (`docs/sql-joins-plan.md`, section 9): a later table of a join read through
+// an index at ranges made for each outer row, from values that are constants or bare
+// columns of an outer source.
+
+/// A range's value at a later table of a join: a constant, or a bare column of an
+/// outer source, at this position in the joined row.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) enum Operand {
+    Const(Value),
+    Outer(usize),
+}
+
+/// What a usable conjunct gives on its column before an outer row's values are in.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) enum Form {
+    /// Its values all constants: what it gives, as [`usable`] gives it.
+    Gives(Gives),
+    /// `column op value`, the value the outer column at this position, compared by `by`.
+    Compare { op: CompareOp, value: usize, by: By },
+    /// `column BETWEEN low AND high`, one of them an outer column at least.
+    Between {
+        low: Operand,
+        high: Operand,
+        by: Box<[By; 2]>,
+    },
+    /// `column IN (list)`, an element an outer column at least; a NULL constant left out.
+    In(Vec<(Operand, By)>),
+}
+
+/// A usable conjunct of a later table (section 9): the position of its column among the
+/// table's columns, what it gives there before the values are in, and whether it leaves
+/// the filter when the walk takes it.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Template {
+    pub(in crate::sql) column: usize,
+    pub(in crate::sql) form: Form,
+    pub(in crate::sql) leaves: bool,
+}
+
+impl Template {
+    /// Whether a value of it is an outer column.
+    pub(in crate::sql) fn has_outer(&self) -> bool {
+        !matches!(self.form, Form::Gives(_))
+    }
+
+    /// Whether it gives points, as `=` and `IN` do.
+    fn gives_points(&self) -> bool {
+        match &self.form {
+            Form::Gives(gives) => matches!(gives, Gives::Points(_)),
+            Form::Compare { op, .. } => *op == CompareOp::Eq,
+            Form::Between { .. } => false,
+            Form::In(_) => true,
+        }
+    }
+
+    /// The bounds it gives, lower and upper, if it gives no points.
+    fn bounds(&self) -> (bool, bool) {
+        match &self.form {
+            Form::Gives(Gives::Points(_)) | Form::In(_) => (false, false),
+            Form::Gives(Gives::Lower(_)) => (true, false),
+            Form::Gives(Gives::Upper(_)) => (false, true),
+            Form::Gives(Gives::Both(..)) | Form::Between { .. } => (true, true),
+            Form::Compare { op, .. } => match op {
+                CompareOp::Gt | CompareOp::GtEq => (true, false),
+                CompareOp::Lt | CompareOp::LtEq => (false, true),
+                CompareOp::Eq | CompareOp::NotEq => (false, false),
+            },
+        }
+    }
+}
+
+/// `conjunct` as a usable conjunct of the table whose columns start at `start` in the
+/// joined row, its values constants or columns of other sources, which the caller knows
+/// to be outer: what [`usable_at`] takes, and besides it a comparison, a `BETWEEN` or an
+/// `IN` whose value is a bare column of another source, in the order the column's index
+/// keeps. A NULL constant leaves it not usable, as with one table; an `IN`'s is left out.
+pub(in crate::sql) fn template(
+    conjunct: &Bound,
+    start: usize,
+    columns: &[Column],
+    collations: &Collations,
+) -> Option<Template> {
+    if let Some(u) = usable_at(conjunct, start, columns, collations) {
+        return Some(Template {
+            column: u.column,
+            form: Form::Gives(u.gives),
+            leaves: u.leaves,
+        });
+    }
+    let n = columns.len();
+    let (column, form) = match conjunct {
+        Bound::Compare {
+            op,
+            left,
+            right,
+            by,
+            ..
+        } if *op != CompareOp::NotEq => {
+            let (c, op, other) = match (own(left, start, n), own(right, start, n)) {
+                (Some(c), None) => (c, *op, &**right),
+                (None, Some(c)) => (c, reversed(*op), &**left),
+                _ => return None,
+            };
+            let Operand::Outer(value) = operand(&columns[c], other, by, start, n)? else {
+                return None;
+            };
+            let by = by.clone();
+            (c, Form::Compare { op, value, by })
+        }
+        Bound::Between {
+            operand: x,
+            low,
+            high,
+            negated: false,
+            by,
+            ..
+        } => {
+            let c = own(x, start, n)?;
+            let low = operand(&columns[c], low, &by[0], start, n)?;
+            let high = operand(&columns[c], high, &by[1], start, n)?;
+            let by = by.clone();
+            (c, Form::Between { low, high, by })
+        }
+        Bound::In {
+            operand: x,
+            list,
+            negated: false,
+            ..
+        } => {
+            let c = own(x, start, n)?;
+            let column = &columns[c];
+            let mut values = Vec::with_capacity(list.len());
+            for (element, by) in list {
+                if !in_order(column, by) {
+                    return None;
+                }
+                if matches!(element, Bound::Const(k) if k.is_null()) {
+                    continue;
+                }
+                values.push((operand(column, element, by, start, n)?, by.clone()));
+            }
+            (c, Form::In(values))
+        }
+        _ => return None,
+    };
+    Some(Template {
+        column,
+        form,
+        leaves: true,
+    })
+}
+
+/// A range's value from `bound`, compared with `column` by `by` in the order its index
+/// keeps: a constant that is not NULL, or a bare column of another source. The table's
+/// columns, `n` of them, start at `start`.
+fn operand(column: &Column, bound: &Bound, by: &By, start: usize, n: usize) -> Option<Operand> {
+    if !in_order(column, by) {
+        return None;
+    }
+    match bound {
+        Bound::Const(k) => {
+            cut(column, k, by)?;
+            Some(Operand::Const(k.clone()))
+        }
+        Bound::Column(p) if own(bound, start, n).is_none() => Some(Operand::Outer(*p)),
+        _ => None,
+    }
+}
+
+/// What the walk of one index takes of a later table's templates, the values aside
+/// (section 9): the choices [`walk`] makes, which rest on the conjuncts' forms alone,
+/// and the 64 counted before the values are known.
+#[derive(Debug, Clone, PartialEq)]
+struct Shape {
+    /// The positions of the templates taken: the points one of each first column, then
+    /// every one on the next column.
+    taken: Vec<usize>,
+    /// The columns with points.
+    points: usize,
+    lower: bool,
+    upper: bool,
+    /// The positions of the templates that leave the filter, in the order written.
+    answered: Vec<usize>,
+    /// The most ranges the values can make.
+    ranges: usize,
+}
+
+/// The shape of `index`'s walk over `templates`: as [`walk`], a column's points counted
+/// as there where every value is a constant, and by the number of its values where one is
+/// an outer column, before NULLs and equal ones are dropped. `None` if it takes nothing.
+fn shape(
+    index: &Index,
+    columns: &[Column],
+    templates: &[Option<Template>],
+    collations: &Collations,
+) -> Option<Shape> {
+    let mut shape = Shape {
+        taken: Vec::new(),
+        points: 0,
+        lower: false,
+        upper: false,
+        answered: Vec::new(),
+        ranges: 1,
+    };
+    for name in index.columns() {
+        let Some(c) = columns.iter().position(|column| column.name() == name) else {
+            break;
+        };
+        let on_column = || {
+            (templates.iter().enumerate())
+                .filter_map(move |(i, t)| t.as_ref().filter(|t| t.column == c).map(|t| (i, t)))
+        };
+        if let Some((i, t)) = on_column().find(|(_, t)| t.gives_points()) {
+            let count = match &t.form {
+                Form::Gives(Gives::Points(points)) => {
+                    let order = |a: &Value, b: &Value| {
+                        collations
+                            .compare(own_collation(&columns[c]), a, b)
+                            .expect("values of the column's type, in a collation the handle has")
+                    };
+                    let mut points = points.clone();
+                    points.sort_by(order);
+                    points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
+                    points.len()
+                }
+                Form::In(values) => values.len(),
+                _ => 1,
+            };
+            if shape.ranges * count > MAX_RANGES {
+                break;
+            }
+            shape.ranges *= count;
+            shape.points += 1;
+            shape.taken.push(i);
+            shape.answered.push(i);
+            continue;
+        }
+        for (i, t) in on_column() {
+            let (lower, upper) = t.bounds();
+            shape.lower |= lower;
+            shape.upper |= upper;
+            shape.taken.push(i);
+            if t.leaves {
+                shape.answered.push(i);
+            }
+        }
+        break;
+    }
+    shape.answered.sort_unstable();
+    let took = shape.points > 0 || shape.lower || shape.upper;
+    took.then_some(shape)
+}
+
+/// The best index of a later table for a lookup (section 9): among the indexes the
+/// handle can open, by the rank of [`pick`], over the table's own and joining conjuncts
+/// together; the first of equal ones.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Looked {
+    /// The index's stored name.
+    pub(in crate::sql) index: String,
+    /// The templates its walk takes, in the order written.
+    pub(in crate::sql) templates: Vec<Template>,
+    /// The positions among the conjuncts of those that leave the filter.
+    pub(in crate::sql) answered: Vec<usize>,
+    /// Whether a value is an outer column, so that the ranges are made for each outer row.
+    pub(in crate::sql) outer: bool,
+    /// A unique index with points on every column: a range gives one row at most.
+    pub(in crate::sql) unique: bool,
+    /// The most ranges.
+    pub(in crate::sql) ranges: usize,
+}
+
+/// The index a lookup of `table`, whose columns start at `start` in the joined row,
+/// would read over `conjuncts`, those at its place in the loops; `None` if no index takes
+/// anything.
+pub(in crate::sql) fn look_up(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+) -> Option<Looked> {
+    let columns = table.columns();
+    let templates: Vec<Option<Template>> = conjuncts
+        .iter()
+        .map(|c| template(c, start, columns, collations))
+        .collect();
+    let mut best: Option<(Rank, &Index, Shape)> = None;
+    for index in table.indexes() {
+        if !can_open(index, columns, collations) {
+            continue;
+        }
+        let Some(shape) = shape(index, columns, &templates, collations) else {
+            continue;
+        };
+        let width = index.columns().len();
+        let rank = Rank {
+            unique_whole: index.is_unique() && shape.points == width,
+            points: shape.points,
+            range: u8::from(shape.lower) + u8::from(shape.upper),
+            narrow: Reverse(width),
+        };
+        if best.as_ref().is_none_or(|(b, ..)| rank > *b) {
+            best = Some((rank, index, shape));
+        }
+    }
+    let (rank, index, shape) = best?;
+    let mut taken = shape.taken.clone();
+    taken.sort_unstable();
+    let templates: Vec<Template> = taken
+        .iter()
+        .map(|&i| templates[i].clone().expect("a template taken"))
+        .collect();
+    Some(Looked {
+        index: index.name().to_string(),
+        outer: templates.iter().any(Template::has_outer),
+        templates,
+        answered: shape.answered,
+        unique: rank.unique_whole,
+        ranges: shape.ranges,
+    })
+}
+
+/// The ranges of `index`, of a table of `columns`, that `templates` (a [`Looked`]'s)
+/// make with the values of the outer row `row`, the joined row; `None` where a value
+/// makes a conjunct that is never TRUE, a NULL in a comparison or a `BETWEEN`, so that
+/// the lookup reads nothing.
+pub(in crate::sql) fn ranges_for(
+    index: &Index,
+    columns: &[Column],
+    templates: &[Template],
+    row: &[Value],
+    collations: &Collations,
+) -> Option<Vec<Range>> {
+    let mut usable = Vec::with_capacity(templates.len());
+    for t in templates {
+        usable.push(Some(instantiate(t, &columns[t.column], row)?));
+    }
+    let walk = walk(index, columns, &usable, collations).expect("a lookup's walk takes something");
+    Some(ranges(&walk))
+}
+
+/// `t` with the values of `row` put in: what it gives, as [`usable`] would for the same
+/// conjunct with those values as constants. `None` for a NULL in a comparison or a
+/// `BETWEEN`.
+fn instantiate(t: &Template, column: &Column, row: &[Value]) -> Option<Usable> {
+    let value = |operand: &Operand| match operand {
+        Operand::Const(k) => k.clone(),
+        Operand::Outer(p) => row[*p].clone(),
+    };
+    let gives = match &t.form {
+        Form::Gives(gives) => gives.clone(),
+        Form::Compare { op, value: p, by } => gives(*op, cut(column, &row[*p], by)?)?,
+        Form::Between { low, high, by } => {
+            let Some(Gives::Lower(lower)) =
+                gives(CompareOp::GtEq, cut(column, &value(low), &by[0])?)
+            else {
+                unreachable!("`>=` gives a lower bound");
+            };
+            let Some(Gives::Upper(upper)) =
+                gives(CompareOp::LtEq, cut(column, &value(high), &by[1])?)
+            else {
+                unreachable!("`<=` gives an upper bound");
+            };
+            Gives::Both(lower, upper)
+        }
+        Form::In(list) => {
+            let mut points = Vec::new();
+            for (operand, by) in list {
+                let k = value(operand);
+                if k.is_null() {
+                    continue;
+                }
+                if let Some(Cut::At(v)) = cut(column, &k, by) {
+                    points.push(v);
+                }
+            }
+            Gives::Points(points)
+        }
+    };
+    Some(Usable {
+        column: t.column,
+        gives,
+        leaves: t.leaves,
+    })
 }

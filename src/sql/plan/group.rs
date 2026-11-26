@@ -18,7 +18,7 @@
 
 use sqlparse::ast::Query;
 
-use super::{Access, Group, Ids, Key, Node, Output, Source, index, order};
+use super::{Access, Group, Ids, Key, Node, Output, Source, Window, index, order};
 use crate::model::tables::{Collations, Type};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
@@ -40,7 +40,7 @@ pub(super) struct Before {
 /// with `binder`, which bound what `before` holds.
 pub(super) fn planned(
     source: Source,
-    mut binder: Binder<'_>,
+    binder: Binder<'_>,
     collations: &Collations,
     query: &Query,
     before: Before,
@@ -51,6 +51,47 @@ pub(super) fn planned(
         filter,
         distinct,
     } = before;
+    let Tail {
+        group,
+        order,
+        window,
+    } = tail(binder, collations, query, grouped)?;
+    let (access, filter) = match (&source, filter) {
+        (Source::Table(table), Some(filter)) => {
+            let picked = index::pick(table, collations, filter);
+            (in_row_id_order(picked.access), picked.filter)
+        }
+        (_, filter) => (Access::Scan, filter),
+    };
+    Ok(Node::Query {
+        source,
+        access,
+        filter,
+        output,
+        order,
+        window,
+        group,
+        distinct,
+    })
+}
+
+/// What an aggregate query or a `SELECT DISTINCT` has after its `WHERE`: the grouping
+/// of an aggregate query, the sort keys and the window.
+pub(super) struct Tail {
+    pub(super) group: Option<Group>,
+    pub(super) order: Vec<Key>,
+    pub(super) window: Option<Window>,
+}
+
+/// The keys of the `GROUP BY`, the `HAVING`, the sort keys and the window of `query`,
+/// bound by `binder` after the select items and the `WHERE`, over one source's row or a
+/// join's (`docs/sql-joins-plan.md`, section 13).
+pub(super) fn tail(
+    mut binder: Binder<'_>,
+    collations: &Collations,
+    query: &Query,
+    grouped: bool,
+) -> Result<Tail, Error> {
     let select = &query.select;
     binder.part(Part::Key);
     let mut keys = Vec::with_capacity(select.group_by.len());
@@ -82,28 +123,16 @@ pub(super) fn planned(
     let aggregates = binder.take_aggregates();
     let mut binder = binder.without_columns();
     let window = order::window(&mut binder, collations, query.limit.as_ref())?;
-    let (access, filter) = match (&source, filter) {
-        (Source::Table(table), Some(filter)) => {
-            let picked = index::pick(table, collations, filter);
-            (in_row_id_order(picked.access), picked.filter)
-        }
-        (_, filter) => (Access::Scan, filter),
-    };
     let group = grouped.then(|| Group {
         keys,
         shown: shown(&aggregates),
         aggregates,
         having,
     });
-    Ok(Node::Query {
-        source,
-        access,
-        filter,
-        output,
+    Ok(Tail {
+        group,
         order,
         window,
-        group,
-        distinct,
     })
 }
 
@@ -121,7 +150,7 @@ fn shown(aggregates: &[Aggregate]) -> Option<usize> {
 }
 
 /// `access` with its ids read in row id order.
-fn in_row_id_order(access: Access) -> Access {
+pub(super) fn in_row_id_order(access: Access) -> Access {
     match access {
         Access::Index { index, ranges, .. } => Access::Index {
             index,

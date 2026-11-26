@@ -1,0 +1,1333 @@
+//! The reference of a join (`docs/sql-joins-plan.md`, section 12, `join_oracle`):
+//! random joins of two to four sources over `model`'s columns, on three tables with
+//! `oracle`'s indexes and one with none, each also joined to itself; each kind of join;
+//! `ON`s and `WHERE`s of conjuncts an index answers with constants and with outer
+//! columns, of others, and of `model`'s random BOOLEANs over the joined columns; and a
+//! share of tails, groupings and `DISTINCT`s.
+//!
+//! - **The reference, for an order of the loops**, is written here apart from the
+//!   layer: plain loops that recurse, each table's rows in row id order, every later
+//!   table held whole, each conjunct at its place by section 5 (worked out again here),
+//!   the groups' NULLs by section 11, and `model`'s evaluator. The tail, the grouping and
+//!   `DISTINCT` are then the one-table query's over the joined rows: the same statement
+//!   run on a table of the joined rows in the loops' order, its text padded so that its
+//!   spans are the join's. Where the loops fail, a tail with no sort is held to the error
+//!   of the first output that fails before the loops' error, or else that error; a
+//!   `LIMIT` alone to the loops' error; anything else to some error the loops or the
+//!   tail's expressions raise for the rows the loops gave first.
+//! - **Four checks** (section 17): an order the runs allow, every table scanned and
+//!   held, against the reference of that order, exactly; the same order with lookups and
+//!   with the reads chosen, at three factors and three budgets, against it wherever it
+//!   runs; the order chosen against the order written, both held, wherever both run, for
+//!   a statement whose rows do not rest on their order; and every order chosen, under
+//!   random lengths, one the runs allow.
+//! - **And a fold**: where nothing fails, the rows are those of `FROM` folded from left
+//!   to right, each join made of all it is written after (an inner join a filter of the
+//!   pairs, `LEFT` keeping the left rows that match nothing, `RIGHT` the right ones), and
+//!   then the `WHERE`: a reading of the joins that rests on no place.
+
+use std::collections::BTreeMap;
+
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
+use super::oracle::{conjunct, indexes};
+use super::support::{Sim, setup_tables};
+use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
+use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
+use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads};
+use crate::sql::{self, Error, Params};
+use crate::test_support::Rng;
+
+/// The tables: three with `oracle`'s indexes, and one with none.
+const TABLES: [&str; 4] = ["ix", "jx", "kx", "sc"];
+
+/// The rows of each table.
+const ROWS: i64 = 6;
+
+/// How many columns a source has: `model`'s.
+const WIDTH: usize = COLUMNS.len();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    First,
+    Comma,
+    Cross,
+    Inner,
+    Left,
+    Right,
+}
+
+/// A source of a random join: its table, its kind of join, and its `ON`'s conjuncts.
+struct Source {
+    table: usize,
+    kind: Kind,
+    on: Vec<E>,
+}
+
+/// An aggregate of a grouped share: its name and its argument, `None` for `count(*)`.
+struct Agg {
+    f: &'static str,
+    arg: Option<E>,
+}
+
+/// What follows the `WHERE`.
+enum Tail {
+    None,
+    /// A `LIMIT count OFFSET offset` alone.
+    Limit(u64, u64),
+    /// Sort keys and their directions, and a window.
+    Order(Vec<(E, bool)>, Option<(u64, u64)>),
+    /// `GROUP BY` keys, aggregates (written as items after the keys), whether `HAVING
+    /// count(*) > 1` is written, and an `ORDER BY` of the items' aliases and a window.
+    Grouped {
+        keys: Vec<E>,
+        aggs: Vec<Agg>,
+        having: bool,
+        order: Vec<(usize, bool)>,
+        window: Option<(u64, u64)>,
+    },
+    /// `SELECT DISTINCT` of the items, and an `ORDER BY` of their aliases and a window.
+    Distinct {
+        order: Vec<(usize, bool)>,
+        window: Option<(u64, u64)>,
+    },
+}
+
+/// A random join.
+struct Join {
+    sources: Vec<Source>,
+    filter: Vec<E>,
+    items: Vec<E>,
+    tail: Tail,
+}
+
+/// The field of column `c` of source `k`.
+fn field(k: usize, c: usize) -> E {
+    e(K::Field(format!("s{k}.{}", COLUMNS[c].0), k * WIDTH + c, c))
+}
+
+/// `x` with each of its columns a column of a random one of `seen` sources.
+fn spread(g: &mut Gen, mut x: E, seen: usize) -> E {
+    x.qualify(&mut |c| {
+        let k = g.rng.below(seen as u64) as usize;
+        (format!("s{k}.{}", COLUMNS[c].0), k * WIDTH + c)
+    });
+    x
+}
+
+/// A conjunct of the source `own` joined to one of the sources before it: a column
+/// compared with the same column of the other, an INTEGER with a REAL, a `BETWEEN` or an
+/// `IN` with an outer column among its values, an expression over an outer column, a
+/// written collation; or one on a column of a source seen, with a constant, as `oracle`
+/// makes them; or `model`'s random BOOLEAN over the sources seen.
+fn random_conjunct(g: &mut Gen, own: usize, seen: usize) -> Vec<E> {
+    let outer = |g: &mut Gen| g.rng.below(own.max(1) as u64) as usize;
+    let column = |g: &mut Gen| 1 + g.rng.below(WIDTH as u64 - 1) as usize;
+    let cmp = |op: &'static str, a: E, b: E| e(K::Cmp(op, Box::new(a), Box::new(b)));
+    let x = match g.rng.below(10) {
+        0..=2 if own > 0 => {
+            let (c, o) = (column(g), outer(g));
+            let op = g.pick(&["=", "=", "=", "<", "<=", ">", ">="]);
+            if g.rng.one_in(2) {
+                cmp(op, field(own, c), field(o, c))
+            } else {
+                cmp(op, field(o, c), field(own, c))
+            }
+        }
+        3 if own > 0 => {
+            let o = outer(g);
+            let op = g.pick(&["=", "<", ">="]);
+            if g.rng.one_in(2) {
+                cmp(op, field(own, 1), field(o, 2))
+            } else {
+                cmp(op, field(own, 2), field(o, 1))
+            }
+        }
+        4 if own > 0 => {
+            let (c, o) = (column(g), outer(g));
+            let ty = COLUMNS[c].1;
+            let k = e(K::Lit(g.literal(ty)));
+            match g.rng.below(3) {
+                0 => e(K::Between(
+                    Box::new(field(own, c)),
+                    Box::new(field(o, c)),
+                    Box::new(k),
+                    g.rng.one_in(5),
+                )),
+                1 => e(K::Between(
+                    Box::new(field(own, c)),
+                    Box::new(k),
+                    Box::new(field(o, c)),
+                    false,
+                )),
+                _ => e(K::In(
+                    Box::new(field(own, c)),
+                    vec![field(o, c), k, field(o, c)],
+                    g.rng.one_in(5),
+                )),
+            }
+        }
+        5 if own > 0 => {
+            let o = outer(g);
+            match g.rng.below(3) {
+                // An expression over an outer column: no lookup takes it.
+                0 => cmp(
+                    "=",
+                    field(own, 1),
+                    e(K::Arith(
+                        '+',
+                        Box::new(field(o, 1)),
+                        Box::new(e(K::Lit(Value::Integer(1)))),
+                    )),
+                ),
+                // The two TEXT columns, of two collations, made to agree by a `COLLATE`.
+                1 => cmp(
+                    "=",
+                    field(own, 3),
+                    e(K::Collate(Box::new(field(o, 4)), "binary")),
+                ),
+                _ => cmp(
+                    "=",
+                    e(K::Collate(Box::new(field(own, 3)), "nocase")),
+                    field(o, 3),
+                ),
+            }
+        }
+        6..=8 => {
+            let k = if g.rng.one_in(2) {
+                own
+            } else {
+                g.rng.below(seen as u64) as usize
+            };
+            let c = g.rng.below(WIDTH as u64) as usize;
+            let mut x = conjunct(g, c);
+            x.qualify(&mut |c| (format!("s{k}.{}", COLUMNS[c].0), k * WIDTH + c));
+            x
+        }
+        _ => {
+            let x = g.of(Type::Boolean, 2);
+            spread(g, x, seen)
+        }
+    };
+    x.conjuncts()
+}
+
+fn random_window(g: &mut Gen) -> (u64, u64) {
+    let offset = if g.rng.one_in(2) { 0 } else { g.rng.below(4) };
+    (offset, g.rng.below(6))
+}
+
+fn random_join(g: &mut Gen) -> Join {
+    let n = 2 + g.rng.below(3) as usize;
+    let mut sources = Vec::with_capacity(n);
+    for k in 0..n {
+        let kind = if k == 0 {
+            Kind::First
+        } else {
+            g.pick(&[
+                Kind::Comma,
+                Kind::Cross,
+                Kind::Inner,
+                Kind::Inner,
+                Kind::Inner,
+                Kind::Left,
+                Kind::Left,
+                Kind::Right,
+                Kind::Right,
+            ])
+        };
+        let on = match kind {
+            Kind::Inner | Kind::Left | Kind::Right => {
+                let m = 1 + g.rng.below(3);
+                (0..m).flat_map(|_| random_conjunct(g, k, k + 1)).collect()
+            }
+            _ => Vec::new(),
+        };
+        sources.push(Source {
+            table: g.rng.below(TABLES.len() as u64) as usize,
+            kind,
+            on,
+        });
+    }
+    let filter = (0..g.rng.below(4))
+        .flat_map(|_| {
+            let own = g.rng.below(n as u64) as usize;
+            random_conjunct(g, own, n)
+        })
+        .collect();
+    let mut items: Vec<E> = (0..n).map(|k| field(k, 0)).collect();
+    for _ in 0..g.rng.below(3) {
+        let ty = g.any_type();
+        let x = g.of(ty, 2);
+        items.push(spread(g, x, n));
+    }
+    let tail = match g.rng.below(20) {
+        0..=7 => Tail::None,
+        8..=10 => {
+            let (offset, count) = random_window(g);
+            Tail::Limit(offset, count)
+        }
+        11..=13 => {
+            let keys = (0..1 + g.rng.below(3))
+                .map(|_| {
+                    let x = if g.rng.one_in(2) {
+                        field(
+                            g.rng.below(n as u64) as usize,
+                            g.rng.below(WIDTH as u64) as usize,
+                        )
+                    } else {
+                        let ty = g.any_type();
+                        let x = g.of(ty, 2);
+                        let x = if x.is_integer_literal() {
+                            e(K::Neg(Box::new(x)))
+                        } else {
+                            x
+                        };
+                        spread(g, x, n)
+                    };
+                    (x, g.rng.one_in(2))
+                })
+                .collect();
+            let window = g.rng.one_in(2).then(|| random_window(g));
+            Tail::Order(keys, window)
+        }
+        14..=17 => {
+            let keys: Vec<E> = (0..g.rng.below(3))
+                .map(|_| {
+                    field(
+                        g.rng.below(n as u64) as usize,
+                        g.rng.below(WIDTH as u64) as usize,
+                    )
+                })
+                .collect();
+            let aggs: Vec<Agg> = (0..1 + g.rng.below(2))
+                .map(|_| {
+                    let f = g.pick(&["count", "count", "sum", "min", "max", "avg"]);
+                    let arg = if f == "count" && g.rng.one_in(2) {
+                        None
+                    } else {
+                        let c = match f {
+                            "sum" | "avg" => g.pick(&[1, 2]),
+                            _ => g.rng.below(WIDTH as u64) as usize,
+                        };
+                        Some(field(g.rng.below(n as u64) as usize, c))
+                    };
+                    Agg { f, arg }
+                })
+                .collect();
+            let width = keys.len() + aggs.len();
+            let order = (0..g.rng.below(3))
+                .map(|_| (g.rng.below(width as u64) as usize, g.rng.one_in(2)))
+                .collect();
+            let window = g.rng.one_in(2).then(|| random_window(g));
+            Tail::Grouped {
+                keys,
+                aggs,
+                having: g.rng.one_in(3),
+                order,
+                window,
+            }
+        }
+        _ => {
+            let order = (0..g.rng.below(3))
+                .map(|_| (g.rng.below(items.len() as u64) as usize, g.rng.one_in(2)))
+                .collect();
+            let window = g.rng.one_in(2).then(|| random_window(g));
+            Tail::Distinct { order, window }
+        }
+    };
+    Join {
+        sources,
+        filter,
+        items,
+        tail,
+    }
+}
+
+/// The text of `j`'s select list, from `SELECT` on.
+fn write_pre(j: &mut Join, text: &mut String) {
+    text.push_str("SELECT ");
+    let (keys, aggs) = match &mut j.tail {
+        Tail::Distinct { .. } => {
+            text.push_str("DISTINCT ");
+            (None, None)
+        }
+        Tail::Grouped { keys, aggs, .. } => (Some(keys), Some(aggs)),
+        _ => (None, None),
+    };
+    let mut i = 0;
+    let sep = |text: &mut String, i: &mut usize| {
+        if *i > 0 {
+            text.push_str(", ");
+        }
+        *i += 1;
+    };
+    match (keys, aggs) {
+        (Some(keys), Some(aggs)) => {
+            for key in keys.iter_mut() {
+                sep(text, &mut i);
+                write(key, text);
+                text.push_str(&format!(" AS c{}", i - 1));
+            }
+            for agg in aggs.iter_mut() {
+                sep(text, &mut i);
+                text.push_str(agg.f);
+                text.push('(');
+                match &mut agg.arg {
+                    Some(arg) => write(arg, text),
+                    None => text.push('*'),
+                }
+                text.push(')');
+                text.push_str(&format!(" AS c{}", i - 1));
+            }
+        }
+        _ => {
+            for item in j.items.iter_mut() {
+                sep(text, &mut i);
+                write(item, text);
+                text.push_str(&format!(" AS c{}", i - 1));
+            }
+        }
+    }
+}
+
+/// The text of `j`'s `FROM` and `WHERE`.
+fn write_from(j: &mut Join, text: &mut String) {
+    text.push_str(" FROM ");
+    for (k, source) in j.sources.iter_mut().enumerate() {
+        let table = TABLES[source.table];
+        match source.kind {
+            Kind::First => text.push_str(&format!("{table} s{k}")),
+            Kind::Comma => text.push_str(&format!(", {table} s{k}")),
+            Kind::Cross => text.push_str(&format!(" CROSS JOIN {table} s{k}")),
+            Kind::Inner => text.push_str(&format!(" JOIN {table} s{k}")),
+            Kind::Left => text.push_str(&format!(" LEFT JOIN {table} s{k}")),
+            Kind::Right => text.push_str(&format!(" RIGHT JOIN {table} s{k}")),
+        }
+        for (i, x) in source.on.iter_mut().enumerate() {
+            text.push_str(if i == 0 { " ON " } else { " AND " });
+            write(x, text);
+        }
+    }
+    for (i, x) in j.filter.iter_mut().enumerate() {
+        text.push_str(if i == 0 { " WHERE " } else { " AND " });
+        write(x, text);
+    }
+}
+
+/// The text of `j`'s tail.
+fn write_post(j: &mut Join, text: &mut String) {
+    let order_of = |order: &[(usize, bool)], text: &mut String| {
+        for (i, (item, descending)) in order.iter().enumerate() {
+            text.push_str(if i == 0 { " ORDER BY " } else { ", " });
+            text.push_str(&format!("c{item}"));
+            if *descending {
+                text.push_str(" DESC");
+            }
+        }
+    };
+    let window_of = |window: &Option<(u64, u64)>, text: &mut String| {
+        if let Some((offset, count)) = window {
+            text.push_str(&format!(" LIMIT {count} OFFSET {offset}"));
+        }
+    };
+    match &mut j.tail {
+        Tail::None => {}
+        Tail::Limit(offset, count) => text.push_str(&format!(" LIMIT {count} OFFSET {offset}")),
+        Tail::Order(keys, window) => {
+            for (i, (key, descending)) in keys.iter_mut().enumerate() {
+                text.push_str(if i == 0 { " ORDER BY " } else { ", " });
+                write(key, text);
+                if *descending {
+                    text.push_str(" DESC");
+                }
+            }
+            window_of(window, text);
+        }
+        Tail::Grouped {
+            keys,
+            having,
+            order,
+            window,
+            ..
+        } => {
+            for (i, key) in keys.iter_mut().enumerate() {
+                text.push_str(if i == 0 { " GROUP BY " } else { ", " });
+                write(key, text);
+            }
+            if *having {
+                text.push_str(" HAVING count(*) > 1");
+            }
+            order_of(order, text);
+            window_of(window, text);
+        }
+        Tail::Distinct { order, window } => {
+            order_of(order, text);
+            window_of(window, text);
+        }
+    }
+}
+
+/// Every expression of the tail and the items, for the errors they can raise.
+fn tail_expressions(j: &Join) -> Vec<&E> {
+    let mut all: Vec<&E> = Vec::new();
+    match &j.tail {
+        Tail::Grouped { keys, aggs, .. } => {
+            all.extend(keys);
+            all.extend(aggs.iter().filter_map(|a| a.arg.as_ref()));
+        }
+        Tail::Order(keys, _) => {
+            all.extend(&j.items);
+            all.extend(keys.iter().map(|(k, _)| k));
+        }
+        _ => all.extend(&j.items),
+    }
+    all
+}
+
+/// Each `ON`'s place in the order written and how it is joined, for the reference.
+struct Shape {
+    kinds: Vec<Kind>,
+    /// Each group: its members (sources' places in the order written).
+    groups: Vec<Vec<usize>>,
+    /// The groups of each `LEFT` and `RIGHT` join, by its place.
+    made_by: Vec<Option<usize>>,
+}
+
+impl Shape {
+    fn of(kinds: &[Kind]) -> Shape {
+        let mut groups = Vec::new();
+        let mut made_by = vec![None; kinds.len()];
+        for (w, kind) in kinds.iter().enumerate() {
+            match kind {
+                Kind::Left => {
+                    made_by[w] = Some(groups.len());
+                    groups.push(vec![w]);
+                }
+                Kind::Right => {
+                    made_by[w] = Some(groups.len());
+                    groups.push((0..w).collect());
+                }
+                _ => {}
+            }
+        }
+        Shape {
+            kinds: kinds.to_vec(),
+            groups,
+            made_by,
+        }
+    }
+
+    /// The segments of the loops: each a run (`true`) or an outer join's table.
+    fn segments(&self) -> Vec<(bool, Vec<usize>)> {
+        let mut segments: Vec<(bool, Vec<usize>)> = Vec::new();
+        let mut open = false;
+        for (w, kind) in self.kinds.iter().enumerate() {
+            match kind {
+                Kind::Left => {
+                    segments.push((false, vec![w]));
+                    open = false;
+                }
+                Kind::Right => {
+                    segments.insert(0, (false, vec![w]));
+                    open = false;
+                }
+                _ => {
+                    match segments.last_mut() {
+                        Some((true, run)) if open => run.push(w),
+                        _ => segments.push((true, vec![w])),
+                    }
+                    open = true;
+                }
+            }
+        }
+        segments
+    }
+
+    /// A random order the runs allow.
+    fn random_order(&self, g: &mut Gen) -> Vec<usize> {
+        let mut order = Vec::new();
+        for (_, members) in self.segments() {
+            let mut left = members.clone();
+            while !left.is_empty() {
+                let free: Vec<usize> = (0..left.len())
+                    .filter(|&i| {
+                        self.kinds[left[i]] != Kind::Cross || left.iter().all(|&m| m >= left[i])
+                    })
+                    .collect();
+                let i = g.pick(&free);
+                order.push(left.remove(i));
+            }
+        }
+        order
+    }
+
+    /// Whether `order` is one the runs allow.
+    fn allows(&self, order: &[usize]) -> bool {
+        let mut at = 0;
+        for (_, members) in self.segments() {
+            let Some(part) = order.get(at..at + members.len()) else {
+                return false;
+            };
+            let mut sorted = part.to_vec();
+            sorted.sort_unstable();
+            if sorted != members {
+                return false;
+            }
+            for (i, &t) in part.iter().enumerate() {
+                if self.kinds[t] == Kind::Cross
+                    && members.iter().any(|&m| m < t && !part[..i].contains(&m))
+                {
+                    return false;
+                }
+            }
+            at += members.len();
+        }
+        at == order.len()
+    }
+
+    /// The groups a conjunct of the `ON` of source `on` (or of the `WHERE`) is inside.
+    fn inside(&self, on: Option<usize>) -> Vec<usize> {
+        let Some(w) = on else {
+            return Vec::new();
+        };
+        let mut inside: Vec<usize> = self.made_by[w].into_iter().collect();
+        for (v, kind) in self.kinds.iter().enumerate() {
+            if v > w && *kind == Kind::Right {
+                inside.push(self.made_by[v].expect("a RIGHT join makes a group"));
+            }
+        }
+        inside
+    }
+}
+
+/// Where the reference evaluates a conjunct.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    At(usize),
+    Before(usize),
+    After(usize),
+}
+
+/// The reference's run of a join in one order.
+struct Reference<'a> {
+    shape: &'a Shape,
+    tables: &'a [Vec<Vec<Value>>],
+    sources: &'a [usize],
+    order: Vec<usize>,
+    conjuncts: Vec<&'a E>,
+    /// For each position: its own conjuncts and its joining ones.
+    at: Vec<(Vec<usize>, Vec<usize>)>,
+    /// Each group's positions, and the conjuncts before it and after it.
+    span: Vec<(usize, usize)>,
+    before: Vec<Vec<usize>>,
+    after: Vec<Vec<usize>>,
+    held: Vec<Option<Vec<Vec<Value>>>>,
+    matched: Vec<bool>,
+    row: Vec<Value>,
+    out: Vec<Vec<Value>>,
+    stop: Option<usize>,
+}
+
+impl<'a> Reference<'a> {
+    fn new(
+        shape: &'a Shape,
+        tables: &'a [Vec<Vec<Value>>],
+        sources: &'a [usize],
+        conjuncts: Vec<(&'a E, Option<usize>)>,
+        order: Vec<usize>,
+    ) -> Self {
+        let n = order.len();
+        let mut position = vec![0; n];
+        for (p, &w) in order.iter().enumerate() {
+            position[w] = p;
+        }
+        let span: Vec<(usize, usize)> = (shape.groups.iter())
+            .map(|g| {
+                let ps: Vec<usize> = g.iter().map(|&m| position[m]).collect();
+                (*ps.iter().min().unwrap(), *ps.iter().max().unwrap())
+            })
+            .collect();
+        let mut at = vec![(Vec::new(), Vec::new()); n];
+        let mut before = vec![Vec::new(); shape.groups.len()];
+        let mut after = vec![Vec::new(); shape.groups.len()];
+        for (i, (x, on)) in conjuncts.iter().enumerate() {
+            let reads: Vec<usize> = {
+                let mut r: Vec<usize> = x.fields().iter().map(|p| p / WIDTH).collect();
+                r.sort_unstable();
+                r.dedup();
+                r
+            };
+            let inside = shape.inside(*on);
+            // The latest point among the tables read: a table's own place, or, for a
+            // table of groups the conjunct is not inside, the end of the largest.
+            let mut latest: Option<(usize, usize, Option<usize>)> = None;
+            for &r in &reads {
+                let outside: Option<usize> = (0..shape.groups.len())
+                    .filter(|g| shape.groups[*g].contains(&r) && !inside.contains(g))
+                    .max_by_key(|g| shape.groups[*g].len());
+                let point = match outside {
+                    Some(g) => (span[g].1, shape.groups[g].len(), Some(g)),
+                    None => (position[r], 0, None),
+                };
+                if latest.is_none_or(|l| (point.0, point.1) > (l.0, l.1)) {
+                    latest = Some(point);
+                }
+            }
+            let innermost = inside
+                .iter()
+                .copied()
+                .min_by_key(|g| shape.groups[*g].len());
+            let place = match (innermost, latest) {
+                (Some(g), None) => Place::Before(g),
+                (Some(g), Some(l)) if l.0 < span[g].0 => Place::Before(g),
+                (None, None) => Place::At(0),
+                (_, Some((_, _, Some(g)))) => Place::After(g),
+                (_, Some((p, _, None))) => Place::At(p),
+            };
+            match place {
+                Place::At(p) => {
+                    if reads.iter().all(|&r| r == order[p]) {
+                        at[p].0.push(i);
+                    } else {
+                        at[p].1.push(i);
+                    }
+                }
+                Place::Before(g) => before[g].push(i),
+                Place::After(g) => after[g].push(i),
+            }
+        }
+        Self {
+            shape,
+            tables,
+            sources,
+            order,
+            conjuncts: conjuncts.into_iter().map(|(x, _)| x).collect(),
+            at,
+            span,
+            before,
+            after,
+            held: vec![None; n],
+            matched: vec![false; shape.groups.len()],
+            row: vec![Value::Null; n * WIDTH],
+            out: Vec::new(),
+            stop: None,
+        }
+    }
+
+    /// Whether every conjunct of `list` is TRUE, as an `AND` of them evaluates.
+    fn all(&self, list: &[usize]) -> Result<bool, Failure> {
+        let mut unknown = false;
+        for &i in list {
+            match truth(&model::eval(self.conjuncts[i], &self.row)?) {
+                Some(false) => return Ok(false),
+                None => unknown = true,
+                Some(true) => {}
+            }
+        }
+        Ok(!unknown)
+    }
+
+    fn place(&mut self, p: usize, row: &[Value]) {
+        let start = self.order[p] * WIDTH;
+        self.row[start..start + WIDTH].clone_from_slice(row);
+    }
+
+    /// The groups whose last table is at `p`, the inner first.
+    fn ending(&self, p: usize) -> Vec<usize> {
+        let mut list: Vec<usize> = (0..self.span.len())
+            .filter(|&g| self.span[g].1 == p)
+            .collect();
+        list.sort_by_key(|&g| self.shape.groups[g].len());
+        list
+    }
+
+    fn starting(&self, p: usize) -> Option<usize> {
+        (0..self.span.len()).find(|&g| self.span[g].0 == p)
+    }
+
+    /// The loops from position `p`, an outer row in hand; whether the window is full.
+    fn enter(&mut self, p: usize) -> Result<bool, Failure> {
+        if let Some(g) = self.starting(p) {
+            self.matched[g] = false;
+            if !self.all(&self.before[g].clone())? {
+                return self.nulls(g);
+            }
+        }
+        let table = &self.tables[self.sources[self.order[p]]];
+        let (own, joining) = self.at[p].clone();
+        let rows: Vec<Vec<Value>> = if p == 0 {
+            table.clone()
+        } else {
+            if self.held[p].is_none() {
+                let mut held = Vec::new();
+                for row in table {
+                    self.place(p, row);
+                    if self.all(&own)? {
+                        held.push(row.clone());
+                    }
+                }
+                self.held[p] = Some(held);
+            }
+            self.held[p].clone().unwrap()
+        };
+        'rows: for row in rows {
+            self.place(p, &row);
+            let keep = if p == 0 {
+                self.all(&own)? && self.all(&joining)?
+            } else {
+                self.all(&joining)?
+            };
+            if !keep {
+                continue;
+            }
+            for g in self.ending(p) {
+                self.matched[g] = true;
+                if !self.all(&self.after[g].clone())? {
+                    continue 'rows;
+                }
+            }
+            if self.descend(p + 1)? {
+                return Ok(true);
+            }
+        }
+        if let Some(g) = self.starting(p)
+            && !self.matched[g]
+        {
+            return self.nulls(g);
+        }
+        Ok(false)
+    }
+
+    /// Group `g`'s NULLs, the conjuncts that wait for it and for the groups around it that
+    /// end where it does, then the loops after it.
+    fn nulls(&mut self, g: usize) -> Result<bool, Failure> {
+        let (first, last) = self.span[g];
+        for p in first..=last {
+            let start = self.order[p] * WIDTH;
+            for v in &mut self.row[start..start + WIDTH] {
+                *v = Value::Null;
+            }
+        }
+        let ending = self.ending(last);
+        let from = ending.iter().position(|&h| h == g).unwrap();
+        for &h in &ending[from..] {
+            if h != g {
+                self.matched[h] = true;
+            }
+            if !self.all(&self.after[h].clone())? {
+                return Ok(false);
+            }
+        }
+        self.descend(last + 1)
+    }
+
+    fn descend(&mut self, q: usize) -> Result<bool, Failure> {
+        if q == self.order.len() {
+            self.out.push(self.row.clone());
+            return Ok(self.stop.is_some_and(|s| self.out.len() >= s));
+        }
+        self.enter(q)
+    }
+}
+
+/// What the reference's loops give: the joined rows, and the loops' error if they fail
+/// after giving those.
+fn loops(
+    shape: &Shape,
+    tables: &[Vec<Vec<Value>>],
+    j: &Join,
+    order: &[usize],
+    stop: Option<usize>,
+) -> (Vec<Vec<Value>>, Option<Failure>) {
+    let sources: Vec<usize> = j.sources.iter().map(|s| s.table).collect();
+    let mut conjuncts: Vec<(&E, Option<usize>)> = Vec::new();
+    for (w, s) in j.sources.iter().enumerate() {
+        conjuncts.extend(s.on.iter().map(|x| (x, Some(w))));
+    }
+    conjuncts.extend(j.filter.iter().map(|x| (x, None)));
+    let mut reference = Reference::new(shape, tables, &sources, conjuncts, order.to_vec());
+    reference.stop = stop;
+    if stop == Some(0) {
+        return (Vec::new(), None);
+    }
+    let failed = reference.enter(0).err();
+    (reference.out, failed)
+}
+
+/// `FROM` folded from left to right, then the `WHERE`: the joined rows as a set.
+fn fold(shape: &Shape, tables: &[Vec<Vec<Value>>], j: &Join) -> Result<Vec<Vec<Value>>, Failure> {
+    let n = j.sources.len();
+    let all = |row: &[Value], list: &[E]| -> Result<bool, Failure> {
+        let mut unknown = false;
+        for x in list {
+            match truth(&model::eval(x, row)?) {
+                Some(false) => return Ok(false),
+                None => unknown = true,
+                Some(true) => {}
+            }
+        }
+        Ok(!unknown)
+    };
+    let with = |row: &[Value], k: usize, values: Option<&Vec<Value>>| {
+        let mut row = row.to_vec();
+        for c in 0..WIDTH {
+            row[k * WIDTH + c] = values.map_or(Value::Null, |v| v[c].clone());
+        }
+        row
+    };
+    let empty = vec![Value::Null; n * WIDTH];
+    let mut rows: Vec<Vec<Value>> = tables[j.sources[0].table]
+        .iter()
+        .map(|t| with(&empty, 0, Some(t)))
+        .collect();
+    for (w, source) in j.sources.iter().enumerate().skip(1) {
+        let table = &tables[source.table];
+        let mut next = Vec::new();
+        match shape.kinds[w] {
+            Kind::Right => {
+                for t in table {
+                    let mut matched = false;
+                    for r in &rows {
+                        let row = with(r, w, Some(t));
+                        if all(&row, &source.on)? {
+                            next.push(row);
+                            matched = true;
+                        }
+                    }
+                    if !matched {
+                        next.push(with(&empty, w, Some(t)));
+                    }
+                }
+            }
+            kind => {
+                for r in &rows {
+                    let mut matched = false;
+                    for t in table {
+                        let row = with(r, w, Some(t));
+                        if all(&row, &source.on)? {
+                            next.push(row);
+                            matched = true;
+                        }
+                    }
+                    if kind == Kind::Left && !matched {
+                        next.push(with(r, w, None));
+                    }
+                }
+            }
+        }
+        rows = next;
+    }
+    let mut kept = Vec::new();
+    for row in rows {
+        if all(&row, &j.filter)? {
+            kept.push(row);
+        }
+    }
+    Ok(kept)
+}
+
+/// The rows of a run, or its evaluation error; any other error fails the test.
+fn result(run: Result<sql::ResultSet, Error>, text: &str) -> model::Rows {
+    match run {
+        Ok(result) => Ok(result.rows().to_vec()),
+        Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// The one-table query over `rows`, the joined rows, whose text is `text` with the table
+/// `name`: a table of the joined row's columns, made, read and dropped.
+fn over_rows(
+    tx: &mut Tx<Sim>,
+    n: usize,
+    rows: &[Vec<Value>],
+    name: &str,
+    text: &str,
+) -> model::Rows {
+    let columns: Vec<Column> = (0..n)
+        .flat_map(|k| {
+            COLUMNS.iter().map(move |(c, ty, collation)| {
+                let column = Column::new(format!("s{k}_{c}"), *ty);
+                match collation {
+                    Some(collation) => column.collate(*collation),
+                    None => column,
+                }
+            })
+        })
+        .collect();
+    let table = tx
+        .create_table(&TableDef {
+            name,
+            columns: &columns,
+            indexes: &[] as &[Index],
+        })
+        .unwrap();
+    for row in rows {
+        tx.insert(&table, row).unwrap();
+    }
+    let got = result(
+        sql::execute(tx, &sql::prepare(text).unwrap(), &Params::new()),
+        text,
+    );
+    tx.drop_table(name).unwrap();
+    got
+}
+
+/// The order of the loops of a join's plan, its sources' places in the order written.
+fn loop_order(plan: &sql::Plan) -> Vec<usize> {
+    match &plan.0 {
+        Node::Join { steps, .. } => steps.iter().map(|s| s.start / WIDTH).collect(),
+        other => panic!("not a join: {other:?}"),
+    }
+}
+
+/// Whether a statement of this tail gives rows that do not rest on their order (section
+/// 17, check 3): no window; and of the groupings, those that show only keys, `count`, an
+/// INTEGER `sum`, `min` and `max`, none of the `nocase` column `n`, whose spelling a group
+/// shows from its first row, or under which two rows tie.
+fn order_free(tail: &Tail) -> bool {
+    let nocase = |x: &E| x.field_column() == Some(4);
+    match tail {
+        Tail::None | Tail::Order(_, None) => true,
+        Tail::Grouped {
+            keys,
+            aggs,
+            window: None,
+            ..
+        } => {
+            keys.iter().all(|k| !nocase(k))
+                && aggs.iter().all(|a| match (a.f, &a.arg) {
+                    ("count", _) => true,
+                    ("sum", Some(x)) => x.field_column() == Some(1),
+                    ("min" | "max", Some(x)) => !nocase(x),
+                    _ => false,
+                })
+        }
+        _ => false,
+    }
+}
+
+/// `rows` sorted, for a comparison of sets.
+fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
+    rows.sort_by_key(|r| format!("{r:?}"));
+    rows
+}
+
+/// What the checks saw.
+#[derive(Debug, Default)]
+struct Seen {
+    kinds: BTreeMap<String, usize>,
+    ran: usize,
+    rows: usize,
+    failed: usize,
+    lookups: usize,
+    fills: usize,
+    other_reads: usize,
+    chosen_against_written: usize,
+    /// Of those, the statements whose order chosen was not the order written.
+    chosen_differed: usize,
+    folded: usize,
+    folded_grouped: usize,
+    grouped: usize,
+    tails: usize,
+}
+
+/// The reads of check 2: lookups and the reads chosen, at three factors and three
+/// budgets.
+const READS: [Reads; 2] = [Reads::Lookups, Reads::Chosen];
+const FACTORS: [u64; 3] = [0, WALK_FACTOR, u64::MAX];
+const BUDGETS: [u64; 3] = [0, 300, HOLD_BYTES];
+
+fn tables_of(tx: &mut Tx<Sim>, rng: &mut Rng) -> Vec<Vec<Vec<Value>>> {
+    let columns: Vec<Column> = COLUMNS
+        .iter()
+        .map(|(name, ty, collation)| match collation {
+            Some(c) => Column::new(*name, *ty).collate(*c),
+            None => Column::new(*name, *ty),
+        })
+        .collect();
+    let mut all = Vec::new();
+    for (i, name) in TABLES.iter().enumerate() {
+        // `oracle`'s indexes, their names made the table's: an index's name is the
+        // database's.
+        let ix: Vec<Index> = if i < 3 {
+            (indexes().iter())
+                .map(|ix| {
+                    let columns: Vec<&str> = ix.columns().iter().map(String::as_str).collect();
+                    let made = Index::new(format!("{name}_{}", ix.name()), &columns);
+                    if ix.is_unique() { made.unique() } else { made }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let table: Table = tx
+            .create_table(&TableDef {
+                name,
+                columns: &columns,
+                indexes: &ix,
+            })
+            .unwrap();
+        let rows = model::rows(rng, ROWS);
+        for row in &rows {
+            tx.insert(&table, row).unwrap();
+        }
+        all.push(rows);
+    }
+    all
+}
+
+#[test]
+fn a_join_gives_what_its_reference_gives() {
+    let (_c, _magoi, db) = setup_tables("sql_join_oracle");
+    let mut rng = Rng::new(707);
+    let mut tx = db.begin().unwrap();
+    let tables = tables_of(&mut tx, &mut rng);
+    let mut seen = Seen::default();
+    for round in 0..500 {
+        let mut g = Gen { rng: &mut rng };
+        let mut j = random_join(&mut g);
+        let n = j.sources.len();
+        let kinds: Vec<Kind> = j.sources.iter().map(|s| s.kind).collect();
+        for kind in &kinds[1..] {
+            *seen.kinds.entry(format!("{kind:?}")).or_default() += 1;
+        }
+        let shape = Shape::of(&kinds);
+        // The join's text, and the one-table query's over the joined rows, its spans the
+        // join's: the same select list and tail, `FROM` padded to the same length.
+        let mut text = String::new();
+        write_pre(&mut j, &mut text);
+        let pre = text.len();
+        write_from(&mut j, &mut text);
+        let from_len = text.len() - pre;
+        write_post(&mut j, &mut text);
+        let name = format!("jr{round}");
+        let mut flat = Join {
+            sources: Vec::new(),
+            filter: Vec::new(),
+            items: j.items.clone(),
+            tail: match &j.tail {
+                Tail::None => Tail::None,
+                Tail::Limit(o, c) => Tail::Limit(*o, *c),
+                Tail::Order(keys, w) => Tail::Order(keys.clone(), *w),
+                Tail::Grouped {
+                    keys,
+                    aggs,
+                    having,
+                    order,
+                    window,
+                } => Tail::Grouped {
+                    keys: keys.clone(),
+                    aggs: aggs
+                        .iter()
+                        .map(|a| Agg {
+                            f: a.f,
+                            arg: a.arg.clone(),
+                        })
+                        .collect(),
+                    having: *having,
+                    order: order.clone(),
+                    window: *window,
+                },
+                Tail::Distinct { order, window } => Tail::Distinct {
+                    order: order.clone(),
+                    window: *window,
+                },
+            },
+        };
+        let rename = |x: &mut E| x.rename(&|t| t.replacen('.', "_", 1));
+        flat.items.iter_mut().for_each(rename);
+        match &mut flat.tail {
+            Tail::Order(keys, _) => keys.iter_mut().for_each(|(k, _)| rename(k)),
+            Tail::Grouped { keys, aggs, .. } => {
+                keys.iter_mut().for_each(rename);
+                aggs.iter_mut()
+                    .filter_map(|a| a.arg.as_mut())
+                    .for_each(rename);
+            }
+            _ => {}
+        }
+        let mut flat_text = String::new();
+        write_pre(&mut flat, &mut flat_text);
+        let from = format!(" FROM {name}");
+        flat_text.push_str(&format!("{from:<from_len$}"));
+        write_post(&mut flat, &mut flat_text);
+        // Check 1: a random order, every table held, against its reference.
+        let order = shape.random_order(&mut g);
+        // `LIMIT 0` reads nothing; a `LIMIT` alone stops the loops once it is full.
+        let stop = match &j.tail {
+            Tail::Limit(_, 0)
+            | Tail::Order(_, Some((_, 0)))
+            | Tail::Grouped {
+                window: Some((_, 0)),
+                ..
+            }
+            | Tail::Distinct {
+                window: Some((_, 0)),
+                ..
+            } => Some(0),
+            Tail::Limit(offset, count) => Some((offset + count) as usize),
+            _ => None,
+        };
+        let (rows, failed) = loops(&shape, &tables, &j, &order, stop);
+        let want_rows = over_rows(&mut tx, n, &rows, &name, &flat_text);
+        let held = Choices {
+            order: LoopOrder::Given(order.clone()),
+            reads: Reads::Held,
+            lengths: None,
+        };
+        let prepared = sql::prepare(&text).unwrap();
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &held).unwrap();
+        if let Node::Join { fills, .. } = &plan.0 {
+            seen.fills += usize::from(!fills.is_empty());
+        }
+        let got = result(exec::run_held(&mut tx, plan, 0, u64::MAX), &text);
+        match (&failed, &j.tail) {
+            (None, _) => assert_eq!(got, want_rows, "{text}\n{order:?}"),
+            (Some(f), Tail::None) => {
+                let want = match want_rows {
+                    Err(output) => output,
+                    Ok(_) => *f,
+                };
+                assert_eq!(got, Err(want), "{text}\n{order:?}");
+            }
+            (Some(f), Tail::Limit(..)) => assert_eq!(got, Err(*f), "{text}\n{order:?}"),
+            (Some(f), _) => {
+                let mut could: Vec<Failure> = vec![*f];
+                for x in tail_expressions(&j) {
+                    for row in &rows {
+                        if let Err(failure) = model::eval(x, row) {
+                            could.push(failure);
+                        }
+                    }
+                }
+                match &got {
+                    Err(e) => assert!(
+                        could.contains(e),
+                        "{text}\n{order:?}: {e:?} not in {could:?}"
+                    ),
+                    Ok(_) => panic!("{text}\n{order:?}: rows where the loops fail with {f:?}"),
+                }
+            }
+        }
+        match &j.tail {
+            Tail::None => {}
+            Tail::Grouped { .. } | Tail::Distinct { .. } => seen.grouped += 1,
+            _ => seen.tails += 1,
+        }
+        match &got {
+            Ok(r) => {
+                seen.ran += 1;
+                seen.rows += r.len();
+            }
+            Err(_) => seen.failed += 1,
+        }
+        // Check 2: the same order, other reads, against check 1 wherever it runs.
+        if got.is_ok() {
+            for reads in READS {
+                let choices = Choices {
+                    order: LoopOrder::Given(order.clone()),
+                    reads,
+                    lengths: None,
+                };
+                let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                if let Node::Join { steps, .. } = &plan.0
+                    && steps
+                        .iter()
+                        .any(|s| matches!(s.read, Reading::Lookup { .. }))
+                {
+                    seen.lookups += 1;
+                }
+                for factor in FACTORS {
+                    for budget in BUDGETS {
+                        let plan = sql::Plan(plan.0.clone());
+                        let other = result(exec::run_held(&mut tx, plan, factor, budget), &text);
+                        assert_eq!(other, got, "{text}\n{order:?} {reads:?} {factor} {budget}");
+                        seen.other_reads += 1;
+                    }
+                }
+            }
+        }
+        // Check 3: the order chosen, under random lengths so that it often differs from
+        // the order written, against the order written, both held, wherever both run, for
+        // a statement whose rows do not rest on their order.
+        if order_free(&j.tail) {
+            let lengths: Vec<u64> = (0..n)
+                .map(|_| g.pick(&[1, 3, 30, 1_000, 100_000, 10_000_000]))
+                .collect();
+            let run = |tx: &mut Tx<Sim>, order: LoopOrder, lengths: Option<Vec<u64>>| {
+                let choices = Choices {
+                    order,
+                    reads: Reads::Held,
+                    lengths,
+                };
+                let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices).unwrap();
+                let order = loop_order(&plan);
+                let got = result(exec::run_held(tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
+                (order, got)
+            };
+            let (chosen_order, chosen) = run(&mut tx, LoopOrder::Chosen, Some(lengths));
+            let (written_order, written) = run(&mut tx, LoopOrder::Written, None);
+            if let (Ok(a), Ok(b)) = (&chosen, &written) {
+                assert_eq!(
+                    sorted(a.clone()),
+                    sorted(b.clone()),
+                    "{text}: {chosen_order:?}"
+                );
+                seen.chosen_against_written += 1;
+                if chosen_order != written_order {
+                    seen.chosen_differed += 1;
+                }
+            }
+            // The fold, where nothing fails: for a grouping, the one-table query over the
+            // folded rows.
+            if let (Ok(folded), Ok(b)) = (fold(&shape, &tables, &j), &written) {
+                let made: Result<Vec<Vec<Value>>, Failure> = match &j.tail {
+                    Tail::Grouped { .. } => over_rows(&mut tx, n, &folded, &name, &flat_text),
+                    _ => folded
+                        .iter()
+                        .map(|row| j.items.iter().map(|x| model::eval(x, row)).collect())
+                        .collect(),
+                };
+                if let Ok(made) = made {
+                    assert_eq!(sorted(made), sorted(b.clone()), "{text}: the fold");
+                    seen.folded += 1;
+                    if matches!(j.tail, Tail::Grouped { .. }) {
+                        seen.folded_grouped += 1;
+                    }
+                }
+            }
+        }
+        // Check 4: every order chosen, under random lengths, is one the runs allow.
+        let lengths: Vec<u64> = (0..n)
+            .map(|_| g.pick(&[0, 1, 10, 1_000, 100_000]))
+            .collect();
+        let choices = Choices {
+            order: LoopOrder::Chosen,
+            reads: Reads::Chosen,
+            lengths: Some(lengths),
+        };
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+        let chosen = loop_order(&plan);
+        assert!(shape.allows(&chosen), "{text}: {chosen:?}");
+    }
+    eprintln!("join_oracle: {seen:?}");
+    assert!(
+        seen.kinds.len() == 5 && seen.kinds.values().all(|&k| k > 50),
+        "{seen:?}"
+    );
+    assert!(
+        seen.ran > 250 && seen.rows > 1_000 && seen.failed > 20,
+        "{seen:?}"
+    );
+    assert!(seen.lookups > 100 && seen.fills > 100, "{seen:?}");
+    assert!(
+        seen.chosen_against_written > 100 && seen.folded > 100,
+        "{seen:?}"
+    );
+    assert!(
+        seen.chosen_differed > 40 && seen.folded_grouped > 20,
+        "{seen:?}"
+    );
+    assert!(seen.grouped > 50 && seen.tails > 50, "{seen:?}");
+}

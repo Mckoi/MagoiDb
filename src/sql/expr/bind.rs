@@ -282,15 +282,32 @@ pub(in crate::sql) enum Part {
     /// A `HAVING` or a sort key: an aggregate, in an aggregate query, and an alias after
     /// a column.
     Having,
+    /// A join's `ON` (`docs/sql-joins-plan.md`, section 5): neither, as a `WHERE`, and
+    /// only the sources [`Binder::see`] lets it see.
+    On,
 }
 
-/// What expressions are bound against: the source's columns, the name its table goes
-/// by, the collations of the handle, and the values of the parameters; for a query, its
-/// aliased items; for an aggregate query, the aggregates bound so far.
+/// A source of a query as names find it: the name it goes by (its alias, or else its
+/// stored name), where its columns start among the columns bound against, and how many
+/// it has.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::sql) struct Scope<'a> {
+    pub(in crate::sql) goes_by: &'a str,
+    pub(in crate::sql) start: usize,
+    pub(in crate::sql) len: usize,
+}
+
+/// What expressions are bound against: the sources' columns side by side in the order
+/// written, the name each source goes by, the collations of the handle, and the values
+/// of the parameters; for a query, its aliased items; for an aggregate query, the
+/// aggregates bound so far.
 pub(in crate::sql) struct Binder<'a> {
     collations: &'a Collations,
     columns: &'a [Column],
-    goes_by: &'a str,
+    /// The sources, in the order written: one for a query on one table.
+    sources: Vec<Scope<'a>>,
+    /// How many of them, from the first, the part bound now sees: all but in an `ON`.
+    seen: usize,
     params: &'a Params,
     uses: &'a mut Uses,
     /// The aggregates, in the order bound; `None` for a query that groups nothing.
@@ -306,6 +323,7 @@ pub(in crate::sql) struct Binder<'a> {
 }
 
 impl<'a> Binder<'a> {
+    /// A binder for one source, whose `columns` go by the name `goes_by`.
     pub(in crate::sql) fn new(
         collations: &'a Collations,
         columns: &'a [Column],
@@ -313,10 +331,30 @@ impl<'a> Binder<'a> {
         params: &'a Params,
         uses: &'a mut Uses,
     ) -> Self {
+        let scope = Scope {
+            goes_by,
+            start: 0,
+            len: columns.len(),
+        };
+        Self::joined(collations, columns, vec![scope], params, uses)
+    }
+
+    /// A binder for several sources (`docs/sql-joins-plan.md`, section 4): `columns`,
+    /// theirs side by side in the order written, and each source's scope in it. Every
+    /// part sees every source until [`Self::see`] says otherwise.
+    pub(in crate::sql) fn joined(
+        collations: &'a Collations,
+        columns: &'a [Column],
+        sources: Vec<Scope<'a>>,
+        params: &'a Params,
+        uses: &'a mut Uses,
+    ) -> Self {
+        let seen = sources.len();
         Self {
             collations,
             columns,
-            goes_by,
+            sources,
+            seen,
             params,
             uses,
             aggregates: None,
@@ -327,11 +365,26 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// The binder for what names no column, a `LIMIT` and its `OFFSET`: the same name
+    /// Lets the part bound next see the first `n` sources written: an `ON` sees those
+    /// written before its table, and its table.
+    pub(in crate::sql) fn see(&mut self, n: usize) {
+        self.seen = n.min(self.sources.len());
+    }
+
+    /// The binder for what names no column, a `LIMIT` and its `OFFSET`: the same names
     /// to go by, collations and parameters, and no columns, aggregate or alias.
     pub(in crate::sql) fn without_columns(self) -> Self {
+        let sources = (self.sources.iter())
+            .map(|s| Scope {
+                start: 0,
+                len: 0,
+                ..*s
+            })
+            .collect();
         Self {
             columns: &[],
+            sources,
+            seen: self.sources.len(),
             aggregates: None,
             aliases: Vec::new(),
             may_aggregate: false,
@@ -351,7 +404,7 @@ impl<'a> Binder<'a> {
         let grouping = self.aggregates.is_some();
         (self.may_aggregate, self.may_alias) = match part {
             Part::Item => (grouping, false),
-            Part::Where => (false, false),
+            Part::Where | Part::On => (false, false),
             Part::Key => (false, true),
             Part::Having => (grouping, true),
         };
@@ -434,10 +487,7 @@ impl<'a> Binder<'a> {
         let ExprKind::Column { table, name } = &expr.kind else {
             unreachable!("column() is given a column");
         };
-        if let Some(table) = table {
-            names::qualifier(table, self.goes_by)?;
-        }
-        let i = match names::column(self.columns, name) {
+        let i = match self.position(table.as_ref(), name) {
             Ok(i) => i,
             Err(err) => {
                 let no_column = matches!(
@@ -460,6 +510,28 @@ impl<'a> Binder<'a> {
             typed.collation = Some(Box::new(Origin::Column(collation.to_string())));
         }
         Ok(typed)
+    }
+
+    /// The position among the columns of the column `table.name` or a bare `name` names
+    /// (`docs/sql-joins-plan.md`, section 4), among the sources the part sees: a
+    /// qualifier finds its source by the names they go by ([`NameError::NoTable`]), and
+    /// the name a column of it; a bare name finds a column among all of theirs. Apart
+    /// from [`Self::column`], and not inlined, so that its frame stays as it was.
+    #[inline(never)]
+    fn position(&self, table: Option<&Ident>, name: &Ident) -> Result<usize, Error> {
+        let seen = &self.sources[..self.seen];
+        match table {
+            Some(table) => {
+                let s = names::qualifier(table, seen.iter().map(|s| s.goes_by))?;
+                let scope = seen[s];
+                let columns = &self.columns[scope.start..scope.start + scope.len];
+                Ok(scope.start + names::column(columns, name)?)
+            }
+            None => {
+                let end = seen.last().map_or(0, |s| s.start + s.len);
+                names::column_among(&self.columns[..end], name)
+            }
+        }
     }
 
     /// A bare name that is no column, as a select item's alias: the item's bound value

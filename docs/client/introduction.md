@@ -383,16 +383,19 @@ on handle calls in a function that returns `Error`.
 
 A `tables` partition takes SQL too, on a `tables::Tx` the caller begins and commits
 ([`sql.md`](sql.md)): `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`;
-`SELECT [DISTINCT] <items> FROM <table> [WHERE <expression>] [GROUP BY <keys>] [HAVING
-<expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]` on one table of the
-partition or one system table, which reads the schema as rows; and `INSERT`, `UPDATE` and `DELETE` on one table of the partition, an
+`SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>] [GROUP BY <keys>]
+[HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]` on tables of
+the partition and system tables, which read the schema as rows, joined by a comma,
+`CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`, the order of the tables the
+planner's, by an estimate from their lengths; and `INSERT`, `UPDATE` and `DELETE` on one table of the partition, an
 `UPDATE` and a `DELETE` with the same `ORDER BY` and `LIMIT`, each gathering what it
 writes and then writing it with one batch call on `tables`, checked whole before its
 first edit. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column
 with a constant, or matches it with a `LIKE` pattern that starts with literal text,
 reads through one index, picked by a rule from the schema, and one with a `LIMIT` whose
 `ORDER BY` an index holds can read in its order and stop; any other reads its whole
-table. Expressions are typed strictly when the plan is made, NULL is three-valued, a
+table. A join's later table is looked up through an index on the joined column for each
+row before it, or held in memory and tried row by row. Expressions are typed strictly when the plan is made, NULL is three-valued, a
 comparison is the order an index of `tables` keeps, and seventeen scalar functions,
 `LIKE` and five aggregates run. Every other statement is refused.
 
@@ -524,11 +527,12 @@ Do not look for these, and do not write code that assumes them:
   ([`transactions.md`](transactions.md), section 7).
 - Conflicts on records a transaction only read. A name relied on with `open` is the one
   read that is checked. In a `tables` partition no read is checked.
-- A query language for rows beyond one table. `tables` gives tables, rows and
-  indexes, and calls on them, and `db::sql` runs its schema statements, queries and
-  writes on one table with a `WHERE`, an `ORDER BY` and a `LIMIT`, and queries with
-  aggregates, `GROUP BY`, `HAVING` and `DISTINCT`, read through one index or whole
-  ([`sql.md`](sql.md)), but there is no join ([`tables.md`](tables.md), section 10).
+- A query language beyond what `db::sql` runs. `tables` gives tables, rows and
+  indexes, and calls on them, and `db::sql` runs its schema statements, writes on one
+  table, and queries with a `WHERE`, joins (no `FULL JOIN`), aggregates, `GROUP BY`,
+  `HAVING`, `DISTINCT`, an `ORDER BY` and a `LIMIT` ([`sql.md`](sql.md)); there are no
+  subqueries, `UNION` or views, and no statistics for its planner
+  ([`tables.md`](tables.md), section 10).
 - Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their
   blocks behind.

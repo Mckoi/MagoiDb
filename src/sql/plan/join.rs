@@ -1,0 +1,576 @@
+//! Planning a join (`docs/sql-joins-plan.md`): a query whose `FROM` has several sources.
+//!
+//! - **The sources** are `FROM` read as a flat list, each joined to everything written
+//!   before it (section 3), and **the joined row** is their columns side by side in the
+//!   order written, whatever the order of the loops: a column of it is a
+//!   `Bound::Column` as a column of one table is, so the evaluator does not change.
+//! - **Names** (section 4) are found among the sources by the binder: a qualifier among
+//!   the names they go by, a bare name among all their columns. An `ON` sees the sources
+//!   written before its table, and its table.
+//! - **The loops** (section 6): `FROM` is cut at each outer join into runs of
+//!   inner-joined tables, which the planner orders ([`choose`](super::choose)); no table
+//!   crosses an outer join, and a `CROSS JOIN`'s table stays after those written before
+//!   it. A `LEFT` join's table goes after everything before it, and is its group; a
+//!   `RIGHT` join's goes before everything before it, which is its group (section 11).
+//! - **A conjunct's place** (section 5): each conjunct of an `ON` and of the `WHERE` is
+//!   evaluated as soon as the tables it reads have their rows as it must see them: at a
+//!   table, before a group (for an outer row, the conjuncts inside it that read none of
+//!   its tables), or once a group is finished (a conjunct that reads a table of a group
+//!   it is not inside waits for it, and sees its rows or its NULLs).
+//! - **The reads** (sections 7 to 9): the first table of the loops is read as a
+//!   one-table query's; each later one is held, or looked up through an index whose
+//!   ranges are made from each outer row. Every index read is `Ids::Sorted`, so that for
+//!   one order of the loops every read gives the same rows in the same order.
+//! - **The tail** (section 13): the items, the sort keys, the grouping and `DISTINCT`
+//!   are bound against the joined row as for one table; no index is read for an order.
+
+use sqlparse::Span;
+use sqlparse::ast::{Expr, LogicalOp, Query};
+
+use super::choose::{self, Problem};
+use super::group;
+use super::index;
+use super::query::{Made, Star, items, selection_of};
+use super::{Access, Choices, Fill, LoopOrder, Node, Reading, Reads, Source, Step, order};
+use crate::magoi::Connector;
+use crate::model::tables::{Column, Tx, Type};
+use crate::sql::expr::Bound;
+use crate::sql::expr::bind::{Binder, Part, Scope};
+use crate::sql::params::Uses;
+use crate::sql::{Error, Params};
+
+/// How a source of `FROM` is joined to everything written before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum Joined {
+    /// The first source: nothing is before it.
+    First,
+    /// `, t`: with no condition.
+    Comma,
+    /// `CROSS JOIN t`: with no condition, and read after everything written before it.
+    Cross,
+    /// `[INNER] JOIN t ON e`.
+    Inner,
+    /// `LEFT [OUTER] JOIN t ON e`: its table a group, filled with NULLs.
+    Left,
+    /// `RIGHT [OUTER] JOIN t ON e`: everything written before it a group.
+    Right,
+}
+
+/// A source of `FROM`, as written: its table, the name it goes by, the span of its
+/// table's name and of the name it goes by, how it is joined, and its `ON`.
+pub(super) struct Written<'q> {
+    pub(super) source: Source,
+    pub(super) goes_by: String,
+    pub(super) name: Span,
+    pub(super) at: Span,
+    pub(super) joined: Joined,
+    pub(super) on: Option<&'q Expr>,
+}
+
+/// A part of the loops fixed by the order written (section 6): a run, whose tables the
+/// planner orders, or an outer join's table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::sql) enum Segment {
+    /// The sources' places in the order written, in that order.
+    Run(Vec<usize>),
+    Outer(usize),
+}
+
+/// A group (section 11): the places of the sources an outer join fills with NULLs, and
+/// the place of the join's table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::sql) struct Group {
+    pub(in crate::sql) members: Vec<usize>,
+    pub(in crate::sql) by: usize,
+}
+
+/// The loops' structure, as the order written fixes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::sql) struct Layout {
+    /// In the order of the loops, the outermost first.
+    pub(in crate::sql) segments: Vec<Segment>,
+    /// In the order their joins are written.
+    pub(in crate::sql) groups: Vec<Group>,
+    /// How each source is joined, in the order written.
+    pub(in crate::sql) joined: Vec<Joined>,
+}
+
+impl Layout {
+    /// The layout of sources joined as `joined` says, in the order written: section 6's
+    /// table, a thing written at a time.
+    pub(in crate::sql) fn of(joined: &[Joined]) -> Layout {
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut groups = Vec::new();
+        // Whether the last segment is a run an inner join may add to.
+        let mut open = false;
+        for (w, &j) in joined.iter().enumerate() {
+            match j {
+                Joined::First | Joined::Comma | Joined::Cross | Joined::Inner => {
+                    match segments.last_mut() {
+                        Some(Segment::Run(run)) if open => run.push(w),
+                        _ => segments.push(Segment::Run(vec![w])),
+                    }
+                    open = true;
+                }
+                Joined::Left => {
+                    segments.push(Segment::Outer(w));
+                    groups.push(Group {
+                        members: vec![w],
+                        by: w,
+                    });
+                    open = false;
+                }
+                Joined::Right => {
+                    segments.insert(0, Segment::Outer(w));
+                    groups.push(Group {
+                        members: (0..w).collect(),
+                        by: w,
+                    });
+                    open = false;
+                }
+            }
+        }
+        Layout {
+            segments,
+            groups,
+            joined: joined.to_vec(),
+        }
+    }
+
+    /// The groups a conjunct is inside (section 5): one of the `ON` of the source at
+    /// `on`, or of the `WHERE` for `None`. A `LEFT` or a `RIGHT` join's `ON` is inside its
+    /// join's group; any `ON` is inside the group of every `RIGHT` join written after it.
+    pub(in crate::sql) fn inside(&self, on: Option<usize>) -> Vec<usize> {
+        let Some(w) = on else {
+            return Vec::new();
+        };
+        (self.groups.iter().enumerate())
+            .filter(|(_, g)| {
+                (g.by == w && matches!(self.joined[w], Joined::Left | Joined::Right))
+                    || (g.by > w && self.joined[g.by] == Joined::Right)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The order of the loops with each run's tables in the order written.
+    pub(in crate::sql) fn written(&self) -> Vec<usize> {
+        let mut order = Vec::new();
+        for segment in &self.segments {
+            match segment {
+                Segment::Run(run) => order.extend(run),
+                Segment::Outer(t) => order.push(*t),
+            }
+        }
+        order
+    }
+
+    /// Whether `order`, sources' places in the order of the loops, is one the layout
+    /// allows: each segment's tables in its place, a run's in any order but that a
+    /// `CROSS JOIN`'s table comes after every table of its run written before it.
+    pub(in crate::sql) fn allows(&self, order: &[usize]) -> bool {
+        let mut at = 0;
+        for segment in &self.segments {
+            let members = match segment {
+                Segment::Run(run) => run.as_slice(),
+                Segment::Outer(t) => std::slice::from_ref(t),
+            };
+            let Some(part) = order.get(at..at + members.len()) else {
+                return false;
+            };
+            let mut sorted = part.to_vec();
+            sorted.sort_unstable();
+            if sorted != members {
+                return false;
+            }
+            for (k, &t) in part.iter().enumerate() {
+                if self.joined[t] == Joined::Cross
+                    && members.iter().any(|&m| m < t && !part[..k].contains(&m))
+                {
+                    return false;
+                }
+            }
+            at += members.len();
+        }
+        at == order.len()
+    }
+}
+
+/// A conjunct of an `ON` or of the `WHERE`, bound: the place of the source whose `ON`
+/// it is (`None` for the `WHERE`'s), and the places of the sources it reads.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Conjunct {
+    pub(in crate::sql) bound: Bound,
+    pub(in crate::sql) on: Option<usize>,
+    pub(in crate::sql) reads: Vec<usize>,
+}
+
+/// Where in the loops a conjunct is evaluated (section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum Place {
+    /// At the source at this position of the loops, for each of its rows tried.
+    At(usize),
+    /// For each outer row that reaches this group, before its first table is tried.
+    Before(usize),
+    /// On the joined row once this group is finished, its rows or its NULLs in place.
+    Waits(usize),
+}
+
+/// Each conjunct's place in the loops of `order`, sources' places in the order of the
+/// loops (section 5): the first place where every table it reads has its row as the
+/// conjunct must see it.
+pub(in crate::sql) fn places(
+    layout: &Layout,
+    order: &[usize],
+    conjuncts: &[Conjunct],
+) -> Vec<Place> {
+    let mut position = vec![0; order.len()];
+    for (p, &w) in order.iter().enumerate() {
+        position[w] = p;
+    }
+    let spans: Vec<(usize, usize)> = (layout.groups.iter())
+        .map(|g| {
+            let at = g.members.iter().map(|&m| position[m]);
+            (at.clone().min().unwrap_or(0), at.max().unwrap_or(0))
+        })
+        .collect();
+    // Among groups that end at one position, the inner first: the fewer members.
+    let rank = |g: usize| {
+        1 + (0..layout.groups.len())
+            .filter(|&o| {
+                spans[o].1 == spans[g].1
+                    && layout.groups[o].members.len() < layout.groups[g].members.len()
+            })
+            .count()
+    };
+    conjuncts
+        .iter()
+        .map(|c| {
+            let inside = layout.inside(c.on);
+            // The latest place among the tables it reads: (position, 0) at a table's
+            // own place, (position, rank) once a group ending there is finished.
+            let mut latest: Option<(usize, usize, Option<usize>)> = None;
+            for &r in &c.reads {
+                let waits = (0..layout.groups.len())
+                    .filter(|g| !inside.contains(g) && layout.groups[*g].members.contains(&r))
+                    .map(|g| (spans[g].1, rank(g), Some(g)))
+                    .max();
+                let place = waits.unwrap_or((position[r], 0, None));
+                if latest.is_none_or(|l| (place.0, place.1) > (l.0, l.1)) {
+                    latest = Some(place);
+                }
+            }
+            let innermost =
+                (inside.iter().copied()).min_by_key(|&g| layout.groups[g].members.len());
+            if let Some(g) = innermost
+                && latest.is_none_or(|l| l.0 < spans[g].0)
+            {
+                return Place::Before(g);
+            }
+            match latest {
+                None => Place::At(0),
+                Some((_, _, Some(g))) => Place::Waits(g),
+                Some((p, _, None)) => Place::At(p),
+            }
+        })
+        .collect()
+}
+
+/// `conjuncts` joined by `AND`, in the order given: `None` for none.
+pub(in crate::sql) fn and(mut conjuncts: Vec<Bound>) -> Option<Bound> {
+    match conjuncts.len() {
+        0 => None,
+        1 => conjuncts.pop(),
+        _ => Some(Bound::Logical {
+            op: LogicalOp::And,
+            operands: conjuncts,
+        }),
+    }
+}
+
+/// Plans `query`, which [`check`](super::query::check) has let through and found
+/// `grouped` or not, on the sources `written`, two or more: the items, each `ON`, the
+/// `WHERE` and the tail bound against the joined row, then the loops. Gives the node and
+/// each result column's span, as `query::checked_with_spans`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn planned<C: Connector>(
+    tx: &Tx<C>,
+    text: &str,
+    query: &Query,
+    grouped: bool,
+    written: Vec<Written<'_>>,
+    params: &Params,
+    uses: &mut Uses,
+    choices: &Choices,
+) -> Result<(Node, Vec<Option<Span>>), Error> {
+    let select = &query.select;
+    let collations = tx.db().collations();
+    let mut columns: Vec<Column> = Vec::new();
+    let mut starts = Vec::with_capacity(written.len());
+    for w in &written {
+        starts.push(columns.len());
+        columns.extend(w.source.columns());
+    }
+    let len = |i: usize| starts.get(i + 1).copied().unwrap_or(columns.len()) - starts[i];
+    let scopes: Vec<Scope<'_>> = (written.iter().enumerate())
+        .map(|(i, w)| Scope {
+            goes_by: &w.goes_by,
+            start: starts[i],
+            len: len(i),
+        })
+        .collect();
+    let stars: Vec<Star<'_>> = (written.iter().enumerate())
+        .map(|(i, w)| Star {
+            goes_by: &w.goes_by,
+            start: starts[i],
+            len: len(i),
+            span: w.name,
+        })
+        .collect();
+    let mut binder = Binder::joined(collations, &columns, scopes, params, uses);
+    if grouped {
+        binder.grouping();
+    }
+    let mut made = Made::new(query);
+    binder.part(Part::Item);
+    for item in &select.projection {
+        items(
+            &mut binder,
+            collations,
+            text,
+            &columns,
+            &stars,
+            item,
+            &mut made,
+        )?;
+    }
+    // Each `ON`, from left to right, seeing the sources up to its own.
+    binder.part(Part::On);
+    let mut ons: Vec<Option<Bound>> = vec![None; written.len()];
+    for (w, source) in written.iter().enumerate() {
+        let Some(on) = source.on else {
+            continue;
+        };
+        binder.see(w + 1);
+        let typed = binder.bind(on).map_err(|e| *e)?;
+        if !matches!(typed.ty, None | Some(Type::Boolean)) {
+            return Err(Error::Type {
+                what: "`ON` takes a BOOLEAN",
+                found: vec![typed.ty],
+                span: on.span,
+            });
+        }
+        ons[w] = Some(*typed.bound);
+    }
+    binder.see(written.len());
+    binder.part(Part::Where);
+    let filter = match &select.selection {
+        Some(selection) => Some(selection_of(&mut binder, selection)?),
+        None => None,
+    };
+    let spans = std::mem::take(&mut made.spans);
+    let (group, order, window) = if grouped || made.distinct.is_some() {
+        let tail = group::tail(binder, collations, query, grouped)?;
+        (tail.group, tail.order, tail.window)
+    } else {
+        binder.part(Part::Having);
+        let keys = order::keys(&mut binder, collations, &query.order_by)?;
+        let mut binder = binder.without_columns();
+        let window = order::window(&mut binder, collations, query.limit.as_ref())?;
+        (None, keys, window)
+    };
+    // The conjuncts: each `ON`'s in the order written, then the `WHERE`'s.
+    let source_of = |p: usize| {
+        starts
+            .iter()
+            .rposition(|&s| s <= p)
+            .expect("a column's source")
+    };
+    let mut conjuncts = Vec::new();
+    let mut push = |bound: Bound, on: Option<usize>| {
+        let mut reads: Vec<usize> = bound.columns().into_iter().map(source_of).collect();
+        reads.sort_unstable();
+        reads.dedup();
+        conjuncts.push(Conjunct { bound, on, reads });
+    };
+    for (w, on) in ons.into_iter().enumerate() {
+        if let Some(on) = on {
+            index::conjuncts(on)
+                .into_iter()
+                .for_each(|c| push(c, Some(w)));
+        }
+    }
+    if let Some(filter) = filter {
+        index::conjuncts(filter)
+            .into_iter()
+            .for_each(|c| push(c, None));
+    }
+    let joined: Vec<Joined> = written.iter().map(|w| w.joined).collect();
+    let layout = Layout::of(&joined);
+    let sources: Vec<Source> = written.iter().map(|w| w.source.clone()).collect();
+    let needs_lengths = choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
+    let lengths = match (&choices.lengths, needs_lengths) {
+        (Some(given), _) => given.clone(),
+        (None, true) => choose::lengths(tx, &sources)?,
+        (None, false) => vec![0; sources.len()],
+    };
+    let problem = Problem::new(&sources, &starts, &layout, &conjuncts, &lengths, collations);
+    let loops = match &choices.order {
+        LoopOrder::Chosen => problem.order(),
+        LoopOrder::Written => layout.written(),
+        LoopOrder::Given(order) => {
+            assert!(layout.allows(order), "an order the runs allow: {order:?}");
+            order.clone()
+        }
+    };
+    let looked_up = match choices.reads {
+        Reads::Chosen => problem.reads(&loops),
+        Reads::Held => vec![false; sources.len()],
+        Reads::Lookups => vec![true; sources.len()],
+    };
+    let (steps, fills) = steps(
+        &layout,
+        &loops,
+        conjuncts,
+        sources,
+        &starts,
+        &looked_up,
+        choices.reads == Reads::Held,
+        collations,
+    );
+    let node = Node::Join {
+        steps,
+        fills,
+        output: made.output,
+        order,
+        window,
+        group,
+        distinct: made.distinct,
+    };
+    Ok((node, spans))
+}
+
+/// The steps of the loops `loops`, and the groups' fills: each conjunct at its place, each
+/// later table looked up where `looked_up` says and an index answers a conjunct with an
+/// outer column, held otherwise; with `scanned`, every table read by a scan (the reference
+/// of the order).
+#[allow(clippy::too_many_arguments)]
+fn steps(
+    layout: &Layout,
+    loops: &[usize],
+    conjuncts: Vec<Conjunct>,
+    sources: Vec<Source>,
+    starts: &[usize],
+    looked_up: &[bool],
+    scanned: bool,
+    collations: &crate::model::tables::Collations,
+) -> (Vec<Step>, Vec<Fill>) {
+    let places = places(layout, loops, &conjuncts);
+    let mut position = vec![0; loops.len()];
+    for (p, &w) in loops.iter().enumerate() {
+        position[w] = p;
+    }
+    let mut steps = Vec::with_capacity(loops.len());
+    for (p, &w) in loops.iter().enumerate() {
+        let at: Vec<&Conjunct> = (conjuncts.iter().zip(&places))
+            .filter(|(_, place)| **place == Place::At(p))
+            .map(|(c, _)| c)
+            .collect();
+        let is_own = |c: &Conjunct| c.reads.iter().all(|&r| r == w);
+        let start = starts[w];
+        let source = sources[w].clone();
+        let table = match (&source, scanned) {
+            (Source::Table(table), false) => Some(table),
+            _ => None,
+        };
+        let read = if p == 0 {
+            let filter = and(at.iter().map(|c| c.bound.clone()).collect());
+            match (table, filter) {
+                (Some(table), Some(filter)) => {
+                    let picked = index::pick_at(table, start, collations, filter);
+                    Reading::Held {
+                        access: group::in_row_id_order(picked.access),
+                        filter: picked.filter,
+                        joining: None,
+                    }
+                }
+                (_, filter) => Reading::Held {
+                    access: Access::Scan,
+                    filter,
+                    joining: None,
+                },
+            }
+        } else {
+            let bounds: Vec<&Bound> = at.iter().map(|c| &c.bound).collect();
+            let looked = match table {
+                Some(table) if looked_up[w] => {
+                    index::look_up(table, start, collations, &bounds).filter(|l| l.outer)
+                }
+                _ => None,
+            };
+            match looked {
+                Some(looked) => {
+                    let left = |own: bool| {
+                        and((at.iter().enumerate())
+                            .filter(|(i, c)| !looked.answered.contains(i) && is_own(c) == own)
+                            .map(|(_, c)| c.bound.clone())
+                            .collect())
+                    };
+                    Reading::Lookup {
+                        filter: left(true),
+                        joining: left(false),
+                        index: looked.index,
+                        values: looked.templates,
+                    }
+                }
+                None => {
+                    let own = and(at
+                        .iter()
+                        .filter(|c| is_own(c))
+                        .map(|c| c.bound.clone())
+                        .collect());
+                    let joining = and(at
+                        .iter()
+                        .filter(|c| !is_own(c))
+                        .map(|c| c.bound.clone())
+                        .collect());
+                    let (access, filter) = match (table, own) {
+                        (Some(table), Some(own)) => {
+                            let picked = index::pick_at(table, start, collations, own);
+                            (group::in_row_id_order(picked.access), picked.filter)
+                        }
+                        (_, own) => (Access::Scan, own),
+                    };
+                    Reading::Held {
+                        access,
+                        filter,
+                        joining,
+                    }
+                }
+            }
+        };
+        steps.push(Step {
+            source,
+            start,
+            read,
+        });
+    }
+    let fills = (layout.groups.iter().enumerate())
+        .map(|(g, group)| {
+            let at = group.members.iter().map(|&m| position[m]);
+            let of = |want: Place| {
+                and((conjuncts.iter().zip(&places))
+                    .filter(|(_, place)| **place == want)
+                    .map(|(c, _)| c.bound.clone())
+                    .collect())
+            };
+            Fill {
+                first: at.clone().min().expect("a group has a table"),
+                last: at.max().expect("a group has a table"),
+                before: of(Place::Before(g)),
+                after: of(Place::Waits(g)),
+            }
+        })
+        .collect();
+    (steps, fills)
+}

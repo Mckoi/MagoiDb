@@ -1,0 +1,370 @@
+//! The order of the loops and the reads chosen (`docs/sql-joins-plan.md`, sections 6 and
+//! 10): the runs and the groups of each written form; `CROSS JOIN` holding its table
+//! after those before it; no table crossing an outer join; the estimate, given lengths,
+//! on the opening's query and others; the share of each form; and the lengths a plan
+//! reads.
+
+use super::support::{Sim, plan_with, run, setup_tables};
+use crate::model::tables::{Tx, Value};
+use crate::sql::exec::note;
+use crate::sql::expr::Bound;
+use crate::sql::plan::choose::{EXACT_TABLES, share_of};
+use crate::sql::plan::join::{Group, Joined, Layout, Segment};
+use crate::sql::plan::query::flat;
+use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads, Source};
+
+/// How the sources of `text` are joined, in the order written.
+fn joined(text: &str) -> Vec<Joined> {
+    let sqlparse::ast::Statement::Query(query) = sqlparse::parse(text).unwrap() else {
+        panic!("not a query: {text}");
+    };
+    flat(&query.select)
+        .into_iter()
+        .map(|(_, j, _)| j.unwrap())
+        .collect()
+}
+
+/// The choices of the estimate under the lengths given.
+fn chosen(lengths: &[u64]) -> Choices {
+    Choices {
+        order: LoopOrder::Chosen,
+        reads: Reads::Chosen,
+        lengths: Some(lengths.to_vec()),
+    }
+}
+
+/// The order of the loops of `text`'s plan under `choices`, as the stored names of the
+/// tables, and how each step is read: `scan`, `held` or `lookup`.
+fn loops(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<(String, &'static str)> {
+    let Node::Join { steps, .. } = plan_with(tx, text, choices).0 else {
+        panic!("not a join: {text}");
+    };
+    steps
+        .iter()
+        .map(|s| {
+            let name = match &s.source {
+                Source::Table(t) => t.name().to_string(),
+                Source::System(t) => t.name().to_string(),
+            };
+            let read = match &s.read {
+                Reading::Lookup { .. } => "lookup",
+                Reading::Held { .. } => "held",
+            };
+            (name, read)
+        })
+        .collect()
+}
+
+fn names(loops: &[(String, &'static str)]) -> Vec<String> {
+    loops.iter().map(|(n, _)| n.clone()).collect()
+}
+
+#[test]
+fn the_runs_and_the_groups() {
+    let run_of = |v: &[usize]| Segment::Run(v.to_vec());
+    let group = |members: &[usize], by| Group {
+        members: members.to_vec(),
+        by,
+    };
+    for (text, segments, groups) in [
+        (
+            "SELECT * FROM a, b JOIN c ON TRUE",
+            vec![run_of(&[0, 1, 2])],
+            vec![],
+        ),
+        (
+            "SELECT * FROM a JOIN b ON TRUE LEFT JOIN c ON TRUE JOIN d ON TRUE, e",
+            vec![run_of(&[0, 1]), Segment::Outer(2), run_of(&[3, 4])],
+            vec![group(&[2], 2)],
+        ),
+        (
+            "SELECT * FROM a JOIN b ON TRUE RIGHT JOIN c ON TRUE",
+            vec![Segment::Outer(2), run_of(&[0, 1])],
+            vec![group(&[0, 1], 2)],
+        ),
+        (
+            "SELECT * FROM a LEFT JOIN b ON TRUE RIGHT JOIN c ON TRUE JOIN d ON TRUE",
+            vec![
+                Segment::Outer(2),
+                run_of(&[0]),
+                Segment::Outer(1),
+                run_of(&[3]),
+            ],
+            vec![group(&[1], 1), group(&[0, 1], 2)],
+        ),
+        (
+            "SELECT * FROM a RIGHT JOIN b ON TRUE RIGHT JOIN c ON TRUE",
+            vec![Segment::Outer(2), Segment::Outer(1), run_of(&[0])],
+            vec![group(&[0], 1), group(&[0, 1], 2)],
+        ),
+        (
+            "SELECT * FROM a CROSS JOIN b JOIN c ON TRUE, d LEFT JOIN e ON TRUE",
+            vec![run_of(&[0, 1, 2, 3]), Segment::Outer(4)],
+            vec![group(&[4], 4)],
+        ),
+    ] {
+        let layout = Layout::of(&joined(text));
+        assert_eq!(
+            (layout.segments, layout.groups),
+            (segments, groups),
+            "{text}"
+        );
+    }
+    // A `CROSS JOIN`'s table after every table of its run written before it, and no
+    // other; a table after one is free.
+    let layout = Layout::of(&joined("SELECT * FROM a CROSS JOIN b JOIN c ON TRUE"));
+    for (order, allowed) in [
+        (vec![0, 1, 2], true),
+        (vec![2, 0, 1], true),
+        (vec![0, 2, 1], true),
+        (vec![1, 0, 2], false),
+        (vec![2, 1, 0], false),
+    ] {
+        assert_eq!(layout.allows(&order), allowed, "{order:?}");
+    }
+    let layout = Layout::of(&joined(
+        "SELECT * FROM a, b LEFT JOIN c ON TRUE JOIN d ON TRUE",
+    ));
+    assert!(layout.allows(&[1, 0, 2, 3]));
+    assert!(!layout.allows(&[0, 1, 3, 2]));
+    assert!(!layout.allows(&[3, 0, 1, 2]));
+}
+
+/// The tables of the plan's opening: `users (id, name, country)` with indexes on `id`
+/// and `country`, `orders (id, user_id)` with one on `user_id`.
+fn opening(tx: &mut Tx<Sim>) {
+    for text in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, country TEXT)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER)",
+        "CREATE INDEX users_country ON users (country)",
+        "CREATE INDEX orders_user ON orders (user_id)",
+    ] {
+        run(tx, text).unwrap();
+    }
+}
+
+#[test]
+fn the_openings_query() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_opening");
+    let mut tx = db.begin().unwrap();
+    opening(&mut tx);
+    let with_where = "SELECT u.name, count(*) FROM orders o JOIN users u ON u.id = o.user_id \
+        WHERE u.country = 'NZ' GROUP BY u.name";
+    let without = "SELECT u.name, count(*) FROM orders o JOIN users u ON u.id = o.user_id \
+        GROUP BY u.name";
+    // At its lengths, orders 100,000 and users 1,000: from `users`, `orders` looked up.
+    let at = [100_000, 1_000];
+    let changed = [1_000, 100_000];
+    let got = loops(&tx, with_where, &chosen(&at));
+    assert_eq!(got, [("users".into(), "held"), ("orders".into(), "lookup")]);
+    assert_eq!(
+        names(&loops(&tx, with_where, &chosen(&changed))),
+        ["users", "orders"]
+    );
+    assert_eq!(
+        names(&loops(&tx, without, &chosen(&at))),
+        ["users", "orders"]
+    );
+    let got = loops(&tx, without, &chosen(&changed));
+    assert_eq!(got, [("orders".into(), "held"), ("users".into(), "lookup")]);
+    // The order written is not the order run: written the other way, one plan.
+    let other = "SELECT u.name, count(*) FROM users u JOIN orders o ON u.id = o.user_id \
+        WHERE u.country = 'NZ' GROUP BY u.name";
+    assert_eq!(
+        names(&loops(&tx, other, &chosen(&[1_000, 100_000]))),
+        ["users", "orders"]
+    );
+}
+
+#[test]
+fn held_looked_up_and_read_again() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_reads");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, k INTEGER)",
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, c INTEGER)",
+        "CREATE INDEX u_k ON u (k)",
+        "CREATE TABLE x (v INTEGER)",
+        "CREATE TABLE y (w INTEGER)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    // A small table held, its own conjunct keeping few rows; a large one looked up.
+    let text = "SELECT * FROM o CROSS JOIN u WHERE u.k = o.k AND u.c = 1";
+    let got = loops(&tx, text, &chosen(&[1_000, 1_000]));
+    assert_eq!(got, [("o".into(), "held"), ("u".into(), "held")]);
+    let got = loops(&tx, text, &chosen(&[1_000, 10_000_000]));
+    assert_eq!(got, [("o".into(), "held"), ("u".into(), "lookup")]);
+    // A table predicted to be read again goes outermost: `x`'s rows its conjunct keeps
+    // pass the budget.
+    let text = "SELECT * FROM y, x WHERE x.v <> 0";
+    assert_eq!(
+        names(&loops(&tx, text, &chosen(&[10, 2_000_000]))),
+        ["x", "y"]
+    );
+    assert_eq!(
+        names(&loops(&tx, text, &chosen(&[10, 200_000]))),
+        ["y", "x"]
+    );
+    // A tie goes to the order written.
+    let text = "SELECT * FROM x, y";
+    assert_eq!(names(&loops(&tx, text, &chosen(&[50, 50]))), ["x", "y"]);
+    let text = "SELECT * FROM y, x";
+    assert_eq!(names(&loops(&tx, text, &chosen(&[50, 50]))), ["y", "x"]);
+}
+
+#[test]
+fn cross_join_and_outer_joins_hold_their_places() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_places");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    // `b` would start the loops, but a `CROSS JOIN` keeps it after `a`; `c` after it is
+    // free.
+    let text = "SELECT * FROM a CROSS JOIN b JOIN c ON c.b_id = b.id";
+    assert_eq!(
+        names(&loops(&tx, text, &chosen(&[100_000, 1, 100_000]))),
+        ["a", "b", "c"]
+    );
+    let text = "SELECT * FROM a CROSS JOIN b JOIN c ON c.b_id = b.id AND c.id = 2         WHERE a.id = c.id";
+    let got = loops(&tx, text, &chosen(&[100_000, 100, 100_000]));
+    assert_eq!(
+        got,
+        [
+            ("c".into(), "held"),
+            ("a".into(), "lookup"),
+            ("b".into(), "lookup")
+        ]
+    );
+    // No table crosses an outer join: `b` after `c`, however good a start.
+    let text = "SELECT * FROM a LEFT JOIN c ON c.b_id = a.id JOIN b ON b.a_id = a.id AND b.id = 1";
+    assert_eq!(
+        names(&loops(&tx, text, &chosen(&[100_000, 100_000, 1]))),
+        ["a", "c", "b"]
+    );
+    let text = "SELECT * FROM a, b RIGHT JOIN c ON c.b_id = b.id";
+    let got = names(&loops(&tx, text, &chosen(&[1, 1, 100_000]))).join(" ");
+    assert!(got.starts_with("c "), "{got}");
+}
+
+#[test]
+fn runs_of_exact_tables_and_of_one_more() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_long");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE t (k INTEGER)").unwrap();
+    for n in [EXACT_TABLES, EXACT_TABLES + 1] {
+        let from: Vec<String> = (0..n).map(|i| format!("t t{i}")).collect();
+        let text = format!("SELECT count(*) FROM {}", from.join(", "));
+        // Equal lengths: the order written.
+        let written: Vec<String> = (0..n).map(|_| "t".to_string()).collect();
+        let got = loops(&tx, &text, &chosen(&vec![10; n]));
+        assert_eq!(names(&got), written);
+        // It runs.
+        let got = super::support::query(&mut tx, &text);
+        assert_eq!(got, [[Value::Integer(0)]]);
+    }
+}
+
+#[test]
+fn the_share_of_each_form() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_shares");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, t TEXT)",
+        "CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER)",
+        "CREATE UNIQUE INDEX q_k ON q (k)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let lengths = [1_000, 100];
+    for (conjunct, share) in [
+        ("p.k = 1", 1.0 / 100.0),
+        ("p.id = 1", 1.0 / 1_000.0),
+        ("p.k = q.k", 1.0 / 100.0),
+        ("q.k = p.id", 1.0 / 1_000.0),
+        ("p.k IN (1, 2, 3)", 3.0 / 100.0),
+        ("q.id IN (1, 2, 3)", 3.0 / 100.0),
+        (
+            "p.k IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, \
+            21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, \
+            41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, \
+            61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, \
+            81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, \
+            101)",
+            1.0,
+        ),
+        ("p.k IS NULL", 1.0 / 100.0),
+        ("p.k IS NOT NULL", 1.0),
+        ("p.k < 5", 0.25),
+        ("p.k >= q.k", 0.25),
+        ("p.k BETWEEN 1 AND 5", 1.0 / 16.0),
+        ("p.t LIKE 'ab%'", 1.0 / 16.0),
+        ("p.t LIKE '%b'", 0.5),
+        ("p.k <> 1", 0.5),
+        ("p.k = p.id", 0.5),
+        ("p.k + 1 = 2", 0.5),
+    ] {
+        let text = format!("SELECT * FROM p, q WHERE {conjunct}");
+        let plan = plan_with(&tx, &text, &super::joins::given(&[0, 1], Reads::Held));
+        let Node::Join { steps, .. } = &plan.0 else {
+            panic!();
+        };
+        let bound: Vec<&Bound> = steps
+            .iter()
+            .flat_map(|s| match &s.read {
+                Reading::Held {
+                    filter, joining, ..
+                } => [filter.as_ref(), joining.as_ref()],
+                Reading::Lookup {
+                    filter, joining, ..
+                } => [filter.as_ref(), joining.as_ref()],
+            })
+            .flatten()
+            .collect();
+        assert_eq!(bound.len(), 1, "{conjunct}");
+        let sources: Vec<Source> = steps.iter().map(|s| s.source.clone()).collect();
+        let got = share_of(&sources, &[0, 3], &lengths, tx.db().collations(), bound[0]);
+        assert!(
+            (got - share).abs() < 1e-12,
+            "{conjunct}: {got} against {share}"
+        );
+    }
+}
+
+#[test]
+fn the_lengths_a_plan_reads() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_lengths");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    run(&mut tx, "CREATE TABLE n (v INTEGER)").unwrap();
+    note::take();
+    note::lengths();
+    // One `index_len` for each table with an index, and no row read.
+    plan_with(
+        &tx,
+        "SELECT * FROM a, b JOIN c ON c.b_id = b.id",
+        &Choices::default(),
+    );
+    assert_eq!((note::lengths(), note::take()), (3, (0, 0)));
+    // A table with no index, and a system table: no length read.
+    plan_with(
+        &tx,
+        "SELECT * FROM a, n, system.tables",
+        &Choices::default(),
+    );
+    assert_eq!((note::lengths(), note::take()), (1, (0, 0)));
+    // One table: nothing read at all.
+    crate::sql::create_plan(
+        &tx,
+        &crate::sql::prepare("SELECT * FROM a WHERE x = 1").unwrap(),
+        &crate::sql::Params::new(),
+    )
+    .unwrap();
+    assert_eq!((note::lengths(), note::take()), (0, (0, 0)));
+    // The order and the reads given: no length read.
+    plan_with(
+        &tx,
+        "SELECT * FROM a, b",
+        &super::joins::given(&[0, 1], Reads::Held),
+    );
+    assert_eq!(note::lengths(), 0);
+}

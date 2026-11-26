@@ -29,6 +29,7 @@
 //! gathered into groups or kept once, and only then sorted and cut.
 
 mod group;
+pub(super) mod join;
 mod order;
 
 use std::ops::{self, ControlFlow};
@@ -36,7 +37,7 @@ use std::ops::{self, ControlFlow};
 use super::expr::Bound;
 use super::expr::eval::{eval, is_true};
 use super::names;
-use super::plan::{Access, Ids, Key, Node, Output, Plan, Range, Rows, Source, Window};
+use super::plan::{Access, Fill, Ids, Key, Node, Output, Plan, Range, Rows, Source, Step, Window};
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
 use crate::model::tables::{self, Collations, Table, TableDef, Tx, Value};
@@ -48,6 +49,11 @@ use crate::model::tables::{self, Collations, Table, TableDef, Tx, Value};
 /// development PC, so that at the edge reading by id costs up to about 2.5 times a walk
 /// of the whole table.
 pub(super) const WALK_FACTOR: u64 = 16;
+
+/// The most bytes a statement's held tables take together (`docs/sql-joins-plan.md`,
+/// section 8 and assumption 24): a later table of a join whose rows would pass it is
+/// read again for each outer row in place of held.
+pub(super) const HOLD_BYTES: u64 = 64 << 20;
 
 /// Runs `plan` on `tx`.
 pub(super) fn run<C: Connector>(tx: &mut Tx<C>, plan: Plan) -> Result<ResultSet, Error> {
@@ -61,6 +67,18 @@ pub(super) fn run_with<C: Connector>(
     plan: Plan,
     factor: u64,
 ) -> Result<ResultSet, Error> {
+    run_held(tx, plan, factor, HOLD_BYTES)
+}
+
+/// [`run_with`], with `budget` in place of [`HOLD_BYTES`]: for the tests, which read
+/// every later table of a join again with 0 and hold every one with `u64::MAX`.
+pub(super) fn run_held<C: Connector>(
+    tx: &mut Tx<C>,
+    plan: Plan,
+    factor: u64,
+    budget: u64,
+) -> Result<ResultSet, Error> {
+    let limits = Limits { factor, budget };
     match plan.0 {
         Node::CreateTable {
             name,
@@ -86,8 +104,8 @@ pub(super) fn run_with<C: Connector>(
             tx.drop_table(&name)?;
             Ok(ResultSet::empty())
         }
-        node @ Node::Query { .. } => query(tx, &node, factor),
-        Node::Insert { table, rows } => insert(tx, &table.0, rows, factor),
+        node @ (Node::Query { .. } | Node::Join { .. }) => query(tx, &node, limits),
+        Node::Insert { table, rows } => insert(tx, &table.0, rows, limits),
         Node::Update {
             table,
             access,
@@ -131,7 +149,7 @@ fn insert<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
     rows: Rows,
-    factor: u64,
+    limits: Limits,
 ) -> Result<ResultSet, Error> {
     let collations = tx.db().collations();
     let gathered: Vec<Vec<Value>> = match rows {
@@ -150,7 +168,7 @@ fn insert<C: Connector>(
             query: node,
             places,
         } => {
-            let result = query(tx, &node, factor)?;
+            let result = query(tx, &node, limits)?;
             result
                 .into_rows()
                 .into_iter()
@@ -168,6 +186,68 @@ fn insert<C: Connector>(
     };
     tx.insert_rows(table, &gathered)?;
     Ok(ResultSet::changed(gathered.len() as u64))
+}
+
+/// What a run is given in place of the defaults: the factor of the two reads, and the
+/// bytes a join's held tables may take.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    pub(super) factor: u64,
+    pub(super) budget: u64,
+}
+
+/// Where a query's rows come from: one source, its access and its filter; or a join's
+/// steps and groups (`docs/sql-joins-plan.md`, section 13).
+#[derive(Clone, Copy)]
+pub(super) enum Input<'a> {
+    Table {
+        source: &'a Source,
+        access: &'a Access,
+        filter: Option<&'a Bound>,
+    },
+    Join {
+        steps: &'a [Step],
+        fills: &'a [Fill],
+    },
+}
+
+impl Input<'_> {
+    /// The width of its rows: the source's columns, or the joined row's.
+    pub(super) fn width(&self) -> usize {
+        match self {
+            Input::Table { source, .. } => source.columns().len(),
+            Input::Join { steps, .. } => join::width(steps),
+        }
+    }
+}
+
+/// The rows of `input` its filter keeps, each given to `each`, which can stop the read:
+/// a source's as its access reads them, a join's in the loops' order.
+pub(super) fn input_rows<C: Connector>(
+    tx: &Tx<C>,
+    input: Input<'_>,
+    limits: Limits,
+    mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    match input {
+        Input::Table {
+            source,
+            access,
+            filter,
+        } => {
+            let collations = tx.db().collations();
+            read(tx, source, access, limits.factor, |_id, row| {
+                if keeps(filter, &row, collations)? {
+                    each(row)
+                } else {
+                    Ok(ControlFlow::Continue(()))
+                }
+            })
+        }
+        Input::Join { steps, fills } => {
+            join::rows(tx, steps, fills, limits.factor, limits.budget, each)
+        }
+    }
 }
 
 /// What a statement reads, and what it keeps of it: the access, the factor of the
@@ -263,9 +343,41 @@ fn delete<C: Connector>(
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
-/// A query, `node`, a [`Node::Query`]: the rows of its source it takes, each made
-/// from its outputs. A query that fails gives no rows: the error is the result.
-fn query<C: Connector>(tx: &Tx<C>, node: &Node, factor: u64) -> Result<ResultSet, Error> {
+/// A query, `node`, a [`Node::Query`] or a [`Node::Join`]: the rows of its source it
+/// takes, each made from its outputs. A query that fails gives no rows: the error is
+/// the result.
+fn query<C: Connector>(tx: &Tx<C>, node: &Node, limits: Limits) -> Result<ResultSet, Error> {
+    let factor = limits.factor;
+    if let Node::Join {
+        steps,
+        fills,
+        output,
+        order,
+        window,
+        group,
+        distinct,
+    } = node
+    {
+        let input = Input::Join { steps, fills };
+        if group.is_some() || distinct.is_some() {
+            return group::query(tx, node, input, limits);
+        }
+        let collations = tx.db().collations();
+        if order.is_empty() && window.is_none() {
+            // With no tail, each row's outputs as it comes, as for one table.
+            let mut rows = Vec::new();
+            input_rows(tx, input, limits, |row| {
+                rows.push(outputs(output, &row, collations)?);
+                Ok(ControlFlow::Continue(()))
+            })?;
+            return Ok(result_of(output, rows));
+        }
+        let rows = order::joined(tx, input, order, *window, limits)?
+            .iter()
+            .map(|row| outputs(output, row, collations))
+            .collect::<Result<_, _>>()?;
+        return Ok(result_of(output, rows));
+    }
     let Node::Query {
         source,
         access,
@@ -280,7 +392,12 @@ fn query<C: Connector>(tx: &Tx<C>, node: &Node, factor: u64) -> Result<ResultSet
         unreachable!("a query plans as a query");
     };
     if group.is_some() || distinct.is_some() {
-        return group::query(tx, node, factor);
+        let input = Input::Table {
+            source,
+            access,
+            filter: filter.as_ref(),
+        };
+        return group::query(tx, node, input, limits);
     }
     let read = Read {
         access,
@@ -490,7 +607,7 @@ pub(super) fn walk(
 
 /// An id an index gave whose row the table lacks: the table's rows record is
 /// malformed.
-fn no_row(table: &Table) -> Error {
+pub(super) fn no_row(table: &Table) -> Error {
     let err = tables::Error::Malformed {
         key: rows_record(table),
         why: "an index names a row the table does not have",
@@ -514,6 +631,19 @@ pub(super) mod note {
     thread_local! {
         static BY_ID: Cell<u64> = const { Cell::new(0) };
         static WALKED: Cell<u64> = const { Cell::new(0) };
+        static LENGTHS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A table's length read by the planner of a join.
+    pub(in crate::sql) fn length() {
+        #[cfg(test)]
+        LENGTHS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The lengths the planner read since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn lengths() -> u64 {
+        LENGTHS.replace(0)
     }
 
     /// A row read by its id.

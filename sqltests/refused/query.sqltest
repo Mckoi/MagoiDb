@@ -13,12 +13,12 @@ setup t {
 
 @setup t
 test the-parts-of-a-query {
-    SELECT * FROM system.tables, system.columns;
-                                        ^^^^^^^
-    @error Unsupported "a second table in FROM"
-    SELECT * FROM system.tables JOIN system.columns ON 1 = 1;
-                                            ^^^^^^^
-    @error Unsupported "a join"
+    SELECT * FROM system.tables FULL JOIN system.columns ON 1 = 1;
+                                                 ^^^^^^^
+    @error Unsupported "FULL JOIN"
+    SELECT * FROM system.tables JOIN (SELECT * FROM system.columns) c ON TRUE;
+                                                                    ^
+    @error Unsupported "a subquery in FROM"
     SELECT * FROM (SELECT * FROM system.tables) x;
                                                 ^
     @error Unsupported "a subquery in FROM"
@@ -219,18 +219,18 @@ test an-unknown-name-in-the-order-written {
 
 @setup t
 test the-first-part-written-is-refused {
-    SELECT name FROM t, u GROUP BY name;
-                        ^
-    @error Unsupported "a second table in FROM"
-    SELECT * FROM system.tables, t JOIN u ON 1 = 1;
-                                 ^
-    @error Unsupported "a second table in FROM"
-    SELECT * FROM (SELECT * FROM t) s, t;
+    SELECT name FROM t, u FULL JOIN v ON TRUE GROUP BY name;
+                                    ^
+    @error Unsupported "FULL JOIN"
+    SELECT * FROM system.tables, t FULL JOIN u ON 1 = 1, (SELECT * FROM t) s;
+                                             ^
+    @error Unsupported "FULL JOIN"
+    SELECT * FROM (SELECT * FROM t) s, t FULL JOIN u ON TRUE;
                                     ^
     @error Unsupported "a subquery in FROM"
-    SELECT * FROM t JOIN t u ON TRUE, t v;
-                         ^
-    @error Unsupported "a join"
+    SELECT * FROM t JOIN t u ON TRUE, t v FULL OUTER JOIN t w ON TRUE;
+                                                          ^
+    @error Unsupported "FULL JOIN"
     SELECT DISTINCT * FROM t x GROUP BY a HAVING 1 = 1 UNION SELECT * FROM t;
     @error Unsupported "UNION"
     @span none

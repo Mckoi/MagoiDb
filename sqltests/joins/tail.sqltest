@@ -1,0 +1,128 @@
+# The tail of a join (docs/sql-joins-plan.md, section 13): GROUP BY, each aggregate,
+# HAVING, DISTINCT, ORDER BY, LIMIT and OFFSET over the joined rows, as over one
+# table's. A group row is the joined row's columns, then the aggregates; with no
+# GROUP BY there is one group, its columns NULL in every source when no row joins.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, country TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER, rate REAL);
+    INSERT INTO users VALUES (1, 'Ann', 'NZ'), (2, 'Bob', 'AU'), (3, 'Cy', 'NZ'), (4, 'Di', 'UK');
+    INSERT INTO orders VALUES
+        (10, 1, 5, 0.5), (11, 1, 7, 1.5), (12, 2, 3, 2.0), (13, 3, 9, NULL), (14, 3, 1, 0.25);
+}
+
+@setup shop
+test each-aggregate {
+    SELECT u.country, count(*), count(o.rate), sum(o.total), avg(o.rate), min(o.total),
+        max(u.name) FROM users u JOIN orders o ON o.user_id = u.id GROUP BY u.country
+        ORDER BY u.country;
+    @columns country TEXT, "count(*)" INTEGER, "count(o.rate)" INTEGER, "sum(o.total)" INTEGER, "avg(o.rate)" REAL, "min(o.total)" INTEGER, "max(u.name)" TEXT
+    @rows {
+        'AU', 1, 1, 3, 2.0, 3, 'Bob'
+        'NZ', 4, 3, 22, 0.75, 1, 'Cy'
+    }
+    SELECT count(*), sum(o.total) FROM users u JOIN orders o ON o.user_id = u.id
+        WHERE u.country = 'UK';
+    @columns "count(*)" INTEGER, "sum(o.total)" INTEGER
+    @rows {
+        0, NULL
+    }
+    SELECT u.name, o.id, count(*) FROM users u JOIN orders o ON o.user_id = u.id
+        WHERE u.country = 'UK';
+    @columns name TEXT, id INTEGER, "count(*)" INTEGER
+    @rows {
+        NULL, NULL, 0
+    }
+}
+
+# The row a group shows: the row of its one min or max, else its first, in the loops'
+# order, which a CROSS JOIN fixes.
+@setup shop
+test the-row-a-group-shows {
+    SELECT u.name, o.id, max(o.total) FROM users u JOIN orders o ON o.user_id = u.id
+        GROUP BY u.id ORDER BY u.id;
+    @columns name TEXT, id INTEGER, "max(o.total)" INTEGER
+    @rows {
+        'Ann', 11, 7
+        'Bob', 12, 3
+        'Cy', 13, 9
+    }
+    SELECT u.name, o.id, count(*) FROM users u CROSS JOIN orders o WHERE o.user_id = u.id
+        GROUP BY u.id ORDER BY u.id;
+    @columns name TEXT, id INTEGER, "count(*)" INTEGER
+    @rows {
+        'Ann', 10, 2
+        'Bob', 12, 1
+        'Cy', 13, 2
+    }
+}
+
+# A LEFT JOIN's row of NULLs is a row: count(*) counts it, count(o.id) does not.
+@setup shop
+test a-group-of-a-left-join {
+    SELECT u.name, count(*), count(o.id), sum(o.total) FROM users u
+        LEFT JOIN orders o ON o.user_id = u.id GROUP BY u.name HAVING count(o.id) < 2
+        ORDER BY u.name;
+    @columns name TEXT, "count(*)" INTEGER, "count(o.id)" INTEGER, "sum(o.total)" INTEGER
+    @rows {
+        'Bob', 1, 1, 3
+        'Di', 1, 0, NULL
+    }
+}
+
+@setup shop
+test distinct {
+    SELECT DISTINCT u.country FROM users u JOIN orders o ON o.user_id = u.id
+        ORDER BY u.country;
+    @columns country TEXT
+    @rows {
+        'AU'
+        'NZ'
+    }
+    SELECT DISTINCT u.country, o.total > 4 AS big FROM users u
+        JOIN orders o ON o.user_id = u.id ORDER BY u.country, big;
+    @columns country TEXT, big BOOLEAN
+    @rows {
+        'AU', FALSE
+        'NZ', FALSE
+        'NZ', TRUE
+    }
+}
+
+@setup shop
+test order-by-limit-and-offset {
+    SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id
+        ORDER BY o.total DESC LIMIT 3;
+    @columns name TEXT, total INTEGER
+    @rows ordered {
+        'Cy', 9
+        'Ann', 7
+        'Ann', 5
+    }
+    SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id
+        ORDER BY o.total LIMIT 2 OFFSET 1;
+    @columns name TEXT, total INTEGER
+    @rows ordered {
+        'Bob', 3
+        'Ann', 5
+    }
+    SELECT u.name AS who, o.total FROM users u JOIN orders o ON o.user_id = u.id
+        ORDER BY who, o.total DESC;
+    @columns who TEXT, total INTEGER
+    @rows ordered {
+        'Ann', 7
+        'Ann', 5
+        'Bob', 3
+        'Cy', 9
+        'Cy', 1
+    }
+    SELECT u.id, o.id FROM users u CROSS JOIN orders o LIMIT 3 OFFSET 4;
+    @rows ordered {
+        1, 14
+        2, 10
+        2, 11
+    }
+    SELECT u.id, o.id FROM users u JOIN orders o ON o.user_id = u.id LIMIT 0;
+    @columns id INTEGER, id INTEGER
+    @rows {}
+}

@@ -1,0 +1,179 @@
+# Inner joins (docs/sql-joins-plan.md, sections 3 to 5): a comma, CROSS JOIN and
+# JOIN ... ON, each source joined to everything written before it; the joined row the
+# sources' columns side by side in the order written; names found among every source;
+# a NULL that matches nothing; and the collations of a joined column. With no ORDER BY
+# a join's rows come in the order of the loops, which the planner chooses, so the rows
+# here are pinned as a set, or sorted, or the order fixed with CROSS JOIN.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, country TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);
+    INSERT INTO users VALUES (1, 'Ann', 'NZ'), (2, 'bob', 'AU'), (3, 'Cy', 'NZ');
+    INSERT INTO orders VALUES
+        (10, 1, 5), (11, 1, 7), (12, 2, 3), (13, NULL, 9), (14, 4, 1);
+}
+
+@setup shop
+test the-kinds-of-inner-join {
+    SELECT u.name, o.id FROM users u JOIN orders o ON o.user_id = u.id;
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 10
+        'Ann', 11
+        'bob', 12
+    }
+    SELECT u.name, o.id FROM users u INNER JOIN orders o ON o.user_id = u.id;
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 10
+        'Ann', 11
+        'bob', 12
+    }
+    SELECT u.name, o.id FROM users u, orders o WHERE o.user_id = u.id;
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 10
+        'Ann', 11
+        'bob', 12
+    }
+    SELECT u.id, o.id FROM users u CROSS JOIN orders o WHERE o.total > 6;
+    @rows ordered {
+        1, 11
+        1, 13
+        2, 11
+        2, 13
+        3, 11
+        3, 13
+    }
+    SELECT count(*) FROM users, orders;
+    @columns "count(*)" INTEGER
+    @rows {
+        15
+    }
+}
+
+@setup shop
+test the-joined-row {
+    SELECT * FROM users u JOIN orders o ON o.user_id = u.id WHERE o.total = 3;
+    @columns id INTEGER, name TEXT, country TEXT, id INTEGER, user_id INTEGER, total INTEGER
+    @rows {
+        2, 'bob', 'AU', 12, 2, 3
+    }
+    SELECT o.*, u.name FROM users u JOIN orders o ON o.user_id = u.id WHERE o.total = 3;
+    @columns id INTEGER, user_id INTEGER, total INTEGER, name TEXT
+    @rows {
+        12, 2, 3, 'bob'
+    }
+    SELECT u.id, o.id FROM users u JOIN orders o ON o.user_id = u.id ORDER BY o.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 10
+        1, 11
+        2, 12
+    }
+}
+
+@setup shop
+test several-tables-and-a-table-joined-to-itself {
+    SELECT a.name, b.name FROM users a JOIN users b ON b.id = a.id + 1;
+    @columns name TEXT, name TEXT
+    @rows {
+        'Ann', 'bob'
+        'bob', 'Cy'
+    }
+    SELECT a.name, b.name, o.id FROM users a, users b, orders o
+        WHERE b.country = a.country AND a.id < b.id AND o.user_id = a.id;
+    @columns name TEXT, name TEXT, id INTEGER
+    @rows {
+        'Ann', 'Cy', 10
+        'Ann', 'Cy', 11
+    }
+    SELECT u.name, o.id, p.id FROM users u JOIN orders o ON o.user_id = u.id
+        JOIN orders p ON p.user_id = o.user_id AND p.id > o.id;
+    @columns name TEXT, id INTEGER, id INTEGER
+    @rows {
+        'Ann', 10, 11
+    }
+}
+
+@setup shop
+test names-among-the-sources {
+    SELECT id FROM users, orders;
+           ^^
+    @error Name Ambiguous "id"
+    SELECT name, total FROM users JOIN orders ON user_id = users.id WHERE total > 6;
+    @columns name TEXT, total INTEGER
+    @rows {
+        'Ann', 7
+    }
+    SELECT users.id FROM users u, orders;
+           ^^^^^
+    @error Name NoTable "users"
+    SELECT * FROM users, orders AS users;
+                                   ^^^^^
+    @error Invalid "two tables of one name in FROM: give one an alias"
+    SELECT * FROM users JOIN orders ON orders.user_id = nope.id;
+                                                        ^^^^
+    @error Name NoTable "nope"
+}
+
+# A NULL in a joined column matches nothing, either side.
+@setup shop
+test a-null-matches-nothing {
+    SELECT o.id FROM orders o JOIN users u ON u.id = o.user_id;
+    @columns id INTEGER
+    @rows {
+        10
+        11
+        12
+    }
+    SELECT o.id, p.id FROM orders o JOIN orders p ON p.user_id = o.user_id AND p.id <> o.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        10, 11
+        11, 10
+    }
+}
+
+# A join on a nocase column compares as the column's collation; two columns of
+# different collations cannot be compared until a COLLATE is written.
+@setup shop
+test collations-of-a-joined-column {
+    CREATE TABLE names (n TEXT COLLATE nocase, b TEXT);
+    INSERT INTO names VALUES ('ANN', 'ANN'), ('Bob', 'Bob');
+    SELECT u.id, names.n FROM users u JOIN names ON names.n = u.name;
+    @columns id INTEGER, n TEXT
+    @rows {
+        1, 'ANN'
+        2, 'Bob'
+    }
+    SELECT u.id FROM users u JOIN names ON names.b = u.name;
+                                           ^^^^^^^^^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT u.id, names.b FROM users u JOIN names ON names.b = u.name COLLATE binary;
+    @columns id INTEGER, b TEXT
+    @rows {}
+    SELECT u.id, names.b FROM users u JOIN names ON names.b COLLATE nocase = u.name;
+    @columns id INTEGER, b TEXT
+    @rows {
+        1, 'ANN'
+        2, 'Bob'
+    }
+}
+
+# The system tables joined: each table's columns, through the schema and the name.
+@setup shop
+test the-system-tables-joined {
+    SELECT t.name, c.name FROM system.tables t JOIN system.columns c
+        ON c.table_name = t.name AND c.schema = t.schema
+        WHERE t.schema = '' ORDER BY t.name, c.position;
+    @columns name TEXT, name TEXT
+    @rows ordered {
+        'orders', 'id'
+        'orders', 'user_id'
+        'orders', 'total'
+        'users', 'id'
+        'users', 'name'
+        'users', 'country'
+    }
+}

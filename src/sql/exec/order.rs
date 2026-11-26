@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::{Bound as Edge, ControlFlow};
 
-use super::{Read, by_id, keeps};
+use super::{Input, Limits, Read, by_id, input_rows, keeps};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Tx, Value};
 use crate::sql::Error;
@@ -160,6 +160,53 @@ fn sorted<C: Connector>(tx: &Tx<C>, source: &Source, read: &Read<'_>) -> Result<
         if keeps(read.filter, &row, collations)? {
             held.push(key_values(read.order, &row, collations)?, (id, row));
         }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(held.into_window())
+}
+
+/// The rows of a join with no grouping and no `DISTINCT` (`docs/sql-joins-plan.md`,
+/// section 13): with no tail every joined row in the loops' order; with a `LIMIT` alone
+/// the first of the loops' order, the loops stopped once the window is full; with keys
+/// every row held by the sort and cut to the window. `LIMIT 0` reads nothing.
+pub(super) fn joined<C: Connector>(
+    tx: &Tx<C>,
+    input: Input<'_>,
+    keys: &[Key],
+    window: Option<Window>,
+    limits: Limits,
+) -> Result<Vec<Vec<Value>>, Error> {
+    if window.is_some_and(|w| w.count == 0) {
+        return Ok(Vec::new());
+    }
+    let collations = tx.db().collations();
+    if keys.is_empty() {
+        let mut taken = Vec::new();
+        let mut kept = 0u64;
+        input_rows(tx, input, limits, |row| {
+            kept += 1;
+            match window {
+                Some(w) => {
+                    if kept > w.offset {
+                        taken.push(row);
+                    }
+                    Ok(if kept == w.wanted() {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                }
+                None => {
+                    taken.push(row);
+                    Ok(ControlFlow::Continue(()))
+                }
+            }
+        })?;
+        return Ok(taken);
+    }
+    let mut held = Held::new(keys, collations, window);
+    input_rows(tx, input, limits, |row| {
+        held.push(key_values(keys, &row, collations)?, row);
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(held.into_window())

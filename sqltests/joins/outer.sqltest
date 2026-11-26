@@ -1,0 +1,276 @@
+# Outer joins (docs/sql-joins-plan.md, section 11): LEFT JOIN keeps each row before it
+# that matches nothing, with NULLs for its table; RIGHT JOIN keeps each row of its
+# table that matches nothing, with NULLs for every table written before it, at once. A
+# conjunct of the ON decides which rows match and drops no row; one of the WHERE sees
+# the NULLs and can drop them. The rows of every test here are those SQLite 3.50.4 gave
+# for the same statements on the same tables (section 21), as a set.
+
+setup abc {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y INTEGER);
+    CREATE TABLE c (id INTEGER PRIMARY KEY, b_id INTEGER, z INTEGER);
+    INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
+    INSERT INTO b VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, NULL, 400);
+    INSERT INTO c VALUES (1, 1, 7), (2, 3, 8), (3, 9, 9), (4, NULL, 6);
+}
+
+# No match, several matches, and a NULL in the joined column.
+@setup abc
+test left-join {
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        1, 2
+        2, 3
+        3, NULL
+    }
+    SELECT * FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.id = 3;
+    @columns id INTEGER, x INTEGER, id INTEGER, a_id INTEGER, y INTEGER
+    @rows {
+        3, 30, NULL, NULL, NULL
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON 1 = 0;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, NULL
+        2, NULL
+        3, NULL
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON NULL;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, NULL
+        2, NULL
+        3, NULL
+    }
+}
+
+# A conjunct of the ON on the left table decides only whether a row finds matches; on
+# the right table, which rows match; in the WHERE, it drops rows, the NULLs' too.
+@setup abc
+test the-on-and-the-where {
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND a.x = 10;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        1, 2
+        2, NULL
+        3, NULL
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.y > 150;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 2
+        2, 3
+        3, NULL
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.y > 100;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 2
+        2, 3
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.id IS NULL;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        3, NULL
+    }
+}
+
+@setup abc
+test count-over-a-left-join {
+    SELECT a.id, count(*), count(b.id) FROM a LEFT JOIN b ON b.a_id = a.id GROUP BY a.id;
+    @columns id INTEGER, "count(*)" INTEGER, "count(b.id)" INTEGER
+    @rows {
+        1, 2, 2
+        2, 1, 1
+        3, 1, 0
+    }
+}
+
+@setup abc
+test right-join {
+    SELECT a.id, b.id FROM a RIGHT JOIN b ON b.a_id = a.id;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        1, 2
+        2, 3
+        NULL, 4
+    }
+    SELECT * FROM a RIGHT JOIN b ON b.a_id = a.id WHERE b.id = 4;
+    @columns id INTEGER, x INTEGER, id INTEGER, a_id INTEGER, y INTEGER
+    @rows {
+        NULL, NULL, 4, NULL, 400
+    }
+    SELECT count(*), count(a.id) FROM a RIGHT JOIN b ON b.a_id = a.id;
+    @columns "count(*)" INTEGER, "count(a.id)" INTEGER
+    @rows {
+        4, 3
+    }
+}
+
+# A RIGHT join's group is every table written before it, filled with NULLs at once; an
+# inner ON written before it decides which combinations match and drops no row of its
+# table; so does its own ON; its WHERE drops rows.
+@setup abc
+test a-group-of-several-tables {
+    SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        2, 3, 2
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id AND a.x = 20
+        RIGHT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        2, 3, 2
+        NULL, NULL, 1
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id
+        RIGHT JOIN c ON c.b_id = b.id AND c.z = 8;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        2, 3, 2
+        NULL, NULL, 1
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.b_id = b.id
+        WHERE a.x = 10;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+    }
+    SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.b_id = b.id
+        WHERE a.id IS NULL;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+}
+
+# A comma before a RIGHT JOIN is a join like any other: the flat reading, 8 rows where
+# the grammar's nesting would give 12.
+@setup abc
+test a-comma-before-a-right-join {
+    SELECT a.id, b.id, c.id FROM a, b RIGHT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        1, 3, 2
+        2, 1, 1
+        2, 3, 2
+        3, 1, 1
+        3, 3, 2
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a CROSS JOIN b RIGHT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        1, 3, 2
+        2, 1, 1
+        2, 3, 2
+        3, 1, 1
+        3, 3, 2
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+}
+
+# Groups nest: LEFT then RIGHT, RIGHT then RIGHT, RIGHT then LEFT, two LEFT joins, and an
+# inner join after each.
+@setup abc
+test outer-joins-together {
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.y > 100
+        RIGHT JOIN c ON c.z = 9;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 2, 3
+        2, 3, 3
+        3, NULL, 3
+        NULL, NULL, 1
+        NULL, NULL, 2
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.z = 9
+        WHERE b.id IS NULL;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        3, NULL, 3
+        NULL, NULL, 1
+        NULL, NULL, 2
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        2, 3, 2
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON b.a_id = a.id
+        RIGHT JOIN c ON c.b_id = b.id AND a.x = 10;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        NULL, NULL, 2
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON b.a_id = a.id LEFT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        1, 2, NULL
+        2, 3, 2
+        NULL, 4, NULL
+    }
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id LEFT JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        1, 2, NULL
+        2, 3, 2
+        3, NULL, NULL
+    }
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id
+        LEFT JOIN c ON c.b_id = b.id AND a.x = 20;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, NULL
+        1, 2, NULL
+        2, 3, 2
+        3, NULL, NULL
+    }
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        2, 3, 2
+    }
+    SELECT a.id, b.id, c.id FROM a RIGHT JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.id;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        2, 3, 2
+    }
+}
+
+# FULL JOIN is refused.
+@setup abc
+test full-join {
+    SELECT * FROM a FULL OUTER JOIN b ON b.a_id = a.id;
+                                    ^
+    @error Unsupported "FULL JOIN"
+}

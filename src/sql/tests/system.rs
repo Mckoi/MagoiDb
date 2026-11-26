@@ -445,13 +445,8 @@ fn every_other_form_of_query_is_refused() {
     // The statement, what is refused, and the text its span covers, if it has one.
     let cases: &[(&str, &str, Option<&str>)] = &[
         (
-            "SELECT * FROM system.tables, system.columns",
-            "a second table in FROM",
-            Some("columns"),
-        ),
-        (
-            "SELECT * FROM system.tables JOIN system.columns ON 1 = 1",
-            "a join",
+            "SELECT * FROM system.tables FULL JOIN system.columns ON 1 = 1",
+            "FULL JOIN",
             Some("columns"),
         ),
         (
@@ -479,6 +474,22 @@ fn every_other_form_of_query_is_refused() {
         let span = part.map(|part| at(text, part));
         assert_unsupported(run(&mut tx, text), what, span);
     }
+    // What the joins plan lifted (`docs/sql-joins-plan.md`): a system table joined to
+    // another, by a comma and by `JOIN ... ON`; and `system.columns` joined to
+    // `system.tables` on the schema and the name, a row for each column of each table.
+    let tables = query(&mut tx, "SELECT * FROM system.tables");
+    let columns = query(&mut tx, "SELECT * FROM system.columns");
+    let comma = query(&mut tx, "SELECT * FROM system.tables, system.columns");
+    assert_eq!(comma.len(), tables.len() * columns.len());
+    let on = "SELECT * FROM system.tables JOIN system.columns ON 1 = 1";
+    assert_eq!(query(&mut tx, on), comma);
+    let text = "SELECT t.schema, t.name, c.name FROM system.tables t JOIN system.columns c \
+        ON c.table_name = t.name AND c.schema = t.schema \
+        ORDER BY c.schema, c.table_name, c.position";
+    let want: Vec<Vec<Value>> = (columns.iter())
+        .map(|c| vec![c[0].clone(), c[1].clone(), c[3].clone()])
+        .collect();
+    assert_eq!(query(&mut tx, text), want);
     // What the aggregates plan lifted: `DISTINCT` and `GROUP BY` run on a system table,
     // each giving its rows here in the order of their first columns, schema and name;
     // and `HAVING` on a query that groups nothing is refused for that.

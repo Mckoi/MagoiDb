@@ -151,11 +151,55 @@ pub(super) fn column(columns: &[Column], ident: &Ident) -> Result<usize, Error> 
         .ok_or_else(|| Error::name(NameError::NoColumn, &ident.name, ident.span))
 }
 
-/// Checks a qualifier, the `t` of `t.c` or `t.*`, against the one name the query's
-/// table goes by, its alias or else its stored name ([`NameError::NoTable`]).
-pub(super) fn qualifier(ident: &Ident, goes_by: &str) -> Result<(), Error> {
-    match find(ident, [goes_by])? {
-        Some(_) => Ok(()),
+/// The position of the column a bare name `ident` names among the columns of several
+/// sources side by side (`docs/sql-joins-plan.md`, section 4): by the rule over all of
+/// them, a column spelled as written taken, two spelled so [`NameError::Ambiguous`];
+/// with none, for an unquoted name, the one that matches without regard to ASCII case,
+/// several [`NameError::Ambiguous`]; none [`NameError::NoColumn`]. For one source it
+/// is [`column`].
+pub(super) fn column_among(columns: &[Column], ident: &Ident) -> Result<usize, Error> {
+    let name = &*ident.name;
+    let exact = only(ident, columns, |c| c == name)?;
+    if let Some(i) = exact {
+        return Ok(i);
+    }
+    if !ident.quoted
+        && let Some(i) = only(ident, columns, |c| c.eq_ignore_ascii_case(name))?
+    {
+        return Ok(i);
+    }
+    Err(Error::name(NameError::NoColumn, name, ident.span))
+}
+
+/// The one column of `columns` whose name `matches`, `None` for none, and
+/// [`NameError::Ambiguous`] at `ident` for several.
+fn only(
+    ident: &Ident,
+    columns: &[Column],
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<usize>, Error> {
+    let mut found = (columns.iter().enumerate())
+        .filter(|(_, c)| matches(c.name()))
+        .map(|(i, _)| i);
+    match (found.next(), found.next()) {
+        (Some(_), Some(_)) => Err(Error::name(NameError::Ambiguous, &ident.name, ident.span)),
+        (first, _) => Ok(first),
+    }
+}
+
+/// Which of the names the sources go by (each its alias, or else its stored name) a
+/// qualifier, the `t` of `t.c` or `t.*`, finds, by the rule ([`NameError::NoTable`]).
+/// No two of them are one name without regard to ASCII case, so none is ambiguous.
+pub(super) fn qualifier<'a>(
+    ident: &Ident,
+    goes_by: impl IntoIterator<Item = &'a str>,
+) -> Result<usize, Error> {
+    let names: Vec<&str> = goes_by.into_iter().collect();
+    match find(ident, names.iter().copied())? {
+        Some(found) => Ok(names
+            .iter()
+            .position(|n| *n == found)
+            .expect("the name found is one of them")),
         None => Err(Error::name(NameError::NoTable, &ident.name, ident.span)),
     }
 }

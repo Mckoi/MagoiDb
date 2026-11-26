@@ -712,3 +712,56 @@ fn a_collation_the_handle_lacks() {
         vec![int(2), Value::text("ann"), int(3)]
     );
 }
+
+/// Aggregates over a join (`docs/sql-joins-plan.md`, section 13): over the joined rows;
+/// the one group over no rows NULL in every column of every source; an aggregate's
+/// position after the last source's last column.
+#[test]
+fn aggregates_over_a_join() {
+    let (_c, _magoi, db) = setup_tables("sql_aggregates_join");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    let text =
+        "SELECT count(*), sum(b.y), min(a.x), max(b.y), avg(a.x) FROM a JOIN b ON b.a_id = a.id";
+    assert_eq!(
+        query(&mut tx, text),
+        [[
+            Value::Integer(3),
+            Value::Integer(600),
+            Value::Integer(10),
+            Value::Integer(300),
+            Value::Real(40.0 / 3.0)
+        ]]
+    );
+    let text = "SELECT a.id, b.id, count(*), count(b.id) FROM a JOIN b ON FALSE";
+    assert_eq!(
+        query(&mut tx, text),
+        [[
+            Value::Null,
+            Value::Null,
+            Value::Integer(0),
+            Value::Integer(0)
+        ]]
+    );
+    let text = "SELECT *, count(*) FROM a LEFT JOIN b ON b.a_id = a.id AND FALSE WHERE a.id = 3";
+    assert_eq!(
+        query(&mut tx, text),
+        [[
+            Value::Integer(3),
+            Value::Integer(30),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Integer(1)
+        ]]
+    );
+    // Two columns of `a` and three of `b`: the first aggregate stands for the sixth.
+    let prepared = sql::prepare("SELECT count(*), max(b.y) FROM a, b").unwrap();
+    let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+    let crate::sql::plan::Node::Join { output, .. } = &plan.0 else {
+        panic!("{plan:?}");
+    };
+    let positions: Vec<_> = output.iter().map(|o| o.value.clone()).collect();
+    use crate::sql::expr::Bound;
+    assert_eq!(positions, [Bound::Column(5), Bound::Column(6)]);
+}

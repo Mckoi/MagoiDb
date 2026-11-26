@@ -1,6 +1,7 @@
 //! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 //! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
-//! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`): a statement
+//! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
+//! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -73,6 +74,20 @@
 //! the plan is made. A parameter takes its value, and its
 //! value's type, when the plan is made ([`Params`]).
 //!
+//! **Joins** (`docs/sql-joins-plan.md`). `FROM` takes several tables, each joined to
+//! everything written before it: by a comma or `CROSS JOIN` with no condition, by `[INNER]
+//! JOIN ... ON`, or by `LEFT JOIN ... ON` and `RIGHT JOIN ... ON`, which keep the rows that
+//! match nothing with NULLs for the other side; `FULL JOIN` is refused. The joined row is the
+//! tables' columns side by side in the order written; a bare name is found among all of
+//! them, and one two tables have is `Ambiguous`. The planner reads the tables as nested loops,
+//! in an order it chooses by an estimate from their lengths, read when the plan is made: no
+//! table crosses an outer join, and `CROSS JOIN` keeps its table after those written before
+//! it. Each conjunct is evaluated as soon as the tables it reads have their rows. A later
+//! table is looked up through an index whose ranges are made from each outer row, or held in
+//! memory, up to 64 MiB for the statement's held tables, and past it read again for each
+//! outer row. The rows come in the loops' order; the tail, aggregates and `DISTINCT` take
+//! them as they take one table's.
+//!
 //! **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`** (`docs/sql-aggregates-plan.md`). A
 //! query with a `GROUP BY` or an aggregate (`count`, `sum`, `avg`, `min`, `max`) in a
 //! select item gathers the rows its `WHERE` keeps into groups, the rows equal in every
@@ -112,7 +127,7 @@
 //! a query's `ORDER BY` and `LIMIT`, and write the window's rows.
 //!
 //! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
-//! one table, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is
+//! one table or a join, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is
 //! refused ([`Error::Unsupported`]).
 
 mod error;
@@ -174,6 +189,18 @@ pub fn create_plan<C: Connector>(
     params: &Params,
 ) -> Result<Plan, Error> {
     plan::plan(tx, &prepared.sql, &prepared.statement, params)
+}
+
+/// [`create_plan`], a join planned by `choices` in place of the planner's: for the
+/// tests.
+#[cfg(test)]
+pub(in crate::sql) fn create_plan_with<C: Connector>(
+    tx: &Tx<C>,
+    prepared: &Prepared,
+    params: &Params,
+    choices: &plan::Choices,
+) -> Result<Plan, Error> {
+    plan::plan_with(tx, &prepared.sql, &prepared.statement, params, choices)
 }
 
 /// Plans `prepared` against `tx` and runs it there with `params`. A statement that is

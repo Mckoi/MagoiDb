@@ -89,3 +89,22 @@ fn an_aggregate_query_with_two_sets_of_values() {
     let third = Params::positional([int(10), int(10), int(5), int(2)]);
     assert_eq!(rows(&mut tx, &third), vec![vec![int(0), int(100)]]);
 }
+
+/// One prepared join with two sets of values, a parameter in an `ON`
+/// (`docs/sql-joins-plan.md`, section 5): numbered in the order of the text.
+#[test]
+fn a_join_with_two_sets_of_values() {
+    let (_c, _magoi, db) = setup_tables("sql_params_join");
+    let mut tx = db.begin().unwrap();
+    super::joins::abc(&mut tx);
+    let text = "SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id AND b.y > ? WHERE a.x < ? \
+        ORDER BY b.id";
+    let int = Value::Integer;
+    let first = Params::positional([int(150), int(15)]);
+    assert_eq!(query_with(&mut tx, text, &first), [[int(1), int(2)]]);
+    let second = Params::positional([int(0), int(25)]);
+    assert_eq!(
+        query_with(&mut tx, text, &second),
+        [[int(1), int(1)], [int(1), int(2)], [int(2), int(3)]]
+    );
+}

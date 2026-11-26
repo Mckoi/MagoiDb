@@ -23,12 +23,11 @@
 
 use sqlparse::Span;
 use sqlparse::ast::{
-    Delete, Expr, Ident, Insert, InsertSource, Limit, OrderByItem, QualifiedName, Query,
-    SelectItem, Update,
+    Delete, Expr, Ident, Insert, InsertSource, Limit, OrderByItem, QualifiedName, Update,
 };
 
 use super::index::Picked;
-use super::{Access, Key, Node, Output, Rows, Target, Window, index, order, query};
+use super::{Access, Choices, Key, Node, Rows, Target, Window, index, order, query};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
@@ -43,6 +42,7 @@ pub(super) fn insert<C: Connector>(
     insert: &Insert,
     params: &Params,
     uses: &mut Uses,
+    choices: &Choices,
 ) -> Result<Node, Error> {
     let grouped = match &insert.source {
         InsertSource::Values(rows) => {
@@ -79,11 +79,12 @@ pub(super) fn insert<C: Connector>(
             Rows::Values(rows)
         }
         InsertSource::Query(source) => {
-            let node = query::checked(tx, text, source, grouped, params, uses)?;
-            let Node::Query { output, .. } = &node else {
-                unreachable!("a query plans as a query");
-            };
-            let spans = output_spans(source, output, insert.table.name.span);
+            let (node, spans) =
+                query::checked_with_spans(tx, text, source, grouped, params, uses, choices)?;
+            let output = node.output();
+            // A column of `*` or `t.*` is refused at the target's name.
+            let star = insert.table.name.span;
+            let spans: Vec<Span> = spans.into_iter().map(|s| s.unwrap_or(star)).collect();
             if output.len() != places.len() {
                 return Err(Error::Invalid {
                     what: "the query does not give a value for each column",
@@ -298,32 +299,4 @@ fn span_of(spans: impl Iterator<Item = Span>) -> Span {
     let first = spans.next().expect("a row or a list of at least one");
     let last = spans.last().unwrap_or(first);
     Span::new(first.start, last.end)
-}
-
-/// The span of each result column of a source query, for a type error: the select
-/// item's expression, or for a column of `*` or `t.*`, `star`, the target's name.
-fn output_spans(query: &Query, output: &[Output], star: Span) -> Vec<Span> {
-    let star_columns = {
-        let items = query.select.projection.len();
-        let exprs = query
-            .select
-            .projection
-            .iter()
-            .filter(|i| matches!(i, SelectItem::Expr { .. }))
-            .count();
-        // Each `*` gives every column of the source.
-        (output.len() - exprs)
-            .checked_div(items - exprs)
-            .unwrap_or(0)
-    };
-    let mut spans = Vec::with_capacity(output.len());
-    for item in &query.select.projection {
-        match item {
-            SelectItem::Expr { expr, .. } => spans.push(expr.span),
-            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                spans.extend(std::iter::repeat_n(star, star_columns));
-            }
-        }
-    }
-    spans
 }
