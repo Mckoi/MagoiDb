@@ -468,14 +468,19 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    /// Parses `column = expr`, one assignment of a `SET`. The column is one
-    /// name, with no qualifier. The `=` is the token: what follows it is a
-    /// whole expression, so `a = b = c` sets `a` to the comparison.
+    /// Parses `column = expr` or `(column, ...) = expr`, one assignment of a `SET`.
+    /// Each column is one name, with no qualifier; `(a) = expr` is `a = expr`. The `=`
+    /// is the token: what follows it is a whole expression, so `a = b = c` sets `a` to
+    /// the comparison. What a list of names is given is the SQL layer's to check.
     fn parse_assignment(&mut self) -> Result<Assignment, ParseError> {
-        let column = self.parse_ident("a column name")?;
+        let columns = if self.peek().kind == TokenKind::LParen {
+            self.parse_column_names()?
+        } else {
+            vec![self.parse_ident("a column name")?]
+        };
         self.expect(&TokenKind::Eq, "`=`")?;
         let value = self.parse_expr(&mut 0)?;
-        Ok(Assignment { column, value })
+        Ok(Assignment { columns, value })
     }
 
     /// Parses `DELETE FROM table [WHERE expr]` and the tail of a write. The
@@ -1674,6 +1679,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LParen => {
                 let (mut inner, height) = self.parse_subexpr(0)?;
+                if self.peek().kind == TokenKind::Comma {
+                    return self.parse_row(token.span, inner, height);
+                }
                 let close = self.expect(&TokenKind::RParen, "`)`")?;
                 inner.span = Span::new(token.span.start, close.span.end);
                 Ok((inner, height))
@@ -1688,6 +1696,37 @@ impl<'a> Parser<'a> {
             }
             _ => Err(self.unexpected("an expression", &token)),
         }
+    }
+
+    /// Parses the rest of a row value, `, expr, ...)`, after `(` at `open` and its first
+    /// element `first`, of height `first_height`: the next token is a comma.
+    ///
+    /// The row takes a level of `MAX_EXPR_DEPTH` (`descend`) beside the level each
+    /// later element takes, as an argument list does, so that rows nested through their
+    /// later elements stop at 31; the first element was parsed before the comma said
+    /// it was a row, at the level of plain parentheses. The row is one taller than its
+    /// tallest element, the `(` blamed. Apart from `parse_prefix`, whose `(` arm hands
+    /// on with one plain `return`, so that its frame, on the stack once a level of
+    /// nesting, holds nothing more for it.
+    fn parse_row(
+        &mut self,
+        open: Span,
+        first: Box<Expr>,
+        first_height: usize,
+    ) -> Result<Parsed, ParseError> {
+        self.descend()?;
+        let mut tallest = first_height;
+        let mut elements = vec![self.boxes.unbox(first)];
+        while self.eat(&TokenKind::Comma) {
+            let (expr, height) = self.parse_subexpr(0)?;
+            tallest = height.max(tallest);
+            elements.push(self.boxes.unbox(expr));
+        }
+        let close = self.expect(&TokenKind::RParen, "`,` or `)`")?;
+        self.expr_depth -= 1;
+        let height = node_height(tallest, open)?;
+        let span = Span::new(open.start, close.span.end);
+        Ok((self.boxes.node(ExprKind::Row(elements), span), height))
     }
 
     /// Parses `(expr AS type)` after the `CAST` keyword at `cast`.

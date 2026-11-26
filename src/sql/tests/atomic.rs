@@ -256,3 +256,28 @@ fn a_subquery_that_fails_at_the_last_row_changes_nothing() {
     ));
     tx.commit().unwrap();
 }
+
+/// A row subquery of an assignment to several columns that gives two rows at the last
+/// row fails the gather, and nothing is written (`docs/sql-row-values-plan.md`, section
+/// 6).
+#[test]
+fn a_row_subquery_that_fails_at_the_last_row_changes_nothing() {
+    let (_c, _magoi, db) = setup_tables("sql_atomic_row_subquery");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let text =
+        "UPDATE t SET (w0, w1) = (SELECT u.id, u.id FROM t u WHERE u.id < t.id AND t.id = 3)";
+    match refused(&mut tx, text, &Params::new()) {
+        Error::Evaluation { what, .. } => {
+            assert_eq!(
+                what,
+                "a subquery of more than one row where a row value stands"
+            )
+        }
+        err => panic!("{err:?}"),
+    }
+    let base = tx.base();
+    assert_eq!(tx.commit().unwrap(), base);
+}

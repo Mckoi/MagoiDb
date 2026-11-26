@@ -24,16 +24,20 @@
 //! result and not one for each form; the walk returns its error boxed ([`Fails`]),
 //! since `Error` is 112 bytes; and [`Typed`] is three words, its collation boxed.
 
+use std::sync::Arc;
+
 use sqlparse::Span;
 use sqlparse::ast::{
-    BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, Quantifier, Query, UnaryOp,
+    BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, LogicalOp, Quantifier, Query, UnaryOp,
 };
 
 use super::aggregate::Aggregate;
 use super::eval::{Env, eval};
 use super::func::{AggregateFn, FUNCTIONS, Named, Takes};
 use super::like::Pattern;
-use super::{ArithmeticOp, Bound, By, Capture, CompareOp, Fails, Subquery, cast};
+use super::{
+    ArithmeticOp, Bound, By, Capture, CompareOp, Fails, RowColumn, RowForm, Subquery, cast,
+};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Type, Value};
 use crate::sql::names;
 use crate::sql::params::Uses;
@@ -89,11 +93,92 @@ impl Place {
     }
 }
 
+/// A row value where no row may stand (`docs/sql-row-values-plan.md`, section 5): a
+/// select item, an operand of a form of one value, an element of a row, and the like.
+pub(in crate::sql) const ROW_STANDS: &str = "a row value where one value stands";
+
+/// One operand of a form over rows that is one value: the other operand of a comparison,
+/// a bound of a `BETWEEN` or an element of an `IN` list, neither a row nor, in a
+/// comparison, a subquery.
+pub(in crate::sql) const ONE_VALUE: &str = "a row value compared with one value";
+
+/// Two rows of a form of different lengths, at the one that differs from the first.
+pub(in crate::sql) const LENGTHS: &str = "row values of different lengths";
+
+/// A subquery across a form over rows whose number of columns is not the row's length,
+/// at the form, once the subquery is planned.
+pub(in crate::sql) const SUBQUERY_COLUMNS: &str =
+    "a subquery of a different number of columns than the row value";
+
+/// An assignment to several columns whose value is neither a row value nor a subquery
+/// (`docs/sql-row-values-plan.md`, section 11), at the value.
+pub(in crate::sql) const ONE_ASSIGNED: &str = "several columns assigned one value";
+
+/// An assignment to several columns of a row value of another length, at the value.
+pub(in crate::sql) const LENGTH_ASSIGNED: &str =
+    "columns assigned a row value of a different length";
+
+/// [`check_supported`] for the value of an assignment to `n` columns, in `place`
+/// (`docs/sql-row-values-plan.md`, section 11): for one column the value's walk; for
+/// several a row value of `n` elements, each walked, or a subquery, walked as any; else
+/// [`ONE_ASSIGNED`] or [`LENGTH_ASSIGNED`], at the value.
+pub(in crate::sql) fn check_assigned(value: &Expr, n: usize, place: Place) -> Result<(), Error> {
+    if n == 1 {
+        return check_supported(value, place).map(|_| ());
+    }
+    match &value.kind {
+        ExprKind::Row(elements) if elements.len() == n => {
+            for element in elements {
+                check_supported(element, place)?;
+            }
+            Ok(())
+        }
+        ExprKind::Row(_) => Err(invalid_at(LENGTH_ASSIGNED, value.span)),
+        ExprKind::Subquery(_) => check_supported(value, place).map(|_| ()),
+        _ => Err(invalid_at(ONE_ASSIGNED, value.span)),
+    }
+}
+
 /// What the walk for unsupported forms meets: an expression, or a subquery, which is
-/// checked whole as a query is, where the walk meets it.
+/// checked whole as a query is, where the walk meets it; or an operand of a form over rows
+/// whose operand is a row of `len` elements, which is a row of that length, or, where
+/// `subquery`, a subquery (`docs/sql-row-values-plan.md`, section 5).
 enum Walked<'e> {
     Expr(&'e Expr),
     Query(&'e Query),
+    Against {
+        expr: &'e Expr,
+        len: usize,
+        subquery: bool,
+    },
+}
+
+/// Whether `op` is one of the six comparisons.
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    )
+}
+
+/// The elements of `expr`, if it is written as a row value.
+fn row_of(expr: &Expr) -> Option<&[Expr]> {
+    match &expr.kind {
+        ExprKind::Row(elements) => Some(elements),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a comparison one of whose operands is written as a row value: a form
+/// over rows (section 5, "One side written as a row").
+fn is_row_comparison(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Binary { left, op, right }
+        if is_comparison(*op) && (row_of(left).is_some() || row_of(right).is_some()))
 }
 
 /// Refuses the first form of expression in `expr` the layer does not run, in the
@@ -117,19 +202,45 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
                 crate::sql::plan::query::check(query)?;
                 continue;
             }
+            // The other side of a form over rows: a row of the length, whose elements are
+            // walked, or a subquery where one may stand, walked as any.
+            Walked::Against {
+                expr,
+                len,
+                subquery,
+            } => match &expr.kind {
+                ExprKind::Row(elements) if elements.len() == len => {
+                    let at = stack.len();
+                    stack.extend(elements.iter().map(|e| (Walked::Expr(e), inside)));
+                    stack[at..].reverse();
+                    continue;
+                }
+                ExprKind::Row(_) => return Err(invalid_at(LENGTHS, expr.span)),
+                ExprKind::Subquery(_) if subquery => expr,
+                _ => return Err(invalid_at(ONE_VALUE, expr.span)),
+            },
         };
+        // A row compared with a subquery is a subquery's form too.
         let subquery = matches!(
             expr.kind,
             ExprKind::Subquery(_)
                 | ExprKind::Exists(_)
                 | ExprKind::InSubquery { .. }
                 | ExprKind::Quantified { .. }
-        );
+        ) || is_row_comparison(expr)
+            && matches!(&expr.kind, ExprKind::Binary { left, right, .. }
+                if matches!(left.kind, ExprKind::Subquery(_))
+                    || matches!(right.kind, ExprKind::Subquery(_)));
         if subquery && place == Place::Window {
             return Err(Error::Unsupported {
                 what: "a subquery in LIMIT or OFFSET",
                 span: Some(expr.span),
             });
+        }
+        // A row the walk meets stands where no row may: the forms over rows take their
+        // rows' elements, never the row.
+        if let ExprKind::Row(_) = expr.kind {
+            return Err(invalid_at(ROW_STANDS, expr.span));
         }
         if let ExprKind::Function { name, .. } = &expr.kind
             && is_aggregate(name)
@@ -155,6 +266,11 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
         }
         // The operands, pushed so that the first written is taken first.
         let at = stack.len();
+        if let Some(operands) = row_form_operands(expr)? {
+            stack.extend(operands.into_iter().map(|w| (w, inside)));
+            stack[at..].reverse();
+            continue;
+        }
         let mut push = |e: &'e Expr| stack.push((Walked::Expr(e), inside));
         match &expr.kind {
             ExprKind::Unary { operand, .. } => push(operand),
@@ -211,6 +327,81 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
         stack[at..].reverse();
     }
     Ok(met)
+}
+
+/// What the walk takes of `expr` if it is a form over rows (`docs/sql-row-values-plan.md`,
+/// section 5), in the order written: its row's elements, never the row, then the other
+/// side, which must be a row of that length, or a subquery where one may stand; or, for an
+/// `IN` and a quantified comparison of a subquery, the subquery. `None` for any other
+/// form. A comparison whose row is on the right and whose left is one value is refused at
+/// the left, which is written first.
+fn row_form_operands(expr: &Expr) -> Result<Option<Vec<Walked<'_>>>, Error> {
+    fn elements(row: &[Expr]) -> Vec<Walked<'_>> {
+        row.iter().map(Walked::Expr).collect()
+    }
+    let against = |expr, len, subquery| Walked::Against {
+        expr,
+        len,
+        subquery,
+    };
+    Ok(Some(match &expr.kind {
+        ExprKind::Binary { left, op, right } if is_comparison(*op) => {
+            match (row_of(left), row_of(right)) {
+                (Some(l), _) => {
+                    let mut walked = elements(l);
+                    walked.push(against(&**right, l.len(), true));
+                    walked
+                }
+                (None, Some(r)) => {
+                    if !matches!(left.kind, ExprKind::Subquery(_)) {
+                        return Err(invalid_at(ONE_VALUE, left.span));
+                    }
+                    let mut walked = vec![Walked::Expr(left)];
+                    walked.extend(elements(r));
+                    walked
+                }
+                (None, None) => return Ok(None),
+            }
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => {
+            let Some(row) = row_of(expr) else {
+                return Ok(None);
+            };
+            let mut walked = elements(row);
+            walked.push(against(&**low, row.len(), false));
+            walked.push(against(&**high, row.len(), false));
+            walked
+        }
+        ExprKind::InList { expr, list, .. } => {
+            let Some(row) = row_of(expr) else {
+                return Ok(None);
+            };
+            let mut walked = elements(row);
+            walked.extend(list.iter().map(|e| against(e, row.len(), false)));
+            walked
+        }
+        ExprKind::InSubquery { expr, subquery, .. }
+        | ExprKind::Quantified {
+            left: expr,
+            subquery,
+            ..
+        } => {
+            let Some(row) = row_of(expr) else {
+                return Ok(None);
+            };
+            let mut walked = elements(row);
+            walked.push(Walked::Query(subquery));
+            walked
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// [`Error::Invalid`] of `what` at `span`.
+fn invalid_at(what: &'static str, span: Span) -> Error {
+    Error::Invalid { what, span }
 }
 
 /// What is refused of a form of expression, or `None` for one the layer runs. A call
@@ -643,6 +834,14 @@ impl<'a> Binder<'a> {
     /// Binds `expr`, which [`check_supported`] has let through.
     pub(in crate::sql) fn bind(&mut self, expr: &Expr) -> Bind {
         let form: fn(&mut Self, &Expr) -> Bind = match &expr.kind {
+            // The forms over rows (`docs/sql-row-values-plan.md`, section 5), by the node
+            // of their operand: each a function of its own.
+            ExprKind::Binary { .. } if is_row_comparison(expr) => Self::row_compare,
+            ExprKind::Between { expr: x, .. } if row_of(x).is_some() => Self::row_between,
+            ExprKind::InList { expr: x, .. } if row_of(x).is_some() => Self::row_in_list,
+            ExprKind::InSubquery { expr: x, .. } if row_of(x).is_some() => Self::row_in_subquery,
+            ExprKind::Quantified { left: x, .. } if row_of(x).is_some() => Self::row_quantified,
+            ExprKind::Row(_) => Self::row_value,
             ExprKind::Null
             | ExprKind::Boolean(_)
             | ExprKind::Integer(_)
@@ -882,6 +1081,339 @@ impl<'a> Binder<'a> {
         Ok(self.fold(bound, Some(Type::Boolean)))
     }
 
+    /// `(l1, ...) op (r1, ...)` (`docs/sql-row-values-plan.md`, sections 4 and 5): the
+    /// left operand's elements bound from the left, then the right's, each pair's
+    /// comparison settled as soon as its right element is bound, as `l op r` would be alone
+    /// (two types that do not compare are the operator's own [`Error::Type`], at the whole
+    /// form). Either side may be a subquery across from the row, planned in its place: a
+    /// row subquery, whose columns are a row of [`RowForm::Element`]s. `=` is bound to the
+    /// `AND` of the pairs and `<>` to their `OR`; the other four to [`RowForm::Compare`].
+    /// Not inlined, so that the frame of [`Self::compare`] stays as it was.
+    #[inline(never)]
+    fn row_compare(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Binary { left, op, right } = &expr.kind else {
+            unreachable!("row_compare() is given a comparison");
+        };
+        let (op, what) = comparison(*op);
+        let (l, pairs) = match &left.kind {
+            ExprKind::Subquery(query) => {
+                let n = row_of(right).map_or(0, <[Expr]>::len);
+                let refusal = (SUBQUERY_COLUMNS, expr.span);
+                let l = self.row_subquery(query, n, refusal, left.span)?;
+                let pairs = self.pairs(&l, right, what, expr.span)?;
+                (l, pairs)
+            }
+            _ => {
+                let l = self.row_elements(left)?;
+                let pairs = match &right.kind {
+                    ExprKind::Subquery(query) => {
+                        let refusal = (SUBQUERY_COLUMNS, expr.span);
+                        let r = self.row_subquery(query, l.len(), refusal, right.span)?;
+                        self.settled(&l, r, what, expr.span)?
+                    }
+                    _ => self.pairs(&l, right, what, expr.span)?,
+                };
+                (l, pairs)
+            }
+        };
+        Ok(self.row_comparison(op, l, pairs, expr.span))
+    }
+
+    /// `query`, a row subquery across a form over rows from a row of `n` elements, planned
+    /// (`docs/sql-row-values-plan.md`, section 6): of `n` columns, else
+    /// `columns` at `form` ([`SUBQUERY_COLUMNS`] at the form over rows); numbered once, at
+    /// `span`, its own; and its columns
+    /// as a row, each a [`RowForm::Element`] of its select item's type and with the
+    /// collation a sort key of the item would take, as `IN`'s column has.
+    pub(in crate::sql) fn row_subquery(
+        &mut self,
+        query: &Query,
+        n: usize,
+        (columns, form): (&'static str, Span),
+        span: Span,
+    ) -> Fails<Vec<Typed>> {
+        let (planned, captures) = self.subquery(query)?;
+        let output = planned.node.output();
+        if output.len() != n {
+            return Err(invalid(columns, form));
+        }
+        let columns: Vec<(Option<Type>, Option<Origin>)> = (output.iter().map(|o| o.ty))
+            .zip(planned.origins.iter().cloned())
+            .collect();
+        let subquery: Arc<Subquery> = Arc::from(self.numbered(planned.node, captures, span));
+        let elements = (columns.into_iter().enumerate())
+            .map(|(column, (ty, origin))| Typed {
+                bound: Box::new(Bound::Row(Box::new(RowForm::Element(RowColumn {
+                    subquery: subquery.clone(),
+                    column,
+                })))),
+                ty,
+                collation: origin.map(Box::new),
+            })
+            .collect();
+        Ok(elements)
+    }
+
+    /// The pairs of the row `l` and the row `r`, both bound, each settled as `pairs`
+    /// settles one.
+    fn settled(
+        &self,
+        l: &[Typed],
+        r: Vec<Typed>,
+        what: &'static str,
+        span: Span,
+    ) -> Fails<Vec<(Bound, By)>> {
+        let mut pairs = Vec::with_capacity(r.len());
+        for (x, e) in l.iter().zip(r) {
+            let by = self.by(x, &e, what, span)?;
+            pairs.push((*e.bound, by));
+        }
+        Ok(pairs)
+    }
+
+    /// `(x1, ...) [NOT] IN (subquery)` (`docs/sql-row-values-plan.md`, sections 5 and 6):
+    /// the operand's elements bound, then the subquery planned, of as many columns, each
+    /// compared with its element as `x = c` would be; a [`RowForm::InSubquery`].
+    #[inline(never)]
+    fn row_in_subquery(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::InSubquery {
+            expr: operand,
+            subquery: query,
+            negated,
+        } = &expr.kind
+        else {
+            unreachable!("row_in_subquery() is given IN (subquery)");
+        };
+        let x = self.row_elements(operand)?;
+        let what = "`IN` takes values of one type";
+        let (subquery, by) = self.row_compared(&x, query, what, expr.span)?;
+        let bound = Bound::Row(Box::new(RowForm::InSubquery {
+            operand: x.into_iter().map(|x| *x.bound).collect(),
+            subquery,
+            by,
+            negated: *negated,
+            span: expr.span,
+        }));
+        Ok(Typed::new(bound, Some(Type::Boolean)))
+    }
+
+    /// `(x1, ...) op ANY (subquery)` or `ALL` (`docs/sql-row-values-plan.md`, sections 5
+    /// and 6): as `IN`, each column compared with its element as `x op c` would be; `= ANY`
+    /// bound to the `IN` it is and `<> ALL` to `NOT IN`, the other ten to a
+    /// [`RowForm::Quantified`].
+    #[inline(never)]
+    fn row_quantified(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Quantified {
+            left: operand,
+            op,
+            quantifier,
+            subquery: query,
+        } = &expr.kind
+        else {
+            unreachable!("row_quantified() is given a quantified comparison");
+        };
+        let (op, what) = comparison(*op);
+        let all = *quantifier == Quantifier::All;
+        let x = self.row_elements(operand)?;
+        let (subquery, by) = self.row_compared(&x, query, what, expr.span)?;
+        let operand = x.into_iter().map(|x| *x.bound).collect();
+        let span = expr.span;
+        let form = match (op, all) {
+            (CompareOp::Eq, false) | (CompareOp::NotEq, true) => RowForm::InSubquery {
+                operand,
+                subquery,
+                by,
+                negated: all,
+                span,
+            },
+            _ => RowForm::Quantified {
+                operand,
+                op,
+                all,
+                subquery,
+                by,
+                span,
+            },
+        };
+        Ok(Typed::new(Bound::Row(Box::new(form)), Some(Type::Boolean)))
+    }
+
+    /// Plans `query`, the subquery of an `IN` or a quantified comparison whose operand is
+    /// the row `x`: of as many columns, else [`SUBQUERY_COLUMNS`] at `span`, the form's;
+    /// and how each element compares with its column `c`, as `x op c` would (`what` the
+    /// refusal of two types that do not compare, at `span`), with the item's collation as
+    /// a sort key of it takes it, as [`Self::compared`] has it for one value.
+    fn row_compared(
+        &mut self,
+        x: &[Typed],
+        query: &Query,
+        what: &'static str,
+        span: Span,
+    ) -> Fails<(Box<Subquery>, Vec<By>)> {
+        let (planned, captures) = self.subquery(query)?;
+        let output = planned.node.output();
+        if output.len() != x.len() {
+            return Err(invalid(SUBQUERY_COLUMNS, span));
+        }
+        let mut by = Vec::with_capacity(x.len());
+        for ((x, out), origin) in x.iter().zip(output).zip(&planned.origins) {
+            let c = Typed {
+                bound: Box::new(Bound::Const(Value::Null)),
+                ty: out.ty,
+                collation: origin.clone().map(Box::new),
+            };
+            by.push(self.by(x, &c, what, span)?);
+        }
+        let subquery = self.numbered(planned.node, captures, span);
+        Ok((subquery, by))
+    }
+
+    /// The elements of `operand`, a row of a form over rows, each bound, from the left.
+    fn row_elements(&mut self, operand: &Expr) -> Fails<Vec<Typed>> {
+        let Some(elements) = row_of(operand) else {
+            return Err(invalid(ONE_VALUE, operand.span));
+        };
+        let mut typed = Vec::with_capacity(elements.len());
+        for element in elements {
+            typed.push(self.bind(element)?);
+        }
+        Ok(typed)
+    }
+
+    /// The other side of a form over rows whose first row is `l`, a row of its length:
+    /// each element bound from the left and its pair's comparison settled at once, `what`
+    /// the refusal of two types that do not compare, at `span`, the form's.
+    fn pairs(
+        &mut self,
+        l: &[Typed],
+        other: &Expr,
+        what: &'static str,
+        span: Span,
+    ) -> Fails<Vec<(Bound, By)>> {
+        let Some(elements) = row_of(other) else {
+            return Err(invalid(ONE_VALUE, other.span));
+        };
+        if elements.len() != l.len() {
+            return Err(invalid(LENGTHS, other.span));
+        }
+        let mut pairs = Vec::with_capacity(elements.len());
+        for (x, element) in l.iter().zip(elements) {
+            let e = self.bind(element)?;
+            let by = self.by(x, &e, what, span)?;
+            pairs.push((*e.bound, by));
+        }
+        Ok(pairs)
+    }
+
+    /// The comparison `op` of the row `l` with the row of `pairs`: the `AND` of the pairs'
+    /// `=`, the `OR` of their `<>`, or a [`RowForm::Compare`]; folded.
+    fn row_comparison(
+        &self,
+        op: CompareOp,
+        l: Vec<Typed>,
+        pairs: Vec<(Bound, By)>,
+        span: Span,
+    ) -> Typed {
+        let logical = match op {
+            CompareOp::Eq => Some(LogicalOp::And),
+            CompareOp::NotEq => Some(LogicalOp::Or),
+            _ => None,
+        };
+        let bound = match logical {
+            Some(logical) => {
+                let operands = (l.into_iter().zip(pairs))
+                    .map(|(x, (e, by))| {
+                        let compare = Bound::Compare {
+                            op,
+                            left: x.bound,
+                            right: Box::new(e),
+                            by,
+                            span,
+                        };
+                        *self.fold(compare, Some(Type::Boolean)).bound
+                    })
+                    .collect();
+                Bound::Logical {
+                    op: logical,
+                    operands,
+                }
+            }
+            None => {
+                let (right, by) = pairs.into_iter().unzip();
+                Bound::Row(Box::new(RowForm::Compare {
+                    op,
+                    left: l.into_iter().map(|x| *x.bound).collect(),
+                    right,
+                    by,
+                    span,
+                }))
+            }
+        };
+        self.fold(bound, Some(Type::Boolean))
+    }
+
+    /// `x [NOT] BETWEEN low AND high` of rows (`docs/sql-row-values-plan.md`, section 5,
+    /// and its Implementation notes, "After the build"): `x`'s elements bound once, then
+    /// the low bound's and the high bound's, each pair settled at once; a
+    /// [`RowForm::Between`], which holds `x` once.
+    #[inline(never)]
+    fn row_between(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Between {
+            expr: operand,
+            low,
+            high,
+            negated,
+        } = &expr.kind
+        else {
+            unreachable!("row_between() is given a BETWEEN");
+        };
+        let what = "`BETWEEN` takes values of one type";
+        let x = self.row_elements(operand)?;
+        let low = self.pairs(&x, low, what, expr.span)?;
+        let high = self.pairs(&x, high, what, expr.span)?;
+        let bound = Bound::Row(Box::new(RowForm::Between {
+            operand: x.into_iter().map(|x| *x.bound).collect(),
+            low,
+            high,
+            negated: *negated,
+            span: expr.span,
+        }));
+        Ok(self.fold(bound, Some(Type::Boolean)))
+    }
+
+    /// `x [NOT] IN ((e11, ...), ...)` of rows (`docs/sql-row-values-plan.md`, section 5):
+    /// `x`'s elements bound, then each row of the list, each pair settled at once, as `x =
+    /// r` would be; a [`RowForm::In`].
+    #[inline(never)]
+    fn row_in_list(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::InList {
+            expr: operand,
+            list,
+            negated,
+        } = &expr.kind
+        else {
+            unreachable!("row_in_list() is given an IN list");
+        };
+        let what = "`IN` takes values of one type";
+        let x = self.row_elements(operand)?;
+        let mut rows = Vec::with_capacity(list.len());
+        for element in list {
+            rows.push(self.pairs(&x, element, what, expr.span)?);
+        }
+        let bound = Bound::Row(Box::new(RowForm::In {
+            operand: x.into_iter().map(|x| *x.bound).collect(),
+            list: rows,
+            negated: *negated,
+            span: expr.span,
+        }));
+        Ok(self.fold(bound, Some(Type::Boolean)))
+    }
+
+    /// A row value where no row may stand, should the binder meet one: the walk refuses it.
+    fn row_value(&mut self, expr: &Expr) -> Bind {
+        Err(invalid(ROW_STANDS, expr.span))
+    }
+
     fn arithmetic(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Binary { left, op, right } = &expr.kind else {
             unreachable!("arithmetic() is given a binary operator");
@@ -910,6 +1442,10 @@ impl<'a> Binder<'a> {
         Ok(self.fold(bound, ty))
     }
 
+    /// `AND` or `OR`, flat. A row `=`, or a row `BETWEEN` not negated, written as an operand
+    /// of an `AND` is bound to an `AND` of its own, whose conjuncts are taken into this one
+    /// in its place, as a row `<>` under an `OR` is (`docs/sql-row-values-plan.md`, section
+    /// 5), so that no conjunct of a bound `WHERE` is an `AND`, as none of a parsed one is.
     fn logical(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Logical { op, operands } = &expr.kind else {
             unreachable!("logical() is given AND or OR");
@@ -922,7 +1458,13 @@ impl<'a> Binder<'a> {
         for operand in operands {
             let typed = self.bind(operand)?;
             check(&typed, is_boolean, what, operand.span)?;
-            bound.push(*typed.bound);
+            match *typed.bound {
+                Bound::Logical {
+                    op: inner,
+                    operands,
+                } if inner == *op && of_pairs(*op, operand) => bound.extend(operands),
+                other => bound.push(other),
+            }
         }
         let bound = Bound::Logical {
             op: *op,
@@ -1549,6 +2091,29 @@ fn quantified_bound(
     }
 }
 
+/// Whether `operand`, an operand of an `op` list, is a form over rows bound to a list of
+/// that `op` whose operands the list takes in its place: a row `=` under an `AND`, a row
+/// `<>` under an `OR` (`docs/sql-row-values-plan.md`, section 5; a row `BETWEEN` is one
+/// form since the plan's "After the build"). By the tree alone.
+fn of_pairs(op: LogicalOp, operand: &Expr) -> bool {
+    match (&operand.kind, op) {
+        (
+            ExprKind::Binary {
+                op: BinaryOp::Eq, ..
+            },
+            LogicalOp::And,
+        )
+        | (
+            ExprKind::Binary {
+                op: BinaryOp::NotEq,
+                ..
+            },
+            LogicalOp::Or,
+        ) => is_row_comparison(operand),
+        _ => false,
+    }
+}
+
 /// The comparison `op`, one of the six, and the refusal of two values it does not
 /// compare: a comparison's and a quantified comparison's.
 fn comparison(op: BinaryOp) -> (CompareOp, &'static str) {
@@ -1614,6 +2179,19 @@ fn foldable(bound: &Bound) -> bool {
             operand.is_const() && list.iter().all(|(e, _)| e.is_const())
         }
         Bound::Call { args, .. } => args.iter().all(Bound::is_const),
+        Bound::Row(form) => match &**form {
+            RowForm::Compare { left, right, .. } => left.iter().chain(right).all(Bound::is_const),
+            RowForm::Between {
+                operand, low, high, ..
+            } => (operand.iter())
+                .chain(low.iter().chain(high).map(|(b, _)| b))
+                .all(Bound::is_const),
+            RowForm::In { operand, list, .. } => {
+                operand.iter().all(Bound::is_const)
+                    && list.iter().flatten().all(|(e, _)| e.is_const())
+            }
+            RowForm::InSubquery { .. } | RowForm::Quantified { .. } | RowForm::Element(_) => false,
+        },
         Bound::Like { value, pattern, .. } => {
             value.is_const()
                 && match &**pattern {

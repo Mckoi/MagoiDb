@@ -390,14 +390,14 @@ the partition and system tables, which read the schema as rows, joined by a comm
 planner's, by an estimate from their lengths; and `INSERT`, `UPDATE` and `DELETE` on one table of the partition, an
 `UPDATE` and a `DELETE` with the same `ORDER BY` and `LIMIT`, each gathering what it
 writes and then writing it with one batch call on `tables`, checked whole before its
-first edit. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column
-with a constant, or matches it with a `LIKE` pattern that starts with literal text,
+first edit. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column,
+or a row of an index's columns (`(a, b) > (?, ?)`), with a constant, or matches it with a `LIKE` pattern that starts with literal text,
 reads through one index, picked by a rule from the schema, and one with a `LIMIT` whose
 `ORDER BY` an index holds can read in its order and stop; any other reads its whole
 table. A join's later table is looked up through an index on the joined column for each
 row before it, or held in memory and tried row by row. Expressions are typed strictly when the plan is made, NULL is three-valued, a
 comparison is the order an index of `tables` keeps, and seventeen scalar functions,
-`LIKE` and five aggregates run. Every other statement is refused.
+`LIKE`, five aggregates and row values run. Every other statement is refused.
 
 | Call | What it does |
 | --- | --- |
@@ -529,7 +529,7 @@ Do not look for these, and do not write code that assumes them:
   read that is checked. In a `tables` partition no read is checked.
 - A query language beyond what `db::sql` runs. `tables` gives tables, rows and
   indexes, and calls on them, and `db::sql` runs its schema statements, writes on one
-  table, and queries with a `WHERE`, joins (no `FULL JOIN`), subqueries, aggregates,
+  table, and queries with a `WHERE`, joins (no `FULL JOIN`), subqueries, row values, aggregates,
   `GROUP BY`, `HAVING`, `DISTINCT`, an `ORDER BY` and a `LIMIT` ([`sql.md`](sql.md));
   there are no `UNION` or views, and no statistics for its planner
   ([`tables.md`](tables.md), section 10).

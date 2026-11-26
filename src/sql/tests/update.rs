@@ -291,3 +291,237 @@ fn an_update_with_a_tail() {
         .map(|(id, v)| vec![Value::Integer(id), Value::text(v)]);
     assert_eq!(rows, want);
 }
+
+/// An assignment to several columns (`docs/sql-row-values-plan.md`, section 11): one
+/// entry of the plan's `set` for each column, in the order written, its value a row's
+/// element or a column of a row subquery; `(a) = 1` is `a = 1`; the refusals, at the
+/// value, and a column named twice, in one list or across assignments.
+#[test]
+fn an_assignment_to_several_columns() {
+    let (_c, _magoi, db) = setup_tables("sql_update_several");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c INTEGER)",
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, x INTEGER, y TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        "INSERT INTO t VALUES (1, 1, 'a', 10), (2, 2, 'b', 20)",
+    )
+    .unwrap();
+    run(&mut tx, "INSERT INTO s VALUES (1, 100, 'x'), (2, 200, 'y')").unwrap();
+    // The plan: `set` in the order written, as for the assignments written apart.
+    let rows = plan(&tx, "UPDATE t SET (c, a) = (a + 1, 5), b = 'z'");
+    let apart = plan(&tx, "UPDATE t SET c       = a + 1, a = 5, b = 'z'");
+    assert_eq!(rows, apart);
+    assert!(
+        rows.contains("set: [(\"c\", Arithmetic") && rows.contains("(\"a\", Const(Integer(5)))"),
+        "{rows}"
+    );
+    assert_eq!(
+        plan(&tx, "UPDATE t SET (a) = 1"),
+        plan(&tx, "UPDATE t SET  a  = 1")
+    );
+    // A row subquery: an element of its one subquery for each column.
+    let shown = plan(
+        &tx,
+        "UPDATE t SET (a, b) = (SELECT x, y FROM s WHERE s.id = t.id)",
+    );
+    assert!(
+        shown.contains("set: [(\"a\", Row(Element(RowColumn { subquery: Subquery {"),
+        "{shown}"
+    );
+    assert_eq!(shown.matches("Row(Element").count(), 2, "{shown}");
+    assert!(
+        shown.contains("RowColumn { subquery: #0, column: 1 }"),
+        "{shown}"
+    );
+    // They run: the values against the row as read, each column its own.
+    let changed = |tx: &mut Tx<Sim>, text: &str| run(tx, text).unwrap().rows_changed();
+    assert_eq!(
+        changed(&mut tx, "UPDATE t SET (a, c) = (c, a) WHERE id = 1"),
+        1
+    );
+    assert_eq!(
+        changed(
+            &mut tx,
+            "UPDATE t SET (a, b) = (SELECT x, y FROM s WHERE s.id = t.id)"
+        ),
+        2
+    );
+    assert_eq!(
+        query(&mut tx, "SELECT id, a, b, c FROM t ORDER BY id"),
+        [
+            vec![int(1), int(100), Value::text("x"), int(1)],
+            vec![int(2), int(200), Value::text("y"), int(20)],
+        ]
+    );
+    // No row: NULLs.
+    assert_eq!(
+        changed(
+            &mut tx,
+            "UPDATE t SET (a, b) = (SELECT x, y FROM s WHERE s.id = 9) WHERE id = 2"
+        ),
+        1
+    );
+    assert_eq!(
+        query(&mut tx, "SELECT a, b FROM t WHERE id = 2"),
+        [[Value::Null, Value::Null]]
+    );
+    // The refusals.
+    let refused = |tx: &mut Tx<Sim>, text: &str| run(tx, text).unwrap_err();
+    for (text, what, at) in [
+        (
+            "UPDATE t SET (a, c) = 1",
+            "several columns assigned one value",
+            "1",
+        ),
+        (
+            "UPDATE t SET (a, c) = a + 1",
+            "several columns assigned one value",
+            "a + 1",
+        ),
+        (
+            "UPDATE t SET (a, c) = (1, 2, 3)",
+            "columns assigned a row value of a different length",
+            "(1, 2, 3)",
+        ),
+        (
+            "UPDATE t SET (a, c) = (SELECT x FROM s)",
+            "columns assigned a subquery of a different number of columns",
+            "(SELECT x FROM s)",
+        ),
+        (
+            "UPDATE t SET a = (1, 2)",
+            "a row value where one value stands",
+            "(1, 2)",
+        ),
+        (
+            "UPDATE t SET (a, c) = ((1, 2), 3)",
+            "a row value where one value stands",
+            "(1, 2)",
+        ),
+    ] {
+        match refused(&mut tx, text) {
+            sql::Error::Invalid { what: w, span } => {
+                let start = text.find(at).unwrap();
+                assert_eq!(
+                    (w, span),
+                    (what, sql::Span::new(start, start + at.len())),
+                    "{text}"
+                );
+            }
+            err => panic!("{text}: {err:?}"),
+        }
+    }
+    // A column named twice, in one list and across assignments, at the second.
+    for text in [
+        "UPDATE t SET (a, A) = (1, 2)",
+        "UPDATE t SET a = 1, (c, A) = (2, 3)",
+        "UPDATE t SET (c, a) = (2, 3), A = 1",
+    ] {
+        match refused(&mut tx, text) {
+            sql::Error::Name { kind, name, span } => {
+                let start = text.rfind('A').unwrap();
+                assert_eq!(
+                    (kind, name.as_str(), span),
+                    (
+                        sql::NameError::DuplicateColumn,
+                        "A",
+                        sql::Span::new(start, start + 1)
+                    ),
+                    "{text}"
+                );
+            }
+            err => panic!("{text}: {err:?}"),
+        }
+    }
+    // A value of the wrong type: at its element, or at the subquery.
+    for (text, at) in [
+        ("UPDATE t SET (a, b) = (1, 2)", "2"),
+        (
+            "UPDATE t SET (a, b) = (SELECT y, x FROM s)",
+            "(SELECT y, x FROM s)",
+        ),
+    ] {
+        match refused(&mut tx, text) {
+            sql::Error::Type { what, span, .. } => {
+                let start = text.rfind(at).unwrap();
+                assert_eq!(
+                    span,
+                    sql::Span::new(start, start + at.len()),
+                    "{text}: {what}"
+                );
+            }
+            err => panic!("{text}: {err:?}"),
+        }
+    }
+    // A subquery of two rows, at the subquery, when a row reaches it.
+    let text = "UPDATE t SET (a, b) = (SELECT x, y FROM s)";
+    match refused(&mut tx, text) {
+        sql::Error::Evaluation { what, span } => assert_eq!(
+            (what, span),
+            (
+                "a subquery of more than one row where a row value stands",
+                sql::Span::new(22, text.len())
+            )
+        ),
+        err => panic!("{err:?}"),
+    }
+}
+
+/// A correlated row subquery of an assignment to several columns is run once for each row
+/// of the target, however many columns it gives (`docs/sql-row-values-plan.md`, section
+/// 6), by the runs counted: this plan's way, not a rule of the results.
+#[test]
+fn a_row_subquery_is_run_once_a_row() {
+    let (_c, _magoi, db) = setup_tables("sql_update_several_runs");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        "INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0)",
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        "INSERT INTO s VALUES (1, 10, 11), (2, 20, 21), (3, 30, 31)",
+    )
+    .unwrap();
+    crate::sql::exec::note::runs();
+    let text = "UPDATE t SET (a, b) = (SELECT x, y FROM s WHERE s.id = t.id)";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 4);
+    assert_eq!(crate::sql::exec::note::runs(), 4);
+    assert_eq!(
+        query(&mut tx, "SELECT a, b FROM t ORDER BY id"),
+        [
+            [int(10), int(11)],
+            [int(20), int(21)],
+            [int(30), int(31)],
+            [Value::Null, Value::Null]
+        ]
+    );
+    // Uncorrelated: once a statement.
+    let text = "UPDATE t SET (b, a) = (SELECT x, y FROM s WHERE id = 1)";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 4);
+    assert_eq!(crate::sql::exec::note::runs(), 1);
+}
+
+fn int(i: i64) -> Value {
+    Value::Integer(i)
+}

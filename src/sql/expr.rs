@@ -36,6 +36,8 @@ pub(super) mod func;
 pub(super) mod like;
 pub(super) mod text;
 
+use std::sync::Arc;
+
 use sqlparse::Span;
 use sqlparse::ast::LogicalOp;
 
@@ -155,6 +157,99 @@ pub(super) enum Bound {
         operand: Box<Bound>,
         rest: Box<Quantified>,
     },
+    /// A form over row values that is not an `AND` or an `OR` of its pairs
+    /// (`docs/sql-row-values-plan.md`, section 11): boxed whole, so that the derived traits
+    /// of `Bound` hold one slot for it.
+    Row(Box<RowForm>),
+}
+
+/// A form over row values (`docs/sql-row-values-plan.md`, sections 4 and 11): what a row
+/// `=` and `<>` are not, which are bound to the `AND` and the `OR` of their pairs. Each
+/// pair compares as its two elements would alone, by its own `By`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum RowForm {
+    /// `(l1, ...) op (r1, ...)`, `op` one of `<`, `<=`, `>` and `>=`: the first pair that
+    /// is not equal decides, NULL if it holds a NULL; `by` for each pair.
+    Compare {
+        op: CompareOp,
+        left: Vec<Bound>,
+        right: Vec<Bound>,
+        by: Vec<By>,
+        span: Span,
+    },
+    /// `(x1, ...) [NOT] BETWEEN (l1, ...) AND (h1, ...)`: `x >= low AND x <= high`, each
+    /// bound's element with how it compares with the operand's element of its position.
+    /// The operand is held once and each of its elements evaluated at most once, when the
+    /// first pair that needs it is reached, so that a row `BETWEEN` nested through its
+    /// operand neither copies nor evaluates the level below twice.
+    Between {
+        operand: Vec<Bound>,
+        low: Vec<(Bound, By)>,
+        high: Vec<(Bound, By)>,
+        negated: bool,
+        span: Span,
+    },
+    /// `(x1, ...) [NOT] IN ((e11, ...), ...)`, each element with how it compares with the
+    /// operand's element of its position.
+    In {
+        operand: Vec<Bound>,
+        list: Vec<Vec<(Bound, By)>>,
+        negated: bool,
+        span: Span,
+    },
+    /// `(x1, ...) [NOT] IN (subquery)`, and `= ANY` and `<> ALL` (negated): each row of
+    /// the subquery compared with the operand pair by pair, by `by`.
+    InSubquery {
+        operand: Vec<Bound>,
+        subquery: Box<Subquery>,
+        by: Vec<By>,
+        negated: bool,
+        span: Span,
+    },
+    /// `(x1, ...) op ANY (subquery)` or `ALL`, never `= ANY` or `<> ALL`: each row of the
+    /// subquery compared with the operand as two rows are by `op`.
+    Quantified {
+        operand: Vec<Bound>,
+        op: CompareOp,
+        all: bool,
+        subquery: Box<Subquery>,
+        by: Vec<By>,
+        span: Span,
+    },
+    /// This column of a row subquery's one row, NULL for no row: a subquery across a
+    /// comparison from a row, or the value of an assignment to several columns. The
+    /// elements of one row subquery hold one number, so that one run gives them all.
+    Element(RowColumn),
+}
+
+/// A column of a row subquery (`docs/sql-row-values-plan.md`, section 11): the
+/// subquery, one plan shared by its columns, so that a row subquery's plan is held once
+/// however many of its columns are read and nested ones do not multiply; and the column.
+/// Its `Debug` form shows the subquery at its first column and only its number at the
+/// others; two are equal where they share the subquery or it is equal.
+#[derive(Clone)]
+pub(super) struct RowColumn {
+    pub(super) subquery: Arc<Subquery>,
+    pub(super) column: usize,
+}
+
+impl std::fmt::Debug for RowColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("RowColumn");
+        if self.column == 0 {
+            s.field("subquery", &*self.subquery);
+        } else {
+            s.field("subquery", &format_args!("#{}", self.subquery.id));
+        }
+        s.field("column", &self.column).finish()
+    }
+}
+
+impl PartialEq for RowColumn {
+    fn eq(&self, other: &Self) -> bool {
+        self.column == other.column
+            && (Arc::ptr_eq(&self.subquery, &other.subquery) || self.subquery == other.subquery)
+    }
 }
 
 /// A quantified comparison's parts but its operand: each value of the subquery's one
@@ -299,6 +394,13 @@ impl Bound {
             | Bound::Exists(subquery)
             | Bound::InSubquery { subquery, .. } => &subquery.captures,
             Bound::Quantified { rest, .. } => &rest.subquery.captures,
+            Bound::Row(form) => match &**form {
+                RowForm::InSubquery { subquery, .. } | RowForm::Quantified { subquery, .. } => {
+                    &subquery.captures
+                }
+                RowForm::Element(element) => &element.subquery.captures,
+                RowForm::Compare { .. } | RowForm::Between { .. } | RowForm::In { .. } => &[],
+            },
             _ => &[],
         }
     }
@@ -332,6 +434,26 @@ impl Bound {
                 stack.extend(list.iter().map(|(e, _)| e));
             }
             Bound::Call { args, .. } => stack.extend(args),
+            Bound::Row(form) => match &**form {
+                RowForm::Compare { left, right, .. } => {
+                    stack.extend(left);
+                    stack.extend(right);
+                }
+                RowForm::Between {
+                    operand, low, high, ..
+                } => {
+                    stack.extend(operand);
+                    stack.extend(low.iter().chain(high).map(|(e, _)| e));
+                }
+                RowForm::In { operand, list, .. } => {
+                    stack.extend(operand);
+                    stack.extend(list.iter().flatten().map(|(e, _)| e));
+                }
+                RowForm::InSubquery { operand, .. } | RowForm::Quantified { operand, .. } => {
+                    stack.extend(operand)
+                }
+                RowForm::Element(_) => {}
+            },
             Bound::Like { value, pattern, .. } => {
                 stack.push(value);
                 if let Pattern::Operands { pattern, escape } = &**pattern {

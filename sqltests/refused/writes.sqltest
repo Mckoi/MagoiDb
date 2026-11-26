@@ -169,3 +169,29 @@ test the-refusals-of-a-quantified-comparison {
                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
     @error Type "`=` takes two values of one type" TEXT, INTEGER
 }
+
+# An assignment to several columns takes a row value of as many elements or a subquery
+# of as many columns (docs/sql-row-values-plan.md, section 11): one value, or a row of
+# another length, is refused by the walk, at the value, before the target; a subquery of
+# another number of columns once it is planned.
+@setup t
+test the-refusals-of-an-assignment-to-several-columns {
+    UPDATE t SET (a, b) = 1;
+                          ^
+    @error Invalid "several columns assigned one value"
+    UPDATE nope SET (a, b) = (1, 2, 3);
+                             ^^^^^^^^^
+    @error Invalid "columns assigned a row value of a different length"
+    UPDATE t SET (a, b) = (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^
+    @error Invalid "columns assigned a subquery of a different number of columns"
+    UPDATE t SET (a, b) = ((1, 2), 'x');
+                           ^^^^^^
+    @error Invalid "a row value where one value stands"
+    UPDATE t SET a = (1, 2);
+                     ^^^^^^
+    @error Invalid "a row value where one value stands"
+    UPDATE t SET (a, nope) = (1, 'x');
+                     ^^^^
+    @error Name NoColumn "nope"
+}

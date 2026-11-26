@@ -70,6 +70,13 @@ pub(super) enum K {
     /// its position in the joined row, and its column of [`COLUMNS`], whose type and
     /// collation it has.
     Field(String, usize, usize),
+    /// Two rows of one length compared (`docs/sql-row-values-plan.md`, section 4), each
+    /// pair of elements comparable.
+    RowCmp(&'static str, Vec<E>, Vec<E>),
+    /// `x [NOT] BETWEEN low AND high` of rows, and whether `NOT` is written.
+    RowBetween(Vec<E>, Vec<E>, Vec<E>, bool),
+    /// `x [NOT] IN ((...), ...)` of rows, and whether `NOT` is written.
+    RowIn(Vec<E>, Vec<Vec<E>>, bool),
 }
 
 pub(super) fn e(kind: K) -> E {
@@ -114,6 +121,19 @@ impl E {
                     c.visit(f);
                 }
             }
+            K::RowCmp(_, l, r) => {
+                l.iter_mut().for_each(|a| a.visit(f));
+                r.iter_mut().for_each(|a| a.visit(f));
+            }
+            K::RowBetween(x, low, high, _) => {
+                for a in x.iter_mut().chain(low).chain(high) {
+                    a.visit(f);
+                }
+            }
+            K::RowIn(x, list, _) => {
+                x.iter_mut().for_each(|a| a.visit(f));
+                list.iter_mut().flatten().for_each(|a| a.visit(f));
+            }
         }
     }
 
@@ -142,6 +162,18 @@ impl E {
         match self.kind {
             K::Logic(true, list) => list.into_iter().flat_map(E::conjuncts).collect(),
             _ => vec![self],
+        }
+    }
+
+    /// The conjuncts the layer binds it to (`docs/sql-row-values-plan.md`, section 5): a
+    /// row `=` its pairs, in the order written; else itself (a row `BETWEEN` is one form).
+    /// A join places each where its own tables are read.
+    pub(super) fn bound_conjuncts(&self) -> Vec<E> {
+        match &self.kind {
+            K::RowCmp("=", l, r) => (l.iter().zip(r))
+                .map(|(a, b)| e(K::Cmp("=", Box::new(a.clone()), Box::new(b.clone()))))
+                .collect(),
+            _ => vec![self.clone()],
         }
     }
 
@@ -276,6 +308,9 @@ impl Gen<'_> {
                     let list = (0..n).map(|_| self.of(Type::Boolean, d)).collect();
                     e(K::Logic(self.rng.one_in(2), list))
                 }
+                2 | 3 if self.rng.one_in(5) => self.row_cmp(d),
+                6 if self.rng.one_in(4) => self.row_between(d),
+                7 if self.rng.one_in(4) => self.row_in(d),
                 2 | 3 => {
                     let (a, b) = self.comparable(d);
                     let op = self.pick(&["=", "<>", "<", "<=", ">", ">="]);
@@ -517,6 +552,38 @@ impl Gen<'_> {
         (x, y)
     }
 
+    /// Two rows of two or three elements compared by one of the six operators
+    /// (`docs/sql-row-values-plan.md`, section 4), each pair comparable.
+    fn row_cmp(&mut self, d: u32) -> E {
+        let n = 2 + self.rng.below(2);
+        let (l, r) = (0..n).map(|_| self.comparable(d)).unzip();
+        let op = self.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        e(K::RowCmp(op, l, r))
+    }
+
+    /// `x [NOT] BETWEEN low AND high` of rows of two or three elements.
+    fn row_between(&mut self, d: u32) -> E {
+        let n = 2 + self.rng.below(2);
+        let (x, low): (Vec<E>, Vec<E>) = (0..n).map(|_| self.comparable(d)).unzip();
+        let high = x.iter().map(|x| self.like(x, d)).collect();
+        e(K::RowBetween(x, low, high, self.rng.one_in(2)))
+    }
+
+    /// `x [NOT] IN (...)` of rows of two or three elements: one row to three, or none.
+    fn row_in(&mut self, d: u32) -> E {
+        let n = 2 + self.rng.below(2);
+        let (x, first): (Vec<E>, Vec<E>) = (0..n).map(|_| self.comparable(d)).unzip();
+        let mut list = vec![first];
+        for _ in 0..self.rng.below(3) {
+            let row = x.iter().map(|x| self.like(x, d)).collect();
+            list.push(row);
+        }
+        if self.rng.one_in(8) {
+            list.clear();
+        }
+        e(K::RowIn(x, list, self.rng.one_in(2)))
+    }
+
     /// Another operand that compares with `x`.
     fn like(&mut self, x: &E, d: u32) -> E {
         let ty = match type_of(x) {
@@ -556,8 +623,23 @@ pub(super) fn type_of(x: &E) -> Option<Type> {
         | K::IsBool(..)
         | K::Between(..)
         | K::In(..)
-        | K::Like(..) => Some(Type::Boolean),
+        | K::Like(..)
+        | K::RowCmp(..)
+        | K::RowBetween(..)
+        | K::RowIn(..) => Some(Type::Boolean),
     }
+}
+
+/// `(e1, e2, ...)`, written.
+fn write_row(row: &mut [E], out: &mut String) {
+    out.push('(');
+    for (k, a) in row.iter_mut().enumerate() {
+        if k > 0 {
+            out.push_str(", ");
+        }
+        write(a, out);
+    }
+    out.push(')');
 }
 
 // Writing.
@@ -662,6 +744,38 @@ pub(super) fn write(x: &mut E, out: &mut String) {
                 write(a, out);
             }
             out.push(')');
+        }
+        K::RowCmp(op, l, r) => {
+            out.push('(');
+            write_row(l, out);
+            out.push_str(&format!(" {op} "));
+            write_row(r, out);
+            out.push(')');
+        }
+        K::RowBetween(x, low, high, negated) => {
+            out.push('(');
+            write_row(x, out);
+            out.push_str(if *negated {
+                " NOT BETWEEN "
+            } else {
+                " BETWEEN "
+            });
+            write_row(low, out);
+            out.push_str(" AND ");
+            write_row(high, out);
+            out.push(')');
+        }
+        K::RowIn(x, list, negated) => {
+            out.push('(');
+            write_row(x, out);
+            out.push_str(if *negated { " NOT IN (" } else { " IN (" });
+            for (k, row) in list.iter_mut().enumerate() {
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                write_row(row, out);
+            }
+            out.push_str("))");
         }
         K::Like(value, pattern, escape, negated) => {
             out.push('(');
@@ -848,6 +962,53 @@ pub(super) fn eval(x: &E, row: &[Value]) -> R {
             }
             v
         }
+        K::RowCmp(op, l, r) => from_truth(row_cmp(op, l, r, row)?),
+        K::RowBetween(x, low, high, negated) => {
+            // `x >= low AND x <= high`. `x`'s elements are evaluated again for the second,
+            // where the layer keeps them: the same values, and an element that fails fails
+            // where the first comparison reached it, or the second first reaches it.
+            let lower = row_cmp(">=", x, low, row)?;
+            let within = if lower == Some(false) {
+                Some(false)
+            } else {
+                match (lower, row_cmp("<=", x, high, row)?) {
+                    (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                }
+            };
+            from_truth(within.map(|w| w != *negated))
+        }
+        K::RowIn(x, list, negated) => {
+            if list.is_empty() {
+                return Ok(Value::Boolean(*negated));
+            }
+            let mut vx = Vec::with_capacity(x.len());
+            for a in x {
+                vx.push(eval(a, row)?);
+            }
+            let mut unknown = false;
+            'rows: for y in list {
+                let mut row_unknown = false;
+                for ((a, va), b) in x.iter().zip(&vx).zip(y) {
+                    let vb = eval(b, row)?;
+                    match order(va, &vb, collation(a, b)) {
+                        Some(Ordering::Equal) => {}
+                        Some(_) => continue 'rows,
+                        None => row_unknown = true,
+                    }
+                }
+                if !row_unknown {
+                    return Ok(Value::Boolean(!*negated));
+                }
+                unknown = true;
+            }
+            if unknown {
+                Value::Null
+            } else {
+                Value::Boolean(*negated)
+            }
+        }
         K::Like(value, pattern, escape, negated) => {
             let v = eval(value, row)?;
             let p = eval(pattern, row)?;
@@ -889,6 +1050,36 @@ pub(super) fn eval(x: &E, row: &[Value]) -> R {
             let v: Vec<char> = v.chars().collect();
             Value::Boolean(like_matches(&v, &tokens, nocase) != *negated)
         }
+    })
+}
+
+/// Two rows compared by `op`, by section 4's tables: `=` the `AND` of the pairs and `<>`
+/// their `OR`, each stopping where it is decided; the other four stopping at the first
+/// pair that is not equal, NULL if it holds a NULL. Each pair's left element, then its
+/// right, evaluated as it is reached.
+fn row_cmp(op: &str, l: &[E], r: &[E], row: &[Value]) -> Result<Option<bool>, Failure> {
+    let mut unknown = false;
+    for (a, b) in l.iter().zip(r) {
+        let (va, vb) = (eval(a, row)?, eval(b, row)?);
+        let o = order(&va, &vb, collation(a, b));
+        match op {
+            "=" | "<>" => match o.map(|o| holds(op, o)) {
+                Some(decides) if decides == (op == "<>") => return Ok(Some(decides)),
+                Some(_) => {}
+                None => unknown = true,
+            },
+            _ => match o {
+                None => return Ok(None),
+                Some(Ordering::Equal) => {}
+                Some(o) => return Ok(Some(holds(op, o))),
+            },
+        }
+    }
+    Ok(match op {
+        "=" | "<>" if unknown => None,
+        "=" => Some(true),
+        "<>" => Some(false),
+        _ => Some(holds(op, Ordering::Equal)),
     })
 }
 
@@ -1364,6 +1555,15 @@ fn setup(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) {
     }
 }
 
+/// Whether `x` holds a form over rows.
+pub(super) fn has_row(x: &mut E) -> bool {
+    let mut found = false;
+    x.visit(&mut |k| {
+        found |= matches!(k, K::RowCmp(..) | K::RowBetween(..) | K::RowIn(..));
+    });
+    found
+}
+
 #[test]
 fn the_layer_agrees_with_a_reference() {
     let (_c, _magoi, db) = setup_tables("sql_model_reference");
@@ -1372,9 +1572,9 @@ fn the_layer_agrees_with_a_reference() {
     let rows = rows(&mut rng, 14);
     setup(&mut tx, &rows);
     let (mut failed, mut kept) = (0, 0);
-    let (mut calls, mut likes) = (0, 0);
+    let (mut calls, mut likes, mut rows_of) = (0, 0, 0);
     let mut errors: std::collections::BTreeMap<&str, usize> = Default::default();
-    for _ in 0..600 {
+    for _ in 0..800 {
         let mut g = Gen { rng: &mut rng };
         let mut filter = g.of(Type::Boolean, 4);
         let n = 1 + g.rng.below(3);
@@ -1409,14 +1609,21 @@ fn the_layer_agrees_with_a_reference() {
                 .any(|f| text.contains(&format!("{f}("))),
         );
         likes += usize::from(text.contains(" LIKE "));
+        rows_of += usize::from(
+            std::iter::once(&mut filter)
+                .chain(&mut outputs)
+                .any(has_row),
+        );
     }
     // Both outcomes are reached often, and the calls and `LIKE`s with them.
     eprintln!(
-        "reference: {failed} of 600 failed, {kept} rows kept, {calls} with calls, {likes} with LIKE"
+        "reference: {failed} of 800 failed, {kept} rows kept, {calls} with calls, {likes} with LIKE"
     );
     eprintln!("reference: {errors:?}");
     assert!(failed > 30 && kept > 300, "failed {failed}, kept {kept}");
     assert!(calls > 300 && likes > 100, "calls {calls}, likes {likes}");
+    eprintln!("reference: {rows_of} with forms over rows");
+    assert!(rows_of > 60, "rows {rows_of}");
     for what in [
         "a LIKE escape that is not one character",
         "a LIKE pattern that ends in its escape",

@@ -152,3 +152,41 @@ fn the_plan() {
     assert!(debug.contains("captures: []"), "{debug}");
     let _ = int(0);
 }
+
+/// An assignment to several columns from a row subquery (`docs/sql-row-values-plan.md`,
+/// section 11), reading the target and another table, against the rows worked out by
+/// hand: each row's values from the rows as the statement found them.
+#[test]
+fn an_assignment_of_a_row_subquery() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_writes_rows");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // `b`'s rows of `a`'s id, but the second: (1, 100, 'ANN') and (2, 300, 'Bob').
+    run(
+        &mut tx,
+        "UPDATE a SET (x, name) = (SELECT y, name FROM b WHERE b.a_id = a.id AND b.id <> 2)",
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut tx, "SELECT id, x, name FROM a ORDER BY id"),
+        [
+            vec![int(1), int(100), Value::text("ANN")],
+            vec![int(2), int(300), Value::text("Bob")],
+            vec![int(3), Value::Null, Value::Null],
+        ]
+    );
+    // The target as found: each row the next one's `x`, the last none.
+    run(
+        &mut tx,
+        "UPDATE a SET (name, x) = (SELECT 'n', o.x FROM a o WHERE o.id = a.id + 1)",
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut tx, "SELECT id, x, name FROM a ORDER BY id"),
+        [
+            vec![int(1), int(300), Value::text("n")],
+            vec![int(2), Value::Null, Value::text("n")],
+            vec![int(3), Value::Null, Value::Null],
+        ]
+    );
+}

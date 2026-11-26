@@ -201,3 +201,88 @@ fn parameters_in_a_quantified_comparison() {
         [[int(1)]]
     );
 }
+
+/// A parameter in a row's elements, on each side, in a list's rows and in a `BETWEEN`'s
+/// bounds (`docs/sql-row-values-plan.md`, section 2), numbered by the text, each bound
+/// once, a row `BETWEEN`'s operand among them.
+#[test]
+fn parameters_in_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_params_rows");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER)",
+        "INSERT INTO a VALUES (1, 10, 1), (2, 10, 2), (3, 20, 1)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(text).unwrap(), &Params::new()).unwrap();
+    }
+    let int = Value::Integer;
+    let rows = |tx: &mut _, text: &str, p: &Params| {
+        let prepared = sql::prepare(text).unwrap();
+        sql::execute(tx, &prepared, p).unwrap().rows().to_vec()
+    };
+    let text = "SELECT id FROM a WHERE (x, y) > (?, ?) ORDER BY id";
+    assert_eq!(
+        rows(&mut tx, text, &Params::positional([int(10), int(1)])),
+        [[int(2)], [int(3)]]
+    );
+    let text = "SELECT id FROM a WHERE (?, ?2) = (x, y) ORDER BY id";
+    assert_eq!(
+        rows(&mut tx, text, &Params::positional([int(20), int(1)])),
+        [[int(3)]]
+    );
+    let text = "SELECT id FROM a WHERE (x, y) IN ((?, 1), (:x, ?)) ORDER BY id";
+    let params = Params::positional([int(20), int(2)]).named(":x", int(10));
+    assert_eq!(rows(&mut tx, text, &params), [[int(2)], [int(3)]]);
+    // The operand of a row `BETWEEN` is bound once: `?` there is 1, and the bounds take
+    // 2 to 5.
+    let text = "SELECT id FROM a WHERE (x, y + ?) BETWEEN (?, ?) AND (?, ?) ORDER BY id";
+    let params = Params::positional([int(0), int(10), int(2), int(20), int(0)]);
+    assert_eq!(rows(&mut tx, text, &params), [[int(2)]]);
+    let params = Params::positional([int(1), int(10), int(2), int(20), int(0)]);
+    assert_eq!(rows(&mut tx, text, &params), [[int(1)], [int(2)]]);
+    // Numbered by the text, not in the order bound: the select item's row is bound after
+    // the subquery in `FROM` written after it, and its bare `?`s are 1 and 2 all the same.
+    let text = "SELECT s.x FROM a, (SELECT ? AS x FROM a WHERE id = 1) s WHERE (a.x, a.y) = (?, ?) ORDER BY a.id";
+    let params = Params::positional([int(7), int(10), int(2)]);
+    assert_eq!(rows(&mut tx, text, &params), [[int(7)]]);
+    let text = "SELECT (?, ?) < (s.x, 1) FROM (SELECT ? AS x FROM a WHERE id = 1) s";
+    let params = Params::positional([int(1), int(2), int(3)]);
+    assert_eq!(rows(&mut tx, text, &params), [[Value::Boolean(true)]]);
+    // In row subqueries and an assignment to several columns, numbered by the text: any
+    // other numbering finds no row.
+    let text = "SELECT id FROM a WHERE (x, y) = (SELECT ?, ? FROM a WHERE id = ?)";
+    let params = Params::positional([int(10), int(2), int(1)]);
+    assert_eq!(rows(&mut tx, text, &params), [[int(2)]]);
+    let text = "SELECT id FROM a WHERE (x, ?) IN (SELECT x, ? + 1 FROM a WHERE id = ?) ORDER BY id";
+    let params = Params::positional([int(8), int(7), int(2)]);
+    assert_eq!(rows(&mut tx, text, &params), [[int(1)], [int(2)]]);
+    let text = "UPDATE a SET (x, y) = (?, ?) WHERE id = ?";
+    let params = Params::positional([int(30), int(5), int(3)]);
+    let prepared = sql::prepare(text).unwrap();
+    let changed = sql::execute(&mut tx, &prepared, &params)
+        .unwrap()
+        .rows_changed();
+    assert_eq!(changed, 1);
+    let text = "SELECT x, y FROM a WHERE id = 3";
+    assert_eq!(rows(&mut tx, text, &Params::new()), [[int(30), int(5)]]);
+    let text = "UPDATE a SET (x, y) = (SELECT ?, y FROM a WHERE id = ?) WHERE id = ?";
+    let params = Params::positional([int(40), int(1), int(2)]);
+    let prepared = sql::prepare(text).unwrap();
+    let changed = sql::execute(&mut tx, &prepared, &params)
+        .unwrap()
+        .rows_changed();
+    assert_eq!(changed, 1);
+    let text = "SELECT x, y FROM a WHERE id = 2";
+    assert_eq!(rows(&mut tx, text, &Params::new()), [[int(40), int(1)]]);
+    // A value no parameter of a row uses is refused.
+    let prepared = sql::prepare("SELECT id FROM a WHERE (x, y) = (?, ?)").unwrap();
+    let err = sql::execute(
+        &mut tx,
+        &prepared,
+        &Params::positional([int(1), int(2), int(3)]),
+    );
+    assert!(
+        matches!(err, Err(crate::sql::Error::Parameter { .. })),
+        "{err:?}"
+    );
+}

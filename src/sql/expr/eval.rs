@@ -29,7 +29,7 @@ use sqlparse::ast::LogicalOp;
 use super::func::{self, Function};
 use super::like::{self, Pattern};
 use super::text;
-use super::{ArithmeticOp, Bound, By, CompareOp, Fails, Subquery, cast};
+use super::{ArithmeticOp, Bound, By, CompareOp, Fails, RowForm, Subquery, cast};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
 use crate::sql::plan::Derived;
@@ -38,6 +38,9 @@ type Evaluated<'a> = Fails<Cow<'a, Value>>;
 
 /// The function that evaluates a form.
 type Form = for<'a> fn(&'a Bound, &'a [Value], &Env<'a>) -> Evaluated<'a>;
+
+/// The function that evaluates a form over rows.
+type OfRows = for<'a> fn(&'a RowForm, &'a [Value], &Env<'a>) -> Evaluated<'a>;
 
 /// What an expression is evaluated in (`docs/sql-subqueries-plan.md`, section 7): the
 /// handle's collations, the values captured by the query being run, and what runs a
@@ -113,6 +116,276 @@ pub(in crate::sql) trait Subqueries {
     /// The rows of a subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10), in
     /// its query's order: run when it is first read, and kept for the statement.
     fn derived(&self, derived: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error>;
+
+    /// A row subquery's one row for `row` (`docs/sql-row-values-plan.md`, section 6): its
+    /// columns' values, NULLs for no row, an error for a second. Run when an element is
+    /// first reached, and kept: an uncorrelated one's for the statement, a correlated
+    /// one's with the captured values it was run for, the last.
+    fn row(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Rc<Vec<Value>>>;
+
+    /// The rows of an uncorrelated subquery of several columns, by `by`, each pair's: run
+    /// when first asked for, and kept; for an `IN` and a quantified comparison of a row,
+    /// and for a read made from them.
+    fn row_set(
+        &self,
+        subquery: &Subquery,
+        by: &[By],
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Rc<RowSet>>;
+
+    /// `x IN (subquery)` of a row `x`, evaluated, for `row`: TRUE if a row of the subquery
+    /// equals it, every pair TRUE by its `by`; else NULL if one row's comparison is NULL;
+    /// else FALSE, and FALSE for no rows.
+    fn contains_row(
+        &self,
+        subquery: &Subquery,
+        x: &[Value],
+        by: &[By],
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>>;
+
+    /// `x op ANY (subquery)` or `ALL` of a row `x`, evaluated, for `row`, by `how`.
+    fn quantified_row(
+        &self,
+        subquery: &Subquery,
+        x: &[Value],
+        how: &RowHow<'_>,
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>>;
+}
+
+/// Two rows compared by `op` (`docs/sql-row-values-plan.md`, section 4), their values in
+/// hand: `=` the `AND` of the pairs and `<>` their `OR`; the other four by the first pair
+/// that is not equal, NULL if it holds a NULL.
+pub(in crate::sql) fn compare_rows(
+    op: CompareOp,
+    x: &[Value],
+    r: &[Value],
+    by: &[By],
+    span: Span,
+    collations: &Collations,
+) -> Fails<Option<bool>> {
+    let mut null = false;
+    for ((a, b), by) in x.iter().zip(r).zip(by) {
+        let o = order(by, a, b, span, collations)?;
+        match (op, o) {
+            (CompareOp::Eq, Some(Ordering::Equal)) | (CompareOp::NotEq, Some(Ordering::Equal)) => {}
+            (CompareOp::Eq, Some(_)) => return Ok(Some(false)),
+            (CompareOp::NotEq, Some(_)) => return Ok(Some(true)),
+            (CompareOp::Eq | CompareOp::NotEq, None) => null = true,
+            (_, None) => return Ok(None),
+            (_, Some(Ordering::Equal)) => {}
+            (_, Some(o)) => return Ok(Some(holds(op, o))),
+        }
+    }
+    Ok(match op {
+        CompareOp::Eq | CompareOp::NotEq if null => None,
+        _ => Some(holds(op, Ordering::Equal)),
+    })
+}
+
+/// How a quantified comparison of rows compares (`docs/sql-row-values-plan.md`, section
+/// 6): its operator, its quantifier and each pair's `By`, which travel as one value.
+pub(in crate::sql) struct RowHow<'a> {
+    pub(in crate::sql) op: CompareOp,
+    /// `ALL`, else `ANY`.
+    pub(in crate::sql) all: bool,
+    pub(in crate::sql) by: &'a [By],
+}
+
+impl RowHow<'_> {
+    /// Whether `x op r`, the comparison of two rows, decides it: TRUE decides an `ANY`,
+    /// FALSE an `ALL`. `None` where the comparison is NULL.
+    pub(in crate::sql) fn decides(
+        &self,
+        x: &[Value],
+        r: &[Value],
+        span: Span,
+        collations: &Collations,
+    ) -> Fails<Option<bool>> {
+        let c = compare_rows(self.op, x, r, self.by, span, collations)?;
+        Ok(c.map(|c| c != self.all))
+    }
+
+    /// The answer where no row decided it: NULL if one comparison was NULL, else FALSE for
+    /// `ANY` and TRUE for `ALL`, which is also the answer over no rows.
+    pub(in crate::sql) fn undecided(&self, null: bool) -> Option<bool> {
+        (!null).then_some(self.all)
+    }
+}
+
+/// The rows an uncorrelated subquery of several columns gave, for `IN` and for a
+/// quantified comparison of a row (`docs/sql-row-values-plan.md`, section 6).
+pub(in crate::sql) struct RowSet {
+    /// The rows with no NULL, each once, sorted element by element: each element in its
+    /// own type's order, TEXT by its pair's collation.
+    complete: Vec<Vec<Value>>,
+    /// The rows that hold a NULL, each once.
+    partial: Vec<Vec<Value>>,
+}
+
+impl RowSet {
+    /// The set of `rows`, each compared with an operand by `by`, each pair's.
+    pub(in crate::sql) fn of(rows: Vec<Vec<Value>>, by: &[By], collations: &Collations) -> RowSet {
+        // NULL first, then each element in its own type's order, TEXT by its pair's
+        // collation: a total order, so that equal rows sort side by side.
+        let cmp = |a: &Vec<Value>, b: &Vec<Value>| {
+            for ((x, y), by) in a.iter().zip(b).zip(by) {
+                let o = match (x.is_null(), y.is_null()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => {
+                        let collation = match by {
+                            By::Index(collation) => collation.as_deref(),
+                            By::Numbers => None,
+                        };
+                        collations
+                            .compare(collation, x, y)
+                            .expect("a column's values, of one type, in a collation the handle has")
+                    }
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            Ordering::Equal
+        };
+        let (mut partial, mut complete): (Vec<_>, Vec<_>) =
+            (rows.into_iter()).partition(|r: &Vec<Value>| r.iter().any(Value::is_null));
+        for rows in [&mut complete, &mut partial] {
+            rows.sort_by(cmp);
+            rows.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
+        }
+        RowSet { complete, partial }
+    }
+
+    /// Whether the subquery gave no row.
+    pub(in crate::sql) fn is_empty(&self) -> bool {
+        self.complete.is_empty() && self.partial.is_empty()
+    }
+
+    /// The rows with no NULL, sorted, each once: a read made from the set reads them as
+    /// points (`docs/sql-row-values-plan.md`, section 7).
+    pub(in crate::sql) fn complete(&self) -> &[Vec<Value>] {
+        &self.complete
+    }
+
+    /// `x IN (the rows)`, by `by` (section 6's table): FALSE over no rows; a complete `x`
+    /// searched for among the complete rows, TRUE if found; else NULL if a row equals it
+    /// wherever neither is NULL, the partial rows for a complete `x` and every row for a
+    /// partial one; else FALSE.
+    pub(in crate::sql) fn contains(
+        &self,
+        x: &[Value],
+        by: &[By],
+        span: Span,
+        collations: &Collations,
+    ) -> Fails<Option<bool>> {
+        if self.is_empty() {
+            return Ok(Some(false));
+        }
+        let complete = !x.iter().any(Value::is_null);
+        if complete {
+            let (mut low, mut high) = (0, self.complete.len());
+            while low < high {
+                let mid = (low + high) / 2;
+                match row_order(&self.complete[mid], x, by, span, collations)? {
+                    Ordering::Less => low = mid + 1,
+                    Ordering::Greater => high = mid,
+                    Ordering::Equal => return Ok(Some(true)),
+                }
+            }
+        }
+        let others = if complete {
+            &self.complete[..0]
+        } else {
+            &self.complete[..]
+        };
+        for r in others.iter().chain(&self.partial) {
+            if compare_rows(CompareOp::Eq, x, r, by, span, collations)? != Some(false) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(false))
+    }
+
+    /// `x op ANY` or `x op ALL` of the rows, by `how` (section 6): over no rows FALSE for
+    /// `ANY` and TRUE for `ALL`; a complete `x` against the first and the last complete
+    /// rows, by the quantified plan's "From the edges", then each partial row until one
+    /// decides; a partial `x` against every row until one decides; then NULL if a
+    /// comparison was NULL, else FALSE for `ANY` and TRUE for `ALL`.
+    pub(in crate::sql) fn answer(
+        &self,
+        x: &[Value],
+        how: &RowHow<'_>,
+        span: Span,
+        collations: &Collations,
+    ) -> Fails<Option<bool>> {
+        if self.is_empty() {
+            return Ok(Some(how.all));
+        }
+        let complete = !x.iter().any(Value::is_null);
+        if complete
+            && let (Some(least), Some(greatest)) = (self.complete.first(), self.complete.last())
+        {
+            let holds = |r: &[Value]| -> Fails<bool> {
+                let c = compare_rows(how.op, x, r, how.by, span, collations)?;
+                Ok(c.expect("two rows with no NULL"))
+            };
+            let decided = match (how.op, how.all) {
+                (CompareOp::Lt | CompareOp::LtEq, false) => holds(greatest)?,
+                (CompareOp::Gt | CompareOp::GtEq, false) => holds(least)?,
+                (CompareOp::Lt | CompareOp::LtEq, true) => !holds(least)?,
+                (CompareOp::Gt | CompareOp::GtEq, true) => !holds(greatest)?,
+                (CompareOp::NotEq, false) => holds(least)? || holds(greatest)?,
+                (CompareOp::Eq, true) => !holds(least)? || !holds(greatest)?,
+                (CompareOp::Eq, false) | (CompareOp::NotEq, true) => {
+                    unreachable!("`= ANY` and `<> ALL` are bound to `IN`")
+                }
+            };
+            if decided {
+                return Ok(Some(!how.all));
+            }
+        }
+        let others = if complete {
+            &self.complete[..0]
+        } else {
+            &self.complete[..]
+        };
+        let mut null = false;
+        for r in others.iter().chain(&self.partial) {
+            match how.decides(x, r, span, collations)? {
+                Some(true) => return Ok(Some(!how.all)),
+                Some(false) => {}
+                None => null = true,
+            }
+        }
+        Ok(how.undecided(null))
+    }
+}
+
+/// How the complete row `r` and the complete row `x` compare, element by element by
+/// `by`: the order the complete rows of a [`RowSet`] are sorted in.
+fn row_order(
+    r: &[Value],
+    x: &[Value],
+    by: &[By],
+    span: Span,
+    collations: &Collations,
+) -> Fails<Ordering> {
+    for ((a, b), by) in r.iter().zip(x).zip(by) {
+        match order(by, a, b, span, collations)?.expect("neither is NULL") {
+            Ordering::Equal => {}
+            o => return Ok(o),
+        }
+    }
+    Ok(Ordering::Equal)
 }
 
 /// The values an uncorrelated `IN`'s subquery gave: each once, in the order of the
@@ -372,6 +645,38 @@ impl Subqueries for NoSubqueries {
     fn derived(&self, _: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error> {
         unreachable!("nothing evaluated when the plan is made reads a source")
     }
+
+    fn row(&self, _: &Subquery, _: &[Value], _: &Env<'_>) -> Fails<Rc<Vec<Value>>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn row_set(&self, _: &Subquery, _: &[By], _: &[Value], _: &Env<'_>) -> Fails<Rc<RowSet>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn contains_row(
+        &self,
+        _: &Subquery,
+        _: &[Value],
+        _: &[By],
+        _: Span,
+        _: &[Value],
+        _: &Env<'_>,
+    ) -> Fails<Option<bool>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn quantified_row(
+        &self,
+        _: &Subquery,
+        _: &[Value],
+        _: &RowHow<'_>,
+        _: Span,
+        _: &[Value],
+        _: &Env<'_>,
+    ) -> Fails<Option<bool>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
 }
 
 /// The value of `bound` for `row`, the source's values in the order of its columns,
@@ -397,6 +702,7 @@ pub(in crate::sql) fn eval<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>
         Bound::Exists(_) => exists,
         Bound::InSubquery { .. } => in_subquery,
         Bound::Quantified { .. } => quantified,
+        Bound::Row(_) => row_form,
     };
     form(bound, row, env)
 }
@@ -854,6 +1160,224 @@ fn in_subquery<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluat
     let x = eval(operand, row, env)?;
     let found = env.subqueries.contains(subquery, &x, by, *span, row, env)?;
     boolean(found.map(|b| b != *negated))
+}
+
+/// A form over row values (`docs/sql-row-values-plan.md`, sections 4 and 6): the function
+/// of the form picked, and one call, as [`eval`] does.
+fn row_form<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let Bound::Row(form) = bound else {
+        unreachable!("row_form() is given a form over rows");
+    };
+    let form: &'a RowForm = form;
+    let function: OfRows = match form {
+        RowForm::Compare { .. } => row_compare,
+        RowForm::Between { .. } => row_between,
+        RowForm::In { .. } => row_in,
+        RowForm::InSubquery { .. } => row_in_subquery,
+        RowForm::Quantified { .. } => row_quantified,
+        RowForm::Element(_) => row_element,
+    };
+    function(form, row, env)
+}
+
+/// The operand of a form over rows of a subquery, each element evaluated once, from the
+/// left.
+fn operand_values(operand: &[Bound], row: &[Value], env: &Env<'_>) -> Fails<Vec<Value>> {
+    let mut x = Vec::with_capacity(operand.len());
+    for element in operand {
+        x.push(eval(element, row, env)?.into_owned());
+    }
+    Ok(x)
+}
+
+/// `(x1, ...) [NOT] IN (subquery)` (`docs/sql-row-values-plan.md`, section 6): the
+/// operand's elements, each once, then the subquery, run even where an element is NULL.
+fn row_in_subquery<'a>(form: &'a RowForm, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let RowForm::InSubquery {
+        operand,
+        subquery,
+        by,
+        negated,
+        span,
+    } = form
+    else {
+        unreachable!("row_in_subquery() is given IN (subquery) of a row");
+    };
+    let x = operand_values(operand, row, env)?;
+    let found = (env.subqueries).contains_row(subquery, &x, by, *span, row, env)?;
+    boolean(found.map(|b| b != *negated))
+}
+
+/// `(x1, ...) op ANY (subquery)` or `ALL`: the operand's elements, each once, then the
+/// subquery, run even where an element is NULL.
+fn row_quantified<'a>(form: &'a RowForm, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let RowForm::Quantified {
+        operand,
+        op,
+        all,
+        subquery,
+        by,
+        span,
+    } = form
+    else {
+        unreachable!("row_quantified() is given a quantified comparison of a row");
+    };
+    let x = operand_values(operand, row, env)?;
+    let how = RowHow {
+        op: *op,
+        all: *all,
+        by,
+    };
+    boolean(
+        env.subqueries
+            .quantified_row(subquery, &x, &how, *span, row, env)?,
+    )
+}
+
+/// A column of a row subquery's one row: the subquery run when the first of its elements
+/// is reached for the row in hand, and its row kept for the others.
+fn row_element<'a>(form: &'a RowForm, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let RowForm::Element(element) = form else {
+        unreachable!("row_element() is given a row subquery's element");
+    };
+    let values = env.subqueries.row(&element.subquery, row, env)?;
+    Ok(Cow::Owned(values[element.column].clone()))
+}
+
+/// `(l1, ...) op (r1, ...)`, `op` one of `<`, `<=`, `>` and `>=`: the pairs from the left,
+/// the left element then the right, until one is not equal, which decides: NULL if it
+/// holds a NULL, else `op` of its order. Every pair equal, `op` of equal.
+fn row_compare<'a>(form: &'a RowForm, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let RowForm::Compare {
+        op,
+        left,
+        right,
+        by,
+        span,
+    } = form
+    else {
+        unreachable!("row_compare() is given a comparison of rows");
+    };
+    for ((l, r), by) in left.iter().zip(right).zip(by) {
+        let l = eval(l, row, env)?;
+        let r = eval(r, row, env)?;
+        match order(by, &l, &r, *span, env.collations)? {
+            Some(Ordering::Equal) => {}
+            Some(o) => return boolean(Some(holds(*op, o))),
+            None => return boolean(None),
+        }
+    }
+    boolean(Some(holds(*op, Ordering::Equal)))
+}
+
+/// `(x1, ...) [NOT] BETWEEN (l1, ...) AND (h1, ...)`: `x >= low AND x <= high`, each
+/// compared as [`row_compare`] compares, but each of `x`'s elements evaluated at most once,
+/// when the first pair that needs it is reached, and kept for the other bound; the high
+/// bound not reached where `x >= low` is FALSE.
+fn row_between<'a>(form: &'a RowForm, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let RowForm::Between {
+        operand,
+        low,
+        high,
+        negated,
+        span,
+    } = form
+    else {
+        unreachable!("row_between() is given a BETWEEN of rows");
+    };
+    let mut x: Vec<Option<Cow<'a, Value>>> = vec![None; operand.len()];
+    let lower = row_side(CompareOp::GtEq, operand, &mut x, low, *span, row, env)?;
+    if lower == Some(false) {
+        return boolean(Some(*negated));
+    }
+    let upper = row_side(CompareOp::LtEq, operand, &mut x, high, *span, row, env)?;
+    let within = match (lower, upper) {
+        (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    };
+    boolean(within.map(|w| w != *negated))
+}
+
+/// The operand of a row `BETWEEN`, its elements evaluated so far in `x`, against one bound
+/// by `op`: the pairs from the left, the operand's element (evaluated if it has not been)
+/// then the bound's, until one is not equal, which decides.
+fn row_side<'a>(
+    op: CompareOp,
+    operand: &'a [Bound],
+    x: &mut [Option<Cow<'a, Value>>],
+    bound: &'a [(Bound, By)],
+    span: Span,
+    row: &'a [Value],
+    env: &Env<'a>,
+) -> Fails<Option<bool>> {
+    for (i, (r, by)) in bound.iter().enumerate() {
+        if x[i].is_none() {
+            x[i] = Some(eval(&operand[i], row, env)?);
+        }
+        let l = x[i].as_ref().expect("evaluated");
+        let r = eval(r, row, env)?;
+        match order(by, l, &r, span, env.collations)? {
+            Some(Ordering::Equal) => {}
+            Some(o) => return Ok(Some(holds(op, o))),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(holds(op, Ordering::Equal)))
+}
+
+/// `(x1, ...) [NOT] IN ((e11, ...), ...)`: FALSE for an empty list, nothing evaluated.
+/// Else the operand's elements, each once, from the left; then each row of the list in
+/// turn, its elements from the left until a pair is FALSE; TRUE at the first row every
+/// pair of which is TRUE. Else NULL if a row's comparison was NULL, else FALSE.
+fn row_in<'a>(form: &'a RowForm, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let RowForm::In {
+        operand,
+        list,
+        negated,
+        span,
+    } = form
+    else {
+        unreachable!("row_in() is given an IN of rows");
+    };
+    if list.is_empty() {
+        return boolean(Some(*negated));
+    }
+    let mut x = Vec::with_capacity(operand.len());
+    for element in operand {
+        x.push(eval(element, row, env)?);
+    }
+    let mut null = false;
+    for elements in list {
+        match row_equals(&x, elements, row, env, *span)? {
+            Some(true) => return boolean(Some(!*negated)),
+            Some(false) => {}
+            None => null = true,
+        }
+    }
+    boolean(if null { None } else { Some(*negated) })
+}
+
+/// Whether the row `x`, evaluated, equals the row `elements`, each evaluated from the left
+/// and compared by its `By` with `x`'s element of its position until a pair is FALSE: the
+/// `AND` of the pairs.
+fn row_equals(
+    x: &[Cow<'_, Value>],
+    elements: &[(Bound, By)],
+    row: &[Value],
+    env: &Env<'_>,
+    span: Span,
+) -> Fails<Option<bool>> {
+    let mut null = false;
+    for (x, (element, by)) in x.iter().zip(elements) {
+        let e = eval(element, row, env)?;
+        match order(by, x, &e, span, env.collations)? {
+            Some(Ordering::Equal) => {}
+            Some(_) => return Ok(Some(false)),
+            None => null = true,
+        }
+    }
+    Ok(if null { None } else { Some(true) })
 }
 
 /// `x op ANY (subquery)` or `x op ALL (subquery)` (`docs/sql-quantified-plan.md`,

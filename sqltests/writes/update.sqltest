@@ -309,3 +309,43 @@ test a-like-in-the-where {
         2, 'Rome'
     }
 }
+
+# An assignment to several columns (docs/sql-row-values-plan.md, section 11): (a, b) =
+# (x, y) is a = x, b = y, each value against the row as read, so (a, b) = (b, a) swaps;
+# (a) = x is a = x.
+@setup people
+test an-assignment-to-several-columns {
+    UPDATE p SET (city, score) = ('Bergen', 9.5) WHERE id = 1;
+    @changed 1
+    UPDATE p SET (name, city) = (city, name) WHERE id = 2;
+    @changed 1
+    UPDATE p SET (score) = 0.5, (city, name) = ('Lima', 'Dee') WHERE (id, city) = (4, 'Lima');
+    @changed 1
+    SELECT id, name, city, score FROM p;
+    @columns id INTEGER, name TEXT, city TEXT, score REAL
+    @rows {
+        1, 'Ann', 'Bergen', 9.5
+        2, 'Rome', 'bob', 2.0
+        3, 'Cy', 'Oslo', NULL
+        4, 'Dee', 'Lima', 0.5
+    }
+}
+
+@setup people
+test the-refusals-of-an-assignment-to-several-columns {
+    UPDATE p SET (city, score) = 'Bergen';
+                                 ^^^^^^^^
+    @error Invalid "several columns assigned one value"
+    UPDATE p SET (city, score) = ('Bergen', 1.0, 2);
+                                 ^^^^^^^^^^^^^^^^^^
+    @error Invalid "columns assigned a row value of a different length"
+    UPDATE p SET (city, score) = ('Bergen', 'x');
+                                            ^^^
+    @error Type "a value for a REAL column" TEXT
+    UPDATE p SET (city, CITY) = ('Bergen', 'Oslo');
+                        ^^^^
+    @error Name DuplicateColumn "CITY"
+    UPDATE p SET score = 1.0, (city, Score) = ('Bergen', 2.0);
+                                     ^^^^^
+    @error Name DuplicateColumn "Score"
+}

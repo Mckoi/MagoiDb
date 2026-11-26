@@ -113,3 +113,46 @@ test operands-of-one-type {
         TRUE
     }
 }
+
+# IN and NOT IN of a list of rows (docs/sql-row-values-plan.md, section 4): TRUE if the
+# row equals a row of the list, every pair TRUE; else NULL if one row's comparison is
+# NULL; else FALSE. A row that holds a NULL is not "a NULL": it differs from a row of the
+# list in a pair where neither is NULL. FALSE for an empty list, whatever the row.
+setup row-pairs {
+    CREATE TABLE rp (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    INSERT INTO rp VALUES
+        (1, 1, 2),
+        (2, 5, 6),
+        (3, 3, 6),
+        (4, 1, NULL),
+        (5, 5, NULL),
+        (6, NULL, 2),
+        (7, NULL, NULL);
+}
+
+@setup row-pairs
+test in-a-list-of-rows {
+    SELECT id, (a, b) IN ((1, 2), (3, NULL)) AS is_in, (a, b) NOT IN ((1, 2), (3, NULL)) AS not_in, (a, b) IN () AS in_none, (a, b) NOT IN () AS not_in_none FROM rp;
+    @columns id INTEGER, is_in BOOLEAN, not_in BOOLEAN, in_none BOOLEAN, not_in_none BOOLEAN
+    @rows {
+        1, TRUE, FALSE, FALSE, TRUE
+        2, FALSE, TRUE, FALSE, TRUE
+        3, NULL, NULL, FALSE, TRUE
+        4, NULL, NULL, FALSE, TRUE
+        5, FALSE, TRUE, FALSE, TRUE
+        6, NULL, NULL, FALSE, TRUE
+        7, NULL, NULL, FALSE, TRUE
+    }
+    SELECT id FROM rp WHERE (a, b) IN ((1, 2), (5, 6), (3, 6));
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM rp WHERE (a, b) NOT IN ((1, 2), (5, 6));
+    @columns id INTEGER
+    @rows {
+        3
+    }
+}

@@ -86,6 +86,114 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(writes());
     out.extend(joins());
     out.extend(subqueries());
+    out.extend(rows());
+    out
+}
+
+/// Row values (`docs/sql-row-values-plan.md`, section 10): a comparison, a `BETWEEN` and
+/// an `IN` of rows of the tallest elements; rows nested through a comparison in an
+/// element; a row `BETWEEN` nested through its operand; `IN`, `ALL` and row subqueries nested as deep as the parser takes them,
+/// uncorrelated and each naming the statement's column; and the writes: an assignment to
+/// several columns of the tallest values and of nested row subqueries, a `DELETE` of
+/// nested `IN`s of rows. On `u`, which no write of the test changes, of one row, where a
+/// subquery reads it.
+fn rows() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t WHERE (i{}, o) = (i, o)", " + i".repeat(n))
+    });
+    out.push(("a row `=` of the tallest element", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM t WHERE (o, i{}) < (o, i)", " + i".repeat(n))
+    });
+    out.push(("a row `<` of the tallest element", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM t WHERE (i{}, o) BETWEEN (i, o) AND (i, o)",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("a row BETWEEN of the tallest element", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM t WHERE (o, i{}) IN ((o, i), (TRUE, 0))",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("a row IN of the tallest element", n, text));
+    let (n, text) = tallest(200, |n| {
+        let mut e = "o".to_string();
+        for _ in 0..n {
+            e = format!("(({e}, o) = (o, o))");
+        }
+        format!("SELECT i FROM t WHERE {e}")
+    });
+    out.push(("rows nested through a comparison in an element", n, text));
+    let (n, text) = tallest(200, |n| {
+        let mut e = "(i, i) BETWEEN (1, 2) AND (3, 4)".to_string();
+        for _ in 0..n {
+            e = format!("(({e}), i) BETWEEN (FALSE, 1) AND (TRUE, 4)");
+        }
+        format!("SELECT i FROM t WHERE {e}")
+    });
+    out.push(("a row BETWEEN nested through its operand", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "(i, o) IN (SELECT i, o FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push(("IN of rows nested, uncorrelated", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "(v.i, o) IN (SELECT i, o FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push((
+        "IN of rows nested, each naming the statement's column",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        let open = "(v.i, v.o) >= ALL (SELECT i, o FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push((
+        "ALL of rows nested, each naming the statement's column",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        let open = "(v.i, v.o) = (SELECT i, o FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push((
+        "row subqueries nested, each naming the statement's column",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        let open = "(i, o) < (SELECT i, o FROM u WHERE ".repeat(n);
+        format!("SELECT {open}TRUE{} FROM u", ")".repeat(n))
+    });
+    out.push(("row subqueries nested as a select item", n, text));
+    // Writes.
+    let (n, text) = tallest(200, |n| {
+        let chain = " + i".repeat(n);
+        format!("UPDATE t SET (i, o) = (i{chain}, o)")
+    });
+    out.push(("an UPDATE: several columns of the tallest values", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "(SELECT t.i, o FROM u WHERE (i, o) = ".repeat(n);
+        format!("UPDATE t SET (i, o) = {open}(i, o){}", ")".repeat(n))
+    });
+    out.push(("an UPDATE: row subqueries nested in a SET", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "(t.i, o) IN (SELECT i, o FROM u WHERE ".repeat(n);
+        format!("DELETE FROM t WHERE {open}FALSE{}", ")".repeat(n))
+    });
+    out.push((
+        "a DELETE: IN of rows nested, each naming the target",
+        n,
+        text,
+    ));
     out
 }
 
@@ -697,6 +805,23 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a DELETE: EXISTS nested", 16),
             ("an UPDATE: ALL nested, each naming the target", 16),
             ("a DELETE: ANY nested, each naming the target", 16),
+            ("a row `=` of the tallest element", 125),
+            ("a row `<` of the tallest element", 125),
+            ("a row BETWEEN of the tallest element", 125),
+            ("a row IN of the tallest element", 125),
+            ("rows nested through a comparison in an element", 30),
+            ("a row BETWEEN nested through its operand", 30),
+            ("IN of rows nested, uncorrelated", 16),
+            ("IN of rows nested, each naming the statement's column", 16),
+            ("ALL of rows nested, each naming the statement's column", 16),
+            (
+                "row subqueries nested, each naming the statement's column",
+                15
+            ),
+            ("row subqueries nested as a select item", 15),
+            ("an UPDATE: several columns of the tallest values", 126),
+            ("an UPDATE: row subqueries nested in a SET", 15),
+            ("a DELETE: IN of rows nested, each naming the target", 16),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

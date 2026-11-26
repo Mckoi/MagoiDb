@@ -5,6 +5,11 @@
 //! random outputs, run on both twins and through `model`'s reference evaluator, which
 //! is written apart:
 //!
+//! Among the conjuncts, rows of an index's columns compared with rows of constants
+//! (`docs/sql-row-values-plan.md`, section 7): row bounds, now and then of columns out of
+//! the index's order, a NULL constant, a collation written or a constant of the other
+//! number type.
+//!
 //! - **The scan gives what the reference gives**: the same rows, or the same error at
 //!   the same span.
 //! - **Where the scan runs, the index plan gives the same rows**, run with each value of
@@ -208,6 +213,63 @@ fn reads_a_stem(plan: &Plan, collations: &Collations) -> bool {
     })
 }
 
+/// A row of the columns `focus`, an index's, compared with a row of constants
+/// (`docs/sql-row-values-plan.md`, section 7): its first two columns or more, in the
+/// index's order but one time in six, or, one time in four, two or three of the table's
+/// columns drawn as they come (a column twice among them now and then); a constant of the column's type, of the other number
+/// type one time in four, NULL one time in eight; a collation written on a TEXT column one
+/// time in six; the constants on the left one time in four; mostly by `<`, `<=`, `>` and
+/// `>=`; or, one time in three, `IN` a list of up to three rows of such constants.
+pub(super) fn row_conjunct(g: &mut Gen, focus: &[usize]) -> E {
+    let mut columns: Vec<usize> =
+        focus[..2 + g.rng.below(focus.len() as u64 - 1) as usize].to_vec();
+    if g.rng.one_in(6) {
+        columns.reverse();
+    }
+    if g.rng.one_in(4) {
+        let n = 2 + g.rng.below(2) as usize;
+        columns = (0..n)
+            .map(|_| g.rng.below(COLUMNS.len() as u64) as usize)
+            .collect();
+    }
+    let mut row = Vec::with_capacity(columns.len());
+    for &c in &columns {
+        let mut column = e(K::Col(c));
+        if COLUMNS[c].1 == Type::Text && g.rng.one_in(6) {
+            column = e(K::Collate(Box::new(column), g.pick(&["binary", "nocase"])));
+        }
+        row.push(column);
+    }
+    let constants = |g: &mut Gen| -> Vec<E> {
+        (columns.iter())
+            .map(|&c| {
+                let k = match COLUMNS[c].1 {
+                    Type::Integer if g.rng.one_in(4) => Type::Real,
+                    Type::Real if g.rng.one_in(4) => Type::Integer,
+                    ty => ty,
+                };
+                if g.rng.one_in(8) {
+                    e(K::Lit(Value::Null))
+                } else {
+                    e(K::Lit(g.literal(k)))
+                }
+            })
+            .collect()
+    };
+    // Row points one time in three: a list of rows of constants.
+    if g.rng.one_in(3) {
+        let n = g.rng.below(4);
+        let list = (0..n).map(|_| constants(g)).collect();
+        return e(K::RowIn(row, list, g.rng.one_in(6)));
+    }
+    let constants = constants(g);
+    let op = g.pick(&["<", "<=", ">", ">=", "<", "<=", ">", ">=", "=", "<>"]);
+    if g.rng.one_in(4) {
+        return e(K::RowCmp(op, constants, row));
+    }
+    e(K::RowCmp(op, row, constants))
+}
+
 /// A random `WHERE`: one to four conjuncts, most on the columns of one index, and now
 /// and then a random BOOLEAN of `model`'s generator.
 pub(super) fn random_where(g: &mut Gen, indexes: &[Index]) -> E {
@@ -223,6 +285,10 @@ pub(super) fn random_where(g: &mut Gen, indexes: &[Index]) -> E {
             // One in five a random BOOLEAN of `model`'s generator, which may fail.
             if g.rng.one_in(5) {
                 return g.of(Type::Boolean, 3);
+            }
+            // A row of the index's columns, where it has two or more, one in five.
+            if focus.len() > 1 && g.rng.one_in(5) {
+                return row_conjunct(g, &focus);
             }
             let c = if g.rng.one_in(4) {
                 g.rng.below(COLUMNS.len() as u64) as usize
@@ -325,6 +391,10 @@ struct Seen {
     /// Plans that read a `LIKE`'s stem: a range from the stem of a `LIKE` the filter
     /// keeps, included, to that stem's end, not included.
     like_through_an_index: usize,
+    /// Plans through an index of a `WHERE` that holds a comparison or an `IN` of rows, and of those
+    /// the ones whose filter keeps none.
+    rows_through_an_index: usize,
+    rows_left_the_filter: usize,
 }
 
 #[test]
@@ -396,6 +466,15 @@ fn an_index_plan_gives_what_the_scan_gives() {
         *seen.by_index.entry(index.name().to_string()).or_default() += 1;
         if reads_a_stem(&plan, tx.db().collations()) {
             seen.like_through_an_index += 1;
+        }
+        let mut holds_a_row = false;
+        filter.visit(&mut |k| holds_a_row |= matches!(k, K::RowCmp(..) | K::RowIn(..)));
+        if holds_a_row {
+            seen.rows_through_an_index += 1;
+            let shown = format!("{:?}", plan.0);
+            if !shown.contains("Row(Compare") && !shown.contains("Row(In {") {
+                seen.rows_left_the_filter += 1;
+            }
         }
         let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
         let in_scan_order: Vec<Vec<Value>> = outcomes
@@ -480,4 +559,8 @@ fn an_index_plan_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.like_through_an_index > 30, "{seen:?}");
+    assert!(
+        seen.rows_through_an_index > 30 && seen.rows_left_the_filter > 10,
+        "{seen:?}"
+    );
 }

@@ -11,8 +11,9 @@ plan (`docs/single-server-plan.md`) is built too, every step, and so are writing
 functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, `GROUP BY`,
 `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step), joins
 (`docs/sql-joins-plan.md`, every step), subqueries (`docs/sql-subqueries-plan.md`, every
-step) and `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step). No plan is written
-and not built, and no plan's gate is open (section 3 records the last decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
+step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step) and row values
+(`docs/sql-row-values-plan.md`, every step). No plan is written and not built, and no plan's
+gate is open (section 3 records the last decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
@@ -20,7 +21,23 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 Nothing: no plan is written and not built.
 
-The last plan built, `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, step 8 of section
+The last plan built, row values and subqueries of several columns
+(`docs/sql-row-values-plan.md`, step 9 of section 7's order: `(e1, e2, ...)` a node of the
+grammar wherever an expression stands, and `SET (a, b) = ...`; the layer taking a row as an
+operand of the six comparisons, `BETWEEN`, `IN` and a quantified comparison, and as an element
+of an `IN` list of rows, refusing it anywhere else; `=` and `<>` bound to the `AND` and the
+`OR` of their pairs, so that an index, a lookup and a conjunct's place serve each pair; the
+ordering comparisons by the first pair that is not equal; a row subquery of one row, NULLs for
+none, an error for a second (the user's decision), run once for a row however many of its
+columns are read; an `IN` and a quantified comparison of rows over the subquery's rows kept
+whole, the complete ones sorted and the partial ones apart; and three reads through an index,
+a row bound of several columns from a key (keyset paging), row points and a row set), was built
+on 26 November 2026, every step; no step stopped at its stack gate. Its step 7 found that a row
+`BETWEEN` nested through its operand grew as a power of two, and at the user's decision the same
+day a row `BETWEEN` now holds its operand once (section 3). Its section 16 lists what it leaves
+for later.
+
+The plan before it, `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, step 8 of section
 7's order: `x op ANY (subquery)`, `x op SOME (subquery)` and `x op ALL (subquery)` for each of the
 six comparisons, wherever an expression stands, uncorrelated and correlated; `ANY` and `SOME`
 not reserved, the quantifier only after a comparison and before `(`; `= ANY` and `<> ALL` bound
@@ -30,9 +47,9 @@ a row, and a correlated one's run stopping when the answer is decided; and eight
 one bound of an index made when the read opens, an `ALL` over no rows giving no bound), was built
 on 26 November 2026, every step. Two of its steps stopped at a stack gate, and the user kept the
 remedy each time: step 1's quantifier found as a keyword operator is, so that the Pratt loop's
-frame did not grow, and step 2's `Bound::Quantified` holding its parts boxed whole, so that the
-derived `Clone` of a plan did not grow past 448 KiB. Its section 16 lists what it leaves for
-later.
+frame did not grow, and step 2's `Bound::Quantified` holding its parts in boxes, so that the
+derived `Clone` of a plan did not grow past 448 KiB (after the review, two: the operand's, and the
+rest's with its subquery boxed). Its section 16 lists what it leaves for later.
 
 The plan before it, subqueries (`docs/sql-subqueries-plan.md`, step 6 of section 7's order: a
 scalar subquery, `EXISTS` and `IN (subquery)` wherever an expression stands but a `LIMIT`, in a
@@ -110,6 +127,22 @@ whether `SET_VALUES` (10), which nothing measures, moves; and whether one of the
 planned next. Passed on 26 November 2026: the user kept both numbers as built for now, to be
 revisited after or during the query optimization work (section 8), which lists the first four
 of section 20 too; none is planned next.
+
+**A row `BETWEEN` nested through its operand grew as a power of two**
+(`docs/sql-row-values-plan.md`, step 7 of its Implementation notes). The plan binds `x BETWEEN
+low AND high` of rows as `x >= low AND x <= high`, the operand's elements bound once and copied
+into both comparisons (its assumption 8, confirmed by the user). Nested through an element,
+`WHERE (((i, i) BETWEEN (1, 2) AND (3, 4)), i) BETWEEN (FALSE, 1) AND (TRUE, 4)` and on, each
+level copies the one below twice: in a release build, at 18 levels (775 bytes of text) the
+plan's `Debug` form is 193 MB and planning takes 0.32 s, each doubling a level; the parser
+takes 30 (1,255 bytes), where the bound tree would outgrow any memory, so a statement of about
+a kilobyte can exhaust it while it is planned. Three choices were put to the user: keep it;
+share the copy (an `Arc`, which bounds the memory but not the time, each level still evaluating
+its operand twice); or a form of its own that holds and evaluates the operand once (the plan's
+section 16), which bounds both. **Decided on 26 November 2026: the form of its own**, built the
+same day (the plan's Implementation notes, "After the build"): `RowForm::Between`, one conjunct,
+each element of its operand evaluated at most once, read through an index as a range of both
+bounds that stays in the filter; `depth` now holds it nested 30 deep.
 
 **A departure from SQLite the build found** (`sqltests/subqueries/writes.sqltest`): an `UPDATE`
 whose subquery reads the table it writes sees the table as the statement found it, as the plan's
@@ -512,6 +545,18 @@ then, the captures the one road into a subquery, the executor knowing a subquery
 the tests that hold a result apart from those that hold the way it was run, and a guide that
 promises the result and not the way.
 
+Row values are built (`docs/sql-row-values-plan.md`), and its section 16 lists what it leaves:
+`IS` and `IS NOT` between rows, and `(a, b) IS NULL`, with a general `x IS y`; `IN (VALUES (1,
+2), ...)`, with `VALUES` as a query (section 7, "Outside the order"); two subqueries of several
+columns compared, and one as an `IN`'s operand, which SQLite runs; a row subquery's first row
+taken, as SQLite takes it; a row bound or row points from a value known later (an outer column,
+so a lookup by a row bound; a captured value; a scalar or a row subquery); an upper row bound
+out of the filter, where its later columns are NOT NULL or as a range for each column; a row
+bound on an index of the row's columns in another order, or over columns of two directions; a
+quantified comparison of rows as a bound, and its rows kept as two ends and the partial rows; a
+row as a value (a select item, a sort key, a key, an argument); and a correlated subquery's result kept by more of its captured values
+than the last, for every form.
+
 ## 6. Measuring
 
 Throughput decisions are taken from the second machine's numbers, not the development PC's: the
@@ -662,6 +707,64 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
      comparison; `= ALL` and `<> ANY` are answered from the least and the greatest together;
      four things are kept of the values, not the set; and a made read's conjunct leaves the
      filter, with the subquery of no rows, where `ALL` is TRUE for every row, giving no bound.
+9. **Row values, and subqueries of several columns** (added by the user on 26 November 2026).
+   Built (`docs/sql-row-values-plan.md`, 26 November 2026, every step); the lines below are what
+   it was planned from, and the plan says where it departs from them. `(a, b) IN (SELECT x, y ...)` and the other forms where a row of values stands where
+   one value does. It rests on step 6, and on step 8 for its quantified forms.
+   - **The grammar first.** `sqlparse` has no row value: `WHERE (4, 5) IN (SELECT a, b FROM t)`
+     is ``expected `)`, found `,` ``, at the comma, since a `(` not followed by `SELECT` takes one
+     expression. A node for `(e1, e2, ...)`, two or more in parentheses, and the places it may
+     stand, in `sqlparse` and `docs/sqlparse.md`; `SET (a, b) = ...` is a parse error today,
+     listed among the departures from SQLite.
+   - **The forms**, each run in SQLite 3.50.4 (through Python 3.14's `sqlite3`, 26 November 2026,
+     `t (a, b)` holding (1, 2), (1, NULL), (3, 4) and (NULL, 2), and `s (x, y)` holding (1, 2)
+     and (3, NULL)):
+     - `(a, b) [NOT] IN (SELECT x, y ...)`, the subquery of as many columns as the row (else
+       SQLite's `sub-select returns 1 columns - expected 2`, and this dialect's `a subquery of
+       more than one column after IN` for one value against two columns): TRUE where a row
+       equals, else NULL where a comparison is NULL, else FALSE; FALSE over no rows, and `NOT
+       IN` TRUE. Against `s`: (1, 2) TRUE, (1, NULL) NULL, (3, 4) NULL (beside (3, NULL)),
+       (NULL, 2) NULL.
+     - `(a, b) [NOT] IN ((1, 2), (3, 4))`, a list of row values; SQLite takes `IN (VALUES (1, 2),
+       (3, 4))` too, which needs `VALUES` as a query (section 7's "Outside the order").
+     - `(a, b) = (SELECT x, y ...)`, a subquery of one row of several columns: NULL over no rows;
+       over two rows SQLite takes the first, where this dialect's scalar subquery refuses a
+       second row. Which the dialect takes is the plan's to put to the user.
+     - Two row values compared: `=` and `<>` element by element (`(1, NULL) = (1, 2)` NULL,
+       `(1, NULL) = (2, 2)` FALSE); `<`, `<=`, `>` and `>=` in the order of the elements, the
+       first pair that differs deciding (`(1, NULL) < (1, 3)` NULL, `(1, NULL) >= (3, 0)` FALSE);
+       `BETWEEN` of row values; `IS`, never NULL (`(1, NULL) IS (1, 2)` FALSE). Two rows of
+       different lengths, and a row value anywhere but such a comparison (a select item, an
+       argument, an operand of arithmetic), are refused: SQLite's `row value misused`.
+     - `(a, b) op ANY (SELECT x, y ...)` and `ALL`, which SQLite does not run (a syntax error, as
+       for one value): step 8's forms over rows, with the row comparisons above.
+     - `UPDATE t SET (a, b) = (SELECT x, y ...)` and `SET (a, b) = (1, 2)`, which SQLite runs (a
+       subquery's first row; `(3, NULL)` set from `s` where `x = 3`).
+   - **What is built for it.** `EXISTS` takes any number of columns already and is how to write
+     these today: `(a, b) IN (SELECT x, y ...)` as `EXISTS (SELECT 1 FROM ... WHERE x = a AND y =
+     b)`, which differs only where a NULL makes the `IN` NULL, where `EXISTS` is FALSE (so `NOT
+     IN` and `NOT EXISTS` differ). `IN (subquery)`'s set (`eval::Set`) and a quantified
+     comparison's edges (`eval::Edges`) hold single values: rows would be held as rows, sorted
+     and searched in the element-wise order, each element compared by its own `By`, the types
+     and collations settled column by column as `IN`'s comparison is today. A correlated run
+     stops at the first equal row, as today's does at the first equal value.
+   - **Reading through an index.** `(a, b) IN (SELECT x, y ...)` on an index on `(a, b)`: points
+     of two columns, by the rule of the set; an `IN` list of rows the same, its points counted
+     against the 64. `(a, b) > (1, 2)` on an index on `(a, b)`: one range from the key `(1, 2)`,
+     excluded, which is how keyset paging is written (`WHERE (a, b) > (?, ?) ORDER BY a, b LIMIT
+     n`), and which the index's walk cannot make today: it takes points on its first columns and
+     then a range on one column, so the same query written out as `a > ? OR (a = ? AND b > ?)`
+     reads no index (`OR` uses none).
+   - **Then** the client guide (its section 9 lists row values among what the layer does not do),
+     script tests, the oracles' languages and references, and `depth`.
+   - **Planned and built** (`docs/sql-row-values-plan.md`, 26 November 2026). The plan says where
+     it departs from these lines: rows are kept as complete rows, sorted, and partial ones apart,
+     not as a set with a NULL flag; a quantified comparison of rows is not answered from two
+     ends alone; one range from the key is exact for `>` and `>=` only, and `<` and `<=` stay in
+     the filter; a NULL in the constant row cuts the key short; and `IS` between rows is left
+     for later, the dialect having no `x IS y`. A row subquery's second row is an error, by the
+     user's decision of 26 November 2026. The build found that a row `BETWEEN` nested through its
+     operand doubled a level, and a row `BETWEEN` now holds its operand once (section 3).
 
 **Why aggregates come before joins.** Joins are the largest piece, and `count(*)` and `GROUP BY`
 on one table are needed as often, for far less work. Building aggregates first makes joins no

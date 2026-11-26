@@ -622,3 +622,50 @@ fn every_quantified_comparison_for_every_type() {
         }
     }
 }
+
+/// The forms over rows (`docs/sql-row-values-plan.md`, section 5) for every type of a
+/// pair's two elements, the pair first and second in its row: a BOOLEAN where the
+/// pair's operator takes the two, else `Type` with the operator's own text, the pair's
+/// two types, at the whole form. The other pair is of one type, so that it passes.
+#[test]
+fn every_form_over_rows_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_rows");
+    let mut tx = db.begin().unwrap();
+    let create = "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)";
+    sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    let mut checked = 0;
+    for (x, xty) in OPERANDS {
+        for (y, yty) in OPERANDS {
+            let ok = comparable(xty, yty);
+            let mut forms: Vec<(String, &'static str)> = Vec::new();
+            for op in ["=", "<>", "<", "<=", ">", ">="] {
+                forms.push((format!("({x}, i) {op} ({y}, 1)"), compare_what(op)));
+                forms.push((format!("(i, {x}) {op} (1, {y})"), compare_what(op)));
+            }
+            let between = "`BETWEEN` takes values of one type";
+            forms.push((format!("({x}, i) BETWEEN ({y}, 1) AND ({x}, 2)"), between));
+            forms.push((
+                format!("(i, {x}) NOT BETWEEN (1, {x}) AND (2, {y})"),
+                between,
+            ));
+            let within = "`IN` takes values of one type";
+            forms.push((format!("({x}, i) IN (({x}, 1), ({y}, 2))"), within));
+            forms.push((format!("(i, {x}) NOT IN ((1, {y}))"), within));
+            for (form, what) in forms {
+                let want = if ok {
+                    Want::Ok(Some(Type::Boolean))
+                } else {
+                    Want::Type(what, vec![xty, yty], form.clone())
+                };
+                for text in [
+                    format!("SELECT {form} FROM t"),
+                    format!("SELECT i FROM t WHERE {form}"),
+                ] {
+                    assert_eq!(got(&mut tx, &text, &form), want, "{text}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 6 * 6 * 16 * 2);
+}

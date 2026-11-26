@@ -20,6 +20,16 @@
 //! - **The pick** (section 6): of the indexes the handle can open whose walk took
 //!   something, the best by a rule that reads the table's handle alone; the conjuncts
 //!   its ranges answer leave the filter, and the rest stay in the order written.
+//! - **A row bound** (`docs/sql-row-values-plan.md`, section 7): a row of the table's
+//!   columns compared with constants by `<`, `<=`, `>` or `>=` is one bound of several
+//!   columns, from or to a key of the row's first column and as many of the index's next
+//!   columns as are the row's next, in order. A lower one leaves the filter where its key
+//!   was cut by nothing but a NULL or a constant between two values; an upper one stays.
+//! - **Row points** (the same section): a row of the table's columns `IN` a list of rows
+//!   of constants gives points of several columns, one range for each row, on the run of
+//!   the index's columns that are the row's, and leaves the filter where that run is the
+//!   whole row; `IN` of an uncorrelated subquery of several columns is a row set, a made
+//!   read's template, as an `IN`'s set is.
 //! - **A made read** (`docs/sql-subqueries-plan.md`, section 8): a value known only when
 //!   the read opens, a captured value, an uncorrelated scalar subquery's or an
 //!   uncorrelated `IN`'s set, is a template's, and the ranges are made when the read
@@ -37,7 +47,7 @@ use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, 
 use crate::sql::Error;
 use crate::sql::expr::eval::{Env, integer_against_real};
 use crate::sql::expr::like::{Pattern, stem};
-use crate::sql::expr::{Bound, By, CompareOp, Subquery};
+use crate::sql::expr::{Bound, By, CompareOp, RowForm, Subquery};
 
 /// What [`pick`] chose: how the rows are read, the filter left for them, and, for an
 /// index, the positions among its columns that every range holds to one point
@@ -339,6 +349,44 @@ pub(in crate::sql) enum Gives {
     Upper(Limit),
     /// A lower and an upper bound from one conjunct (`BETWEEN`).
     Both(Limit, Limit),
+    /// A bound of several columns from a row compared with constants
+    /// (`docs/sql-row-values-plan.md`, section 7), on the row's first column and the
+    /// columns after it.
+    Row(Box<RowBound>),
+    /// A row `BETWEEN` of constants: its lower row bound and its upper one, on the row's
+    /// first column and the columns after it (the plan's Implementation notes, "After the
+    /// build"). It stays in the filter, as its upper bound would.
+    RowBetween(Box<[RowBound; 2]>),
+    /// Points of several columns from a row `IN` a list of rows of constants (the same
+    /// section), on the row's columns.
+    RowPoints(Box<RowPoints>),
+}
+
+/// Row points: `(c1, ...) IN ((k11, ...), ...)`, not negated, every `c` a column of the
+/// table, none twice, and every `k` a constant (`docs/sql-row-values-plan.md`, section 7).
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct RowPoints {
+    /// The row's columns, among the table's, in the row's order.
+    pub(in crate::sql) columns: Vec<usize>,
+    /// The list's rows, each a value of each column's type: a row that holds a NULL, or
+    /// a constant no value of its column's type is, equals no row and is left out.
+    pub(in crate::sql) rows: Vec<Vec<Value>>,
+}
+
+/// A row bound: `(c1, ...) op (k1, ...)`, `op` one of `<`, `<=`, `>` and `>=`, every `c` a
+/// column of the table and every `k` a constant (`docs/sql-row-values-plan.md`, section
+/// 7).
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct RowBound {
+    /// A lower bound, from `>` or `>=`; else an upper one.
+    pub(in crate::sql) lower: bool,
+    /// The row's columns after its first, among the table's, in the row's order.
+    pub(in crate::sql) rest: Vec<usize>,
+    /// The key: the first column's value, then one for each column of `rest` from its
+    /// first, as far as the pairs let it go, each a value of its column's type.
+    pub(in crate::sql) key: Vec<Value>,
+    /// Whether the key's own place is inside the range.
+    pub(in crate::sql) included: bool,
 }
 
 /// What `column op k` gives, `cut` being `k`'s cut in the column's order: `None` for
@@ -477,6 +525,24 @@ pub(in crate::sql) fn usable_at(
             };
             (c, gives)
         }
+        Bound::Row(form) => {
+            return match &**form {
+                RowForm::In {
+                    operand,
+                    list,
+                    negated: false,
+                    ..
+                } => row_points(operand, list, start, columns),
+                RowForm::Between {
+                    operand,
+                    low,
+                    high,
+                    negated: false,
+                    ..
+                } => row_between(operand, low, high, start, columns),
+                form => row_bound(form, start, columns),
+            };
+        }
         // A `LIKE` whose pattern was read, with a stem, in the column's own collation:
         // from the stem, included, to its end, not included, or with no end, up.
         Bound::Like {
@@ -514,6 +580,253 @@ pub(in crate::sql) fn usable_at(
         gives,
         leaves: true,
     })
+}
+
+/// `form` as a row bound of the table whose columns start at `start`
+/// (`docs/sql-row-values-plan.md`, section 7): a comparison by `<`, `<=`, `>` or `>=` of a
+/// row of the table's bare columns and a row of constants, on either side. Its key is the
+/// constants from the left, each cut to its column's type, for as long as the pair is in
+/// its column's order and its cut is a value of the column's type:
+///
+/// - every pair in the key: from or to it, excluded for `>` and `<`;
+/// - a NULL constant: after, or before, every entry that starts with the key so far;
+/// - a constant between two values of its column's type: the key and the bound the pair
+///   gives there by the cut;
+/// - a pair out of its column's order: the key so far, included, and the conjunct stays
+///   in the filter;
+/// - the first constant NULL: no row, points of none; the first pair out of its order:
+///   not usable.
+///
+/// A lower bound leaves the filter but where a pair out of its order ended the key: every
+/// entry after its place makes the comparison TRUE, and no other row does. An upper bound
+/// stays: the range to its place holds the entries equal to the key's first columns with a
+/// NULL after them, for which it is NULL.
+fn row_bound(form: &RowForm, start: usize, columns: &[Column]) -> Option<Usable> {
+    let RowForm::Compare {
+        op,
+        left,
+        right,
+        by,
+        ..
+    } = form
+    else {
+        return None;
+    };
+    let n = columns.len();
+    let own_row =
+        |row: &[Bound]| -> Option<Vec<usize>> { row.iter().map(|b| own(b, start, n)).collect() };
+    let constants = |row: &'_ [Bound]| -> Option<Vec<Value>> {
+        (row.iter())
+            .map(|b| match b {
+                Bound::Const(k) => Some(k.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (row, keys, op) = match (own_row(left), constants(right)) {
+        (Some(row), Some(keys)) => (row, keys, *op),
+        _ => (own_row(right)?, constants(left)?, reversed(*op)),
+    };
+    let by: Vec<&By> = by.iter().collect();
+    let Some((bound, exact)) = row_side(&row, &keys, op, &by, columns)? else {
+        return Some(Usable {
+            column: row[0],
+            gives: Gives::Points(Vec::new()),
+            leaves: true,
+        });
+    };
+    Some(Usable {
+        column: row[0],
+        leaves: bound.lower && exact,
+        gives: Gives::Row(Box::new(bound)),
+    })
+}
+
+/// A row `BETWEEN` of the table whose columns start at `start` and constants, not negated:
+/// its two sides as [`row_bound`] makes each, `>=` the low bound and `<=` the high one, as
+/// one conjunct that stays in the filter. A side whose first constant is NULL makes it TRUE
+/// for no row: points of none.
+fn row_between(
+    operand: &[Bound],
+    low: &[(Bound, By)],
+    high: &[(Bound, By)],
+    start: usize,
+    columns: &[Column],
+) -> Option<Usable> {
+    let n = columns.len();
+    let row: Vec<usize> = (operand.iter())
+        .map(|b| own(b, start, n))
+        .collect::<Option<_>>()?;
+    let side = |bound: &[(Bound, By)], op| {
+        let keys: Vec<Value> = (bound.iter())
+            .map(|(b, _)| match b {
+                Bound::Const(k) => Some(k.clone()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let by: Vec<&By> = bound.iter().map(|(_, by)| by).collect();
+        row_side(&row, &keys, op, &by, columns)
+    };
+    let (Some((lower, _)), Some((upper, _))) =
+        (side(low, CompareOp::GtEq)?, side(high, CompareOp::LtEq)?)
+    else {
+        return Some(Usable {
+            column: row[0],
+            gives: Gives::Points(Vec::new()),
+            leaves: true,
+        });
+    };
+    Some(Usable {
+        column: row[0],
+        gives: Gives::RowBetween(Box::new([lower, upper])),
+        leaves: false,
+    })
+}
+
+/// One side of a row bound, the row's columns `row` against the constants `keys` by `op`
+/// (`<`, `<=`, `>` or `>=`), as [`row_bound`] says: `None` where the first pair is out of
+/// its column's order (not usable); `Some(None)` where the first constant is NULL (no
+/// row); else the bound and whether its key was ended by nothing but a NULL or a cut.
+fn row_side(
+    row: &[usize],
+    keys: &[Value],
+    op: CompareOp,
+    by: &[&By],
+    columns: &[Column],
+) -> Option<Option<(RowBound, bool)>> {
+    if !in_order(&columns[row[0]], by[0]) {
+        return None;
+    }
+    if keys[0].is_null() {
+        return Some(None);
+    }
+    let lower = matches!(op, CompareOp::Gt | CompareOp::GtEq);
+    let mut key = Vec::with_capacity(keys.len());
+    let mut included = matches!(op, CompareOp::GtEq | CompareOp::LtEq);
+    let mut exact = true;
+    for (i, ((&c, k), &by)) in row.iter().zip(keys).zip(by).enumerate() {
+        let column = &columns[c];
+        if k.is_null() {
+            included = false;
+            break;
+        }
+        let Some(cut) = cut(column, k, by) else {
+            if i == 0 {
+                return None;
+            }
+            (included, exact) = (true, false);
+            break;
+        };
+        match cut {
+            Cut::At(v) => key.push(v),
+            cut => {
+                let (Some(Gives::Lower(limit)) | Some(Gives::Upper(limit))) = gives(op, cut) else {
+                    unreachable!("an order's comparison gives a bound");
+                };
+                key.push(limit.value);
+                included = limit.included;
+                break;
+            }
+        }
+    }
+    let bound = RowBound {
+        lower,
+        rest: row[1..].to_vec(),
+        key,
+        included,
+    };
+    Some(Some((bound, exact)))
+}
+
+/// `(c1, ...) IN ((k11, ...), ...)` as row points of the table whose columns start at
+/// `start` (`docs/sql-row-values-plan.md`, section 7): every element of the operand a bare
+/// column of the table, none twice, every element of every row a constant and every pair
+/// in its column's order; a row that holds a NULL, or a constant that is no value of its
+/// column's type, left out, since it equals no row.
+fn row_points(
+    operand: &[Bound],
+    list: &[Vec<(Bound, By)>],
+    start: usize,
+    columns: &[Column],
+) -> Option<Usable> {
+    let n = columns.len();
+    let row: Vec<usize> = operand
+        .iter()
+        .map(|b| own(b, start, n))
+        .collect::<Option<_>>()?;
+    if (1..row.len()).any(|i| row[..i].contains(&row[i])) {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(list.len());
+    for elements in list {
+        let mut values = Vec::with_capacity(row.len());
+        let mut equals_none = false;
+        for (&c, (element, by)) in row.iter().zip(elements) {
+            let Bound::Const(k) = element else {
+                return None;
+            };
+            if !in_order(&columns[c], by) {
+                return None;
+            }
+            match cut(&columns[c], k, by) {
+                Some(Cut::At(v)) => values.push(v),
+                _ => equals_none = true,
+            }
+        }
+        if !equals_none {
+            rows.push(values);
+        }
+    }
+    Some(Usable {
+        column: row[0],
+        gives: Gives::RowPoints(Box::new(RowPoints { columns: row, rows })),
+        leaves: true,
+    })
+}
+
+/// The run of the index's columns from position `from` that are columns of `row`, a row of
+/// the table's columns: the positions in `row` of the index's columns there, in the
+/// index's order, as far as each is one of the row's, none twice.
+fn run_of(at: &[Option<usize>], from: usize, row: &[usize]) -> Vec<usize> {
+    let mut run: Vec<usize> = Vec::new();
+    for column in &at[from..] {
+        match column.and_then(|c| row.iter().position(|&r| r == c)) {
+            Some(p) if !run.contains(&p) => run.push(p),
+            _ => break,
+        }
+    }
+    run
+}
+
+/// The rows of `rows` (each in the row's order) on the run `run` of the index's columns
+/// from position `from`: each cut to those columns in the index's order, sorted in the
+/// index's order, each once.
+fn on_run(
+    rows: impl Iterator<Item = Vec<Value>>,
+    run: &[usize],
+    at: &[Option<usize>],
+    from: usize,
+    columns: &[Column],
+    collations: &Collations,
+) -> Vec<Vec<Value>> {
+    let order = |a: &Vec<Value>, b: &Vec<Value>| {
+        for (k, (x, y)) in a.iter().zip(b).enumerate() {
+            let column = &columns[at[from + k].expect("a run's column is the index's")];
+            let o = collations
+                .compare(own_collation(column), x, y)
+                .expect("values of the column's type, in a collation the handle has");
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
+    };
+    let mut keys: Vec<Vec<Value>> = rows
+        .map(|r| run.iter().map(|&p| r[p].clone()).collect())
+        .collect();
+    keys.sort_by(order);
+    keys.dedup_by(|a, b| order(a, b) == Ordering::Equal);
+    keys
 }
 
 /// `op` with its operands swapped: `k < c` is `c > k`.
@@ -569,15 +882,71 @@ pub(in crate::sql) struct Walk {
     /// The bounds on the next column.
     pub(in crate::sql) lower: Option<Limit>,
     pub(in crate::sql) upper: Option<Limit>,
+    /// The rest of a row bound's key after the next column's value, on the columns after
+    /// it (`docs/sql-row-values-plan.md`, section 7): none for a bound of one value.
+    pub(in crate::sql) lower_rest: Vec<Value>,
+    pub(in crate::sql) upper_rest: Vec<Value>,
+    /// Points of several columns (the same section): where they stand among the columns
+    /// with points, and their keys, one range each, which multiply with the points of
+    /// the other columns and not with one another. `points` holds each of their columns'
+    /// values all the same, for the rank and for the columns held to one point.
+    pub(in crate::sql) joint: Vec<Joint>,
     /// The positions of the conjuncts the ranges answer, which leave the filter, in
     /// the order written: a `LIKE` that gives a bound is not among them.
     pub(in crate::sql) answered: Vec<usize>,
+}
+
+/// Points of several columns: from the column with points at `at`, `width` columns, and
+/// the keys of those columns, each a point of all of them.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Joint {
+    pub(in crate::sql) at: usize,
+    pub(in crate::sql) width: usize,
+    pub(in crate::sql) keys: Vec<Vec<Value>>,
 }
 
 impl Walk {
     /// Whether it took anything: points, or a bound.
     pub(in crate::sql) fn took(&self) -> bool {
         !self.points.is_empty() || self.lower.is_some() || self.upper.is_some()
+    }
+
+    /// The ranges its points make: the product of each column's points, points of
+    /// several columns counted once for all their columns.
+    pub(in crate::sql) fn ranges_count(&self) -> usize {
+        let mut count = 1usize;
+        let mut j = 0;
+        while j < self.points.len() {
+            match self.joint.iter().find(|g| g.at == j) {
+                Some(g) => {
+                    count = count.saturating_mul(g.keys.len());
+                    j += g.width;
+                }
+                None => {
+                    count = count.saturating_mul(self.points[j].len());
+                    j += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Points of several columns, `keys` on the `run.len()` columns from `at`, the
+    /// columns with points so far: each column's values among them as its points too.
+    fn push_joint(
+        &mut self,
+        keys: Vec<Vec<Value>>,
+        width: usize,
+        order: impl Fn(usize, &Value, &Value) -> Ordering,
+    ) {
+        let at = self.points.len();
+        for k in 0..width {
+            let mut values: Vec<Value> = keys.iter().map(|key| key[k].clone()).collect();
+            values.sort_by(|a, b| order(k, a, b));
+            values.dedup_by(|a, b| order(k, a, b) == Ordering::Equal);
+            self.points.push(values);
+        }
+        self.joint.push(Joint { at, width, keys });
     }
 }
 
@@ -590,16 +959,16 @@ pub(in crate::sql) fn walk(
     usable: &[Option<Usable>],
     collations: &Collations,
 ) -> Option<Walk> {
-    let mut walk = Walk {
-        points: Vec::new(),
-        lower: None,
-        upper: None,
-        answered: Vec::new(),
-    };
+    let mut walk = Walk::empty();
     let mut ranges = 1;
-    for name in index.columns() {
+    // The table's column at each of the index's positions.
+    let at = positions(index, columns);
+    // The conjuncts of row points taken: each is taken once.
+    let mut taken: Vec<usize> = Vec::new();
+    let mut j = 0;
+    while j < at.len() {
         // `tables` refuses to drop a column an index names.
-        let Some(c) = columns.iter().position(|column| column.name() == name) else {
+        let Some(c) = at[j] else {
             break;
         };
         let order = |a: &Value, b: &Value| {
@@ -613,97 +982,273 @@ pub(in crate::sql) fn walk(
                 .enumerate()
                 .filter_map(move |(i, u)| u.as_ref().filter(|u| u.column == c).map(|u| (i, u)))
         };
-        // The first conjunct written that gives points.
-        if let Some((
-            i,
-            Usable {
-                gives: Gives::Points(points),
-                ..
-            },
-        )) = on_column().find(|(_, u)| matches!(u.gives, Gives::Points(_)))
-        {
-            let mut points = points.clone();
-            points.sort_by(order);
-            points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
-            if ranges * points.len() > MAX_RANGES {
-                break;
+        let key_order = |k: usize, a: &Value, b: &Value| {
+            let column = at[j + k].expect("a key's column is the index's");
+            collations
+                .compare(own_collation(&columns[column]), a, b)
+                .expect("values of the column's type, in a collation the handle has")
+        };
+        // The first conjunct written that gives points: the column's own, or row points
+        // of a row that holds it (`docs/sql-row-values-plan.md`, section 7), on the run of
+        // the index's columns from here that are the row's.
+        let first = usable.iter().enumerate().find_map(|(i, u)| {
+            let u = u.as_ref()?;
+            match &u.gives {
+                Gives::Points(points) if u.column == c => Some((i, Ok(points))),
+                Gives::RowPoints(row) if row.columns.contains(&c) && !taken.contains(&i) => {
+                    Some((i, Err(row)))
+                }
+                _ => None,
             }
-            ranges *= points.len();
-            walk.points.push(points);
-            walk.answered.push(i);
-            continue;
+        });
+        match first {
+            Some((i, Ok(points))) => {
+                let mut points = points.clone();
+                points.sort_by(order);
+                points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
+                if ranges * points.len() > MAX_RANGES {
+                    break;
+                }
+                ranges *= points.len();
+                walk.points.push(points);
+                walk.answered.push(i);
+                j += 1;
+                continue;
+            }
+            Some((i, Err(row))) => {
+                let run = run_of(&at, j, &row.columns);
+                let keys = on_run(row.rows.iter().cloned(), &run, &at, j, columns, collations);
+                if ranges * keys.len() > MAX_RANGES {
+                    break;
+                }
+                ranges *= keys.len();
+                walk.push_joint(keys, run.len(), key_order);
+                taken.push(i);
+                if run.len() == row.columns.len() {
+                    walk.answered.push(i);
+                }
+                j += run.len();
+                continue;
+            }
+            None => {}
         }
         // The tightest bounds. Every bound on the column leaves the filter but a
         // `LIKE`'s: the ranges hold the tightest of each side exactly, and give no row
         // that is NULL in the column, so every looser bound, a `BETWEEN`'s included, is
         // TRUE for every row they give. A `LIKE`'s range may hold rows its pattern does
-        // not match, so it stays (`docs/sql-functions-plan.md`, section 10).
-        let mut lower: Option<&Limit> = None;
-        let mut upper: Option<&Limit> = None;
+        // not match, so it stays (`docs/sql-functions-plan.md`, section 10). A row bound
+        // (`docs/sql-row-values-plan.md`, section 7) is compared with the others as places
+        // in the index's order, and leaves only where the walk takes its whole key.
+        let mut lower: Option<Place> = None;
+        let mut upper: Option<Place> = None;
+        // A row bound's place: its key cut to the index's next columns, as far as they
+        // are the row's next, and included where it is cut; and whether it was taken whole.
+        let row_place = |row: &RowBound| {
+            let run = 1
+                + (row.rest.iter().zip(&at[j + 1..]))
+                    .take_while(|(r, c)| Some(**r) == **c)
+                    .count();
+            let (key, included, whole) = if row.key.len() > run {
+                (row.key[..run].to_vec(), true, false)
+            } else {
+                (row.key.clone(), row.included, true)
+            };
+            let place = if row.lower {
+                Place::lower(key, included)
+            } else {
+                Place::upper(key, included)
+            };
+            (place, whole)
+        };
         for (i, u) in on_column() {
-            let (lo, hi) = match &u.gives {
-                Gives::Lower(lo) => (Some(lo), None),
-                Gives::Upper(hi) => (None, Some(hi)),
-                Gives::Both(lo, hi) => (Some(lo), Some(hi)),
+            let (lo, hi, whole) = match &u.gives {
+                Gives::Lower(lo) => (
+                    Some(Place::lower(vec![lo.value.clone()], lo.included)),
+                    None,
+                    true,
+                ),
+                Gives::Upper(hi) => (
+                    None,
+                    Some(Place::upper(vec![hi.value.clone()], hi.included)),
+                    true,
+                ),
+                Gives::Both(lo, hi) => (
+                    Some(Place::lower(vec![lo.value.clone()], lo.included)),
+                    Some(Place::upper(vec![hi.value.clone()], hi.included)),
+                    true,
+                ),
+                Gives::Row(row) => {
+                    let (place, whole) = row_place(row);
+                    if row.lower {
+                        (Some(place), None, whole)
+                    } else {
+                        (None, Some(place), whole)
+                    }
+                }
+                Gives::RowBetween(both) => {
+                    let [lower, upper] = &**both;
+                    (Some(row_place(lower).0), Some(row_place(upper).0), false)
+                }
                 Gives::Points(_) => unreachable!("the column has no points"),
+                // Row points that hold the column and were taken before it.
+                Gives::RowPoints(_) => continue,
             };
             if let Some(lo) = lo
-                && lower.is_none_or(|cur| tighter(lo, cur, Ordering::Greater, order))
+                && lower
+                    .as_ref()
+                    .is_none_or(|cur| lo.cmp(cur, key_order) == Ordering::Greater)
             {
                 lower = Some(lo);
             }
             if let Some(hi) = hi
-                && upper.is_none_or(|cur| tighter(hi, cur, Ordering::Less, order))
+                && upper
+                    .as_ref()
+                    .is_none_or(|cur| hi.cmp(cur, key_order) == Ordering::Less)
             {
                 upper = Some(hi);
             }
-            if u.leaves {
+            if u.leaves && whole {
                 walk.answered.push(i);
             }
         }
-        walk.lower = lower.cloned();
-        walk.upper = upper.cloned();
+        if let Some(lower) = lower {
+            let (limit, rest) = lower.into_limit(true);
+            (walk.lower, walk.lower_rest) = (Some(limit), rest);
+        }
+        if let Some(upper) = upper {
+            let (limit, rest) = upper.into_limit(false);
+            (walk.upper, walk.upper_rest) = (Some(limit), rest);
+        }
         break;
     }
     walk.answered.sort_unstable();
     walk.took().then_some(walk)
 }
 
-/// Whether `new` is a tighter bound than `cur`: further in the direction `inward`
-/// (`Greater` for a lower bound, `Less` for an upper one), or equal and excluded where
-/// `cur` is included.
-fn tighter(
-    new: &Limit,
-    cur: &Limit,
-    inward: Ordering,
-    order: impl Fn(&Value, &Value) -> Ordering,
-) -> bool {
-    match order(&new.value, &cur.value) {
-        Ordering::Equal => !new.included && cur.included,
-        o => o == inward,
+/// A bound's place in an index's order, from the column the walk takes it at: a key of
+/// that column's values and the next columns', and whether the place is after every
+/// entry that starts with the key, or before them all. A lower bound included and an
+/// upper one excluded are before; a lower excluded and an upper included after.
+struct Place {
+    key: Vec<Value>,
+    after: bool,
+}
+
+impl Place {
+    fn lower(key: Vec<Value>, included: bool) -> Self {
+        Self {
+            key,
+            after: !included,
+        }
+    }
+
+    fn upper(key: Vec<Value>, included: bool) -> Self {
+        Self {
+            key,
+            after: included,
+        }
+    }
+
+    /// How it stands against `other` in the index's order, `order` comparing the values
+    /// at a key's position: by the first value that differs; a key that is the other's
+    /// first values is before it, or after it where its place is after; equal keys by
+    /// their sides. So of a lower bound and an upper one, on one value, an excluded one is
+    /// the tighter.
+    fn cmp(&self, other: &Place, order: impl Fn(usize, &Value, &Value) -> Ordering) -> Ordering {
+        for (k, (a, b)) in self.key.iter().zip(&other.key).enumerate() {
+            match order(k, a, b) {
+                Ordering::Equal => {}
+                o => return o,
+            }
+        }
+        match self.key.len().cmp(&other.key.len()) {
+            Ordering::Equal => self.after.cmp(&other.after),
+            Ordering::Less if self.after => Ordering::Greater,
+            Ordering::Less => Ordering::Less,
+            Ordering::Greater if other.after => Ordering::Less,
+            Ordering::Greater => Ordering::Greater,
+        }
+    }
+
+    /// As a [`Walk`]'s bound: its first value's limit, included as a `lower` bound or
+    /// an upper one says, and the rest of its key.
+    fn into_limit(self, lower: bool) -> (Limit, Vec<Value>) {
+        let mut key = self.key.into_iter();
+        let value = key.next().expect("a key of one value at least");
+        let included = self.after != lower;
+        (Limit { value, included }, key.collect())
+    }
+}
+
+/// The table's column at each of `index`'s positions.
+fn positions(index: &Index, columns: &[Column]) -> Vec<Option<usize>> {
+    (index.columns().iter())
+        .map(|name| columns.iter().position(|column| column.name() == name))
+        .collect()
+}
+
+impl Walk {
+    /// A walk that took nothing yet.
+    fn empty() -> Self {
+        Walk {
+            points: Vec::new(),
+            lower: None,
+            upper: None,
+            lower_rest: Vec::new(),
+            upper_rest: Vec::new(),
+            joint: Vec::new(),
+            answered: Vec::new(),
+        }
     }
 }
 
 /// The ranges of a walk (section 4's table): one for each combination of points, in
-/// the index's order.
+/// the index's order; points of several columns one each, not one for each combination
+/// of their columns' values.
 pub(in crate::sql) fn ranges(walk: &Walk) -> Vec<Range> {
     let mut keys: Vec<Vec<Value>> = vec![Vec::new()];
-    for points in &walk.points {
-        keys = keys
-            .iter()
-            .flat_map(|key| points.iter().map(move |p| with(key, p)))
-            .collect();
+    let mut j = 0;
+    while j < walk.points.len() {
+        match walk.joint.iter().find(|g| g.at == j) {
+            Some(g) => {
+                keys = (keys.iter())
+                    .flat_map(|key| {
+                        g.keys.iter().map(move |k| {
+                            let mut key = key.clone();
+                            key.extend(k.iter().cloned());
+                            key
+                        })
+                    })
+                    .collect();
+                j += g.width;
+            }
+            None => {
+                let points = &walk.points[j];
+                keys = (keys.iter())
+                    .flat_map(|key| points.iter().map(move |p| with(key, p)))
+                    .collect();
+                j += 1;
+            }
+        }
     }
     keys.into_iter()
         .map(|p| {
             let from = match (&walk.lower, &walk.upper) {
-                (Some(lo), _) => edge(with(&p, &lo.value), lo.included),
+                (Some(lo), _) => {
+                    let mut key = with(&p, &lo.value);
+                    key.extend(walk.lower_rest.iter().cloned());
+                    edge(key, lo.included)
+                }
                 // No lower bound: after the NULLs, which no upper bound holds.
                 (None, Some(_)) => Edge::Excluded(with(&p, &Value::Null)),
                 (None, None) => Edge::Included(p.clone()),
             };
             let to = match &walk.upper {
-                Some(hi) => edge(with(&p, &hi.value), hi.included),
+                Some(hi) => {
+                    let mut key = with(&p, &hi.value);
+                    key.extend(walk.upper_rest.iter().cloned());
+                    edge(key, hi.included)
+                }
                 None if p.is_empty() => Edge::Unbounded,
                 None => Edge::Included(p.clone()),
             };
@@ -777,6 +1322,14 @@ pub(in crate::sql) enum Form {
     /// `column IN (subquery)`, uncorrelated, not negated: the set's values as points,
     /// read if they cost less than a scan.
     Set { subquery: Box<Subquery>, by: By },
+    /// `(c1, ...) IN (subquery)`, uncorrelated, not negated (`docs/sql-row-values-plan.md`,
+    /// section 7): a row set, its complete rows as points of several columns on the run
+    /// of the index's columns the walk gives it, read if they cost less than a scan.
+    RowSet {
+        columns: Vec<usize>,
+        subquery: Box<Subquery>,
+        by: Vec<By>,
+    },
     /// `column op ANY (subquery)` or `column op ALL (subquery)`
     /// (`docs/sql-quantified-plan.md`, section 7), uncorrelated, `op` one of `<`, `<=`,
     /// `>` and `>=`: one bound, from the least or the greatest of the subquery's values
@@ -805,9 +1358,11 @@ impl Template {
     pub(in crate::sql) fn has_outer(&self) -> bool {
         let outer = |o: &Operand| matches!(o, Operand::Outer(_));
         match &self.form {
-            Form::Gives(_) | Form::Value { .. } | Form::Set { .. } | Form::Quantified { .. } => {
-                false
-            }
+            Form::Gives(_)
+            | Form::Value { .. }
+            | Form::Set { .. }
+            | Form::RowSet { .. }
+            | Form::Quantified { .. } => false,
             Form::Compare { .. } => true,
             Form::Between { low, high, .. } => outer(low) || outer(high),
             Form::In(list) => list.iter().any(|(o, _)| outer(o)),
@@ -819,15 +1374,22 @@ impl Template {
     pub(in crate::sql) fn waits(&self) -> bool {
         match &self.form {
             Form::Gives(_) | Form::Compare { .. } => false,
-            Form::Value { .. } | Form::Set { .. } | Form::Quantified { .. } => true,
+            Form::Value { .. }
+            | Form::Set { .. }
+            | Form::RowSet { .. }
+            | Form::Quantified { .. } => true,
             Form::Between { low, high, .. } => low.waits() || high.waits(),
             Form::In(list) => list.iter().any(|(o, _)| o.waits()),
         }
     }
 
-    /// Whether it is an `IN`'s set.
-    fn is_set(&self) -> bool {
-        matches!(self.form, Form::Set { .. })
+    /// Whether it is an `IN`'s set, or a row set that holds the column `c`.
+    fn is_set_of(&self, c: usize) -> bool {
+        match &self.form {
+            Form::Set { .. } => self.column == c,
+            Form::RowSet { columns, .. } => columns.contains(&c),
+            _ => false,
+        }
     }
 
     /// Whether it gives points, as `=` and `IN` do; a set is not counted so.
@@ -835,7 +1397,10 @@ impl Template {
         match &self.form {
             Form::Gives(gives) => matches!(gives, Gives::Points(_)),
             Form::Compare { op, .. } | Form::Value { op, .. } => *op == CompareOp::Eq,
-            Form::Between { .. } | Form::Set { .. } | Form::Quantified { .. } => false,
+            Form::Between { .. }
+            | Form::Set { .. }
+            | Form::RowSet { .. }
+            | Form::Quantified { .. } => false,
             Form::In(_) => true,
         }
     }
@@ -846,6 +1411,10 @@ impl Template {
             Form::Gives(Gives::Points(_)) | Form::In(_) => (false, false),
             Form::Gives(Gives::Lower(_)) => (true, false),
             Form::Gives(Gives::Upper(_)) => (false, true),
+            Form::Gives(Gives::Row(row)) => (row.lower, !row.lower),
+            Form::Gives(Gives::RowBetween(_)) => (true, true),
+            Form::Gives(Gives::RowPoints(_)) => (false, false),
+            Form::RowSet { .. } => (true, true),
             Form::Gives(Gives::Both(..)) | Form::Between { .. } | Form::Set { .. } => (true, true),
             Form::Compare { op, .. } | Form::Value { op, .. } | Form::Quantified { op, .. } => {
                 match op {
@@ -958,6 +1527,42 @@ pub(in crate::sql) fn template(
         // `c op ANY (subquery)` or `c op ALL (subquery)` (`docs/sql-quantified-plan.md`,
         // section 7): its range holds exactly the rows it is TRUE for, so it leaves the
         // filter.
+        // `(c1, ...) IN (subquery)` (`docs/sql-row-values-plan.md`, section 7): a row set,
+        // which stays in the filter, as a set does.
+        Bound::Row(form) => {
+            let RowForm::InSubquery {
+                operand,
+                subquery,
+                by,
+                negated: false,
+                ..
+            } = &**form
+            else {
+                return None;
+            };
+            if subquery.is_correlated() {
+                return None;
+            }
+            let row: Vec<usize> = operand
+                .iter()
+                .map(|b| own(b, start, n))
+                .collect::<Option<_>>()?;
+            if (1..row.len()).any(|i| row[..i].contains(&row[i])) {
+                return None;
+            }
+            if !row.iter().zip(by).all(|(&c, by)| in_order(&columns[c], by)) {
+                return None;
+            }
+            return Some(Template {
+                column: row[0],
+                form: Form::RowSet {
+                    columns: row,
+                    subquery: subquery.clone(),
+                    by: by.clone(),
+                },
+                leaves: false,
+            });
+        }
         Bound::Quantified { operand, rest: q }
             if !q.subquery.is_correlated()
                 && matches!(
@@ -1048,8 +1653,9 @@ fn shape(
         ranges: 1,
         set: false,
     };
-    for name in index.columns() {
-        let Some(c) = columns.iter().position(|column| column.name() == name) else {
+    let at = positions(index, columns);
+    for (j, &c) in at.iter().enumerate() {
+        let Some(c) = c else {
             break;
         };
         let on_column = || {
@@ -1081,7 +1687,10 @@ fn shape(
             shape.answered.push(i);
             continue;
         }
-        if let Some((i, _)) = on_column().find(|(_, t)| t.is_set()) {
+        // A set, or a row set that holds the column.
+        let set = (templates.iter().enumerate())
+            .find(|(_, t)| t.as_ref().is_some_and(|t| t.is_set_of(c)));
+        if let Some((i, _)) = set {
             shape.lower = true;
             shape.upper = true;
             shape.set = true;
@@ -1090,10 +1699,25 @@ fn shape(
         }
         for (i, t) in on_column() {
             let (lower, upper) = t.bounds();
+            // Row points are not taken here: they stay in the filter.
+            if !lower && !upper {
+                continue;
+            }
             shape.lower |= lower;
             shape.upper |= upper;
             shape.taken.push(i);
-            if t.leaves {
+            // A row bound leaves only where the index's next columns take its whole key.
+            let whole = match &t.form {
+                Form::Gives(Gives::Row(row)) => {
+                    let run = 1
+                        + (row.rest.iter().zip(&at[j + 1..]))
+                            .take_while(|(r, c)| Some(**r) == **c)
+                            .count();
+                    row.key.len() <= run
+                }
+                _ => true,
+            };
+            if t.leaves && whole {
                 shape.answered.push(i);
             }
         }
@@ -1226,9 +1850,19 @@ pub(in crate::sql) fn ranges_for(
 ) -> Result<Made, Error> {
     let mut usable = Vec::with_capacity(templates.len());
     let mut set = None;
+    let mut row_set = None;
     for t in templates {
         if let Form::Set { subquery, by } = &t.form {
             set = Some((t.column, subquery, by));
+            continue;
+        }
+        if let Form::RowSet {
+            columns: set_columns,
+            subquery,
+            by,
+        } = &t.form
+        {
+            row_set = Some((set_columns, subquery, by));
             continue;
         }
         // A conjunct TRUE for every row is left out of the walk, as one no index answers.
@@ -1266,18 +1900,47 @@ pub(in crate::sql) fn ranges_for(
                 .collect();
             points.sort_by(order);
             points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
-            let ranges: usize = (walk.iter().flat_map(|w| &w.points))
-                .map(Vec::len)
-                .product::<usize>()
-                .saturating_mul(points.len());
+            let ranges = (walk.as_ref().map_or(1, Walk::ranges_count)).saturating_mul(points.len());
             if (ranges as f64) * SEARCH < length()? as f64 {
-                let walk = walk.get_or_insert_with(|| Walk {
-                    points: Vec::new(),
-                    lower: None,
-                    upper: None,
-                    answered: Vec::new(),
-                });
+                let walk = walk.get_or_insert_with(Walk::empty);
                 walk.points.push(points);
+            }
+        }
+    }
+    // A row set (`docs/sql-row-values-plan.md`, section 7): its complete rows as points
+    // of several columns on the run of the index's columns, after the walk's points,
+    // that are the row's; read by the rule of the set, and else left out.
+    if let Some((set_columns, subquery, by)) = row_set {
+        let before = walk.as_ref().map_or(0, |w| w.points.len());
+        let open = walk
+            .as_ref()
+            .is_none_or(|w| w.lower.is_none() && w.upper.is_none());
+        let at = positions(index, columns);
+        let run = run_of(&at, before, set_columns);
+        if open && !run.is_empty() {
+            let set = (env.subqueries)
+                .row_set(subquery, by, row, env)
+                .map_err(|e| *e)?;
+            // A row with a constant that is no value of its column's type equals none.
+            let cut_rows = set.complete().iter().filter_map(|r| {
+                (set_columns.iter().zip(r).zip(by.iter()))
+                    .map(|((&c, k), by)| match cut(&columns[c], k, by) {
+                        Some(Cut::At(v)) => Some(v),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<Value>>>()
+            });
+            let keys = on_run(cut_rows, &run, &at, before, columns, collations);
+            let ranges = (walk.as_ref().map_or(1, Walk::ranges_count)).saturating_mul(keys.len());
+            if (ranges as f64) * SEARCH < length()? as f64 {
+                let order = |k: usize, a: &Value, b: &Value| {
+                    let column = &columns[at[before + k].expect("a run's column is the index's")];
+                    collations
+                        .compare(own_collation(column), a, b)
+                        .expect("values of the column's type, in a collation the handle has")
+                };
+                let walk = walk.get_or_insert_with(Walk::empty);
+                walk.push_joint(keys, run.len(), order);
             }
         }
     }
@@ -1383,7 +2046,9 @@ fn instantiate(
                 None => return Ok(Instance::Never),
             }
         }
-        Form::Set { .. } => unreachable!("a set's points are put in by `ranges_for`"),
+        Form::Set { .. } | Form::RowSet { .. } => {
+            unreachable!("a set's points are put in by `ranges_for`")
+        }
     };
     Ok(Instance::Usable(Usable {
         column: t.column,

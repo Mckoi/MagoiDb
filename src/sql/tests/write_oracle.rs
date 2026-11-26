@@ -215,6 +215,8 @@ fn reference(
 #[derive(Debug, Default)]
 struct Seen {
     statements: u64,
+    /// Statements with an assignment to several columns.
+    several: u64,
     through_an_index: u64,
     scan_failed: u64,
     index_failed_too: u64,
@@ -222,6 +224,38 @@ struct Seen {
     rows_changed: u64,
     with_a_tail: u64,
     in_index_order: u64,
+}
+
+/// Writes `set`'s assignments after `SET`: each `c = x`, or now and then two side by side
+/// as one assignment to several columns, `(c1, c2) = (x1, x2)`, which is the two
+/// (`docs/sql-row-values-plan.md`, section 11); each value written in its place, so that
+/// its span is where it stands. Gives whether it wrote one of several columns.
+pub(super) fn write_set(g: &mut Gen, set: &mut [(usize, E)], text: &mut String) -> bool {
+    let mut several = false;
+    let mut k = 0;
+    while k < set.len() {
+        if k > 0 {
+            text.push_str(", ");
+        }
+        if k + 1 < set.len() && g.rng.one_in(3) {
+            let (a, b) = set.split_at_mut(k + 1);
+            let ((c1, x1), (c2, x2)) = (&mut a[k], &mut b[0]);
+            text.push_str(&format!("({}, {}) = (", COLUMNS[*c1].0, COLUMNS[*c2].0));
+            write(x1, text);
+            text.push_str(", ");
+            write(x2, text);
+            text.push(')');
+            several = true;
+            k += 2;
+        } else {
+            let (c, x) = &mut set[k];
+            text.push_str(COLUMNS[*c].0);
+            text.push_str(" = ");
+            write(x, text);
+            k += 1;
+        }
+    }
+    several
 }
 
 #[test]
@@ -247,16 +281,10 @@ fn an_index_write_does_what_the_scan_write_does() {
                 columns.push(1 + g.rng.below(6) as usize);
             }
             let mut text = String::from("UPDATE sc SET ");
-            for (k, &c) in columns.iter().enumerate() {
-                if k > 0 {
-                    text.push_str(", ");
-                }
-                text.push_str(COLUMNS[c].0);
-                text.push_str(" = ");
-                let mut x = g.stored(COLUMNS[c].1, 2);
-                write(&mut x, &mut text);
-                set.push((c, x));
+            for &c in &columns {
+                set.push((c, g.stored(COLUMNS[c].1, 2)));
             }
+            seen.several += u64::from(write_set(&mut g, &mut set, &mut text));
             text
         } else {
             String::from("DELETE FROM sc")
@@ -311,6 +339,7 @@ fn an_index_write_does_what_the_scan_write_does() {
         seen.scan_failed += u64::from(scan.is_err());
     }
     eprintln!("write_oracle: {seen:?}");
+    assert!(seen.several > 20, "{seen:?}");
     assert!(
         seen.through_an_index > 150 && seen.rows_changed > 500,
         "{seen:?}"

@@ -410,3 +410,101 @@ test the-refusals-of-a-quantified-comparison {
                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     @error Type "`<>` takes two values of one type" TEXT, INTEGER
 }
+
+# A row value stands as an operand of a comparison, a BETWEEN, an IN and a quantified
+# comparison, and as an element of an IN list whose operand is a row; anywhere else it
+# is refused at the row. The other side of a comparison is a row of the same length or a
+# subquery, a bound or an element a row of that length; else refused at it. By the
+# tree alone, in the order written, before a name is looked up
+# (docs/sql-row-values-plan.md, section 5).
+@setup t
+test the-refusals-of-a-row-value {
+    SELECT (a, a) FROM t;
+           ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT a FROM t ORDER BY (a, a);
+                             ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT a FROM t GROUP BY (a, a);
+                             ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT abs((a, 1)) FROM t;
+               ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT a FROM t WHERE (a, a) IS NULL;
+                          ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT a FROM t WHERE 1 IN ((1, 2), 3);
+                                ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT a FROM t WHERE ((1, 2), 3) = (a, a);
+                           ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT a FROM t WHERE (a, a) = 1;
+                                   ^
+    @error Invalid "a row value compared with one value"
+    SELECT a FROM t WHERE 1 = (a, a);
+                          ^
+    @error Invalid "a row value compared with one value"
+    SELECT a FROM t WHERE (a, a) = (1);
+                                   ^^^
+    @error Invalid "a row value compared with one value"
+    SELECT a FROM t WHERE (a, a) BETWEEN 1 AND (2, 3);
+                                         ^
+    @error Invalid "a row value compared with one value"
+    SELECT a FROM t WHERE (a, a) IN ((1, 2), (SELECT a, a FROM t));
+                                             ^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a row value compared with one value"
+    SELECT a FROM t WHERE (a, a) = (1, 2, 3);
+                                   ^^^^^^^^^
+    @error Invalid "row values of different lengths"
+    SELECT a FROM t WHERE (a, a) IN ((1, 2), (3, 4, 5));
+                                             ^^^^^^^^^
+    @error Invalid "row values of different lengths"
+    SELECT nope FROM nope WHERE (a REGEXP 'x', a) = (1, 2, 3);
+                                 ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT nope FROM t WHERE (nope, a) = (1, 2, 3);
+                                         ^^^^^^^^^
+    @error Invalid "row values of different lengths"
+    SELECT a FROM t WHERE (count(*), a) = (1, 2);
+                           ^^^^^^^^
+    @error Invalid "an aggregate function in `WHERE`"
+    SELECT a FROM t WHERE (a, a) < (1, 'x');
+                          ^^^^^^^^^^^^^^^^^
+    @error Type "`<` takes two values of one type" INTEGER, TEXT
+    SELECT a FROM t LIMIT (1, 2);
+                          ^^^^^^
+    @error Invalid "a row value where one value stands"
+}
+
+# A subquery across a form over rows has as many columns as the row has elements, once it
+# is planned, at the form; a subquery of several columns where one value stands is
+# refused as before; and in a LIMIT a row compared with a subquery is a subquery.
+@setup t
+test the-refusals-of-a-row-and-a-subquery {
+    SELECT a FROM t WHERE (a, a) = (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of a different number of columns than the row value"
+    SELECT a FROM t WHERE (a, a) IN (SELECT a, a, a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of a different number of columns than the row value"
+    SELECT a FROM t WHERE (a, a) > ALL (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of a different number of columns than the row value"
+    SELECT a FROM t WHERE a IN (SELECT a, a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column after IN"
+    SELECT a FROM t WHERE (SELECT a, a FROM t) = (SELECT a, a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column where a value stands"
+    SELECT a FROM t WHERE (a, a) IN (SELECT a, 'x' FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`IN` takes values of one type" INTEGER, TEXT
+    SELECT a FROM t LIMIT (1, 2) = (SELECT a, a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT nope FROM t WHERE (nope, a) IN (SELECT a, nothere FROM t);
+           ^^^^
+    @error Name NoColumn "nope"
+}

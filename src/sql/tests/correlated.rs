@@ -13,7 +13,7 @@ use super::sub_names::setup;
 use super::support::{Sim, assert_invalid, at, query, rows_with, run, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note;
-use crate::sql::expr::{Bound, Capture};
+use crate::sql::expr::{Bound, Capture, RowForm};
 use crate::sql::plan::{Access, Node, Reads};
 use crate::sql::{self, Params};
 
@@ -45,6 +45,21 @@ fn subqueries(bound: &Bound) -> Vec<&crate::sql::expr::Subquery> {
                 stack.push(right);
             }
             Bound::Not(o) => stack.push(o),
+            Bound::Row(form) => match &**form {
+                RowForm::InSubquery { subquery, .. } | RowForm::Quantified { subquery, .. } => {
+                    found.push(&**subquery)
+                }
+                RowForm::Element(element) => found.push(&*element.subquery),
+                RowForm::Compare { left, right, .. } => stack.extend(left.iter().chain(right)),
+                RowForm::Between {
+                    operand, low, high, ..
+                } => {
+                    stack.extend(operand);
+                    stack.extend(low.iter().chain(high).map(|(b, _)| b));
+                }
+                RowForm::In { .. } => {}
+            },
+            Bound::Logical { operands, .. } => stack.extend(operands),
             _ => {}
         }
     }
@@ -383,4 +398,50 @@ fn the_openings_select_item() {
 /// The value of the select item named `name`.
 fn first_output_named<'a>(node: &'a Node, name: &str) -> &'a Bound {
     &node.output().iter().find(|o| o.name == name).unwrap().value
+}
+
+/// A form over rows naming an outer column (`docs/sql-row-values-plan.md`, sections 5 and
+/// 6): its captures in the plan, a row subquery's elements one subquery of one number;
+/// a conjunct that holds one placed at the tables it reads, by every order and read.
+#[test]
+fn a_form_over_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_rows");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let text = "SELECT (a.id, a.x) IN (SELECT a_id, y / 10 FROM b WHERE b.a_id = a.id) FROM a";
+    let plan = node(&tx, text);
+    let subs = subqueries(first_output(&plan));
+    assert_eq!(subs[0].captures, [Capture::Column(0)]);
+    // A row subquery's elements: one number, the same captures.
+    let text = "SELECT (a.x, a.id) < (SELECT max(y), a.id FROM b WHERE b.a_id = a.id) FROM a";
+    let plan = node(&tx, text);
+    let subs = subqueries(first_output(&plan));
+    assert_eq!(subs.len(), 2);
+    assert_eq!(subs[0].id, subs[1].id);
+    assert_eq!(subs[0].captures, [Capture::Column(0)]);
+    // Placed at the tables they read: the same rows by every order and read.
+    for text in [
+        "SELECT a.id, c.id FROM a, c WHERE (c.z * 20, a.id) < ANY (SELECT y, a_id FROM b WHERE b.a_id = a.id)",
+        "SELECT a.id, c.id FROM a, c WHERE (a.id, c.id) IN (SELECT a_id, 1 FROM b WHERE b.y > a.x * 10)",
+        "SELECT a.id, c.id FROM a, c WHERE (a.x * 20, c.id) = (SELECT max(y), 2 FROM b WHERE b.a_id = a.id)",
+    ] {
+        let want = sorted(query(&mut tx, text));
+        assert!(!want.is_empty(), "{text}");
+        for order in [[0, 1], [1, 0]] {
+            for reads in [Reads::Held, Reads::Lookups, Reads::Chosen] {
+                let got = rows_with(&mut tx, text, &given(&order, reads), 16, u64::MAX).unwrap();
+                assert_eq!(sorted(got), want, "{text}: {order:?} {reads:?}");
+            }
+        }
+    }
+    // Waiting for an outer join's group: `c`'s NULLs, a row of them IN nothing.
+    let text = "SELECT a.id, c.id FROM a LEFT JOIN c ON c.id = a.id WHERE (c.z, a.id) NOT IN (SELECT y, a_id FROM b WHERE b.y = c.z)";
+    assert_eq!(
+        sorted(query(&mut tx, text)),
+        sorted(vec![
+            vec![Value::Integer(1), Value::Integer(1)],
+            vec![Value::Integer(2), Value::Integer(2)],
+            vec![Value::Integer(3), Value::Null],
+        ])
+    );
 }

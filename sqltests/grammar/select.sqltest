@@ -169,3 +169,46 @@ test a-quantifier-after-a-comparison-only {
                      ^^^
     @error Parse "expected an expression, found `ALL`"
 }
+
+test row-values {
+    @parse
+    SELECT * FROM t WHERE (a, b) = (1, 2) AND (a, b, c) <> (?, ?, ?);
+    @parse
+    SELECT * FROM t WHERE (a, b) > (1, 2) OR (a, b) <= ((1), 2) ORDER BY a, b LIMIT 20;
+    @parse
+    SELECT * FROM t WHERE (a, b) BETWEEN (1, 2) AND (3, 4);
+    @parse
+    SELECT * FROM t WHERE (a, b) NOT IN ((1, 2), (3, 4)) AND (a, b) IN (SELECT c, d FROM u);
+    @parse
+    SELECT * FROM t WHERE (a, b) > ALL (SELECT c, d FROM u) AND (a, b) = (SELECT c, d FROM u);
+    @parse
+    SELECT * FROM t WHERE ((a, b), c) = ((1, 2), 3);
+}
+
+test a-row-value-parses-where-one-value-stands {
+    @parse
+    SELECT (a, b), f((a, b)) FROM t ORDER BY (a, b);
+    @parse
+    SELECT * FROM t WHERE (a, b) = (1, 2, 3) OR (a, b) + 1 = 2;
+}
+
+test a-row-is-two-elements-or-more {
+    @parse
+    SELECT * FROM t WHERE (a) = 1;
+    @parse
+    SELECT * FROM t WHERE ();
+                           ^
+    @error Parse "expected an expression, found `)`"
+    @parse
+    SELECT * FROM t WHERE (a,) = (1, 2);
+                             ^
+    @error Parse "expected an expression, found `)`"
+    @parse
+    SELECT * FROM t WHERE (, a) = (1, 2);
+                           ^
+    @error Parse "expected an expression, found `,`"
+    @parse
+    SELECT * FROM t WHERE (a, b;
+                               ^
+    @error Parse "expected `,` or `)`, found end of input"
+}

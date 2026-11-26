@@ -1,0 +1,149 @@
+# Subqueries of several columns (docs/sql-row-values-plan.md, section 6). A row subquery,
+# (SELECT x, y ...) across a comparison from a row, gives its one row, a row of NULLs for
+# no row, and an error at the subquery for a second. (a, b) IN (SELECT x, y ...) is TRUE
+# if a row of the subquery equals the row, every pair TRUE; else NULL if one row's
+# comparison is NULL; else FALSE, and FALSE over no rows. A quantified comparison of a row
+# compares each row of the subquery as two rows are compared. The subquery has as many
+# columns as the row has elements.
+
+setup pairs {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    CREATE TABLE s (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER);
+    CREATE TABLE e (x INTEGER, y INTEGER);
+    INSERT INTO p VALUES (1, 1, 2), (2, 5, 6), (3, 3, 6), (4, 1, NULL), (5, 5, NULL), (6, NULL, 2), (7, NULL, NULL);
+    INSERT INTO s VALUES (1, 1, 2), (2, 3, NULL);
+}
+
+@setup pairs
+test a-row-subquery {
+    SELECT id FROM p WHERE (a, b) = (SELECT x, y FROM s WHERE id = 1);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE (SELECT x, y FROM s WHERE id = 1) < (a, b);
+    @columns id INTEGER
+    @rows {
+        2
+        3
+        5
+    }
+    SELECT id, (a, b) <> (SELECT x, y FROM s WHERE id = 2) FROM p;
+    @columns id INTEGER, "(a, b) <> (SELECT x, y FROM s WHERE id = 2)" BOOLEAN
+    @rows {
+        1, TRUE
+        2, TRUE
+        3, NULL
+        4, TRUE
+        5, TRUE
+        6, NULL
+        7, NULL
+    }
+}
+
+@setup pairs
+test a-row-subquery-of-no-row-and-of-two {
+    SELECT id, (a, b) = (SELECT x, y FROM e) FROM p WHERE id < 3;
+    @columns id INTEGER, "(a, b) = (SELECT x, y FROM e)" BOOLEAN
+    @rows {
+        1, NULL
+        2, NULL
+    }
+    SELECT id FROM p WHERE (a, b) = (SELECT x, y FROM s);
+                                    ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a row value stands"
+    SELECT id FROM p WHERE id > 9 AND (a, b) = (SELECT x, y FROM s);
+    @columns id INTEGER
+    @rows {}
+}
+
+@setup pairs
+test in-of-a-subquery {
+    SELECT id, (a, b) IN (SELECT x, y FROM s) AS is_in, (a, b) NOT IN (SELECT x, y FROM s) AS not_in, (a, b) = ANY (SELECT x, y FROM s) AS eq_any, (a, b) <> ALL (SELECT x, y FROM s) AS ne_all FROM p;
+    @columns id INTEGER, is_in BOOLEAN, not_in BOOLEAN, eq_any BOOLEAN, ne_all BOOLEAN
+    @rows {
+        1, TRUE, FALSE, TRUE, FALSE
+        2, FALSE, TRUE, FALSE, TRUE
+        3, NULL, NULL, NULL, NULL
+        4, NULL, NULL, NULL, NULL
+        5, FALSE, TRUE, FALSE, TRUE
+        6, NULL, NULL, NULL, NULL
+        7, NULL, NULL, NULL, NULL
+    }
+    SELECT id, (a, b) IN (SELECT x, y FROM e), (a, b) NOT IN (SELECT x, y FROM e) FROM p;
+    @columns id INTEGER, "(a, b) IN (SELECT x, y FROM e)" BOOLEAN, "(a, b) NOT IN (SELECT x, y FROM e)" BOOLEAN
+    @rows {
+        1, FALSE, TRUE
+        2, FALSE, TRUE
+        3, FALSE, TRUE
+        4, FALSE, TRUE
+        5, FALSE, TRUE
+        6, FALSE, TRUE
+        7, FALSE, TRUE
+    }
+    SELECT id FROM p WHERE (a, b) IN ((SELECT x, y FROM s));
+    @columns id INTEGER
+    @rows {
+        1
+    }
+}
+
+@setup pairs
+test the-quantified-comparisons-of-rows {
+    SELECT id, (a, b) > ALL (SELECT x, y FROM s) AS gt_all, (a, b) < ANY (SELECT x, y FROM s) AS lt_any, (a, b) <> SOME (SELECT x, y FROM s) AS ne_some, (a, b) = ALL (SELECT x, y FROM s WHERE id = 1) AS eq_all FROM p;
+    @columns id INTEGER, gt_all BOOLEAN, lt_any BOOLEAN, ne_some BOOLEAN, eq_all BOOLEAN
+    @rows {
+        1, FALSE, TRUE, TRUE, TRUE
+        2, TRUE, FALSE, TRUE, FALSE
+        3, NULL, NULL, TRUE, FALSE
+        4, FALSE, TRUE, TRUE, NULL
+        5, TRUE, FALSE, TRUE, FALSE
+        6, NULL, NULL, NULL, NULL
+        7, NULL, NULL, NULL, NULL
+    }
+    SELECT id, (a, b) >= ALL (SELECT x, y FROM e), (a, b) <= ANY (SELECT x, y FROM e) FROM p WHERE id IN (1, 7);
+    @columns id INTEGER, "(a, b) >= ALL (SELECT x, y FROM e)" BOOLEAN, "(a, b) <= ANY (SELECT x, y FROM e)" BOOLEAN
+    @rows {
+        1, TRUE, FALSE
+        7, TRUE, FALSE
+    }
+}
+
+@setup pairs
+test correlated {
+    SELECT id FROM p WHERE (a, b) IN (SELECT x, y FROM s WHERE s.id = p.id);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+    SELECT id, (a, 0) < (SELECT x, p.id FROM s WHERE s.id = p.id) FROM p WHERE id < 4;
+    @columns id INTEGER, "(a, 0) < (SELECT x, p.id FROM s WHERE s.id = p.id)" BOOLEAN
+    @rows {
+        1, TRUE
+        2, FALSE
+        3, NULL
+    }
+    SELECT id FROM p WHERE (b, a) >= ALL (SELECT y, x FROM s WHERE s.x <= p.a AND s.y IS NOT NULL);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        6
+        7
+    }
+}
+
+@setup pairs
+test nested {
+    SELECT id FROM p WHERE (a, b) IN (SELECT x, y FROM s WHERE (x, 0) < ANY (SELECT a, b FROM p WHERE p.id > s.id));
+    @columns id INTEGER
+    @rows {
+        1
+    }
+    SELECT id FROM p WHERE (a, b) = (SELECT x, y FROM s WHERE (x, y) IN (SELECT a, b FROM p WHERE b IS NOT NULL) AND id = 1);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+}

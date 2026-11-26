@@ -41,6 +41,8 @@ mod pipeline;
 mod quantified;
 mod ranges;
 mod reads;
+mod row_picking;
+mod rows;
 mod select;
 mod sub_names;
 mod sub_oracle;

@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
-use super::oracle::{conjunct, indexes};
+use super::oracle::{conjunct, indexes, row_conjunct};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
@@ -118,12 +118,14 @@ fn spread(g: &mut Gen, mut x: E, seen: usize) -> E {
 /// compared with the same column of the other, an INTEGER with a REAL, a `BETWEEN` or an
 /// `IN` with an outer column among its values, an expression over an outer column, a
 /// written collation; or one on a column of a source seen, with a constant, as `oracle`
-/// makes them; or `model`'s random BOOLEAN over the sources seen.
+/// makes them, a row of an index's columns one time in four (`row_conjunct`); a lookup's
+/// column beside a row of the index's next column and another, which the index may cut;
+/// or `model`'s random BOOLEAN over the sources seen.
 fn random_conjunct(g: &mut Gen, own: usize, seen: usize) -> Vec<E> {
     let outer = |g: &mut Gen| g.rng.below(own.max(1) as u64) as usize;
     let column = |g: &mut Gen| 1 + g.rng.below(WIDTH as u64 - 1) as usize;
     let cmp = |op: &'static str, a: E, b: E| e(K::Cmp(op, Box::new(a), Box::new(b)));
-    let x = match g.rng.below(10) {
+    let x = match g.rng.below(11) {
         0..=2 if own > 0 => {
             let (c, o) = (column(g), outer(g));
             let op = g.pick(&["=", "=", "=", "<", "<=", ">", ">="]);
@@ -199,9 +201,44 @@ fn random_conjunct(g: &mut Gen, own: usize, seen: usize) -> Vec<E> {
                 g.rng.below(seen as u64) as usize
             };
             let c = g.rng.below(WIDTH as u64) as usize;
-            let mut x = conjunct(g, c);
+            let indexes = indexes();
+            let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+            let focus: Vec<usize> = (index.columns().iter())
+                .map(|name| COLUMNS.iter().position(|c| c.0 == name).unwrap())
+                .collect();
+            let mut x = if focus.len() > 1 && g.rng.one_in(4) {
+                row_conjunct(g, &focus)
+            } else {
+                conjunct(g, c)
+            };
             x.qualify(&mut |c| (format!("s{k}.{}", COLUMNS[c].0), k * WIDTH + c));
             x
+        }
+        // An index's first column joined to the same column of an outer source, and a
+        // row of its second column and any other compared with constants: a lookup's
+        // ranges, inside which the row is a bound whose key the index cuts unless the
+        // other column is the index's third.
+        9 if own > 0 => {
+            let indexes = indexes();
+            let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+            let focus: Vec<usize> = (index.columns().iter())
+                .map(|name| COLUMNS.iter().position(|c| c.0 == name).unwrap())
+                .collect();
+            if focus.len() < 2 {
+                return vec![cmp("=", field(own, 1), field(outer(g), 1))];
+            }
+            let o = outer(g);
+            let other = if focus.len() > 2 && g.rng.one_in(2) {
+                focus[2]
+            } else {
+                column(g)
+            };
+            let mut row = row_conjunct(g, &[focus[1], other]);
+            row.qualify(&mut |c| (format!("s{own}.{}", COLUMNS[c].0), own * WIDTH + c));
+            e(K::Logic(
+                true,
+                vec![cmp("=", field(own, focus[0]), field(o, focus[0])), row],
+            ))
         }
         _ => {
             let x = g.of(Type::Boolean, 2);
@@ -840,11 +877,23 @@ fn loops(
     stop: Option<usize>,
 ) -> (Vec<Vec<Value>>, Option<Failure>) {
     let sources: Vec<usize> = j.sources.iter().map(|s| s.table).collect();
-    let mut conjuncts: Vec<(&E, Option<usize>)> = Vec::new();
+    // Each conjunct as the layer binds it: a row `=` split into its pairs, each placed at
+    // its own tables.
+    let mut bound: Vec<(E, Option<usize>)> = Vec::new();
     for (w, s) in j.sources.iter().enumerate() {
-        conjuncts.extend(s.on.iter().map(|x| (x, Some(w))));
+        bound.extend(
+            s.on.iter()
+                .flat_map(|x| x.bound_conjuncts())
+                .map(|x| (x, Some(w))),
+        );
     }
-    conjuncts.extend(j.filter.iter().map(|x| (x, None)));
+    bound.extend(
+        j.filter
+            .iter()
+            .flat_map(|x| x.bound_conjuncts())
+            .map(|x| (x, None)),
+    );
+    let conjuncts: Vec<(&E, Option<usize>)> = bound.iter().map(|(x, w)| (x, *w)).collect();
     let mut reference = Reference::new(shape, tables, &sources, conjuncts, order.to_vec());
     reference.stop = stop;
     if stop == Some(0) {
@@ -1030,6 +1079,8 @@ struct Seen {
     folded_grouped: usize,
     grouped: usize,
     tails: usize,
+    /// Of the lookups, those of a statement with a row form.
+    row_lookups: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1084,7 +1135,7 @@ fn a_join_gives_what_its_reference_gives() {
     let mut tx = db.begin().unwrap();
     let tables = tables_of(&mut tx, &mut rng);
     let mut seen = Seen::default();
-    for round in 0..500 {
+    for round in 0..700 {
         let mut g = Gen { rng: &mut rng };
         let mut j = random_join(&mut g);
         let n = j.sources.len();
@@ -1093,6 +1144,9 @@ fn a_join_gives_what_its_reference_gives() {
             *seen.kinds.entry(format!("{kind:?}")).or_default() += 1;
         }
         let shape = Shape::of(&kinds);
+        let has_row = (j.sources.iter().flat_map(|s| &s.on))
+            .chain(&j.filter)
+            .any(|x| model::has_row(&mut x.clone()));
         // The join's text, and the one-table query's over the joined rows, its spans the
         // join's: the same select list and tail, `FROM` padded to the same length.
         let mut text = String::new();
@@ -1237,6 +1291,7 @@ fn a_join_gives_what_its_reference_gives() {
                         .any(|s| matches!(s.read, Reading::Lookup { .. }))
                 {
                     seen.lookups += 1;
+                    seen.row_lookups += usize::from(has_row);
                 }
                 for factor in FACTORS {
                     for budget in BUDGETS {
@@ -1330,4 +1385,5 @@ fn a_join_gives_what_its_reference_gives() {
         "{seen:?}"
     );
     assert!(seen.grouped > 50 && seen.tails > 50, "{seen:?}");
+    assert!(seen.row_lookups > 40, "{seen:?}");
 }

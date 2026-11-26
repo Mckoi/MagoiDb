@@ -121,3 +121,31 @@ test quantified-comparisons {
         14, 0
     }
 }
+
+# An assignment to several columns from a row subquery (docs/sql-row-values-plan.md,
+# section 11): its one row's columns, NULLs for none, each row's from the tables as the
+# statement found them; run once for each row.
+@setup shop
+test an-assignment-of-a-row-subquery {
+    UPDATE a SET (id, x) = (SELECT a.id + 10, max(y) FROM b WHERE b.a_id = a.id);
+    @changed 3
+    SELECT id, x FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        11, 200
+        12, 300
+        13, NULL
+    }
+    UPDATE a SET (x, id) = (SELECT coalesce(o.x, 0), a.id - 10 FROM a o WHERE o.id = a.id + 1) WHERE id < 13;
+    @changed 2
+    SELECT id, x FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 300
+        13, NULL
+        2, 0
+    }
+    UPDATE a SET (x, id) = (SELECT y, id FROM b);
+                           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a row value stands"
+}

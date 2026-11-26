@@ -260,7 +260,7 @@ fn parameters(statement: &Statement) -> Vec<(usize, Option<u32>)> {
                     stack.push(Visit::Expr(left));
                     stack.push(Visit::Expr(right));
                 }
-                ExprKind::Logical { operands, .. } => {
+                ExprKind::Logical { operands, .. } | ExprKind::Row(operands) => {
                     stack.extend(operands.iter().map(Visit::Expr))
                 }
                 ExprKind::Function {

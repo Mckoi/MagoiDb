@@ -420,3 +420,55 @@ fn an_alias_in_an_on_is_looked_up_as_its_column() {
         sorted(rows_with(&mut tx, written, &given(&[0, 1], Reads::Held), 0, u64::MAX).unwrap())
     );
 }
+
+/// A row `=` across two tables (`docs/sql-row-values-plan.md`, section 5) is the `AND`
+/// of its pairs: each a joining conjunct a lookup takes, as written out, and a pair that
+/// reads one table placed at it. The plan is the same as the pairs', spans aside.
+#[test]
+fn a_row_equals_is_looked_up_as_its_pairs() {
+    let (_c, _magoi, db) = setup_tables("sql_join_picking_rows");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let plan = |tx: &Tx<Sim>, text: &str, order: &[usize]| {
+        let plan = super::support::plan_with(tx, text, &given(order, Reads::Lookups));
+        super::joins::without_spans(&plan)
+    };
+    for (rows, written) in [
+        (
+            "SELECT p.id, q.id FROM p JOIN q ON (q.a, q.b) = (p.id, p.k)",
+            "SELECT p.id, q.id FROM p JOIN q ON q.a = p.id AND q.b = p.k",
+        ),
+        (
+            "SELECT p.id, q.id FROM p JOIN q ON (q.a, q.b, q.t) = (p.id, p.k, 'a')",
+            "SELECT p.id, q.id FROM p JOIN q ON q.a = p.id AND q.b = p.k AND q.t = 'a'",
+        ),
+        (
+            "SELECT p.id, q.id FROM p, q WHERE p.r > 0 AND (p.k, q.a) = (q.b, 1)",
+            "SELECT p.id, q.id FROM p, q WHERE p.r > 0 AND p.k = q.b AND q.a = 1",
+        ),
+    ] {
+        for order in [[0, 1], [1, 0]] {
+            assert_eq!(
+                plan(&tx, rows, &order),
+                plan(&tx, written, &order),
+                "{rows}"
+            );
+        }
+        let held = rows_with(&mut tx, written, &given(&[0, 1], Reads::Held), 0, u64::MAX);
+        let looked = rows_with(&mut tx, rows, &given(&[0, 1], Reads::Lookups), 0, u64::MAX);
+        assert_eq!(sorted(looked.unwrap()), sorted(held.unwrap()), "{rows}");
+    }
+    let text = "SELECT p.id, q.id FROM p JOIN q ON (q.a, q.b) = (p.id, p.k)";
+    assert_read(&mut tx, text, &[0, 1], "lookup q_ab");
+    let got = steps(&tx, text, &[0, 1], Reads::Lookups);
+    let Reading::Lookup {
+        values,
+        filter,
+        joining,
+        ..
+    } = &got[1].read
+    else {
+        panic!("{got:?}");
+    };
+    assert_eq!((values.len(), filter, joining), (2, &None, &None));
+}

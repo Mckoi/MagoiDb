@@ -524,7 +524,8 @@ drop(tx);
 
 **Subqueries.** A query can stand inside an expression, as a value, under `EXISTS`,
 after `IN`, and after a comparison and `ANY`, `SOME` or `ALL`, and in `FROM`, where a
-table stands. It runs in a query and in a write.
+table stands; and, of several columns, across from a row value (section 5.1) and as the
+value of an assignment to several columns. It runs in a query and in a write.
 
 | Form | Its value |
 | --- | --- |
@@ -533,6 +534,9 @@ table stands. It runs in a query and in a write.
 | `x [NOT] IN (SELECT c ...)` | TRUE if `x = c` is TRUE for a row, else NULL if `x` or a value is NULL, else FALSE; FALSE over no rows, and `NOT IN` TRUE, whatever `x` is, a NULL included. `NOT IN` is its `NOT` |
 | `x op ANY (SELECT c ...)`, `x op SOME (SELECT c ...)` | `op` one of `=`, `<>` (or `!=`), `<`, `<=`, `>`, `>=`: TRUE if `x op c` is TRUE for a row, else NULL if one is NULL, else FALSE; FALSE over no rows, whatever `x` is, a NULL included. `SOME` is `ANY`, and `= ANY` is `IN` |
 | `x op ALL (SELECT c ...)` | FALSE if `x op c` is FALSE for a row, else NULL if one is NULL, else TRUE; TRUE over no rows, whatever `x` is, a NULL included. `<> ALL` is `NOT IN` |
+| `(x1, x2, ...) op (SELECT c1, c2 ...)`, either way round | A **row subquery**: its one row, compared with the row value as two rows are (section 5.2); a row of NULLs for no row, so that the comparison is NULL; `Evaluation`, `a subquery of more than one row where a row value stands`, at the subquery, for more than one (SQLite takes the first). `op` any of the six |
+| `(x1, x2, ...) [NOT] IN (SELECT c1, c2 ...)` | TRUE if `(x1, x2, ...) = (c1, c2, ...)` is TRUE for a row, else NULL if one of those is NULL, else FALSE; FALSE over no rows, and `NOT IN` TRUE, whatever `x` is |
+| `(x1, x2, ...) op ANY (SELECT c1, c2 ...)`, `SOME`, `ALL` | As for one value, each row compared with the row value as two rows are |
 
 - **Quantified comparisons**, the last two rows (the SQL standard's, as PostgreSQL has
   them; SQLite has neither). **`x > ALL (...)` over no rows is TRUE, a NULL `x`'s too**,
@@ -561,7 +565,12 @@ table stands. It runs in a query and in a write.
 - **One column** for a scalar, an `IN` and a quantified comparison (`*` counting as the
   columns it gives), else `Invalid`, `a subquery of more than one column where a value
   stands`, `a subquery of more than one column after IN` or `a subquery of more than one
-  column after ANY or ALL` (for `SOME` too), at the whole form. `EXISTS` takes any number, and evaluates neither its
+  column after ANY or ALL` (for `SOME` too), at the whole form. **As many columns as the
+  row value** across from one, else `Invalid`, `a subquery of a different number of
+  columns than the row value`, at the whole form. Two subqueries are not compared as
+  rows: in `(SELECT a, b ...) = (SELECT x, y ...)` neither side is written as a row, and
+  the first is `a subquery of more than one column where a value stands` (SQLite compares
+  them); write one side as a row. `EXISTS` takes any number, and evaluates neither its
   select items nor its sort keys, which are still bound: `EXISTS (SELECT 1 / 0 FROM t)`
   is TRUE over a row, and `EXISTS (SELECT nope FROM t)` `NoColumn`. Its `WHERE`,
   grouping, `HAVING`, `DISTINCT` and window are as written: `EXISTS (SELECT 1 FROM t LIMIT
@@ -575,7 +584,11 @@ table stands. It runs in a query and in a write.
   does not compare are `Type` with the operator's own text (`` `>` takes two values of
   one type ``), at the whole form, for `= ANY` and `<> ALL` too. A scalar subquery's
   value has no collation: `(SELECT name FROM t WHERE id = 1) = 'ANN'` compares by
-  `binary` though `name` is `nocase`, and `nocase_col = (SELECT ...)` by `nocase`.
+  `binary` though `name` is `nocase`, and `nocase_col = (SELECT ...)` by `nocase`. **A
+  subquery across from a row value** compares each of its columns with the element in
+  its place as an `IN`'s one column is compared, by the operator's rule, the column
+  taking the collation a sort key of its item takes: a row subquery's too, unlike a
+  scalar one's.
 - **Names: the subquery's own first, then the query around it, outwards.** A bare name
   is a column of the subquery's sources, else one of its select items' aliases in a
   part that finds one, else what the same name written in the subquery's place would
@@ -612,13 +625,22 @@ table stands. It runs in a query and in a write.
   statement, outside the 64 MiB of held tables; a quantified comparison's every row is
   read, even where its first value would decide every row, and four things of its values
   kept: the least and the greatest in the comparison's order, whether a NULL was among
-  them, and whether there was a row. **A correlated one is run each time it is evaluated**, nothing kept: in
+  them, and whether there was a row. Of several columns, an `IN`'s and a quantified
+  comparison's rows are kept whole, each once: those with no NULL sorted, so that a row
+  value with no NULL is searched for among them, and those that hold one apart, each
+  compared in turn; a row value that holds a NULL is compared with every row. **A row
+  subquery is run once for a row of the query around it**, however many of its columns
+  are read: uncorrelated, at most once a statement, its row kept; correlated, when the
+  first of its columns is reached, its row kept with the captured values it was run for,
+  so that another of its columns reached for the same values takes it from there (the
+  last row alone is kept). **A correlated one is run each time it is evaluated**, nothing kept: in
   a `WHERE` for each row the conjuncts before it keep, in a select item for each row of
   the result (with a tail, the window's rows alone), and each run reads its table. With
   an index on the column it compares with the outer one (`o.user_id = u.id`) a run is one
   search of that index ("Reading through an index"); with none it is a scan of the table
-  for each outer row, as a join with no index tries every pair. A scalar run stops at its
-  second row, an `EXISTS` at its first, a correlated `IN` at the first equal value, a
+  for each outer row, as a join with no index tries every pair. A scalar run and a row
+  subquery's stop at the second row, an `EXISTS` at its first, a correlated `IN` at the
+  first equal value or row, a
   correlated quantified comparison at the first value that decides it (a TRUE comparison
   for `ANY`, a FALSE one for `ALL`) or, for a NULL `x`, at its first row; one that sorts
   or groups reads everything first.
@@ -661,7 +683,12 @@ table stands. It runs in a query and in a write.
   `node` a query's plan and `captures` where each captured value comes from (`Column(p)`
   of the row around it, `Outer(k)` a value it captured itself, `Alias(..)`); a captured
   value in an expression is `Outer(k)`. A subquery in `FROM` is the source `Derived {
-  name, id, node }`.
+  name, id, node }`. A row form is `Row(..)`: `Compare { op, left, right, .. }`,
+  `Between { operand, low, high, negated, .. }`, `In { operand, list, .. }`, `InSubquery
+  { operand, subquery, .. }` or `Quantified { operand, op, all, subquery, .. }`, and a row
+  subquery's column `Element(RowColumn { subquery, column })`, the subquery shown at its
+  first column and as its number (`#0`) at the others. A row `=` or `<>` shows as the
+  `Logical` `AND` or `OR` of its pairs: the form does not say a row was written.
 
 ```rust
 let mut tx = db.begin()?;
@@ -701,6 +728,17 @@ assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Ann")]]);
 let text = "SELECT name FROM users u WHERE 4 < ALL (SELECT total FROM orders o WHERE o.user_id = u.id) \
             ORDER BY name";
 assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Ann")], [Value::text("Bob")]]);
+// Row values: a row subquery, an IN of rows, and an assignment of a row subquery.
+let text = "SELECT id FROM orders WHERE (user_id, total) = \
+            (SELECT 1, max(total) FROM orders WHERE user_id = 1)";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::Integer(11)]]);
+let text = "SELECT name FROM users u WHERE (u.id, 7) IN (SELECT user_id, total FROM orders)";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Ann")]]);
+let text = "UPDATE orders SET (user_id, total) = \
+            (SELECT id, 9 FROM users WHERE name = 'Bob') WHERE id = 12";
+assert_eq!(run(&mut tx, text)?.rows_changed(), 1);
+let text = "SELECT id FROM orders WHERE (user_id, total) IN ((1, 5), (2, 9)) ORDER BY id";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::Integer(10)], [Value::Integer(12)]]);
 drop(tx);
 ```
 
@@ -718,6 +756,11 @@ conjuncts, and finds those an index can answer:
 | `c LIKE 'stem%'`, any pattern with a stem | The stem's range: from the stem, included, to its end, not included. The `LIKE` stays in the filter |
 | `c > ANY (subquery)`, `c >= ANY`, `c < ANY`, `c <= ANY` (or `SOME`), the subquery uncorrelated | A bound, made when the read opens: from the least value (`>`, `>=`) or to the greatest (`<`, `<=`) |
 | `c > ALL (subquery)`, `c >= ALL`, `c < ALL`, `c <= ALL`, the subquery uncorrelated | A bound, made when the read opens: from the greatest value (`>`, `>=`) or to the least (`<`, `<=`) |
+| `(c1, c2, ...) = (k1, k2, ...)` | Its pairs, `c1 = k1 AND c2 = k2 AND ...`: a point on each column |
+| `(c1, c2, ...) > (k1, k2, ...)`, `>=`, `<`, `<=`, and with the constants on the left | A **row bound**, on the index whose columns from `c1` are `c2, ...` in order: from or to the key `(k1, k2, ...)`, excluded for `>` and `<`, included for `>=` and `<=`. `>` and `>=` leave the filter; `<` and `<=` stay in it |
+| `(c1, c2, ...) BETWEEN (k1, k2, ...) AND (j1, j2, ...)` | Both row bounds, included, on the same index: from the one key to the other. The `BETWEEN` stays in the filter |
+| `(c1, c2, ...) IN ((k1, k2, ...), ...)` | **Row points**: a point of several columns for each row that holds no NULL; each row once |
+| `(c1, c2, ...) IN (subquery)`, `= ANY`, the subquery uncorrelated | A **row set**: row points made when the read opens, from the subquery's rows that hold no NULL. The `IN` stays in the filter |
 
 - **`k` is a constant**: a literal, a parameter, or an expression of constants that
   folds (`2 + 3`). It is never NULL: `c = NULL` and `c = ?` given NULL are NULL for
@@ -755,6 +798,59 @@ conjuncts, and finds those an index can answer:
   planner's estimate. `c = ANY (subquery)` is `c IN (subquery)`, a set; no index answers
   `c = ALL`, `c <> ANY` or `c <> ALL` (which is `NOT IN`), a correlated one, or one whose
   operand is not a bare column.
+- **A row bound** (`(a, b) > (?, ?)`) takes every element of the row a bare column of
+  the table and every constant a constant, a parameter included. It is read at the
+  index's column that is the row's first, where that column has no points, with the
+  index's next columns as far as they are the row's next columns, in order: on `(a, b)`
+  and on `(a, b, c)`, `(a, b) > (1, 2)` is one range from the key (1, 2), excluded; on
+  `(a)` alone, or on `(a, c)`, the key is cut to (1), included, and the conjunct stays in
+  the filter; on `(b, a)` it reads nothing of the index, a comparison's order not being
+  the index's. After points it is a range inside them: `tenant = ? AND (placed, id) >
+  (?, ?)` on `(tenant, placed, id)` is one range of the tenant's entries. Each pair is
+  in the order its column's index keeps, as a comparison of one value must be (below);
+  the key ends at the first pair that is not, included, and the conjunct stays. **A NULL
+  constant cuts the key where it stands**: `(a, b) >= (1, NULL)` is TRUE exactly where
+  `a > 1`, and reads from after the entries that start with 1; a first constant that is
+  NULL reads nothing. A REAL against an INTEGER column takes its cut: `(a, b) > (1,
+  2.5)` reads from after (1, 2), as `b > 2.5` reads from after 2.
+- **`>` and `>=` of rows leave the filter**: every entry from the key on makes the
+  comparison TRUE, NULL sorting first. **`<` and `<=` stay in it**: the range up to (3,
+  4) holds the entry (3, NULL), for which `(a, b) < (3, 4)` is NULL; with no lower bound
+  it starts after the NULLs of the first column, as for one value. A row `BETWEEN` of
+  constants, not negated, is a range of both bounds, from the low key, included, to the
+  high, included, each cut as a row bound's is, and stays in the filter whole (its upper
+  half would); a first constant that is NULL on either side reads nothing. A row bound ranks as a bound on its
+  first column, so of an index on `(a)` and one on `(a, b, c)` the rule's last line reads
+  `(a, b) > (1, 2)` through the narrower, the conjunct staying in the filter. It holds
+  no column to a point, so it leaves the index's order whole for
+  an `ORDER BY` and a `LIMIT`: **keyset paging**, `WHERE (placed, id) > (?, ?) ORDER BY
+  placed, id LIMIT 20` on `(placed, id)`, reads twenty entries from the last page's key
+  in the index's order, nothing left in the filter, and `WHERE (placed, id) < (?, ?)
+  ORDER BY placed DESC, id DESC LIMIT 20` reads backwards, the conjunct in the filter.
+  Both need the `ORDER BY` and the `LIMIT`, as any read in an index's order does.
+- **Row points** (`(a, b) IN ((1, 2), (3, 4))`) take every element of the operand a
+  bare column of the table, none twice, every element of every row a constant, and every
+  pair in its column's order, the `IN` not negated. They are read at an index's column
+  that is one of the row's, where they are the first conjunct written that gives it
+  points, with the index's next columns as far as they are the row's too: a range for
+  each row cut to those columns, each once, in the index's order. They multiply with the
+  points before them, not with one another: `(a, b) IN ((1, 2), (3, 4))` on `(a, b)` is
+  two ranges, not four, and `t IN (1, 2) AND (a, b) IN (...)` on `(t, a, b)` four. A row
+  that holds a NULL, or a constant that is no value of its column's type (`2.5` for an
+  INTEGER), equals no row and is left out. The `IN` leaves the filter where the index
+  took every column of the row; else (on `(a)` alone, points on `a`) it stays. Its
+  columns count as columns with points in the rule, and the 64 counts its rows.
+- **A row set** (`(a, b) IN (SELECT x, y FROM s)`, uncorrelated and not negated, or `=
+  ANY`) is read as row points made when the read opens, from the subquery's rows that hold
+  no NULL, by the rule of the set (below: `n * 100 < length`); it ends the index's walk,
+  is not counted in the 64, and the `IN` stays in the filter. A made read.
+- **Not read through an index**, and so in the filter: a row form with an element that
+  is not a bare column of the table; a row bound or row points with a value that is not a
+  constant (an outer column, a captured value, a subquery's column: `(a, b) = (SELECT x,
+  y ...)` reads by neither pair); a correlated `IN` of rows; `NOT IN` of rows; the ten
+  quantified comparisons of rows. In a join a row bound and row points are read at the
+  first table and a held one as for one table, and a row `=` is its pairs, so `ON
+  (o.customer, o.region) = (c.id, c.region)` is two joining conjuncts, a lookup's.
 - **The comparison is in the order the column's index keeps**: two values of the
   column's type in its own collation, or an INTEGER against a REAL, whose constant is
   placed in the column's order (`int_col > 1.5` reads from 2). A written `COLLATE`
@@ -797,7 +893,8 @@ conjuncts, and finds those an index can answer:
 - **What leaves the `WHERE`**: each conjunct the ranges answer: the points conjunct of
   each column that has points, and every bound on the range's column but a `LIKE`'s,
   the looser ones too (the ranges hold the tightest of each side, so a looser one is TRUE
-  for every row they give). The rest are a filter on the rows the ranges give, in the order written:
+  for every row they give); a row bound by `>` or `>=` whose whole key the index took,
+  and row points whose every column it took. The rest are a filter on the rows the ranges give, in the order written:
   a second conjunct on a column that had its points (`a = 1 AND a > 0`), anything past
   the index's reach, and anything no index answers.
 - **How the rows are read.** The ids of the ranges are gathered and counted. A few
@@ -899,6 +996,30 @@ output: [..], order: [], window: None, group: None, distinct: None }
   10` with no `WHERE`, where a sort would run. Such a handle cannot insert into the
   table either.
 
+Keyset paging by a row bound, each page from the last row of the one before:
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str, params: &Params| {
+    sql::execute(tx, &sql::prepare(text)?, params)
+};
+run(&mut tx, "CREATE TABLE events (id INTEGER PRIMARY KEY, placed INTEGER, what TEXT)", &params)?;
+run(&mut tx, "CREATE INDEX events_placed ON events (placed, id)", &params)?;
+let rows = "(1, 30, 'a'), (2, 10, 'b'), (3, 20, 'c'), (4, 10, 'd'), (5, 20, 'e')";
+run(&mut tx, &format!("INSERT INTO events VALUES {rows}"), &params)?;
+let page = "SELECT placed, id FROM events WHERE (placed, id) > (?, ?) ORDER BY placed, id LIMIT 2";
+let after = |placed: i64, id: i64| Params::positional([Value::Integer(placed), Value::Integer(id)]);
+let row = |placed, id| vec![Value::Integer(placed), Value::Integer(id)];
+assert_eq!(run(&mut tx, page, &after(0, 0))?.rows(), [row(10, 2), row(10, 4)]);
+assert_eq!(run(&mut tx, page, &after(10, 4))?.rows(), [row(20, 3), row(20, 5)]);
+assert_eq!(run(&mut tx, page, &after(20, 5))?.rows(), [row(30, 1)]);
+// One range from the key, excluded, read in the index's order, nothing left to filter.
+let plan = format!("{:?}", sql::create_plan(&tx, &sql::prepare(page)?, &after(10, 4))?);
+assert!(plan.contains("from: Excluded([Integer(10), Integer(4)])"));
+assert!(plan.contains("ids: InIndexOrder") && plan.contains("filter: None"));
+drop(tx);
+```
+
 **`INSERT INTO table [(column, ...)] VALUES (expression, ...), ...`** and **`INSERT
 INTO table [(column, ...)] query`**
 
@@ -933,17 +1054,21 @@ INTO table [(column, ...)] query`**
   index for its place; for a source query, what the query costs. Every row is held in
   memory until the statement ends.
 
-**`UPDATE table SET column = expression, ... [WHERE expression] [[ORDER BY key, ...]
-LIMIT count [OFFSET offset]]`**
+**`UPDATE table SET assignment, ... [WHERE expression] [[ORDER BY key, ...] LIMIT count
+[OFFSET offset]]`**, an assignment being `column = expression` or `(column, ...) =
+value`
 
 | Part | What it does |
 | --- | --- |
 | `table` | As for `INSERT`. It takes no alias, and goes by its stored name: `t.a` is allowed in an expression. |
-| `column = expression` | The column, by the rule of names, none twice (`DuplicateColumn`); the value, bound against the table's columns and of the column's type. |
+| `column = expression` | The column, by the rule of names, none twice in the statement, a list's included (`DuplicateColumn`, at the second; SQLite takes the last); the value, bound against the table's columns and of the column's type. A row value there is `Invalid`, `a row value where one value stands`. |
+| `(column, ...) = (expression, ...)` | Each column the value in its place: `SET (a, b) = (1, 2)` is `SET a = 1, b = 2`, each value of its column's type (else `Type`, at the value). A row of another length is `Invalid`, `columns assigned a row value of a different length`, at the row, and one value (`SET (a, b) = 1`) `several columns assigned one value`, at the value. `(a) = 1` is `a = 1`. |
+| `(column, ...) = (SELECT ...)` | A row subquery ("Subqueries"): each column the value of the subquery's column in its place, of its type (else `Type`, at the subquery); NULLs for no row, and `Evaluation` for a second. Of as many columns, else `Invalid`, `columns assigned a subquery of a different number of columns`, at the subquery. Correlated, it is run once for each row written, however many columns it gives; uncorrelated, once a statement. |
 | `WHERE expression` | As a query's: the rows it makes TRUE are written, read through an index where the same `WHERE` in a query reads through one. With no `WHERE`, every row. |
 | `ORDER BY`, `LIMIT`, `OFFSET` | As a query's: the rows written are the window of the rows the `WHERE` keeps, sorted by the keys, or with no `ORDER BY` the rows of lowest row id. An `ORDER BY` needs a `LIMIT` (the parser's rule). A sort key names the table's columns: there is no alias. |
 
-- **Every assignment sees the row as read**: `SET a = b, b = a` swaps the two.
+- **Every assignment sees the row as read**: `SET a = b, b = a` swaps the two, and so
+  does `SET (a, b) = (b, a)`.
 - **A subquery in an assignment, the `WHERE` or a sort key** sees the table's columns as
   a query's would its source's, and the table as the statement found it: every row is
   read and every subquery run, for the last time, before the first row is written. So
@@ -1113,6 +1238,7 @@ conversion, and an INTEGER against a REAL the one comparison of two types.
 | `IS [NOT] TRUE`, `IS [NOT] FALSE` | BOOLEAN | BOOLEAN, never NULL |
 | `[NOT] BETWEEN low AND high` | As `<=` takes them, the operand with each bound | BOOLEAN |
 | `[NOT] IN (list)` | As `=` takes them, the operand with each element | BOOLEAN |
+| `(e1, e2, ...)`, a row value | Any, each; only where the next bullet says | No type |
 | `+` `-` `*` `/` | INTEGER or REAL, each | INTEGER if both are, else REAL |
 | Unary `-` | INTEGER or REAL | The same |
 | `COLLATE name` | TEXT | TEXT |
@@ -1121,6 +1247,25 @@ conversion, and an INTEGER against a REAL the one comparison of two types.
 | `name(arguments)` | Section 5.9's table | Section 5.9's table |
 | `WHERE` | BOOLEAN | |
 
+- **A row value**, `(e1, e2, ...)`, two expressions or more in parentheses (`(e)` is
+  `e`), is not a value: it stands only as an operand of one of the six comparisons, of
+  `BETWEEN`, of `IN` and of a quantified comparison, and as an element of the list of an
+  `IN` whose operand is a row. The other side is a row of the same length (for a
+  `BETWEEN` both bounds, for an `IN` every element), or, across a comparison, after `IN`
+  and after `ANY` or `ALL`, a subquery of as many columns (section 4, "Subqueries"). What
+  each form gives is section 5.2's, the pairs' types and collations section 5.3's. The
+  refusals, `Invalid`, found by the tree alone before any name is looked up, in the order
+  written:
+
+  | What | At | For |
+  | --- | --- | --- |
+  | `a row value where one value stands` | The row | A row anywhere else: a select item, a sort key, a key of a `GROUP BY`, an argument, an operand of arithmetic, `NOT`, `IS`, `LIKE`, `COLLATE` (outside a comparison) or `CAST`, an element of a row, a value of `VALUES`, an assignment to one column, a `LIMIT`, and a row in a form whose operand is one value (`1 IN ((1, 2), 3)`) |
+  | `a row value compared with one value` | The one value | The other side of a comparison, a bound of a `BETWEEN` or an element of an `IN` list that is not a row (nor, across a comparison, a subquery): `(a, b) = 1`, `(a, b) = (1)`, and a `COLLATE` of a row on either side, `(a, b) = (1, 2) COLLATE nocase` and `(a, b) COLLATE nocase = (1, 2)` |
+  | `row values of different lengths` | The row that differs from the first | `(a, b) = (1, 2, 3)`, a bound, an element of a list |
+
+  SQLite refuses these too (`row value misused`). It also runs `IS` between two rows,
+  which the dialect has no form for, and two subqueries of several columns compared
+  ("Subqueries"). A row form is a BOOLEAN.
 - **BOOLEAN is a type of its own**: `WHERE 1`, `TRUE = 1` and `NOT 0` are `Type`
   errors, and a BOOLEAN takes no arithmetic. `<` on a BOOLEAN or a BLOB is allowed,
   in an index's order: false before true, and bytes.
@@ -1169,6 +1314,43 @@ Three values: TRUE, FALSE and NULL.
   gives, which is NULL over no rows and passes over a NULL among the values.
 - `WHERE` keeps a row whose value is TRUE.
 
+**Two rows compared** (section 5.1), as the SQL standard, SQLite and PostgreSQL compare
+them, from the comparison of each pair, `l op r`, three-valued as above:
+
+| | TRUE | FALSE | NULL |
+| --- | --- | --- | --- |
+| `=` | Every pair is equal | Some pair is not equal, neither of it NULL | Otherwise |
+| `<>` | Some pair is not equal, neither of it NULL | Every pair is equal | Otherwise |
+
+`<`, `<=`, `>` and `>=` go through the pairs from the left and stop at the first that is
+not equal:
+
+| The first pair that is not equal | `<`, `<=` | `>`, `>=` |
+| --- | --- | --- |
+| Holds a NULL | NULL | NULL |
+| Its left is less | TRUE | FALSE |
+| Its left is greater | FALSE | TRUE |
+| There is none: every pair is equal | FALSE, TRUE | FALSE, TRUE |
+
+So `(1, 2, NULL) < (1, 3, 0)` is TRUE, the third pair never looked at; `(1, NULL) < (1,
+3)` is NULL; `(1, NULL) >= (3, 0)` is FALSE; `(NULL, 1) < (2, 0)` is NULL; and `(a, b) =
+(1, 2)` is FALSE for the row (2, NULL), one pair that is FALSE deciding it.
+
+- `x BETWEEN low AND high`, of rows, is `x >= low AND x <= high`, and `NOT BETWEEN` its
+  `NOT`.
+- `x IN (r1, r2, ...)`, of rows, is `x = r1 OR x = r2 OR ...`: TRUE if `x` equals a row,
+  else NULL if one of those comparisons is NULL, else FALSE; FALSE for `IN ()`, whatever
+  `x` is. `x IN (SELECT ...)` is the same over the subquery's rows, FALSE over no rows.
+  `NOT IN` is its `NOT`, so **`(a, b) NOT IN (...)` keeps a row only where every row of
+  the list or the subquery differs from it in a pair where neither is NULL**: `(5, 6)
+  NOT IN` the rows (1, 2) and (3, NULL) is TRUE, `(3, 6) NOT IN` them NULL, and so is
+  `(1, NULL) NOT IN` them; `(5, NULL) NOT IN` them is TRUE.
+- `x op ANY (SELECT ...)` and `ALL` of rows are the rules above for one value, each
+  comparison the row comparison. Over no rows `ANY` is FALSE and `ALL` TRUE, whatever `x`
+  is. A NULL in a row is not "a NULL among the values": `(2, 0) > ALL` over the one row
+  (1, NULL) is TRUE, the first pair deciding it.
+- A row subquery of no row is a row of NULLs, so a comparison with it is NULL.
+
 ### 5.3 Comparison
 
 **Two values of one type compare as an index of `tables` on a column of that type
@@ -1215,6 +1397,16 @@ collation**, as a cast's has none:
 COLLATE nocase` gives it one. The rule also gives the collation a `LIKE` matches by
 (section 5.8), from its value and its pattern, and the one `nullif` compares by: so a
 `LIKE` on a `nocase` column ignores ASCII case, and on a `binary` column does not.
+
+**A pair of two rows** (section 5.1) is compared as `l op r` would be alone: the types by
+the operator's rule, else `Type` with the operator's own text (`` `<` takes two values of
+one type ``, `` `BETWEEN` takes values of one type ``, `` `IN` takes values of one type
+``), `found` the pair's two types, at the whole form; an INTEGER against a REAL as
+numbers; TEXT by the rule above, from the pair's two elements, so two columns of
+different collations in one pair are `Invalid` at the whole form. **A collation is a
+pair's**: `(a, b) = (c COLLATE nocase, d)` compares the first pair alone by `nocase`, and
+`('a', 'B') = ('A', 'b' COLLATE nocase)` is FALSE, as in SQLite. A `COLLATE` of a whole
+row, `(a, b) = (c, d) COLLATE nocase`, is refused (section 5.1): write it on each element.
 
 **A collation also decides which values are one** where an aggregate query and
 `DISTINCT` compare them (section 4, "Aggregate queries"; section 5.10), by a sort key's
@@ -1267,7 +1459,18 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   `AND`, `OR`, `BETWEEN`, `IN` and `coalesce` stop when their result is decided: `x <>
   0 AND 10 / x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row
   where `x` is 0; `coalesce(a, 1 / 0)` fails only for a row whose `a` is NULL. Every
-  other call evaluates all its arguments, and a `LIKE` its value, pattern and escape. **A query read through an index evaluates only the rows of its ranges**, so it can
+  other call evaluates all its arguments, and a `LIKE` its value, pattern and escape.
+  **Two rows compared** evaluate their pairs from the left, the left element and then
+  the right, until the answer is decided: `(1, 1 / x) = (2, 1)` does not divide.
+  `BETWEEN` of rows compares the operand with the low bound and then, unless that is
+  FALSE, with the high, each as two rows are compared, each of the operand's elements
+  evaluated at most once, when the first pair that needs it is reached. An `IN` of a list of rows evaluates nothing for `IN ()`; else the
+  operand's elements, each once, from the left, then each row of the list in turn, its
+  elements from the left until a pair is FALSE (a NULL pair does not end the row, which
+  may yet be FALSE: `(a, b) IN ((NULL, 1 / 0))` divides), and it stops at the first row
+  that is equal (SQLite evaluates every element). An `IN` of a subquery and a quantified
+  comparison of rows evaluate the operand's elements, each once, then run the subquery,
+  even where an element is NULL; a row subquery is run when its first column is reached. **A query read through an index evaluates only the rows of its ranges**, so it can
   give rows where the same query through a scan fails: with a key on `id`, `WHERE 1 /
   (id - 3) = 1 AND id = 4` reads row 4 alone and gives it, where a scan reaches row 3
   and fails. It fails only with an error a scan's evaluation of some row gives, and
@@ -1791,11 +1994,17 @@ rows 1, 2 and 3:
   names the query around a subquery it stands in, and `LATERAL`; an aggregate of the
   query around a subquery, as SQLite reads `(SELECT sum(a.x) FROM b)`; a correlated
   subquery as a range's value; `LIMIT (SELECT ...)`; a set, a subquery in `FROM` or a
-  sort larger than memory; row values (`(a, b) IN (SELECT x, y ...)`, `(a, b) = ANY
-  (SELECT x, y ...)`); a list or an array after `ANY` or `ALL` (`x = ANY (1, 2)`, `x >
-  ALL (?)`), and `x = ANY ((SELECT ...))`; `c = ALL (...)` read as a point; a quantified
-  comparison's least and greatest from an index's ends, without a read of its table;
-  views.
+  sort larger than memory; a list or an array after `ANY` or `ALL` (`x = ANY (1, 2)`, `x
+  > ALL (?)`), and `x = ANY ((SELECT ...))`; `c = ALL (...)` read as a point; a
+  quantified comparison's least and greatest from an index's ends, without a read of its
+  table; views.
+- More of row values: `IS` between rows, and `(a, b) IS NULL`; `IN (VALUES (1, 2), ...)`;
+  two subqueries of several columns compared, and one as an `IN`'s operand; a row
+  subquery's first row taken, as SQLite takes it; a row bound or row points from a value
+  known later (an outer column, a captured value, a subquery's row); an upper row bound
+  out of the filter; a row bound on an index of the row's columns in another order, or
+  over columns of two directions; a quantified comparison of rows as a bound; a row as a
+  value (a select item, a sort key, a key, an argument).
 - More of joins: `FULL JOIN`, `USING`, `NATURAL`, a parenthesised join, `UPDATE ...
   FROM` and `DELETE ... USING`, and a test of equality that takes two NULLs as equal;
   statistics for the estimate; an index made for a statement, so that a join with no
@@ -1880,3 +2089,12 @@ rows 1, 2 and 3:
     `x <> ALL` (`NOT IN`) keep no row; write `WHERE c IS NOT NULL` inside.
 26. Mind `<> ANY`: it is not `NOT IN`, but TRUE where some value differs from `x`. Write
     `<> ALL` or `NOT IN` for "none of them".
+27. Mind a NULL in a row value: `(a, b) < (3, 4)` is NULL for the row (3, NULL) and TRUE
+    for (1, NULL), the first pair that is not equal deciding it; `(a, b) = (1, 2)` is
+    FALSE for (2, NULL).
+28. Mind `NOT IN` of rows: `(a, b) NOT IN (...)` keeps a row only where every row of the
+    list or the subquery differs from it in a pair where neither is NULL.
+29. Page by a row bound with an `ORDER BY` of the index's columns and a `LIMIT`: `WHERE
+    (placed, id) > (?, ?) ORDER BY placed, id LIMIT n`, on an index on `(placed, id)`,
+    with a unique column last, reads each page in the index's order. It needs both, as
+    any read in an index's order does.

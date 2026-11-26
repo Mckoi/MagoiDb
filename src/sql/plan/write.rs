@@ -23,7 +23,7 @@
 
 use sqlparse::Span;
 use sqlparse::ast::{
-    Delete, Expr, Ident, Insert, InsertSource, Limit, OrderByItem, QualifiedName, Update,
+    Delete, Expr, ExprKind, Ident, Insert, InsertSource, Limit, OrderByItem, QualifiedName, Update,
 };
 
 use super::index::Picked;
@@ -31,7 +31,7 @@ use super::{Access, Cx, Key, Node, Planned, Rows, Target, Window, index, order, 
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Around, Binder, Place, check_supported};
+use crate::sql::expr::bind::{Around, Binder, Place, check_assigned, check_supported};
 use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, names};
 
@@ -115,7 +115,8 @@ pub(super) fn update<C: Connector>(
 ) -> Result<Node, Error> {
     let tx = cx.tx;
     for assignment in &update.assignments {
-        check_supported(&assignment.value, Place::Elsewhere)?;
+        let n = assignment.columns.len();
+        check_assigned(&assignment.value, n, Place::Elsewhere)?;
     }
     if let Some(selection) = &update.selection {
         check_supported(selection, Place::Elsewhere)?;
@@ -126,20 +127,27 @@ pub(super) fn update<C: Connector>(
     let collations = tx.db().collations();
     let mut binder = Binder::new(collations, columns, table.name(), cx.params, uses, cx);
     let mut set: Vec<(String, Bound)> = Vec::with_capacity(update.assignments.len());
+    let mut named: Vec<&str> = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
-        let ident = &assignment.column;
-        let p = names::column(columns, ident)?;
-        let name = columns[p].name();
-        if set.iter().any(|(n, _)| n == name) {
-            return Err(Error::name(
-                NameError::DuplicateColumn,
-                &ident.name,
-                ident.span,
-            ));
+        // Each column, none named twice in the statement; then the value.
+        let mut places = Vec::with_capacity(assignment.columns.len());
+        for ident in &assignment.columns {
+            let p = names::column(columns, ident)?;
+            let name = columns[p].name();
+            if named.contains(&name) {
+                return Err(Error::name(
+                    NameError::DuplicateColumn,
+                    &ident.name,
+                    ident.span,
+                ));
+            }
+            named.push(name);
+            places.push(p);
         }
-        let typed = binder.bind(&assignment.value).map_err(|e| *e)?;
-        check_stored(&columns[p], typed.ty, assignment.value.span)?;
-        set.push((name.to_string(), *typed.bound));
+        let value = &assignment.value;
+        for (p, bound) in assigned(&mut binder, columns, &places, value)? {
+            set.push((columns[p].name().to_string(), bound));
+        }
     }
     let scanned = cx.choices.scanned();
     let picked = selection(
@@ -194,6 +202,56 @@ pub(super) fn delete<C: Connector>(
         window: read.window,
     })
 }
+
+/// The values `value` gives the columns at `places` of an `UPDATE`'s assignment, in the
+/// order written (`docs/sql-row-values-plan.md`, section 11): for one column the value
+/// bound; for several, a row value's elements, each checked against its column at the
+/// element, or a row subquery's columns, of as many columns, else [`SUBQUERY_ASSIGNED`] at
+/// the value, each a `RowForm::Element` of the one subquery, checked at the subquery.
+fn assigned(
+    binder: &mut Binder<'_>,
+    columns: &[Column],
+    places: &[usize],
+    value: &Expr,
+) -> Result<Vec<(usize, Bound)>, Error> {
+    let mut out = Vec::with_capacity(places.len());
+    if let [p] = places {
+        let typed = binder.bind(value).map_err(|e| *e)?;
+        check_stored(&columns[*p], typed.ty, value.span)?;
+        out.push((*p, *typed.bound));
+        return Ok(out);
+    }
+    match &value.kind {
+        ExprKind::Row(elements) => {
+            for (&p, element) in places.iter().zip(elements) {
+                let typed = binder.bind(element).map_err(|e| *e)?;
+                check_stored(&columns[p], typed.ty, element.span)?;
+                out.push((p, *typed.bound));
+            }
+        }
+        ExprKind::Subquery(query) => {
+            let refusal = (SUBQUERY_ASSIGNED, value.span);
+            let elements =
+                (binder.row_subquery(query, places.len(), refusal, value.span)).map_err(|e| *e)?;
+            for (&p, typed) in places.iter().zip(elements) {
+                check_stored(&columns[p], typed.ty, value.span)?;
+                out.push((p, *typed.bound));
+            }
+        }
+        // The walk refuses any other value, and a row of another length.
+        _ => {
+            return Err(Error::Invalid {
+                what: crate::sql::expr::bind::ONE_ASSIGNED,
+                span: value.span,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// An assignment to several columns of a subquery of another number of columns, at the
+/// subquery, once it is planned.
+const SUBQUERY_ASSIGNED: &str = "columns assigned a subquery of a different number of columns";
 
 /// How a write reads its rows once its tail is planned.
 struct Read {

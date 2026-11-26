@@ -107,6 +107,7 @@ fn form(t: &Template) -> String {
             format!("in {}", list.join(" "))
         }
         Form::Set { .. } => "set".into(),
+        Form::RowSet { .. } => "row set".into(),
         Form::Quantified { op, all, .. } => {
             format!("{op:?} {}", if *all { "all" } else { "any" })
         }

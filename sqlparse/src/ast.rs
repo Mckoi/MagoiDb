@@ -68,11 +68,14 @@ pub struct Update {
     pub limit: Option<Limit>,
 }
 
-/// `column = value`: one assignment of an `UPDATE`'s `SET`. The column takes
-/// no qualifier.
+/// `column = value` or `(column, ...) = value`: one assignment of an `UPDATE`'s
+/// `SET`. A column takes no qualifier. The parser does not check what the value
+/// of several columns is: `SET (a, b) = 1` parses, and the SQL layer refuses it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Assignment {
-    pub column: Ident,
+    /// One name for `a = value`; the names of `(a, b, ...) = value`, in source
+    /// order. `(a) = value` is `a = value`.
+    pub columns: Vec<Ident>,
     pub value: Expr,
 }
 
@@ -514,6 +517,11 @@ pub enum ExprKind {
     },
     /// `(subquery)` used as a value.
     Subquery(Box<Query>),
+    /// `(e1, e2, ...)`: a row value, two elements or more, in source order. Its span
+    /// runs from `(` to `)`, and `(e)` is `e`. It parses wherever an expression
+    /// stands; where one may stand, and the lengths of two rows compared, are the SQL
+    /// layer's to check.
+    Row(Vec<Expr>),
     /// `EXISTS (subquery)`. `NOT EXISTS` is this wrapped in [`UnaryOp::Not`].
     Exists(Box<Query>),
     /// `expr [NOT] IN (list)`. The list may be empty: `a IN ()`. It is never

@@ -86,6 +86,9 @@ fn inside(gives: &Gives, x: &Value) -> bool {
         Gives::Lower(l) => above(l),
         Gives::Upper(l) => below(l),
         Gives::Both(l, h) => above(l) && below(h),
+        Gives::Row(_) | Gives::RowBetween(_) | Gives::RowPoints(_) => {
+            unreachable!("one column compared with one value gives no row bound or row points")
+        }
     }
 }
 

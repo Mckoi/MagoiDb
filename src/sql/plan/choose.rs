@@ -27,7 +27,7 @@ use crate::magoi::Connector;
 use crate::model::tables::{Collations, Tx};
 use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR, note};
 use crate::sql::expr::like::{Pattern, stem};
-use crate::sql::expr::{Bound, CompareOp};
+use crate::sql::expr::{Bound, CompareOp, RowForm};
 use crate::sql::{Error, names};
 
 /// What a search of an index costs, in rows walked: measured at about 110 on the laptop
@@ -219,7 +219,8 @@ impl<'a> Problem<'a> {
     /// scalar subquery's weighed as a constant, an `IN` of a subquery as an `IN` of
     /// [`SET_VALUES`] values, anything else that holds a subquery a half; and
     /// `docs/sql-quantified-plan.md`, section 8: a column's `<`, `<=`, `>` or `>=` of `ANY`
-    /// or `ALL` of an uncorrelated subquery a quarter, as a comparison with a value).
+    /// or `ALL` of an uncorrelated subquery a quarter, as a comparison with a value; and
+    /// `docs/sql-row-values-plan.md`, section 8, for the forms over rows).
     fn share(&self, conjunct: &Bound) -> f64 {
         let column = |b: &Bound| match b {
             Bound::Column(p) => Some(*p),
@@ -281,6 +282,45 @@ impl<'a> Problem<'a> {
             {
                 0.25
             }
+            // A row compared with a row by `<`, `<=`, `>` or `>=` whose first pair is a
+            // column and a value (`docs/sql-row-values-plan.md`, section 8): as a
+            // comparison with a value; a row `BETWEEN` whose first pairs are, as a
+            // `BETWEEN` of one value.
+            Bound::Row(form)
+                if matches!(&**form, RowForm::Compare { left, right, .. }
+                    if column(&left[0]).is_some() && value(&right[0])
+                        || value(&left[0]) && column(&right[0]).is_some()) =>
+            {
+                0.25
+            }
+            Bound::Row(form)
+                if matches!(&**form, RowForm::Between { operand, low, high, negated: false, .. }
+                    if column(&operand[0]).is_some() && value(&low[0].0) && value(&high[0].0)) =>
+            {
+                1.0 / 16.0
+            }
+            // A row `IN` of a list whose first element is a column, as an `IN` of as many
+            // values on it; of a subquery, as `c IN (subquery)`.
+            Bound::Row(form)
+                if matches!(&**form, RowForm::In { operand, negated: false, .. }
+                    if column(&operand[0]).is_some()) =>
+            {
+                let RowForm::In { operand, list, .. } = &**form else {
+                    unreachable!("a row IN of a list");
+                };
+                let p = column(&operand[0]).expect("a column");
+                (list.len() as f64 / self.values(p)).min(1.0)
+            }
+            Bound::Row(form)
+                if matches!(&**form, RowForm::InSubquery { operand, negated: false, .. }
+                    if column(&operand[0]).is_some()) =>
+            {
+                let RowForm::InSubquery { operand, .. } = &**form else {
+                    unreachable!("a row IN of a subquery");
+                };
+                let p = column(&operand[0]).expect("a column");
+                (SET_VALUES as f64 / self.values(p)).min(1.0)
+            }
             Bound::IsNull { operand, negated } => match (column(operand), negated) {
                 (Some(_), true) => 1.0,
                 (Some(p), false) => 1.0 / self.values(p),
@@ -328,7 +368,7 @@ impl<'a> Problem<'a> {
         if looked.set {
             ranges *= SET_VALUES as f64;
             let set = (looked.templates.iter())
-                .find(|t| matches!(t.form, index::Form::Set { .. }))
+                .find(|t| matches!(t.form, index::Form::Set { .. } | index::Form::RowSet { .. }))
                 .expect("a set's template");
             given *= (SET_VALUES as f64 / self.values(self.starts[t] + set.column)).min(1.0);
         }

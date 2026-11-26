@@ -251,3 +251,34 @@ test the-nulls-of-a-quantified-comparison {
         4, FALSE, TRUE, FALSE, TRUE, TRUE, FALSE
     }
 }
+
+# The NULLs of rows beside those of one value (docs/sql-row-values-plan.md, section 4): a
+# row `=` is FALSE where one pair is FALSE, whatever the others; a row `<` is decided by
+# its first pair that is not equal, NULL if that pair holds a NULL; a pair after it is
+# never looked at.
+@setup v
+test the-nulls-of-rows {
+    SELECT id, (a, b) = (a, b) AS same, (a, 1) = (b, 2) AS one_false, (a, 1) < (b, 2) AS first_decides, (1, a) < (2, b) AS after_the_first, a = b AND 1 = 2 AS written_out FROM v;
+    @columns id INTEGER, same BOOLEAN, one_false BOOLEAN, first_decides BOOLEAN, after_the_first BOOLEAN, written_out BOOLEAN
+    @rows {
+        1, TRUE, FALSE, TRUE, TRUE, FALSE
+        2, NULL, FALSE, NULL, TRUE, FALSE
+        3, NULL, FALSE, NULL, TRUE, FALSE
+        4, TRUE, FALSE, TRUE, TRUE, FALSE
+    }
+}
+
+# The NULLs of rows against a subquery's rows beside IN's of one value
+# (docs/sql-row-values-plan.md, section 6): a row that holds a NULL is not "a NULL", in
+# the subquery or as the operand; a row subquery of no row is a row of NULLs.
+@setup v
+test the-nulls-of-rows-and-subqueries {
+    SELECT id, (a, b) IN (SELECT a, b FROM v WHERE id = 2) AS in_partial, (a, b) NOT IN (SELECT a, b FROM v WHERE id = 2) AS not_in_partial, (a, b) = (SELECT a, b FROM v WHERE id = 9) AS no_row, (a, b) > ALL (SELECT a, b FROM v WHERE id = 1) AS gt_all FROM v;
+    @columns id INTEGER, in_partial BOOLEAN, not_in_partial BOOLEAN, no_row BOOLEAN, gt_all BOOLEAN
+    @rows {
+        1, NULL, NULL, NULL, FALSE
+        2, NULL, NULL, NULL, NULL
+        3, NULL, NULL, NULL, NULL
+        4, FALSE, TRUE, NULL, TRUE
+    }
+}

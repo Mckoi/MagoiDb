@@ -1,6 +1,6 @@
 # The SQL parser (`sqlparse`)
 
-`sqlparse` is a workspace member crate (`sqlparse/`) that parses one statement of a simplified SQL dialect into an AST: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`), one of seven statements that change a schema (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`), or `COMMIT` or `ROLLBACK`. It only parses. It does not plan or run anything. The SQL layer, `db::sql`, turns its AST into calls on the table model (`db::model::tables`) for `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX`, runs a query (`SELECT [DISTINCT]` of `*`, `t.*` and expressions, `FROM` tables, system tables and subqueries joined by a comma, `CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`, an optional `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`), and runs `INSERT`, `UPDATE` and `DELETE` on one table through the model's batch calls, an `UPDATE` and a `DELETE` with the same tail, giving each expression a type and a value: calls of seventeen scalar functions and five aggregates, `LIKE` with `ESCAPE`, and subqueries as a value, under `EXISTS`, after `IN` and in a quantified comparison among them; it refuses every other statement, `FULL JOIN`, `UNION`, `REGEXP` and a subquery in a `LIMIT` or an `OFFSET` (`docs/client/sql.md`). What a value means, which the parser leaves open, is settled there: a BOOLEAN is not a number, `- -9223372036854775808` overflows, and how a bare `?` is numbered.
+`sqlparse` is a workspace member crate (`sqlparse/`) that parses one statement of a simplified SQL dialect into an AST: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`), one of seven statements that change a schema (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`), or `COMMIT` or `ROLLBACK`. It only parses. It does not plan or run anything. The SQL layer, `db::sql`, turns its AST into calls on the table model (`db::model::tables`) for `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX`, runs a query (`SELECT [DISTINCT]` of `*`, `t.*` and expressions, `FROM` tables, system tables and subqueries joined by a comma, `CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`, an optional `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`), and runs `INSERT`, `UPDATE` and `DELETE` on one table through the model's batch calls, an `UPDATE` and a `DELETE` with the same tail, giving each expression a type and a value: calls of seventeen scalar functions and five aggregates, `LIKE` with `ESCAPE`, subqueries as a value, under `EXISTS`, after `IN` and in a quantified comparison among them, and row values (`(a, b) > (1, 2)`, `(a, b) IN (SELECT x, y ...)`) as an operand of a comparison, `BETWEEN`, `IN` and a quantified comparison, and an `UPDATE`'s assignment to several columns; it refuses every other statement, `FULL JOIN`, `UNION`, `REGEXP` and a subquery in a `LIMIT` or an `OFFSET` (`docs/client/sql.md`). What a value means, which the parser leaves open, is settled there: a BOOLEAN is not a number, `- -9223372036854775808` overflows, and how a bare `?` is numbered.
 
 The dialect is its own. It keeps SQLite's operator precedence, and SQLite is the reference it is checked against, but SQLite's behaviour is not the target: where the dialect departs from it, the departure is a choice, listed under [Departures from SQLite](#departures-from-sqlite), and not a defect.
 
@@ -75,6 +75,7 @@ row         := "(" expr ("," expr)* ")"
 update      := UPDATE qualified_name SET assignment ("," assignment)*
                [WHERE expr] [write_limit]
 assignment  := ident "=" expr
+             | "(" ident ("," ident)* ")" "=" expr
 
 delete      := DELETE FROM qualified_name [WHERE expr] [write_limit]
 
@@ -88,7 +89,7 @@ write_limit := [ORDER BY expr [ASC | DESC] ("," expr [ASC | DESC])*]
 - **`INSERT` has two sources**: `VALUES` with one row or more, or a query. The query is a whole `query`: it may be a `UNION` and have its own `ORDER BY` and `LIMIT`. After the table, `(` always starts a column list, so `INSERT INTO t (SELECT ...)` is an error.
 - **`VALUES` belongs to `INSERT` alone.** It is not a query: a bare `VALUES (1)`, `VALUES (1) UNION ...`, `FROM (VALUES (1)) x` and `CREATE VIEW v AS VALUES (1)` are errors.
 - **A column list holds names**, quoted or not: not `t.a` and not a string.
-- **An assignment is `name = expr`**: one name with no qualifier, the token `=`, and a whole expression. So `SET a = b = c` sets `a` to the comparison `b = c`, `SET a == 1` is an error (there is no `==`), and there is no row form `SET (a, b) = (1, 2)`.
+- **An assignment is `name = expr` or `(name, ...) = expr`**: one name, or a list of one name or more in parentheses, each with no qualifier, the token `=`, and a whole expression. So `SET a = b = c` sets `a` to the comparison `b = c`, and `SET a == 1` is an error (there is no `==`). `SET (a) = 1` is `SET a = 1`. After a list the parser asks for no particular value: `SET (a, b) = (1, 2)`, `SET (a, b) = (SELECT x, y ...)` and `SET (a, b) = 1` all parse, and what the columns are given, how many and of what kind, is the SQL layer's to check. `SET ()`, `SET (t.a, b)` and `SET (a, b,)` are errors.
 - **There is no `DEFAULT`**: `INSERT INTO t DEFAULT VALUES`, `VALUES (DEFAULT)` and `SET a = DEFAULT` are errors.
 - **A write (`UPDATE` or `DELETE`) takes a query's tail** after its `WHERE`: the same `ORDER BY` items, the same `LIMIT` and the same contextual `OFFSET`, each any expression (`LIMIT ?`).
   - **An `ORDER BY` needs a `LIMIT`**: alone it changes nothing a statement can see, so `DELETE FROM t ORDER BY a` is ``expected `LIMIT`, found end of input``.
@@ -197,6 +198,7 @@ Expressions are built from these operands:
 - `CAST(expr AS type)`, where `type` is `INTEGER`, `REAL`, `TEXT`, `BLOB` or `BOOLEAN`, in any case and never quoted. They are the five types of the table model.
 - function calls: `name()`, `name([DISTINCT] expr, ...)` or `name(*)`. Any name is accepted, quoted or not; the parser has no list of known functions.
 - parentheses, and scalar subqueries: `(query)`
+- row values: `(expr, expr, ...)`, two expressions or more in parentheses (`ExprKind::Row`). `(expr)` is parentheses, not a row of one, and `()` and `(1,)` are ``expected an expression, found `)` ``. Parentheses around a row make no node, as around any expression. A row parses **wherever an expression stands**, as in SQLite: `SELECT (a, b)`, `(a, b) + 1` and `(a, b) = (1, 2, 3)` parse, and where a row may stand, and whether two rows compared are of one length, is the SQL layer's to check (it takes a row as an operand of a comparison, a `BETWEEN`, an `IN` and a quantified comparison, and as an element of an `IN` list whose operand is a row). So `(a, b) IN ((1, 2), (3, 4))` is an `IN` list of rows, `(a, b) IN (SELECT x, y ...)` an `IN` of a subquery, and `(a, b) = (SELECT x, y ...)` a comparison of a row and a scalar subquery. A row takes a level of the depth limit beside its elements', as an argument list does, so rows nested through their later elements (`(1, (1, (1, ...)))`) stop at 31; it is one taller than its tallest element.
 - `EXISTS (query)`
 
 and these operators. **Precedence follows SQLite**, loosest first:
@@ -268,7 +270,7 @@ Chosen, not found by accident. The one-off checks against SQLite 3.50.4 recorded
 | `INSERT INTO t DEFAULT VALUES` | An error |
 | `AS alias` on the table of `INSERT`, `UPDATE` and `DELETE` | An error |
 | A string as a column of an `INSERT`'s list, a `SET` or a view's list | An error, as a string is nowhere a name |
-| `SET (a, b) = (1, 2)`, `UPDATE ... FROM`, `UPDATE OR IGNORE`, `INDEXED BY` | Errors |
+| `UPDATE ... FROM`, `UPDATE OR IGNORE`, `INDEXED BY` | Errors |
 | `==` for `=` (`SET a == 1`, `WHERE a == 1`) | An error: there is no `==` |
 | `ORDER BY`, `LIMIT` and `OFFSET` on `UPDATE` and `DELETE` only in some builds | Always there, and an `ORDER BY` needs a `LIMIT` |
 | `COMMIT TRANSACTION`, `END`, `ROLLBACK TRANSACTION`, `ROLLBACK TO name`, `BEGIN`, `SAVEPOINT` | Errors |
@@ -278,6 +280,12 @@ Chosen, not found by accident. The one-off checks against SQLite 3.50.4 recorded
 | Rows of `VALUES` of different lengths, and a row longer than the column list, refused after parsing | Parsed; the SQL layer refuses them |
 | A qualifier on the table after `ON` in `CREATE INDEX` and after `REFERENCES`, refused | Accepted |
 | A column as `s.t.c` | An error; `s.t.*` is an error in both |
+| `(a, b) IS (1, 2)`: `IS` between two rows, never NULL | An error: `IS` takes `NULL`, `TRUE` or `FALSE` alone |
+| `(a, b) IN (VALUES (1, 2), (3, 4))` | An error, `VALUES` being no query here; `(a, b) IN ((1, 2), (3, 4))` runs in both |
+| A row subquery of more than one row (`(a, b) = (SELECT x, y ...)`) gives its first | The SQL layer's `Evaluation` error, `a subquery of more than one row where a row value stands`, when a row reaches it |
+| Two subqueries of several columns compared (`(SELECT a, b ...) = (SELECT x, y ...)`), and one as the operand of an `IN` | Parsed; the SQL layer refuses them: one side is written as a row |
+| `SET (a, a) = (1, 2)` assigns the last | Parsed; the SQL layer refuses it, `DuplicateColumn` |
+| An `IN` list of rows evaluates every element | Evaluated as far as it decides: each row until a pair is FALSE, and no row after the first that is equal |
 | No quantified comparison: `x = ANY (SELECT ...)` and `x > ALL (SELECT ...)` are syntax errors, and `x = any(1)` is a call of a function named `any` (which SQLite has none of) | `ANY`, `SOME` and `ALL` after a comparison take a subquery (`x = any(1)` is an error); the SQL standard's meaning, as PostgreSQL has it |
 | `KEY`, `COLUMN`, `IF` and the like are names anywhere a name fits and reading them as the word fails | The same words, by position: each is the word wherever the grammar looks for it. The results agree wherever the check ran them, but where a departure above decides: `ALTER TABLE t ADD column INTEGER` (a column with no type) and `(a INTEGER, constraint INTEGER)` (`CONSTRAINT name` with nothing after it) |
 

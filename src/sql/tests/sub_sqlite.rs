@@ -323,3 +323,211 @@ fn quantified_comparisons_as_sqlite_wrote_them() {
         assert_eq!(query(&mut tx, quantified), want, "{quantified}");
     }
 }
+
+/// Row values (`docs/sql-row-values-plan.md`, sections 4, 6 and 17): comparisons,
+/// `BETWEEN`, `IN` of a list and of a subquery, a row subquery of one row and of none,
+/// on either side, uncorrelated and correlated, an `ON`; with the rows SQLite 3.50.4
+/// gave for each (through Python 3.14's `sqlite3`, 26 November 2026). Left out, as
+/// departures: a row subquery of two rows, which SQLite takes the first of and this
+/// dialect refuses (assumption 1).
+#[test]
+fn rows_as_sqlite_gave_them() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_rows");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let cases: Vec<(&str, Vec<Vec<Option<i64>>>)> = vec![
+        (
+            "SELECT id FROM a WHERE (id, x) > (1, 10) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (x, id) <= (20, 1) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT id FROM b WHERE (a_id, y) < (2, 0) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM b WHERE (a_id, y) <> (1, 100) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)], vec![s(4)]],
+        ),
+        (
+            "SELECT id FROM b WHERE (a_id, y) >= (1, 200) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) BETWEEN (1, 15) AND (3, 0) ORDER BY id",
+            vec![vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM b WHERE (a_id, y) NOT BETWEEN (1, 150) AND (2, 300) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) IN ((1, 10), (3, 30), (2, NULL)) ORDER BY id",
+            vec![vec![s(1)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) NOT IN ((1, 10), (3, NULL)) ORDER BY id",
+            vec![vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x * 10) IN (SELECT a_id, y FROM b) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x * 10) NOT IN (SELECT a_id, y FROM b) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x * 10) NOT IN (SELECT a_id, y FROM b WHERE a_id IS NOT NULL) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (x * 10, id) IN (SELECT y, a_id FROM b WHERE b.id >= a.id) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) = (SELECT a_id, y / 10 FROM b WHERE id = 1) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) = (SELECT a_id, y FROM b WHERE id = 9) ORDER BY id",
+            vec![],
+        ),
+        (
+            "SELECT id FROM a WHERE ((id, x) = (SELECT a_id, y FROM b WHERE id = 9)) IS NULL ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (x * 10, id) <= (SELECT max(y), max(a_id) FROM b WHERE b.a_id = a.id) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (SELECT a_id, y / 10 FROM b WHERE b.id = a.id) < (id, x) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT a.id, c.id FROM a JOIN c ON (a.id, a.x) = (c.id, c.z + 3) ORDER BY a.id",
+            vec![vec![s(1), s(1)]],
+        ),
+        (
+            "SELECT b.id FROM b WHERE (name, a_id) = ('ann', 1) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+    ];
+    for (text, want) in &cases {
+        let want: Vec<Vec<Value>> = want.iter().map(|r| row(r)).collect();
+        assert_eq!(query(&mut tx, text), want, "{text}");
+    }
+    // The quantified comparisons of rows, which SQLite has none of: each written there
+    // with `EXISTS` of a comparison of rows, as section 4 reads it, beside the rows it
+    // gave.
+    let quantified: Vec<Written> = vec![
+        (
+            "SELECT id FROM a WHERE (id, x * 10) > ALL (SELECT a_id, y FROM b WHERE b.a_id IS NOT NULL) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id IS NOT NULL AND ((a.id, a.x * 10) > (b.a_id, b.y)) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x * 10) < ANY (SELECT a_id, y FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE (a.id, a.x * 10) < (b.a_id, b.y)) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) <> ALL (SELECT a_id, y / 10 FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE ((a.id, a.x) <> (b.a_id, b.y / 10)) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x * 10) >= ALL (SELECT a_id, y FROM b WHERE b.a_id = a.id) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND ((a.id, a.x * 10) >= (b.a_id, b.y)) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) > ALL (SELECT id, v FROM e) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM e WHERE ((a.id, a.x) > (e.id, e.v)) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x * 10) <> SOME (SELECT a_id, y FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE (a.id, a.x * 10) <> (b.a_id, b.y)) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (1, x) = ALL (SELECT a_id, a_id * 10 FROM b WHERE b.id < 3) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id < 3 AND ((1, a.x) = (b.a_id, b.a_id * 10)) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+    ];
+    for (rows, written, want) in &quantified {
+        let want: Vec<Vec<Value>> = want.iter().map(|r| row(r)).collect();
+        assert_eq!(query(&mut tx, rows), want, "{rows}");
+        assert_eq!(query(&mut tx, written), want, "{written}");
+    }
+}
+
+/// Assignments to several columns (`docs/sql-row-values-plan.md`, section 11), each from
+/// the tables as set up, `a` read back after, with the rows SQLite 3.50.4 gave. Left out,
+/// as departures: a row subquery of two rows, whose first SQLite takes, and a column
+/// assigned twice, whose last SQLite takes (assumptions 1 and 19).
+#[test]
+fn row_writes_as_sqlite_gave_them() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_row_writes");
+    let text = |s: &str| Value::text(s);
+    let int = Value::Integer;
+    let writes: Vec<(&str, Vec<[Value; 3]>)> = vec![
+        (
+            "UPDATE a SET (x, name) = (x + 1, 'z') WHERE id = 1",
+            vec![
+                [int(1), int(11), text("z")],
+                [int(2), int(20), text("bob")],
+                [int(3), int(30), text("cy")],
+            ],
+        ),
+        (
+            "UPDATE a SET (x, name) = (SELECT y, name FROM b WHERE b.a_id = a.id AND b.id <> 2)",
+            vec![
+                [int(1), int(100), text("ANN")],
+                [int(2), int(300), text("Bob")],
+                [int(3), Value::Null, Value::Null],
+            ],
+        ),
+        (
+            "UPDATE a SET (name, x) = (SELECT name, y FROM b WHERE b.id = a.id + 1) WHERE id < 3",
+            vec![
+                [int(1), int(200), text("x")],
+                [int(2), int(300), text("Bob")],
+                [int(3), int(30), text("cy")],
+            ],
+        ),
+        (
+            "UPDATE a SET (x) = (id * 100), name = 'q' WHERE (id, x) > (1, 0)",
+            vec![
+                [int(1), int(100), text("q")],
+                [int(2), int(200), text("q")],
+                [int(3), int(300), text("q")],
+            ],
+        ),
+        (
+            "UPDATE a SET (x, name) = (SELECT max(y), min(name) FROM b) WHERE id = 2",
+            vec![
+                [int(1), int(10), text("ann")],
+                [int(2), int(400), text("ANN")],
+                [int(3), int(30), text("cy")],
+            ],
+        ),
+    ];
+    for (write, want) in writes {
+        let mut tx = db.begin().unwrap();
+        setup(&mut tx);
+        run(&mut tx, write).unwrap();
+        let want: Vec<Vec<Value>> = want.into_iter().map(Vec::from).collect();
+        assert_eq!(
+            query(&mut tx, "SELECT id, x, name FROM a ORDER BY id"),
+            want,
+            "{write}"
+        );
+    }
+}

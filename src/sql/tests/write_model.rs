@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 use super::model::{self, COLUMNS, E, Gen, K, e, truth, write};
 use super::oracle::random_where;
 use super::support::{Sim, setup_tables};
-use super::write_oracle::{Tail, taken};
+use super::write_oracle::{Tail, taken, write_set};
 use crate::model::tables::{self, Index, Table, Tx, Type, Value};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -196,6 +196,8 @@ struct Seen {
     index_ran_where_scan_fails: u64,
     /// Statements with a tail that changed rows.
     with_a_tail: u64,
+    /// Statements with an assignment to several columns.
+    several: u64,
 }
 
 #[test]
@@ -292,14 +294,9 @@ fn random_writes_against_a_model() {
                             columns.push(1 + g.rng.below(6) as usize);
                         }
                         let mut text = String::from("UPDATE w SET ");
-                        for (k, &c) in columns.iter().enumerate() {
-                            if k > 0 {
-                                text.push_str(", ");
-                            }
-                            text.push_str(COLUMNS[c].0);
-                            text.push_str(" = ");
+                        for &c in &columns {
                             // `id` mostly shifts, so that the key's check is met.
-                            let mut x = if c == 0 && g.rng.one_in(2) {
+                            let x = if c == 0 && g.rng.one_in(2) {
                                 e(K::Arith(
                                     '+',
                                     Box::new(e(K::Col(0))),
@@ -310,9 +307,9 @@ fn random_writes_against_a_model() {
                             } else {
                                 g.stored(COLUMNS[c].1, 2)
                             };
-                            write(&mut x, &mut text);
                             set.push((c, x));
                         }
+                        seen.several += u64::from(write_set(&mut g, &mut set, &mut text));
                         text
                     } else {
                         String::from("DELETE FROM w")
@@ -425,6 +422,7 @@ fn random_writes_against_a_model() {
         check(&tx, &table, &model, "the commit");
     }
     eprintln!("write_model: {seen:?}");
+    assert!(seen.several > 20, "{seen:?}");
     assert!(seen.changed.iter().all(|&n| n > 15), "{seen:?}");
     assert!(
         seen.evaluation > 8 && seen.through_an_index > 80 && seen.index_ran_where_scan_fails > 0,

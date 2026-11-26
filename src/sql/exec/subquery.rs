@@ -17,6 +17,12 @@
 //!   or one row for a NULL operand; uncorrelated, every row, kept as its edges: the
 //!   least value, the greatest, whether a NULL was among them and whether there was a
 //!   row.
+//! - **Rows** (`docs/sql-row-values-plan.md`, section 6): a row subquery two rows at
+//!   most, the second its error, and its one row kept, an uncorrelated one's by its
+//!   number, a correlated one's with the captured values it was run for (the last), so
+//!   that its elements reached for one row run it once; an uncorrelated `IN` or
+//!   quantified comparison of a row every row, kept as a [`RowSet`]; a correlated one
+//!   rows until one decides it.
 //! - **No borrow of what is kept is held across a run**, since runs nest, 16 deep at
 //!   most: the evaluator calls the executor, which calls the evaluator.
 
@@ -32,7 +38,10 @@ use super::{Limits, note, query_each};
 use crate::magoi::Connector;
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
-use crate::sql::expr::eval::{Edges, Env, How, Set, Subqueries, eval, order};
+use crate::sql::expr::CompareOp;
+use crate::sql::expr::eval::{
+    Edges, Env, How, RowHow, RowSet, Set, Subqueries, compare_rows, eval, order,
+};
 use crate::sql::expr::{By, Capture, Fails, Subquery};
 use crate::sql::plan::Derived;
 
@@ -46,7 +55,14 @@ enum Kept {
     Edges(Rc<Edges>),
     /// A subquery in `FROM`'s rows.
     Rows(Rc<Vec<Vec<Value>>>),
+    /// A row subquery's one row (`docs/sql-row-values-plan.md`, section 6).
+    Row(Rc<Vec<Value>>),
+    /// The rows of an `IN` or a quantified comparison of a row.
+    RowSet(Rc<RowSet>),
 }
+
+/// A correlated row subquery's last row: the captured values it was run for, and its row.
+type LastRow = (Vec<Value>, Rc<Vec<Value>>);
 
 /// What runs a statement's subqueries: the transaction, the limits of a run, and what
 /// each uncorrelated subquery gave, by its number.
@@ -54,6 +70,9 @@ pub(super) struct Runner<'t, C: Connector> {
     tx: &'t Tx<C>,
     limits: Limits,
     kept: RefCell<HashMap<usize, Kept>>,
+    /// A correlated row subquery's last row, by its number, with the captured values it
+    /// was run for.
+    last: RefCell<HashMap<usize, LastRow>>,
 }
 
 impl<'t, C: Connector> Runner<'t, C> {
@@ -62,6 +81,7 @@ impl<'t, C: Connector> Runner<'t, C> {
             tx,
             limits,
             kept: RefCell::new(HashMap::new()),
+            last: RefCell::new(HashMap::new()),
         }
     }
 
@@ -108,6 +128,18 @@ impl<'t, C: Connector> Runner<'t, C> {
         each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
     ) -> Fails<()> {
         let outer = self.captured(subquery, row, env)?;
+        self.run_captured(subquery, outer, env, each)
+    }
+
+    /// One run of `subquery` with the captured values `outer`, its result rows given to
+    /// `each`, which can stop them.
+    fn run_captured(
+        &self,
+        subquery: &Subquery,
+        outer: Vec<Value>,
+        env: &Env<'_>,
+        each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+    ) -> Fails<()> {
         note::run();
         let env = Env {
             collations: env.collations,
@@ -119,6 +151,144 @@ impl<'t, C: Connector> Runner<'t, C> {
 }
 
 impl<C: Connector> Subqueries for Runner<'_, C> {
+    fn row(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Rc<Vec<Value>>> {
+        let correlated = subquery.is_correlated();
+        if !correlated && let Some(Kept::Row(values)) = self.kept(subquery.id) {
+            return Ok(values);
+        }
+        let outer = self.captured(subquery, row, env)?;
+        if correlated
+            && let Some((captured, values)) = self.last.borrow().get(&subquery.id)
+            && *captured == outer
+        {
+            return Ok(values.clone());
+        }
+        let keep = correlated.then(|| outer.clone());
+        let mut first = None;
+        let mut rows = 0;
+        self.run_captured(subquery, outer, env, |result| {
+            rows += 1;
+            if rows > 1 {
+                return Ok(ControlFlow::Break(()));
+            }
+            first = Some(result);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if rows > 1 {
+            return Err(Box::new(Error::Evaluation {
+                what: "a subquery of more than one row where a row value stands",
+                span: subquery.span,
+            }));
+        }
+        let width = subquery.node.output().len();
+        let values = Rc::new(first.unwrap_or_else(|| vec![Value::Null; width]));
+        match keep {
+            Some(captured) => {
+                (self.last.borrow_mut()).insert(subquery.id, (captured, values.clone()));
+            }
+            None => self.keep(subquery.id, Kept::Row(values.clone())),
+        }
+        Ok(values)
+    }
+
+    fn row_set(
+        &self,
+        subquery: &Subquery,
+        by: &[By],
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Rc<RowSet>> {
+        if let Some(Kept::RowSet(set)) = self.kept(subquery.id) {
+            return Ok(set);
+        }
+        let mut rows = Vec::new();
+        self.run(subquery, row, env, |result| {
+            rows.push(result);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        let set = Rc::new(RowSet::of(rows, by, env.collations));
+        self.keep(subquery.id, Kept::RowSet(set.clone()));
+        Ok(set)
+    }
+
+    fn contains_row(
+        &self,
+        subquery: &Subquery,
+        x: &[Value],
+        by: &[By],
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>> {
+        if !subquery.is_correlated() {
+            let set = self.row_set(subquery, by, row, env)?;
+            return set.contains(x, by, span, env.collations);
+        }
+        // Correlated: until a row equals `x`, remembering whether a comparison was NULL.
+        let (mut any, mut null, mut found) = (false, false, false);
+        self.run(subquery, row, env, |result| {
+            any = true;
+            match compare_rows(CompareOp::Eq, x, &result, by, span, env.collations)
+                .map_err(|e| *e)?
+            {
+                Some(true) => {
+                    found = true;
+                    Ok(ControlFlow::Break(()))
+                }
+                Some(false) => Ok(ControlFlow::Continue(())),
+                None => {
+                    null = true;
+                    Ok(ControlFlow::Continue(()))
+                }
+            }
+        })?;
+        Ok(match (any, found) {
+            (false, _) => Some(false),
+            (true, true) => Some(true),
+            (true, false) if null => None,
+            (true, false) => Some(false),
+        })
+    }
+
+    fn quantified_row(
+        &self,
+        subquery: &Subquery,
+        x: &[Value],
+        how: &RowHow<'_>,
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>> {
+        if !subquery.is_correlated() {
+            let set = self.row_set(subquery, how.by, row, env)?;
+            return set.answer(x, how, span, env.collations);
+        }
+        // Correlated: until a row decides it.
+        let (mut any, mut null, mut decided) = (false, false, false);
+        self.run(subquery, row, env, |result| {
+            any = true;
+            match how
+                .decides(x, &result, span, env.collations)
+                .map_err(|e| *e)?
+            {
+                Some(true) => {
+                    decided = true;
+                    Ok(ControlFlow::Break(()))
+                }
+                Some(false) => Ok(ControlFlow::Continue(())),
+                None => {
+                    null = true;
+                    Ok(ControlFlow::Continue(()))
+                }
+            }
+        })?;
+        Ok(match (any, decided) {
+            (false, _) => Some(how.all),
+            (true, true) => Some(!how.all),
+            (true, false) => how.undecided(null),
+        })
+    }
+
     fn derived(&self, derived: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error> {
         if let Some(Kept::Rows(rows)) = self.kept(derived.id) {
             return Ok(rows);

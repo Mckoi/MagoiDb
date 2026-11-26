@@ -290,3 +290,38 @@ fn a_subquery_reads_the_target_as_the_statement_found_it() {
         );
     }
 }
+
+/// `SET (a, b) = (b, a)` swaps (`docs/sql-row-values-plan.md`, section 11): each value
+/// is evaluated against the row as read, on two unique keys; and a row subquery that
+/// reads the target sees it as the statement found it.
+#[test]
+fn a_swap_of_two_columns_by_a_row() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_row_swap");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER UNIQUE, b INTEGER UNIQUE)",
+    )
+    .unwrap();
+    run(
+        &mut tx,
+        "INSERT INTO t VALUES (1, 1, 2), (2, 2, 3), (3, 3, 1)",
+    )
+    .unwrap();
+    run(&mut tx, "UPDATE t SET (a, b) = (b, a)").unwrap();
+    assert_eq!(
+        ints(query(&mut tx, "SELECT a, b FROM t ORDER BY id")),
+        [[2, 1], [3, 2], [1, 3]]
+    );
+    // Each row takes its neighbour's pair, as the statement found them, not as written.
+    run(
+        &mut tx,
+        "UPDATE t SET (a, b) = (SELECT u.b, u.a FROM t u WHERE u.id = mod(t.id, 3) + 1)",
+    )
+    .unwrap();
+    assert_eq!(
+        ints(query(&mut tx, "SELECT a, b FROM t ORDER BY id")),
+        [[2, 3], [3, 1], [1, 2]]
+    );
+    tx.commit().unwrap();
+}

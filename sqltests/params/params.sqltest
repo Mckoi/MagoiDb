@@ -393,3 +393,31 @@ test in-a-quantified-comparison {
         1
     }
 }
+
+# A parameter in a row, on each side, numbered by the text (docs/sql-row-values-plan.md,
+# section 2); the operand of a row BETWEEN is bound once.
+@setup one
+test in-a-row {
+    @params 1, 'a'
+    SELECT x FROM one WHERE (x, t) = (?, ?);
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 1, 'b'
+    SELECT x FROM one WHERE (?2, ?1) > (t, x);
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 0, 1, 'a', 2, 'z'
+    SELECT x FROM one WHERE (x + ?, t) BETWEEN (?, ?) AND (?, ?);
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 2, 'a'
+    SELECT x FROM one WHERE (x, t) IN ((1, 'b'), (?, ?));
+    @columns x INTEGER
+    @rows {}
+}

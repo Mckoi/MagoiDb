@@ -41,6 +41,30 @@ test an-assignment-is-one-equals {
     @error Parse "expected an expression, found `=`"
 }
 
+test assignments-to-several-columns {
+    @parse
+    UPDATE t SET (a, b) = (1, 2), c = 3, (d) = 4;
+    @parse
+    UPDATE t SET (a, b) = (SELECT c, d FROM u WHERE u.e = t.e) WHERE a > 0;
+    @parse
+    UPDATE t SET (a, b) = 1;
+}
+
+test a-list-of-names-to-assign {
+    @parse
+    UPDATE t SET () = (1, 2);
+                  ^
+    @error Parse "expected a column name, found `)`"
+    @parse
+    UPDATE t SET (t.a, b) = (1, 2);
+                   ^
+    @error Parse "expected `,` or `)`, found `.`"
+    @parse
+    UPDATE t SET (a, b) (1, 2);
+                        ^
+    @error Parse "expected `=`, found `(`"
+}
+
 test no-begin {
     @parse
     BEGIN;

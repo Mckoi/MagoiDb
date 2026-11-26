@@ -198,3 +198,20 @@ test an-on-finds-an-alias {
                                                                    ^
     @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
 }
+
+# A row `=` as an ON (docs/sql-row-values-plan.md, section 5): the AND of its pairs, each
+# a joining conjunct; a pair that holds a NULL joins nothing.
+@setup shop
+test a-row-equals-as-an-on {
+    SELECT users.id, orders.id FROM users JOIN orders ON (orders.user_id, orders.total > 4) = (users.id, TRUE);
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 10
+        1, 11
+    }
+    SELECT u.id, v.id FROM users AS u JOIN users AS v ON (u.country, u.id) = (v.country, v.id + 2);
+    @columns id INTEGER, id INTEGER
+    @rows {
+        3, 1
+    }
+}

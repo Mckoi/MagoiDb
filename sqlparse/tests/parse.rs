@@ -137,6 +137,7 @@ fn render(expr: &Expr) -> String {
             format!("{}({distinct}{args})", show(name))
         }
         ExprKind::Subquery(subquery) => format!("(Subquery {})", render_subquery(subquery)),
+        ExprKind::Row(elements) => format!("(Row {})", render_all(elements, " ")),
         ExprKind::Exists(subquery) => format!("(Exists {})", render_subquery(subquery)),
         ExprKind::InList {
             expr,
@@ -484,7 +485,15 @@ fn render_statement(statement: &Statement) -> String {
                 .iter()
                 .map(|assignment| {
                     let value = render(&assignment.value);
-                    format!("{} = {value}", show(&assignment.column))
+                    // One column as before; several as a list in parentheses.
+                    let columns = match assignment.columns.as_slice() {
+                        [column] => show(column),
+                        columns => {
+                            let names: Vec<_> = columns.iter().map(show).collect();
+                            format!("({})", names.join(", "))
+                        }
+                    };
+                    format!("{columns} = {value}")
                 })
                 .collect();
             format!(
@@ -3424,6 +3433,181 @@ fn quantified_comparison_errors() {
     )]);
 }
 
+/// Row values (`docs/sql-row-values-plan.md`, section 3): `(e1, e2, ...)`, two elements
+/// or more, a node of its own wherever an expression stands. The parser checks neither
+/// where a row stands nor the lengths of two rows: that is the SQL layer's.
+#[test]
+fn row_values() {
+    assert_shapes(&[
+        ("(a, b) = (1, 2)", "(Eq (Row a b) (Row 1 2))"),
+        ("(a, b, c) <> (1, 2, 3)", "(NotEq (Row a b c) (Row 1 2 3))"),
+        ("(a, b) < (1, 2)", "(Lt (Row a b) (Row 1 2))"),
+        ("(a, b) <= (1, 2)", "(LtEq (Row a b) (Row 1 2))"),
+        ("(a, b) > (?, ?)", "(Gt (Row a b) (Row ? ?))"),
+        ("(a, b) >= (:x, ?2)", "(GtEq (Row a b) (Row :x ?2))"),
+        ("(1, 2) < (a, b)", "(Lt (Row 1 2) (Row a b))"),
+        // `(a)` is `a`, and parentheses around a row make no node.
+        ("(a) = 1", "(Eq a 1)"),
+        ("((a, b)) = (((1, 2)))", "(Eq (Row a b) (Row 1 2))"),
+        ("(a, b) = (1)", "(Eq (Row a b) 1)"),
+        // Each form a row may stand in.
+        (
+            "(a, b) BETWEEN (1, 2) AND (3, 4)",
+            "(Between (Row a b) (Row 1 2) (Row 3 4))",
+        ),
+        (
+            "(a, b) NOT BETWEEN (1, 2) AND (3, 4)",
+            "(NotBetween (Row a b) (Row 1 2) (Row 3 4))",
+        ),
+        (
+            "(a, b) IN ((1, 2), (3, 4))",
+            "(In (Row a b) ((Row 1 2) (Row 3 4)))",
+        ),
+        ("(a, b) NOT IN ((1, 2))", "(NotIn (Row a b) ((Row 1 2)))"),
+        ("(a, b) IN ()", "(In (Row a b) ())"),
+        ("(a, b) IN (SELECT x, y FROM s)", "(In (Row a b) [s])"),
+        // One parenthesised subquery is the subquery, as for one value.
+        ("(a, b) IN ((SELECT x, y FROM s))", "(In (Row a b) [s])"),
+        (
+            "(a, b) NOT IN ((SELECT x, y FROM s), (1, 2))",
+            "(NotIn (Row a b) ((Subquery [s]) (Row 1 2)))",
+        ),
+        (
+            "(a, b) > ALL (SELECT x, y FROM s)",
+            "(Gt All (Row a b) [s])",
+        ),
+        (
+            "(a, b) = SOME (SELECT x, y FROM s)",
+            "(Eq Any (Row a b) [s])",
+        ),
+        (
+            "(a, b) = (SELECT x, y FROM s)",
+            "(Eq (Row a b) (Subquery [s]))",
+        ),
+        (
+            "(SELECT x, y FROM s) <> (a, b)",
+            "(NotEq (Subquery [s]) (Row a b))",
+        ),
+        // Its elements are any expressions: a row, a comparison, a subquery, a call.
+        ("((1, 2), 3) = (a, b)", "(Eq (Row (Row 1 2) 3) (Row a b))"),
+        (
+            "(a + 1, f(b), (SELECT c FROM s), - d, e COLLATE nocase) = (1, 2, 3, 4, 'e')",
+            "(Eq (Row (Add a 1) f(b) (Subquery [s]) (Negate d) (Collate e nocase)) \
+             (Row 1 2 3 4 'e'))",
+        ),
+        (
+            "((a, b) = (1, 2), c) = (TRUE, 3)",
+            "(Eq (Row (Eq (Row a b) (Row 1 2)) c) (Row TRUE 3))",
+        ),
+        (
+            "(a OR b, NOT c, d IS NULL) = (TRUE, FALSE, TRUE)",
+            "(Eq (Row (Or a b) (Not c) (IsNull d)) (Row TRUE FALSE TRUE))",
+        ),
+        // Where no row may stand, it still parses: the layer refuses it.
+        ("(a, b) + 1", "(Add (Row a b) 1)"),
+        ("(a, b) IS NULL", "(IsNull (Row a b))"),
+        ("(a, b) LIKE (1, 2)", "(Like (Row a b) (Row 1 2))"),
+        ("f((a, b))", "f((Row a b))"),
+        ("1 IN ((1, 2), 3)", "(In 1 ((Row 1 2) 3))"),
+        ("(a, b) = (1, 2, 3)", "(Eq (Row a b) (Row 1 2 3))"),
+    ]);
+    // A row of many elements is one level, however many.
+    let many: Vec<String> = (0..1_000).map(|i| i.to_string()).collect();
+    let condition = format!("({}) = ({})", many.join(", "), many.join(","));
+    let Expr {
+        kind: ExprKind::Binary { left, .. },
+        ..
+    } = where_clause(&condition).1
+    else {
+        panic!("expected a comparison");
+    };
+    let ExprKind::Row(elements) = &left.kind else {
+        panic!("expected a row");
+    };
+    assert_eq!(elements.len(), 1_000);
+    // Its span runs from `(` to `)`, parentheses around it included.
+    for condition in ["(a, b)", "( a ,b )", "((a, b))", "((a, 1 + 2), b)"] {
+        let (sql, row) = where_clause(condition);
+        assert_eq!(&sql[row.span.start..row.span.end], condition);
+    }
+    let (sql, row) = where_clause("(a, (b), c + 1)");
+    let ExprKind::Row(elements) = &row.kind else {
+        panic!("expected a row");
+    };
+    let spans: Vec<&str> = (elements.iter())
+        .map(|e| &sql[e.span.start..e.span.end])
+        .collect();
+    assert_eq!(spans, ["a", "(b)", "c + 1"]);
+    // In each place an expression stands.
+    let query = query(
+        "SELECT (a, b), f((a, b)) AS x FROM t JOIN r ON (t.a, t.b) = (r.a, r.b) \
+         GROUP BY (a, b) HAVING (a, b) > (1, 2) ORDER BY (a, b) DESC LIMIT (1, 2)",
+    );
+    assert_eq!(
+        render_projection(&query.select),
+        ["(Row a b)", "f((Row a b)) AS x"]
+    );
+    assert_eq!(
+        render_from_item(only_item(&query.select)),
+        "t Inner r ON (Eq (Row t.a t.b) (Row r.a r.b))"
+    );
+    assert_eq!(render(&query.select.group_by[0]), "(Row a b)");
+    assert_eq!(render(&query.order_by[0].expr), "(Row a b)");
+    assert_eq!(render(&query.limit.unwrap().count), "(Row 1 2)");
+    assert_statements(&[(
+        "INSERT INTO t VALUES ((1, 2), 3)",
+        "Insert t Values ((Row 1 2), 3)",
+    )]);
+}
+
+/// A row value is a prefix expression, so the operators around it group as they do
+/// around a value in parentheses.
+#[test]
+fn row_value_precedence() {
+    assert_shapes(&[
+        ("(a, b) = (1, 2) AND c", "(And (Eq (Row a b) (Row 1 2)) c)"),
+        ("c OR (a, b) = (1, 2)", "(Or c (Eq (Row a b) (Row 1 2)))"),
+        ("NOT (a, b) = (1, 2)", "(Not (Eq (Row a b) (Row 1 2)))"),
+        (
+            "(a, b) < (1, 2) = TRUE",
+            "(Eq (Lt (Row a b) (Row 1 2)) TRUE)",
+        ),
+        (
+            "TRUE = (a, b) < (1, 2)",
+            "(Eq TRUE (Lt (Row a b) (Row 1 2)))",
+        ),
+        (
+            "(a, b) = (1, 2) = (3, 4)",
+            "(Eq (Eq (Row a b) (Row 1 2)) (Row 3 4))",
+        ),
+        (
+            "(a, b) BETWEEN (1, 2) AND (3, 4) AND c",
+            "(And (Between (Row a b) (Row 1 2) (Row 3 4)) c)",
+        ),
+        (
+            "(a, b) IN ((1, 2)) IS TRUE",
+            "(IsTrue (In (Row a b) ((Row 1 2))))",
+        ),
+        ("- (a, b)", "(Negate (Row a b))"),
+        ("(a, b) COLLATE nocase", "(Collate (Row a b) nocase)"),
+    ]);
+}
+
+#[test]
+fn row_value_errors() {
+    assert_condition_errors(&[
+        ("()", "expected an expression, found `)`", ")"),
+        ("(1,)", "expected an expression, found `)`", ")"),
+        ("(1, 2", "expected `,` or `)`, found end of input", ""),
+        ("(,1)", "expected an expression, found `,`", ","),
+        ("(1, 2 3)", "expected `,` or `)`, found `3`", "3"),
+        ("(1, , 2)", "expected an expression, found `,`", ","),
+        ("(a, b) = ()", "expected an expression, found `)`", ")"),
+        // A row is no list of `IN`'s: `IN` takes its own parentheses.
+        ("a IN (1, 2", "expected `)`, found end of input", ""),
+    ]);
+}
+
 #[test]
 fn subqueries_have_their_own_clauses() {
     let query = query(
@@ -3934,6 +4118,28 @@ fn expression_depth_is_limited() {
     assert_limit(31, TOO_DEEP, |depth| {
         in_where(&wrapped("1 IN (2, ", ")", depth, "1"))
     });
+    // A row value (`docs/sql-row-values-plan.md`, section 3): its first element is
+    // parsed as plain parentheses are, before the comma says it is a row, and the row
+    // then takes a level of its own beside each later element's, as an argument list
+    // does. So rows nested through their first elements stop one short of plain
+    // parentheses, and through their later elements at 31.
+    assert_limit(62, TOO_DEEP, |depth| {
+        in_where(&wrapped("(", ", 2)", depth, "1"))
+    });
+    assert_limit(31, TOO_DEEP, |depth| {
+        in_where(&wrapped("(1, ", ")", depth, "1"))
+    });
+    assert_limit(31, TOO_DEEP, |depth| {
+        in_where(&wrapped("(1, ", ", 2)", depth, "1"))
+    });
+    // A row of rows nested through the comparison in an element.
+    assert_limit(31, TOO_DEEP, |depth| {
+        in_where(&wrapped("(1, ", ") = (1, 2)", depth, "1"))
+    });
+    // The error is at the place the budget ran out.
+    let sql = in_where(&wrapped("(1, ", ")", 32, "1"));
+    let too_deep = error(&sql);
+    assert_eq!(&sql[too_deep.span.start..too_deep.span.end], "1");
 }
 
 #[test]
@@ -4070,6 +4276,22 @@ fn lists_are_as_tall_as_their_tallest_element() {
     assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
         in_where(&format!("CAST({} AS TEXT)", chain(operators)))
     });
+    // So is a row value, whichever element is the tallest, the `(` blamed.
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("(1, {}, 2)", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("({}, 2)", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 3, TOO_DEEP, |operators| {
+        in_where(&format!("(1, 2) = (1, {})", chain(operators)))
+    });
+    let sql = in_where(&format!("(1, {})", chain(MAX_HEIGHT - 1)));
+    let too_tall = error(&sql);
+    assert_eq!(
+        too_tall.span,
+        Span::new(sql.find('(').unwrap(), sql.find('(').unwrap() + 1)
+    );
     // So is each of the three-part operators.
     assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
         in_where(&format!("a LIKE b ESCAPE {}", chain(operators)))
@@ -4203,6 +4425,18 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         in_where(&format!(
             "{} = ANY (SELECT b FROM s)",
             chain(MAX_HEIGHT - 2)
+        )),
+        // Row values: nested through their first elements and through their last, as
+        // deep as the parser takes them; a comparison of rows of the tallest elements;
+        // rows nested through a comparison in an element.
+        in_where(&wrapped("(", ", 2)", 62, "1")),
+        in_where(&wrapped("(1, ", ")", 31, "1")),
+        in_where(&wrapped("(1, ", ", 2)", 31, &chain(MAX_HEIGHT - 33))),
+        in_where(&format!("({0}, {0}) = ({0}, {0})", chain(MAX_HEIGHT - 3))),
+        in_where(&wrapped("(1, ", ") = (1, 2)", 31, "1")),
+        in_where(&format!(
+            "(a, b) IN ({})",
+            vec!["(1, 2)"; 10_000].join(", ")
         )),
         nested_in_from(
             15,
@@ -4338,6 +4572,9 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         nested_exists(16, &nots(15)),
         nested_quantified(16, &nots(15)),
         quantified_chain(MAX_HEIGHT - 1),
+        wrapped("(", ", 2)", 62, "1"),
+        wrapped("(1, ", ")", 31, "1"),
+        format!("({0}, 1) = (1, {0})", chain(MAX_HEIGHT - 3)),
         wrapped("1 IN (SELECT a, ", " FROM s)", 16, &nots(15)),
         wrapped("1 > ALL (SELECT a, ", " FROM s)", 16, &nots(15)),
         wrapped("(SELECT a, ", " FROM s)", 16, &calls(7, "1")),
@@ -5741,6 +5978,17 @@ fn assert_limits_in(wrappers: &[fn(&str) -> String]) {
         assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
             wrap(&quantified_chain(count))
         });
+        // Rows nested through their first and their last elements, and a row of the
+        // tallest element.
+        assert_limit(62, TOO_DEEP, |depth| {
+            wrap(&wrapped("(", ", 2)", depth, "1"))
+        });
+        assert_limit(31, TOO_DEEP, |depth| {
+            wrap(&wrapped("(1, ", ")", depth, "1"))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            wrap(&format!("(1, {})", chain(operators)))
+        });
         // A scalar subquery and fifteen in FROM below it leave room for 30
         // nested casts, a case of the stack test.
         assert_limit(30, TOO_DEEP, |depth| {
@@ -6991,8 +7239,11 @@ fn update_statements() {
     let [a, b] = update.assignments.as_slice() else {
         panic!("expected two assignments");
     };
-    assert_eq!(&sql[a.column.span.start..a.column.span.end], "\"a\"");
-    assert!(a.column.quoted && !b.column.quoted);
+    let ([a_column], [b_column]) = (a.columns.as_slice(), b.columns.as_slice()) else {
+        panic!("expected one column each");
+    };
+    assert_eq!(&sql[a_column.span.start..a_column.span.end], "\"a\"");
+    assert!(a_column.quoted && !b_column.quoted);
     assert_eq!(&sql[b.value.span.start..b.value.span.end], "2 + 3");
     assert_eq!(update.selection, None);
     assert!(update.order_by.is_empty());
@@ -7115,12 +7366,92 @@ fn update_errors() {
             "UPDATE",
         ),
     ]);
-    // There is no row form: the error is at the first parenthesis.
-    assert_errors_at(&[(
-        "UPDATE t SET (a, b) = (1, 2)",
-        "expected a column name, found `(`",
-        Span::new(13, 14),
-    )]);
+    // An assignment to several columns: a list of one name or more, each bare, then
+    // the token `=`.
+    assert_errors(&[
+        (
+            "UPDATE t SET () = 1",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "UPDATE t SET (t.a, b) = (1, 2)",
+            "expected `,` or `)`, found `.`",
+            ".",
+        ),
+        ("UPDATE t SET (a, b) 1", "expected `=`, found `1`", "1"),
+        (
+            "UPDATE t SET (\"a\", 'b') = (1, 2)",
+            "expected a column name, found `'b'`",
+            "'b'",
+        ),
+        (
+            "UPDATE t SET (a, b,) = 1",
+            "expected a column name, found `)`",
+            ")",
+        ),
+        (
+            "UPDATE t SET (a b) = (1, 2)",
+            "expected `,` or `)`, found `b`",
+            "b",
+        ),
+        (
+            "UPDATE t SET (a, b) = ",
+            "expected an expression, found end of input",
+            "",
+        ),
+    ]);
+}
+
+/// `SET (a, b) = value` (`docs/sql-row-values-plan.md`, section 3): a list of names
+/// and any expression, which the layer checks; `(a) = 1` is `a = 1`.
+#[test]
+fn assignments_to_several_columns() {
+    assert_statements(&[
+        (
+            "UPDATE t SET (a, b) = (1, 2)",
+            "Update t Set (a, b) = (Row 1 2)",
+        ),
+        (
+            "UPDATE t SET (a, b) = (SELECT x, y FROM s)",
+            "Update t Set (a, b) = (Subquery [s])",
+        ),
+        ("UPDATE t SET (a) = 1", "Update t Set a = 1"),
+        ("UPDATE t SET (a, b) = 1", "Update t Set (a, b) = 1"),
+        (
+            "UPDATE t SET (a, b, c) = (b, a, c + 1)",
+            "Update t Set (a, b, c) = (Row b a (Add c 1))",
+        ),
+        (
+            "UPDATE t SET a = 1, (b, c) = (2, 3), d = 4, (e) = 5 WHERE a > 0",
+            "Update t Set a = 1, (b, c) = (Row 2 3), d = 4, e = 5 Where (Gt a 0)",
+        ),
+        (
+            "UPDATE t SET (\"a\", B) = ((1), (2, 3))",
+            "Update t Set (\"a\", B) = (Row 1 (Row 2 3))",
+        ),
+        // The value is a whole expression: a comparison of rows, too.
+        (
+            "UPDATE t SET (a, b) = (1, 2) = (3, 4)",
+            "Update t Set (a, b) = (Eq (Row 1 2) (Row 3 4))",
+        ),
+    ]);
+    // `(a) = 1` is the tree of `a = 1`, but for the parenthesis in no span.
+    let one = |sql: &str| match statement(sql) {
+        Statement::Update(update) => update.assignments,
+        other => panic!("expected UPDATE, got {other:?}"),
+    };
+    let (parenthesised, bare) = (one("UPDATE t SET (a) = 1"), one("UPDATE t SET  a  = 1"));
+    assert_eq!(parenthesised, bare);
+    // The names' spans, in order.
+    let sql = "UPDATE t SET (a, \"b c\") = (1, 2)";
+    let assignments = one(sql);
+    let names: Vec<&str> = assignments[0]
+        .columns
+        .iter()
+        .map(|c| &sql[c.span.start..c.span.end])
+        .collect();
+    assert_eq!(names, ["a", "\"b c\""]);
 }
 
 /// Each of `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET` present and absent on
@@ -7538,6 +7869,13 @@ fn limits_in_held_queries() {
         });
         assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
             held(in_where(&chain(operators)))
+        });
+        // Rows nested through their last elements, and a row of the tallest element.
+        assert_limit(31, TOO_DEEP, |depth| {
+            held(in_where(&wrapped("(1, ", ")", depth, "1")))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            held(in_where(&format!("(1, {})", chain(operators))))
         });
         // The tail of the held query counts too.
         assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |operators| {
