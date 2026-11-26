@@ -385,6 +385,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
                         .clone(),
                 )
             }
+            Access::Made { .. } => unreachable!("a WHERE of constants is no made read"),
         };
         let Some(index) = index else {
             seen.scans += 1;

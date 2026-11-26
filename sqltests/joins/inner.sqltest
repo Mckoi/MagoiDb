@@ -177,3 +177,24 @@ test the-system-tables-joined {
         'users', 'country'
     }
 }
+
+# An ON finds a select item's alias, a column first, of an item on an earlier table, on
+# the join's own and on a later one (docs/sql-subqueries-plan.md, section 5).
+@setup shop
+test an-on-finds-an-alias {
+    SELECT u.id AS k, o.id FROM users u JOIN orders o ON o.user_id = k;
+    @columns k INTEGER, id INTEGER
+    @rows {
+        1, 10
+        1, 11
+        2, 12
+    }
+    SELECT o.total AS k, u.name FROM users u JOIN orders o ON o.user_id = u.id AND k > 5;
+    @columns k INTEGER, name TEXT
+    @rows {
+        7, 'Ann'
+    }
+    SELECT count(*) AS k FROM users u JOIN orders o ON o.user_id = k;
+                                                                   ^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
+}

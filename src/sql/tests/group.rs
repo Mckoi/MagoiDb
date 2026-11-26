@@ -403,15 +403,12 @@ fn aliases() {
     // A name that is neither.
     let t = "SELECT city FROM users GROUP BY nope";
     assert_name(run(&mut tx, t), NameError::NoColumn, "nope", at(t, "nope"));
-    // A `WHERE` finds no alias.
+    // A `WHERE` finds an alias too, after a column (`docs/sql-subqueries-plan.md`,
+    // section 5): the same rows as the item written out.
     let t = "SELECT city AS c FROM users WHERE c = 'York' GROUP BY c";
-    let c = at(t, "c =").start;
-    assert_name(
-        run(&mut tx, t),
-        NameError::NoColumn,
-        "c",
-        sql::Span::new(c, c + 1),
-    );
+    let written = "SELECT city AS c FROM users WHERE city = 'York' GROUP BY c";
+    assert_eq!(query(&mut tx, t), query(&mut tx, written));
+    assert_eq!(query(&mut tx, t).len(), 1);
     // A bare `?` in an aliased item takes one number, however often it is named.
     let params = Params::positional([int(200), int(1)]);
     assert_eq!(

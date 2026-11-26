@@ -24,23 +24,26 @@ use std::collections::btree_map::Entry;
 use std::ops::ControlFlow;
 
 use super::order::{Held, key_values};
-use super::{Input, Limits, input_rows, keeps, outputs, result_of};
+use super::{Input, Limits, input_rows, keeps, outputs};
 use crate::magoi::Connector;
-use crate::model::tables::{Collations, Tx, Value};
+use crate::model::tables::{Tx, Value};
+use crate::sql::Error;
 use crate::sql::expr::aggregate::{Ordered, State};
-use crate::sql::expr::eval::eval;
+use crate::sql::expr::eval::{Env, eval};
 use crate::sql::plan::{Group, Key, Node, Output, Window};
-use crate::sql::{Error, ResultSet};
 
 /// Runs `node`, a [`Node::Query`] or a [`Node::Join`] with a grouping or a `DISTINCT`,
 /// whose rows `input` gives (`docs/sql-joins-plan.md`, section 13: a join's group row is
-/// the joined row's columns, then the aggregates).
+/// the joined row's columns, then the aggregates), in `env`: each result row given to
+/// `each`, which can stop them, once every row is read.
 pub(super) fn query<C: Connector>(
     tx: &Tx<C>,
     node: &Node,
     input: Input<'_>,
+    env: &Env<'_>,
     limits: Limits,
-) -> Result<ResultSet, Error> {
+    mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
     let (output, order, window, group, distinct) = match node {
         Node::Query {
             output,
@@ -61,28 +64,23 @@ pub(super) fn query<C: Connector>(
         _ => unreachable!("a query plans as a query"),
     };
     if window.is_some_and(|w| w.count == 0) {
-        return Ok(result_of(output, Vec::new()));
+        return Ok(());
     }
-    let collations = tx.db().collations();
     let mut tail = match distinct {
         Some(by) => Tail::Distinct {
             by,
             found: BTreeMap::new(),
         },
-        None => Tail::Sort(Held::new(order, collations, *window)),
+        None => Tail::Sort(Held::new(order, env.collations, *window)),
     };
-    let stage = Stage {
-        output,
-        order,
-        collations,
-    };
+    let stage = Stage { output, order, env };
     match group {
         Some(group) => {
-            let rows = groups(tx, input, limits, group)?;
+            let rows = groups(tx, input, env, limits, group)?;
             // The `HAVING` for every group, before any sort key.
             let mut kept = Vec::with_capacity(rows.len());
             for row in rows {
-                if keeps(group.having.as_ref(), &row, collations)? {
+                if keeps(group.having.as_ref(), &row, env)? {
                     kept.push(row);
                 }
             }
@@ -90,21 +88,25 @@ pub(super) fn query<C: Connector>(
                 tail.take(&stage, row)?;
             }
         }
-        None => input_rows(tx, input, limits, |row| {
+        None => input_rows(tx, input, env, limits, |row| {
             tail.take(&stage, row)?;
             Ok(ControlFlow::Continue(()))
         })?,
     }
-    let rows = tail.finish(&stage, *window)?;
-    Ok(result_of(output, rows))
+    for row in tail.finish(&stage, *window)? {
+        if each(row)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// What the stages after the groups read of the plan: the outputs, the sort keys, and
-/// the collations.
+/// the environment.
 struct Stage<'a> {
     output: &'a [Output],
     order: &'a [Key],
-    collations: &'a Collations,
+    env: &'a Env<'a>,
 }
 
 /// The rows a query gives once grouped, or once read for a plain `SELECT DISTINCT`.
@@ -124,11 +126,12 @@ impl<'a> Tail<'a> {
     /// Takes `row`, a source row or a group row.
     fn take(&mut self, stage: &Stage<'a>, row: Vec<Value>) -> Result<(), Error> {
         match self {
-            Tail::Sort(held) => held.push(key_values(stage.order, &row, stage.collations)?, row),
+            Tail::Sort(held) => held.push(key_values(stage.order, &row, stage.env)?, row),
             Tail::Distinct { by, found } => {
-                let made = outputs(stage.output, &row, stage.collations)?;
-                if let Entry::Vacant(slot) = found.entry(Ordered::new(made, by, stage.collations)) {
-                    slot.insert(key_values(stage.order, &row, stage.collations)?);
+                let made = outputs(stage.output, &row, stage.env)?;
+                let collations = stage.env.collations;
+                if let Entry::Vacant(slot) = found.entry(Ordered::new(made, by, collations)) {
+                    slot.insert(key_values(stage.order, &row, stage.env)?);
                 }
             }
         }
@@ -142,10 +145,10 @@ impl<'a> Tail<'a> {
             Tail::Sort(held) => held
                 .into_window()
                 .iter()
-                .map(|row| outputs(stage.output, row, stage.collations))
+                .map(|row| outputs(stage.output, row, stage.env))
                 .collect(),
             Tail::Distinct { found, .. } => {
-                let mut held = Held::new(stage.order, stage.collations, window);
+                let mut held = Held::new(stage.order, stage.env.collations, window);
                 for (result, keys) in found {
                     held.push(keys, result.values);
                 }
@@ -164,12 +167,13 @@ struct Gathered<'a> {
 /// The group rows of `group`, in the order of its keys: every row `input` gives,
 /// gathered by its keys, and each group ended.
 fn groups<'a, C: Connector>(
-    tx: &'a Tx<C>,
+    tx: &Tx<C>,
     input: Input<'_>,
+    env: &Env<'a>,
     limits: Limits,
     group: &'a Group,
 ) -> Result<Vec<Vec<Value>>, Error> {
-    let collations = tx.db().collations();
+    let collations = env.collations;
     let by: Vec<Option<String>> = group.keys.iter().map(|k| k.collation.clone()).collect();
     let begun = || -> Vec<State<'a>> {
         group
@@ -179,12 +183,12 @@ fn groups<'a, C: Connector>(
             .collect()
     };
     let mut found: BTreeMap<Ordered<'_>, Gathered<'a>> = BTreeMap::new();
-    input_rows(tx, input, limits, |row| {
-        let keys = key_values(&group.keys, &row, collations)?;
+    input_rows(tx, input, env, limits, |row| {
+        let keys = key_values(&group.keys, &row, env)?;
         let mut args = Vec::with_capacity(group.aggregates.len());
         for aggregate in &group.aggregates {
             args.push(match &aggregate.arg {
-                Some(arg) => Some(eval(arg, &row, collations).map_err(|e| *e)?.into_owned()),
+                Some(arg) => Some(eval(arg, &row, env).map_err(|e| *e)?.into_owned()),
                 None => None,
             });
         }

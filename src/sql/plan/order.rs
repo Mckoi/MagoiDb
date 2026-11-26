@@ -26,7 +26,7 @@ use crate::model::tables::{Collations, Column, Index, Table, Type, Value};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
 use crate::sql::expr::bind::{Binder, Place, alias_of, check_supported};
-use crate::sql::expr::eval::eval;
+use crate::sql::expr::eval::{Env, eval};
 
 /// Refuses, reading nothing, what the layer does not run in a tail: each item of the
 /// `ORDER BY` in turn (a bare integer, a column's position, at the literal; then its
@@ -44,9 +44,9 @@ pub(super) fn check_forms(
         check_supported(&item.expr, place)?;
     }
     if let Some(limit) = limit {
-        check_supported(&limit.count, Place::Elsewhere)?;
+        check_supported(&limit.count, Place::Window)?;
         if let Some(offset) = &limit.offset {
-            check_supported(offset, Place::Elsewhere)?;
+            check_supported(offset, Place::Window)?;
         }
     }
     Ok(())
@@ -156,7 +156,7 @@ fn settle(
         what,
         span: expr.span,
     };
-    match eval(&typed.bound, &[], collations)
+    match eval(&typed.bound, &[], &Env::plain(collations))
         .map_err(|e| *e)?
         .as_ref()
     {
@@ -265,6 +265,12 @@ pub(super) fn access(
             };
             Access::Index { index, ranges, ids }
         }
+        // A made read is never read in the index's order (assumption 18).
+        (Access::Made { index, values, .. }, _) => Access::Made {
+            index,
+            values,
+            ids: Ids::Sorted,
+        },
         (Access::Scan, Some(table)) if limited => {
             for_the_order(table, collations, &keys).unwrap_or(Access::Scan)
         }

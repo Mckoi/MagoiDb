@@ -25,12 +25,13 @@
 
 use std::ops::ControlFlow;
 
-use super::{by_id, get, keeps, no_row, note};
+use super::{by_id, get, keeps, made, no_row, note};
 use crate::magoi::{self, Connector};
-use crate::model::tables::{Collations, Table, Tx, Value};
+use crate::model::tables::{Table, Tx, Value};
 use crate::sql::Error;
+use crate::sql::expr::eval::Env;
 use crate::sql::names;
-use crate::sql::plan::index::ranges_for;
+use crate::sql::plan::index::{Made, ranges_for};
 use crate::sql::plan::{Access, Fill, Ids, Range, Reading, Source, Step};
 
 /// The bytes a held row is counted as taking: a fixed number for each value, and the
@@ -50,17 +51,18 @@ pub(in crate::sql) fn held_bytes(row: &[Value]) -> u64 {
 }
 
 /// The joined rows of `steps`, in the loops' order, each given to `each`, which can stop
-/// the loops; `fills` the groups, `factor` the two reads' and `budget` the bytes the held
-/// tables may take together.
+/// the loops; `fills` the groups, every expression evaluated in `env`, `factor` the two
+/// reads' and `budget` the bytes the held tables may take together.
 pub(super) fn rows<C: Connector>(
     tx: &Tx<C>,
     steps: &[Step],
     fills: &[Fill],
+    env: Env<'_>,
     factor: u64,
     budget: u64,
     mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
-    let mut loops = Loops::new(tx, steps, fills, factor, budget);
+    let mut loops = Loops::new(tx, steps, fills, env, factor, budget);
     loops.run(&mut each)
 }
 
@@ -173,7 +175,7 @@ struct Loops<'a, C: Connector> {
     tx: &'a Tx<C>,
     steps: &'a [Step],
     fills: &'a [Fill],
-    collations: &'a Collations,
+    env: Env<'a>,
     factor: u64,
     /// The bytes the held tables may still take.
     left: u64,
@@ -189,7 +191,14 @@ struct Loops<'a, C: Connector> {
 }
 
 impl<'a, C: Connector> Loops<'a, C> {
-    fn new(tx: &'a Tx<C>, steps: &'a [Step], fills: &'a [Fill], factor: u64, budget: u64) -> Self {
+    fn new(
+        tx: &'a Tx<C>,
+        steps: &'a [Step],
+        fills: &'a [Fill],
+        env: Env<'a>,
+        factor: u64,
+        budget: u64,
+    ) -> Self {
         let states: Vec<State<'a>> = steps
             .iter()
             .map(|s| State {
@@ -213,7 +222,7 @@ impl<'a, C: Connector> Loops<'a, C> {
             tx,
             steps,
             fills,
-            collations: tx.db().collations(),
+            env,
             factor,
             left: budget,
             states,
@@ -278,7 +287,7 @@ impl<'a, C: Connector> Loops<'a, C> {
     fn enter(&mut self, q: usize, frames: &mut Vec<Frame>) -> Result<(), Error> {
         if let Some(g) = self.starting[q] {
             self.matched[g] = false;
-            if !keeps(self.fills[g].before.as_ref(), &self.row, self.collations)? {
+            if !keeps(self.fills[g].before.as_ref(), &self.row, &self.env)? {
                 frames.push(Frame {
                     at: q,
                     fill: Some(g),
@@ -320,9 +329,13 @@ impl<'a, C: Connector> Loops<'a, C> {
                 let ix = (table.indexes())
                     .find(|ix| ix.name() == index)
                     .expect("the plan's index is the table's");
-                match ranges_for(ix, table.columns(), values, &self.row, self.collations) {
-                    None => Ok(Cursor::Empty),
-                    Some(ranges) => {
+                let tx = self.tx;
+                let mut length = || Ok(tx.index_len(table, index)?);
+                let env = self.env;
+                match ranges_for(ix, table.columns(), values, &self.row, &env, &mut length)? {
+                    Made::Nothing => Ok(Cursor::Empty),
+                    Made::Scan => Ok(Cursor::Stream(Stream::Scan(Box::new(tx.rows(table, 0)?)))),
+                    Made::Ranges(ranges) => {
                         let stream = self.ids(q, table, index, &ranges, Ids::Sorted)?;
                         Ok(Cursor::Stream(stream))
                     }
@@ -345,7 +358,7 @@ impl<'a, C: Connector> Loops<'a, C> {
         let mut bytes = 0u64;
         while let Some(values) = stream.next(self.tx)? {
             self.place(q, values);
-            if keeps(filter, &self.row, self.collations)? {
+            if keeps(filter, &self.row, &self.env)? {
                 let row = self.row[start..start + width].to_vec();
                 bytes += held_bytes(&row);
                 if bytes > self.left {
@@ -370,11 +383,28 @@ impl<'a, C: Connector> Loops<'a, C> {
                 let schemas = names::schemas(tx, system.reads_schemas())?;
                 Ok(Stream::Made(system.rows(&schemas).into_iter()))
             }
+            // Its rows, made at most once a statement, read again from those kept.
+            (Source::Derived(derived), Access::Scan) => {
+                let rows = self.env.subqueries.derived(derived)?;
+                Ok(Stream::Made(Vec::clone(&rows).into_iter()))
+            }
             (Source::Table(table), Access::Index { index, ranges, ids }) => {
                 self.ids(q, table, index, ranges, *ids)
             }
-            (Source::System(_), Access::Index { .. }) => {
-                unreachable!("a system table has no index")
+            // Made when the read opens: of the joined row as it stands, and of the run.
+            (Source::Table(table), Access::Made { index, values, ids }) => {
+                let env = self.env;
+                match made(tx, table, index, values, &self.row, &env)? {
+                    Made::Nothing => Ok(Stream::Empty),
+                    Made::Scan => Ok(Stream::Scan(Box::new(tx.rows(table, 0)?))),
+                    Made::Ranges(ranges) => self.ids(q, table, index, &ranges, *ids),
+                }
+            }
+            (
+                Source::System(_) | Source::Derived(_),
+                Access::Index { .. } | Access::Made { .. },
+            ) => {
+                unreachable!("a system table and a subquery in FROM have no index")
             }
         }
     }
@@ -473,15 +503,15 @@ impl<'a, C: Connector> Loops<'a, C> {
                 },
             };
             self.place(q, values);
-            if !filtered && !keeps(filter, &self.row, self.collations)? {
+            if !filtered && !keeps(filter, &self.row, &self.env)? {
                 continue;
             }
-            if !keeps(joining, &self.row, self.collations)? {
+            if !keeps(joining, &self.row, &self.env)? {
                 continue;
             }
             for &g in &self.ending[q] {
                 self.matched[g] = true;
-                if !keeps(self.fills[g].after.as_ref(), &self.row, self.collations)? {
+                if !keeps(self.fills[g].after.as_ref(), &self.row, &self.env)? {
                     continue 'rows;
                 }
             }
@@ -512,7 +542,7 @@ impl<'a, C: Connector> Loops<'a, C> {
             if h != g {
                 self.matched[h] = true;
             }
-            if !keeps(self.fills[h].after.as_ref(), &self.row, self.collations)? {
+            if !keeps(self.fills[h].after.as_ref(), &self.row, &self.env)? {
                 return Ok(false);
             }
         }

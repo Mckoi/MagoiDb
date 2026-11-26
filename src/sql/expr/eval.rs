@@ -19,6 +19,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use sqlparse::Span;
 use sqlparse::ast::LogicalOp;
@@ -26,24 +27,178 @@ use sqlparse::ast::LogicalOp;
 use super::func::{self, Function};
 use super::like::{self, Pattern};
 use super::text;
-use super::{ArithmeticOp, Bound, By, CompareOp, Fails, cast};
+use super::{ArithmeticOp, Bound, By, CompareOp, Fails, Subquery, cast};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
+use crate::sql::plan::Derived;
 
 type Evaluated<'a> = Fails<Cow<'a, Value>>;
 
 /// The function that evaluates a form.
-type Form = for<'a> fn(&'a Bound, &'a [Value], &Collations) -> Evaluated<'a>;
+type Form = for<'a> fn(&'a Bound, &'a [Value], &Env<'a>) -> Evaluated<'a>;
 
-/// The value of `bound` for `row`, the source's values in the order of its columns.
-pub(in crate::sql) fn eval<'a>(
-    bound: &'a Bound,
-    row: &'a [Value],
-    collations: &Collations,
-) -> Evaluated<'a> {
+/// What an expression is evaluated in (`docs/sql-subqueries-plan.md`, section 7): the
+/// handle's collations, the values captured by the query being run, and what runs a
+/// subquery. The evaluator stays apart from the transaction: what runs a subquery is a
+/// trait object the executor gives.
+#[derive(Clone, Copy)]
+pub(in crate::sql) struct Env<'a> {
+    pub(in crate::sql) collations: &'a Collations,
+    /// The captured values of the query being run: none for the statement's.
+    pub(in crate::sql) outer: &'a [Value],
+    /// Runs a subquery, and keeps what an uncorrelated one gave.
+    pub(in crate::sql) subqueries: &'a dyn Subqueries,
+}
+
+impl<'a> Env<'a> {
+    /// The environment of what is evaluated when the plan is made, a fold or a
+    /// `LIMIT`: no captured values, and nothing that runs a subquery, since nothing
+    /// evaluated then holds one.
+    pub(in crate::sql) fn plain(collations: &'a Collations) -> Self {
+        Self {
+            collations,
+            outer: &[],
+            subqueries: &NoSubqueries,
+        }
+    }
+}
+
+/// What runs the subqueries of the expressions evaluated: the executor's, which holds
+/// the transaction and the results kept for the statement.
+pub(in crate::sql) trait Subqueries {
+    /// A scalar subquery's value for `row`, the row in hand: its one column's value for
+    /// its one row, NULL for none, an error for more than one.
+    fn scalar(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Value>;
+
+    /// Whether the subquery gives a row, for `row`.
+    fn exists(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<bool>;
+
+    /// `x IN (subquery)` for `row`, `x` evaluated: TRUE if a value of the subquery equals
+    /// it by `by`, else NULL if `x` or a value is NULL, else FALSE; FALSE for no rows.
+    fn contains(
+        &self,
+        subquery: &Subquery,
+        x: &Value,
+        by: &By,
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>>;
+
+    /// The set of an uncorrelated `IN`'s subquery, its values compared by `by`: for a
+    /// range made from it (`docs/sql-subqueries-plan.md`, section 8), and for the `IN`.
+    fn set(&self, subquery: &Subquery, by: &By, row: &[Value], env: &Env<'_>) -> Fails<Rc<Set>>;
+
+    /// The rows of a subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10), in
+    /// its query's order: run when it is first read, and kept for the statement.
+    fn derived(&self, derived: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error>;
+}
+
+/// The values an uncorrelated `IN`'s subquery gave: each once, in the order of the
+/// comparison, and whether a NULL was among them.
+pub(in crate::sql) struct Set {
+    values: Vec<Value>,
+    null: bool,
+}
+
+impl Set {
+    /// The set of `values`, compared with an operand by `by`: sorted in their own
+    /// type's order, the collation of `by` for TEXT, each kept once.
+    pub(in crate::sql) fn of(mut values: Vec<Value>, by: &By, collations: &Collations) -> Set {
+        let null = values.iter().any(Value::is_null);
+        values.retain(|v| !v.is_null());
+        let collation = match by {
+            By::Index(collation) => collation.as_deref(),
+            By::Numbers => None,
+        };
+        let cmp = |a: &Value, b: &Value| {
+            collations
+                .compare(collation, a, b)
+                .expect("a column's values, of one type, in a collation the handle has")
+        };
+        values.sort_by(cmp);
+        values.dedup_by(|a, b| cmp(a, b) == Ordering::Equal);
+        Set { values, null }
+    }
+
+    /// Whether it holds no value, NULL or other: `IN` over no rows.
+    pub(in crate::sql) fn is_empty(&self) -> bool {
+        self.values.is_empty() && !self.null
+    }
+
+    /// Its values, NULLs left out, in the order of the comparison.
+    pub(in crate::sql) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// `x IN (the set)`, `x` compared by `by`: a search.
+    pub(in crate::sql) fn contains(
+        &self,
+        x: &Value,
+        by: &By,
+        span: Span,
+        collations: &Collations,
+    ) -> Fails<Option<bool>> {
+        if self.is_empty() {
+            return Ok(Some(false));
+        }
+        if x.is_null() {
+            return Ok(None);
+        }
+        let (mut low, mut high) = (0, self.values.len());
+        while low < high {
+            let mid = (low + high) / 2;
+            match order(by, &self.values[mid], x, span, collations)? {
+                Some(Ordering::Less) => low = mid + 1,
+                Some(Ordering::Greater) => high = mid,
+                Some(Ordering::Equal) => return Ok(Some(true)),
+                None => unreachable!("neither is NULL"),
+            }
+        }
+        Ok(if self.null { None } else { Some(false) })
+    }
+}
+
+/// What runs no subquery: the environment of what the planner evaluates.
+struct NoSubqueries;
+
+impl Subqueries for NoSubqueries {
+    fn scalar(&self, _: &Subquery, _: &[Value], _: &Env<'_>) -> Fails<Value> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn exists(&self, _: &Subquery, _: &[Value], _: &Env<'_>) -> Fails<bool> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn contains(
+        &self,
+        _: &Subquery,
+        _: &Value,
+        _: &By,
+        _: Span,
+        _: &[Value],
+        _: &Env<'_>,
+    ) -> Fails<Option<bool>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn set(&self, _: &Subquery, _: &By, _: &[Value], _: &Env<'_>) -> Fails<Rc<Set>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn derived(&self, _: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error> {
+        unreachable!("nothing evaluated when the plan is made reads a source")
+    }
+}
+
+/// The value of `bound` for `row`, the source's values in the order of its columns,
+/// in `env`.
+pub(in crate::sql) fn eval<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let form: Form = match bound {
         Bound::Const(value) => return Ok(Cow::Borrowed(value)),
         Bound::Column(i) => return Ok(Cow::Borrowed(&row[*i])),
+        Bound::Outer(k) => return Ok(Cow::Borrowed(&env.outer[*k])),
         Bound::Not(_) => not,
         Bound::Negate { .. } => negate,
         Bound::Logical { .. } => logical,
@@ -56,17 +211,16 @@ pub(in crate::sql) fn eval<'a>(
         Bound::Cast { .. } => cast,
         Bound::Call { .. } => call,
         Bound::Like { .. } => like,
+        Bound::Scalar(_) => scalar,
+        Bound::Exists(_) => exists,
+        Bound::InSubquery { .. } => in_subquery,
     };
-    form(bound, row, collations)
+    form(bound, row, env)
 }
 
 /// Whether `bound` is TRUE for `row`: what `WHERE` keeps.
-pub(in crate::sql) fn is_true(
-    bound: &Bound,
-    row: &[Value],
-    collations: &Collations,
-) -> Fails<bool> {
-    Ok(truth(&*eval(bound, row, collations)?) == Some(true))
+pub(in crate::sql) fn is_true(bound: &Bound, row: &[Value], env: &Env<'_>) -> Fails<bool> {
+    Ok(truth(&*eval(bound, row, env)?) == Some(true))
 }
 
 /// A BOOLEAN or NULL as a truth value: `None` for NULL. The binder lets nothing else
@@ -86,19 +240,19 @@ fn boolean<'a>(truth: Option<bool>) -> Evaluated<'a> {
     Ok(Cow::Owned(truth.map_or(Value::Null, Value::Boolean)))
 }
 
-fn not<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn not<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Not(operand) = bound else {
         unreachable!("not() is given NOT");
     };
-    let value = eval(operand, row, collations)?;
+    let value = eval(operand, row, env)?;
     boolean(truth(&value).map(|b| !b))
 }
 
-fn negate<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn negate<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Negate { operand, span } = bound else {
         unreachable!("negate() is given a negation");
     };
-    let value = match &*eval(operand, row, collations)? {
+    let value = match &*eval(operand, row, env)? {
         Value::Integer(i) => Value::Integer(i.checked_neg().ok_or_else(|| overflow(*span))?),
         Value::Real(r) => Value::Real(-r),
         Value::Null => Value::Null,
@@ -109,14 +263,14 @@ fn negate<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Ev
 
 /// `AND` is FALSE if any operand is, else NULL if any is, else TRUE; `OR` the same
 /// with TRUE and FALSE swapped. Each stops at the first operand that decides it.
-fn logical<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn logical<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Logical { op, operands } = bound else {
         unreachable!("logical() is given AND or OR");
     };
     let decides = *op == LogicalOp::Or;
     let mut null = false;
     for operand in operands {
-        match truth(&*eval(operand, row, collations)?) {
+        match truth(&*eval(operand, row, env)?) {
             Some(b) if b == decides => return boolean(Some(decides)),
             Some(_) => {}
             None => null = true,
@@ -125,7 +279,7 @@ fn logical<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> E
     boolean(if null { None } else { Some(!decides) })
 }
 
-fn compare<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn compare<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Compare {
         op,
         left,
@@ -136,9 +290,9 @@ fn compare<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> E
     else {
         unreachable!("compare() is given a comparison");
     };
-    let l = eval(left, row, collations)?;
-    let r = eval(right, row, collations)?;
-    let order = order(by, &l, &r, *span, collations)?;
+    let l = eval(left, row, env)?;
+    let r = eval(right, row, env)?;
+    let order = order(by, &l, &r, *span, env.collations)?;
     boolean(order.map(|o| holds(*op, o)))
 }
 
@@ -156,7 +310,7 @@ fn holds(op: CompareOp, o: Ordering) -> bool {
 
 /// How `a` and `b` compare by `by`: `None` if either is NULL. Two values of one type
 /// compare by `Collations::compare`, the order of the indexes of `tables`.
-fn order(
+pub(in crate::sql) fn order(
     by: &By,
     a: &Value,
     b: &Value,
@@ -223,7 +377,7 @@ pub(in crate::sql) fn integer_against_real(i: i64, r: f64) -> Ordering {
 }
 
 /// `x BETWEEN low AND high`: `x >= low AND x <= high`, `x` evaluated once.
-fn between<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn between<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Between {
         operand,
         low,
@@ -235,14 +389,14 @@ fn between<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> E
     else {
         unreachable!("between() is given a BETWEEN");
     };
-    let x = eval(operand, row, collations)?;
-    let lo = eval(low, row, collations)?;
-    let above = order(&by[0], &x, &lo, *span, collations)?.map(|o| o != Ordering::Less);
+    let x = eval(operand, row, env)?;
+    let lo = eval(low, row, env)?;
+    let above = order(&by[0], &x, &lo, *span, env.collations)?.map(|o| o != Ordering::Less);
     let within = if above == Some(false) {
         Some(false)
     } else {
-        let hi = eval(high, row, collations)?;
-        let below = order(&by[1], &x, &hi, *span, collations)?.map(|o| o != Ordering::Greater);
+        let hi = eval(high, row, env)?;
+        let below = order(&by[1], &x, &hi, *span, env.collations)?.map(|o| o != Ordering::Greater);
         match (above, below) {
             (_, Some(false)) => Some(false),
             (Some(true), Some(true)) => Some(true),
@@ -254,7 +408,7 @@ fn between<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> E
 
 /// `x IN (list)`: TRUE if `x = e` is TRUE for an element, else NULL if `x` or an
 /// element is NULL, else FALSE; FALSE for an empty list, whatever `x` is.
-fn in_list<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn in_list<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::In {
         operand,
         list,
@@ -267,14 +421,14 @@ fn in_list<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> E
     if list.is_empty() {
         return boolean(Some(*negated));
     }
-    let x = eval(operand, row, collations)?;
+    let x = eval(operand, row, env)?;
     if x.is_null() {
         return boolean(None);
     }
     let mut null = false;
     for (element, by) in list {
-        let e = eval(element, row, collations)?;
-        match order(by, &x, &e, *span, collations)? {
+        let e = eval(element, row, env)?;
+        match order(by, &x, &e, *span, env.collations)? {
             Some(Ordering::Equal) => return boolean(Some(!*negated)),
             Some(_) => {}
             None => null = true,
@@ -283,15 +437,15 @@ fn in_list<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> E
     boolean(if null { None } else { Some(*negated) })
 }
 
-fn is_null<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn is_null<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::IsNull { operand, negated } = bound else {
         unreachable!("is_null() is given IS NULL");
     };
-    let value = eval(operand, row, collations)?;
+    let value = eval(operand, row, env)?;
     boolean(Some(value.is_null() != *negated))
 }
 
-fn is_boolean<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn is_boolean<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::IsBoolean {
         operand,
         value,
@@ -300,11 +454,11 @@ fn is_boolean<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -
     else {
         unreachable!("is_boolean() is given IS TRUE or IS FALSE");
     };
-    let v = eval(operand, row, collations)?;
+    let v = eval(operand, row, env)?;
     boolean(Some((truth(&v) == Some(*value)) != *negated))
 }
 
-fn arithmetic<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn arithmetic<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Arithmetic {
         op,
         left,
@@ -314,8 +468,8 @@ fn arithmetic<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -
     else {
         unreachable!("arithmetic() is given an operator of arithmetic");
     };
-    let l = eval(left, row, collations)?;
-    let r = eval(right, row, collations)?;
+    let l = eval(left, row, env)?;
+    let r = eval(right, row, env)?;
     Ok(Cow::Owned(apply(*op, &l, &r, *span)?))
 }
 
@@ -373,11 +527,11 @@ fn not_a_number(span: Span) -> Box<Error> {
     })
 }
 
-fn cast<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn cast<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Cast { operand, to, span } = bound else {
         unreachable!("cast() is given a cast");
     };
-    let value = eval(operand, row, collations)?;
+    let value = eval(operand, row, env)?;
     if value.type_of() == Some(*to) {
         return Ok(value);
     }
@@ -390,7 +544,7 @@ fn cast<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Eval
 /// NULL; `nullif` runs with a NULL second argument, and gives its first. Whatever the
 /// function, a result longer than `MAX_TEXT` is `a value too long`. This frame is on
 /// the stack once for each level of nested calls, so it holds no function's work.
-fn call<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn call<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Call {
         function,
         args,
@@ -402,7 +556,7 @@ fn call<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Eval
     };
     if *function == Function::Coalesce {
         for arg in args {
-            let value = eval(arg, row, collations)?;
+            let value = eval(arg, row, env)?;
             if !value.is_null() {
                 return within(value, *span);
             }
@@ -411,13 +565,13 @@ fn call<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Eval
     }
     let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        values.push(eval(arg, row, collations)?);
+        values.push(eval(arg, row, env)?);
     }
     if *function == Function::Nullif {
         let by = by
             .as_deref()
             .expect("the binder gives `nullif` how it compares");
-        return within(nullif(values, by, *span, collations)?, *span);
+        return within(nullif(values, by, *span, env.collations)?, *span);
     }
     if values.iter().any(|v| v.is_null()) {
         return Ok(Cow::Owned(Value::Null));
@@ -457,7 +611,7 @@ fn nullif<'a>(
 /// 8): the value, the pattern and the escape evaluated, in that order, all three; NULL
 /// if one is NULL, before the pattern is read; then the pattern read, unless it was when
 /// the plan was made, and matched. `NOT LIKE` is the `NOT` of `LIKE`.
-fn like<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Evaluated<'a> {
+fn like<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::Like {
         value,
         pattern,
@@ -468,17 +622,53 @@ fn like<'a>(bound: &'a Bound, row: &'a [Value], collations: &Collations) -> Eval
     else {
         unreachable!("like() is given a LIKE");
     };
-    let v = eval(value, row, collations)?;
+    let v = eval(value, row, env)?;
     let matched = match &**pattern {
-        Pattern::Read(parts) => like::run(&v, parts, collation, collations, *span)?,
+        Pattern::Read(parts) => like::run(&v, parts, collation, env.collations, *span)?,
         Pattern::Operands { pattern, escape } => {
-            let p = eval(pattern, row, collations)?;
+            let p = eval(pattern, row, env)?;
             let e = match escape {
-                Some(escape) => Some(eval(escape, row, collations)?),
+                Some(escape) => Some(eval(escape, row, env)?),
                 None => None,
             };
-            like::read_and_run(&v, &p, e.as_deref(), collation, collations, *span)?
+            like::read_and_run(&v, &p, e.as_deref(), collation, env.collations, *span)?
         }
     };
     boolean(matched.map(|m| m != *negated))
+}
+
+/// A scalar subquery (`docs/sql-subqueries-plan.md`, section 4): run by the executor
+/// when this is reached, and not before.
+fn scalar<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let Bound::Scalar(subquery) = bound else {
+        unreachable!("scalar() is given a scalar subquery");
+    };
+    Ok(Cow::Owned(env.subqueries.scalar(subquery, row, env)?))
+}
+
+/// `EXISTS (subquery)`: TRUE or FALSE, never NULL.
+fn exists<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let Bound::Exists(subquery) = bound else {
+        unreachable!("exists() is given EXISTS");
+    };
+    boolean(Some(env.subqueries.exists(subquery, row, env)?))
+}
+
+/// `x [NOT] IN (subquery)`: `x` evaluated once, then the subquery run even where `x` is
+/// NULL, since whether it gives a row decides between NULL and FALSE. `NOT IN` is the
+/// negation, NULL staying NULL.
+fn in_subquery<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let Bound::InSubquery {
+        operand,
+        subquery,
+        by,
+        negated,
+        span,
+    } = bound
+    else {
+        unreachable!("in_subquery() is given IN (subquery)");
+    };
+    let x = eval(operand, row, env)?;
+    let found = env.subqueries.contains(subquery, &x, by, *span, row, env)?;
+    boolean(found.map(|b| b != *negated))
 }

@@ -1,5 +1,6 @@
 # Every part of a query and every form of expression the layer does not run, and the
-# order in which they are checked: the parts in the order written, then the forms in
+# order in which they are checked: the parts in the order written (a subquery in FROM
+# checked whole in its place), then the forms in
 # the order written (a column's position in GROUP BY or ORDER BY among them, at its
 # item), all before any name is looked up. A call of a scalar function is a form the
 # layer runs; so is an aggregate in a select item, and in the HAVING and the ORDER BY
@@ -16,12 +17,12 @@ test the-parts-of-a-query {
     SELECT * FROM system.tables FULL JOIN system.columns ON 1 = 1;
                                                  ^^^^^^^
     @error Unsupported "FULL JOIN"
-    SELECT * FROM system.tables JOIN (SELECT * FROM system.columns) c ON TRUE;
-                                                                    ^
-    @error Unsupported "a subquery in FROM"
-    SELECT * FROM (SELECT * FROM system.tables) x;
-                                                ^
-    @error Unsupported "a subquery in FROM"
+    SELECT * FROM system.tables JOIN (SELECT * FROM system.columns FULL JOIN system.tables ON TRUE) c ON TRUE;
+                                                                                    ^^^^^^
+    @error Unsupported "FULL JOIN"
+    SELECT * FROM (SELECT * FROM system.tables GROUP BY 1) x;
+                                                        ^
+    @error Unsupported "a column's position in GROUP BY"
     SELECT * FROM system.tables GROUP BY 1;
                                          ^
     @error Unsupported "a column's position in GROUP BY"
@@ -67,18 +68,18 @@ test the-forms-of-an-expression {
     SELECT * FROM t WHERE a NOT REGEXP 'x';
                           ^^^^^^^^^^^^^^^^
     @error Unsupported "REGEXP"
-    SELECT (SELECT 1 FROM u) FROM t;
-           ^^^^^^^^^^^^^^^^^
-    @error Unsupported "a subquery"
-    SELECT * FROM t WHERE NOT EXISTS (SELECT * FROM u);
-                              ^^^^^^^^^^^^^^^^^^^^^^^^
-    @error Unsupported "EXISTS"
-    SELECT * FROM t WHERE a IN (SELECT a FROM u);
-                          ^^^^^^^^^^^^^^^^^^^^^^
-    @error Unsupported "IN (subquery)"
-    SELECT lower((SELECT 1 FROM u)) FROM t;
-                 ^^^^^^^^^^^^^^^^^
-    @error Unsupported "a subquery"
+    SELECT (SELECT 1 FROM u WHERE 1 REGEXP 'x') FROM t;
+                                  ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT * FROM t WHERE NOT EXISTS (SELECT * FROM u FULL JOIN v ON TRUE);
+                                                                ^
+    @error Unsupported "FULL JOIN"
+    SELECT * FROM t WHERE a IN (SELECT a FROM u UNION SELECT a FROM v);
+    @error Unsupported "UNION"
+    @span none
+    SELECT lower((SELECT 1 FROM u GROUP BY 1)) FROM t;
+                                           ^
+    @error Unsupported "a column's position in GROUP BY"
     SELECT f(a, a REGEXP 'x') FROM t;
                 ^^^^^^^^^^^^
     @error Unsupported "REGEXP"
@@ -225,9 +226,12 @@ test the-first-part-written-is-refused {
     SELECT * FROM system.tables, t FULL JOIN u ON 1 = 1, (SELECT * FROM t) s;
                                              ^
     @error Unsupported "FULL JOIN"
+    SELECT * FROM (SELECT * FROM t UNION SELECT * FROM t) s, t FULL JOIN u ON TRUE;
+    @error Unsupported "UNION"
+    @span none
     SELECT * FROM (SELECT * FROM t) s, t FULL JOIN u ON TRUE;
-                                    ^
-    @error Unsupported "a subquery in FROM"
+                                                   ^
+    @error Unsupported "FULL JOIN"
     SELECT * FROM t JOIN t u ON TRUE, t v FULL OUTER JOIN t w ON TRUE;
                                                           ^
     @error Unsupported "FULL JOIN"
@@ -270,9 +274,9 @@ test parts-before-forms-before-names {
     SELECT a + f(b, c) FROM nope;
                             ^^^^
     @error Name NoTable "nope"
-    SELECT a FROM other.nope WHERE (SELECT 1 FROM t) = 1;
-                                   ^^^^^^^^^^^^^^^^^
-    @error Unsupported "a subquery"
+    SELECT a FROM other.nope WHERE (SELECT 1 FROM t WHERE a REGEXP 'x') = 1;
+                                                          ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
 }
 
 # The tail in the order of refusals: its forms after the select items' and the
@@ -333,4 +337,40 @@ test the-tail-in-the-order-of-refusals {
     SELECT a FROM t LIMIT ?;
     @error Parameter Unused ?2
     @span none
+}
+
+# A subquery's refusals (docs/sql-subqueries-plan.md, sections 3 and 15): a subquery in
+# a LIMIT or an OFFSET, by the walk, at the subquery, before any name; its number of
+# columns, once its names are found; an aggregate that reads only the query around it,
+# when its argument is bound. A part or a form inside a subquery is refused where the
+# walk meets the subquery.
+@setup t
+test the-refusals-of-a-subquery {
+    SELECT a FROM t LIMIT (SELECT 1 FROM t);
+                          ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT a FROM t LIMIT 1 OFFSET EXISTS (SELECT 1 FROM t);
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT nope FROM nope LIMIT 1 + (SELECT 1 FROM t);
+                                    ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT (SELECT a, a FROM t) FROM t;
+           ^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column where a value stands"
+    SELECT a FROM t WHERE a IN (SELECT a, a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column after IN"
+    SELECT (SELECT nope, a FROM t) FROM t;
+                   ^^^^
+    @error Name NoColumn "nope"
+    SELECT (SELECT sum(t.a) FROM t u) FROM t;
+                   ^^^^^^^^
+    @error Invalid "an aggregate in a subquery that reads only the query around it"
+    SELECT (SELECT count(*) + sum(u.a + t.a) FROM t u) FROM t;
+    @columns "(SELECT count(*) + sum(u.a + t.a) FROM t u)" INTEGER
+    @rows {}
+    SELECT (SELECT a FROM t WHERE a REGEXP 'x') FROM nope WHERE (SELECT 1 FROM t FULL JOIN t u ON TRUE);
+                                  ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
 }

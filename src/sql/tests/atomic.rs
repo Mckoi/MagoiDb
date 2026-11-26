@@ -218,3 +218,28 @@ fn a_refused_update_changes_nothing() {
 fn values_text(last: &str) -> String {
     format!("INSERT INTO t (id, k, big) VALUES (4, 'k4', NULL), {last}")
 }
+
+/// A subquery that fails at the last row of an `UPDATE` fails the gather, and the batch
+/// call is never made (`docs/sql-subqueries-plan.md`, section 12).
+#[test]
+fn a_subquery_that_fails_at_the_last_row_changes_nothing() {
+    let (_c, _magoi, db) = setup_tables("sql_atomic_subquery");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    // At the third row, the last, the scalar subquery has two rows.
+    let text = "UPDATE t SET w0 = (SELECT u.id FROM t u WHERE u.id < t.id AND t.id = 3)";
+    match refused(&mut tx, text, &Params::new()) {
+        Error::Evaluation { what, .. } => {
+            assert_eq!(what, "a subquery of more than one row where a value stands")
+        }
+        err => panic!("{err:?}"),
+    }
+    let text = "DELETE FROM t WHERE k = (SELECT k FROM t u WHERE t.id = 3 AND u.id < 3)";
+    assert!(matches!(
+        refused(&mut tx, text, &Params::new()),
+        Error::Evaluation { .. }
+    ));
+    tx.commit().unwrap();
+}

@@ -197,3 +197,68 @@ fn an_ordered_update_through_the_index_it_changes() {
         assert_eq!(query(&mut tx, "SELECT a FROM t WHERE a <= 100").len(), 57);
     }
 }
+
+/// A subquery that reads the target sees it as the statement found it
+/// (`docs/sql-subqueries-plan.md`, section 12): every row gathered, and every subquery run
+/// for the last time, before the first is written.
+#[test]
+fn a_subquery_reads_the_target_as_the_statement_found_it() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_subquery");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE INDEX t_x ON t (x)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let values: Vec<String> = (1..=300).map(|i| format!("({i}, {})", i * 10)).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    // Every row takes the maximum the table had: 3001, not 3002 and on.
+    let changed = run(&mut tx, "UPDATE t SET x = (SELECT max(x) FROM t) + 1")
+        .unwrap()
+        .rows_changed();
+    assert_eq!(changed, 300);
+    assert_eq!(ints(query(&mut tx, "SELECT DISTINCT x FROM t")), [[3001]]);
+    // A correlated one reads the rows as they were, too.
+    run(&mut tx, "UPDATE t SET x = id * 10").unwrap();
+    run(
+        &mut tx,
+        "UPDATE t SET x = (SELECT count(*) FROM t u WHERE u.x < t.x) + 100",
+    )
+    .unwrap();
+    assert_eq!(
+        ints(query(&mut tx, "SELECT id, x FROM t WHERE id <= 3")),
+        [[1, 100], [2, 101], [3, 102]]
+    );
+    drop(tx);
+    // A `DELETE` whose `IN` reads the target through the index it deletes from, its set
+    // of two values read as two points of 300 rows, by id and by a walk.
+    for factor in [0, u64::MAX] {
+        let mut tx = db.begin().unwrap();
+        let changed = run_through(
+            &mut tx,
+            "DELETE FROM t WHERE x IN (SELECT x FROM t WHERE x < 30)",
+            "t_x",
+            factor,
+        );
+        assert_eq!(changed, 2);
+        assert_eq!(
+            query(&mut tx, "SELECT id FROM t WHERE id < 4"),
+            [[Value::Integer(3)]]
+        );
+        let changed = run(&mut tx, "DELETE FROM t WHERE x = (SELECT max(x) FROM t)")
+            .unwrap()
+            .rows_changed();
+        assert_eq!(changed, 1);
+        assert_eq!(
+            query(&mut tx, "SELECT count(*) FROM t"),
+            [[Value::Integer(297)]]
+        );
+    }
+}

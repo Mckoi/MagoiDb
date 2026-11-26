@@ -274,3 +274,23 @@ test full-join {
                                     ^
     @error Unsupported "FULL JOIN"
 }
+
+# An ON inside a group, an outer join's own or one before a RIGHT JOIN, cannot read a
+# table written after it: through a select item's alias it is refused, at the ON, as
+# SQLite 3.50.4 refuses it ("ON clause references tables to its right"). An inner
+# join's ON that no RIGHT JOIN follows may, as the WHERE would.
+@setup abc
+test an-on-reads-no-later-table {
+    SELECT c.z AS w, a.id FROM a LEFT JOIN b ON b.a_id = a.id AND w > 6, c;
+                                                ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "an ON of an outer join, or inside one, that reads a table written after it"
+    SELECT c.z AS w FROM a JOIN b ON w > 6 RIGHT JOIN c ON c.b_id = b.id;
+                                     ^^^^^
+    @error Invalid "an ON of an outer join, or inside one, that reads a table written after it"
+    SELECT c.z AS w, a.id, b.id FROM a JOIN b ON b.a_id = a.id AND w > 6 LEFT JOIN c ON c.b_id = b.id;
+    @columns w INTEGER, id INTEGER, id INTEGER
+    @rows {
+        7, 1, 1
+        8, 2, 3
+    }
+}

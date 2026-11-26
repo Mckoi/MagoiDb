@@ -1,0 +1,33 @@
+# The system tables in subqueries of each kind (docs/sql-subqueries-plan.md): as a value,
+# under EXISTS, after IN, in FROM.
+
+setup shop {
+    CREATE TABLE p (a INTEGER, b TEXT);
+    CREATE TABLE q (a INTEGER);
+    CREATE INDEX q_a ON q (a);
+}
+
+@setup shop
+test each-kind {
+    SELECT name, (SELECT count(*) FROM system.columns c WHERE c.table_name = t.name AND c.schema = t.schema) FROM system.tables t WHERE schema = '';
+    @columns name TEXT, "(SELECT count(*) FROM system.columns c WHERE c.table_name = t.name AND c.schema = t.schema)" INTEGER
+    @rows {
+        'p', 2
+        'q', 1
+    }
+    SELECT name FROM system.tables t WHERE schema = '' AND EXISTS (SELECT 1 FROM system.indexes i WHERE i.table_name = t.name);
+    @columns name TEXT
+    @rows {
+        'q'
+    }
+    SELECT name FROM system.tables WHERE schema = '' AND name IN (SELECT table_name FROM system.columns WHERE type = 'TEXT');
+    @columns name TEXT
+    @rows {
+        'p'
+    }
+    SELECT count(*) FROM (SELECT * FROM system.tables WHERE schema = 'system') t;
+    @columns "count(*)" INTEGER
+    @rows {
+        4
+    }
+}

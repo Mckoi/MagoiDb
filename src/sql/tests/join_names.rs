@@ -7,6 +7,7 @@ use super::joins::{abc, rows_of, sorted};
 use super::support::{Sim, assert_invalid, assert_name, at, first, query, run, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::NameError;
+use crate::sql::plan::join::AFTER_ON;
 
 fn setup(tx: &mut Tx<Sim>) {
     abc(tx);
@@ -160,9 +161,11 @@ fn an_alias_of_a_select_item() {
         "id",
         at(text, "id"),
     );
-    // An `ON` finds no alias.
+    // An `ON` finds an alias too, after a column (`docs/sql-subqueries-plan.md`,
+    // section 5): the same rows as the item written out.
     let text = "SELECT a.x AS w FROM a JOIN b ON w = 10";
-    assert_name(run(&mut tx, text), NameError::NoColumn, "w", at(text, "w"));
+    let written = "SELECT a.x AS w FROM a JOIN b ON a.x = 10";
+    assert_eq!(query(&mut tx, text), query(&mut tx, written));
 }
 
 #[test]
@@ -197,4 +200,85 @@ fn what_an_on_sees() {
     // The select items and the `WHERE` see every source.
     let text = "SELECT z FROM a JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.id WHERE z > 7";
     assert_eq!(query(&mut tx, text), rows_of(&[&[8]]));
+}
+
+/// An `ON` finds a select item's alias (`docs/sql-subqueries-plan.md`, section 5,
+/// assumption 26): of an item on an earlier table, on the join's own and on a later one,
+/// and in a `LEFT` join's `ON`, each giving the rows of the item written out.
+#[test]
+fn an_on_finds_a_select_items_alias() {
+    let (_c, _magoi, db) = setup_tables("sql_join_names_on_alias");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let pairs = [
+        (
+            "SELECT a.x AS k, b.id FROM a JOIN b ON b.a_id * 10 = k",
+            "SELECT a.x AS k, b.id FROM a JOIN b ON b.a_id * 10 = a.x",
+        ),
+        (
+            "SELECT b.y AS k, a.id FROM a JOIN b ON k > 150 AND b.a_id = a.id",
+            "SELECT b.y AS k, a.id FROM a JOIN b ON b.y > 150 AND b.a_id = a.id",
+        ),
+        // The alias of an item on a table written after the `ON`: a name of the query,
+        // not of a table, and its conjunct placed where that table is read.
+        (
+            "SELECT c.z AS k, a.id, b.id FROM a JOIN b ON b.a_id = a.id AND k > 6                 JOIN c ON c.b_id = b.id",
+            "SELECT c.z AS k, a.id, b.id FROM a JOIN b ON b.a_id = a.id                 JOIN c ON c.b_id = b.id WHERE c.z > 6",
+        ),
+        (
+            "SELECT a.id, b.y AS k FROM a LEFT JOIN b ON b.a_id = a.id AND k > 150",
+            "SELECT a.id, b.y AS k FROM a LEFT JOIN b ON b.a_id = a.id AND b.y > 150",
+        ),
+        // An inner join's `ON` that reads a later outer join's table sees its NULLs, as
+        // the `WHERE` would.
+        (
+            "SELECT c.z AS k, a.id, b.id FROM a JOIN b ON b.a_id = a.id AND k > 6                 LEFT JOIN c ON c.b_id = b.id",
+            "SELECT c.z AS k, a.id, b.id FROM a JOIN b ON b.a_id = a.id                 LEFT JOIN c ON c.b_id = b.id WHERE c.z > 6",
+        ),
+    ];
+    for (aliased, written) in pairs {
+        let want = sorted(query(&mut tx, written));
+        assert!(!want.is_empty(), "{written}");
+        assert_eq!(sorted(query(&mut tx, aliased)), want, "{aliased}");
+    }
+}
+
+/// An `ON` inside a group, an outer join's own or one before a `RIGHT JOIN`, decides
+/// which of the group's rows match, so it cannot read a table written after it: through
+/// an alias, or a subquery that captures one, it is refused, at the `ON`, as SQLite
+/// refuses each (`ON clause references tables to its right`). Placed after the group, as
+/// the review found it, it dropped the rows that matched nothing.
+#[test]
+fn an_outer_joins_on_reads_no_later_table() {
+    let (_c, _magoi, db) = setup_tables("sql_join_names_on_after");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let cases = [
+        (
+            "SELECT c.z AS w, a.id FROM a LEFT JOIN b ON b.a_id = a.id AND w > 6, c",
+            "b.a_id = a.id AND w > 6",
+        ),
+        (
+            "SELECT c.z AS w FROM a RIGHT JOIN b ON b.a_id = a.id AND w > 6, c",
+            "b.a_id = a.id AND w > 6",
+        ),
+        (
+            "SELECT c.z AS w FROM a JOIN b ON b.a_id = a.id AND w > 6 RIGHT JOIN c ON c.b_id = b.id",
+            "b.a_id = a.id AND w > 6",
+        ),
+        (
+            "SELECT c.z AS w FROM a JOIN b ON w > 6 RIGHT JOIN p ON p.k = a.id, c",
+            "w > 6",
+        ),
+        (
+            "SELECT c.z AS w, a.id FROM a LEFT JOIN b ON EXISTS (SELECT 1 FROM c d WHERE d.z = w AND d.b_id = b.id) JOIN c ON c.b_id = b.id",
+            "EXISTS (SELECT 1 FROM c d WHERE d.z = w AND d.b_id = b.id)",
+        ),
+    ];
+    for (text, on) in cases {
+        assert_invalid(run(&mut tx, text), AFTER_ON, at(text, on));
+    }
+    // The `LEFT JOIN` without the alias keeps every row of `a`.
+    let text = "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.y > 150";
+    assert_eq!(query(&mut tx, text).len(), 3);
 }

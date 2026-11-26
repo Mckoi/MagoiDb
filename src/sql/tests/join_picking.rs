@@ -54,6 +54,10 @@ fn read_of(step: &Step) -> String {
             access: Access::Index { index, .. },
             ..
         } => format!("held {index}"),
+        Reading::Held {
+            access: Access::Made { index, .. },
+            ..
+        } => format!("made {index}"),
         Reading::Lookup { index, .. } => format!("lookup {index}"),
     }
 }
@@ -382,4 +386,37 @@ fn a_conjunct_looked_up_from_either_side() {
     // In the loops' order: `q`'s rows outside.
     let int = |a: i64, b: i64| vec![Value::Integer(a), Value::Integer(b)];
     assert_eq!(looked, vec![int(1, 1), int(2, 2), int(2, 3), int(4, 4)]);
+}
+
+/// An `ON` that names a column's alias (`docs/sql-subqueries-plan.md`, section 5) is
+/// looked up as with the column written: the plan is the same, spans aside.
+#[test]
+fn an_alias_in_an_on_is_looked_up_as_its_column() {
+    let (_c, _magoi, db) = setup_tables("sql_join_picking_alias");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let aliased = "SELECT p.k AS j, q.id FROM p JOIN q ON q.k = j";
+    let written = "SELECT p.k AS j, q.id FROM p JOIN q ON q.k = p.k";
+    let plan = |text: &str| {
+        let plan = super::support::plan_with(&tx, text, &given(&[0, 1], Reads::Lookups));
+        super::joins::without_spans(&plan)
+    };
+    assert_eq!(plan(aliased), plan(written));
+    assert_eq!(
+        read_of(&steps(&tx, aliased, &[0, 1], Reads::Lookups)[1]),
+        "lookup q_k"
+    );
+    assert_eq!(
+        sorted(
+            rows_with(
+                &mut tx,
+                aliased,
+                &given(&[0, 1], Reads::Lookups),
+                0,
+                u64::MAX
+            )
+            .unwrap()
+        ),
+        sorted(rows_with(&mut tx, written, &given(&[0, 1], Reads::Held), 0, u64::MAX).unwrap())
+    );
 }

@@ -1,7 +1,8 @@
 //! The SQL layer (`docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 //! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
 //! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
-//! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`): a statement
+//! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
+//! `docs/sql-subqueries-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -88,6 +89,19 @@
 //! outer row. The rows come in the loops' order; the tail, aggregates and `DISTINCT` take
 //! them as they take one table's.
 //!
+//! **Subqueries** (`docs/sql-subqueries-plan.md`). A scalar subquery `(SELECT ...)`, of one
+//! column and at most one row, its value or NULL; `[NOT] EXISTS (SELECT ...)`; and `x [NOT]
+//! IN (SELECT ...)`, of one column, as `x = c` would compare: wherever an expression stands
+//! but a `LIMIT` and an `OFFSET`, in a query and in a write. A name a subquery does not find
+//! among its own sources is looked for in the queries around it, outward, a column before an
+//! alias at each, and captured when the subquery is run; a subquery that captures nothing is
+//! run at most once a statement, when an expression first reaches it, and its result kept,
+//! and one that captures is run each time. A read can take its ranges from a captured value,
+//! from an uncorrelated scalar subquery's value or from an `IN`'s set, made when it opens. A
+//! subquery in `FROM`, `(SELECT ...) [AS] name`, is a source whose rows are run whole, once,
+//! into memory; it sees nothing outside itself. A `WHERE` and an `ON` find a select item's
+//! alias, after a column of the name.
+//!
 //! **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`** (`docs/sql-aggregates-plan.md`). A
 //! query with a `GROUP BY` or an aggregate (`count`, `sum`, `avg`, `min`, `max`) in a
 //! select item gathers the rows its `WHERE` keeps into groups, the rows equal in every
@@ -127,7 +141,7 @@
 //! a query's `ORDER BY` and `LIMIT`, and write the window's rows.
 //!
 //! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
-//! one table or a join, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is
+//! one table or a join, with subqueries, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is
 //! refused ([`Error::Unsupported`]).
 
 mod error;

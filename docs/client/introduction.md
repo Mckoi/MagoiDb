@@ -529,9 +529,9 @@ Do not look for these, and do not write code that assumes them:
   read that is checked. In a `tables` partition no read is checked.
 - A query language beyond what `db::sql` runs. `tables` gives tables, rows and
   indexes, and calls on them, and `db::sql` runs its schema statements, writes on one
-  table, and queries with a `WHERE`, joins (no `FULL JOIN`), aggregates, `GROUP BY`,
-  `HAVING`, `DISTINCT`, an `ORDER BY` and a `LIMIT` ([`sql.md`](sql.md)); there are no
-  subqueries, `UNION` or views, and no statistics for its planner
+  table, and queries with a `WHERE`, joins (no `FULL JOIN`), subqueries, aggregates,
+  `GROUP BY`, `HAVING`, `DISTINCT`, an `ORDER BY` and a `LIMIT` ([`sql.md`](sql.md));
+  there are no `UNION` or views, and no statistics for its planner
   ([`tables.md`](tables.md), section 10).
 - Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their

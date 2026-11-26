@@ -25,16 +25,17 @@
 //! since `Error` is 112 bytes; and [`Typed`] is three words, its collation boxed.
 
 use sqlparse::Span;
-use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, UnaryOp};
+use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, Query, UnaryOp};
 
 use super::aggregate::Aggregate;
-use super::eval::eval;
+use super::eval::{Env, eval};
 use super::func::{AggregateFn, FUNCTIONS, Named, Takes};
 use super::like::Pattern;
-use super::{ArithmeticOp, Bound, By, CompareOp, Fails, cast};
+use super::{ArithmeticOp, Bound, By, Capture, CompareOp, Fails, Subquery, cast};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Type, Value};
 use crate::sql::names;
 use crate::sql::params::Uses;
+use crate::sql::plan::{Node, Planned};
 use crate::sql::{Error, NameError, Params};
 
 /// An aggregate inside another's argument, [`Error::Invalid`] at the inner call.
@@ -44,6 +45,14 @@ pub(in crate::sql) const INSIDE: &str = "an aggregate function inside an aggrega
 /// query's `ORDER BY`: a `GROUP BY`, a `LIMIT`, every expression of a write.
 pub(in crate::sql) const OUTSIDE: &str =
     "an aggregate function outside a select item, `HAVING` and `ORDER BY`";
+
+/// An aggregate in a query's `WHERE`, written there or through an alias.
+const IN_WHERE: &str = "an aggregate function in `WHERE`";
+
+/// An aggregate in a subquery whose argument reads the query around it alone
+/// (`docs/sql-subqueries-plan.md`, section 11).
+pub(in crate::sql) const ONLY_AROUND: &str =
+    "an aggregate in a subquery that reads only the query around it";
 
 /// Where an expression the walk is given stands, which says whether an aggregate may
 /// stand in it (`docs/sql-aggregates-plan.md`, section 5).
@@ -56,9 +65,12 @@ pub(in crate::sql) enum Place {
     Where,
     /// The `ORDER BY` of a query that groups nothing.
     PlainOrder,
-    /// Anywhere else: a `GROUP BY`, a `LIMIT` or an `OFFSET`, every expression of an
+    /// Anywhere else but a window: a `GROUP BY`, an `ON`, every expression of an
     /// `UPDATE` or a `DELETE`, a value of `VALUES`.
     Elsewhere,
+    /// A `LIMIT` or an `OFFSET`, settled when the plan is made: no aggregate and no
+    /// subquery (`docs/sql-subqueries-plan.md`, assumption 10).
+    Window,
 }
 
 impl Place {
@@ -66,27 +78,54 @@ impl Place {
     fn refusal(self) -> Option<&'static str> {
         match self {
             Place::Aggregates => None,
-            Place::Where => Some("an aggregate function in `WHERE`"),
+            Place::Where => Some(IN_WHERE),
             Place::PlainOrder => {
                 Some("an aggregate function in the `ORDER BY` of a query that groups nothing")
             }
-            Place::Elsewhere => Some(OUTSIDE),
+            Place::Elsewhere | Place::Window => Some(OUTSIDE),
         }
     }
 }
 
+/// What the walk for unsupported forms meets: an expression, or a subquery, which is
+/// checked whole as a query is, where the walk meets it.
+enum Walked<'e> {
+    Expr(&'e Expr),
+    Query(&'e Query),
+}
+
 /// Refuses the first form of expression in `expr` the layer does not run, in the
-/// order written: `REGEXP`, a scalar subquery, `EXISTS`, `IN (subquery)`, and an
-/// aggregate where `place` takes none, or inside another ([`Error::Invalid`], at the
-/// call). It goes into a call's arguments, an aggregate's included, and a `LIKE`'s
-/// operands, so that a form inside one is refused first, as inside any other form. It
-/// reads nothing, and walks with a list of its own, not by recursion. It gives whether
-/// it met an aggregate, which in a select item makes the query an aggregate query.
+/// order written: `REGEXP`, a subquery in a `LIMIT` or an `OFFSET`, and an aggregate
+/// where `place` takes none, or inside another ([`Error::Invalid`], at the call). It
+/// goes into a call's arguments, an aggregate's included, and a `LIKE`'s operands, so
+/// that a form inside one is refused first, as inside any other form; and into a
+/// subquery, which it checks whole as a query where it meets it
+/// (`docs/sql-subqueries-plan.md`, section 3), its aggregates the subquery's own. It
+/// reads nothing, and walks with a list of its own, not by recursion but for the
+/// check of a subquery. It gives whether it met an aggregate, which in a select item
+/// makes the query an aggregate query.
 pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Result<bool, Error> {
     let mut met = false;
-    // Each expression, and whether it is inside an aggregate's argument.
-    let mut stack = vec![(expr, false)];
-    while let Some((expr, mut inside)) = stack.pop() {
+    // Each expression or subquery, and whether it is inside an aggregate's argument.
+    let mut stack = vec![(Walked::Expr(expr), false)];
+    while let Some((walked, mut inside)) = stack.pop() {
+        let expr = match walked {
+            Walked::Expr(expr) => expr,
+            Walked::Query(query) => {
+                crate::sql::plan::query::check(query)?;
+                continue;
+            }
+        };
+        let subquery = matches!(
+            expr.kind,
+            ExprKind::Subquery(_) | ExprKind::Exists(_) | ExprKind::InSubquery { .. }
+        );
+        if subquery && place == Place::Window {
+            return Err(Error::Unsupported {
+                what: "a subquery in LIMIT or OFFSET",
+                span: Some(expr.span),
+            });
+        }
         if let ExprKind::Function { name, .. } = &expr.kind
             && is_aggregate(name)
         {
@@ -111,7 +150,7 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
         }
         // The operands, pushed so that the first written is taken first.
         let at = stack.len();
-        let mut push = |e: &'e Expr| stack.push((e, inside));
+        let mut push = |e: &'e Expr| stack.push((Walked::Expr(e), inside));
         match &expr.kind {
             ExprKind::Unary { operand, .. } => push(operand),
             ExprKind::Binary { left, right, .. } => {
@@ -150,6 +189,13 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
                     push(escape);
                 }
             }
+            ExprKind::Subquery(query) | ExprKind::Exists(query) => {
+                stack.push((Walked::Query(query), inside));
+            }
+            ExprKind::InSubquery { expr, subquery, .. } => {
+                push(expr);
+                stack.push((Walked::Query(subquery), inside));
+            }
             _ => {}
         }
         stack[at..].reverse();
@@ -163,9 +209,6 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
 fn unsupported(kind: &ExprKind) -> Option<&'static str> {
     Some(match kind {
         ExprKind::Regexp { .. } => "REGEXP",
-        ExprKind::Subquery(_) => "a subquery",
-        ExprKind::Exists(_) => "EXISTS",
-        ExprKind::InSubquery { .. } => "IN (subquery)",
         _ => return None,
     })
 }
@@ -191,8 +234,8 @@ pub(in crate::sql) struct Typed {
 }
 
 /// Where a TEXT operand's collation comes from, for the comparison above it.
-#[derive(Debug, Clone)]
-enum Origin {
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) enum Origin {
     /// The operand is a column: its collation.
     Column(String),
     /// `expr COLLATE name`: the stored name, and the span of the name as written.
@@ -206,6 +249,11 @@ impl Typed {
             ty,
             collation: None,
         }
+    }
+
+    /// Where its collation comes from, for a TEXT value: `None` for no collation.
+    pub(in crate::sql) fn origin(&self) -> Option<Origin> {
+        self.collation.as_deref().cloned()
     }
 
     /// The collation a sort key of this value is compared by: the comparison's rule
@@ -251,40 +299,172 @@ pub(in crate::sql) fn alias_of<'a>(
     name: &Ident,
     aliases: &'a [Alias],
 ) -> Result<Option<&'a Alias>, Error> {
-    let one = |matches: Vec<&'a Alias>| match matches.as_slice() {
+    Ok(alias_index(name, aliases)?.map(|i| &aliases[i]))
+}
+
+/// [`alias_of`], as the place of the alias among `aliases`.
+fn alias_index(name: &Ident, aliases: &[Alias]) -> Result<Option<usize>, Error> {
+    let one = |matches: Vec<usize>| match matches.as_slice() {
         [] => Ok(None),
-        [alias] => Ok(Some(*alias)),
+        [i] => Ok(Some(*i)),
         _ => Err(Error::name(NameError::Ambiguous, &name.name, name.span)),
     };
-    let exact: Vec<&Alias> = aliases
-        .iter()
-        .filter(|a| a.name.name == name.name)
+    let exact: Vec<usize> = (aliases.iter().enumerate())
+        .filter(|(_, a)| a.name.name == name.name)
+        .map(|(i, _)| i)
         .collect();
     if !exact.is_empty() || name.quoted {
         return one(exact);
     }
-    one(aliases
-        .iter()
-        .filter(|a| a.name.name.eq_ignore_ascii_case(&name.name))
+    one((aliases.iter().enumerate())
+        .filter(|(_, a)| a.name.name.eq_ignore_ascii_case(&name.name))
+        .map(|(i, _)| i)
         .collect())
 }
 
 /// The part of a query the binder binds next, which says what a call of an aggregate
-/// and a bare name may find there (`docs/sql-aggregates-plan.md`, sections 8 to 10).
+/// and a bare name may find there (`docs/sql-aggregates-plan.md`, sections 8 to 10;
+/// `docs/sql-subqueries-plan.md`, section 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sql) enum Part {
-    /// A select item: an aggregate, in an aggregate query.
+    /// A select item: an aggregate, in an aggregate query, and no alias.
     Item,
-    /// A `WHERE`: neither an aggregate nor an alias.
+    /// A `WHERE`: an alias after a column, of an item that holds no aggregate.
     Where,
     /// A `GROUP BY` key: an alias after a column, of an item that holds no aggregate.
     Key,
     /// A `HAVING` or a sort key: an aggregate, in an aggregate query, and an alias after
     /// a column.
     Having,
-    /// A join's `ON` (`docs/sql-joins-plan.md`, section 5): neither, as a `WHERE`, and
-    /// only the sources [`Binder::see`] lets it see.
+    /// A join's `ON` (`docs/sql-joins-plan.md`, section 5): as a `WHERE`, and only the
+    /// sources [`Binder::see`] lets it see.
     On,
+}
+
+/// What a binder has around it (`docs/sql-subqueries-plan.md`, section 5): the
+/// statement's uses, and for a subquery of an expression the query around it, which
+/// finds a name the subquery's own scope does not have.
+pub(in crate::sql) enum Around<'a> {
+    /// Nothing: a statement's query or write, or a subquery in `FROM`, which sees
+    /// nothing outside itself.
+    Nothing(&'a mut Uses),
+    /// The query around a subquery of an expression.
+    Query(&'a mut dyn Enclosing),
+}
+
+impl<'a> From<&'a mut Uses> for Around<'a> {
+    fn from(uses: &'a mut Uses) -> Self {
+        Around::Nothing(uses)
+    }
+}
+
+impl<'x> Around<'x> {
+    /// The same, for a binder that lives for less: a binder's lifetime is its columns',
+    /// which are made after what is around it.
+    fn shorten<'s>(self) -> Around<'s>
+    where
+        'x: 's,
+    {
+        match self {
+            Around::Nothing(uses) => Around::Nothing(uses),
+            Around::Query(enclosing) => Around::Query(enclosing),
+        }
+    }
+
+    /// The statement's uses.
+    pub(in crate::sql) fn uses(&mut self) -> &mut Uses {
+        match self {
+            Around::Nothing(uses) => uses,
+            Around::Query(enclosing) => enclosing.uses(),
+        }
+    }
+}
+
+/// The query around a subquery, as the subquery's binder sees it.
+pub(in crate::sql) trait Enclosing {
+    /// The statement's uses.
+    fn uses(&mut self) -> &mut Uses;
+
+    /// What `table.name`, or a bare `name`, written in the subquery's place finds in
+    /// the queries around it, the nearest first: a captured value, bound and typed
+    /// with the type and the collation of what it found; `None` where no query has it.
+    fn capture(&mut self, table: Option<&Ident>, name: &Ident) -> Fails<Option<Typed>>;
+}
+
+/// What plans a subquery of an expression: the planner, which the binder is given as a
+/// trait object, so that it stays not generic.
+pub(in crate::sql) trait Plans {
+    /// Plans `query`, whose names not found in it are looked for through `around`.
+    fn subquery(&self, query: &Query, around: &mut dyn Enclosing) -> Result<Planned, Error>;
+}
+
+/// What plans no subquery: for a binder a test makes by hand.
+#[cfg(test)]
+pub(in crate::sql) struct NoSubqueries;
+
+#[cfg(test)]
+impl Plans for NoSubqueries {
+    fn subquery(&self, _: &Query, _: &mut dyn Enclosing) -> Result<Planned, Error> {
+        Err(Error::Unsupported {
+            what: "a subquery",
+            span: None,
+        })
+    }
+}
+
+/// What a name finds in one query's scope.
+enum Resolved {
+    /// A column of its sources, at this position.
+    Column(usize),
+    /// A select item's alias, at this place among its aliases.
+    Alias(usize),
+    /// A name of a query around it, bound to a captured value.
+    Outer(Typed),
+    /// Nothing: the error of the name in this scope.
+    Nothing(Box<Error>),
+}
+
+/// The binder of the query around a subquery, as the subquery's binder sees it, and the
+/// values the subquery captures, each once.
+struct Capturing<'b, 'p> {
+    binder: &'b mut Binder<'p>,
+    captures: Vec<Capture>,
+    /// What each capture is: a column's position, an alias's place, or a captured
+    /// value's number, by its kind.
+    keys: Vec<(u8, usize)>,
+}
+
+impl Enclosing for Capturing<'_, '_> {
+    fn uses(&mut self) -> &mut Uses {
+        self.binder.around.uses()
+    }
+
+    fn capture(&mut self, table: Option<&Ident>, name: &Ident) -> Fails<Option<Typed>> {
+        let (key, capture, mut typed) = match self.binder.resolve(table, name)? {
+            Resolved::Column(i) => ((0, i), Capture::Column(i), self.binder.column_typed(i)),
+            Resolved::Alias(i) => {
+                let typed = self.binder.aliases[i].typed.clone();
+                ((1, i), Capture::Alias((*typed.bound).clone()), typed)
+            }
+            Resolved::Outer(typed) => {
+                let Bound::Outer(j) = *typed.bound else {
+                    unreachable!("a name of a query further out is a captured value");
+                };
+                ((2, j), Capture::Outer(j), typed)
+            }
+            Resolved::Nothing(_) => return Ok(None),
+        };
+        let k = match self.keys.iter().position(|k| *k == key) {
+            Some(k) => k,
+            None => {
+                self.keys.push(key);
+                self.captures.push(capture);
+                self.keys.len() - 1
+            }
+        };
+        typed.bound = Box::new(Bound::Outer(k));
+        Ok(Some(typed))
+    }
 }
 
 /// A source of a query as names find it: the name it goes by (its alias, or else its
@@ -309,7 +489,16 @@ pub(in crate::sql) struct Binder<'a> {
     /// How many of them, from the first, the part bound now sees: all but in an `ON`.
     seen: usize,
     params: &'a Params,
-    uses: &'a mut Uses,
+    /// The statement's uses, and the query around a subquery.
+    around: Around<'a>,
+    /// What plans a subquery met in an expression.
+    planner: &'a dyn Plans,
+    /// Whether a name not found here is looked for in the query around: not in a
+    /// `LIMIT` or an `OFFSET`.
+    outward: bool,
+    /// The refusal of an alias that holds an aggregate in the part bound now, where none
+    /// may stand.
+    refusal: &'static str,
     /// The aggregates, in the order bound; `None` for a query that groups nothing.
     aggregates: Option<Vec<Aggregate>>,
     /// The aliased select items.
@@ -323,31 +512,34 @@ pub(in crate::sql) struct Binder<'a> {
 }
 
 impl<'a> Binder<'a> {
-    /// A binder for one source, whose `columns` go by the name `goes_by`.
-    pub(in crate::sql) fn new(
+    /// A binder for one source, whose `columns` go by the name `goes_by`, with `around`
+    /// it, subqueries planned by `planner`.
+    pub(in crate::sql) fn new<'x: 'a>(
         collations: &'a Collations,
         columns: &'a [Column],
         goes_by: &'a str,
         params: &'a Params,
-        uses: &'a mut Uses,
+        around: impl Into<Around<'x>>,
+        planner: &'a dyn Plans,
     ) -> Self {
         let scope = Scope {
             goes_by,
             start: 0,
             len: columns.len(),
         };
-        Self::joined(collations, columns, vec![scope], params, uses)
+        Self::joined(collations, columns, vec![scope], params, around, planner)
     }
 
     /// A binder for several sources (`docs/sql-joins-plan.md`, section 4): `columns`,
     /// theirs side by side in the order written, and each source's scope in it. Every
     /// part sees every source until [`Self::see`] says otherwise.
-    pub(in crate::sql) fn joined(
+    pub(in crate::sql) fn joined<'x: 'a>(
         collations: &'a Collations,
         columns: &'a [Column],
         sources: Vec<Scope<'a>>,
         params: &'a Params,
-        uses: &'a mut Uses,
+        around: impl Into<Around<'x>>,
+        planner: &'a dyn Plans,
     ) -> Self {
         let seen = sources.len();
         Self {
@@ -356,7 +548,10 @@ impl<'a> Binder<'a> {
             sources,
             seen,
             params,
-            uses,
+            around: around.into().shorten(),
+            planner,
+            outward: true,
+            refusal: OUTSIDE,
             aggregates: None,
             aliases: Vec::new(),
             may_aggregate: false,
@@ -372,7 +567,8 @@ impl<'a> Binder<'a> {
     }
 
     /// The binder for what names no column, a `LIMIT` and its `OFFSET`: the same names
-    /// to go by, collations and parameters, and no columns, aggregate or alias.
+    /// to go by, collations and parameters, and no columns, aggregate or alias, of its
+    /// own query or of one around it.
     pub(in crate::sql) fn without_columns(self) -> Self {
         let sources = (self.sources.iter())
             .map(|s| Scope {
@@ -389,6 +585,7 @@ impl<'a> Binder<'a> {
             aliases: Vec::new(),
             may_aggregate: false,
             may_alias: false,
+            outward: false,
             ..self
         }
     }
@@ -402,11 +599,11 @@ impl<'a> Binder<'a> {
     /// Says which part of the query is bound next.
     pub(in crate::sql) fn part(&mut self, part: Part) {
         let grouping = self.aggregates.is_some();
-        (self.may_aggregate, self.may_alias) = match part {
-            Part::Item => (grouping, false),
-            Part::Where | Part::On => (false, false),
-            Part::Key => (false, true),
-            Part::Having => (grouping, true),
+        (self.may_aggregate, self.may_alias, self.refusal) = match part {
+            Part::Item => (grouping, false, OUTSIDE),
+            Part::Where => (false, true, IN_WHERE),
+            Part::On | Part::Key => (false, true, OUTSIDE),
+            Part::Having => (grouping, true, OUTSIDE),
         };
     }
 
@@ -455,7 +652,10 @@ impl<'a> Binder<'a> {
             ExprKind::IsBoolean { .. } => Self::is_boolean,
             ExprKind::Function { .. } => Self::call,
             ExprKind::Like { .. } => Self::like,
-            _ => Self::refused,
+            ExprKind::Subquery(_) => Self::scalar,
+            ExprKind::Exists(_) => Self::exists,
+            ExprKind::InSubquery { .. } => Self::in_subquery,
+            ExprKind::Regexp { .. } => Self::refused,
         };
         form(self, expr)
     }
@@ -478,7 +678,8 @@ impl<'a> Binder<'a> {
         let ExprKind::Parameter(parameter) = &expr.kind else {
             unreachable!("parameter() is given a parameter");
         };
-        let value = self.params.value(self.uses, parameter, expr.span)?;
+        let params = self.params;
+        let value = params.value(self.around.uses(), parameter, expr.span)?;
         let ty = value.type_of();
         Ok(Typed::new(Bound::Const(value), ty))
     }
@@ -487,29 +688,107 @@ impl<'a> Binder<'a> {
         let ExprKind::Column { table, name } = &expr.kind else {
             unreachable!("column() is given a column");
         };
-        let i = match self.position(table.as_ref(), name) {
-            Ok(i) => i,
-            Err(err) => {
-                let no_column = matches!(
-                    err,
-                    Error::Name {
-                        kind: NameError::NoColumn,
-                        ..
-                    }
-                );
-                if table.is_none() && no_column && self.may_alias {
-                    return self.alias(name, err);
-                }
-                return Err(Box::new(err));
-            }
-        };
+        match self.resolve(table.as_ref(), name)? {
+            Resolved::Column(i) => Ok(self.column_typed(i)),
+            Resolved::Alias(i) => Ok(self.aliases[i].typed.clone()),
+            Resolved::Outer(typed) => Ok(typed),
+            Resolved::Nothing(err) => Err(err),
+        }
+    }
+
+    /// The column at position `i`, typed, a TEXT one with its collation: a stored
+    /// table's TEXT column always has one, and a subquery's in `FROM` has its item's, or
+    /// none (`docs/sql-subqueries-plan.md`, section 10), when it compares as the other
+    /// operand says, or as `binary`.
+    fn column_typed(&self, i: usize) -> Typed {
         let column = &self.columns[i];
         let mut typed = Typed::new(Bound::Column(i), Some(column.ty()));
-        if column.ty() == Type::Text {
-            let collation = column.collation().unwrap_or(DEFAULT_COLLATION);
+        if column.ty() == Type::Text
+            && let Some(collation) = column.collation()
+        {
             typed.collation = Some(Box::new(Origin::Column(collation.to_string())));
         }
-        Ok(typed)
+        typed
+    }
+
+    /// What `table.name` or a bare `name` finds (`docs/sql-subqueries-plan.md`, section
+    /// 5): a column of the sources the part sees; for a bare name that is none, an alias
+    /// where the part finds one; then, for a bare name that is no column or alias here or
+    /// a qualifier no source goes by, what the query around it finds, outwards. A name of
+    /// two columns, or two aliases, is [`NameError::Ambiguous`], and `t.c` where `t` is
+    /// here and `c` is not is [`NameError::NoColumn`]: neither is passed outwards, nor is
+    /// a name in an `ON` that a source written after it has ([`Self::later_has`]). Apart
+    /// from [`Self::column`], and not inlined, so that its frame stays as it was.
+    #[inline(never)]
+    fn resolve(&mut self, table: Option<&Ident>, name: &Ident) -> Fails<Resolved> {
+        let err = match self.position(table, name) {
+            Ok(i) => return Ok(Resolved::Column(i)),
+            Err(err) => err,
+        };
+        let passes = matches!(
+            (&err, table),
+            (
+                Error::Name {
+                    kind: NameError::NoColumn,
+                    ..
+                },
+                None,
+            ) | (
+                Error::Name {
+                    kind: NameError::NoTable,
+                    ..
+                },
+                Some(_),
+            )
+        );
+        if !passes {
+            return Err(Box::new(err));
+        }
+        if table.is_none()
+            && self.may_alias
+            && let Some(i) = alias_index(name, &self.aliases)?
+        {
+            if self.aliases[i].aggregate && !self.may_aggregate {
+                let what = if self.inside { INSIDE } else { self.refusal };
+                return Err(invalid(what, name.span));
+            }
+            return Ok(Resolved::Alias(i));
+        }
+        if self.outward
+            && !self.later_has(table, name)
+            && let Around::Query(enclosing) = &mut self.around
+            && let Some(typed) = enclosing.capture(table, name)?
+        {
+            return Ok(Resolved::Outer(typed));
+        }
+        Ok(Resolved::Nothing(Box::new(err)))
+    }
+
+    /// Whether a source written after those an `ON` sees has what `table.name` or a bare
+    /// `name` names: the qualifier is the name it goes by, or the name a column of it.
+    /// Such a name is its own query's, which the `ON` cannot see, and is not looked for
+    /// outside, so that in a subquery it is the error it is in a query of its own (the
+    /// user's decision of 26 November 2026, `docs/sql-subqueries-plan.md`, "The review").
+    /// Apart from [`Self::resolve`], and not inlined, so that its frame stays as it was.
+    #[inline(never)]
+    fn later_has(&self, table: Option<&Ident>, name: &Ident) -> bool {
+        let later = &self.sources[self.seen..];
+        let (Some(first), Some(last)) = (later.first(), later.last()) else {
+            return false;
+        };
+        match table {
+            Some(table) => names::qualifier(table, later.iter().map(|s| s.goes_by)).is_ok(),
+            None => {
+                let columns = &self.columns[first.start..last.start + last.len];
+                !matches!(
+                    names::column_among(columns, name),
+                    Err(Error::Name {
+                        kind: NameError::NoColumn,
+                        ..
+                    })
+                )
+            }
+        }
     }
 
     /// The position among the columns of the column `table.name` or a bare `name` names
@@ -525,28 +804,14 @@ impl<'a> Binder<'a> {
                 let s = names::qualifier(table, seen.iter().map(|s| s.goes_by))?;
                 let scope = seen[s];
                 let columns = &self.columns[scope.start..scope.start + scope.len];
-                Ok(scope.start + names::column(columns, name)?)
+                // A subquery in `FROM` can have two columns of one name: `Ambiguous`.
+                Ok(scope.start + names::column_among(columns, name)?)
             }
             None => {
                 let end = seen.last().map_or(0, |s| s.start + s.len);
                 names::column_among(&self.columns[..end], name)
             }
         }
-    }
-
-    /// A bare name that is no column, as a select item's alias: the item's bound value
-    /// copied, with its type and its collation. One that holds an aggregate is refused
-    /// where none may stand, at the name; `none`, the column's refusal, is given back
-    /// for a name that is no alias either.
-    fn alias(&self, name: &Ident, none: Error) -> Bind {
-        let Some(alias) = alias_of(name, &self.aliases)? else {
-            return Err(Box::new(none));
-        };
-        if alias.aggregate && !self.may_aggregate {
-            let what = if self.inside { INSIDE } else { OUTSIDE };
-            return Err(invalid(what, name.span));
-        }
-        Ok(alias.typed.clone())
     }
 
     fn unary(&mut self, expr: &Expr) -> Bind {
@@ -920,6 +1185,9 @@ impl<'a> Binder<'a> {
                 let typed = self.bind(arg);
                 (self.may_aggregate, self.inside) = outer;
                 let typed = typed?;
+                if typed.bound.columns().is_empty() && typed.bound.reads_outer() {
+                    return Err(invalid(ONLY_AROUND, expr.span));
+                }
                 if let Some(ty) = typed.ty
                     && let Err(what) = function.takes(ty)
                 {
@@ -989,6 +1257,119 @@ impl<'a> Binder<'a> {
             span: expr.span,
         };
         Ok(self.fold(bound, Some(Type::Boolean)))
+    }
+
+    /// Plans `query`, a subquery of an expression, with this binder as the query around
+    /// it: its plan, and where each value it captures comes from.
+    fn subquery(&mut self, query: &Query) -> Fails<(Planned, Vec<Capture>)> {
+        let planner = self.planner;
+        let mut capturing = Capturing {
+            binder: self,
+            captures: Vec::new(),
+            keys: Vec::new(),
+        };
+        let planned = planner.subquery(query, &mut capturing)?;
+        Ok((planned, capturing.captures))
+    }
+
+    /// A subquery of this binder's statement, numbered among them.
+    fn numbered(&mut self, node: Node, captures: Vec<Capture>, span: Span) -> Box<Subquery> {
+        let id = self.around.uses().next_subquery();
+        Box::new(Subquery {
+            id,
+            node,
+            captures,
+            span,
+        })
+    }
+
+    /// `(subquery)` as a value (`docs/sql-subqueries-plan.md`, section 4): one column,
+    /// else [`Error::Invalid`] at the subquery, once it is planned; of its column's type,
+    /// and with no collation. Never folded.
+    fn scalar(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Subquery(query) = &expr.kind else {
+            unreachable!("scalar() is given a subquery");
+        };
+        let (planned, captures) = self.subquery(query)?;
+        let output = planned.node.output();
+        if output.len() != 1 {
+            return Err(invalid(
+                "a subquery of more than one column where a value stands",
+                expr.span,
+            ));
+        }
+        let ty = output[0].ty;
+        let subquery = self.numbered(planned.node, captures, expr.span);
+        Ok(Typed::new(Bound::Scalar(subquery), ty))
+    }
+
+    /// `EXISTS (subquery)`: BOOLEAN, its subquery of any number of columns, whose select
+    /// items and sort keys are bound and typed and then left out of its plan, never
+    /// evaluated (assumption 11): but for a `SELECT DISTINCT`, whose rows they decide.
+    fn exists(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Exists(query) = &expr.kind else {
+            unreachable!("exists() is given EXISTS");
+        };
+        let (planned, captures) = self.subquery(query)?;
+        let mut node = planned.node;
+        if let Node::Query {
+            output,
+            order,
+            distinct,
+            ..
+        }
+        | Node::Join {
+            output,
+            order,
+            distinct,
+            ..
+        } = &mut node
+        {
+            if distinct.is_none() {
+                output.clear();
+            }
+            order.clear();
+        }
+        let subquery = self.numbered(node, captures, expr.span);
+        Ok(Typed::new(Bound::Exists(subquery), Some(Type::Boolean)))
+    }
+
+    /// `x [NOT] IN (subquery)`: `x` bound, then the subquery, of one column, else
+    /// [`Error::Invalid`] at the form; compared as `x = c` would be, `c` its select item,
+    /// with the item's collation as a sort key of it takes it (assumption 12).
+    fn in_subquery(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::InSubquery {
+            expr: operand,
+            subquery: query,
+            negated,
+        } = &expr.kind
+        else {
+            unreachable!("in_subquery() is given IN (subquery)");
+        };
+        let x = self.bind(operand)?;
+        let (planned, captures) = self.subquery(query)?;
+        let output = planned.node.output();
+        if output.len() != 1 {
+            return Err(invalid(
+                "a subquery of more than one column after IN",
+                expr.span,
+            ));
+        }
+        let c = Typed {
+            bound: Box::new(Bound::Const(Value::Null)),
+            ty: output[0].ty,
+            collation: planned.origins[0].clone().map(Box::new),
+        };
+        let by = self.by(&x, &c, "`IN` takes values of one type", expr.span)?;
+        let subquery = self.numbered(planned.node, captures, expr.span);
+        let bound = Bound::InSubquery {
+            operand: x.bound,
+            subquery,
+            by,
+            negated: *negated,
+            span: expr.span,
+        };
+        Ok(Typed::new(bound, Some(Type::Boolean)))
     }
 
     /// A form the walk refuses, should the binder meet one.
@@ -1065,7 +1446,7 @@ impl<'a> Binder<'a> {
     /// evaluates; left as it is if it fails, to fail when a row reaches it.
     fn fold(&self, bound: Bound, ty: Option<Type>) -> Typed {
         let bound = if foldable(&bound) {
-            match eval(&bound, &[], self.collations) {
+            match eval(&bound, &[], &Env::plain(self.collations)) {
                 Ok(value) => Bound::Const(value.into_owned()),
                 Err(_) => bound,
             }
@@ -1105,10 +1486,16 @@ fn is_text(ty: Type) -> bool {
     ty == Type::Text
 }
 
-/// Whether every operand of `bound` is a constant, so that it can be folded.
+/// Whether every operand of `bound` is a constant, so that it can be folded. A
+/// subquery is never folded.
 fn foldable(bound: &Bound) -> bool {
     match bound {
-        Bound::Const(_) | Bound::Column(_) => false,
+        Bound::Const(_)
+        | Bound::Column(_)
+        | Bound::Outer(_)
+        | Bound::Scalar(_)
+        | Bound::Exists(_)
+        | Bound::InSubquery { .. } => false,
         Bound::Not(operand)
         | Bound::Negate { operand, .. }
         | Bound::IsNull { operand, .. }

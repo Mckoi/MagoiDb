@@ -31,13 +31,17 @@ use super::choose::{self, Problem};
 use super::group;
 use super::index;
 use super::query::{Made, Star, items, selection_of};
-use super::{Access, Choices, Fill, LoopOrder, Node, Reading, Reads, Source, Step, order};
+use super::{Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, order};
 use crate::magoi::Connector;
-use crate::model::tables::{Column, Tx, Type};
+use crate::model::tables::{Column, Type};
+use crate::sql::Error;
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Binder, Part, Scope};
-use crate::sql::params::Uses;
-use crate::sql::{Error, Params};
+use crate::sql::expr::bind::{Around, Binder, Part, Scope};
+
+/// The refusal of an `ON` that must be decided inside a group and reads a table written
+/// after it, which only an alias, or a subquery that captures one, can make it read.
+pub(in crate::sql) const AFTER_ON: &str =
+    "an ON of an outer join, or inside one, that reads a table written after it";
 
 /// How a source of `FROM` is joined to everything written before it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,20 +293,17 @@ pub(in crate::sql) fn and(mut conjuncts: Vec<Bound>) -> Option<Bound> {
 }
 
 /// Plans `query`, which [`check`](super::query::check) has let through and found
-/// `grouped` or not, on the sources `written`, two or more: the items, each `ON`, the
-/// `WHERE` and the tail bound against the joined row, then the loops. Gives the node and
-/// each result column's span, as `query::checked_with_spans`.
-#[allow(clippy::too_many_arguments)]
+/// `grouped` or not, on the sources `written`, two or more, with `around` it: the items,
+/// each `ON`, the `WHERE` and the tail bound against the joined row, then the loops.
+/// Gives what `query::checked_with_spans` gives.
 pub(super) fn planned<C: Connector>(
-    tx: &Tx<C>,
-    text: &str,
+    cx: &Cx<'_, C>,
     query: &Query,
     grouped: bool,
     written: Vec<Written<'_>>,
-    params: &Params,
-    uses: &mut Uses,
-    choices: &Choices,
-) -> Result<(Node, Vec<Option<Span>>), Error> {
+    around: Around<'_>,
+) -> Result<Planned, Error> {
+    let (tx, text, choices) = (cx.tx, cx.text, cx.choices);
     let select = &query.select;
     let collations = tx.db().collations();
     let mut columns: Vec<Column> = Vec::new();
@@ -327,7 +328,9 @@ pub(super) fn planned<C: Connector>(
             span: w.name,
         })
         .collect();
-    let mut binder = Binder::joined(collations, &columns, scopes, params, uses);
+    let joined: Vec<Joined> = written.iter().map(|w| w.joined).collect();
+    let layout = Layout::of(&joined);
+    let mut binder = Binder::joined(collations, &columns, scopes, cx.params, around, cx);
     if grouped {
         binder.grouping();
     }
@@ -360,6 +363,19 @@ pub(super) fn planned<C: Connector>(
                 span: on.span,
             });
         }
+        // An `ON` inside a group decides which rows of it match, so it is evaluated inside
+        // the group: a table written after it has no row there yet. Its own names see no
+        // such table; an alias of an item on one can, and is refused, as SQLite refuses it
+        // (`ON clause references tables to its right`).
+        let after = starts.get(w + 1).copied().unwrap_or(columns.len());
+        if !layout.inside(Some(w)).is_empty()
+            && typed.bound.columns().into_iter().any(|p| p >= after)
+        {
+            return Err(Error::Invalid {
+                what: AFTER_ON,
+                span: on.span,
+            });
+        }
         ons[w] = Some(*typed.bound);
     }
     binder.see(written.len());
@@ -369,6 +385,7 @@ pub(super) fn planned<C: Connector>(
         None => None,
     };
     let spans = std::mem::take(&mut made.spans);
+    let origins = std::mem::take(&mut made.origins);
     let (group, order, window) = if grouped || made.distinct.is_some() {
         let tail = group::tail(binder, collations, query, grouped)?;
         (tail.group, tail.order, tail.window)
@@ -405,8 +422,6 @@ pub(super) fn planned<C: Connector>(
             .into_iter()
             .for_each(|c| push(c, None));
     }
-    let joined: Vec<Joined> = written.iter().map(|w| w.joined).collect();
-    let layout = Layout::of(&joined);
     let sources: Vec<Source> = written.iter().map(|w| w.source.clone()).collect();
     let needs_lengths = choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
     let lengths = match (&choices.lengths, needs_lengths) {
@@ -447,7 +462,11 @@ pub(super) fn planned<C: Connector>(
         group,
         distinct: made.distinct,
     };
-    Ok((node, spans))
+    Ok(Planned {
+        node,
+        origins,
+        spans,
+    })
 }
 
 /// The steps of the loops `loops`, and the groups' fills: each conjunct at its place, each

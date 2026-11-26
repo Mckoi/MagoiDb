@@ -1,0 +1,151 @@
+# A scalar subquery (docs/sql-subqueries-plan.md, section 4): the value of its one
+# column for its one row, NULL for no row, an error for more than one; its type its
+# column's, a select item of it named by its text; in each clause, and nested. These
+# are uncorrelated: run once a statement, when a row first reaches them.
+
+setup shop {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, name TEXT);
+    CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y INTEGER, name TEXT COLLATE nocase);
+    CREATE TABLE e (id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO a VALUES (1, 10, 'ann'), (2, 20, 'bob'), (3, 30, 'cy');
+    INSERT INTO b VALUES (1, 1, 100, 'ANN'), (2, 1, 200, 'x'), (3, 2, 300, 'Bob'), (4, NULL, 400, NULL);
+}
+
+@setup shop
+test one-row-no-row-and-two {
+    SELECT id, (SELECT max(y) FROM b) FROM a;
+    @columns id INTEGER, "(SELECT max(y) FROM b)" INTEGER
+    @rows {
+        1, 400
+        2, 400
+        3, 400
+    }
+    SELECT (SELECT y FROM b WHERE id = 9) FROM a WHERE id = 1;
+    @columns "(SELECT y FROM b WHERE id = 9)" INTEGER
+    @rows {
+        NULL
+    }
+    SELECT (SELECT y FROM b) FROM a;
+           ^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a value stands"
+    SELECT (SELECT y FROM b ORDER BY y DESC LIMIT 1) FROM a WHERE id = 1;
+    @columns "(SELECT y FROM b ORDER BY y DESC LIMIT 1)" INTEGER
+    @rows {
+        400
+    }
+    SELECT id FROM a WHERE x = (SELECT y FROM b WHERE id = 9);
+    @columns id INTEGER
+    @rows {}
+}
+
+@setup shop
+test its-type-and-its-name {
+    SELECT (SELECT y FROM b WHERE id = 1), (SELECT name FROM b WHERE id = 1) AS n FROM a WHERE id = 1;
+    @columns "(SELECT y FROM b WHERE id = 1)" INTEGER, n TEXT
+    @rows {
+        100, 'ANN'
+    }
+    SELECT (SELECT CAST(y AS REAL) / 3 FROM b WHERE id = 1) FROM a WHERE id = 1;
+    @columns "(SELECT CAST(y AS REAL) / 3 FROM b WHERE id = 1)" REAL
+    @rows {
+        33.333333333333336
+    }
+    SELECT (SELECT NULL FROM b WHERE id = 1) FROM a WHERE id = 1;
+    @columns "(SELECT NULL FROM b WHERE id = 1)" NULL
+    @rows {
+        NULL
+    }
+    SELECT (SELECT id, y FROM b) FROM a;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column where a value stands"
+    SELECT (SELECT * FROM e) FROM a;
+           ^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column where a value stands"
+}
+
+# A scalar subquery has no collation: its value compares as the other operand says.
+@setup shop
+test no-collation {
+    SELECT (SELECT name FROM b WHERE id = 1) = 'ann' FROM a WHERE id = 1;
+    @columns "(SELECT name FROM b WHERE id = 1) = 'ann'" BOOLEAN
+    @rows {
+        FALSE
+    }
+    SELECT id FROM b WHERE name = (SELECT name FROM a WHERE id = 1);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+}
+
+@setup shop
+test in-each-clause {
+    SELECT id FROM a WHERE x * 10 = (SELECT min(y) FROM b);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+    SELECT a.id, b.id FROM a JOIN b ON b.a_id = a.id AND b.y > (SELECT min(y) FROM b);
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 2
+        2, 3
+    }
+    SELECT count(*) FROM b GROUP BY y > (SELECT avg(y) FROM b);
+    @columns "count(*)" INTEGER
+    @rows {
+        2
+        2
+    }
+    SELECT a_id, count(*) FROM b GROUP BY a_id HAVING count(*) = (SELECT max(id) - 2 FROM a);
+    @columns a_id INTEGER, "count(*)" INTEGER
+    @rows {
+        2, 1
+        NULL, 1
+    }
+    SELECT id FROM a ORDER BY abs(x - (SELECT max(x) FROM a) + 15), id;
+    @columns id INTEGER
+    @rows ordered {
+        1
+        2
+        3
+    }
+    SELECT abs(-(SELECT max(x) FROM a)), sum(x + (SELECT min(x) FROM a)) FROM a;
+    @columns "abs(-(SELECT max(x) FROM a))" INTEGER, "sum(x + (SELECT min(x) FROM a))" INTEGER
+    @rows {
+        30, 90
+    }
+}
+
+@setup shop
+test nested {
+    SELECT (SELECT (SELECT max(v) FROM e) FROM b WHERE id = 1) FROM a WHERE id = 1;
+    @columns "(SELECT (SELECT max(v) FROM e) FROM b WHERE id = 1)" INTEGER
+    @rows {
+        NULL
+    }
+    SELECT id FROM a WHERE x = (SELECT min(y) / (SELECT count(*) FROM b) * 0 + 10 FROM b);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+}
+
+# Run when a row reaches it, and not where nothing does: over an empty table, or
+# behind an AND that is FALSE, the subquery of two rows raises nothing.
+@setup shop
+test only-where-a-row-reaches-it {
+    SELECT (SELECT y FROM b) FROM e;
+    @columns "(SELECT y FROM b)" INTEGER
+    @rows {}
+    SELECT id FROM a WHERE x > 100 AND x = (SELECT y FROM b);
+    @columns id INTEGER
+    @rows {}
+    SELECT coalesce(x, (SELECT y FROM b)) FROM a;
+    @columns "coalesce(x, (SELECT y FROM b))" INTEGER
+    @rows {
+        10
+        20
+        30
+    }
+}

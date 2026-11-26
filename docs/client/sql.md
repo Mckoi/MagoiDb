@@ -9,7 +9,9 @@ rows, several joined by a comma, `CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JO
 (section 4, "Joins"), with the five aggregates (`count`, `sum`, `avg`, `min`, `max`); and the
 three writes, `INSERT`, `UPDATE` and `DELETE`, on one table of the partition, an
 `UPDATE` and a `DELETE` with the same `ORDER BY` and `LIMIT`. Their expressions take
-seventeen scalar functions and `LIKE` (sections 5.8 to 5.10). A query, an `UPDATE` or a
+seventeen scalar functions and `LIKE` (sections 5.8 to 5.10), and subqueries: a query as
+a value, under `EXISTS` and after `IN`, and in `FROM` where a table stands (section 4,
+"Subqueries"). A query, an `UPDATE` or a
 `DELETE` whose `WHERE` compares an
 indexed column with a constant, or matches it with a pattern that starts with literal
 text, reads through that index, and one whose `ORDER BY` an index holds, with a
@@ -21,12 +23,13 @@ The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
 `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
-`docs/sql-aggregates-plan.md` and `docs/sql-joins-plan.md` are the design. The dialect
+`docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md` and
+`docs/sql-subqueries-plan.md` are the design. The dialect
 the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
-2026. The rows of the two-client tables in section 8 are run by the tests in
+2026, and those of subqueries and of section 7 on 26 November. The rows of the two-client tables in section 8 are run by the tests in
 `src/sql/tests/concurrent.rs` and the script files of `sqltests/transactions/`, on a
 simulated cluster.
 
@@ -179,9 +182,9 @@ What is not listed is refused, `Unsupported`, with its span.
 
 **`SELECT [DISTINCT | ALL] item, ... FROM source [join ...], ... [WHERE expression]
 [GROUP BY key, ...] [HAVING expression] [ORDER BY key [ASC | DESC], ...] [LIMIT count
-[OFFSET offset]]`**, a source being `[system.]table [[AS] alias]` and a join `[INNER]
-JOIN source ON expression`, `LEFT [OUTER] JOIN source ON expression`, `RIGHT [OUTER]
-JOIN source ON expression` or `CROSS JOIN source`
+[OFFSET offset]]`**, a source being `[system.]table [[AS] alias]` or `(query) [AS]
+alias`, and a join `[INNER] JOIN source ON expression`, `LEFT [OUTER] JOIN source ON
+expression`, `RIGHT [OUTER] JOIN source ON expression` or `CROSS JOIN source`
 
 | Part | What it does |
 | --- | --- |
@@ -189,6 +192,7 @@ JOIN source ON expression` or `CROSS JOIN source`
 | `t.*` | The columns of the source that goes by `t`. |
 | `expression [[AS] alias]` | A result column. Expressions are section 5's. |
 | `FROM table` | A table of the partition. With the qualifier `system`, a system table (section 7); any other qualifier is `NoSchema`. A name with no qualifier never finds a system table. |
+| `FROM (query) alias` | A subquery in `FROM`: its query's rows, under its alias, which is required ("Subqueries", below). |
 | `AS alias` | The name the table goes by in expressions, in place of its own: after `FROM users u`, `users.id` is `NoTable`. Without one it goes by its stored name (`tables` for `system.tables`). |
 | `, source`, `CROSS JOIN source` | A join with no condition ("Joins", below). |
 | `JOIN source ON expression` | A join by the `ON`, a BOOLEAN. `INNER JOIN` is the same. |
@@ -203,32 +207,40 @@ JOIN source ON expression` or `CROSS JOIN source`
 
 - **A column** is found by the rule of names (section 6) among the table's columns,
   and `t.c` checks `t` against the name the table goes by first. A select item's alias
-  names the result's column, and a bare name with no qualifier finds it in a sort key,
-  a `GROUP BY` and a `HAVING` (a column first, but as a whole sort key; "Sorting and
-  the window" and "Aggregate queries"); the `WHERE` cannot use it, nor another select
-  item.
+  names the result's column, and a bare name with no qualifier that is no column finds
+  it in the `WHERE`, an `ON`, a key of the `GROUP BY`, the `HAVING` and a sort key (a
+  column first, but as a whole sort key; "Sorting and the window" and "Aggregate
+  queries"): `SELECT price * 2 AS p FROM t WHERE p > 10` runs, the item's value copied
+  in, and reads through an index as `price * 2 > 10` would. Another select item does not
+  find it, nor a `LIMIT` or an `OFFSET` (`NoColumn`); two aliases a name finds are
+  `Ambiguous`; an alias of an item that holds an aggregate is `Invalid` in a `WHERE` and
+  an `ON`, with the text an aggregate written there has. The item's expression is
+  evaluated for the `WHERE`, and again for the result.
 - **The result's columns** are named: a column by its stored name (`SELECT NAME` gives
   `name`), an item with `AS` by its alias as written, any other expression by its text
   in the statement, parentheses included (`age + 1`, `(age + 1)`, `CAST(id AS TEXT)`).
   Two columns can have one name. Each has the type of its expression, or none for an
   untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
-- **Refused**, `Unsupported`: `FULL JOIN`, a subquery in `FROM`, `UNION`; a column's
-  position as a sort key or a key of a `GROUP BY` (`ORDER BY 2`,
-  `GROUP BY 1`); `REGEXP`, a scalar subquery, `EXISTS` and `IN (subquery)`, inside a
-  call's arguments, an aggregate's or a `LIKE` too. `Invalid`: an aggregate where none
-  may stand (section 5.10), and a `HAVING` on a query that groups nothing.
+- **Refused**, `Unsupported`: `FULL JOIN`, `UNION`; a column's position as a sort key
+  or a key of a `GROUP BY` (`ORDER BY 2`, `GROUP BY 1`); `REGEXP`, inside a call's
+  arguments, an aggregate's, a `LIKE` or a subquery too; a subquery in a `LIMIT` or an
+  `OFFSET`. `Invalid`: an aggregate where none may stand (section 5.10), and a `HAVING`
+  on a query that groups nothing.
 - **The order of refusals**: the parts of the query in the order written (in `FROM`,
-  each source's table and then its kind of join), then the forms of its expressions in
-  the order written (the select items', each `ON`'s, the `WHERE`'s, the `GROUP BY`'s,
-  the `HAVING`'s, the sort keys', a position among them, the `LIMIT`'s and the
-  `OFFSET`'s, an aggregate where none may stand among them), all before any name is
-  looked up; then every table, from left to right, and then two sources of one name;
-  then the select items, each `ON`, the `WHERE`, each key of the `GROUP BY`, the `HAVING`
-  and each sort key, from left to right, the first name
-  that finds nothing (a function's among the columns'), parameter with no value or
-  wrong type; then the `LIMIT` and the `OFFSET`; and last a value no parameter used.
-  So `SELECT f(a) FROM nope` and `SELECT count(a) FROM nope` are `NoTable`, and `SELECT
-  a FROM nope WHERE count(a) > 1` the aggregate in the `WHERE`.
+  each source's table, a subquery there checked whole in its place, and then its kind of
+  join), then the forms of its expressions in the order written (the select items',
+  each `ON`'s, the `WHERE`'s, the `GROUP BY`'s, the `HAVING`'s, the sort keys', a
+  position among them, the `LIMIT`'s and the `OFFSET`'s, an aggregate where none may
+  stand among them, a subquery checked whole, its parts and then its forms, where the
+  walk meets it), all before any name is looked up; then every table, from left to
+  right, a subquery in `FROM` planned whole in its place, and then two sources of one
+  name; then the select items, each `ON`, the `WHERE`, each key of the `GROUP BY`, the
+  `HAVING` and each sort key, from left to right, a subquery planned whole where it
+  stands, the first name that finds nothing (a function's among the columns'),
+  parameter with no value or wrong type; then the `LIMIT` and the `OFFSET`; and last a
+  value no parameter used. So `SELECT f(a) FROM nope` and `SELECT count(a) FROM nope`
+  are `NoTable`, `SELECT a FROM nope WHERE count(a) > 1` the aggregate in the `WHERE`,
+  and `SELECT nope FROM t WHERE EXISTS (SELECT 1 FROM nothere)` `NoColumn`.
 - **What a query costs**, read by a scan: one read of the table's schema, then the
   whole rows record and the record of every large value in it, whether or not the
   query names its column. Through an index, what "Reading through an index" below
@@ -394,9 +406,10 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   `RIGHT JOIN` keeping each row of its table that finds no combination before it, with
   NULLs for every table before it, all at once. So an `ON` after a comma can name a
   table before the comma, and `FROM a, b RIGHT JOIN c ON c.b_id = b.id` keeps every row
-  of `c`, with NULLs for both `a` and `b` where it finds no pair. `FULL JOIN` and a
-  subquery are refused (`Unsupported`); there is no `USING`, `NATURAL` or parenthesised
-  join, and no join in a write but in an `INSERT`'s query.
+  of `c`, with NULLs for both `a` and `b` where it finds no pair. `FULL JOIN` is
+  refused (`Unsupported`); there is no `USING`, `NATURAL` or parenthesised join, and no
+  join in a write but in an `INSERT`'s query. A subquery in `FROM` is a source as a
+  table is ("Subqueries", below).
 - **The joined row** is the sources' columns side by side in the order written,
   whatever order they are read in. `*` is every column of it, `t.*` those of the source
   that goes by `t`, and a column item is named by its stored name: `SELECT a.id, b.id`
@@ -408,7 +421,13 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   name (`Invalid`, `two tables of one name in FROM: give one an alias`), so a table
   joined to itself takes an alias, and so does a table called `tables` joined to
   `system.tables`. An `ON` sees the sources written before its table, and its table: a
-  later one is `NoTable` with a qualifier and `NoColumn` without.
+  later one is `NoTable` with a qualifier and `NoColumn` without. It finds a select
+  item's alias after a column, of any item, one on a later table too: the alias is a
+  name of the query, and its conjunct is placed as the item's columns say. But an `ON`
+  inside a group, an outer join's own or one written before a `RIGHT JOIN`, decides
+  which of the group's rows match, and cannot read a table written after it: through an
+  alias, or a subquery that captures one, it is `Invalid`, `an ON of an outer join, or
+  inside one, that reads a table written after it`, at the `ON` (SQLite refuses it too).
 - **`ON`** is a BOOLEAN (else `Type`, `` `ON` takes a BOOLEAN ``) with no aggregate
   (`Invalid`). Where no outer join comes after it, a `JOIN`'s `ON` and the `WHERE` say
   the same: `FROM a JOIN b ON b.k = a.k` and `FROM a, b WHERE b.k = a.k` are one plan.
@@ -503,6 +522,151 @@ match run(&mut tx, "SELECT id FROM users u, orders o") {
 drop(tx);
 ```
 
+**Subqueries.** A query can stand inside an expression, as a value, under `EXISTS` and
+after `IN`, and in `FROM`, where a table stands. It runs in a query and in a write.
+
+| Form | Its value |
+| --- | --- |
+| `(SELECT c ...)` | The value of its one column for its one row; NULL for no row; `Evaluation`, `a subquery of more than one row where a value stands`, at the subquery, for more than one. Of its column's type, with no collation |
+| `EXISTS (SELECT ...)` | TRUE if it gives a row, else FALSE, never NULL. `NOT EXISTS` is its `NOT` |
+| `x [NOT] IN (SELECT c ...)` | TRUE if `x = c` is TRUE for a row, else NULL if `x` or a value is NULL, else FALSE; FALSE over no rows, and `NOT IN` TRUE, whatever `x` is, a NULL included. `NOT IN` is its `NOT` |
+
+- **Where one stands**: anywhere an expression stands, in a select item, a `WHERE`, an
+  `ON`, a key of a `GROUP BY`, a `HAVING`, a sort key, an argument of a call or of an
+  aggregate, an operand of any form, a value of `VALUES`, an assignment, and in another
+  subquery, sixteen deep at most (the parser's limit). Not in a `LIMIT` or an `OFFSET`
+  (`Unsupported`, `a subquery in LIMIT or OFFSET`), whose values are settled when the
+  plan is made. A subquery takes its own `WHERE`, joins, `GROUP BY`, `HAVING`,
+  `DISTINCT`, `ORDER BY`, `LIMIT` and `OFFSET`, and subqueries; `UNION` and `FULL JOIN`
+  are refused in it as anywhere.
+- **One column** for a scalar and an `IN` (`*` counting as the columns it gives), else
+  `Invalid`, `a subquery of more than one column where a value stands` or `a subquery of
+  more than one column after IN`. `EXISTS` takes any number, and evaluates neither its
+  select items nor its sort keys, which are still bound: `EXISTS (SELECT 1 / 0 FROM t)`
+  is TRUE over a row, and `EXISTS (SELECT nope FROM t)` `NoColumn`. Its `WHERE`,
+  grouping, `HAVING`, `DISTINCT` and window are as written: `EXISTS (SELECT 1 FROM t LIMIT
+  0)` is FALSE.
+- **The comparison of an `IN`** is the one `x = c` would make: the types by the rule of
+  `=` (else `Type`, `` `IN` takes values of one type ``, at the whole form), an INTEGER
+  against REALs as numbers, TEXT by the collation rule, the item's collation the one a
+  sort key of it takes (a written `COLLATE`, else its column's), so that two columns of
+  different collations are `Invalid` until a `COLLATE` is written. A scalar subquery's
+  value has no collation: `(SELECT name FROM t WHERE id = 1) = 'ANN'` compares by
+  `binary` though `name` is `nocase`, and `nocase_col = (SELECT ...)` by `nocase`.
+- **Names: the subquery's own first, then the query around it, outwards.** A bare name
+  is a column of the subquery's sources, else one of its select items' aliases in a
+  part that finds one, else what the same name written in the subquery's place would
+  find in the query around it (its columns, then its aliases where that part finds
+  them), and so on out. `t.c` takes the first query, inward to outward, that has a
+  source going by `t`. So `(SELECT id FROM b WHERE b.a_id = a.id)` gives `b.id`, an alias
+  in the subquery's `FROM` hides an outer table of that name, and two columns a name
+  finds in the subquery are `Ambiguous` there, not looked for outside. An outer alias is
+  found from a subquery in the `WHERE`, an `ON`, a key, the `HAVING` or a sort key, as
+  the alias itself would be, and not from one in a select item. A subquery in an `ON`
+  sees what the `ON` sees. And an `ON` inside a subquery sees what an `ON` sees, and a
+  name of a table of the subquery's `FROM` written after that `ON` is the error it is in
+  a query of its own, not looked for outside: in `(SELECT count(*) FROM c JOIN b ON
+  b.a_id = x / 10 JOIN a d ON d.id = b.a_id)`, `x` is `NoColumn` though the query around
+  is on `a`, which has an `x` (SQLite takes `d.x`), and `d.x` is `NoTable` though a query
+  around goes by `d`; so is such a name in a subquery in that `ON`. A name that no table
+  written after the `ON` has is looked for outside as any other. Write the conjunct in
+  the later table's `ON` (`JOIN a d ON d.id = b.a_id AND b.a_id = d.x / 10`) or in the
+  `WHERE`.
+- **Correlated or not.** A subquery that names a column or an alias of a query around
+  it is **correlated**; one that names none is **uncorrelated**. An outer column's value
+  is captured when the subquery is run, from the row in hand (in an aggregate query's
+  select item, `HAVING` or sort key, the row the group shows); an outer alias's value is
+  evaluated when the subquery is run, whether or not the run reads it, so one that fails
+  fails the run.
+- **When one is run**, in this build (not a rule of the dialect: a later build may run a
+  correlated subquery as a join): when the evaluation of an expression reaches it, after
+  the operands before it, and not at all where `AND`, `OR`, `BETWEEN`, `IN` or `coalesce`
+  stop first, nor over a table no row of which reaches it: `WHERE FALSE AND x =
+  (SELECT ...)` runs nothing. **An uncorrelated subquery is run at most once a
+  statement**, wherever it stands, inside a correlated one too, and its value, its
+  `EXISTS` or its `IN`'s values are kept in memory for the statement, outside the 64 MiB
+  of held tables. **A correlated one is run each time it is evaluated**, nothing kept: in
+  a `WHERE` for each row the conjuncts before it keep, in a select item for each row of
+  the result (with a tail, the window's rows alone), and each run reads its table. With
+  an index on the column it compares with the outer one (`o.user_id = u.id`) a run is one
+  search of that index ("Reading through an index"); with none it is a scan of the table
+  for each outer row, as a join with no index tries every pair. A scalar run stops at its
+  second row, an `EXISTS` at its first, a correlated `IN` at the first equal value; one
+  that sorts or groups reads everything first.
+- **A subquery is not turned into a join.** `WHERE id IN (SELECT user_id FROM orders)`
+  runs the subquery once and looks its values up; `WHERE EXISTS (SELECT 1 FROM orders o
+  WHERE o.user_id = u.id)` runs for each row of `u`. The planner orders no table across
+  a subquery's edge: write the join where the order of the tables matters.
+- **An aggregate inside a subquery is the subquery's**: `(SELECT count(*) FROM b WHERE
+  b.a_id = a.id)` counts `b`'s rows, and one does not make the query around it an
+  aggregate query. Its argument can read the subquery's columns and outer ones together
+  (`sum(b.y * a.rate)`); one that reads only outer columns is `Invalid`, `an aggregate in
+  a subquery that reads only the query around it`, at the call (SQLite makes it an
+  aggregate of the outer query). An outer aggregate cannot be written inside one, though
+  an outer alias of one can be named where that alias is found.
+- **A subquery in `FROM`**, `(SELECT ...) [AS] alias`, the alias required, is a source:
+  its rows are its query's result, in its query's order, made at most once a statement,
+  when the source is first read, and kept in memory outside the 64 MiB. Its columns are
+  its result columns: named as they are (a column item by its stored name, an alias as
+  written, an expression by its text, which needs quotes to be named: `t."x + 1"`), of
+  their types, an untyped NULL `Invalid` (`a column of no type in a subquery in FROM:
+  write a CAST`, at its select item), a TEXT one compared by its item's collation (a
+  written `COLLATE`, else its column's, else none, which takes the other operand's or
+  `binary`), never NOT NULL. Two of one name are allowed and given by `*`; naming one is
+  `Ambiguous`. It sees nothing outside itself, not the tables beside it and not the
+  query around a subquery it stands in. It has no index and is read whole: `SELECT *
+  FROM (SELECT * FROM big) t WHERE t.id = 5` reads all of `big`, the outer `WHERE` not
+  carried inside. In a join it is held, or the outer side with the table looked up; for
+  the planner's estimate it has 1,000 rows, its `LIMIT` if less, or one for one group.
+- **What it costs**: a subquery is planned with the statement, and the plan of a join
+  inside one reads its tables' lengths, as any join does. An uncorrelated one runs once;
+  a correlated one, once for each row that reaches it, each run planned already and
+  reading its table through an index or by a scan; a subquery in `FROM` once, whole.
+- **Parameters** in a subquery are bound once, when it is planned, and numbered by where
+  they stand in the text (section 5.7), a subquery in `FROM` among them though it is
+  planned before the select items written before it.
+- **The plan's `Debug` form** shows a subquery where it stands, as `Scalar(Subquery { id,
+  node, captures, span })`, `Exists(..)` or `InSubquery { operand, subquery, .. }`, its
+  `node` a query's plan and `captures` where each captured value comes from (`Column(p)`
+  of the row around it, `Outer(k)` a value it captured itself, `Alias(..)`); a captured
+  value in an expression is `Outer(k)`. A subquery in `FROM` is the source `Derived {
+  name, id, node }`.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER)")?;
+run(&mut tx, "CREATE INDEX orders_user ON orders (user_id)")?;
+run(&mut tx, "INSERT INTO orders VALUES (10, 1, 5), (11, 1, 7), (12, 3, 2)")?;
+// A correlated scalar subquery, read through orders_user for each user.
+let rows = run(
+    &mut tx,
+    "SELECT name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id) AS n FROM users u \
+     ORDER BY name",
+)?;
+let n = |name, n| vec![Value::text(name), Value::Integer(n)];
+assert_eq!(rows.rows(), [n("Ann", 2), n("Bob", 0)]);
+// An uncorrelated IN, run once; NOT EXISTS, run for each user.
+let rows = run(&mut tx, "SELECT id FROM users WHERE id IN (SELECT user_id FROM orders)")?;
+assert_eq!(rows.rows(), [[Value::Integer(1)]]);
+let text = "SELECT name FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Bob")]]);
+// A subquery in FROM, and a scalar of two rows.
+let rows = run(
+    &mut tx,
+    "SELECT t.user_id, t.spent FROM (SELECT user_id, sum(total) AS spent FROM orders \
+     GROUP BY user_id) t WHERE t.spent > 5",
+)?;
+assert_eq!(rows.rows(), [[Value::Integer(1), Value::Integer(12)]]);
+match run(&mut tx, "SELECT (SELECT total FROM orders WHERE user_id = 1) FROM users") {
+    Err(Error::Evaluation { what, .. }) => {
+        assert_eq!(what, "a subquery of more than one row where a value stands")
+    }
+    other => panic!("{other:?}"),
+}
+drop(tx);
+```
+
 **Reading through an index.** The planner splits the `WHERE` at its top `AND` into
 conjuncts, and finds those an index can answer:
 
@@ -520,6 +684,27 @@ conjuncts, and finds those an index can answer:
   folds (`2 + 3`). It is never NULL: `c = NULL` and `c = ?` given NULL are NULL for
   every row, and use no index. One that fails to fold (`c = 1 / 0`) stays to fail
   where a row reaches it.
+- **Or a value known when the read opens** (section 4, "Subqueries"): an uncorrelated
+  scalar subquery (`c = (SELECT max(x) FROM t)`), and in a subquery a captured value,
+  an outer column (`o.user_id = u.id`), in each form but `LIKE`, `IS NULL` and `IS NOT
+  NULL`, each element of an `IN` list too; and `c IN (subquery)`, uncorrelated and not
+  negated, whose values, its **set**, give points on `c`. A correlated subquery and an
+  expression over a subquery's value or a captured one (`c = (SELECT ...) + 1`) are no
+  values, and stay in the filter. Such a read's ranges are **made when it opens**, for a
+  one-table query at its start, for a held table of a join when the first row of the
+  loops reaches it, for a looked-up one for each outer row: the scalar subquery is run
+  then, if it has not been, and a NULL value reads nothing, an `IN`'s being dropped.
+  **The index** is picked by the same rule, such a value counting as a constant; **a
+  set's column counts as a range of both bounds**, never makes a unique index whole and
+  ends the index's walk, so `a IN (SELECT ...) AND b = 5` reads the index on `b`. **The
+  set's points are read only if they cost less than a scan**: with `n` ranges in all and
+  a table of `length` rows, where `n * 100 < length`, decided when the read opens from
+  the set's size; else its column is left out (the ranges of the columns before it, or a
+  scan). So `WHERE id IN (SELECT user_id FROM orders WHERE ...)` searches the key for
+  each value of a small set and scans for a large one. The 64 does not count a set's
+  values, and **the `IN` stays in the filter**, each row read tested against the set in
+  memory. A made read's ids are always gathered and read by id or by a walk, sorted
+  under a tail or a grouping: it is never read in the index's order.
 - **The comparison is in the order the column's index keeps**: two values of the
   column's type in its own collation, or an INTEGER against a REAL, whose constant is
   placed in the column's order (`int_col > 1.5` reads from 2). A written `COLLATE`
@@ -612,7 +797,11 @@ conjuncts, and finds those an index can answer:
   5 ORDER BY b LIMIT 10`, with an index on each, reads `a`'s range and sorts; the
   planner reads no row and cannot weigh one against the other.
 - **The same rows as a scan**, for every query a scan runs without an error, but which
-  of the rows that tie at a `LIMIT`'s edge: there, any of the tied rows may be kept. A
+  of the rows that tie at a `LIMIT`'s edge: there, any of the tied rows may be kept;
+  **and but this**: a subquery whose value makes a range is run when the read opens,
+  where a scan runs it only when a row reaches its conjunct, so over a table no row of
+  which reaches it, or behind a conjunct that keeps no row, a plan can fail with the
+  subquery's error where a scan gives its rows. A
   unique column as the last key makes the order total, and every read gives the same
   rows in the same order. **An aggregate query and a `SELECT DISTINCT` give the same
   rows in the same order** through an index as by a scan, ties at a `LIMIT`'s edge
@@ -633,8 +822,9 @@ output: [..], order: [], window: None, group: None, distinct: None }
   `group` an aggregate query's keys, aggregates and `HAVING`, and `distinct` the
   collations a `SELECT DISTINCT` compares its columns by.
   `ids` is `Any` with no `ORDER BY` or `LIMIT` (an `ORDER BY` whose keys all fold to
-  constants counts as none), `Sorted` under a sort and for a `LIMIT` alone, and `InIndexOrder` or `InReverseOrder` where the index holds the order. The
-  form is for looking at, not part of the API.
+  constants counts as none), `Sorted` under a sort and for a `LIMIT` alone, and `InIndexOrder` or `InReverseOrder` where the index holds the order. A read
+  made when it opens is `Made { index, values, ids }`, `values` the conjuncts its ranges
+  are made from. The form is for looking at, not part of the API.
 - **In a join**, the first table of the loops reads through an index as one table does,
   its ids sorted. A later table's conjunct may compare its column with **a bare column
   of a table read before it**, an outer column, where a constant stands in the table
@@ -667,8 +857,8 @@ INTO table [(column, ...)] query`**
 | `table` | A table of the partition, by the rule of names. `system.` is `Invalid`, another qualifier `NoSchema`. |
 | No column list | A value for each column of the table, in order. |
 | `(column, ...)` | The columns the values go to, in the order listed; each found by the rule of names (`NoColumn`), none twice (`DuplicateColumn`). A column the list leaves out is NULL. |
-| `VALUES (..), (..)` | One row each, with a value for each column of the list (or of the table): else `Invalid`, at the row. An expression of `VALUES` names no column. |
-| `query` | A query as section 4's `SELECT` (a join, `DISTINCT`, a `WHERE`, a `GROUP BY` and a `HAVING`, an `ORDER BY` and a `LIMIT`); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
+| `VALUES (..), (..)` | One row each, with a value for each column of the list (or of the table): else `Invalid`, at the row. An expression of `VALUES` names no column; a subquery in it is uncorrelated. |
+| `query` | A query as section 4's `SELECT` (a join, `DISTINCT`, a `WHERE`, a `GROUP BY` and a `HAVING`, an `ORDER BY` and a `LIMIT`, subqueries); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
 
 - **A column the list leaves out is NULL**, and one that is NOT NULL is refused when
   the plan is made (`Invalid`, at the list), whatever the rows. There is no `DEFAULT`
@@ -704,6 +894,14 @@ LIMIT count [OFFSET offset]]`**
 | `ORDER BY`, `LIMIT`, `OFFSET` | As a query's: the rows written are the window of the rows the `WHERE` keeps, sorted by the keys, or with no `ORDER BY` the rows of lowest row id. An `ORDER BY` needs a `LIMIT` (the parser's rule). A sort key names the table's columns: there is no alias. |
 
 - **Every assignment sees the row as read**: `SET a = b, b = a` swaps the two.
+- **A subquery in an assignment, the `WHERE` or a sort key** sees the table's columns as
+  a query's would its source's, and the table as the statement found it: every row is
+  read and every subquery run, for the last time, before the first row is written. So
+  `UPDATE t SET x = (SELECT max(x) FROM t) + 1` gives every row the same value, and
+  `UPDATE a SET x = (SELECT sum(o.x) FROM a o WHERE o.id <> a.id)` sums the others as
+  they were, where SQLite sums the rows it has already written. The `WHERE` reads
+  through an index as a query's does, a read made when it opens included (`DELETE FROM
+  t WHERE id IN (SELECT ...)`). A subquery that fails, at any row, changes nothing.
 - **The read is over before the first edit**, so an `UPDATE` never reads a row it
   wrote: `SET a = a + 1 WHERE a > 0`, read through an index on `a`, moves each row
   once.
@@ -741,7 +939,8 @@ TABLE`.
   `INSERT`, or the assignments of an `UPDATE` from left to right, each column and then
   its value; then each row of `VALUES`, its width and then each value; then the
   `WHERE`; then each sort key, the `LIMIT` and the `OFFSET`; and last a value no
-  parameter used. Parameters are numbered in the order of the text.
+  parameter used. A subquery is checked whole where the walk meets it, and planned whole
+  where its value is bound. Parameters are numbered in the order of the text.
 - **A transaction that built an index on a table of its base writes no rows of it**,
   and one that wrote rows of it builds no index (`Db`, `BuildWithRows`), as with the
   Rust API. The write is refused when it runs, whatever its `WHERE` keeps: `DELETE
@@ -906,6 +1105,11 @@ Three values: TRUE, FALSE and NULL.
 - `x IN (a, b, ...)` is TRUE if `x = e` is TRUE for an element, else NULL if `x` or an
   element is NULL, else FALSE; `NOT IN` is its `NOT`. **`x IN ()` is FALSE and `x NOT
   IN ()` TRUE**, whatever `x` is, a NULL included.
+- `x IN (SELECT c ...)` is the same over the subquery's values: FALSE over no rows, and
+  **`x NOT IN (SELECT ...)` keeps no row once the subquery gives a NULL**, being FALSE
+  where `x` is found and NULL everywhere else: add `WHERE c IS NOT NULL` inside, or write
+  `NOT EXISTS`. A scalar subquery of no row is NULL, so `x = (SELECT ...)` keeps no row
+  then; `EXISTS` is never NULL (section 4, "Subqueries").
 - `WHERE` keeps a row whose value is TRUE.
 
 ### 5.3 Comparison
@@ -944,7 +1148,9 @@ sorts by `nocase`. A sort key is ordered as this section compares two values of 
 type, its collation by the rule with one operand (section 4, "Sorting and the
 window").
 
-**A function's TEXT result has no collation**, as a cast's has none:
+**A scalar subquery's value has no collation**, and `x IN (SELECT c ...)` takes `c`'s as
+an operand's, by the rule (section 4, "Subqueries"). **A function's TEXT result has no
+collation**, as a cast's has none:
 `coalesce(name, '') = 'ANN'` on a `nocase` column compares by `binary`, and `lower(name)
 COLLATE nocase` gives it one. The rule also gives the collation a `LIKE` matches by
 (section 5.8), from its value and its pattern, and the one `nullif` compares by: so a
@@ -1016,6 +1222,11 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   read; a joining one for each pair tried; one before an outer join's group once for each
   outer row that reaches it. A table no row reaches is never read, and a conjunct on it
   that would fail does not.
+- **A subquery is run when the evaluation of an expression reaches it** (section 4,
+  "Subqueries"), so one that would fail does not where nothing reaches it; but one whose
+  value makes a range of an index is run when the read opens, and can fail where no row
+  would have reached it. A run that fails fails the statement, at the error's own span,
+  inside the subquery. An outer alias's value is evaluated when its subquery is run.
 - **A query that fails gives no rows**: the error is the result.
 - **The select items are evaluated only for a row the `WHERE` kept**, and with an
   `ORDER BY` or a `LIMIT` only for a row returned: `SELECT 1 / a FROM t LIMIT 2` does
@@ -1051,7 +1262,11 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
 ### 5.7 Parameters
 
 - **Numbering.** `?N` is parameter N. A bare `?` takes the number after the largest so
-  far in the statement's text, the first being 1: `?, ?5, ?` are 1, 5 and 6.
+  far in the statement's text, the first being 1: `?, ?5, ?` are 1, 5 and 6. The numbers
+  are settled by where each parameter starts in the text, before anything is planned,
+  so a subquery in `FROM`, planned first, takes its numbers after the select items'
+  written before it. A parameter in an alias named elsewhere, or in a subquery run many
+  times, is bound once.
 - **Values.** `Params::positional` gives the values of 1, 2 and on; `.named` gives a
   named parameter's, by its whole name: `:a`, `@a` and `$a` are three.
 - **A parameter is a constant of its value's type**, taken when the plan is made, and
@@ -1266,6 +1481,9 @@ queries"). The names are found as a function's (section 5.9): `COUNT(*)` is `cou
   is allowed in all five, and changes nothing in `min` and `max`.
 - **Each aggregate written is computed**, the same one written twice twice. An alias
   names one without writing it again: `count(*) AS n ... HAVING n > 10`.
+- **An aggregate in a subquery is the subquery's** (section 4, "Subqueries"), whatever
+  the query around it: `SELECT id, (SELECT count(*) FROM b) FROM a` is no aggregate
+  query. One whose argument reads only the query around it is `Invalid`.
 - **Where one may stand**: a select item of a query, and the `HAVING` and the `ORDER
   BY` of an aggregate query. Anywhere else it is `Invalid`, at the call, found before
   the table: `` an aggregate function in `WHERE` ``; `` an aggregate function in the
@@ -1274,7 +1492,8 @@ queries"). The names are found as a function's (section 5.9): `COUNT(*)` is `cou
   and `ORDER BY` `` in a `GROUP BY`, a `LIMIT` or an `OFFSET`, every expression of an
   `UPDATE` or a `DELETE`, and a value of `VALUES`. The source query of an `INSERT` is a
   query, and takes them. An alias of an item that holds an aggregate is refused, at the
-  name, with the place's text, in a `GROUP BY` and inside an aggregate's argument.
+  name, with the place's text, in a `WHERE`, an `ON`, a `GROUP BY` and inside an
+  aggregate's argument.
 - **The refusals of a call of one**, where one may stand, in order: `f(*)` for another
   than `count` (`` `*` as the argument of a function that is not `count` ``); the
   number of arguments (`` `count` takes one argument or `*` ``, `` `sum` takes one
@@ -1326,6 +1545,12 @@ drop(tx);
   two that match it without regard to case where none is spelled so, are `Ambiguous`.
   Two sources may not go by one name without regard to case. An `ON` sees the sources
   written before its table, and its table.
+- **In a subquery** (section 4, "Subqueries"): a name is the subquery's own first, its
+  columns and then its aliases, then what it finds in the query around it, outwards; a
+  qualifier, the first query from the inside with a source that goes by it.
+- **A select item's alias** is found by the rule, after a column of the name, in the
+  `WHERE`, an `ON`, a key, the `HAVING` and inside a sort key, and before one as a whole
+  sort key; never in another select item, a `LIMIT` or an `OFFSET`.
 
 ## 7. The system tables
 
@@ -1333,6 +1558,23 @@ drop(tx);
 by a query as a table of the partition is, with a column list, an alias and a `WHERE`:
 `SELECT name FROM system.tables WHERE schema = ''` lists the partition's tables. Their
 TEXT columns have the collation `binary`.
+
+A system table stands in a subquery as any table does: `SELECT t.name, c.n FROM
+system.tables t JOIN (SELECT table_name, count(*) AS n FROM system.columns GROUP BY
+table_name) c ON c.table_name = t.name WHERE t.schema = ''` gives each table's number of
+columns.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+let rows = run(
+    &mut tx,
+    "SELECT name FROM system.tables t WHERE schema = '' AND EXISTS \
+     (SELECT 1 FROM system.columns c WHERE c.table_name = t.name AND c.type = 'TEXT')",
+)?;
+assert_eq!(rows.rows(), [[Value::text("users")]]);
+drop(tx);
+```
 
 **`system.tables`**, a row a table, by schema and then name, in byte order:
 
@@ -1465,8 +1707,8 @@ rows 1, 2 and 3:
 ## 9. What it does not do
 
 - `DEFAULT`; `RETURNING`; a column that numbers itself; `INSERT OR ...`, `ON CONFLICT` and
-  `REPLACE`; `UPDATE ... FROM`, and a write whose `WHERE` holds a subquery. A key is
-  the application's to make ("Making keys", section 4).
+  `REPLACE`; `UPDATE ... FROM`. A key is the application's to make ("Making keys",
+  section 4).
 - A write too large for memory: a statement holds every row it writes until it ends,
   and a `DELETE` reads every row it deletes, with its large values.
 - More than one index a query: `OR` as several ranges, two indexes for one `AND`, a
@@ -1476,8 +1718,18 @@ rows 1, 2 and 3:
   a pattern that is not a constant. An index on a function of a column. An index that
   holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
   in descending order, and a sort larger than memory. `NULLS FIRST` and `NULLS LAST`, a
-  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. Subqueries,
-  `UNION`, `REGEXP`, `||`, `%` and `CASE`.
+  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. `UNION`, `REGEXP`,
+  `||`, `%` and `CASE`.
+- More of subqueries: a subquery made a join, so that the planner orders tables across
+  its edge; a correlated one's result kept by its captured values, and a held table kept
+  between its runs; a subquery in `FROM` merged into the query around it, or the `WHERE`
+  around it carried inside; a read made when it opens in an index's order; an estimate of
+  the rows a query gives, for a subquery in `FROM` and a set; a subquery in `FROM` that
+  names the query around a subquery it stands in, and `LATERAL`; an aggregate of the
+  query around a subquery, as SQLite reads `(SELECT sum(a.x) FROM b)`; a correlated
+  subquery as a range's value; `LIMIT (SELECT ...)`; a set, a subquery in `FROM` or a
+  sort larger than memory; row values (`(a, b) IN (SELECT x, y ...)`), `ANY`, `ALL` and
+  `SOME`; views.
 - More of joins: `FULL JOIN`, `USING`, `NATURAL`, a parenthesised join, `UPDATE ...
   FROM` and `DELETE ... USING`, and a test of equality that takes two NULLs as equal;
   statistics for the estimate; an index made for a statement, so that a join with no
@@ -1547,3 +1799,11 @@ rows 1, 2 and 3:
     nothing, and in the `WHERE` to drop them.
 18. Write `CROSS JOIN` to fix the order of two tables by hand.
 19. Give a table joined to itself an alias, and qualify a column two sources have.
+20. Index the column a correlated subquery compares with the query around it
+    (`o.user_id = u.id`): with none, each run scans the table.
+21. Mind `NOT IN` and NULL: `x NOT IN (SELECT c ...)` keeps no row once `c` gives a NULL;
+    write `WHERE c IS NOT NULL` inside, or `NOT EXISTS`.
+22. Give a scalar subquery that can find several rows a `LIMIT 1`, with an `ORDER BY`
+    that says which row: of more than one it is an error.
+23. Write the join yourself where the order of the tables matters: a subquery is run as
+    written, for each row that reaches it, and not reordered.

@@ -27,23 +27,21 @@ use sqlparse::ast::{
 };
 
 use super::index::Picked;
-use super::{Access, Choices, Key, Node, Rows, Target, Window, index, order, query};
+use super::{Access, Cx, Key, Node, Planned, Rows, Target, Window, index, order, query};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Binder, Place, check_supported};
+use crate::sql::expr::bind::{Around, Binder, Place, check_supported};
 use crate::sql::params::Uses;
-use crate::sql::{Error, NameError, Params, names};
+use crate::sql::{Error, NameError, names};
 
-/// Plans an `INSERT`, whose text is `text`.
+/// Plans an `INSERT`, in `cx`.
 pub(super) fn insert<C: Connector>(
-    tx: &Tx<C>,
-    text: &str,
+    cx: &Cx<'_, C>,
     insert: &Insert,
-    params: &Params,
     uses: &mut Uses,
-    choices: &Choices,
 ) -> Result<Node, Error> {
+    let tx = cx.tx;
     let grouped = match &insert.source {
         InsertSource::Values(rows) => {
             for expr in rows.iter().flatten() {
@@ -59,7 +57,8 @@ pub(super) fn insert<C: Connector>(
     let rows = match &insert.source {
         InsertSource::Values(values) => {
             // An expression of `VALUES` names no column.
-            let mut binder = Binder::new(tx.db().collations(), &[], table.name(), params, uses);
+            let collations = tx.db().collations();
+            let mut binder = Binder::new(collations, &[], table.name(), cx.params, uses, cx);
             let mut rows = Vec::with_capacity(values.len());
             for row in values {
                 if row.len() != places.len() {
@@ -79,8 +78,8 @@ pub(super) fn insert<C: Connector>(
             Rows::Values(rows)
         }
         InsertSource::Query(source) => {
-            let (node, spans) =
-                query::checked_with_spans(tx, text, source, grouped, params, uses, choices)?;
+            let Planned { node, spans, .. } =
+                query::checked_with_spans(cx, source, grouped, Around::Nothing(uses))?;
             let output = node.output();
             // A column of `*` or `t.*` is refused at the target's name.
             let star = insert.table.name.span;
@@ -108,13 +107,13 @@ pub(super) fn insert<C: Connector>(
     })
 }
 
-/// Plans an `UPDATE`.
+/// Plans an `UPDATE`, in `cx`.
 pub(super) fn update<C: Connector>(
-    tx: &Tx<C>,
+    cx: &Cx<'_, C>,
     update: &Update,
-    params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
+    let tx = cx.tx;
     for assignment in &update.assignments {
         check_supported(&assignment.value, Place::Elsewhere)?;
     }
@@ -124,7 +123,8 @@ pub(super) fn update<C: Connector>(
     order::check_forms(&update.order_by, update.limit.as_ref(), Place::Elsewhere)?;
     let table = target(tx, &update.table)?;
     let columns = table.columns();
-    let mut binder = Binder::new(tx.db().collations(), columns, table.name(), params, uses);
+    let collations = tx.db().collations();
+    let mut binder = Binder::new(collations, columns, table.name(), cx.params, uses, cx);
     let mut set: Vec<(String, Bound)> = Vec::with_capacity(update.assignments.len());
     for assignment in &update.assignments {
         let ident = &assignment.column;
@@ -141,8 +141,14 @@ pub(super) fn update<C: Connector>(
         check_stored(&columns[p], typed.ty, assignment.value.span)?;
         set.push((name.to_string(), *typed.bound));
     }
-    let collations = tx.db().collations();
-    let picked = selection(&table, collations, &mut binder, update.selection.as_ref())?;
+    let scanned = cx.choices.scanned();
+    let picked = selection(
+        &table,
+        collations,
+        &mut binder,
+        update.selection.as_ref(),
+        scanned,
+    )?;
     let tail = (update.order_by.as_slice(), update.limit.as_ref());
     let read = tail_of(&table, collations, binder, picked, tail)?;
     Ok(Node::Update {
@@ -155,22 +161,29 @@ pub(super) fn update<C: Connector>(
     })
 }
 
-/// Plans a `DELETE`.
+/// Plans a `DELETE`, in `cx`.
 pub(super) fn delete<C: Connector>(
-    tx: &Tx<C>,
+    cx: &Cx<'_, C>,
     delete: &Delete,
-    params: &Params,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
+    let tx = cx.tx;
     if let Some(selection) = &delete.selection {
         check_supported(selection, Place::Elsewhere)?;
     }
     order::check_forms(&delete.order_by, delete.limit.as_ref(), Place::Elsewhere)?;
     let table = target(tx, &delete.table)?;
     let columns = table.columns();
-    let mut binder = Binder::new(tx.db().collations(), columns, table.name(), params, uses);
     let collations = tx.db().collations();
-    let picked = selection(&table, collations, &mut binder, delete.selection.as_ref())?;
+    let mut binder = Binder::new(collations, columns, table.name(), cx.params, uses, cx);
+    let scanned = cx.choices.scanned();
+    let picked = selection(
+        &table,
+        collations,
+        &mut binder,
+        delete.selection.as_ref(),
+        scanned,
+    )?;
     let tail = (delete.order_by.as_slice(), delete.limit.as_ref());
     let read = tail_of(&table, collations, binder, picked, tail)?;
     Ok(Node::Delete {
@@ -251,12 +264,14 @@ fn column_list(table: &Table, list: &[Ident]) -> Result<Vec<usize>, Error> {
 }
 
 /// A write's `WHERE`, bound as a query's is, and the read it gives: through an index
-/// where the same `WHERE` in a query reads through one, else a scan.
+/// where the same `WHERE` in a query reads through one, else a scan, as it always is
+/// when `scanned` (the reference).
 fn selection(
     table: &Table,
     collations: &Collations,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
+    scanned: bool,
 ) -> Result<Picked, Error> {
     let Some(selection) = selection else {
         return Ok(Picked {
@@ -266,6 +281,13 @@ fn selection(
         });
     };
     let filter = query::selection_of(binder, selection)?;
+    if scanned {
+        return Ok(Picked {
+            access: Access::Scan,
+            filter: Some(filter),
+            fixed: Vec::new(),
+        });
+    }
     Ok(index::pick(table, collations, filter))
 }
 

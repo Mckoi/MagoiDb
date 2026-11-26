@@ -45,6 +45,7 @@ fn loops(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<(String, &'static s
             let name = match &s.source {
                 Source::Table(t) => t.name().to_string(),
                 Source::System(t) => t.name().to_string(),
+                Source::Derived(d) => d.name.clone(),
             };
             let read = match &s.read {
                 Reading::Lookup { .. } => "lookup",

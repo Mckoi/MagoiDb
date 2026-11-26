@@ -437,13 +437,10 @@ fn the_name_by_the_rule() {
         "nocol",
         at(text, "nocol"),
     );
-    // A name the table lacks and a subquery inside it: the walk goes into the call.
-    let text = "SELECT f((SELECT 1 FROM t)) FROM nope";
-    assert_unsupported(
-        run(&mut tx, text),
-        "a subquery",
-        Some(at(text, "(SELECT 1 FROM t)")),
-    );
+    // A name the table lacks and a subquery inside it holding a `REGEXP`: the walk goes
+    // into the call, and into the subquery.
+    let text = "SELECT f((SELECT 1 FROM t WHERE s REGEXP 'x')) FROM nope";
+    assert_unsupported(run(&mut tx, text), "REGEXP", Some(at(text, "s REGEXP 'x'")));
 }
 
 /// The refusals of a call, in section 3's order, with their spans.

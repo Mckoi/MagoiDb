@@ -1138,3 +1138,37 @@ fn a_like_reads_the_scans_rows() {
         }
     }
 }
+
+/// A `WHERE` that names a column's alias (`docs/sql-subqueries-plan.md`, section 5) is
+/// answered by the index the column's own name would be: the plan is the same, spans
+/// aside.
+#[test]
+fn an_alias_in_a_where_is_answered_as_its_column() {
+    let (_c, _magoi, db) = setup_tables("sql_picking_alias");
+    make(
+        &db,
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT)",
+            "CREATE INDEX t_a ON t (a)",
+            "INSERT INTO t VALUES (1, 5, 'x'), (2, 6, 'y')",
+        ],
+    );
+    let tx = db.begin().unwrap();
+    for (aliased, written) in [
+        (
+            "SELECT id AS k FROM t WHERE k = 5",
+            "SELECT id AS k FROM t WHERE id = 5",
+        ),
+        (
+            "SELECT a AS k, b FROM t WHERE k BETWEEN 1 AND 5 AND b = 'x'",
+            "SELECT a AS k, b FROM t WHERE a BETWEEN 1 AND 5 AND b = 'x'",
+        ),
+    ] {
+        let plan = |text: &str| {
+            let prepared = sql::prepare(text).unwrap();
+            super::joins::without_spans(&sql::create_plan(&tx, &prepared, &Params::new()).unwrap())
+        };
+        assert_eq!(plan(aliased), plan(written), "{aliased}");
+        assert!(!access(&plan_with(&tx, aliased, &Params::new())).starts_with("Scan"));
+    }
+}

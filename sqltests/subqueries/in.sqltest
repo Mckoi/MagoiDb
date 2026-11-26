@@ -1,0 +1,102 @@
+# x [NOT] IN (subquery) (docs/sql-subqueries-plan.md, section 4): TRUE if x equals a
+# value, else NULL if x or a value is NULL, else FALSE; FALSE over no rows whatever x
+# is, and NOT IN its negation. Compared as x = c would be, c the subquery's one column:
+# an INTEGER against REALs exactly, TEXT by the collation rule with the item's
+# collation as a sort key of it takes it.
+
+setup shop {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, name TEXT);
+    CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y REAL, name TEXT COLLATE nocase);
+    CREATE TABLE e (id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO a VALUES (1, 10, 'ann'), (2, 20, 'bob'), (3, NULL, NULL);
+    INSERT INTO b VALUES (1, 1, 10.0, 'ANN'), (2, 1, 20.5, 'x'), (3, 2, NULL, 'Bob'), (4, NULL, 40.0, NULL);
+}
+
+@setup shop
+test every-case-of-null {
+    SELECT id, id IN (SELECT a_id FROM b), id NOT IN (SELECT a_id FROM b) FROM a;
+    @columns id INTEGER, "id IN (SELECT a_id FROM b)" BOOLEAN, "id NOT IN (SELECT a_id FROM b)" BOOLEAN
+    @rows {
+        1, TRUE, FALSE
+        2, TRUE, FALSE
+        3, NULL, NULL
+    }
+    SELECT id, id IN (SELECT a_id FROM b WHERE a_id IS NOT NULL), id NOT IN (SELECT a_id FROM b WHERE a_id IS NOT NULL) FROM a;
+    @columns id INTEGER, "id IN (SELECT a_id FROM b WHERE a_id IS NOT NULL)" BOOLEAN, "id NOT IN (SELECT a_id FROM b WHERE a_id IS NOT NULL)" BOOLEAN
+    @rows {
+        1, TRUE, FALSE
+        2, TRUE, FALSE
+        3, FALSE, TRUE
+    }
+    SELECT id, x IN (SELECT a_id * 10 FROM b WHERE a_id IS NOT NULL) FROM a;
+    @columns id INTEGER, "x IN (SELECT a_id * 10 FROM b WHERE a_id IS NOT NULL)" BOOLEAN
+    @rows {
+        1, TRUE
+        2, TRUE
+        3, NULL
+    }
+    SELECT id, x IN (SELECT v FROM e), x NOT IN (SELECT v FROM e), NULL IN (SELECT v FROM e) FROM a;
+    @columns id INTEGER, "x IN (SELECT v FROM e)" BOOLEAN, "x NOT IN (SELECT v FROM e)" BOOLEAN, "NULL IN (SELECT v FROM e)" BOOLEAN
+    @rows {
+        1, FALSE, TRUE, FALSE
+        2, FALSE, TRUE, FALSE
+        3, FALSE, TRUE, FALSE
+    }
+    SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b);
+    @columns id INTEGER
+    @rows {}
+}
+
+@setup shop
+test an-integer-against-reals {
+    SELECT id, x IN (SELECT y FROM b) FROM a;
+    @columns id INTEGER, "x IN (SELECT y FROM b)" BOOLEAN
+    @rows {
+        1, TRUE
+        2, NULL
+        3, NULL
+    }
+    SELECT id, CAST(x AS REAL) + 0.5 IN (SELECT y FROM b WHERE y IS NOT NULL) FROM a;
+    @columns id INTEGER, "CAST(x AS REAL) + 0.5 IN (SELECT y FROM b WHERE y IS NOT NULL)" BOOLEAN
+    @rows {
+        1, FALSE
+        2, TRUE
+        3, NULL
+    }
+    SELECT id FROM b WHERE y IN (SELECT x FROM a);
+    @columns id INTEGER
+    @rows {
+        1
+    }
+}
+
+@setup shop
+test the-collations {
+    SELECT 'ann' IN (SELECT name FROM b), 'ANN' IN (SELECT name FROM a), 'ANN' COLLATE nocase IN (SELECT name FROM a) FROM a WHERE id = 1;
+    @columns "'ann' IN (SELECT name FROM b)" BOOLEAN, "'ANN' IN (SELECT name FROM a)" BOOLEAN, "'ANN' COLLATE nocase IN (SELECT name FROM a)" BOOLEAN
+    @rows {
+        TRUE, NULL, TRUE
+    }
+    SELECT id FROM a WHERE name IN (SELECT name FROM b);
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT id FROM a WHERE name COLLATE nocase IN (SELECT name FROM b);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+}
+
+@setup shop
+test the-types-and-the-columns {
+    SELECT id FROM a WHERE name IN (SELECT a_id FROM b);
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`IN` takes values of one type" TEXT, INTEGER
+    SELECT id FROM a WHERE id IN (SELECT id, a_id FROM b);
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column after IN"
+    SELECT id FROM a WHERE (id IN (SELECT a_id FROM b)) IN (SELECT TRUE FROM e);
+    @columns id INTEGER
+    @rows {}
+}

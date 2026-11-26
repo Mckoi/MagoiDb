@@ -59,6 +59,7 @@ folders!(
     refused,
     schema,
     select,
+    subqueries,
     system,
     transactions,
     writes,

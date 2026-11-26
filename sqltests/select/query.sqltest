@@ -173,14 +173,44 @@ test expressions-as-items {
     }
 }
 
+# A WHERE finds a select item's alias, after a column of the name
+# (docs/sql-subqueries-plan.md, section 5).
 @setup people
-test an-alias-names-the-column-and-nothing-else {
+test a-where-finds-an-alias-after-a-column {
     SELECT id AS n FROM people WHERE n = 1;
-                                     ^
-    @error Name NoColumn "n"
+    @columns n INTEGER
+    @rows {
+        1
+    }
     SELECT name AS id FROM people WHERE id = 1;
     @columns id TEXT
     @rows {
         'Ann'
     }
+}
+
+# A WHERE finds an alias by the rule of names, a column of the name first; two aliases of
+# one name are ambiguous; an alias of an aggregate is refused there as an aggregate is;
+# a select item does not find another's, nor a LIMIT one (docs/sql-subqueries-plan.md,
+# section 5).
+@setup people
+test where-an-alias-is-found {
+    SELECT id AS n, name AS who FROM people WHERE WHO = 'Ann' OR N = 2;
+    @columns n INTEGER, who TEXT
+    @rows {
+        1, 'Ann'
+        2, 'Bob'
+    }
+    SELECT id AS n, name AS n FROM people WHERE n = 1;
+                                                ^
+    @error Name Ambiguous "n"
+    SELECT count(*) AS n FROM people WHERE n > 0;
+                                           ^
+    @error Invalid "an aggregate function in `WHERE`"
+    SELECT id AS n, n + 1 FROM people;
+                    ^
+    @error Name NoColumn "n"
+    SELECT id AS n FROM people LIMIT n;
+                                     ^
+    @error Name NoColumn "n"
 }

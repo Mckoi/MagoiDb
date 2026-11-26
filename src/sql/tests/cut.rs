@@ -14,7 +14,7 @@ use super::compare::{Number, edges};
 use super::support::setup_tables;
 use crate::model::tables::{Collations, Column, Index, TableDef, Type, Value};
 use crate::sql::Span;
-use crate::sql::expr::eval::is_true;
+use crate::sql::expr::eval::{Env, is_true};
 use crate::sql::expr::{Bound, By, CompareOp};
 use crate::sql::plan::index::{Cut, Gives, Limit, Usable, gives, ranges, walk};
 
@@ -123,7 +123,7 @@ fn the_cut_gives_what_the_evaluator_gives() {
                     let want = is_true(
                         &compare(op, Bound::Const(x.clone()), k.clone()),
                         &[],
-                        &collations,
+                        &Env::plain(&collations),
                     )
                     .unwrap();
                     assert_eq!(
@@ -261,7 +261,9 @@ fn the_cut_through_an_index() {
                     let conjunct = compare(op, Bound::Column(column), k.clone());
                     let want: Vec<u64> = rows
                         .iter()
-                        .filter(|(_, values)| is_true(&conjunct, values, &collations).unwrap())
+                        .filter(|(_, values)| {
+                            is_true(&conjunct, values, &Env::plain(&collations)).unwrap()
+                        })
                         .map(|(id, _)| *id)
                         .collect();
                     assert_eq!(by_index, want, "{} {op:?} {k:?} in {}", name, index.name());

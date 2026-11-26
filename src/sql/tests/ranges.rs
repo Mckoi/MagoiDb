@@ -24,8 +24,8 @@ use sqlparse::ast::Statement;
 
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
-use crate::sql::expr::bind::Binder;
-use crate::sql::expr::eval::is_true;
+use crate::sql::expr::bind::{Binder, NoSubqueries};
+use crate::sql::expr::eval::{Env, is_true};
 use crate::sql::expr::{Bound, By, CompareOp};
 use crate::sql::plan::index::{Limit, Walk, conjuncts, ranges, usable, walk};
 use crate::sql::{Params, Span};
@@ -118,6 +118,7 @@ fn bind_where(tx: &Tx<Sim>, table: &Table, where_text: &str, params: &Params) ->
         "t",
         params,
         &mut uses,
+        &NoSubqueries,
     );
     match binder.bind(selection) {
         Ok(typed) => *typed.bound,
@@ -364,7 +365,7 @@ fn is_null(c: usize, negated: bool) -> Bound {
 /// Whether `row` is one the walk describes, by the evaluator: its index columns equal
 /// to one of the points of each column that has them, and the next within the bounds.
 fn described(walk: &Walk, index: &[usize], row: &[Value], collations: &Collations) -> bool {
-    let holds = |bound: Bound| is_true(&bound, row, collations).unwrap();
+    let holds = |bound: Bound| is_true(&bound, row, &Env::plain(collations)).unwrap();
     for (points, &c) in walk.points.iter().zip(index) {
         let equal = |p: &Value| {
             if p.is_null() {
@@ -486,7 +487,7 @@ fn check_index(
         let all_true = |values: &[Value]| {
             conjuncts
                 .iter()
-                .all(|c| is_true(c, values, collations).unwrap())
+                .all(|c| is_true(c, values, &Env::plain(collations)).unwrap())
         };
         for (id, values) in &rows {
             assert_eq!(
@@ -499,7 +500,7 @@ fn check_index(
             }
             if found.contains(id) {
                 for &i in &walk.answered {
-                    let answered = is_true(&conjuncts[i], values, collations).unwrap();
+                    let answered = is_true(&conjuncts[i], values, &Env::plain(collations)).unwrap();
                     assert!(answered, "row {id} fails {:?}: {what}", conjuncts[i]);
                 }
             }

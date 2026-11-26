@@ -1,0 +1,122 @@
+# Each made read (docs/sql-subqueries-plan.md, section 8) by its rows, against the same
+# statement on a table with no index: a script cannot see a plan, so the twins are held
+# to one answer. `p` has indexes on `a` and on `(k, b)`; `q` the same rows and none.
+
+setup twins {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, k INTEGER);
+    CREATE INDEX p_a ON p (a);
+    CREATE INDEX p_k ON p (k, b);
+    CREATE TABLE q (id INTEGER, a INTEGER, b INTEGER, k INTEGER);
+    CREATE TABLE v (x INTEGER);
+    INSERT INTO p VALUES (1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 0), (4, 4, 4, 1), (5, 5, 5, 2),
+        (6, 6, 6, 0), (7, 7, 0, 1), (8, 8, 1, 2), (9, 9, 2, 0), (10, NULL, NULL, NULL);
+    INSERT INTO q SELECT * FROM p;
+    INSERT INTO v VALUES (2), (4), (NULL), (4);
+}
+
+@setup twins
+test a-scalar-subquerys-value {
+    SELECT id FROM p WHERE a = (SELECT max(x) FROM v);
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    SELECT id FROM q WHERE a = (SELECT max(x) FROM v);
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE a BETWEEN (SELECT min(x) FROM v) AND (SELECT max(x) FROM v) + 1;
+    @columns id INTEGER
+    @rows {
+        2
+        3
+        4
+        5
+    }
+    SELECT id FROM q WHERE a BETWEEN (SELECT min(x) FROM v) AND (SELECT max(x) FROM v) + 1;
+    @columns id INTEGER
+    @rows {
+        2
+        3
+        4
+        5
+    }
+    SELECT id FROM p WHERE a = (SELECT x FROM v WHERE x IS NULL);
+    @columns id INTEGER
+    @rows {}
+}
+
+@setup twins
+test a-set {
+    SELECT id FROM p WHERE a IN (SELECT x FROM v);
+    @columns id INTEGER
+    @rows {
+        2
+        4
+    }
+    SELECT id FROM q WHERE a IN (SELECT x FROM v);
+    @columns id INTEGER
+    @rows {
+        2
+        4
+    }
+    SELECT id FROM p WHERE k = 1 AND b IN (SELECT x FROM v WHERE x > 2);
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    SELECT id FROM q WHERE k = 1 AND b IN (SELECT x FROM v WHERE x > 2);
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE a NOT IN (SELECT x FROM v WHERE x IS NOT NULL) AND a IN (SELECT x + 1 FROM v);
+    @columns id INTEGER
+    @rows {
+        3
+        5
+    }
+    SELECT id FROM q WHERE a NOT IN (SELECT x FROM v WHERE x IS NOT NULL) AND a IN (SELECT x + 1 FROM v);
+    @columns id INTEGER
+    @rows {
+        3
+        5
+    }
+}
+
+@setup twins
+test a-captured-value {
+    SELECT v.x, (SELECT count(*) FROM p WHERE p.a = v.x) FROM v;
+    @columns x INTEGER, "(SELECT count(*) FROM p WHERE p.a = v.x)" INTEGER
+    @rows {
+        2, 1
+        4, 1
+        4, 1
+        NULL, 0
+    }
+    SELECT v.x, (SELECT count(*) FROM q WHERE q.a = v.x) FROM v;
+    @columns x INTEGER, "(SELECT count(*) FROM q WHERE q.a = v.x)" INTEGER
+    @rows {
+        2, 1
+        4, 1
+        4, 1
+        NULL, 0
+    }
+    SELECT v.x, (SELECT max(id) FROM p WHERE p.k = v.x - 3 AND p.b > v.x - 4) FROM v;
+    @columns x INTEGER, "(SELECT max(id) FROM p WHERE p.k = v.x - 3 AND p.b > v.x - 4)" INTEGER
+    @rows {
+        2, NULL
+        4, 4
+        4, 4
+        NULL, NULL
+    }
+    SELECT v.x, (SELECT max(id) FROM q WHERE q.k = v.x - 3 AND q.b > v.x - 4) FROM v;
+    @columns x INTEGER, "(SELECT max(id) FROM q WHERE q.k = v.x - 3 AND q.b > v.x - 4)" INTEGER
+    @rows {
+        2, NULL
+        4, 4
+        4, 4
+        NULL, NULL
+    }
+}

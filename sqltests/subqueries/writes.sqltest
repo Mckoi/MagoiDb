@@ -1,0 +1,93 @@
+# Subqueries in writes (docs/sql-subqueries-plan.md, section 12): in a value, an
+# assignment, a WHERE and a sort key; a write gathers before it applies, so a subquery
+# that reads the target sees it as the statement found it.
+
+setup shop {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y INTEGER);
+    INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
+    INSERT INTO b VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, NULL, 400);
+}
+
+@setup shop
+test each-place {
+    INSERT INTO a VALUES (4, (SELECT max(y) FROM b));
+    @changed 1
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 10
+        2, 20
+        3, 30
+        4, 400
+    }
+    UPDATE a SET x = (SELECT max(y) FROM b WHERE b.a_id = a.id) WHERE id IN (SELECT a_id FROM b);
+    @changed 2
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 200
+        2, 300
+        3, 30
+        4, 400
+    }
+    DELETE FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id) ORDER BY id LIMIT 1;
+    @changed 1
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 200
+        2, 300
+        4, 400
+    }
+}
+
+@setup shop
+test the-target-as-found {
+    UPDATE a SET x = (SELECT max(x) FROM a) + 1;
+    @changed 3
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 31
+        2, 31
+        3, 31
+    }
+}
+
+# Each row's subquery reads every row as the statement found it, where SQLite's reads the
+# rows already written: 50, 40, 30 here, 50, 80, 130 in SQLite.
+@setup shop
+test the-others-as-found {
+    UPDATE a SET x = (SELECT sum(o.x) FROM a o WHERE o.id <> a.id);
+    @changed 3
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 50
+        2, 40
+        3, 30
+    }
+    DELETE FROM a WHERE x > (SELECT avg(x) FROM a);
+    @changed 1
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        2, 40
+        3, 30
+    }
+}
+
+@setup shop
+test a-refused-write-changes-nothing {
+    UPDATE a SET x = (SELECT y FROM b WHERE b.a_id = a.id);
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a value stands"
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 10
+        2, 20
+        3, 30
+    }
+}

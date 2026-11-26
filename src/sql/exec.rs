@@ -27,20 +27,29 @@
 //! **An aggregate query and `SELECT DISTINCT`** (`docs/sql-aggregates-plan.md`, section
 //! 12) take the path of [`group`]: every row the `WHERE` keeps, read in row id order,
 //! gathered into groups or kept once, and only then sorted and cut.
+//!
+//! **Subqueries** (`docs/sql-subqueries-plan.md`, section 15) are run by the [`Runner`]
+//! of [`subquery`], one a statement, made before its first read and dropped before a
+//! write's batch call; every evaluation here takes its [`Env`]. A read whose ranges are
+//! made when it opens ([`Access::Made`]) makes them from that environment, and a subquery
+//! in `FROM` ([`Source::Derived`]) is read from the rows the runner keeps.
 
 mod group;
 pub(super) mod join;
 mod order;
+mod subquery;
 
 use std::ops::{self, ControlFlow};
 
 use super::expr::Bound;
-use super::expr::eval::{eval, is_true};
+use super::expr::eval::{Env, eval, is_true};
 use super::names;
+use super::plan::index::{Made, Template, ranges_for};
 use super::plan::{Access, Fill, Ids, Key, Node, Output, Plan, Range, Rows, Source, Step, Window};
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
-use crate::model::tables::{self, Collations, Table, TableDef, Tx, Value};
+use crate::model::tables::{self, Table, TableDef, Tx, Value};
+use subquery::Runner;
 
 /// How many times fewer than the table's rows the ids gathered must be for each to be
 /// read by its id: set from the turns of one search of the rows record
@@ -104,7 +113,10 @@ pub(super) fn run_held<C: Connector>(
             tx.drop_table(&name)?;
             Ok(ResultSet::empty())
         }
-        node @ (Node::Query { .. } | Node::Join { .. }) => query(tx, &node, limits),
+        node @ (Node::Query { .. } | Node::Join { .. }) => {
+            let runner = Runner::new(tx, limits);
+            query(tx, &node, &runner.env(), limits)
+        }
         Node::Insert { table, rows } => insert(tx, &table.0, rows, limits),
         Node::Update {
             table,
@@ -121,7 +133,7 @@ pub(super) fn run_held<C: Connector>(
                 order: &order,
                 window,
             };
-            update(tx, &table.0, &read, &set)
+            update(tx, &table.0, &read, &set, limits)
         }
         Node::Delete {
             table,
@@ -137,27 +149,28 @@ pub(super) fn run_held<C: Connector>(
                 order: &order,
                 window,
             };
-            delete(tx, &table.0, &read)
+            delete(tx, &table.0, &read, limits)
         }
         Node::Nothing => Ok(ResultSet::empty()),
     }
 }
 
 /// An `INSERT`: every row gathered, each value evaluated or the source query run
-/// whole, and then one `Tx::insert_rows`.
+/// whole, every subquery of either run, and then one `Tx::insert_rows`.
 fn insert<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
     rows: Rows,
     limits: Limits,
 ) -> Result<ResultSet, Error> {
-    let collations = tx.db().collations();
+    let runner = Runner::new(tx, limits);
+    let env = runner.env();
     let gathered: Vec<Vec<Value>> = match rows {
         Rows::Values(rows) => rows
             .iter()
             .map(|row| {
                 row.iter()
-                    .map(|value| match eval(value, &[], collations) {
+                    .map(|value| match eval(value, &[], &env) {
                         Ok(value) => Ok(value.into_owned()),
                         Err(err) => Err(*err),
                     })
@@ -168,7 +181,7 @@ fn insert<C: Connector>(
             query: node,
             places,
         } => {
-            let result = query(tx, &node, limits)?;
+            let result = query(tx, &node, &env, limits)?;
             result
                 .into_rows()
                 .into_iter()
@@ -184,6 +197,7 @@ fn insert<C: Connector>(
                 .collect()
         }
     };
+    drop(runner);
     tx.insert_rows(table, &gathered)?;
     Ok(ResultSet::changed(gathered.len() as u64))
 }
@@ -222,10 +236,12 @@ impl Input<'_> {
 }
 
 /// The rows of `input` its filter keeps, each given to `each`, which can stop the read:
-/// a source's as its access reads them, a join's in the loops' order.
+/// a source's as its access reads them, a join's in the loops' order; every expression
+/// evaluated in `env`.
 pub(super) fn input_rows<C: Connector>(
     tx: &Tx<C>,
     input: Input<'_>,
+    env: &Env<'_>,
     limits: Limits,
     mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
@@ -234,18 +250,15 @@ pub(super) fn input_rows<C: Connector>(
             source,
             access,
             filter,
-        } => {
-            let collations = tx.db().collations();
-            read(tx, source, access, limits.factor, |_id, row| {
-                if keeps(filter, &row, collations)? {
-                    each(row)
-                } else {
-                    Ok(ControlFlow::Continue(()))
-                }
-            })
-        }
+        } => read(tx, source, access, env, limits.factor, |_id, row| {
+            if keeps(filter, &row, env)? {
+                each(row)
+            } else {
+                Ok(ControlFlow::Continue(()))
+            }
+        }),
         Input::Join { steps, fills } => {
-            join::rows(tx, steps, fills, limits.factor, limits.budget, each)
+            join::rows(tx, steps, fills, *env, limits.factor, limits.budget, each)
         }
     }
 }
@@ -267,86 +280,120 @@ impl Read<'_> {
     }
 }
 
-/// The rows of `source` that `read` takes, each given to `each` with its id: with no
-/// tail as the access reads them, every row the filter keeps; with one, the window's
-/// rows in their order ([`order::rows`]).
+/// The rows of `source` that `read` takes, each given to `each` with its id, which can
+/// stop them: with no tail as the access reads them, every row the filter keeps; with
+/// one, the window's rows in their order ([`order::rows`]).
 fn taken<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     read: &Read<'_>,
-    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<(), Error>,
+    env: &Env<'_>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     if read.has_tail() {
-        for (id, row) in order::rows(tx, source, read)? {
-            each(id, row)?;
+        for (id, row) in order::rows(tx, source, read, env)? {
+            if each(id, row)?.is_break() {
+                break;
+            }
         }
         return Ok(());
     }
-    let collations = tx.db().collations();
-    self::read(tx, source, read.access, read.factor, |id, row| {
-        if keeps(read.filter, &row, collations)? {
-            each(id, row)?;
+    self::read(tx, source, read.access, env, read.factor, |id, row| {
+        if keeps(read.filter, &row, env)? {
+            each(id, row)
+        } else {
+            Ok(ControlFlow::Continue(()))
         }
-        Ok(ControlFlow::Continue(()))
     })
 }
 
 /// Whether `filter` keeps `row`: no filter keeps every row, and one keeps a row it
 /// makes TRUE.
-fn keeps(filter: Option<&Bound>, row: &[Value], collations: &Collations) -> Result<bool, Error> {
+fn keeps(filter: Option<&Bound>, row: &[Value], env: &Env<'_>) -> Result<bool, Error> {
     match filter {
-        Some(filter) => is_true(filter, row, collations).map_err(|e| *e),
+        Some(filter) => is_true(filter, row, env).map_err(|e| *e),
         None => Ok(true),
     }
 }
 
 /// An `UPDATE`: for each row it takes, its id and each assignment's value, evaluated
-/// against the row as read; then one `Tx::update_rows`.
+/// against the row as read, every subquery run; then one `Tx::update_rows`.
 fn update<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
     read: &Read<'_>,
     set: &[(String, Bound)],
+    limits: Limits,
 ) -> Result<ResultSet, Error> {
-    let collations = tx.db().collations();
     let mut gathered = Vec::new();
     let source = Source::Table(table.clone());
-    taken(tx, &source, read, |id, row| {
+    let runner = Runner::new(tx, limits);
+    let env = runner.env();
+    taken(tx, &source, read, &env, |id, row| {
         let values = set
             .iter()
-            .map(|(_, value)| match eval(value, &row, collations) {
+            .map(|(_, value)| match eval(value, &row, &env) {
                 Ok(value) => Ok(value.into_owned()),
                 Err(err) => Err(*err),
             })
             .collect::<Result<_, Error>>()?;
         gathered.push((id.expect("a table's rows have ids"), values));
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     })?;
+    drop(runner);
     let columns: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
     tx.update_rows(table, &columns, &gathered)?;
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
-/// A `DELETE`: the id of each row it takes; then one `Tx::delete_rows`.
+/// A `DELETE`: the id of each row it takes, every subquery run; then one
+/// `Tx::delete_rows`.
 fn delete<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
     read: &Read<'_>,
+    limits: Limits,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
     let source = Source::Table(table.clone());
-    taken(tx, &source, read, |id, _row| {
+    let runner = Runner::new(tx, limits);
+    taken(tx, &source, read, &runner.env(), |id, _row| {
         gathered.push(id.expect("a table's rows have ids"));
-        Ok(())
+        Ok(ControlFlow::Continue(()))
     })?;
+    drop(runner);
     tx.delete_rows(table, &gathered)?;
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
 /// A query, `node`, a [`Node::Query`] or a [`Node::Join`]: the rows of its source it
-/// takes, each made from its outputs. A query that fails gives no rows: the error is
-/// the result.
-fn query<C: Connector>(tx: &Tx<C>, node: &Node, limits: Limits) -> Result<ResultSet, Error> {
+/// takes, each made from its outputs, in `env`. A query that fails gives no rows: the
+/// error is the result.
+fn query<C: Connector>(
+    tx: &Tx<C>,
+    node: &Node,
+    env: &Env<'_>,
+    limits: Limits,
+) -> Result<ResultSet, Error> {
+    let mut rows = Vec::new();
+    query_each(tx, node, env, limits, |row| {
+        rows.push(row);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(result_of(node.output(), rows))
+}
+
+/// The result rows of `node`, a [`Node::Query`] or a [`Node::Join`], each given to
+/// `each`, which can stop them, in `env`: a query with no sort and no grouping gives its
+/// rows as it reads them, so that stopping them stops the read; one that sorts or groups
+/// reads everything first (`docs/sql-subqueries-plan.md`, section 7).
+pub(super) fn query_each<C: Connector>(
+    tx: &Tx<C>,
+    node: &Node,
+    env: &Env<'_>,
+    limits: Limits,
+    mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
     let factor = limits.factor;
     if let Node::Join {
         steps,
@@ -360,23 +407,20 @@ fn query<C: Connector>(tx: &Tx<C>, node: &Node, limits: Limits) -> Result<Result
     {
         let input = Input::Join { steps, fills };
         if group.is_some() || distinct.is_some() {
-            return group::query(tx, node, input, limits);
+            return group::query(tx, node, input, env, limits, each);
         }
-        let collations = tx.db().collations();
         if order.is_empty() && window.is_none() {
             // With no tail, each row's outputs as it comes, as for one table.
-            let mut rows = Vec::new();
-            input_rows(tx, input, limits, |row| {
-                rows.push(outputs(output, &row, collations)?);
-                Ok(ControlFlow::Continue(()))
-            })?;
-            return Ok(result_of(output, rows));
+            return input_rows(tx, input, env, limits, |row| {
+                each(outputs(output, &row, env)?)
+            });
         }
-        let rows = order::joined(tx, input, order, *window, limits)?
-            .iter()
-            .map(|row| outputs(output, row, collations))
-            .collect::<Result<_, _>>()?;
-        return Ok(result_of(output, rows));
+        for row in order::joined(tx, input, order, *window, env, limits)? {
+            if each(outputs(output, &row, env)?)?.is_break() {
+                break;
+            }
+        }
+        return Ok(());
     }
     let Node::Query {
         source,
@@ -397,7 +441,7 @@ fn query<C: Connector>(tx: &Tx<C>, node: &Node, limits: Limits) -> Result<Result
             access,
             filter: filter.as_ref(),
         };
-        return group::query(tx, node, input, limits);
+        return group::query(tx, node, input, env, limits, each);
     }
     let read = Read {
         access,
@@ -406,20 +450,16 @@ fn query<C: Connector>(tx: &Tx<C>, node: &Node, limits: Limits) -> Result<Result
         order,
         window: *window,
     };
-    let collations = tx.db().collations();
-    let mut rows = Vec::new();
-    taken(tx, source, &read, |_id, row| {
-        rows.push(outputs(output, &row, collations)?);
-        Ok(())
-    })?;
-    Ok(result_of(output, rows))
+    taken(tx, source, &read, env, |_id, row| {
+        each(outputs(output, &row, env)?)
+    })
 }
 
 /// The outputs of `row`, a result row.
-fn outputs(output: &[Output], row: &[Value], collations: &Collations) -> Result<Vec<Value>, Error> {
+fn outputs(output: &[Output], row: &[Value], env: &Env<'_>) -> Result<Vec<Value>, Error> {
     output
         .iter()
-        .map(|o| match eval(&o.value, row, collations) {
+        .map(|o| match eval(&o.value, row, env) {
             Ok(value) => Ok(value.into_owned()),
             Err(err) => Err(*err),
         })
@@ -447,19 +487,12 @@ fn read<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     access: &Access,
+    env: &Env<'_>,
     factor: u64,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     match (source, access) {
-        (Source::Table(table), Access::Scan) => {
-            for item in tx.rows(table, 0)? {
-                let (id, values) = item?;
-                note::walked();
-                if each(Some(id), values)?.is_break() {
-                    break;
-                }
-            }
-        }
+        (Source::Table(table), Access::Scan) => scan(tx, table, each)?,
         (Source::System(table), Access::Scan) => {
             let schemas = names::schemas(tx, table.reads_schemas())?;
             for row in table.rows(&schemas) {
@@ -468,14 +501,64 @@ fn read<C: Connector>(
                 }
             }
         }
+        (Source::Derived(derived), Access::Scan) => {
+            let rows = env.subqueries.derived(derived)?;
+            for row in rows.iter() {
+                if each(None, row.clone())?.is_break() {
+                    break;
+                }
+            }
+        }
         (Source::Table(table), Access::Index { index, ranges, ids }) => {
             read_index(tx, table, index, ranges, *ids, factor, each)?
         }
-        (Source::System(_), Access::Index { .. }) => {
-            unreachable!("a system table has no index")
+        (Source::Table(table), Access::Made { index, values, ids }) => {
+            match made(tx, table, index, values, &[], env)? {
+                Made::Nothing => {}
+                Made::Scan => scan(tx, table, each)?,
+                Made::Ranges(ranges) => read_index(tx, table, index, &ranges, *ids, factor, each)?,
+            }
+        }
+        (Source::System(_) | Source::Derived(_), Access::Index { .. } | Access::Made { .. }) => {
+            unreachable!("a system table and a subquery in FROM have no index")
         }
     }
     Ok(())
+}
+
+/// Every row of `table` in row id order, each given to `each` until it answers
+/// [`ControlFlow::Break`].
+fn scan<C: Connector>(
+    tx: &Tx<C>,
+    table: &Table,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    for item in tx.rows(table, 0)? {
+        let (id, values) = item?;
+        note::walked();
+        if each(Some(id), values)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// What a made read of `index` of `table` reads when it opens
+/// (`docs/sql-subqueries-plan.md`, section 8): `values` put in, from `row`, the joined row,
+/// and from `env`; the table's length read only for a set.
+pub(super) fn made<C: Connector>(
+    tx: &Tx<C>,
+    table: &Table,
+    index: &str,
+    values: &[Template],
+    row: &[Value],
+    env: &Env<'_>,
+) -> Result<Made, Error> {
+    let ix = (table.indexes())
+        .find(|ix| ix.name() == index)
+        .expect("the plan's index is the table's");
+    let mut length = || Ok(tx.index_len(table, index)?);
+    ranges_for(ix, table.columns(), values, row, env, &mut length)
 }
 
 /// The rows of the ranges of `index`, which never overlap, so that no id comes twice:
@@ -632,6 +715,7 @@ pub(super) mod note {
         static BY_ID: Cell<u64> = const { Cell::new(0) };
         static WALKED: Cell<u64> = const { Cell::new(0) };
         static LENGTHS: Cell<u64> = const { Cell::new(0) };
+        static RUNS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// A table's length read by the planner of a join.
@@ -656,6 +740,18 @@ pub(super) mod note {
     pub(super) fn walked() {
         #[cfg(test)]
         WALKED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// A run of a subquery (`docs/sql-subqueries-plan.md`, section 7).
+    pub(super) fn run() {
+        #[cfg(test)]
+        RUNS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The runs of subqueries since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn runs() -> u64 {
+        RUNS.replace(0)
     }
 
     /// The rows read by id and walked since the last call, on this thread.

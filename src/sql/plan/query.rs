@@ -29,36 +29,35 @@
 //! dispatch.
 
 use sqlparse::Span;
-use sqlparse::ast::{Expr, ExprKind, JoinKind, QualifiedName, Query, Select, SelectItem, TableRef};
+use sqlparse::ast::{
+    Expr, ExprKind, Ident, JoinKind, QualifiedName, Query, Select, SelectItem, TableRef,
+};
 
 use super::index::Picked;
 use super::join::{Joined, Written};
-use super::{Access, Choices, Node, Output, Source, group, index, join, order};
+use super::{Access, Cx, Node, Output, Planned, Source, group, index, join, order};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Tx, Type};
 use crate::sql::expr::Bound;
-use crate::sql::expr::bind::{Alias, Binder, Part, Place, check_supported};
+use crate::sql::expr::bind::{Alias, Around, Binder, Origin, Part, Place, check_supported};
 use crate::sql::params::Uses;
-use crate::sql::{Error, NameError, Params, names};
+use crate::sql::{Error, NameError, names};
 
-/// Plans `query`, whose text is `text`, against `tx`, with the values of `params`,
-/// marking those used in `uses`.
+/// Plans `query`, a statement's, in `cx`, marking the values used in `uses`.
 pub(super) fn query<C: Connector>(
-    tx: &Tx<C>,
-    text: &str,
+    cx: &Cx<'_, C>,
     query: &Query,
-    params: &Params,
     uses: &mut Uses,
-    choices: &Choices,
 ) -> Result<Node, Error> {
     let grouped = check(query)?;
-    checked(tx, text, query, grouped, params, uses, choices)
+    checked(cx, query, grouped, Around::Nothing(uses))
 }
 
 /// Refuses what the layer does not run in `query`, reading nothing: its parts in the
-/// order written, then the forms of its expressions. Gives whether it is an aggregate
-/// query: one with a `GROUP BY`, or an aggregate in a select item.
-pub(super) fn check(query: &Query) -> Result<bool, Error> {
+/// order written, then the forms of its expressions, a subquery in them checked whole
+/// where it stands. Gives whether it is an aggregate query: one with a `GROUP BY`, or an
+/// aggregate in a select item.
+pub(in crate::sql) fn check(query: &Query) -> Result<bool, Error> {
     check_parts(query)?;
     let grouped = check_forms(&query.select)?;
     let place = if grouped {
@@ -70,33 +69,32 @@ pub(super) fn check(query: &Query) -> Result<bool, Error> {
     Ok(grouped)
 }
 
-/// Plans `query`, which [`check`] has let through and found `grouped` or not.
+/// Plans `query`, which [`check`] has let through and found `grouped` or not, with
+/// `around` it.
 pub(super) fn checked<C: Connector>(
-    tx: &Tx<C>,
-    text: &str,
+    cx: &Cx<'_, C>,
     query: &Query,
     grouped: bool,
-    params: &Params,
-    uses: &mut Uses,
-    choices: &Choices,
+    around: Around<'_>,
 ) -> Result<Node, Error> {
-    Ok(checked_with_spans(tx, text, query, grouped, params, uses, choices)?.0)
+    Ok(checked_with_spans(cx, query, grouped, around)?.node)
 }
 
-/// [`checked`], and for each result column the span of its select item's expression,
-/// `None` for a column of `*` or `t.*`: what an `INSERT` refuses a type at.
+/// [`checked`], and for each result column where its collation comes from and the span
+/// of its select item's expression, `None` for a column of `*` or `t.*`: what an
+/// `INSERT` refuses a type at.
 pub(super) fn checked_with_spans<C: Connector>(
-    tx: &Tx<C>,
-    text: &str,
+    cx: &Cx<'_, C>,
     query: &Query,
     grouped: bool,
-    params: &Params,
-    uses: &mut Uses,
-    choices: &Choices,
-) -> Result<(Node, Vec<Option<Span>>), Error> {
-    let written = sources(tx, &query.select)?;
+    around: Around<'_>,
+) -> Result<Planned, Error> {
+    let tx = cx.tx;
+    let text = cx.text;
+    let mut around = around;
+    let written = sources(cx, &query.select, &mut around)?;
     if written.len() > 1 {
-        return join::planned(tx, text, query, grouped, written, params, uses, choices);
+        return join::planned(cx, query, grouped, written, around);
     }
     let Written {
         source,
@@ -107,7 +105,7 @@ pub(super) fn checked_with_spans<C: Connector>(
     let select = &query.select;
     let columns = source.columns();
     let collations = tx.db().collations();
-    let mut binder = Binder::new(collations, &columns, &goes_by, params, uses);
+    let mut binder = Binder::new(collations, &columns, &goes_by, cx.params, around, cx);
     if grouped {
         binder.grouping();
     }
@@ -136,6 +134,8 @@ pub(super) fn checked_with_spans<C: Connector>(
         None => None,
     };
     let spans = std::mem::take(&mut made.spans);
+    let origins = std::mem::take(&mut made.origins);
+    let scanned = cx.choices.scanned();
     if grouped || made.distinct.is_some() {
         let before = group::Before {
             grouped,
@@ -143,17 +143,22 @@ pub(super) fn checked_with_spans<C: Connector>(
             filter,
             distinct: made.distinct,
         };
-        let node = group::planned(source, binder, collations, query, before)?;
-        return Ok((node, spans));
+        let node = group::planned(source, binder, collations, query, before, scanned)?;
+        return Ok(Planned {
+            node,
+            origins,
+            spans,
+        });
     }
     binder.part(Part::Having);
     let keys = order::keys(&mut binder, collations, &query.order_by)?;
     let mut binder = binder.without_columns();
     let window = order::window(&mut binder, collations, query.limit.as_ref())?;
-    // A system table has no index, and is always scanned.
+    // A system table has no index, and is always scanned; so is every table of the
+    // reference.
     let table = match &source {
-        Source::Table(table) => Some(table),
-        Source::System(_) => None,
+        Source::Table(table) if !scanned => Some(table),
+        _ => None,
     };
     let picked = match (table, filter) {
         (Some(table), Some(filter)) => index::pick(table, collations, filter),
@@ -174,7 +179,11 @@ pub(super) fn checked_with_spans<C: Connector>(
         group: None,
         distinct: None,
     };
-    Ok((node, spans))
+    Ok(Planned {
+        node,
+        origins,
+        spans,
+    })
 }
 
 /// A `WHERE`, of a query or a write, bound: BOOLEAN or an untyped NULL, else
@@ -214,11 +223,12 @@ pub(in crate::sql) fn flat(select: &Select) -> Vec<(&TableRef, Option<Joined>, O
 }
 
 /// Refuses the first part of the query the layer does not run, in the order written:
-/// in `FROM`, each source's table (a subquery) and kind of join (`FULL`); then `UNION`.
+/// in `FROM`, each source's table, a subquery there checked whole in its place, and kind
+/// of join (`FULL`); then `UNION`.
 fn check_parts(query: &Query) -> Result<(), Error> {
     for (table, joined, _) in flat(&query.select) {
-        if let TableRef::Subquery { alias, .. } = table {
-            return unsupported("a subquery in FROM", Some(alias.span));
+        if let TableRef::Subquery { subquery, .. } = table {
+            check(subquery)?;
         }
         if joined.is_none() {
             return unsupported("FULL JOIN", Some(table_span(table)));
@@ -266,16 +276,35 @@ fn check_forms(select: &Select) -> Result<bool, Error> {
     Ok(grouped)
 }
 
-/// Every source of `FROM` in the order written, each table found from left to right;
-/// then a source that goes by the name an earlier one goes by, without regard to ASCII
-/// case, refused at its alias, or at its name if it has none.
-fn sources<'q, C: Connector>(tx: &Tx<C>, select: &'q Select) -> Result<Vec<Written<'q>>, Error> {
+/// Every source of `FROM` in the order written, each table found and each subquery
+/// planned from left to right, a subquery seeing nothing outside itself and the
+/// statement's uses through `around`; then a source that goes by the name an earlier one
+/// goes by, without regard to ASCII case, refused at its alias, or at its name if it has
+/// none.
+fn sources<'q, C: Connector>(
+    cx: &Cx<'_, C>,
+    select: &'q Select,
+    around: &mut Around<'_>,
+) -> Result<Vec<Written<'q>>, Error> {
     let mut written = Vec::new();
     for (table, joined, on) in flat(select) {
-        let TableRef::Table { name, alias } = table else {
-            unreachable!("check_parts refuses a subquery in FROM");
+        let joined = joined.expect("check_parts refuses a FULL join");
+        let (name, alias) = match table {
+            TableRef::Table { name, alias } => (name, alias),
+            TableRef::Subquery { subquery, alias } => {
+                let source = derived(cx, subquery, alias, around.uses())?;
+                written.push(Written {
+                    source,
+                    goes_by: alias.name.to_string(),
+                    name: alias.span,
+                    at: alias.span,
+                    joined,
+                    on,
+                });
+                continue;
+            }
         };
-        let source = source(tx, name)?;
+        let source = source(cx.tx, name)?;
         let (goes_by, at) = match alias {
             Some(alias) => (alias.name.to_string(), alias.span),
             None => (source.name().to_string(), name.name.span),
@@ -285,7 +314,7 @@ fn sources<'q, C: Connector>(tx: &Tx<C>, select: &'q Select) -> Result<Vec<Writt
             goes_by,
             name: name.name.span,
             at,
-            joined: joined.expect("check_parts refuses a FULL join"),
+            joined,
             on,
         });
     }
@@ -298,6 +327,49 @@ fn sources<'q, C: Connector>(tx: &Tx<C>, select: &'q Select) -> Result<Vec<Writt
         }
     }
     Ok(written)
+}
+
+/// A subquery in `FROM`, `query` by the name `alias` (`docs/sql-subqueries-plan.md`,
+/// section 10): planned whole in its place, with nothing around it, its parameters bound
+/// once; its columns its result columns, each of its result column's type, an untyped
+/// NULL refused at its select item, and for TEXT its item's collation, as a sort key of
+/// it would take it from a column or a written `COLLATE`, or none.
+fn derived<C: Connector>(
+    cx: &Cx<'_, C>,
+    query: &Query,
+    alias: &Ident,
+    uses: &mut Uses,
+) -> Result<Source, Error> {
+    let grouped = check(query)?;
+    let Planned {
+        node,
+        origins,
+        spans,
+    } = checked_with_spans(cx, query, grouped, Around::Nothing(uses))?;
+    let mut columns = Vec::with_capacity(origins.len());
+    for (i, output) in node.output().iter().enumerate() {
+        let Some(ty) = output.ty else {
+            return Err(Error::Invalid {
+                what: "a column of no type in a subquery in FROM: write a CAST",
+                span: spans[i].unwrap_or(alias.span),
+            });
+        };
+        let column = Column::new(&output.name, ty);
+        let column = match &origins[i] {
+            Some(Origin::Column(name) | Origin::Written { name, .. }) if ty == Type::Text => {
+                column.collate(name)
+            }
+            _ => column,
+        };
+        columns.push(column);
+    }
+    let id = uses.next_subquery();
+    Ok(Source::Derived(Box::new(super::Derived {
+        name: alias.name.to_string(),
+        columns,
+        id,
+        node,
+    })))
 }
 
 /// The table `name` names: with no qualifier, a table of the partition; with
@@ -316,26 +388,23 @@ fn source<C: Connector>(tx: &Tx<C>, name: &QualifiedName) -> Result<Source, Erro
     }
 }
 
-/// What the select items make: the result columns; whether an item named with `AS` is
-/// kept as an [`Alias`] in the binder; for `SELECT DISTINCT`, the collation each result
-/// column is compared by; and for each result column its item's span, `None` for `*`'s.
+/// What the select items make: the result columns; for `SELECT DISTINCT`, the
+/// collation each result column is compared by; and for each result column where its
+/// collation comes from and its item's span, `None` for `*`'s. Every item named with `AS`
+/// is kept as an [`Alias`] in the binder, for the parts that can name one.
 pub(super) struct Made {
     pub(super) output: Vec<Output>,
-    keep_aliases: bool,
     pub(super) distinct: Option<Vec<Option<String>>>,
+    pub(super) origins: Vec<Option<Origin>>,
     pub(super) spans: Vec<Option<Span>>,
 }
 
 impl Made {
     pub(super) fn new(query: &Query) -> Self {
-        let select = &query.select;
         Self {
             output: Vec::new(),
-            // The aliased items, kept for the parts that can name one.
-            keep_aliases: !query.order_by.is_empty()
-                || !select.group_by.is_empty()
-                || select.having.is_some(),
-            distinct: select.distinct.then(Vec::new),
+            distinct: query.select.distinct.then(Vec::new),
+            origins: Vec::new(),
             spans: Vec::new(),
         }
     }
@@ -352,7 +421,7 @@ pub(super) struct Star<'a> {
 }
 
 /// The result columns of one select item, pushed to `made`; an item named with `AS`,
-/// kept by the binder if `made` says so; and for `SELECT DISTINCT` the collation of
+/// kept by the binder; and for `SELECT DISTINCT` the collation of
 /// each, as a sort key's: written, else a column's own, else `binary`. `columns` are the
 /// sources' side by side, and `stars` each source as `*` reads it.
 pub(super) fn items(
@@ -389,8 +458,9 @@ pub(super) fn items(
                 distinct.push(typed.key_collation(collations, expr.span)?);
             }
             let ty = typed.ty;
+            made.origins.push(typed.origin());
             let value = match alias {
-                Some(alias) if made.keep_aliases => {
+                Some(alias) => {
                     let value = (*typed.bound).clone();
                     let aggregate = binder.aggregate_count() > before;
                     binder.push_alias(Alias {
@@ -400,7 +470,7 @@ pub(super) fn items(
                     });
                     value
                 }
-                _ => *typed.bound,
+                None => *typed.bound,
             };
             made.output.push(Output { name, ty, value });
             made.spans.push(Some(expr.span));
@@ -439,6 +509,13 @@ fn all(
             ty: Some(column.ty()),
             value: Bound::Column(star.start + i),
         });
+        // A stored table's TEXT column always has a collation; a subquery's in `FROM` may
+        // have none.
+        let origin = match (column.ty(), column.collation()) {
+            (Type::Text, Some(name)) => Some(Origin::Column(name.to_string())),
+            _ => None,
+        };
+        made.origins.push(origin);
         made.spans.push(None);
     }
     Ok(())

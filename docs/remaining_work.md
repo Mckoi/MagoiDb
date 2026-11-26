@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 25 November 2026. Every item of the original request (the throughput,
+What is left to do, as of 26 November 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -9,16 +9,31 @@ picking (`docs/index-picking-plan.md`), the planner's second section, every step
 plan (`docs/single-server-plan.md`) is built too, every step, and so are writing rows through SQL
 (`docs/sql-writes-plan.md`), `ORDER BY` and `LIMIT` (`docs/sql-order-limit-plan.md`),
 functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, `GROUP BY`,
-`HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step). One plan is written and not
-built: joins (`docs/sql-joins-plan.md`, section 1). Nothing here is
+`HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step), joins
+(`docs/sql-joins-plan.md`, every step) and subqueries (`docs/sql-subqueries-plan.md`, every
+step). No plan is written and not built, and no plan's gate is open (section 3 records the last
+decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-Nothing.
+None.
 
-The last plan built, joins (`docs/sql-joins-plan.md`, step 5 of section 7's order: `FROM` as a
+The last plan built, subqueries (`docs/sql-subqueries-plan.md`, step 6 of section 7's order: a
+scalar subquery, `EXISTS` and `IN (subquery)` wherever an expression stands but a `LIMIT`, in a
+query and in a write; a name not found in a subquery looked for in the query around it, and an
+outer column captured when the subquery is run; an uncorrelated subquery run at most once a
+statement, when an expression first reaches it, a correlated one each time; a read whose ranges
+are made when it opens, from a captured value, a scalar subquery's value or an `IN`'s set; a
+subquery in `FROM` as a source, run whole at most once; and a `WHERE` and an `ON` finding a
+select item's alias, as SQLite's do, in every query, by the user's decision of 26 November 2026),
+was built on 26 November 2026, every step. At its step 7 gate the user kept its two numbers as
+built for now, to revisit with the query optimization work (sections 3 and 8); its step 8 stopped
+at a shape of the depth test that overflows on 448 KiB, which the user kept as it stands. Its section 20 lists what it leaves for later, and section 8
+below the query work among it.
+
+Before it, joins (`docs/sql-joins-plan.md`, step 5 of section 7's order: `FROM` as a
 flat list of sources, a comma, `CROSS JOIN`, `JOIN ... ON`, `LEFT JOIN ... ON` and `RIGHT JOIN
 ... ON`, `FULL` still refused; the joined row the sources' columns side by side in the order
 written; the order of the loops chosen by an estimate from the tables' lengths, no table
@@ -68,7 +83,82 @@ later (section 5 below).
 
 ## 3. Waiting for the user's decision
 
-Nothing is waiting.
+**The subqueries plan's step 7 gate** (`docs/sql-subqueries-plan.md`, step 7 and its
+Implementation notes). Measured on the development PC and the laptop server: an `IN`'s set read
+through the index against a scan crosses at the rule's edge (`n * SEARCH < length`) on the
+server, 999 values on 100,000 rows costing 0.083 s each way, and at about 1,050 values on the PC;
+a point of the set costs some 145 to 155 rows walked on the server. A correlated subquery costs
+what the join of the same rows costs where its column has an index, and a correlated `count(*)`
+13 times the join where it has none; a correlated `EXISTS` costs less than the join either way.
+Three questions: whether the rule of the set keeps `SEARCH` (100) or takes a number of its own;
+whether `SET_VALUES` (10), which nothing measures, moves; and whether one of the plan's section
+20's first four (a subquery made a join, a correlated result kept by its captured values) is
+planned next. Passed on 26 November 2026: the user kept both numbers as built for now, to be
+revisited after or during the query optimization work (section 8), which lists the first four
+of section 20 too; none is planned next.
+
+**A departure from SQLite the build found** (`sqltests/subqueries/writes.sqltest`): an `UPDATE`
+whose subquery reads the table it writes sees the table as the statement found it, as the plan's
+section 12 says, so `UPDATE a SET x = (SELECT sum(o.x) FROM a o WHERE o.id <> a.id)` over 10, 20 and
+30 gives each row the sum of the others' old values, 50, 40 and 30, where SQLite 3.50.4 sees
+the rows it has already written and gives 50, 80 and 130. Written down as the plan has it, in the
+guide and the script, and accepted by the user on 26 November 2026, as the SQL standard has it.
+Only a correlated subquery in an `UPDATE`'s `SET` that reads the target differs: SQLite 3.50.4,
+run the same day, gave the same rows as this layer for an uncorrelated one in `SET`, a correlated
+one in an `UPDATE`'s or a `DELETE`'s `WHERE`, and an `INSERT` whose source query counts the target.
+
+**A shape of the subqueries plan's depth test overflows on 448 KiB** (step 8 and its
+Implementation notes): an alias of the tallest select item (126 `+`) named in the tallest `ON`
+(126 more), which doubles the bound tree's height, overflows while it is planned, under
+`join::planned`'s frame, and passes on 512 KiB; every other shape, sixteen nested subqueries of
+each form among them, passes 10 runs of 10 on 448 and on 416 KiB. The user kept it as it stands
+on 26 November 2026: the shape stays in `depth`, which passes on the 1 MiB it runs on and fails
+when measured on 448 KiB; the chain is not shortened and `join::planned`'s frame not made
+smaller.
+
+**The assumptions of `docs/sql-subqueries-plan.md`** were all answered on 26 November 2026. The
+twenty-three that were the plan's own (4 to 23 and 26 to 28) were put to the user question by
+question, each with its other choice and with what SQLite 3.50.4 gave where it was run, and
+every one was confirmed as written.
+
+**A `WHERE` finds a select item's alias, as SQLite's does** (the plan's assumption 25; the user,
+26 November 2026): in every query, a statement's own and a subquery's, after a column of the
+name. It reverses the expressions plan's section 3 ("the `WHERE` cannot use it"), a rule the
+user called wrong and one that should not have been agreed to. It was raised by a subquery,
+where the old rule would have bound such a name to a column of the query around it, silently,
+and it is built with the subqueries plan's step 1. `SELECT y AS x FROM b WHERE x > 150` was
+`NoColumn` before it. Three assumptions it brought were confirmed as written the same day: an
+`ON` finds an alias too, as SQLite's does (26; narrowed by the review to an `ON` outside every
+group: an outer join's `ON`, or one before a `RIGHT JOIN`, that reads a later table through an
+alias is `Invalid`, as SQLite refuses it); two aliases of one name are `Ambiguous` wherever
+one is named, where SQLite takes the first (27); and a subquery sees an alias of the query around
+it where a name in its place would, as SQLite ran, its value taken when the subquery is run (28).
+And an `ON`'s subquery sees only what the `ON` sees (8), where SQLite lets it name a later table.
+After the review, a name in an `ON` inside a subquery of a table written after that `ON` is the
+error it is in a query of its own, `NoColumn` or `NoTable`, not looked for outside (the user, 26
+November 2026; it had been looked for outside, and SQLite takes the later table's column).
+The last thirteen, confirmed as written too: a subquery run only when an expression reaches it
+(4), as SQLite; an uncorrelated one run at most once and kept in memory, a correlated one run
+each time with nothing kept (5); an `IN`'s set read through the index only where its searches
+cost less than a scan (7); `EXISTS` not evaluating its select items (11), as SQLite; the texts of
+the refusals (13); a subquery in `FROM` run whole, once, into memory outside the budget (15);
+the estimate's unmeasured numbers (17); a read whose ranges are made at run time never read in
+the index's order (18); a bare `?` numbered by the text (19); nesting to the parser's 16, measured
+at step 8 (20); a correlated subquery never a range's value (21); each run of a subquery with its
+own budget of held tables (22); and the tests' choices (23).
+
+Six were confirmed as written on 26 November 2026, each a departure from SQLite: a subquery
+whose value makes a range of an index is run when that read opens, the one exception to the
+promise that a plan never fails where a scan runs (6); an aggregate in a subquery that reads
+only the query around it is refused, where SQLite makes it the outer query's (9); `LIMIT
+(SELECT ...)` is refused (10); `x IN (SELECT c ...)` compares as `x = c` would, two columns of
+different collations refused (12); a subquery in `FROM` sees nothing outside itself (14); and
+two of its columns of one name are `Ambiguous` when named, an untyped NULL column refused (16).
+The same day the user decided that no subquery is made a join in the plan, with the build
+keeping the way open (24; section 5, "Correlated subqueries made joins"). Three were decided
+before the plan was written: subqueries run in writes too, the script tests take a folder of
+their own (`sqltests/subqueries/`), and a scalar subquery of more than one row is an error,
+where SQLite takes the first row.
 
 **The joins plan's step 8 gate** (`docs/sql-joins-plan.md`, step 8 and its Implementation notes)
 was passed on 26 November 2026: the user set `SEARCH` at 100 and `TRY` at 0.3 rows walked, as
@@ -357,6 +447,57 @@ of lookups once they have read a share of a table. Step 8 of the joins plan time
 no index: on the laptop server 1,000 rows against 100,000 took 7.6 s, about 0.28 rows walked
 for each pair tried, where the lookup of the same join took 0.05 s.
 
+**Correlated subqueries made joins** (`docs/sql-subqueries-plan.md`, sections 15 and 20 and
+assumption 24; the user, 26 November 2026: not in the subqueries plan, but correlated subqueries
+will probably go through an optimizer on the plan at some point, and the build is to keep that
+in mind). As planned, a correlated subquery is run once for each row that reaches it, and no
+subquery is made a join. With an index on the column compared with the outer one that costs what
+a join's lookup costs. What it loses:
+
+- **With no index, each run scans the subquery's table**, where a join would read it once, hold
+  it and try the held rows, about 0.3 rows walked each (the joins plan's step 8).
+- **The order is fixed**: the query around the subquery is always the outer side. `WHERE EXISTS
+  (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.total > 100)` walks every row of `users`,
+  where a join could start from the few orders over 100.
+- **Nothing is kept between runs**: the same outer value runs the subquery again.
+
+The addition is a pass over the plan, between the binding of a statement and the choice of its
+reads, that makes a join of a subquery **where it can and where the estimate says it is
+cheaper**:
+
+- **`EXISTS` and `IN (subquery)` in a conjunct of a `WHERE` or an `ON`**: a join that keeps each
+  outer row once, however many rows match (a semi-join). It is a group of the loops with a flag,
+  as an outer join's is, that stops at its first match.
+- **`NOT EXISTS`**: the same, keeping the outer rows with no match (an anti-join).
+- **`NOT IN (subquery)`** is not `NOT EXISTS`: one NULL among the subquery's values, or a NULL
+  operand, makes it keep no row. It is rewritten only where neither can be NULL, or with a test
+  for the NULL beside the join.
+- **A scalar subquery in a select item**: a `LEFT` join, and for one with an aggregate a
+  grouping by the outer row. `count(*)` over no rows is 0 where the join's NULLs would give
+  NULL, and a subquery of two rows is an error where a join would give two rows: both have to
+  be kept.
+
+Where it can: the correlating conjuncts are conjuncts of the subquery's own `WHERE`, the
+subquery has no `LIMIT` or `OFFSET`, and it names only the query directly around it. Where it
+is cheaper: the estimate has to weigh a subquery's runs against the join, which it does not do
+today (the subqueries plan, section 9: what a conjunct costs to evaluate is not weighed), so
+this rests on the statistics above too. What must not change: the rows, where the statement's
+reference runs without an error. What may: their order with no `ORDER BY`, and which error is
+raised, since a join reads the subquery's table whether or not a row reaches the subquery; both
+already follow the plan for a join.
+
+Two smaller things give part of it and are listed with it in the plan's section 20: a
+correlated subquery's result kept by its captured values, and a held table kept between its
+runs. The plan's step 7 timed a correlated `EXISTS` and a correlated `count(*)` against the
+joins that give the same rows: with an index on `orders.user_id` the `count(*)` cost what the
+join cost and the `EXISTS` less; with none, on 1,000 users and 10,000 orders, the `count(*)`
+took 3.4 s on the laptop server against the join's 0.26, 13 times. At its gate it was not
+planned next; it is part of the query optimization work (sections 3 and 8). What the build keeps for it is the plan's section 15, "Built for a rewrite to
+come": binding finished before a read is chosen, a correlating conjunct kept a conjunct until
+then, the captures the one road into a subquery, the executor knowing a subquery in one place,
+the tests that hold a result apart from those that hold the way it was run, and a guide that
+promises the result and not the way.
+
 ## 6. Measuring
 
 Throughput decisions are taken from the second machine's numbers, not the development PC's: the
@@ -463,13 +604,44 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    step 8 gate the user set the estimate's two costs as measured; its section 20 lists the rest
    left for later, `FULL
    JOIN`, statistics and an index made for a statement among them (section 5).
-6. **Subqueries**: uncorrelated ones first (a scalar subquery, `IN (SELECT ...)`, `EXISTS`), then
+6. **Subqueries**. Built (`docs/sql-subqueries-plan.md`, 26 November 2026, every step): a scalar
+   subquery, `EXISTS` and `IN (subquery)`, uncorrelated and correlated, in a query and in a
+   write, a read whose ranges are made when it opens, and a subquery in `FROM`. At its step 7
+   gate the user kept its two numbers as built for now (section 3), and its section 20 lists the
+   rest left for later; the plan says where it
+   departs from these lines, which it was planned from: uncorrelated ones first (a scalar subquery, `IN (SELECT ...)`, `EXISTS`), then
    correlated ones, then a subquery in `FROM`. A correlated subquery sees the columns of the query
    around it, through step 5's list of sources. `IN (SELECT ...)` has its values only once the
    subquery has run, so it reads through an index with step 5's ranges made when the plan runs. A
    subquery in `FROM` puts a query where a table stands, as a view will, so it comes last of them,
    just before views (below).
 7. **`UNION` and `UNION ALL`.** `INTERSECT` and `EXCEPT` are refused by the parser.
+8. **`ANY`, `ALL` and `SOME`** (the subqueries plan's section 20; added by the user on 26
+   November 2026). `x op ANY (subquery)` and `x op ALL (subquery)` for each comparison operator,
+   `SOME` the same as `ANY`. It rests on step 6 alone, so its place after step 7 is not fixed.
+   - **The grammar first.** `ANY` and `SOME` are not keywords (`ALL` is, for `UNION ALL`), and
+     no node of `sqlparse`'s tree holds a quantified comparison: a change to `sqlparse` and
+     `docs/sqlparse.md`, with the choice of whether `any` and `some` become reserved words (a
+     column of that name would then need quotes).
+   - **What they mean.** SQLite 3.50.4 has none of the three (each a syntax error, run on 26
+     November 2026), so the SQL standard sets it, as PostgreSQL has it: `ANY` is TRUE when the
+     comparison is TRUE for some value of the subquery, `ALL` when it is TRUE for every value;
+     over no rows `ANY` is FALSE and `ALL` TRUE, whatever `x`; otherwise a NULL `x`, or a NULL
+     among the values where no other value decides it, gives NULL. The subquery has one column,
+     compared as `x = c` would be (types and collations), as `IN (subquery)`'s is.
+   - **What is built for it.** `= ANY` is `IN (subquery)` and `<> ALL` is `NOT IN`, so those two
+     bind to the forms that run. The others can take the kept set (`eval::Set`: the values in the
+     comparison's order, each once, and whether a NULL was among them): `x > ANY` compares with
+     the least value and `x > ALL` with the greatest, the NULL flag turning an answer no value
+     decided into NULL. Uncorrelated, the set is run once a statement; correlated, at each run,
+     as today.
+   - **Reading through an index.** `= ANY` reads as `IN`'s set does (the rule of the set);
+     `x > ALL (...)`, `x < ANY (...)` and the others are one range from the set's greatest or
+     least value, made when the read opens, as a scalar subquery's value makes one, and kept in
+     the filter where the set held a NULL.
+   - **Then** the guide's "Subqueries", script tests in `sqltests/subqueries/`, rows in
+     `sub_oracle`'s language and reference, and `depth`. Row values (`(a, b) = ANY (...)`) need
+     row values in the grammar first.
 
 **Why aggregates come before joins.** Joins are the largest piece, and `count(*)` and `GROUP BY`
 on one table are needed as often, for far less work. Building aggregates first makes joins no
@@ -497,3 +669,113 @@ scope is better built on it.
 - Not in the grammar: `SELECT` without `FROM`, `CASE`, `||`, `%`, `IS DISTINCT FROM`, `VALUES` as
   a query, `RETURNING` and `ON CONFLICT`, and type names other than the five. Each is a change to
   `sqlparse` and `docs/sqlparse.md` before the layer.
+
+## 8. Query optimization work
+
+Where `db::sql` reads, holds or computes more than a query needs: the points to look at when the
+work turns to making queries faster. Each says what is done now, where, and what would do less.
+Most come from a plan's "later" section; the larger ones are written out in section 5, and are
+only named here. None is measured unless it says so. Each plan promises a statement's rows and
+not the way they are read, so each of these changes how a statement runs and not what it gives
+(with no `ORDER BY`, the order of its rows and which error is raised may change, as they already
+follow the plan).
+
+**A way to see a plan comes first.** There is no `EXPLAIN` and no `@plan` in the script files;
+the tests read a plan's `Debug` form. Checking any point below on a real query, or a change to
+one, needs it (the layer's plan, section 15; the SQL test suite plan, section 14).
+
+### Subqueries
+
+- **A set is cut again for each outer row** (the review of the subqueries plan). Where a later
+  table of a join is looked up through an index whose ranges take an `IN (subquery)`'s set,
+  `index::ranges_for` turns the set's values into points of the column (`cut`), sorts them and
+  drops the equal ones, and reads the table's length by `Tx::index_len` (the closure in
+  `exec/join.rs`'s `Loops::cursor`, not the length `State` keeps for the read of ids), for every
+  outer row, though for an uncorrelated set both are the same for the whole statement. The set
+  itself is run once and kept. Its points could be kept beside it, cut and in the column's
+  order, and the length read once into `State`. Small beside the searches each lookup makes
+  (`n * SEARCH` rows walked), so left as built; it shows on a large set looked up for many outer
+  rows.
+- **Correlated subqueries made joins** (section 5): a semi-join for `EXISTS` and `IN`, an
+  anti-join for `NOT EXISTS`, a `LEFT` join for a scalar subquery, so that the planner can start
+  from the subquery's table and read it once. With no index a correlated `count(*)` took 13
+  times the join on the laptop server (the subqueries plan's step 7).
+- **A correlated subquery's result kept by its captured values**, so that the same outer value
+  does not run the subquery again; and **a held table kept between runs** where its read names
+  no captured value (each run holds its tables again, under a budget of its own). The
+  subqueries plan's section 20 and assumption 22.
+- **A subquery in `FROM` is read whole**: run once into memory, outside the budget, and held
+  even where it is the first table of the loops. Nothing of the `WHERE` around it is carried
+  inside, so `SELECT * FROM (SELECT * FROM big) t WHERE t.id = 5` reads every row of `big`.
+  Merging it into the query around it, or carrying the conjuncts in, is what views will need.
+  Section 20 and assumption 15.
+- **A made read is never in the index's order**: a read whose ranges are made when it opens
+  gives its ids sorted, so "the latest order of each user" (`ORDER BY o.at DESC LIMIT 1` under
+  a captured `user_id`) sorts the user's orders where an index on `(user_id, at)` could give one
+  row. Section 20 and assumption 18.
+- **A correlated subquery is never a range's value** at a later table of a join (`b.k =
+  (SELECT max(k) FROM c WHERE c.a = a.id)`): the conjunct is a filter. Assumption 21.
+- **What a subquery costs is not weighed**: the order of the loops comes from the tables'
+  lengths and the conjuncts' shares, and a conjunct that runs a subquery for each row costs
+  what a comparison costs. `SET_VALUES` (10), the size a set is taken to have when the plan is
+  made, is a guess nothing measures; the rule of the set's `SEARCH` was measured at step 7.
+  At that step's gate the user kept both as built for now, to be revisited after or during this
+  work (26 November 2026).
+
+### Joins
+
+- **Estimates from the tables' lengths alone**: no statistics, and no count of a range, so a
+  skewed column, a unique index of several columns and a narrow range are weighed by fixed
+  shares (section 5, "Statistics for the planner"). The shares of each form of conjunct,
+  `ROWS_A_VALUE`, `ROW_BYTES`, `HOLD_BYTES` and `UNCOUNTED_ROWS` are not measured; the joins
+  plan's step 8 gate kept them.
+- **No index made for a statement**: a join on a column with no index tries every held pair,
+  10,000 rows against 10,000 some 10^8 conditions (section 5).
+- **A held table past `HOLD_BYTES` is read again** for every outer row; nothing goes to disk.
+- **Past eight tables a run's order is chosen greedily** (`EXACT_TABLES`), not exactly.
+
+### One table: the index and the rows
+
+- **The index is picked by rule, not by cost** (`index::pick`'s `Rank`): with no count of a
+  range the planner cannot weigh two indexes against each other, or the `WHERE`'s index against
+  one that holds the `ORDER BY` (it keeps the `WHERE`'s). Index picking's section 14, the order
+  plan's section 19, and section 5's count of a range.
+- **One index a query**: no `OR` read as several ranges of different columns, and no two indexes
+  for one `AND` (section 5, "Index intersection").
+- **`WALK_FACTOR` (16) is not measured** on the laptop server; the development PC's first look
+  put a row read by its id at about 40 rows walked. It decides between reading rows by id and
+  a walk, and bounds the budget of a read in the index's order.
+- **Every column of a row is read**, its large values with it: `tables` has no read of chosen
+  columns, and no read of an index alone where it holds every column a query names.
+- **An index read in order that gives up starts again** as a sort over the same ranges, in place
+  of carrying on; an index that holds only an `ORDER BY`'s first keys is not used with a sort
+  inside each group; keys past a unique index's columns are not dropped. The order plan's
+  section 19.
+- **A `LIKE` stays in the filter** where its stem's range is exact, and one with no wildcard is
+  not read as a point (the functions plan's section 16).
+- **A system table is made from every schema** at each read, and its filter is not taken into
+  the read (the layer's plan, section 15).
+
+### Expressions
+
+- **A collation is found by name** for each comparison of each row (`Collations::compare` takes
+  the name), not resolved once when the plan is made (the expressions plan's section 18).
+- **A call is not simplified** when only some of its arguments are constants (the functions
+  plan's section 16).
+
+### Aggregates, `DISTINCT` and sorts
+
+- **An aggregate reads every row its `WHERE` keeps**: `count(*)` from an index's length, `min`
+  and `max` from an index's ends, and a `GROUP BY` an index holds the order of, read group by
+  group, are section 5's "Aggregates answered from an index".
+- **Groups and `DISTINCT` rows are held in a `BTreeMap`**, compared value by value in their
+  collations, with no hashing; a `GROUP BY` of many groups holds them all until the read ends.
+- **Everything held is held in memory**: a set, a subquery in `FROM`, a sort and a grouping,
+  with no spill to disk.
+
+### Plans
+
+- **A plan is made at every `execute`**: `prepare` parses once, but `create_plan` reads the
+  schema and plans again at each call, a parameter's value planned in as a constant. Plans kept
+  across calls, with a parameter's type from where it stands, are the expressions plan's
+  section 18 and the layer's plan's section 15.

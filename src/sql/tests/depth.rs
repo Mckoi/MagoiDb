@@ -85,6 +85,114 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(aggregates());
     out.extend(writes());
     out.extend(joins());
+    out.extend(subqueries());
+    out
+}
+
+/// Subqueries (`docs/sql-subqueries-plan.md`, section 14): nested as deep as the parser
+/// takes, each naming a column of the statement's query, so that each captures it; on
+/// `u`, which no write of the test changes, of one row.
+fn subqueries() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT {}v.i{} FROM u v",
+            "(SELECT ".repeat(n),
+            " + v.i FROM u)".repeat(n)
+        )
+    });
+    out.push((
+        "scalar subqueries nested, each naming the statement's column",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT {}i{} FROM u",
+            "(SELECT ".repeat(n),
+            " + i FROM u)".repeat(n)
+        )
+    });
+    out.push(("scalar subqueries nested, uncorrelated", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "EXISTS (SELECT 1 FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}o{}", ")".repeat(n))
+    });
+    out.push(("EXISTS nested, uncorrelated", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "EXISTS (SELECT 1 FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}v.o{}", ")".repeat(n))
+    });
+    out.push(("EXISTS nested, each naming the statement's column", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "i IN (SELECT i FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push(("IN nested, uncorrelated", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "v.i IN (SELECT i FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push(("IN nested, each naming the statement's column", n, text));
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{}",
+            "(SELECT * FROM ".repeat(n),
+            ") w".repeat(n)
+        )
+    });
+    out.push(("subqueries in FROM nested", n, text));
+    // The tallest expression inside four subqueries, and as the operand of an `IN`.
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT (SELECT (SELECT (SELECT i{} FROM u) FROM u) FROM u) FROM u v",
+            " + v.i".repeat(n)
+        )
+    });
+    out.push(("a chain of `+` inside four subqueries", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM u WHERE i{} IN (SELECT i FROM u)",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("an IN's operand: a chain of `+`", n, text));
+    // An alias of the tallest item named in the tallest `WHERE` and `ON`: the item's bound
+    // value copied in, a tree about twice as tall as the parser lets an expression be.
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i{} AS k FROM u WHERE k{} = 0",
+            " + i".repeat(n),
+            " + i".repeat(n)
+        )
+    });
+    out.push(("an alias of a chain of `+` in a WHERE's chain", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT v.i{} AS k FROM u v JOIN u ON k{} = u.i",
+            " + v.i".repeat(n),
+            " + u.i".repeat(n)
+        )
+    });
+    out.push(("an alias of a chain of `+` in an ON's chain", n, text));
+    // Writes.
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "UPDATE t SET i = {}i{}",
+            "(SELECT ".repeat(n),
+            " + t.i * 0 FROM u)".repeat(n)
+        )
+    });
+    out.push((
+        "an UPDATE: scalar subqueries nested, each naming the target",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        let open = "EXISTS (SELECT 1 FROM u WHERE ".repeat(n);
+        format!("DELETE FROM t WHERE {open}FALSE{}", ")".repeat(n))
+    });
+    out.push(("a DELETE: EXISTS nested", n, text));
     out
 }
 
@@ -394,7 +502,11 @@ fn writes() -> Vec<(&'static str, usize, String)> {
 
 /// Plans, formats, clones, compares, drops and runs each statement in `tx`.
 fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    let only = std::env::var("SQL_DEPTH_ONLY").ok();
     for (what, n, text) in statements {
+        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
+            continue;
+        }
         let (what, n) = (*what, *n);
         let prepared = sql::prepare(text).unwrap();
         let plan = sql::create_plan(tx, &prepared, &Params::new())
@@ -507,6 +619,25 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a WHERE over two tables: a chain of `=`", 127),
             ("a WHERE over two tables: a chain of BETWEEN", 127),
             ("a WHERE waiting for a group: a chain of `+`", 126),
+            (
+                "scalar subqueries nested, each naming the statement's column",
+                16
+            ),
+            ("scalar subqueries nested, uncorrelated", 16),
+            ("EXISTS nested, uncorrelated", 16),
+            ("EXISTS nested, each naming the statement's column", 16),
+            ("IN nested, uncorrelated", 16),
+            ("IN nested, each naming the statement's column", 16),
+            ("subqueries in FROM nested", 16),
+            ("a chain of `+` inside four subqueries", 124),
+            ("an IN's operand: a chain of `+`", 126),
+            ("an alias of a chain of `+` in a WHERE's chain", 126),
+            ("an alias of a chain of `+` in an ON's chain", 126),
+            (
+                "an UPDATE: scalar subqueries nested, each naming the target",
+                16
+            ),
+            ("a DELETE: EXISTS nested", 16),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

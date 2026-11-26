@@ -37,13 +37,15 @@ pub(super) struct Before {
 }
 
 /// Plans the rest of `query`, an aggregate query or a `SELECT DISTINCT`, on `source`,
-/// with `binder`, which bound what `before` holds.
+/// with `binder`, which bound what `before` holds; with `scanned`, its table scanned
+/// whatever its `WHERE` (the reference).
 pub(super) fn planned(
     source: Source,
     binder: Binder<'_>,
     collations: &Collations,
     query: &Query,
     before: Before,
+    scanned: bool,
 ) -> Result<Node, Error> {
     let Before {
         grouped,
@@ -57,7 +59,7 @@ pub(super) fn planned(
         window,
     } = tail(binder, collations, query, grouped)?;
     let (access, filter) = match (&source, filter) {
-        (Source::Table(table), Some(filter)) => {
+        (Source::Table(table), Some(filter)) if !scanned => {
             let picked = index::pick(table, collations, filter);
             (in_row_id_order(picked.access), picked.filter)
         }
@@ -155,6 +157,11 @@ pub(super) fn in_row_id_order(access: Access) -> Access {
         Access::Index { index, ranges, .. } => Access::Index {
             index,
             ranges,
+            ids: Ids::Sorted,
+        },
+        Access::Made { index, values, .. } => Access::Made {
+            index,
+            values,
             ids: Ids::Sorted,
         },
         Access::Scan => Access::Scan,

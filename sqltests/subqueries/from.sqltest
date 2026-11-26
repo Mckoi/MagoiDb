@@ -1,0 +1,111 @@
+# A subquery in FROM (docs/sql-subqueries-plan.md, section 10): a source whose rows are its
+# query's result, made once a statement; its columns named and typed by its result
+# columns, each TEXT one with its item's collation; two of one name ambiguous when named;
+# an untyped column refused; nothing outside it seen; its order kept; joined, grouped and
+# nested.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, country TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);
+    INSERT INTO users VALUES (1, 'Ann', 'NZ'), (2, 'bob', 'AU'), (3, 'Cy', 'NZ');
+    INSERT INTO orders VALUES
+        (10, 1, 5), (11, 1, 7), (12, 2, 3), (13, NULL, 9), (14, 4, 1);
+}
+
+@setup shop
+test its-columns {
+    SELECT * FROM (SELECT users.id, name AS who, total * 2 FROM users, orders WHERE orders.user_id = users.id) t;
+    @columns id INTEGER, who TEXT, "total * 2" INTEGER
+    @rows {
+        1, 'Ann', 10
+        1, 'Ann', 14
+        2, 'bob', 6
+    }
+    SELECT t."total * 2" FROM (SELECT total * 2 FROM orders) t WHERE t."total * 2" > 10;
+    @columns "total * 2" INTEGER
+    @rows {
+        14
+        18
+    }
+    SELECT * FROM (SELECT id, id FROM users WHERE id = 1) t;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+    }
+    SELECT t.id FROM (SELECT id, id FROM users) t;
+             ^^
+    @error Name Ambiguous "id"
+    SELECT * FROM (SELECT id, NULL FROM users) t;
+                              ^^^^
+    @error Invalid "a column of no type in a subquery in FROM: write a CAST"
+    SELECT t.name FROM (SELECT name FROM users) t WHERE t.name = 'ANN';
+    @columns name TEXT
+    @rows {
+        'Ann'
+    }
+    SELECT t.n FROM (SELECT lower(name) AS n FROM users) t WHERE t.n = 'ANN';
+    @columns n TEXT
+    @rows {}
+}
+
+@setup shop
+test nothing-outside-it-and-its-order {
+    SELECT * FROM users u, (SELECT total FROM orders o WHERE o.user_id = u.id) t;
+                                                                         ^
+    @error Name NoTable "u"
+    SELECT t.total FROM (SELECT total FROM orders ORDER BY total DESC) t;
+    @columns total INTEGER
+    @rows ordered {
+        9
+        7
+        5
+        3
+        1
+    }
+}
+
+@setup shop
+test joined-grouped-and-nested {
+    SELECT u.name, t.n FROM users u JOIN (SELECT user_id, count(*) AS n FROM orders GROUP BY user_id) t ON t.user_id = u.id;
+    @columns name TEXT, n INTEGER
+    @rows {
+        'Ann', 2
+        'bob', 1
+    }
+    SELECT u.name, t.n FROM users u LEFT JOIN (SELECT user_id, count(*) AS n FROM orders GROUP BY user_id) t ON t.user_id = u.id;
+    @columns name TEXT, n INTEGER
+    @rows {
+        'Ann', 2
+        'Cy', NULL
+        'bob', 1
+    }
+    SELECT t.country, count(*) FROM (SELECT country FROM users) t GROUP BY t.country;
+    @columns country TEXT, "count(*)" INTEGER
+    @rows {
+        'AU', 1
+        'NZ', 2
+    }
+    SELECT DISTINCT t.country FROM (SELECT country FROM users) t;
+    @columns country TEXT
+    @rows {
+        'AU'
+        'NZ'
+    }
+    SELECT * FROM (SELECT * FROM (SELECT * FROM (SELECT id, total FROM orders) a WHERE a.total > 2) b ORDER BY b.total DESC LIMIT 2) c;
+    @columns id INTEGER, total INTEGER
+    @rows {
+        11, 7
+        13, 9
+    }
+}
+
+# Step 6's opening statement (docs/sql-subqueries-plan.md, section 19).
+@setup shop
+test a-system-table-joined-to-a-grouped-one {
+    SELECT t.name, c.n FROM system.tables t JOIN (SELECT table_name, count(*) AS n FROM system.columns GROUP BY table_name) c ON c.table_name = t.name WHERE t.schema = '';
+    @columns name TEXT, n INTEGER
+    @rows {
+        'orders', 3
+        'users', 3
+    }
+}

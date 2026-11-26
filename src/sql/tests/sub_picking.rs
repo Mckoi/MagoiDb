@@ -1,0 +1,474 @@
+//! Ranges made when a read opens (`docs/sql-subqueries-plan.md`, section 8), from the
+//! plan: a captured value, an uncorrelated scalar subquery and a set, in each usable
+//! form; a plan of constants unchanged; the rank and the 64 with them; a set stopping the
+//! walk and staying in the filter; the rule of the set at its edge, by the rows read; a
+//! NULL value reading nothing; what is not usable; a made read under a tail, a grouping,
+//! an `UPDATE` and a `DELETE`; and at each step of a join. Each read's rows are held to
+//! the same statement on a table with no index. The counts of rows read hold this plan's
+//! way of reading, which a rewrite of subqueries into joins would change.
+
+use super::joins::{given, sorted};
+use super::support::{Sim, plan_with, query, rows_with, run, setup_tables};
+use crate::model::tables::{Tx, Value};
+use crate::sql::exec::note;
+use crate::sql::plan::index::{Form, Operand, Template};
+use crate::sql::plan::{Access, Ids, Node, Reading, Reads};
+use crate::sql::{self, Params};
+
+/// `t (id, a, b, k)` with indexes on `a`, on `b` and on `(k, b)`, and its twin `s` with
+/// none; `v (x)` the values subqueries read; `users` and `orders` of the opening.
+fn setup(tx: &mut Tx<Sim>) {
+    for text in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, k INTEGER)",
+        "CREATE INDEX t_a ON t (a)",
+        "CREATE INDEX t_b ON t (b)",
+        "CREATE INDEX t_k ON t (k, b)",
+        "CREATE TABLE s (id INTEGER, a INTEGER, b INTEGER, k INTEGER)",
+        "CREATE TABLE v (x INTEGER)",
+        "INSERT INTO v VALUES (2), (4), (NULL), (4)",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER)",
+        "CREATE INDEX orders_user ON orders (user_id)",
+    ] {
+        run(tx, text).unwrap();
+    }
+    let rows: Vec<String> = (1..=200)
+        .map(|i| format!("({i}, {}, {}, {})", i % 10, i % 7, i % 3))
+        .collect();
+    for table in ["t", "s"] {
+        run(
+            tx,
+            &format!("INSERT INTO {table} VALUES {}", rows.join(", ")),
+        )
+        .unwrap();
+    }
+    let users: Vec<String> = (1..=1000).map(|i| format!("({i}, 'u{i}')")).collect();
+    run(
+        tx,
+        &format!("INSERT INTO users VALUES {}", users.join(", ")),
+    )
+    .unwrap();
+    let orders: Vec<String> = (1..=300)
+        .map(|i| format!("({i}, {}, {})", i % 100 + 1, i % 150 + 1))
+        .collect();
+    run(
+        tx,
+        &format!("INSERT INTO orders VALUES {}", orders.join(", ")),
+    )
+    .unwrap();
+}
+
+/// The node of `text`'s plan.
+#[track_caller]
+fn node(tx: &Tx<Sim>, text: &str) -> Node {
+    let prepared = sql::prepare(text).unwrap();
+    match sql::create_plan(tx, &prepared, &Params::new()) {
+        Ok(plan) => plan.0,
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// How the plan of `text`, a query on one table, reads: `scan`, `index <name>` or `made
+/// <name>`, and for a made read its templates' forms in short.
+#[track_caller]
+fn read(tx: &Tx<Sim>, text: &str) -> String {
+    let (access, filter) = match node(tx, text) {
+        Node::Query { access, filter, .. }
+        | Node::Update { access, filter, .. }
+        | Node::Delete { access, filter, .. } => (access, filter),
+        other => panic!("{text}: {other:?}"),
+    };
+    let kept = if filter.is_some() { "" } else { ", no filter" };
+    match access {
+        Access::Scan => format!("scan{kept}"),
+        Access::Index { index, ids, .. } => format!("index {index} {ids:?}{kept}"),
+        Access::Made { index, values, ids } => {
+            let forms: Vec<String> = values.iter().map(form).collect();
+            format!("made {index} {ids:?} [{}]{kept}", forms.join(", "))
+        }
+    }
+}
+
+/// A template's form, in short.
+fn form(t: &Template) -> String {
+    let operand = |o: &Operand| match o {
+        Operand::Const(_) => "const",
+        Operand::Outer(_) => "outer",
+        Operand::Captured(_) => "captured",
+        Operand::Scalar(_) => "scalar",
+    };
+    match &t.form {
+        Form::Gives(_) => "gives".into(),
+        Form::Compare { op, .. } => format!("{op:?} outer"),
+        Form::Value { op, value, .. } => format!("{op:?} {}", operand(value)),
+        Form::Between { low, high, .. } => format!("between {} {}", operand(low), operand(high)),
+        Form::In(list) => {
+            let list: Vec<&str> = list.iter().map(|(o, _)| operand(o)).collect();
+            format!("in {}", list.join(" "))
+        }
+        Form::Set { .. } => "set".into(),
+    }
+}
+
+/// Asserts that `text` on `t` gives the rows the same statement gives on its twin `s`,
+/// at both factors of the two reads.
+#[track_caller]
+fn same_rows_as_the_twin(tx: &mut Tx<Sim>, text: &str) {
+    let twin = text.replace(" FROM t ", " FROM s ");
+    let want = sorted(query(tx, &twin));
+    for factor in [0, u64::MAX] {
+        let plan = node(tx, text);
+        let got = crate::sql::exec::run_with(tx, crate::sql::Plan(plan), factor)
+            .unwrap()
+            .rows()
+            .to_vec();
+        assert_eq!(sorted(got), want, "{text} at {factor}");
+    }
+}
+
+#[test]
+fn each_usable_form_with_a_value_known_when_the_read_opens() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_forms");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let max = "(SELECT max(x) FROM v)";
+    let cases = [
+        (
+            format!("SELECT id FROM t WHERE a = {max}"),
+            "made t_a Any [Eq scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE {max} = a"),
+            "made t_a Any [Eq scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE a < {max}"),
+            "made t_a Any [Lt scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE a <= {max}"),
+            "made t_a Any [LtEq scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE {max} < a"),
+            "made t_a Any [Gt scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE a >= {max}"),
+            "made t_a Any [GtEq scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE a BETWEEN 1 AND {max}"),
+            "made t_a Any [between const scalar], no filter",
+        ),
+        (
+            format!("SELECT id FROM t WHERE a IN (1, {max})"),
+            "made t_a Any [in const scalar], no filter",
+        ),
+        // A set: points on its column, and the `IN` stays in the filter.
+        (
+            "SELECT id FROM t WHERE a IN (SELECT x FROM v)".into(),
+            "made t_a Any [set]",
+        ),
+        // `<>` and a negated `IN` are not usable.
+        (format!("SELECT id FROM t WHERE a <> {max}"), "scan"),
+        (
+            "SELECT id FROM t WHERE a NOT IN (SELECT x FROM v)".into(),
+            "scan",
+        ),
+    ];
+    for (text, want) in &cases {
+        assert_eq!(read(&tx, text), *want, "{text}");
+        same_rows_as_the_twin(&mut tx, text);
+    }
+    // Constants alone: the plan of today.
+    assert_eq!(
+        read(&tx, "SELECT id FROM t WHERE a = 4"),
+        "index t_a Any, no filter"
+    );
+    assert_eq!(
+        read(
+            &tx,
+            "SELECT id FROM t WHERE a = 4 AND b < (SELECT 9 FROM v WHERE x = 2)"
+        ),
+        "index t_a Any"
+    );
+}
+
+#[test]
+fn the_rank_and_the_64() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_rank");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // A scalar subquery's value counts as a constant: its points before a range.
+    let text = "SELECT id FROM t WHERE b > 3 AND a = (SELECT max(x) FROM v)";
+    assert_eq!(read(&tx, text), "made t_a Any [Eq scalar]");
+    // A set counts as a range of both bounds: an index with a constant's point first.
+    let text = "SELECT id FROM t WHERE a IN (SELECT x FROM v) AND b = 5";
+    assert_eq!(read(&tx, text), "index t_b Any");
+    let text = "SELECT id FROM t WHERE a IN (SELECT x FROM v) AND b > 5";
+    assert_eq!(read(&tx, text), "made t_a Any [set]");
+    // Points then a set on the next column, which ends the walk.
+    let text = "SELECT id FROM t WHERE k = 1 AND b IN (SELECT x + 1 FROM v)";
+    assert_eq!(read(&tx, text), "made t_k Any [gives, set]");
+    same_rows_as_the_twin(&mut tx, text);
+    // The 64 counts the values the plan can count: 64 points and one value fit; two
+    // values take the number past it, and the walk stops before them.
+    let list: Vec<String> = (0..64).map(|i| i.to_string()).collect();
+    let text = format!(
+        "SELECT id FROM t WHERE k IN ({}) AND b = (SELECT max(x) FROM v)",
+        list.join(", ")
+    );
+    assert_eq!(
+        read(&tx, &text),
+        "made t_k Any [gives, Eq scalar], no filter"
+    );
+    let text = format!(
+        "SELECT id FROM t WHERE k IN ({}) AND b IN ((SELECT max(x) FROM v), (SELECT min(x) FROM v))",
+        list.join(", ")
+    );
+    // On `t_k` the walk stops at `k`; `t_b`, of fewer columns, takes the same rank.
+    assert_eq!(read(&tx, &text), "made t_b Any [in scalar scalar]");
+    same_rows_as_the_twin(&mut tx, &text);
+    // The set is not counted in the 64.
+    let text = format!(
+        "SELECT id FROM t WHERE k IN ({}) AND b IN (SELECT x FROM v)",
+        list.join(", ")
+    );
+    assert_eq!(read(&tx, &text), "made t_k Any [gives, set]");
+    same_rows_as_the_twin(&mut tx, &text);
+    // A set's column ends the walk: a point on the column after it is not taken, and
+    // an index on that column alone ranks first.
+    let text = "SELECT id FROM t WHERE k IN (SELECT x - 3 FROM v WHERE x = 4) AND b = 4";
+    assert_eq!(read(&tx, text), "index t_b Any");
+    same_rows_as_the_twin(&mut tx, text);
+}
+
+#[test]
+fn the_rule_of_the_set_at_its_edge() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_rule");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // `t` has 200 rows: a set's ranges are read where `n * 100 < 200`, one range, and
+    // the table is scanned at two.
+    let reads = |tx: &mut Tx<Sim>, text: &str| {
+        let plan = node(tx, text);
+        note::take();
+        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan), 16)
+            .unwrap()
+            .rows()
+            .to_vec();
+        (note::take(), rows)
+    };
+    // One value: one row read by its id, and `v`'s four rows by the subquery's scan.
+    let text = "SELECT id FROM t WHERE id IN (SELECT x FROM v WHERE x = 2)";
+    let ((by_id, walked), rows) = reads(&mut tx, text);
+    assert_eq!((by_id, walked, rows.len()), (1, 4, 1));
+    // Two values: `n * SEARCH` is the table's length, and it is scanned.
+    let text = "SELECT id FROM t WHERE id IN (SELECT x FROM v)";
+    let ((by_id, walked), rows) = reads(&mut tx, text);
+    assert_eq!((by_id, walked, rows.len()), (0, 4 + 200, 2));
+    // With a column before the set, each row read by its id: two values, its point's
+    // range alone; one value, the ranges of both.
+    let by_ids = |tx: &mut Tx<Sim>, text: &str| {
+        let plan = node(tx, text);
+        note::take();
+        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan), 0)
+            .unwrap()
+            .rows()
+            .to_vec();
+        (note::take(), rows)
+    };
+    let text = "SELECT id FROM t WHERE k = 2 AND b IN (SELECT x FROM v)";
+    let ((by_id, walked), rows) = by_ids(&mut tx, text);
+    let k2 = (1..=200).filter(|i| i % 3 == 2).count() as u64;
+    assert_eq!((by_id, walked), (k2, 4), "the rows of k = 2");
+    same_rows_as_the_twin(&mut tx, text);
+    assert!(!rows.is_empty());
+    let text = "SELECT id FROM t WHERE k = 2 AND b IN (SELECT x FROM v WHERE x = 2)";
+    let ((by_id, walked), rows) = by_ids(&mut tx, text);
+    let both = (1..=200).filter(|i| i % 3 == 2 && i % 7 == 2).count() as u64;
+    assert_eq!((by_id, walked, rows.len() as u64), (both, 4, both));
+    // The opening's statement: one row of `users` by its id for each value.
+    let text = "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders WHERE total = 150)";
+    assert_eq!(read(&tx, text), "made users_pkey Any [set]");
+    let ((by_id, walked), rows) = reads(&mut tx, text);
+    assert_eq!((by_id, walked), (rows.len() as u64, 300));
+    assert_eq!(rows.len(), 2);
+    let text = "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders WHERE total > 100)";
+    let ((by_id, walked), _) = reads(&mut tx, text);
+    assert_eq!(
+        (by_id, walked),
+        (0, 300 + 1000),
+        "past the rule's edge, a scan"
+    );
+}
+
+#[test]
+fn a_null_value_reads_nothing() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_null");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    for text in [
+        "SELECT id FROM t WHERE a = (SELECT x FROM v WHERE x IS NULL)",
+        "SELECT id FROM t WHERE a BETWEEN (SELECT x FROM v WHERE x IS NULL) AND 5",
+        "SELECT id FROM t WHERE a IN (SELECT x FROM v WHERE x IS NULL)",
+    ] {
+        note::take();
+        assert!(query(&mut tx, text).is_empty(), "{text}");
+        let (by_id, walked) = note::take();
+        assert_eq!((by_id, walked), (0, 4), "{text}: the subquery's scan alone");
+    }
+    // An `IN` list's NULL is dropped.
+    let text = "SELECT id FROM t WHERE a IN ((SELECT x FROM v WHERE x IS NULL), 3)";
+    assert_eq!(query(&mut tx, text).len(), 20);
+    // A NULL captured value, or a scalar subquery's, finds no row that is NULL in the
+    // column.
+    for text in [
+        "CREATE TABLE n (id INTEGER PRIMARY KEY, a INTEGER)",
+        "CREATE INDEX n_a ON n (a)",
+        "INSERT INTO n VALUES (1, NULL), (2, 2), (3, NULL)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let text = "SELECT id FROM n WHERE a = (SELECT x FROM v WHERE x IS NULL)";
+    assert_eq!(read(&tx, text), "made n_a Any [Eq scalar], no filter");
+    assert!(query(&mut tx, text).is_empty());
+    let text = "SELECT v.x, (SELECT count(*) FROM n WHERE n.a = v.x) FROM v";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            [Value::Integer(2), Value::Integer(1)],
+            [Value::Integer(4), Value::Integer(0)],
+            [Value::Null, Value::Integer(0)],
+            [Value::Integer(4), Value::Integer(0)],
+        ]
+    );
+}
+
+#[test]
+fn what_is_not_usable() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_not");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // A correlated subquery is run for each row, and stays in the filter.
+    let text = "SELECT id FROM t o WHERE a = (SELECT max(x) FROM v WHERE x < o.b)";
+    assert_eq!(read(&tx, text), "scan");
+    same_rows_as_the_twin(&mut tx, text);
+    // An expression over a subquery's value is not a value.
+    let text = "SELECT id FROM t WHERE a = (SELECT max(x) FROM v) + 1";
+    assert_eq!(read(&tx, text), "scan");
+    // A correlated `IN` is not a set.
+    let text = "SELECT id FROM t o WHERE a IN (SELECT x FROM v WHERE x > o.b)";
+    assert_eq!(read(&tx, text), "scan");
+    same_rows_as_the_twin(&mut tx, text);
+}
+
+#[test]
+fn a_made_read_under_a_tail_a_grouping_and_a_write() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_tail");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // Never in the index's order: sorted, and the keys kept.
+    let text = "SELECT id FROM t WHERE a IN (SELECT x FROM v) ORDER BY a LIMIT 3";
+    assert_eq!(read(&tx, text), "made t_a Sorted [set]");
+    let Node::Query { order, .. } = node(&tx, text) else {
+        unreachable!()
+    };
+    assert_eq!(order.len(), 1);
+    let text = "SELECT id FROM t WHERE a = (SELECT max(x) FROM v) LIMIT 3";
+    assert_eq!(read(&tx, text), "made t_a Sorted [Eq scalar], no filter");
+    let rows = query(&mut tx, text);
+    assert_eq!(
+        rows,
+        [
+            [Value::Integer(4)],
+            [Value::Integer(14)],
+            [Value::Integer(24)]
+        ]
+    );
+    // A `LIMIT` alone takes the rows of lowest id, which a set's two points read in the
+    // index's order would not give: orders 1, 101 and 201 are user 2's, 3, 103 and 203
+    // user 4's.
+    let text = "SELECT id FROM orders WHERE user_id IN (SELECT x FROM v) LIMIT 3";
+    assert_eq!(read(&tx, text), "made orders_user Sorted [set]");
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            [Value::Integer(1)],
+            [Value::Integer(3)],
+            [Value::Integer(101)]
+        ]
+    );
+    let text = "SELECT a, count(*) FROM t WHERE a IN (SELECT x FROM v) GROUP BY a";
+    assert_eq!(read(&tx, text), "made t_a Sorted [set]");
+    same_rows_as_the_twin(&mut tx, text);
+    // A write's `WHERE`.
+    let text = "UPDATE t SET b = 0 WHERE a = (SELECT max(x) FROM v)";
+    assert_eq!(read(&tx, text), "made t_a Any [Eq scalar], no filter");
+    let text = "DELETE FROM t WHERE id IN (SELECT x FROM v)";
+    assert_eq!(read(&tx, text), "made t_pkey Any [set]");
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 2);
+    let text = "DELETE FROM t WHERE id IN (SELECT x FROM v) ORDER BY id LIMIT 1";
+    assert_eq!(read(&tx, text), "made t_pkey Sorted [set]");
+}
+
+#[test]
+fn at_each_step_of_a_join() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_join");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let steps = |tx: &Tx<Sim>, text: &str| -> Vec<String> {
+        let Node::Join { steps, .. } = plan_with(tx, text, &given(&[0, 1], Reads::Lookups)).0
+        else {
+            unreachable!()
+        };
+        (steps.iter())
+            .map(|s| match &s.read {
+                Reading::Held {
+                    access: Access::Scan,
+                    ..
+                } => "scan".to_string(),
+                Reading::Held {
+                    access: Access::Index { index, .. },
+                    ..
+                } => format!("held {index}"),
+                Reading::Held {
+                    access: Access::Made { index, ids, .. },
+                    ..
+                } => {
+                    assert_eq!(*ids, Ids::Sorted);
+                    format!("made {index}")
+                }
+                Reading::Lookup { index, values, .. } => {
+                    let forms: Vec<String> = values.iter().map(form).collect();
+                    format!("lookup {index} [{}]", forms.join(", "))
+                }
+            })
+            .collect()
+    };
+    let check = |tx: &mut Tx<Sim>, text: &str, want: &[&str]| {
+        assert_eq!(steps(tx, text), want, "{text}");
+        let held = rows_with(tx, text, &given(&[0, 1], Reads::Held), 0, u64::MAX).unwrap();
+        for factor in [0, u64::MAX] {
+            let got = rows_with(tx, text, &given(&[0, 1], Reads::Lookups), factor, u64::MAX);
+            assert_eq!(got.unwrap(), held, "{text} at {factor}");
+        }
+        assert!(!held.is_empty(), "{text}");
+    };
+    // The first table's read, made at the start.
+    let text =
+        "SELECT t.id, users.id FROM t JOIN users ON users.id = t.a WHERE t.a IN (SELECT x FROM v)";
+    check(&mut tx, text, &["made t_a", "lookup users_pkey [Eq outer]"]);
+    // A later table whose values are a subquery's alone: held through a made read, made
+    // once.
+    let text = "SELECT users.id, t.id FROM users JOIN t ON t.a = (SELECT max(x) FROM v) WHERE users.id < 3";
+    check(&mut tx, text, &["held users_pkey", "made t_a"]);
+    // A later table looked up from the outer row and a set together.
+    let text = "SELECT users.id, t.id FROM users JOIN t ON t.k = users.id AND t.b IN (SELECT x FROM v) WHERE users.id < 3";
+    check(
+        &mut tx,
+        text,
+        &["held users_pkey", "lookup t_k [Eq outer, set]"],
+    );
+}

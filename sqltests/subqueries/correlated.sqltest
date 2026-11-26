@@ -1,0 +1,122 @@
+# Correlated subqueries (docs/sql-subqueries-plan.md, sections 5 to 7 and 11): each form
+# naming a column of the query around it, run for each row that reaches it; the names of
+# section 5, the subquery's own first; in a join, an outer join and an aggregate query.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, country TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);
+    CREATE INDEX orders_user ON orders (user_id);
+    INSERT INTO users VALUES (1, 'Ann', 'NZ'), (2, 'bob', 'AU'), (3, 'Cy', 'NZ');
+    INSERT INTO orders VALUES
+        (10, 1, 5), (11, 1, 7), (12, 2, 3), (13, NULL, 9), (14, 4, 1);
+}
+
+@setup shop
+test each-form-naming-an-outer-column {
+    SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id) AS n FROM users u;
+    @columns name TEXT, n INTEGER
+    @rows {
+        'Ann', 2
+        'Cy', 0
+        'bob', 1
+    }
+    SELECT u.name, (SELECT max(total) FROM orders o WHERE o.user_id = u.id) FROM users u;
+    @columns name TEXT, "(SELECT max(total) FROM orders o WHERE o.user_id = u.id)" INTEGER
+    @rows {
+        'Ann', 7
+        'Cy', NULL
+        'bob', 3
+    }
+    SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'Ann'
+        'bob'
+    }
+    SELECT name FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'Cy'
+    }
+    SELECT name FROM users u WHERE 7 IN (SELECT total FROM orders o WHERE o.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'Ann'
+    }
+    SELECT u.id, (SELECT total FROM orders o WHERE o.user_id = u.id) FROM users u;
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a value stands"
+}
+
+# A name is the subquery's own first; a qualifier no source of it goes by is looked for
+# outwards; an outer alias is found from a WHERE, not from a select item.
+@setup shop
+test the-names {
+    SELECT u.id, (SELECT id FROM orders o WHERE o.user_id = u.id ORDER BY id LIMIT 1) FROM users u;
+    @columns id INTEGER, "(SELECT id FROM orders o WHERE o.user_id = u.id ORDER BY id LIMIT 1)" INTEGER
+    @rows {
+        1, 10
+        2, 12
+        3, NULL
+    }
+    SELECT (SELECT users.total FROM orders AS users WHERE users.id = 12) FROM users WHERE id = 1;
+    @columns "(SELECT users.total FROM orders AS users WHERE users.id = 12)" INTEGER
+    @rows {
+        3
+    }
+    SELECT id AS k FROM users WHERE EXISTS (SELECT 1 FROM orders WHERE user_id = k);
+    @columns k INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT id AS k, (SELECT count(*) FROM orders WHERE user_id = k) FROM users;
+                                                                 ^
+    @error Name NoColumn "k"
+    SELECT u.id, (SELECT (SELECT u.id * 100 + o.total FROM orders p WHERE p.id = o.id) FROM orders o WHERE o.user_id = u.id ORDER BY o.id LIMIT 1) FROM users u;
+    @columns id INTEGER, "(SELECT (SELECT u.id * 100 + o.total FROM orders p WHERE p.id = o.id) FROM orders o WHERE o.user_id = u.id ORDER BY o.id LIMIT 1)" INTEGER
+    @rows {
+        1, 105
+        2, 203
+        3, NULL
+    }
+    SELECT (SELECT sum(u.id) FROM orders) FROM users u;
+                   ^^^^^^^^^
+    @error Invalid "an aggregate in a subquery that reads only the query around it"
+}
+
+@setup shop
+test in-a-join-and-an-outer-join {
+    SELECT u.name, o.id FROM users u JOIN orders o ON o.user_id = u.id AND o.total = (SELECT max(total) FROM orders p WHERE p.user_id = u.id);
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 11
+        'bob', 12
+    }
+    SELECT u.name, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id WHERE NOT EXISTS (SELECT 1 FROM orders p WHERE p.total > o.total);
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Cy', NULL
+    }
+}
+
+@setup shop
+test in-an-aggregate-query {
+    SELECT country, count(*), (SELECT count(*) FROM orders o WHERE o.user_id = u.id) FROM users u GROUP BY country;
+    @columns country TEXT, "count(*)" INTEGER, "(SELECT count(*) FROM orders o WHERE o.user_id = u.id)" INTEGER
+    @rows {
+        'AU', 1, 1
+        'NZ', 2, 2
+    }
+    SELECT u.country, sum((SELECT count(*) FROM orders o WHERE o.user_id = u.id)) FROM users u GROUP BY u.country;
+    @columns country TEXT, "sum((SELECT count(*) FROM orders o WHERE o.user_id = u.id))" INTEGER
+    @rows {
+        'AU', 1
+        'NZ', 2
+    }
+    SELECT country, count(*) AS n FROM users GROUP BY country HAVING EXISTS (SELECT 1 FROM orders WHERE total = n * 3);
+    @columns country TEXT, n INTEGER
+    @rows {
+        'AU', 1
+    }
+}

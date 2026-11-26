@@ -1,0 +1,333 @@
+//! Correlated subqueries (`docs/sql-subqueries-plan.md`, sections 5 to 8 and 11): each
+//! form naming an outer column; the captures in the plan, one for a column named twice,
+//! a column two queries out; how often one is run (by `exec::note::runs`: one run for
+//! each row that reaches it, and in a select item for the window's rows alone, which is
+//! this plan's way and a rewrite into joins would change); in an aggregate query, a key
+//! and the shown row; a conjunct holding one placed at its table in a join, in every
+//! order, and waiting for an outer join's group; the aggregate that reads only the query
+//! around it; outer types and collations; and the opening's statement, a made read of
+//! the captured value, counted.
+
+use super::joins::{given, rows_of, sorted};
+use super::sub_names::setup;
+use super::support::{Sim, assert_invalid, at, query, rows_with, run, setup_tables};
+use crate::model::tables::{Tx, Value};
+use crate::sql::exec::note;
+use crate::sql::expr::{Bound, Capture};
+use crate::sql::plan::{Access, Node, Reads};
+use crate::sql::{self, Params};
+
+/// The node of `text`'s plan.
+fn node(tx: &Tx<Sim>, text: &str) -> Node {
+    let prepared = sql::prepare(text).unwrap();
+    sql::create_plan(tx, &prepared, &Params::new()).unwrap().0
+}
+
+/// The subqueries of `bound`, outermost first, by a walk of its forms.
+fn subqueries(bound: &Bound) -> Vec<&crate::sql::expr::Subquery> {
+    let mut found = Vec::new();
+    let mut stack = vec![bound];
+    while let Some(b) = stack.pop() {
+        match b {
+            Bound::Scalar(s) | Bound::Exists(s) => found.push(&**s),
+            Bound::InSubquery {
+                operand, subquery, ..
+            } => {
+                stack.push(operand);
+                found.push(&**subquery);
+            }
+            Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Bound::Not(o) => stack.push(o),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The first select item of a query's node.
+fn first_output(node: &Node) -> &Bound {
+    &node.output()[0].value
+}
+
+#[test]
+fn each_form_naming_an_outer_column() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_forms");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let text = "SELECT id, (SELECT max(y) FROM b WHERE b.a_id = a.id) FROM a ORDER BY id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Integer(1), Value::Integer(200)],
+            vec![Value::Integer(2), Value::Integer(300)],
+            vec![Value::Integer(3), Value::Null],
+        ]
+    );
+    let text = "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id) ORDER BY id";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2]]));
+    let text = "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[3]]));
+    // A correlated `IN`: NULL where a value is NULL and none equals.
+    let text = "SELECT id, x * 10 IN (SELECT y FROM b WHERE b.a_id = a.id OR b.a_id IS NULL) FROM a ORDER BY id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Integer(1), Value::Boolean(true)],
+            vec![Value::Integer(2), Value::Boolean(false)],
+            vec![Value::Integer(3), Value::Boolean(false)],
+        ]
+    );
+    let text = "SELECT id, x IN (SELECT a_id * 10 FROM b WHERE b.y > a.x * 10) FROM a ORDER BY id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Integer(1), Value::Boolean(true)],
+            vec![Value::Integer(2), Value::Boolean(true)],
+            vec![Value::Integer(3), Value::Null],
+        ]
+    );
+    // Two rows for one outer row: the error.
+    let text = "SELECT (SELECT y FROM b WHERE b.a_id = a.id) FROM a";
+    super::subqueries::assert_evaluation(
+        run(&mut tx, text),
+        "a subquery of more than one row where a value stands",
+        at(text, "(SELECT y FROM b WHERE b.a_id = a.id)"),
+    );
+}
+
+#[test]
+fn the_captures() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_captures");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // A column named twice is one capture, a column's position in the query around.
+    let text = "SELECT (SELECT count(*) FROM b WHERE b.a_id = a.id AND b.y > a.id) FROM a";
+    let plan = node(&tx, text);
+    let subs = subqueries(first_output(&plan));
+    assert_eq!(subs[0].captures, [Capture::Column(0)]);
+    // A column two queries out: the subquery between captures it too, and the inner one
+    // takes the value it captured.
+    let text =
+        "SELECT (SELECT (SELECT a.x + c.z FROM c WHERE c.id = b.id) FROM b WHERE b.id = 1) FROM a";
+    let plan = node(&tx, text);
+    let middle = subqueries(first_output(&plan))[0];
+    assert_eq!(middle.captures, [Capture::Column(1)]);
+    let inner = subqueries(first_output(&middle.node))[0];
+    // `b.id` is the middle's column 0; `a.x` is its captured value 0.
+    let mut captures = inner.captures.clone();
+    captures.sort_by_key(|c| format!("{c:?}"));
+    assert_eq!(captures, [Capture::Column(0), Capture::Outer(0)]);
+    assert_eq!(query(&mut tx, text), rows_of(&[&[17], &[27], &[37]]));
+    // A subquery whose own subquery captures only its own columns is not correlated.
+    let text = "SELECT (SELECT max((SELECT z FROM c WHERE c.id = b.a_id)) FROM b) FROM a";
+    let plan = node(&tx, text);
+    assert!(subqueries(first_output(&plan))[0].captures.is_empty());
+    note::runs();
+    assert_eq!(query(&mut tx, text), rows_of(&[&[8], &[8], &[8]]));
+    // Once, and four runs of the inner one for its four rows.
+    assert_eq!(note::runs(), 1 + 4);
+}
+
+#[test]
+fn how_often_one_is_run() {
+    // One run for each row that reaches it: this plan's way, not a rule of the results.
+    let (_c, _magoi, db) = setup_tables("sql_correlated_runs");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let runs = |tx: &mut Tx<Sim>, text: &str| {
+        note::runs();
+        let rows = query(tx, text);
+        (note::runs(), rows.len())
+    };
+    // Each row of the result, in a select item.
+    let text = "SELECT (SELECT count(*) FROM b WHERE b.a_id = a.id) FROM a";
+    assert_eq!(runs(&mut tx, text), (3, 3));
+    // In a `WHERE`, each row the conjuncts before it keep.
+    let text = "SELECT id FROM a WHERE x > 15 AND EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)";
+    assert_eq!(runs(&mut tx, text), (2, 1));
+    // In a select item under a tail, the window's rows alone.
+    let text =
+        "SELECT id, (SELECT count(*) FROM b WHERE b.a_id = a.id) FROM a ORDER BY x DESC LIMIT 1";
+    assert_eq!(runs(&mut tx, text), (1, 1));
+    // A sort key, for every row kept.
+    let text = "SELECT id FROM a ORDER BY (SELECT count(*) FROM b WHERE b.a_id = a.id) LIMIT 1";
+    assert_eq!(runs(&mut tx, text), (3, 1));
+    // Nothing kept between runs of one outer value.
+    let text = "SELECT (SELECT count(*) FROM a WHERE a.id = b.a_id) FROM b";
+    assert_eq!(runs(&mut tx, text), (4, 4));
+}
+
+#[test]
+fn in_an_aggregate_query() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_aggregate");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // A select item reads the row its group shows: the key, a column of it.
+    let text =
+        "SELECT a_id, (SELECT x FROM a WHERE a.id = b.a_id) FROM b GROUP BY a_id ORDER BY a_id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Null, Value::Null],
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(2), Value::Integer(20)],
+        ]
+    );
+    // The row of the one `max` for a column that is not a key.
+    let text =
+        "SELECT a_id, max(y), (SELECT b.y - min(z) FROM c) FROM b GROUP BY a_id ORDER BY a_id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Null, Value::Integer(400), Value::Integer(393)],
+            vec![Value::Integer(1), Value::Integer(200), Value::Integer(193)],
+            vec![Value::Integer(2), Value::Integer(300), Value::Integer(293)],
+        ]
+    );
+    // A key: for each source row.
+    let text =
+        "SELECT count(*) FROM b GROUP BY (SELECT x FROM a WHERE a.id = b.a_id) ORDER BY count(*)";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[1], &[2]]));
+    // An aggregate's argument, for each source row.
+    let text = "SELECT sum((SELECT x FROM a WHERE a.id = b.a_id)) FROM b";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[40]]));
+    // An aggregate in a subquery is the subquery's, its argument reading the
+    // subquery's columns and the outer ones together; one reading the outer ones alone
+    // is refused, at the call.
+    let text = "SELECT id, (SELECT sum(b.y * a.x) FROM b WHERE b.a_id = a.id) FROM a ORDER BY id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Integer(1), Value::Integer(3000)],
+            vec![Value::Integer(2), Value::Integer(6000)],
+            vec![Value::Integer(3), Value::Null],
+        ]
+    );
+    for (text, call) in [
+        ("SELECT (SELECT sum(a.x) FROM b) FROM a", "sum(a.x)"),
+        (
+            "SELECT (SELECT count(DISTINCT a.x + 1) FROM b) FROM a",
+            "count(DISTINCT a.x + 1)",
+        ),
+    ] {
+        assert_invalid(
+            run(&mut tx, text),
+            "an aggregate in a subquery that reads only the query around it",
+            at(text, call),
+        );
+    }
+    // `count(*)` and an argument of constants are the subquery's.
+    let text = "SELECT (SELECT count(*) + sum(1) FROM b WHERE b.a_id = a.id) FROM a WHERE id = 1";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[4]]));
+}
+
+#[test]
+fn a_conjunct_in_a_join() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_join");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // A conjunct that holds a correlated subquery reads the tables it captures, and is
+    // placed at them: the same rows by every order and read.
+    let text = "SELECT a.id, c.id FROM a, c WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND b.y > c.z * 20)";
+    let want = sorted(rows_of(&[&[1, 1], &[1, 2], &[2, 1], &[2, 2]]));
+    for order in [[0, 1], [1, 0]] {
+        for reads in [Reads::Held, Reads::Lookups, Reads::Chosen] {
+            let got = rows_with(&mut tx, text, &given(&order, reads), 16, u64::MAX).unwrap();
+            assert_eq!(sorted(got), want, "{order:?} {reads:?}");
+        }
+    }
+    // Placed at `a`'s step, before `c` is read: one run for each row of `a` alone.
+    let text = "SELECT a.id, c.id FROM a, c WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id)";
+    note::runs();
+    let got = rows_with(&mut tx, text, &given(&[0, 1], Reads::Held), 16, u64::MAX).unwrap();
+    assert_eq!((note::runs(), got.len()), (3, 4));
+    // Waiting for an outer join's group: it sees the group's NULLs.
+    let text = "SELECT a.id, c.id FROM a LEFT JOIN c ON c.id = a.id WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.y = c.z)";
+    assert_eq!(
+        sorted(query(&mut tx, text)),
+        sorted(vec![
+            vec![Value::Integer(1), Value::Integer(1)],
+            vec![Value::Integer(2), Value::Integer(2)],
+            vec![Value::Integer(3), Value::Null],
+        ])
+    );
+}
+
+#[test]
+fn outer_types_and_collations() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_collations");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // `b.name = a.name` in a subquery is compared as in a join: two columns of
+    // different collations, refused.
+    let text = "SELECT (SELECT count(*) FROM b WHERE b.name = a.name) FROM a";
+    assert_invalid(
+        run(&mut tx, text),
+        "two columns of different collations compared: write `COLLATE`",
+        at(text, "b.name = a.name"),
+    );
+    let text = "SELECT id, (SELECT count(*) FROM b WHERE b.name = a.name COLLATE nocase) FROM a ORDER BY id";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1, 1], &[2, 1], &[3, 0]]));
+    // An outer column's type: `'x' = a.id` is refused in a subquery as outside one.
+    let text = "SELECT (SELECT 1 FROM b WHERE 'x' = a.id) FROM a";
+    assert!(matches!(run(&mut tx, text), Err(sql::Error::Type { .. })));
+}
+
+#[test]
+fn the_openings_select_item() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_opening");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER)",
+        "CREATE INDEX orders_user ON orders (user_id)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let users: Vec<String> = (1..=20).map(|i| format!("({i}, 'u{i}')")).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO users VALUES {}", users.join(", ")),
+    )
+    .unwrap();
+    let orders: Vec<String> = (1..=400)
+        .map(|i| format!("({i}, {}, {})", i % 20 + 1, i))
+        .collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO orders VALUES {}", orders.join(", ")),
+    )
+    .unwrap();
+    let text = "SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = u.id) AS n FROM users u WHERE u.id <= 3";
+    // The subquery reads `orders_user` at the one point its captured value makes.
+    let plan = node(&tx, text);
+    let sub = subqueries(first_output_named(&plan, "n"))[0];
+    assert_eq!(sub.captures, [Capture::Column(0)]);
+    match &sub.node {
+        Node::Query {
+            access: Access::Made { index, values, .. },
+            filter: None,
+            ..
+        } => {
+            assert_eq!(index, "orders_user");
+            assert_eq!(values.len(), 1);
+        }
+        other => panic!("{other:?}"),
+    }
+    // For each row of the result, that user's 20 orders read by id, and no other; the
+    // three users by a walk of their range.
+    note::take();
+    let rows = query(&mut tx, text);
+    let (by_id, walked) = note::take();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r[1] == Value::Integer(20)));
+    assert_eq!((by_id, walked), (3 * 20, 3));
+}
+
+/// The value of the select item named `name`.
+fn first_output_named<'a>(node: &'a Node, name: &str) -> &'a Bound {
+    &node.output().iter().find(|o| o.name == name).unwrap().value
+}

@@ -20,17 +20,24 @@
 //! - **The pick** (section 6): of the indexes the handle can open whose walk took
 //!   something, the best by a rule that reads the table's handle alone; the conjuncts
 //!   its ranges answer leave the filter, and the rest stay in the order written.
+//! - **A made read** (`docs/sql-subqueries-plan.md`, section 8): a value known only when
+//!   the read opens, a captured value, an uncorrelated scalar subquery's or an
+//!   uncorrelated `IN`'s set, is a template's, and the ranges are made when the read
+//!   opens. A set gives points that are read only where they cost less than a scan, and
+//!   stays in the filter.
 
 use std::cmp::{Ordering, Reverse};
 use std::ops::Bound as Edge;
 
 use sqlparse::ast::LogicalOp;
 
+use super::choose::SEARCH;
 use super::{Access, Ids, Range};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, Type, Value};
-use crate::sql::expr::eval::integer_against_real;
+use crate::sql::Error;
+use crate::sql::expr::eval::{Env, integer_against_real};
 use crate::sql::expr::like::{Pattern, stem};
-use crate::sql::expr::{Bound, By, CompareOp};
+use crate::sql::expr::{Bound, By, CompareOp, Subquery};
 
 /// What [`pick`] chose: how the rows are read, the filter left for them, and, for an
 /// index, the positions among its columns that every range holds to one point
@@ -59,6 +66,9 @@ pub(in crate::sql) fn pick_at(
     collations: &Collations,
     filter: Bound,
 ) -> Picked {
+    if let Some(made) = made_pick(table, start, collations, &filter) {
+        return made;
+    }
     let columns = table.columns();
     let best = {
         let written: Vec<&Bound> = match &filter {
@@ -121,6 +131,52 @@ pub(in crate::sql) fn pick_at(
         filter,
         fixed,
     }
+}
+
+/// The pick of a made read (`docs/sql-subqueries-plan.md`, section 8), if the best index
+/// over `filter`'s conjuncts takes a value known only when the read opens: the index by
+/// the rank of [`look_up`] over the conjuncts' templates, a set counted as a range of both
+/// bounds; its conjuncts that leave the filter taken out, a set's kept. `None` where no
+/// conjunct waits for the read, or the best index takes none that does: the pick of
+/// today, by constants alone.
+fn made_pick(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    filter: &Bound,
+) -> Option<Picked> {
+    let written: Vec<&Bound> = match filter {
+        Bound::Logical {
+            op: LogicalOp::And,
+            operands,
+        } => operands.iter().collect(),
+        other => vec![other],
+    };
+    let columns = table.columns();
+    // A value of another source's column has no place in a read of this table alone.
+    let templates: Vec<Option<Template>> = (written.iter())
+        .map(|c| template(c, start, columns, collations).filter(|t| !t.has_outer()))
+        .collect();
+    if !templates.iter().flatten().any(Template::waits) {
+        return None;
+    }
+    let looked = best(table, columns, &templates, collations)?;
+    if !looked.templates.iter().any(Template::waits) {
+        return None;
+    }
+    let residual: Vec<Bound> = (written.into_iter().enumerate())
+        .filter(|(i, _)| !looked.answered.contains(i))
+        .map(|(_, conjunct)| conjunct.clone())
+        .collect();
+    Some(Picked {
+        access: Access::Made {
+            index: looked.index,
+            values: looked.templates,
+            ids: Ids::Any,
+        },
+        filter: super::join::and(residual),
+        fixed: Vec::new(),
+    })
 }
 
 /// The conjuncts of a bound `WHERE`: the operands of its top `AND`, or the whole of it.
@@ -675,29 +731,52 @@ fn edge(key: Vec<Value>, included: bool) -> Edge<Vec<Value>> {
 // an index at ranges made for each outer row, from values that are constants or bare
 // columns of an outer source.
 
-/// A range's value at a later table of a join: a constant, or a bare column of an
-/// outer source, at this position in the joined row.
+/// A range's value before the read opens: a constant, a bare column of an outer source
+/// at this position in the joined row, or (`docs/sql-subqueries-plan.md`, section 8) a
+/// value known when the read opens.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) enum Operand {
     Const(Value),
     Outer(usize),
+    /// The captured value of this number.
+    Captured(usize),
+    /// An uncorrelated scalar subquery's value, run when the read opens if it has not.
+    Scalar(Box<Subquery>),
 }
 
-/// What a usable conjunct gives on its column before an outer row's values are in.
+impl Operand {
+    /// Whether it is known only when the read opens.
+    fn waits(&self) -> bool {
+        matches!(self, Operand::Captured(_) | Operand::Scalar(_))
+    }
+}
+
+/// What a usable conjunct gives on its column before the values the plan does not hold
+/// are in.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) enum Form {
     /// Its values all constants: what it gives, as [`usable`] gives it.
     Gives(Gives),
     /// `column op value`, the value the outer column at this position, compared by `by`.
     Compare { op: CompareOp, value: usize, by: By },
-    /// `column BETWEEN low AND high`, one of them an outer column at least.
+    /// `column BETWEEN low AND high`, one of them not a constant at least.
     Between {
         low: Operand,
         high: Operand,
         by: Box<[By; 2]>,
     },
-    /// `column IN (list)`, an element an outer column at least; a NULL constant left out.
+    /// `column IN (list)`, an element not a constant at least; a NULL constant left out.
     In(Vec<(Operand, By)>),
+    /// `column op value`, the value a captured one or an uncorrelated scalar subquery's,
+    /// compared by `by`.
+    Value {
+        op: CompareOp,
+        value: Operand,
+        by: By,
+    },
+    /// `column IN (subquery)`, uncorrelated, not negated: the set's values as points,
+    /// read if they cost less than a scan.
+    Set { subquery: Box<Subquery>, by: By },
 }
 
 /// A usable conjunct of a later table (section 9): the position of its column among the
@@ -711,17 +790,40 @@ pub(in crate::sql) struct Template {
 }
 
 impl Template {
-    /// Whether a value of it is an outer column.
+    /// Whether it reads the joined row: a value of it is an outer column, so that its
+    /// ranges are made for each outer row.
     pub(in crate::sql) fn has_outer(&self) -> bool {
-        !matches!(self.form, Form::Gives(_))
+        let outer = |o: &Operand| matches!(o, Operand::Outer(_));
+        match &self.form {
+            Form::Gives(_) | Form::Value { .. } | Form::Set { .. } => false,
+            Form::Compare { .. } => true,
+            Form::Between { low, high, .. } => outer(low) || outer(high),
+            Form::In(list) => list.iter().any(|(o, _)| outer(o)),
+        }
     }
 
-    /// Whether it gives points, as `=` and `IN` do.
+    /// Whether a value of it is known only when the read opens: a captured value, an
+    /// uncorrelated subquery's value or set (`docs/sql-subqueries-plan.md`, section 8).
+    pub(in crate::sql) fn waits(&self) -> bool {
+        match &self.form {
+            Form::Gives(_) | Form::Compare { .. } => false,
+            Form::Value { .. } | Form::Set { .. } => true,
+            Form::Between { low, high, .. } => low.waits() || high.waits(),
+            Form::In(list) => list.iter().any(|(o, _)| o.waits()),
+        }
+    }
+
+    /// Whether it is an `IN`'s set.
+    fn is_set(&self) -> bool {
+        matches!(self.form, Form::Set { .. })
+    }
+
+    /// Whether it gives points, as `=` and `IN` do; a set is not counted so.
     fn gives_points(&self) -> bool {
         match &self.form {
             Form::Gives(gives) => matches!(gives, Gives::Points(_)),
-            Form::Compare { op, .. } => *op == CompareOp::Eq,
-            Form::Between { .. } => false,
+            Form::Compare { op, .. } | Form::Value { op, .. } => *op == CompareOp::Eq,
+            Form::Between { .. } | Form::Set { .. } => false,
             Form::In(_) => true,
         }
     }
@@ -732,8 +834,8 @@ impl Template {
             Form::Gives(Gives::Points(_)) | Form::In(_) => (false, false),
             Form::Gives(Gives::Lower(_)) => (true, false),
             Form::Gives(Gives::Upper(_)) => (false, true),
-            Form::Gives(Gives::Both(..)) | Form::Between { .. } => (true, true),
-            Form::Compare { op, .. } => match op {
+            Form::Gives(Gives::Both(..)) | Form::Between { .. } | Form::Set { .. } => (true, true),
+            Form::Compare { op, .. } | Form::Value { op, .. } => match op {
                 CompareOp::Gt | CompareOp::GtEq => (true, false),
                 CompareOp::Lt | CompareOp::LtEq => (false, true),
                 CompareOp::Eq | CompareOp::NotEq => (false, false),
@@ -745,8 +847,11 @@ impl Template {
 /// `conjunct` as a usable conjunct of the table whose columns start at `start` in the
 /// joined row, its values constants or columns of other sources, which the caller knows
 /// to be outer: what [`usable_at`] takes, and besides it a comparison, a `BETWEEN` or an
-/// `IN` whose value is a bare column of another source, in the order the column's index
-/// keeps. A NULL constant leaves it not usable, as with one table; an `IN`'s is left out.
+/// `IN` whose value is a bare column of another source, a captured value or an
+/// uncorrelated scalar subquery, and an `IN` of an uncorrelated subquery, in the order the
+/// column's index keeps. A NULL constant leaves it not usable, as with one table; an
+/// `IN`'s is left out. A correlated subquery, and an expression over captured values, is
+/// never a value (`docs/sql-subqueries-plan.md`, assumption 21).
 pub(in crate::sql) fn template(
     conjunct: &Bound,
     start: usize,
@@ -774,11 +879,12 @@ pub(in crate::sql) fn template(
                 (None, Some(c)) => (c, reversed(*op), &**left),
                 _ => return None,
             };
-            let Operand::Outer(value) = operand(&columns[c], other, by, start, n)? else {
-                return None;
-            };
             let by = by.clone();
-            (c, Form::Compare { op, value, by })
+            match operand(&columns[c], other, &by, start, n)? {
+                Operand::Outer(value) => (c, Form::Compare { op, value, by }),
+                Operand::Const(_) => return None,
+                value => (c, Form::Value { op, value, by }),
+            }
         }
         Bound::Between {
             operand: x,
@@ -814,6 +920,27 @@ pub(in crate::sql) fn template(
             }
             (c, Form::In(values))
         }
+        Bound::InSubquery {
+            operand: x,
+            subquery,
+            by,
+            negated: false,
+            ..
+        } if !subquery.is_correlated() => {
+            let c = own(x, start, n)?;
+            if !in_order(&columns[c], by) {
+                return None;
+            }
+            // The set stays in the filter, so that not reading its ranges loses nothing.
+            return Some(Template {
+                column: c,
+                form: Form::Set {
+                    subquery: subquery.clone(),
+                    by: by.clone(),
+                },
+                leaves: false,
+            });
+        }
         _ => return None,
     };
     Some(Template {
@@ -824,8 +951,9 @@ pub(in crate::sql) fn template(
 }
 
 /// A range's value from `bound`, compared with `column` by `by` in the order its index
-/// keeps: a constant that is not NULL, or a bare column of another source. The table's
-/// columns, `n` of them, start at `start`.
+/// keeps: a constant that is not NULL, a bare column of another source, a captured
+/// value, or an uncorrelated scalar subquery. The table's columns, `n` of them, start at
+/// `start`.
 fn operand(column: &Column, bound: &Bound, by: &By, start: usize, n: usize) -> Option<Operand> {
     if !in_order(column, by) {
         return None;
@@ -836,6 +964,10 @@ fn operand(column: &Column, bound: &Bound, by: &By, start: usize, n: usize) -> O
             Some(Operand::Const(k.clone()))
         }
         Bound::Column(p) if own(bound, start, n).is_none() => Some(Operand::Outer(*p)),
+        Bound::Outer(k) => Some(Operand::Captured(*k)),
+        Bound::Scalar(subquery) if !subquery.is_correlated() => {
+            Some(Operand::Scalar(subquery.clone()))
+        }
         _ => None,
     }
 }
@@ -854,13 +986,17 @@ struct Shape {
     upper: bool,
     /// The positions of the templates that leave the filter, in the order written.
     answered: Vec<usize>,
-    /// The most ranges the values can make.
+    /// The most ranges the values can make, a set's not counted.
     ranges: usize,
+    /// Whether it takes a set, whose column ends the walk.
+    set: bool,
 }
 
 /// The shape of `index`'s walk over `templates`: as [`walk`], a column's points counted
 /// as there where every value is a constant, and by the number of its values where one is
-/// an outer column, before NULLs and equal ones are dropped. `None` if it takes nothing.
+/// not, before NULLs and equal ones are dropped. A set, on a column with no other points,
+/// counts as a range of both bounds and ends the walk; the 64 does not count it. `None`
+/// if it takes nothing.
 fn shape(
     index: &Index,
     columns: &[Column],
@@ -874,6 +1010,7 @@ fn shape(
         upper: false,
         answered: Vec::new(),
         ranges: 1,
+        set: false,
     };
     for name in index.columns() {
         let Some(c) = columns.iter().position(|column| column.name() == name) else {
@@ -908,6 +1045,13 @@ fn shape(
             shape.answered.push(i);
             continue;
         }
+        if let Some((i, _)) = on_column().find(|(_, t)| t.is_set()) {
+            shape.lower = true;
+            shape.upper = true;
+            shape.set = true;
+            shape.taken.push(i);
+            break;
+        }
         for (i, t) in on_column() {
             let (lower, upper) = t.bounds();
             shape.lower |= lower;
@@ -939,8 +1083,10 @@ pub(in crate::sql) struct Looked {
     pub(in crate::sql) outer: bool,
     /// A unique index with points on every column: a range gives one row at most.
     pub(in crate::sql) unique: bool,
-    /// The most ranges.
+    /// The most ranges, a set's not counted.
     pub(in crate::sql) ranges: usize,
+    /// Whether it reads a set's points.
+    pub(in crate::sql) set: bool,
 }
 
 /// The index a lookup of `table`, whose columns start at `start` in the joined row,
@@ -957,12 +1103,23 @@ pub(in crate::sql) fn look_up(
         .iter()
         .map(|c| template(c, start, columns, collations))
         .collect();
+    best(table, columns, &templates, collations)
+}
+
+/// The best index of `table` over `templates`, by the rank of [`pick`]; the first of
+/// equal ones.
+fn best(
+    table: &Table,
+    columns: &[Column],
+    templates: &[Option<Template>],
+    collations: &Collations,
+) -> Option<Looked> {
     let mut best: Option<(Rank, &Index, Shape)> = None;
     for index in table.indexes() {
         if !can_open(index, columns, collations) {
             continue;
         }
-        let Some(shape) = shape(index, columns, &templates, collations) else {
+        let Some(shape) = shape(index, columns, templates, collations) else {
             continue;
         };
         let width = index.columns().len();
@@ -990,56 +1147,144 @@ pub(in crate::sql) fn look_up(
         answered: shape.answered,
         unique: rank.unique_whole,
         ranges: shape.ranges,
+        set: shape.set,
     })
 }
 
-/// The ranges of `index`, of a table of `columns`, that `templates` (a [`Looked`]'s)
-/// make with the values of the outer row `row`, the joined row; `None` where a value
-/// makes a conjunct that is never TRUE, a NULL in a comparison or a `BETWEEN`, so that
-/// the lookup reads nothing.
+/// What a read whose ranges are made when it opens reads: nothing, every row, or ranges.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) enum Made {
+    /// A value makes a conjunct that is never TRUE: a NULL in a comparison or a
+    /// `BETWEEN`.
+    Nothing,
+    /// Every row: a set whose points cost more than a scan, and no other range.
+    Scan,
+    Ranges(Vec<Range>),
+}
+
+/// The ranges of `index`, of a table of `columns`, that `templates` (a [`Looked`]'s or a
+/// made read's) make when the read opens: with the values of `row`, the joined row, for
+/// an outer column; of `env` for a captured value; a scalar subquery's and a set run
+/// through `env` if they have not been. A set's points are read where `n * SEARCH`, `n`
+/// the ranges in all, is below the table's `length` (`docs/sql-subqueries-plan.md`,
+/// section 8), which is read only then; else its column is left out.
 pub(in crate::sql) fn ranges_for(
     index: &Index,
     columns: &[Column],
     templates: &[Template],
     row: &[Value],
-    collations: &Collations,
-) -> Option<Vec<Range>> {
+    env: &Env<'_>,
+    length: &mut dyn FnMut() -> Result<u64, Error>,
+) -> Result<Made, Error> {
     let mut usable = Vec::with_capacity(templates.len());
+    let mut set = None;
     for t in templates {
-        usable.push(Some(instantiate(t, &columns[t.column], row)?));
+        if let Form::Set { subquery, by } = &t.form {
+            set = Some((t.column, subquery, by));
+            continue;
+        }
+        match instantiate(t, &columns[t.column], row, env)? {
+            Some(u) => usable.push(Some(u)),
+            None => return Ok(Made::Nothing),
+        }
     }
-    let walk = walk(index, columns, &usable, collations).expect("a lookup's walk takes something");
-    Some(ranges(&walk))
+    let collations = env.collations;
+    let mut walk = walk(index, columns, &usable, collations);
+    if let Some((c, subquery, by)) = set {
+        let column = &columns[c];
+        let at = (index.columns().iter())
+            .position(|name| name == column.name())
+            .expect("a set's column is the index's");
+        // The set's column is the one after the points the walk took, which reads no
+        // bound on it.
+        let before = walk.as_ref().map_or(0, |w| w.points.len());
+        let open = walk
+            .as_ref()
+            .is_none_or(|w| w.lower.is_none() && w.upper.is_none());
+        if at == before && open {
+            let values = env.subqueries.set(subquery, by, row, env).map_err(|e| *e)?;
+            let order = |a: &Value, b: &Value| {
+                collations
+                    .compare(own_collation(column), a, b)
+                    .expect("values of the column's type, in a collation the handle has")
+            };
+            let mut points: Vec<Value> = (values.values().iter())
+                .filter_map(|k| match cut(column, k, by) {
+                    Some(Cut::At(v)) => Some(v),
+                    _ => None,
+                })
+                .collect();
+            points.sort_by(order);
+            points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
+            let ranges: usize = (walk.iter().flat_map(|w| &w.points))
+                .map(Vec::len)
+                .product::<usize>()
+                .saturating_mul(points.len());
+            if (ranges as f64) * SEARCH < length()? as f64 {
+                let walk = walk.get_or_insert_with(|| Walk {
+                    points: Vec::new(),
+                    lower: None,
+                    upper: None,
+                    answered: Vec::new(),
+                });
+                walk.points.push(points);
+            }
+        }
+    }
+    Ok(match walk {
+        Some(walk) => Made::Ranges(ranges(&walk)),
+        None => Made::Scan,
+    })
 }
 
-/// `t` with the values of `row` put in: what it gives, as [`usable`] would for the same
-/// conjunct with those values as constants. `None` for a NULL in a comparison or a
-/// `BETWEEN`.
-fn instantiate(t: &Template, column: &Column, row: &[Value]) -> Option<Usable> {
-    let value = |operand: &Operand| match operand {
-        Operand::Const(k) => k.clone(),
-        Operand::Outer(p) => row[*p].clone(),
+/// `t` with the values put in, of `row` for an outer column and of `env` for the others:
+/// what it gives, as [`usable`] would for the same conjunct with those values as
+/// constants. `None` for a NULL in a comparison or a `BETWEEN`. A set is not given here.
+fn instantiate(
+    t: &Template,
+    column: &Column,
+    row: &[Value],
+    env: &Env<'_>,
+) -> Result<Option<Usable>, Error> {
+    let value = |operand: &Operand| -> Result<Value, Error> {
+        Ok(match operand {
+            Operand::Const(k) => k.clone(),
+            Operand::Outer(p) => row[*p].clone(),
+            Operand::Captured(k) => env.outer[*k].clone(),
+            Operand::Scalar(subquery) => {
+                env.subqueries.scalar(subquery, row, env).map_err(|e| *e)?
+            }
+        })
     };
+    let compared =
+        |op: CompareOp, k: &Value, by: &By| cut(column, k, by).and_then(|c| gives(op, c));
     let gives = match &t.form {
         Form::Gives(gives) => gives.clone(),
-        Form::Compare { op, value: p, by } => gives(*op, cut(column, &row[*p], by)?)?,
+        Form::Compare { op, value: p, by } => match compared(*op, &row[*p], by) {
+            Some(gives) => gives,
+            None => return Ok(None),
+        },
+        Form::Value { op, value: v, by } => match compared(*op, &value(v)?, by) {
+            Some(gives) => gives,
+            None => return Ok(None),
+        },
         Form::Between { low, high, by } => {
-            let Some(Gives::Lower(lower)) =
-                gives(CompareOp::GtEq, cut(column, &value(low), &by[0])?)
-            else {
-                unreachable!("`>=` gives a lower bound");
+            let (low, high) = (value(low)?, value(high)?);
+            let (Some(lower), Some(upper)) = (
+                compared(CompareOp::GtEq, &low, &by[0]),
+                compared(CompareOp::LtEq, &high, &by[1]),
+            ) else {
+                return Ok(None);
             };
-            let Some(Gives::Upper(upper)) =
-                gives(CompareOp::LtEq, cut(column, &value(high), &by[1])?)
-            else {
-                unreachable!("`<=` gives an upper bound");
+            let (Gives::Lower(lower), Gives::Upper(upper)) = (lower, upper) else {
+                unreachable!("`>=` gives a lower bound and `<=` an upper one");
             };
             Gives::Both(lower, upper)
         }
         Form::In(list) => {
             let mut points = Vec::new();
             for (operand, by) in list {
-                let k = value(operand);
+                let k = value(operand)?;
                 if k.is_null() {
                     continue;
                 }
@@ -1049,10 +1294,11 @@ fn instantiate(t: &Template, column: &Column, row: &[Value]) -> Option<Usable> {
             }
             Gives::Points(points)
         }
+        Form::Set { .. } => unreachable!("a set's points are put in by `ranges_for`"),
     };
-    Some(Usable {
+    Ok(Some(Usable {
         column: t.column,
         gives,
         leaves: t.leaves,
-    })
+    }))
 }

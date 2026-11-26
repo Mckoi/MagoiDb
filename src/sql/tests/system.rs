@@ -464,10 +464,12 @@ fn every_other_form_of_query_is_refused() {
             "a column's position in ORDER BY",
             Some("(3)"),
         ),
+        // A subquery in `FROM` runs (`docs/sql-subqueries-plan.md`): a part inside it is
+        // refused where the walk meets it.
         (
-            "SELECT * FROM (SELECT * FROM system.tables) s",
-            "a subquery in FROM",
-            Some("s"),
+            "SELECT * FROM (SELECT * FROM system.tables FULL JOIN system.columns ON TRUE) s",
+            "FULL JOIN",
+            Some("columns"),
         ),
     ];
     for &(text, what, part) in cases {
@@ -663,4 +665,25 @@ fn count_over_each_system_table() {
         let counted = query(&mut tx, &format!("SELECT count(*) FROM system.{name}"));
         assert_eq!(counted, vec![vec![Value::Integer(all as i64)]], "{name}");
     }
+}
+
+/// The system tables in subqueries of each kind (`docs/sql-subqueries-plan.md`): as a
+/// value, under `EXISTS`, after `IN` and in `FROM`, uncorrelated and correlated.
+#[test]
+fn system_tables_in_subqueries() {
+    let (_c, _magoi, db) = setup_tables("sql_system_subqueries");
+    make_tables(&db, &["p", "q"]);
+    let mut tx = db.begin().unwrap();
+    let names = |rows: Vec<Vec<Value>>| -> Vec<Value> {
+        rows.into_iter().map(|mut r| r.remove(0)).collect()
+    };
+    let text = "SELECT name FROM system.tables WHERE schema = '' AND name IN         (SELECT table_name FROM system.columns WHERE name = 'a') ORDER BY name";
+    assert_eq!(names(query(&mut tx, text)), [t("p"), t("q")]);
+    let text = "SELECT t.name FROM system.tables t WHERE EXISTS         (SELECT 1 FROM system.indexes i WHERE i.table_name = t.name) ORDER BY t.name";
+    let with_indexes = names(query(&mut tx, text));
+    assert!(!with_indexes.contains(&t("p")), "{with_indexes:?}");
+    let text = "SELECT (SELECT count(*) FROM system.columns c WHERE c.table_name = t.name AND c.schema = t.schema)         FROM system.tables t WHERE t.name = 'p'";
+    assert_eq!(query(&mut tx, text), [[i(1)]]);
+    let text = "SELECT count(*) FROM (SELECT * FROM system.tables WHERE schema = '') t";
+    assert_eq!(query(&mut tx, text), [[i(2)]]);
 }

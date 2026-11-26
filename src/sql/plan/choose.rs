@@ -32,7 +32,10 @@ use crate::sql::{Error, names};
 
 /// What a search of an index costs, in rows walked: measured at about 110 on the laptop
 /// server and 74 on the development PC, on a table of 100,000 rows (the plan's step 8),
-/// and set at 100 by the user's decision at its gate, 26 November 2026.
+/// and set at 100 by the user's decision at its gate, 26 November 2026. The rule of an
+/// `IN`'s set takes it too (`docs/sql-subqueries-plan.md`, section 8), whose step 7 found
+/// the crossing at the rule's edge on the server; kept at its gate for now, to revisit with
+/// the query optimization work (`docs/remaining_work.md`, section 8).
 pub(in crate::sql) const SEARCH: f64 = 100.0;
 
 /// What a held row tried against an outer row costs, in rows walked: measured at about
@@ -55,6 +58,12 @@ pub(in crate::sql) const UNCOUNTED_ROWS: u64 = 1_000;
 
 /// The longest run ordered exactly (assumption 25).
 pub(in crate::sql) const EXACT_TABLES: usize = 8;
+
+/// How many values an `IN` of a subquery is weighed as having, its set's size unknown
+/// when the plan is made (`docs/sql-subqueries-plan.md`, section 9 and assumption 17):
+/// not measured, and kept at that plan's step 7 gate for now, to revisit with the query
+/// optimization work (`docs/remaining_work.md`, section 8).
+pub(in crate::sql) const SET_VALUES: u64 = 10;
 
 /// Each source's length, in the order written, read in `tx`: no row is read.
 pub(in crate::sql) fn lengths<C: Connector>(
@@ -80,9 +89,26 @@ pub(in crate::sql) fn lengths<C: Connector>(
                 let schemas = names::schemas(tx, system.reads_schemas())?;
                 system.rows(&schemas).len() as u64
             }
+            Source::Derived(derived) => derived_length(&derived.node),
         });
     }
     Ok(lengths)
+}
+
+/// The length of a subquery in `FROM`, for the estimate (`docs/sql-subqueries-plan.md`,
+/// section 10 and assumption 17): 1 for an aggregate query with no `GROUP BY`, else
+/// [`UNCOUNTED_ROWS`] or its `LIMIT`'s count if that is less. Nothing is read.
+fn derived_length(node: &super::Node) -> u64 {
+    let (window, group) = match node {
+        super::Node::Query { window, group, .. } | super::Node::Join { window, group, .. } => {
+            (window, group)
+        }
+        _ => unreachable!("a subquery plans as a query"),
+    };
+    if group.as_ref().is_some_and(|g| g.keys.is_empty()) {
+        return 1;
+    }
+    window.map_or(UNCOUNTED_ROWS, |w| w.count.min(UNCOUNTED_ROWS))
 }
 
 /// The share of rows `conjunct` keeps, over `sources` of these `lengths` whose columns
@@ -178,7 +204,7 @@ impl<'a> Problem<'a> {
                         && index::can_open(ix, table.columns(), self.collations)
                 })
             }
-            Source::System(_) => false,
+            Source::System(_) | Source::Derived(_) => false,
         };
         let values = if unique {
             length
@@ -188,11 +214,19 @@ impl<'a> Problem<'a> {
         values.max(1.0)
     }
 
-    /// The share of rows `conjunct` keeps, by its form (section 10's table).
+    /// The share of rows `conjunct` keeps, by its form (section 10's table, and
+    /// `docs/sql-subqueries-plan.md`, section 9: a captured value and an uncorrelated
+    /// scalar subquery's weighed as a constant, an `IN` of a subquery as an `IN` of
+    /// [`SET_VALUES`] values, anything else that holds a subquery a half).
     fn share(&self, conjunct: &Bound) -> f64 {
         let column = |b: &Bound| match b {
             Bound::Column(p) => Some(*p),
             _ => None,
+        };
+        let value = |b: &Bound| match b {
+            Bound::Const(_) | Bound::Outer(_) => true,
+            Bound::Scalar(subquery) => !subquery.is_correlated(),
+            _ => false,
         };
         match conjunct {
             Bound::Compare {
@@ -202,7 +236,7 @@ impl<'a> Problem<'a> {
                     (Some(p), Some(q), ..) if self.source_of(p) != self.source_of(q) => {
                         Some(self.values(p).max(self.values(q)))
                     }
-                    (Some(p), None, _, Bound::Const(_)) | (None, Some(p), Bound::Const(_), _) => {
+                    (Some(p), None, _, v) | (None, Some(p), v, _) if value(v) => {
                         Some(self.values(p))
                     }
                     _ => None,
@@ -223,6 +257,14 @@ impl<'a> Problem<'a> {
                 ..
             } => match column(operand) {
                 Some(p) => (list.len() as f64 / self.values(p)).min(1.0),
+                None => 0.5,
+            },
+            Bound::InSubquery {
+                operand,
+                negated: false,
+                ..
+            } => match column(operand) {
+                Some(p) => (SET_VALUES as f64 / self.values(p)).min(1.0),
                 None => 0.5,
             },
             Bound::IsNull { operand, negated } => match (column(operand), negated) {
@@ -260,17 +302,26 @@ impl<'a> Problem<'a> {
     }
 
     /// What one read of an index's ranges costs, and the rows it gives, for the table at
-    /// `t` and the conjuncts `list` it was looked at over.
+    /// `t` and the conjuncts `list` it was looked at over: a set taken as [`SET_VALUES`]
+    /// ranges, its share as an `IN`'s, though it stays in the filter.
     fn ranges_cost(&self, t: usize, list: &[usize], looked: &Looked) -> (f64, f64) {
         let length = self.lengths[t];
         let answered: f64 = (looked.answered.iter())
             .map(|&i| self.shares[list[i]])
             .product();
         let mut given = length * answered;
-        if looked.unique {
-            given = given.min(looked.ranges as f64);
+        let mut ranges = looked.ranges as f64;
+        if looked.set {
+            ranges *= SET_VALUES as f64;
+            let set = (looked.templates.iter())
+                .find(|t| matches!(t.form, index::Form::Set { .. }))
+                .expect("a set's template");
+            given *= (SET_VALUES as f64 / self.values(self.starts[t] + set.column)).min(1.0);
         }
-        let cost = SEARCH * looked.ranges as f64 + (BY_ID * given).min(length);
+        if looked.unique {
+            given = given.min(ranges);
+        }
+        let cost = SEARCH * ranges + (BY_ID * given).min(length);
         (cost, given)
     }
 

@@ -334,3 +334,34 @@ test in-a-join {
                                                                     ^
     @error Parameter NoValue ?2
 }
+
+# Parameters in subqueries (docs/sql-subqueries-plan.md, section 3): each bound once,
+# when its subquery is planned; a bare `?` numbered by where it stands in the text, so
+# that a select item's comes before one in a subquery in FROM, which is planned first.
+@setup one
+test in-subqueries {
+    @params 5, 1, 'a'
+    SELECT x + ?, (SELECT count(*) FROM one o WHERE o.x = ?) FROM one WHERE t IN (SELECT t FROM one WHERE t = ?);
+    @columns "x + ?" INTEGER, "(SELECT count(*) FROM one o WHERE o.x = ?)" INTEGER
+    @rows {
+        6, 1
+    }
+    @params 100, 0
+    SELECT u.x + ? FROM (SELECT x FROM one WHERE x > ?) u;
+    @columns "u.x + ?" INTEGER
+    @rows {
+        101
+    }
+    @params 1
+    SELECT x FROM one WHERE EXISTS (SELECT 1 FROM one o WHERE o.x = ?1) AND x = ?1;
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 1, 2
+    SELECT x AS k FROM one WHERE k = ? AND EXISTS (SELECT 1 FROM one WHERE ? > k);
+    @columns k INTEGER
+    @rows {
+        1
+    }
+}

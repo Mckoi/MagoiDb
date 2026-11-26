@@ -1,0 +1,88 @@
+# EXISTS and NOT EXISTS (docs/sql-subqueries-plan.md, section 4): TRUE if the subquery
+# gives a row, never NULL; its WHERE, grouping, HAVING, DISTINCT and window as written;
+# its select items and sort keys bound and typed and never evaluated, so nothing in
+# them fails.
+
+setup shop {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y INTEGER);
+    CREATE TABLE e (id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO a VALUES (1, 10), (2, 20), (3, 30);
+    INSERT INTO b VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300), (4, NULL, 400);
+}
+
+@setup shop
+test exists-and-not-exists {
+    SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM a WHERE EXISTS (SELECT 1 FROM e);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM e);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT EXISTS (SELECT NULL FROM b), EXISTS (SELECT v FROM e), NOT EXISTS (SELECT 1 FROM b WHERE y > 400) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT NULL FROM b)" BOOLEAN, "EXISTS (SELECT v FROM e)" BOOLEAN, "NOT EXISTS (SELECT 1 FROM b WHERE y > 400)" BOOLEAN
+    @rows {
+        TRUE, FALSE, TRUE
+    }
+}
+
+@setup shop
+test the-window-and-the-grouping-as-written {
+    SELECT EXISTS (SELECT 1 FROM b LIMIT 0) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT 1 FROM b LIMIT 0)" BOOLEAN
+    @rows {
+        FALSE
+    }
+    SELECT EXISTS (SELECT 1 FROM b LIMIT 1 OFFSET 3), EXISTS (SELECT 1 FROM b LIMIT 1 OFFSET 4) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT 1 FROM b LIMIT 1 OFFSET 3)" BOOLEAN, "EXISTS (SELECT 1 FROM b LIMIT 1 OFFSET 4)" BOOLEAN
+    @rows {
+        TRUE, FALSE
+    }
+    SELECT EXISTS (SELECT count(*) FROM e) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT count(*) FROM e)" BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT EXISTS (SELECT a_id FROM b GROUP BY a_id HAVING count(*) > 1) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT a_id FROM b GROUP BY a_id HAVING count(*) > 1)" BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT EXISTS (SELECT DISTINCT a_id FROM b LIMIT 1 OFFSET 2), EXISTS (SELECT DISTINCT a_id FROM b LIMIT 1 OFFSET 3) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT DISTINCT a_id FROM b LIMIT 1 OFFSET 2)" BOOLEAN, "EXISTS (SELECT DISTINCT a_id FROM b LIMIT 1 OFFSET 3)" BOOLEAN
+    @rows {
+        TRUE, FALSE
+    }
+}
+
+# Its select items and sort keys are not evaluated; the same in a scalar subquery are.
+@setup shop
+test the-select-items-are-not-evaluated {
+    SELECT EXISTS (SELECT abs(-9223372036854775807 - 1) FROM b) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT abs(-9223372036854775807 - 1) FROM b)" BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT (SELECT abs(-9223372036854775807 - 1) FROM b WHERE id = 1) FROM a WHERE id = 1;
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT EXISTS (SELECT y FROM b ORDER BY y / 0 LIMIT 1) FROM a WHERE id = 1;
+    @columns "EXISTS (SELECT y FROM b ORDER BY y / 0 LIMIT 1)" BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT EXISTS (SELECT nope FROM b) FROM a;
+                          ^^^^
+    @error Name NoColumn "nope"
+}

@@ -2,7 +2,9 @@
 //! 10): how a parameter is numbered, its value, and the values no parameter used.
 
 use sqlparse::Span;
-use sqlparse::ast::Parameter;
+use sqlparse::ast::{
+    Expr, ExprKind, FunctionArgs, InsertSource, Parameter, Query, SelectItem, Statement, TableRef,
+};
 
 use super::{Error, ParameterError};
 use crate::model::tables::Value;
@@ -54,17 +56,44 @@ impl Params {
         self.len() == 0
     }
 
-    /// What a statement's planning has used of the values, nothing yet.
+    /// What a statement's planning has used of the values, nothing yet, and no bare `?`
+    /// numbered before it is bound: each takes the number after the largest so far in
+    /// the order bound.
     pub(super) fn uses(&self) -> Uses {
         Uses {
             largest: 0,
+            numbers: Vec::new(),
             positional: vec![false; self.positional.len()],
             named: vec![false; self.named.len()],
+            subqueries: 0,
         }
     }
 
-    /// The value of `parameter`, written at `span`: numbered by `uses`, and marked
-    /// used there. Called for each parameter in the order of the statement's text.
+    /// What `statement`'s planning has used of the values, nothing yet, with every bare
+    /// `?` of it numbered by where it stands in the text (`docs/sql-subqueries-plan.md`,
+    /// section 3): one pass over the statement, before anything is bound, so that a
+    /// subquery in `FROM`, planned before the select items written before it, numbers
+    /// as the text does.
+    pub(super) fn uses_of(&self, statement: &Statement) -> Uses {
+        let mut uses = self.uses();
+        let mut found = parameters(statement);
+        found.sort_unstable_by_key(|&(start, _)| start);
+        let mut largest = 0u32;
+        for (start, number) in found {
+            match number {
+                Some(n) => largest = largest.max(n),
+                None => {
+                    largest = largest.saturating_add(1);
+                    uses.numbers.push((start, largest));
+                }
+            }
+        }
+        uses
+    }
+
+    /// The value of `parameter`, written at `span`: a bare `?` numbered as `uses` has
+    /// it by its place in the text, or, for one the pass did not number, after the
+    /// largest number taken so far; and marked used there.
     pub(super) fn value(
         &self,
         uses: &mut Uses,
@@ -90,7 +119,10 @@ impl Params {
             Parameter::Positional | Parameter::Numbered(_) => {
                 let number = match parameter {
                     Parameter::Numbered(n) => *n,
-                    _ => uses.largest.saturating_add(1),
+                    _ => match uses.numbers.binary_search_by_key(&span.start, |&(s, _)| s) {
+                        Ok(i) => uses.numbers[i].1,
+                        Err(_) => uses.largest.saturating_add(1),
+                    },
                 };
                 uses.largest = uses.largest.max(number);
                 let i = number as usize - 1;
@@ -123,11 +155,168 @@ impl Params {
     }
 }
 
-/// The values a statement's planning used, and the largest number a positional
-/// parameter has taken so far.
+/// What a statement's planning keeps wherever in the statement it is: the values used,
+/// the largest number a positional parameter has taken so far, the number of each bare
+/// `?` by where it starts in the text, and how many subqueries have been planned, each
+/// subquery's number among the statement's (`docs/sql-subqueries-plan.md`, section 15).
 #[derive(Debug)]
 pub(super) struct Uses {
     largest: u32,
+    /// Each bare `?`'s number, by the byte it starts at, in the order of the text.
+    numbers: Vec<(usize, u32)>,
     positional: Vec<bool>,
     named: Vec<bool>,
+    subqueries: usize,
+}
+
+impl Uses {
+    /// The number of the next subquery planned in the statement, from 0.
+    pub(super) fn next_subquery(&mut self) -> usize {
+        self.subqueries += 1;
+        self.subqueries - 1
+    }
+}
+
+/// A node the pass over a statement's parameters visits.
+enum Visit<'a> {
+    Expr(&'a Expr),
+    Query(&'a Query),
+}
+
+/// Every positional parameter of `statement`, by the byte it starts at: `None` for a
+/// bare `?`, the number for `?N`. A walk with a list of its own, which does not recurse.
+fn parameters(statement: &Statement) -> Vec<(usize, Option<u32>)> {
+    let mut stack: Vec<Visit<'_>> = Vec::new();
+    match statement {
+        Statement::Query(query) => stack.push(Visit::Query(query)),
+        Statement::Insert(insert) => match &insert.source {
+            InsertSource::Values(rows) => stack.extend(rows.iter().flatten().map(Visit::Expr)),
+            InsertSource::Query(query) => stack.push(Visit::Query(query)),
+        },
+        Statement::Update(update) => {
+            stack.extend(update.assignments.iter().map(|a| Visit::Expr(&a.value)));
+            stack.extend(update.selection.iter().map(Visit::Expr));
+            stack.extend(update.order_by.iter().map(|o| Visit::Expr(&o.expr)));
+            if let Some(limit) = &update.limit {
+                stack.push(Visit::Expr(&limit.count));
+                stack.extend(limit.offset.iter().map(Visit::Expr));
+            }
+        }
+        Statement::Delete(delete) => {
+            stack.extend(delete.selection.iter().map(Visit::Expr));
+            stack.extend(delete.order_by.iter().map(|o| Visit::Expr(&o.expr)));
+            if let Some(limit) = &delete.limit {
+                stack.push(Visit::Expr(&limit.count));
+                stack.extend(limit.offset.iter().map(Visit::Expr));
+            }
+        }
+        // A schema statement binds no parameter.
+        _ => {}
+    }
+    let mut found = Vec::new();
+    while let Some(visit) = stack.pop() {
+        match visit {
+            Visit::Query(query) => {
+                for select in
+                    std::iter::once(&query.select).chain(query.compounds.iter().map(|c| &c.select))
+                {
+                    for item in &select.projection {
+                        if let SelectItem::Expr { expr, .. } = item {
+                            stack.push(Visit::Expr(expr));
+                        }
+                    }
+                    for item in &select.from {
+                        let tables =
+                            std::iter::once(&item.table).chain(item.joins.iter().map(|j| &j.table));
+                        for table in tables {
+                            if let TableRef::Subquery { subquery, .. } = table {
+                                stack.push(Visit::Query(subquery));
+                            }
+                        }
+                        stack.extend(
+                            item.joins
+                                .iter()
+                                .filter_map(|j| j.on.as_ref())
+                                .map(Visit::Expr),
+                        );
+                    }
+                    stack.extend(select.selection.iter().map(Visit::Expr));
+                    stack.extend(select.group_by.iter().map(Visit::Expr));
+                    stack.extend(select.having.iter().map(Visit::Expr));
+                }
+                stack.extend(query.order_by.iter().map(|o| Visit::Expr(&o.expr)));
+                if let Some(limit) = &query.limit {
+                    stack.push(Visit::Expr(&limit.count));
+                    stack.extend(limit.offset.iter().map(Visit::Expr));
+                }
+            }
+            Visit::Expr(expr) => match &expr.kind {
+                ExprKind::Parameter(Parameter::Positional) => found.push((expr.span.start, None)),
+                ExprKind::Parameter(Parameter::Numbered(n)) => {
+                    found.push((expr.span.start, Some(*n)))
+                }
+                ExprKind::Unary { operand, .. } => stack.push(Visit::Expr(operand)),
+                ExprKind::Binary { left, right, .. } => {
+                    stack.push(Visit::Expr(left));
+                    stack.push(Visit::Expr(right));
+                }
+                ExprKind::Logical { operands, .. } => {
+                    stack.extend(operands.iter().map(Visit::Expr))
+                }
+                ExprKind::Function {
+                    args: FunctionArgs::List(args),
+                    ..
+                } => stack.extend(args.iter().map(Visit::Expr)),
+                ExprKind::Cast { expr, .. }
+                | ExprKind::Collate { expr, .. }
+                | ExprKind::IsNull { expr, .. }
+                | ExprKind::IsBoolean { expr, .. } => stack.push(Visit::Expr(expr)),
+                ExprKind::Subquery(query) | ExprKind::Exists(query) => {
+                    stack.push(Visit::Query(query))
+                }
+                ExprKind::InList { expr, list, .. } => {
+                    stack.push(Visit::Expr(expr));
+                    stack.extend(list.iter().map(Visit::Expr));
+                }
+                ExprKind::InSubquery { expr, subquery, .. } => {
+                    stack.push(Visit::Expr(expr));
+                    stack.push(Visit::Query(subquery));
+                }
+                ExprKind::Like {
+                    expr,
+                    pattern,
+                    escape,
+                    ..
+                } => {
+                    stack.push(Visit::Expr(expr));
+                    stack.push(Visit::Expr(pattern));
+                    stack.extend(escape.iter().map(|e| Visit::Expr(e)));
+                }
+                ExprKind::Regexp { expr, pattern, .. } => {
+                    stack.push(Visit::Expr(expr));
+                    stack.push(Visit::Expr(pattern));
+                }
+                ExprKind::Between {
+                    expr, low, high, ..
+                } => {
+                    stack.push(Visit::Expr(expr));
+                    stack.push(Visit::Expr(low));
+                    stack.push(Visit::Expr(high));
+                }
+                ExprKind::Null
+                | ExprKind::Boolean(_)
+                | ExprKind::Integer(_)
+                | ExprKind::Decimal(_)
+                | ExprKind::String(_)
+                | ExprKind::Blob(_)
+                | ExprKind::Parameter(Parameter::Named { .. })
+                | ExprKind::Column { .. }
+                | ExprKind::Function {
+                    args: FunctionArgs::Wildcard,
+                    ..
+                } => {}
+            },
+        }
+    }
+    found
 }

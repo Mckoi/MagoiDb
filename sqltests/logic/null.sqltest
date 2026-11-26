@@ -179,3 +179,51 @@ test the-columns-of-a-group-of-no-rows {
         NULL, NULL, NULL, 0
     }
 }
+
+# The three forms of a subquery (docs/sql-subqueries-plan.md, section 4) beside the
+# other forms' NULLs: a scalar subquery of no row is NULL; `x IN (subquery)` is NULL
+# where `x` or a value is and none equals, FALSE over no rows whatever `x` is; `NOT IN`
+# its negation; `EXISTS` never NULL.
+@setup v
+test the-nulls-of-a-subquery {
+    SELECT id, (SELECT b FROM v w WHERE w.id = v.id + 10) FROM v ORDER BY id;
+    @columns id INTEGER, "(SELECT b FROM v w WHERE w.id = v.id + 10)" INTEGER
+    @rows {
+        1, NULL
+        2, NULL
+        3, NULL
+        4, NULL
+    }
+    SELECT id, a IN (SELECT b FROM v), a NOT IN (SELECT b FROM v) FROM v ORDER BY id;
+    @columns id INTEGER, "a IN (SELECT b FROM v)" BOOLEAN, "a NOT IN (SELECT b FROM v)" BOOLEAN
+    @rows {
+        1, NULL, NULL
+        2, NULL, NULL
+        3, NULL, NULL
+        4, TRUE, FALSE
+    }
+    SELECT id, a IN (SELECT b FROM v WHERE b IS NOT NULL), a IN (SELECT b FROM v WHERE id > 9) FROM v ORDER BY id;
+    @columns id INTEGER, "a IN (SELECT b FROM v WHERE b IS NOT NULL)" BOOLEAN, "a IN (SELECT b FROM v WHERE id > 9)" BOOLEAN
+    @rows {
+        1, FALSE, FALSE
+        2, NULL, FALSE
+        3, NULL, FALSE
+        4, TRUE, FALSE
+    }
+    SELECT id, EXISTS (SELECT b FROM v w WHERE w.id = v.id AND w.b IS NULL) FROM v ORDER BY id;
+    @columns id INTEGER, "EXISTS (SELECT b FROM v w WHERE w.id = v.id AND w.b IS NULL)" BOOLEAN
+    @rows {
+        1, FALSE
+        2, FALSE
+        3, TRUE
+        4, FALSE
+    }
+    SELECT id, coalesce((SELECT max(a) FROM v w WHERE w.id < v.id), -1) FROM v ORDER BY id;
+    @columns id INTEGER, "coalesce((SELECT max(a) FROM v w WHERE w.id < v.id), -1)" INTEGER
+    @rows {
+        1, -1
+        2, 1
+        3, 1
+        4, 1
+    }
+}

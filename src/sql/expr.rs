@@ -130,6 +130,58 @@ pub(super) enum Bound {
         collation: String,
         span: Span,
     },
+    /// The captured value of this number, of the query being run
+    /// (`docs/sql-subqueries-plan.md`, section 6): a name of a query around it.
+    Outer(usize),
+    /// `(subquery)` as a value: its one column's value for its one row, NULL for none.
+    Scalar(Box<Subquery>),
+    /// `EXISTS (subquery)`: whether it gives a row.
+    Exists(Box<Subquery>),
+    /// `operand [NOT] IN (subquery)`, each value of the subquery's one column compared
+    /// with the operand by `by`.
+    InSubquery {
+        operand: Box<Bound>,
+        subquery: Box<Subquery>,
+        by: By,
+        negated: bool,
+        span: Span,
+    },
+}
+
+/// A subquery of an expression (`docs/sql-subqueries-plan.md`, sections 6 and 15): its
+/// plan, and what it takes from the query around it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Subquery {
+    /// Its number among the statement's subqueries: what a result kept is kept by.
+    pub(super) id: usize,
+    /// A `Node::Query` or a `Node::Join`, its expressions reading the values captured
+    /// as `Bound::Outer`.
+    pub(super) node: crate::sql::plan::Node,
+    /// Where each captured value comes from, in the order first named: none for an
+    /// uncorrelated subquery.
+    pub(super) captures: Vec<Capture>,
+    /// The form's span: a scalar's and an `EXISTS`'s, or the whole `IN`'s.
+    pub(super) span: Span,
+}
+
+impl Subquery {
+    /// Whether it names a column of a query around it: then it is run each time it is
+    /// evaluated, and nothing of it is kept.
+    pub(super) fn is_correlated(&self) -> bool {
+        !self.captures.is_empty()
+    }
+}
+
+/// Where a captured value comes from, in the query around the subquery.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Capture {
+    /// The column at this position of its row.
+    Column(usize),
+    /// Its own captured value of this number: a name of a query further out.
+    Outer(usize),
+    /// An alias of its own: the item's bound value, evaluated for its row when the
+    /// subquery is run.
+    Alias(Bound),
 }
 
 /// How a comparison compares.
@@ -171,47 +223,100 @@ impl Bound {
 
     /// The positions of the columns it reads, each once, in no promised order
     /// (`docs/sql-joins-plan.md`, section 5): a walk with a list of its own, which does
-    /// not recurse.
+    /// not recurse. A subquery reads the columns it captures, an alias's value's among
+    /// them (`docs/sql-subqueries-plan.md`, section 6), and not those of its own rows.
     pub(super) fn columns(&self) -> Vec<usize> {
         let mut found = Vec::new();
         let mut stack = vec![self];
         while let Some(bound) = stack.pop() {
-            match bound {
-                Bound::Const(_) => {}
-                Bound::Column(c) => {
-                    if !found.contains(c) {
-                        found.push(*c);
-                    }
-                }
-                Bound::Not(operand)
-                | Bound::Negate { operand, .. }
-                | Bound::IsNull { operand, .. }
-                | Bound::IsBoolean { operand, .. }
-                | Bound::Cast { operand, .. } => stack.push(operand),
-                Bound::Logical { operands, .. } => stack.extend(operands),
-                Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
-                    stack.push(left);
-                    stack.push(right);
-                }
-                Bound::Between {
-                    operand, low, high, ..
-                } => stack.extend([&**operand, &**low, &**high]),
-                Bound::In { operand, list, .. } => {
-                    stack.push(operand);
-                    stack.extend(list.iter().map(|(e, _)| e));
-                }
-                Bound::Call { args, .. } => stack.extend(args),
-                Bound::Like { value, pattern, .. } => {
-                    stack.push(value);
-                    if let Pattern::Operands { pattern, escape } = &**pattern {
-                        stack.push(pattern);
-                        if let Some(escape) = escape {
-                            stack.push(escape);
+            if let Bound::Column(c) = bound
+                && !found.contains(c)
+            {
+                found.push(*c);
+            }
+            for capture in bound.captures() {
+                match capture {
+                    Capture::Column(c) => {
+                        if !found.contains(c) {
+                            found.push(*c);
                         }
+                    }
+                    Capture::Outer(_) => {}
+                    Capture::Alias(value) => stack.push(value),
+                }
+            }
+            bound.operands(&mut stack);
+        }
+        found
+    }
+
+    /// Whether it reads a value captured from a query around the one it is bound in: a
+    /// `Bound::Outer`, a subquery that captures one, or an alias's value that does.
+    pub(super) fn reads_outer(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            if let Bound::Outer(_) = bound {
+                return true;
+            }
+            for capture in bound.captures() {
+                match capture {
+                    Capture::Column(_) => {}
+                    Capture::Outer(_) => return true,
+                    Capture::Alias(value) => stack.push(value),
+                }
+            }
+            bound.operands(&mut stack);
+        }
+        false
+    }
+
+    /// The captures of its subquery, if it is one: none for any other form.
+    fn captures(&self) -> &[Capture] {
+        match self {
+            Bound::Scalar(subquery)
+            | Bound::Exists(subquery)
+            | Bound::InSubquery { subquery, .. } => &subquery.captures,
+            _ => &[],
+        }
+    }
+
+    /// Pushes its operands, the expressions of its own row it evaluates: not a
+    /// subquery's own expressions, nor its captures.
+    fn operands<'a>(&'a self, stack: &mut Vec<&'a Bound>) {
+        match self {
+            Bound::Const(_)
+            | Bound::Column(_)
+            | Bound::Outer(_)
+            | Bound::Scalar(_)
+            | Bound::Exists(_) => {}
+            Bound::Not(operand)
+            | Bound::Negate { operand, .. }
+            | Bound::IsNull { operand, .. }
+            | Bound::IsBoolean { operand, .. }
+            | Bound::Cast { operand, .. }
+            | Bound::InSubquery { operand, .. } => stack.push(operand),
+            Bound::Logical { operands, .. } => stack.extend(operands),
+            Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            Bound::Between {
+                operand, low, high, ..
+            } => stack.extend([&**operand, &**low, &**high]),
+            Bound::In { operand, list, .. } => {
+                stack.push(operand);
+                stack.extend(list.iter().map(|(e, _)| e));
+            }
+            Bound::Call { args, .. } => stack.extend(args),
+            Bound::Like { value, pattern, .. } => {
+                stack.push(value);
+                if let Pattern::Operands { pattern, escape } = &**pattern {
+                    stack.push(pattern);
+                    if let Some(escape) = escape {
+                        stack.push(escape);
                     }
                 }
             }
         }
-        found
     }
 }

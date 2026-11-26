@@ -20,10 +20,12 @@ mod write;
 use std::fmt;
 use std::ops;
 
-use sqlparse::ast::Statement;
+use sqlparse::Span;
+use sqlparse::ast::{Query, Statement};
 
 use super::expr::Bound;
 use super::expr::aggregate::Aggregate;
+use super::expr::bind::{Around, Enclosing, Origin, Plans};
 use super::system::SystemTable;
 use super::{Error, Params};
 use crate::magoi::Connector;
@@ -127,6 +129,48 @@ impl Node {
     }
 }
 
+/// A query planned, as a subquery or a statement's: its node, a [`Node::Query`] or a
+/// [`Node::Join`]; for each result column where its collation comes from, as a
+/// comparison of it takes it (`None` for no collation); and for each its select item's
+/// span, `None` for a column of `*` or `t.*`.
+pub(in crate::sql) struct Planned {
+    pub(in crate::sql) node: Node,
+    pub(in crate::sql) origins: Vec<Option<Origin>>,
+    pub(in crate::sql) spans: Vec<Option<Span>>,
+}
+
+/// What planning a statement reads wherever in it (`docs/sql-subqueries-plan.md`,
+/// section 15): the transaction, the statement's text, the values of its parameters,
+/// and the choices a test gives; and, for the binder, what plans a subquery of an
+/// expression.
+pub(super) struct Cx<'a, C: Connector> {
+    pub(super) tx: &'a Tx<C>,
+    pub(super) text: &'a str,
+    pub(super) params: &'a Params,
+    pub(super) choices: &'a Choices,
+}
+
+impl<C: Connector> Plans for Cx<'_, C> {
+    fn subquery(&self, query: &Query, around: &mut dyn Enclosing) -> Result<Planned, Error> {
+        // The walk let it through; this reads nothing, and says whether it groups.
+        let grouped = query::check(query)?;
+        let choices = self.choices.for_subqueries();
+        let cx = Cx {
+            choices: &choices,
+            ..*self
+        };
+        query::checked_with_spans(&cx, query, grouped, Around::Query(around))
+    }
+}
+
+impl<C: Connector> Clone for Cx<'_, C> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: Connector> Copy for Cx<'_, C> {}
+
 /// A source of a join, at its place in the loops (`docs/sql-joins-plan.md`, sections 7
 /// to 9): the table, where its columns start in the joined row (which is in the order
 /// written), and how its rows are read.
@@ -185,6 +229,29 @@ pub(in crate::sql) struct Choices {
     pub(in crate::sql) lengths: Option<Vec<u64>>,
 }
 
+impl Choices {
+    /// The choices a subquery is planned by (`docs/sql-subqueries-plan.md`, assumption
+    /// 23): the reads, and the order chosen or as written, as the statement's query
+    /// takes them; an order given, and the lengths given, are the statement's query's
+    /// alone.
+    pub(in crate::sql) fn for_subqueries(&self) -> Choices {
+        Choices {
+            order: match self.order {
+                LoopOrder::Given(_) => LoopOrder::Chosen,
+                ref order => order.clone(),
+            },
+            reads: self.reads,
+            lengths: None,
+        }
+    }
+
+    /// Whether every table is scanned, and every later one of a join held: the
+    /// reference of a statement (`docs/sql-subqueries-plan.md`, section 13).
+    pub(in crate::sql) fn scanned(&self) -> bool {
+        self.reads == Reads::Held
+    }
+}
+
 /// The order of the loops.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -232,14 +299,29 @@ pub(super) enum Source {
     /// A table of the partition.
     Table(Table),
     System(SystemTable),
+    /// A subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10).
+    Derived(Box<Derived>),
+}
+
+/// A subquery in `FROM`: the name it goes by, its alias; its columns, its query's result
+/// columns, each of its result column's type and, for TEXT, its item's collation, or
+/// none; its number among the statement's subqueries, by which its rows are kept; and its
+/// plan, a [`Node::Query`] or a [`Node::Join`].
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Derived {
+    pub(super) name: String,
+    pub(super) columns: Vec<Column>,
+    pub(super) id: usize,
+    pub(super) node: Node,
 }
 
 impl Source {
-    /// Its stored name: `tables` for `system.tables`.
+    /// Its stored name: `tables` for `system.tables`; a subquery's alias.
     pub(super) fn name(&self) -> &str {
         match self {
             Source::Table(table) => table.name(),
             Source::System(table) => table.name(),
+            Source::Derived(derived) => &derived.name,
         }
     }
 
@@ -248,6 +330,7 @@ impl Source {
         match self {
             Source::Table(table) => table.columns().to_vec(),
             Source::System(table) => table.columns(),
+            Source::Derived(derived) => derived.columns.clone(),
         }
     }
 }
@@ -257,6 +340,12 @@ impl fmt::Debug for Source {
         match self {
             Source::Table(table) => f.debug_tuple("Table").field(&table.name()).finish(),
             Source::System(table) => f.debug_tuple("System").field(&table.name()).finish(),
+            Source::Derived(derived) => f
+                .debug_struct("Derived")
+                .field("name", &derived.name)
+                .field("id", &derived.id)
+                .field("node", &derived.node)
+                .finish(),
         }
     }
 }
@@ -282,6 +371,14 @@ pub(super) enum Access {
     Index {
         index: String,
         ranges: Vec<Range>,
+        ids: Ids,
+    },
+    /// The rows of the ranges of the index of this stored name that `values` make when
+    /// the read opens (`docs/sql-subqueries-plan.md`, section 8), read as `ids` says:
+    /// never in the index's order.
+    Made {
+        index: String,
+        values: Vec<Template>,
         ids: Ids,
     },
 }
@@ -392,16 +489,22 @@ pub(super) fn plan_with<C: Connector>(
     params: &Params,
     choices: &Choices,
 ) -> Result<Plan, Error> {
-    let mut uses = params.uses();
+    let mut uses = params.uses_of(statement);
+    let cx = Cx {
+        tx,
+        text,
+        params,
+        choices,
+    };
     let node = match statement {
         Statement::DropTable(drop) => schema::drop_table(tx, drop),
         Statement::CreateTable(create) => schema::create_table(tx, create),
         Statement::CreateIndex(create) => schema::create_index(tx, create),
         Statement::DropIndex(drop) => schema::drop_index(tx, drop),
-        Statement::Query(query) => query::query(tx, text, query, params, &mut uses, choices),
-        Statement::Insert(insert) => write::insert(tx, text, insert, params, &mut uses, choices),
-        Statement::Update(update) => write::update(tx, update, params, &mut uses),
-        Statement::Delete(delete) => write::delete(tx, delete, params, &mut uses),
+        Statement::Query(query) => query::query(&cx, query, &mut uses),
+        Statement::Insert(insert) => write::insert(&cx, insert, &mut uses),
+        Statement::Update(update) => write::update(&cx, update, &mut uses),
+        Statement::Delete(delete) => write::delete(&cx, delete, &mut uses),
         Statement::AlterTable(_) => unsupported("ALTER TABLE"),
         Statement::CreateView(_) => unsupported("CREATE VIEW"),
         Statement::DropView(_) => unsupported("DROP VIEW"),

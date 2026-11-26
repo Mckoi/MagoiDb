@@ -329,12 +329,10 @@ fn the_refusals_and_their_order() {
     abc(&mut tx);
     let text = "SELECT * FROM a FULL JOIN b ON TRUE";
     assert_unsupported(run(&mut tx, text), "FULL JOIN", Some(at(text, "b")));
-    let text = "SELECT * FROM a JOIN (SELECT * FROM b) s ON TRUE";
-    assert_unsupported(
-        run(&mut tx, text),
-        "a subquery in FROM",
-        Some(at(text, "s")),
-    );
+    // A subquery in `FROM` runs (`docs/sql-subqueries-plan.md`); a `UNION` inside it is
+    // refused where the walk meets it.
+    let text = "SELECT * FROM a JOIN (SELECT * FROM b UNION SELECT * FROM c) s ON TRUE";
+    assert_unsupported(run(&mut tx, text), "UNION", None);
     // The parts before the forms, in the order written.
     let text = "SELECT max(nope) FROM a LEFT JOIN b ON TRUE FULL JOIN c ON sum(1) = 1, \
         (SELECT 1 FROM a) s";

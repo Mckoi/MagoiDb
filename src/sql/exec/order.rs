@@ -26,7 +26,7 @@ use super::{Input, Limits, Read, by_id, input_rows, keeps};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Tx, Value};
 use crate::sql::Error;
-use crate::sql::expr::eval::eval;
+use crate::sql::expr::eval::{Env, eval};
 use crate::sql::plan::{Access, Ids, Key, Range, Source, Window};
 
 /// A row a statement takes: its id (`None` for a system table's) and its values.
@@ -39,6 +39,7 @@ pub(super) fn rows<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     read: &Read<'_>,
+    env: &Env<'_>,
 ) -> Result<Vec<Taken>, Error> {
     if read.window.is_some_and(|w| w.count == 0) {
         return Ok(Vec::new());
@@ -55,7 +56,7 @@ pub(super) fn rows<C: Connector>(
     {
         let rows = tx.index_len(table, index)?;
         if by_id(window.wanted(), rows, read.factor)
-            && let Some(taken) = in_order(tx, source, read, window, rows)?
+            && let Some(taken) = in_order(tx, source, read, env, window, rows)?
         {
             return Ok(taken);
         }
@@ -80,13 +81,13 @@ pub(super) fn rows<C: Connector>(
             access: &access,
             ..*read
         };
-        return sorted(tx, source, &read);
+        return sorted(tx, source, &read, env);
     }
     if read.order.is_empty() {
         let window = read.window.expect("a tail with no keys has a LIMIT");
-        return first(tx, source, read, window);
+        return first(tx, source, read, env, window);
     }
-    sorted(tx, source, read)
+    sorted(tx, source, read, env)
 }
 
 /// The index path: the rows read in the access's order until the window is full, or
@@ -95,17 +96,17 @@ fn in_order<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     read: &Read<'_>,
+    env: &Env<'_>,
     window: Window,
     rows: u64,
 ) -> Result<Option<Vec<Taken>>, Error> {
-    let collations = tx.db().collations();
     let wanted = window.wanted();
     let (mut kept, mut seen) = (0u64, 0u64);
     let mut taken = Vec::new();
     let mut gave_up = false;
-    super::read(tx, source, read.access, read.factor, |id, row| {
+    super::read(tx, source, read.access, env, read.factor, |id, row| {
         seen += 1;
-        if keeps(read.filter, &row, collations)? {
+        if keeps(read.filter, &row, env)? {
             kept += 1;
             if kept > window.offset {
                 taken.push((id, row));
@@ -129,14 +130,14 @@ fn first<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     read: &Read<'_>,
+    env: &Env<'_>,
     window: Window,
 ) -> Result<Vec<Taken>, Error> {
-    let collations = tx.db().collations();
     let wanted = window.wanted();
     let mut kept = 0u64;
     let mut taken = Vec::new();
-    super::read(tx, source, read.access, read.factor, |id, row| {
-        if !keeps(read.filter, &row, collations)? {
+    super::read(tx, source, read.access, env, read.factor, |id, row| {
+        if !keeps(read.filter, &row, env)? {
             return Ok(ControlFlow::Continue(()));
         }
         kept += 1;
@@ -153,12 +154,16 @@ fn first<C: Connector>(
 }
 
 /// The sort path: every row the filter keeps, keyed, sorted, and cut to the window.
-fn sorted<C: Connector>(tx: &Tx<C>, source: &Source, read: &Read<'_>) -> Result<Vec<Taken>, Error> {
-    let collations = tx.db().collations();
-    let mut held = Held::new(read.order, collations, read.window);
-    super::read(tx, source, read.access, read.factor, |id, row| {
-        if keeps(read.filter, &row, collations)? {
-            held.push(key_values(read.order, &row, collations)?, (id, row));
+fn sorted<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+    env: &Env<'_>,
+) -> Result<Vec<Taken>, Error> {
+    let mut held = Held::new(read.order, env.collations, read.window);
+    super::read(tx, source, read.access, env, read.factor, |id, row| {
+        if keeps(read.filter, &row, env)? {
+            held.push(key_values(read.order, &row, env)?, (id, row));
         }
         Ok(ControlFlow::Continue(()))
     })?;
@@ -174,16 +179,16 @@ pub(super) fn joined<C: Connector>(
     input: Input<'_>,
     keys: &[Key],
     window: Option<Window>,
+    env: &Env<'_>,
     limits: Limits,
 ) -> Result<Vec<Vec<Value>>, Error> {
     if window.is_some_and(|w| w.count == 0) {
         return Ok(Vec::new());
     }
-    let collations = tx.db().collations();
     if keys.is_empty() {
         let mut taken = Vec::new();
         let mut kept = 0u64;
-        input_rows(tx, input, limits, |row| {
+        input_rows(tx, input, env, limits, |row| {
             kept += 1;
             match window {
                 Some(w) => {
@@ -204,22 +209,18 @@ pub(super) fn joined<C: Connector>(
         })?;
         return Ok(taken);
     }
-    let mut held = Held::new(keys, collations, window);
-    input_rows(tx, input, limits, |row| {
-        held.push(key_values(keys, &row, collations)?, row);
+    let mut held = Held::new(keys, env.collations, window);
+    input_rows(tx, input, env, limits, |row| {
+        held.push(key_values(keys, &row, env)?, row);
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(held.into_window())
 }
 
 /// The values of `keys` for `row`, from left to right.
-pub(super) fn key_values(
-    keys: &[Key],
-    row: &[Value],
-    collations: &Collations,
-) -> Result<Vec<Value>, Error> {
+pub(super) fn key_values(keys: &[Key], row: &[Value], env: &Env<'_>) -> Result<Vec<Value>, Error> {
     keys.iter()
-        .map(|key| match eval(&key.value, row, collations) {
+        .map(|key| match eval(&key.value, row, env) {
             Ok(value) => Ok(value.into_owned()),
             Err(err) => Err(*err),
         })

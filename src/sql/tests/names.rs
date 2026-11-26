@@ -3,10 +3,22 @@
 //! schema qualifiers.
 
 use super::support::{
-    assert_invalid, assert_name, at, first, make_tables, run, run_committed, setup_tables,
+    assert_invalid, assert_name, at, first, make_tables, query, run, run_committed, setup_tables,
     table_names,
 };
-use crate::sql::NameError;
+use crate::model::tables::Value;
+use crate::sql::{NameError, Span};
+
+/// The first `n` bytes of a span, for a name at the start of a needle.
+trait StartOf {
+    fn start_of(self, n: usize) -> Span;
+}
+
+impl StartOf for Span {
+    fn start_of(self, n: usize) -> Span {
+        Span::new(self.start, self.start + n)
+    }
+}
 
 #[test]
 fn a_quoted_name_matches_exactly() {
@@ -129,4 +141,78 @@ fn a_qualifier_on_a_schema_statement_is_refused() {
     run(&mut tx, "DROP TABLE system").unwrap();
     tx.commit().unwrap();
     assert_eq!(table_names(&db), ["t"]);
+}
+
+/// A `WHERE` finds a select item's alias (`docs/sql-subqueries-plan.md`, section 5): by
+/// the rule of names, after a column of the name, the item's bound value copied in.
+#[test]
+fn a_where_finds_a_select_items_alias() {
+    let (_c, _magoi, db) = setup_tables("sql_names_where_alias");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, y INTEGER)",
+        "INSERT INTO b VALUES (1, 100), (2, 200), (3, 300)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let ys = |rows: &[i64]| -> Vec<Vec<Value>> {
+        rows.iter().map(|&y| vec![Value::Integer(y)]).collect()
+    };
+    // The same rows as the item written out; an unquoted name in another case.
+    let written = query(&mut tx, "SELECT y AS x FROM b WHERE y > 150");
+    assert_eq!(written, ys(&[200, 300]));
+    for text in [
+        "SELECT y AS x FROM b WHERE x > 150",
+        "SELECT y AS x FROM b WHERE X > 150",
+        r#"SELECT y AS "X" FROM b WHERE "X" > 150"#,
+    ] {
+        assert_eq!(query(&mut tx, text), written, "{text}");
+    }
+    // A quoted name matches exactly.
+    let text = r#"SELECT y AS "X" FROM b WHERE "x" > 150"#;
+    assert_name(
+        run(&mut tx, text),
+        NameError::NoColumn,
+        "x",
+        at(text, r#""x""#),
+    );
+    // A column of the name first: `b.id`, not the item.
+    assert_eq!(
+        query(&mut tx, "SELECT y AS id FROM b WHERE id = 2"),
+        ys(&[200])
+    );
+    // Two aliases of one name are `Ambiguous`, as in a key.
+    let text = "SELECT y AS x, id AS x FROM b WHERE x > 1";
+    assert_name(
+        run(&mut tx, text),
+        NameError::Ambiguous,
+        "x",
+        at(text, "x >").start_of(1),
+    );
+    // An alias of an aggregate, with the text an aggregate written there has.
+    let text = "SELECT count(*) AS n FROM b WHERE n > 0";
+    assert_invalid(
+        run(&mut tx, text),
+        "an aggregate function in `WHERE`",
+        at(text, "n >").start_of(1),
+    );
+    // A select item does not find another's alias, nor a `LIMIT` one.
+    let text = "SELECT y AS x, x + 1 FROM b";
+    assert_name(
+        run(&mut tx, text),
+        NameError::NoColumn,
+        "x",
+        at(text, "x + 1").start_of(1),
+    );
+    let text = "SELECT y AS x FROM b LIMIT x";
+    assert_name(run(&mut tx, text), NameError::NoColumn, "x", at(text, "x"));
+    // A write has no select list.
+    let text = "UPDATE b SET y = y WHERE x > 1";
+    assert_name(run(&mut tx, text), NameError::NoColumn, "x", at(text, "x"));
+    // An alias of a subquery, its value copied in.
+    let text = "SELECT id, (SELECT max(y) FROM b) AS m FROM b WHERE y = m";
+    assert_eq!(
+        query(&mut tx, text),
+        [[Value::Integer(3), Value::Integer(300)]]
+    );
 }

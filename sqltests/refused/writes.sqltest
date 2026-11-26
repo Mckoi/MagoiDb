@@ -129,3 +129,24 @@ test forms-come-before-the-target {
                 ^^^^
     @error Name NoTable "nope"
 }
+
+# A subquery in a write's LIMIT is refused as in a query's, before the target; one of
+# more than one column where a value stands once its table is found.
+@setup t
+test the-refusals-of-a-subquery {
+    DELETE FROM nope LIMIT (SELECT 1 FROM t);
+                           ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    UPDATE nope SET a = 1 LIMIT 1 OFFSET (SELECT a FROM t);
+                                         ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    UPDATE t SET a = (SELECT a, a FROM t);
+                     ^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column where a value stands"
+    INSERT INTO t VALUES ((SELECT a, b FROM t), 'x');
+                          ^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column where a value stands"
+    DELETE FROM t WHERE a IN (SELECT a, b FROM t);
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column after IN"
+}

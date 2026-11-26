@@ -532,3 +532,57 @@ fn an_on_for_every_type() {
         }
     }
 }
+
+/// The three forms of a subquery (`docs/sql-subqueries-plan.md`, section 4) for every
+/// type of the operand and of the subquery's column: a scalar of its column's type, and
+/// compared as `=` compares; `EXISTS` a BOOLEAN; `IN` a BOOLEAN where `=` takes the two,
+/// else `Type` at the whole form.
+#[test]
+fn every_subquery_form_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_subqueries");
+    let mut tx = db.begin().unwrap();
+    for create in [
+        "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+        "CREATE TABLE u (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    }
+    for (c, cty) in OPERANDS {
+        let sub = format!("(SELECT {c} FROM u)");
+        let text = format!("SELECT {sub} FROM t");
+        assert_eq!(got(&mut tx, &text, &sub), Want::Ok(cty), "{text}");
+        let exists = format!("EXISTS {sub}");
+        let text = format!("SELECT {exists} FROM t");
+        assert_eq!(
+            got(&mut tx, &text, &exists),
+            Want::Ok(Some(Type::Boolean)),
+            "{text}"
+        );
+        for (x, xty) in OPERANDS {
+            let form = format!("{x} IN {sub}");
+            let text = format!("SELECT {form} FROM t");
+            let want = if comparable(xty, cty) {
+                Want::Ok(Some(Type::Boolean))
+            } else {
+                Want::Type(
+                    "`IN` takes values of one type",
+                    vec![xty, cty],
+                    form.clone(),
+                )
+            };
+            assert_eq!(got(&mut tx, &text, &form), want, "{text}");
+            let form = format!("{x} = {sub}");
+            let text = format!("SELECT {form} FROM t");
+            let want = if comparable(xty, cty) {
+                Want::Ok(Some(Type::Boolean))
+            } else {
+                Want::Type(
+                    "`=` takes two values of one type",
+                    vec![xty, cty],
+                    form.clone(),
+                )
+            };
+            assert_eq!(got(&mut tx, &text, &form), want, "{text}");
+        }
+    }
+}
