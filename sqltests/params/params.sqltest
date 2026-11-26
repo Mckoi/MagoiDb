@@ -421,3 +421,22 @@ test in-a-row {
     @columns x INTEGER
     @rows {}
 }
+
+# Parameters across the arms of a UNION and in its tail, numbered by the text.
+@setup one
+test in-a-union {
+    @params 10, 'a', 2, 1, 0
+    SELECT x + ? FROM one WHERE t = ? UNION ALL SELECT ? FROM one ORDER BY "x + ?" DESC LIMIT ? OFFSET ?;
+    @rows ordered {
+        11
+    }
+    @params 5, 7
+    SELECT ?2 FROM one UNION SELECT ?1 FROM one UNION SELECT ?2 FROM one;
+    @rows {
+        7
+        5
+    }
+    @params 1, 2
+    SELECT ? FROM one UNION SELECT x FROM one;
+    @error Parameter Unused ?2
+}

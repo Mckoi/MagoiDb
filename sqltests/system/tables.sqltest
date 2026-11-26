@@ -92,3 +92,25 @@ test names-of-the-schema-and-its-tables {
                   ^^^^^
     @error Name NoSchema "other"
 }
+
+# A UNION of system tables (docs/sql-union-plan.md): their TEXT columns are `binary`.
+test a-union-of-system-tables {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    SELECT name FROM system.tables WHERE schema = '' UNION ALL SELECT table_name FROM system.columns WHERE schema = '';
+    @rows {
+        't'
+        't'
+        't'
+    }
+    SELECT schema FROM system.tables UNION SELECT schema FROM system.columns UNION SELECT schema FROM system.indexes;
+    @rows {
+        ''
+        'system'
+    }
+    SELECT name, 'table' AS kind FROM system.tables WHERE schema = '' UNION SELECT name, 'column' FROM system.columns WHERE table_name = 't' ORDER BY kind, name;
+    @rows ordered {
+        'a', 'column'
+        'b', 'column'
+        't', 'table'
+    }
+}

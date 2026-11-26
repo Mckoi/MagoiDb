@@ -402,3 +402,46 @@ test an-aggregate-query-through-an-index {
         'Oslo'
     }
 }
+
+# Each arm of a UNION picks its index by its own WHERE (docs/sql-union-plan.md, section
+# 5), and reads in row id order whatever its access: the rows, and the spelling a plain
+# UNION keeps of equal ones, are those of the same statement on a table with none.
+@setup people
+test the-arms-of-a-union {
+    CREATE TABLE q (id INTEGER, name TEXT COLLATE nocase, city TEXT, age INTEGER);
+    INSERT INTO q SELECT * FROM p;
+    SELECT name FROM p WHERE name >= 'b' UNION SELECT city COLLATE nocase FROM p WHERE city = 'Oslo' AND age > 20;
+    @rows {
+        'bob'
+        'Cy'
+        'dee'
+        'Eve'
+        'fay'
+        'Oslo'
+    }
+    SELECT name FROM q WHERE name >= 'b' UNION SELECT city COLLATE nocase FROM q WHERE city = 'Oslo' AND age > 20;
+    @rows {
+        'bob'
+        'Cy'
+        'dee'
+        'Eve'
+        'fay'
+        'Oslo'
+    }
+    SELECT id FROM p WHERE id BETWEEN 2 AND 4 UNION ALL SELECT id FROM p WHERE city = 'Rome' ORDER BY id;
+    @rows ordered {
+        2
+        3
+        3
+        4
+        5
+    }
+    SELECT id FROM q WHERE id BETWEEN 2 AND 4 UNION ALL SELECT id FROM q WHERE city = 'Rome' ORDER BY id;
+    @rows ordered {
+        2
+        3
+        3
+        4
+        5
+    }
+}

@@ -281,3 +281,28 @@ fn a_row_subquery_that_fails_at_the_last_row_changes_nothing() {
     let base = tx.base();
     assert_eq!(tx.commit().unwrap(), base);
 }
+
+/// An arm of a compound that fails at the last row changes nothing
+/// (`docs/sql-union-plan.md`, section 6): an `INSERT` from one, and an `UPDATE` through
+/// one in its `WHERE`.
+#[test]
+fn a_compound_that_fails_at_its_last_row_changes_nothing() {
+    let (_c, _magoi, db) = setup_tables("sql_atomic_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let text = "INSERT INTO t (id, k) SELECT id + 10, concat(k, 'x') FROM t \
+        UNION ALL SELECT id + 20, concat(k, 'y') FROM t WHERE 1 / (3 - id) >= 0";
+    match refused(&mut tx, text, &Params::new()) {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
+    let text = "UPDATE t SET w0 = 1 WHERE id IN (SELECT id FROM t u WHERE u.id = 1 \
+        UNION SELECT 10 / (3 - t.id) FROM t u WHERE u.id = 2)";
+    match refused(&mut tx, text, &Params::new()) {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
+    tx.commit().unwrap();
+}

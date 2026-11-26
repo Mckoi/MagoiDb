@@ -425,3 +425,25 @@ test a-join-as-the-source {
         'Ann', 'Bob'
     }
 }
+
+# An INSERT from a UNION (docs/sql-union-plan.md, section 7): its rows, a plain UNION's
+# each once, the table read as the statement found it; each result column's type
+# checked against its column at the item that gave it its type.
+@setup t
+test from-a-union {
+    INSERT INTO t (id, name) VALUES (1, 'Ann'), (2, 'Bob');
+    @changed 2
+    INSERT INTO t (id, name, score) SELECT id + 10, concat(name, '1'), 1.5 FROM t UNION SELECT id + 20, concat(name, '2'), NULL FROM t WHERE id = 1;
+    @changed 3
+    SELECT id, name, score FROM t;
+    @rows {
+        1, 'Ann', NULL
+        2, 'Bob', NULL
+        11, 'Ann1', 1.5
+        12, 'Bob1', 1.5
+        21, 'Ann2', NULL
+    }
+    INSERT INTO t (id, score) SELECT 1, NULL FROM t UNION SELECT 2, 'x' FROM t;
+                                                                    ^^^
+    @error Type "a value for a REAL column" TEXT
+}

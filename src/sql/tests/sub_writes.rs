@@ -190,3 +190,42 @@ fn an_assignment_of_a_row_subquery() {
         ]
     );
 }
+
+/// A compound in a write (`docs/sql-union-plan.md`, section 7): a subquery of an
+/// `UPDATE`'s and a `DELETE`'s `WHERE` and of a `SET`, reading the target as the
+/// statement found it, and an `INSERT` from one that reads its target.
+#[test]
+fn a_compound_in_a_write() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_writes_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // `a` (1, 10), (2, 20), (3, 30); `b`'s `a_id`s 1, 1, 2, NULL; `c`'s ids 1, 2.
+    let text = "UPDATE a SET x = x + 1 WHERE id IN (SELECT a_id FROM b WHERE a_id > 1 \
+        UNION SELECT id + 2 FROM c WHERE id = 1)";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 2);
+    assert_eq!(
+        query(&mut tx, "SELECT id, x FROM a ORDER BY id"),
+        rows_of(&[&[1, 10], &[2, 21], &[3, 31]])
+    );
+    // Every row's `x` the greatest of `a`'s as found and `c`'s.
+    let text = "UPDATE a SET x = (SELECT max(x) FROM a UNION ALL SELECT z FROM c WHERE z > 99)";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    assert_eq!(
+        query(&mut tx, "SELECT id, x FROM a ORDER BY id"),
+        rows_of(&[&[1, 31], &[2, 31], &[3, 31]])
+    );
+    let text = "DELETE FROM a WHERE id NOT IN (SELECT id FROM a WHERE id = 1 \
+        UNION ALL SELECT a_id FROM b WHERE a_id = 2)";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 1);
+    assert_eq!(
+        query(&mut tx, "SELECT id FROM a ORDER BY id"),
+        rows_of(&[&[1], &[2]])
+    );
+    let text =
+        "INSERT INTO a SELECT id + 10, x, name FROM a UNION ALL SELECT id + 20, x, name FROM a";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 4);
+    assert_eq!(
+        query(&mut tx, "SELECT id FROM a ORDER BY id"),
+        rows_of(&[&[1], &[2], &[11], &[12], &[21], &[22]])
+    );
+}

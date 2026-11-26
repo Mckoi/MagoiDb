@@ -454,8 +454,10 @@ fn the_refusals_and_their_order() {
     );
     let text = "SELECT x REGEXP 'y', (SELECT 1 FROM b FULL JOIN c ON TRUE) FROM a";
     assert_unsupported(run(&mut tx, text), "REGEXP", Some(at(text, "x REGEXP 'y'")));
+    // A `UNION` runs as a subquery (`docs/sql-union-plan.md`): the set 1, 2, 3, 9 and a
+    // NULL.
     let text = "SELECT id FROM a WHERE id IN (SELECT a_id FROM b UNION SELECT b_id FROM c)";
-    assert_unsupported(run(&mut tx, text), "UNION", None);
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2], &[3]]));
     // Names after forms: a table not there in a subquery of the `WHERE` after a column
     // not there in a select item.
     let text = "SELECT nope FROM a WHERE EXISTS (SELECT 1 FROM nothere)";
@@ -496,4 +498,69 @@ fn nested_three_deep() {
     assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2], &[3]]));
     let text = "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE y = (SELECT max(z) * 100 FROM c WHERE z < (SELECT max(id) * 3 FROM a)))";
     assert!(query(&mut tx, text).is_empty());
+}
+
+/// A compound as each form of subquery (`docs/sql-union-plan.md`, section 7): a scalar,
+/// one row of a plain `UNION` of two equal rows and the error of a `UNION ALL` of them;
+/// `EXISTS`, whose arms' items are left out under `UNION ALL` alone and kept where rows
+/// are compared; `IN` and `NOT IN`, a NULL among the values; the quantified comparisons;
+/// a row; and an uncorrelated one run once a statement.
+#[test]
+fn a_compound_as_each_form() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let text = "SELECT (SELECT a_id FROM b WHERE id = 1 UNION SELECT a_id FROM b WHERE id = 2) \
+        FROM a WHERE id = 1";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1]]));
+    let sub = "(SELECT a_id FROM b WHERE id = 1 UNION ALL SELECT a_id FROM b WHERE id = 2)";
+    let text = format!("SELECT {sub} FROM a WHERE id = 1");
+    assert_evaluation(
+        run(&mut tx, &text),
+        "a subquery of more than one row where a value stands",
+        at(&text, sub),
+    );
+    let text = "SELECT (SELECT y FROM b WHERE id > 9 UNION SELECT z FROM c WHERE id > 9) \
+        FROM a WHERE id = 1";
+    assert_eq!(query(&mut tx, text), [[Value::Null]]);
+    // `EXISTS`: an item that would fail is not met where no row is compared.
+    for text in [
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION ALL SELECT y FROM b)",
+        "SELECT id FROM a WHERE EXISTS (SELECT y FROM b WHERE y > 999 \
+         UNION ALL SELECT 1 / 0 FROM c)",
+    ] {
+        assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2], &[3]]), "{text}");
+    }
+    let text = "SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b)";
+    assert_evaluation(run(&mut tx, text), "division by zero", at(text, "1 / 0"));
+    let text = "SELECT id FROM a WHERE NOT EXISTS (SELECT y FROM b WHERE y > 999 \
+        UNION SELECT z FROM c WHERE z > 999)";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2], &[3]]));
+    // `IN` and `NOT IN`: 1, 1, 2 and a NULL, then 9.
+    let text = "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b \
+        UNION ALL SELECT b_id FROM c WHERE b_id > 5)";
+    assert!(query(&mut tx, text).is_empty());
+    let text = "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b WHERE a_id IS NOT NULL \
+        UNION ALL SELECT b_id FROM c WHERE b_id > 5)";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[3]]));
+    // The quantified comparisons: 10, 20, 7, 8 and 6; then 20 and 30.
+    let text = "SELECT id FROM a WHERE x > ALL (SELECT y / 10 FROM b WHERE y < 300 \
+        UNION SELECT z FROM c WHERE z < 9)";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[3]]));
+    let text = "SELECT id FROM a WHERE x = ANY (SELECT y / 10 FROM b WHERE id = 2 \
+        UNION ALL SELECT z + 23 FROM c WHERE id = 1) ORDER BY id";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[2], &[3]]));
+    // Rows: `b`'s (1, 10), (1, 20), (2, 30) and (NULL, 40), then `c`'s ids with 30.
+    let text = "SELECT id FROM a WHERE (id, x) IN (SELECT a_id, y / 10 FROM b \
+        UNION SELECT id, 30 FROM c) ORDER BY id";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[3]]));
+    let text = "SELECT id FROM a WHERE (id, x) = (SELECT a_id, y / 10 FROM b WHERE id = 1 \
+        UNION SELECT a_id, y / 10 FROM b WHERE id = 1)";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1]]));
+    // An uncorrelated compound is run once a statement, for every row it is reached for.
+    note::runs();
+    let text = "SELECT id FROM a WHERE id IN (SELECT a_id FROM b UNION SELECT b_id FROM c) \
+        AND x > 0";
+    assert_eq!(query(&mut tx, text).len(), 3);
+    assert_eq!(note::runs(), 1);
 }

@@ -1242,3 +1242,49 @@ fn the_refusals_of_subqueries() {
         Some(at(text, "(1, 2) = (SELECT x, y FROM s)")),
     );
 }
+
+/// The forms over rows with a compound (`docs/sql-union-plan.md`, section 7): a row
+/// subquery of one row of a plain `UNION` of two equal rows, and the error of a `UNION
+/// ALL` of them; `IN` and `NOT IN` of a compound of rows; a pair's types and collations
+/// from the compound's columns.
+#[test]
+fn a_compound_of_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_rows_union");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE p (id INTEGER, a INTEGER, s TEXT COLLATE nocase)",
+        "INSERT INTO p VALUES (1, 1, 'x'), (2, 2, 'Y'), (3, NULL, 'z')",
+        "CREATE TABLE q (id INTEGER, a INTEGER, s TEXT COLLATE nocase)",
+        "INSERT INTO q VALUES (1, 1, 'X'), (2, 5, 'y')",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let int = Value::Integer;
+    let text = "SELECT id FROM p WHERE (a, s) = (SELECT a, s FROM q WHERE id = 1 \
+        UNION SELECT a, s FROM p WHERE id = 1)";
+    assert_eq!(query(&mut tx, text), [[int(1)]]);
+    let sub = "(SELECT a, s FROM q WHERE id = 1 UNION ALL SELECT a, s FROM p WHERE id = 1)";
+    let text = format!("SELECT id FROM p WHERE (a, s) = {sub}");
+    match run(&mut tx, &text).unwrap_err() {
+        crate::sql::Error::Evaluation { what, span } => assert_eq!(
+            (what, span),
+            (
+                "a subquery of more than one row where a row value stands",
+                at(&text, sub)
+            )
+        ),
+        err => panic!("{err:?}"),
+    }
+    // `IN` by `nocase`, the columns' own: (1, 'X') and (5, 'y'), then (2, 'Y').
+    let text = "SELECT id FROM p WHERE (a, s) IN (SELECT a, s FROM q \
+        UNION SELECT 2, s FROM q WHERE id = 2) ORDER BY id";
+    assert_eq!(query(&mut tx, text), [[int(1)], [int(2)]]);
+    let text = "SELECT id FROM p WHERE (a, s) NOT IN (SELECT a, s FROM q \
+        UNION ALL SELECT 7, 'w' FROM q) ORDER BY id";
+    // (NULL, 'z') is FALSE against each row, its second pair FALSE: not among them.
+    assert_eq!(query(&mut tx, text), [[int(2)], [int(3)]]);
+    // A pair compared by a written collation of the compound's column.
+    let text = "SELECT id FROM p WHERE (a, s) IN (SELECT a, s COLLATE binary FROM q \
+        UNION SELECT 2, 'Y' FROM q) ORDER BY id";
+    assert_eq!(query(&mut tx, text), [[int(2)]]);
+}

@@ -325,3 +325,19 @@ fn a_swap_of_two_columns_by_a_row() {
     );
     tx.commit().unwrap();
 }
+
+/// An `INSERT` from a compound of its own table reads it as the statement found it
+/// (`docs/sql-union-plan.md`, section 7): each arm the rows there before, none of those
+/// the statement writes.
+#[test]
+fn an_insert_from_a_compound_of_its_own_table() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_union");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE t (a INTEGER)").unwrap();
+    run(&mut tx, "INSERT INTO t VALUES (1), (2), (3)").unwrap();
+    let text = "INSERT INTO t SELECT a + 10 FROM t UNION ALL SELECT a + 10 FROM t WHERE a > 10";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    let text = "INSERT INTO t SELECT a FROM t UNION SELECT a + 100 FROM t";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 12);
+    assert_eq!(query(&mut tx, "SELECT a FROM t").len(), 18);
+}

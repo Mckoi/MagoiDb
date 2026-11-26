@@ -34,7 +34,7 @@ use std::rc::Rc;
 
 use sqlparse::Span;
 
-use super::{Limits, note, query_each};
+use super::{Limits, note, query_each, union};
 use crate::magoi::Connector;
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
@@ -43,7 +43,7 @@ use crate::sql::expr::eval::{
     Edges, Env, How, RowHow, RowSet, Set, Subqueries, compare_rows, eval, order,
 };
 use crate::sql::expr::{By, Capture, Fails, Subquery};
-use crate::sql::plan::Derived;
+use crate::sql::plan::{Derived, Node};
 
 /// What an uncorrelated subquery gave, kept for the statement.
 #[derive(Clone)]
@@ -132,13 +132,15 @@ impl<'t, C: Connector> Runner<'t, C> {
     }
 
     /// One run of `subquery` with the captured values `outer`, its result rows given to
-    /// `each`, which can stop them.
+    /// `each`, which can stop them. A compound is handed to [`union::rows`] here, and not
+    /// through [`query_each`], whose frame would then sit under each of its arms' too, at
+    /// every level of subqueries that are compounds (`docs/sql-union-plan.md`, section 8).
     fn run_captured(
         &self,
         subquery: &Subquery,
         outer: Vec<Value>,
         env: &Env<'_>,
-        each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+        mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
     ) -> Fails<()> {
         note::run();
         let env = Env {
@@ -146,6 +148,9 @@ impl<'t, C: Connector> Runner<'t, C> {
             outer: &outer,
             subqueries: self,
         };
+        if let Node::Union(compound) = &subquery.node {
+            return union::rows(self.tx, compound, &env, self.limits, &mut each).map_err(Box::new);
+        }
         query_each(self.tx, &subquery.node, &env, self.limits, each).map_err(Box::new)
     }
 }

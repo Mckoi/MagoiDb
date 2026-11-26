@@ -669,3 +669,52 @@ fn every_form_over_rows_for_every_type() {
     }
     assert_eq!(checked, 6 * 6 * 16 * 2);
 }
+
+/// The result columns of a compound (`docs/sql-union-plan.md`, section 4) for every pair
+/// of types, the untyped NULL among them, under `UNION` and `UNION ALL`, as the first arm
+/// and as the second: one type, the first arm's that has one, an untyped NULL fitting any;
+/// two that differ `Type` at the later arm's item, nothing converted. Then a compound as
+/// each form of subquery for every type of its column, as one `SELECT` is.
+#[test]
+fn a_compounds_columns_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_union");
+    let mut tx = db.begin().unwrap();
+    for create in [
+        "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+        "CREATE TABLE u (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    }
+    const WHAT: &str = "the SELECTs of a UNION give a column values of one type";
+    for (a, aty) in OPERANDS {
+        for (b, bty) in OPERANDS {
+            for op in ["UNION", "UNION ALL"] {
+                let text = format!("SELECT {a} FROM t {op} SELECT {b} FROM u");
+                let want = match (aty, bty) {
+                    (Some(x), Some(y)) if x != y => Want::Type(WHAT, vec![aty, bty], b.into()),
+                    _ => Want::Ok(aty.or(bty)),
+                };
+                assert_eq!(got(&mut tx, &text, b), want, "{text}");
+            }
+        }
+    }
+    for (c, cty) in OPERANDS {
+        let sub = format!("(SELECT NULL FROM u UNION SELECT {c} FROM u)");
+        let text = format!("SELECT {sub} FROM t");
+        assert_eq!(got(&mut tx, &text, &sub), Want::Ok(cty), "{text}");
+        for (x, xty) in OPERANDS {
+            let form = format!("{x} IN {sub}");
+            let text = format!("SELECT {form} FROM t");
+            let want = if comparable(xty, cty) {
+                Want::Ok(Some(Type::Boolean))
+            } else {
+                Want::Type(
+                    "`IN` takes values of one type",
+                    vec![xty, cty],
+                    form.clone(),
+                )
+            };
+            assert_eq!(got(&mut tx, &text, &form), want, "{text}");
+        }
+    }
+}

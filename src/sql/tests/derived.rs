@@ -308,3 +308,63 @@ impl Cut for Span {
         Span::new(self.start, self.start + n)
     }
 }
+
+/// A compound in `FROM` (`docs/sql-union-plan.md`, section 7): its columns the first
+/// arm's names, its settled types and collations; a column of no type refused at the
+/// first arm's item; a compound inside one; and one joined to a table.
+#[test]
+fn a_compound_in_from() {
+    let (_c, _magoi, db) = setup_tables("sql_derived_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let text = "SELECT v FROM (SELECT x AS v FROM a UNION SELECT y FROM b WHERE y < 300 \
+        UNION SELECT x FROM a) s ORDER BY v DESC";
+    assert_eq!(
+        query(&mut tx, text),
+        rows_of(&[&[200], &[100], &[30], &[20], &[10]])
+    );
+    // `a.name` is `binary` and `b.name` `nocase`: a written `COLLATE` settles the column,
+    // which a `WHERE` on the subquery's column then compares by.
+    let text = "SELECT name FROM (SELECT name COLLATE nocase AS name FROM a \
+        UNION SELECT name FROM b) s WHERE name = 'ANN'";
+    assert_eq!(query(&mut tx, text), [[Value::text("ann")]]);
+    let text = "SELECT name FROM (SELECT name FROM a UNION ALL SELECT name COLLATE binary FROM b) s \
+        WHERE name = 'ANN'";
+    assert_eq!(query(&mut tx, text), [[Value::text("ANN")]]);
+    let text = "SELECT name FROM (SELECT name FROM a UNION SELECT name FROM b) s";
+    let name = at(text, "name FROM b) s");
+    assert_invalid(
+        run(&mut tx, text),
+        crate::sql::plan::union::OWN,
+        Span::new(name.start, name.start + 4),
+    );
+    // A column no arm types; one a later arm types.
+    let text = "SELECT * FROM (SELECT NULL AS n FROM a UNION SELECT NULL FROM b) s";
+    assert_invalid(
+        run(&mut tx, text),
+        "a column of no type in a subquery in FROM: write a CAST",
+        first(text, "NULL"),
+    );
+    let text = "SELECT n FROM (SELECT NULL AS n FROM a UNION SELECT y FROM b) s ORDER BY n";
+    let prepared = sql::prepare(text).unwrap();
+    let result = sql::execute(&mut tx, &prepared, &Params::new()).unwrap();
+    assert_eq!(result.types(), [Some(Type::Integer)]);
+    assert_eq!(result.len(), 5);
+    // A compound in a compound in `FROM`.
+    let text = "SELECT v FROM (SELECT v FROM (SELECT x AS v FROM a UNION ALL SELECT z FROM c) s1 \
+        UNION SELECT y FROM b WHERE y > 300) s2 ORDER BY v";
+    assert_eq!(
+        query(&mut tx, text),
+        rows_of(&[&[7], &[8], &[10], &[20], &[30], &[400]])
+    );
+    // Joined to a table, by the order the planner chooses.
+    let text = "SELECT a.id, s.v FROM a JOIN (SELECT a_id AS v FROM b UNION SELECT id FROM c) s \
+        ON s.v = a.id ORDER BY a.id";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1, 1], &[2, 2]]));
+    // Run once a statement, its rows kept by its number.
+    note::runs();
+    let text = "SELECT s.v FROM a, (SELECT a_id AS v FROM b UNION SELECT id FROM c) s \
+        WHERE s.v = a.id";
+    assert_eq!(query(&mut tx, text).len(), 2);
+    assert_eq!(note::runs(), 1);
+}

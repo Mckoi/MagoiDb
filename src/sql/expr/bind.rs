@@ -71,6 +71,9 @@ pub(in crate::sql) enum Place {
     Where,
     /// The `ORDER BY` of a query that groups nothing.
     PlainOrder,
+    /// The `ORDER BY` of a compound (`docs/sql-union-plan.md`, section 5), whose keys
+    /// read the result row, whether or not an arm groups.
+    CompoundOrder,
     /// Anywhere else but a window: a `GROUP BY`, an `ON`, every expression of an
     /// `UPDATE` or a `DELETE`, a value of `VALUES`.
     Elsewhere,
@@ -88,6 +91,7 @@ impl Place {
             Place::PlainOrder => {
                 Some("an aggregate function in the `ORDER BY` of a query that groups nothing")
             }
+            Place::CompoundOrder => Some("an aggregate function in the ORDER BY of a UNION"),
             Place::Elsewhere | Place::Window => Some(OUTSIDE),
         }
     }
@@ -452,6 +456,20 @@ impl Typed {
         }
     }
 
+    /// The column `i` of a compound's result row (`docs/sql-union-plan.md`, section 5), of
+    /// type `ty`, its collation from `origin`, as its sort keys find it.
+    pub(in crate::sql) fn result_column(
+        i: usize,
+        ty: Option<Type>,
+        origin: Option<Origin>,
+    ) -> Self {
+        Self {
+            bound: Box::new(Bound::Column(i)),
+            ty,
+            collation: origin.map(Box::new),
+        }
+    }
+
     /// Where its collation comes from, for a TEXT value: `None` for no collation.
     pub(in crate::sql) fn origin(&self) -> Option<Origin> {
         self.collation.as_deref().cloned()
@@ -577,6 +595,16 @@ impl<'x> Around<'x> {
         match self {
             Around::Nothing(uses) => uses,
             Around::Query(enclosing) => enclosing.uses(),
+        }
+    }
+
+    /// The same, lent again for a shorter time: each arm of a compound is given it in
+    /// turn (`docs/sql-union-plan.md`, section 5), so that the arms of a compound that is
+    /// a subquery capture through the one query around it, as one numbering.
+    pub(in crate::sql) fn lend(&mut self) -> Around<'_> {
+        match self {
+            Around::Nothing(uses) => Around::Nothing(uses),
+            Around::Query(enclosing) => Around::Query(&mut **enclosing),
         }
     }
 }
@@ -1851,30 +1879,25 @@ impl<'a> Binder<'a> {
 
     /// `EXISTS (subquery)`: BOOLEAN, its subquery of any number of columns, whose select
     /// items and sort keys are bound and typed and then left out of its plan, never
-    /// evaluated (assumption 11): but for a `SELECT DISTINCT`, whose rows they decide.
+    /// evaluated (assumption 11): but for a `SELECT DISTINCT`, whose rows they decide. A
+    /// compound's sort keys are left out (`docs/sql-union-plan.md`, section 7), and its
+    /// arms' items by that rule where it has no plain `UNION`; where it has one, the items
+    /// decide which rows are equal, and stay.
     fn exists(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Exists(query) = &expr.kind else {
             unreachable!("exists() is given EXISTS");
         };
         let (planned, captures) = self.subquery(query)?;
         let mut node = planned.node;
-        if let Node::Query {
-            output,
-            order,
-            distinct,
-            ..
-        }
-        | Node::Join {
-            output,
-            order,
-            distinct,
-            ..
-        } = &mut node
-        {
-            if distinct.is_none() {
-                output.clear();
+        match &mut node {
+            Node::Query { .. } | Node::Join { .. } => existing(&mut node),
+            Node::Union(union) => {
+                union.order.clear();
+                if union.once == 0 {
+                    union.arms.iter_mut().for_each(existing);
+                }
             }
-            order.clear();
+            other => unreachable!("a subquery plans as a query: {other:?}"),
         }
         let subquery = self.numbered(node, captures, expr.span);
         Ok(Typed::new(Bound::Exists(subquery), Some(Type::Boolean)))
@@ -2055,6 +2078,31 @@ impl<'a> Binder<'a> {
 
 fn invalid(what: &'static str, span: Span) -> Box<Error> {
     Box::new(Error::Invalid { what, span })
+}
+
+/// `node`, a [`Node::Query`] or a [`Node::Join`] under `EXISTS`, with its select items
+/// left out (but a `SELECT DISTINCT`'s, whose rows they decide) and its sort keys.
+fn existing(node: &mut Node) {
+    match node {
+        Node::Query {
+            output,
+            order,
+            distinct,
+            ..
+        }
+        | Node::Join {
+            output,
+            order,
+            distinct,
+            ..
+        } => {
+            if distinct.is_none() {
+                output.clear();
+            }
+            order.clear();
+        }
+        other => unreachable!("an arm plans as a query: {other:?}"),
+    }
 }
 
 /// The form `operand op ANY (subquery)` or, `all`, `ALL` is bound to: `InSubquery` for `=

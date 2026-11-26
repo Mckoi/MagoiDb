@@ -705,3 +705,41 @@ fn the_same_rows_as_with_exists() {
         "SELECT id FROM xg WHERE xg.g = 4 AND v > ANY (SELECT c FROM q WHERE q.g = 4) ORDER BY id";
     assert_eq!(query(&mut tx, text), rows_of(&[&[43], &[44], &[45]]));
 }
+
+/// A quantified comparison over a compound (`docs/sql-union-plan.md`, section 7),
+/// uncorrelated and correlated, each against the same statement written with `EXISTS`:
+/// the compound's values are its arms' rows, each once under a plain `UNION`.
+#[test]
+fn over_a_compound() {
+    let (_c, _magoi, db) = setup_tables("sql_quantified_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // `x`'s values against the groups' `c`s: 10, 20 and NULL, and `w`'s.
+    for (form, exists) in [
+        (
+            "x.v > ALL (SELECT c FROM q WHERE g = 2 UNION SELECT c FROM w WHERE c < 3)",
+            "NOT EXISTS (SELECT 1 FROM q WHERE g = 2 AND NOT (x.v > c)) \
+             AND NOT EXISTS (SELECT 1 FROM w WHERE c < 3 AND NOT (x.v > c))",
+        ),
+        (
+            "x.v < ANY (SELECT c FROM q WHERE g = 3 UNION ALL SELECT c FROM w WHERE c = 100)",
+            "EXISTS (SELECT 1 FROM q WHERE g = 3 AND x.v < c) \
+             OR EXISTS (SELECT 1 FROM w WHERE c = 100 AND x.v < c)",
+        ),
+        (
+            "x.v >= ALL (SELECT c FROM q WHERE g = x.id - 1 UNION SELECT c * 10 FROM w WHERE w.id = x.id)",
+            "NOT EXISTS (SELECT 1 FROM q WHERE g = x.id - 1 AND NOT (x.v >= c)) \
+             AND NOT EXISTS (SELECT 1 FROM w WHERE w.id = x.id AND NOT (x.v >= c * 10)) \
+             AND NOT EXISTS (SELECT 1 FROM q WHERE g = x.id - 1 AND c IS NULL)",
+        ),
+    ] {
+        let text = format!("SELECT id FROM x WHERE x.v IS NOT NULL AND {form} ORDER BY id");
+        let want = format!("SELECT id FROM x WHERE x.v IS NOT NULL AND ({exists}) ORDER BY id");
+        let got = query(&mut tx, &text);
+        assert_eq!(got, query(&mut tx, &want), "{text}");
+    }
+    // Over a NULL among the values, a `> ALL` that no value fails is NULL, not TRUE.
+    let text = "SELECT x.v > ALL (SELECT c FROM q WHERE g = 4 UNION SELECT 1 FROM w WHERE id = 1) \
+        FROM x WHERE id = 4";
+    assert_eq!(query(&mut tx, text), [[Value::Null]]);
+}

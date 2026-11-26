@@ -353,3 +353,73 @@ fn an_index_write_does_what_the_scan_write_does() {
         "{seen:?}"
     );
 }
+
+/// An `INSERT` from a compound of two of `oracle`'s random `WHERE`s on the indexed twin,
+/// into the twin with none (`docs/sql-union-plan.md`, sections 3 and 10): the rows the
+/// reference gives, the first `WHERE`'s in id order and then the second's, a plain
+/// `UNION`'s each once, by each plan at the factors 0, `WALK_FACTOR` and `u64::MAX`;
+/// where the reference finds an evaluation error the statement is passed over.
+#[test]
+fn an_insert_from_a_compound_of_random_wheres() {
+    let (_c, _magoi, db) = setup_tables("sql_write_oracle_union");
+    let mut rng = Rng::new(1126);
+    let rows = model::rows(&mut rng, 30);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let indexes = indexes();
+    let (mut ran, mut plain) = (0, 0);
+    for _ in 0..200 {
+        let mut g = Gen { rng: &mut rng };
+        let mut wheres = [
+            random_where(&mut g, &indexes),
+            random_where(&mut g, &indexes),
+        ];
+        let all = g.rng.one_in(2);
+        let mut kept: Vec<Vec<bool>> = Vec::new();
+        let mut fails = false;
+        for w in &wheres {
+            let mut of = Vec::new();
+            for row in &rows {
+                match model::eval(w, row) {
+                    Ok(v) => of.push(truth(&v) == Some(true)),
+                    Err(_) => fails = true,
+                }
+            }
+            kept.push(of);
+        }
+        let mut text = String::from("INSERT INTO sc SELECT * FROM ix WHERE ");
+        write(&mut wheres[0], &mut text);
+        text.push_str(if all { " UNION ALL " } else { " UNION " });
+        text.push_str("SELECT * FROM ix WHERE ");
+        write(&mut wheres[1], &mut text);
+        if fails {
+            continue;
+        }
+        let mut want: Vec<Vec<Value>> = Vec::new();
+        for (arm, of) in kept.iter().enumerate() {
+            for (row, &k) in rows.iter().zip(of) {
+                if k && (all || arm == 0 || !kept[0][rows.iter().position(|r| r == row).unwrap()]) {
+                    want.push(row.clone());
+                }
+            }
+        }
+        if !all {
+            plain += 1;
+        }
+        for factor in [0, WALK_FACTOR, u64::MAX] {
+            let mut tx = db.begin().unwrap();
+            let prepared = sql::prepare(&text).unwrap();
+            let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+            let changed = run_with(&mut tx, plan, factor)
+                .unwrap_or_else(|err| panic!("{text}: {err:?}"))
+                .rows_changed();
+            let after: Vec<Vec<Value>> = read(&tx, "sc").into_iter().map(|(_, r)| r).collect();
+            assert_eq!(changed, want.len() as u64, "{text} at {factor}");
+            assert_eq!(&after[rows.len()..], want.as_slice(), "{text} at {factor}");
+        }
+        ran += 1;
+    }
+    eprintln!("write_oracle union: {ran} ran, {plain} plain");
+    assert!(ran > 100 && plain > 40, "{ran} ran, {plain} plain");
+}

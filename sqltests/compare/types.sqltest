@@ -232,3 +232,54 @@ test reals-sorted {
         NULL
     }
 }
+
+# The columns of a UNION (docs/sql-union-plan.md, section 4): each of one type across
+# the arms, the first arm's that has one, an untyped NULL fitting any; another type is
+# refused at the later arm's item, or at its first table's name for a column of `*`.
+# Nothing converts, an INTEGER across from a REAL included: a CAST does.
+@setup integers
+@setup reals
+@setup texts
+test the-columns-of-a-union {
+    SELECT a FROM i WHERE a = 1 UNION SELECT NULL FROM r;
+    @columns a INTEGER
+    @rows {
+        1
+        NULL
+    }
+    SELECT NULL FROM r UNION ALL SELECT a FROM i WHERE a = 0;
+    @columns NULL INTEGER
+    @rows {
+        NULL
+        NULL
+        NULL
+        NULL
+        NULL
+        NULL
+        NULL
+        NULL
+        NULL
+        0
+    }
+    SELECT a FROM i UNION SELECT a FROM r;
+                                 ^
+    @error Type "the SELECTs of a UNION give a column values of one type" INTEGER, REAL
+    SELECT NULL FROM i UNION SELECT t FROM s UNION ALL SELECT 1 FROM s;
+                                                              ^
+    @error Type "the SELECTs of a UNION give a column values of one type" TEXT, INTEGER
+    SELECT t, n FROM s UNION SELECT * FROM i, r;
+                                           ^
+    @error Type "the SELECTs of a UNION give a column values of one type" TEXT, INTEGER
+    SELECT CAST(a AS REAL) FROM i WHERE a = 1 UNION SELECT a FROM r WHERE a = 2.5;
+    @columns "CAST(a AS REAL)" REAL
+    @rows {
+        1.0
+        2.5
+    }
+    # As for DISTINCT, `-0.0` is not `0.0`.
+    SELECT a FROM r WHERE a = 0.0 UNION SELECT -0.0 FROM i WHERE a = 0;
+    @rows {
+        -0.0
+        0.0
+    }
+}

@@ -531,3 +531,172 @@ fn row_writes_as_sqlite_gave_them() {
         );
     }
 }
+
+/// Compounds against SQLite (`docs/sql-union-plan.md`, sections 3 and 7, and 17): the
+/// chains, the window, a compound as each form of subquery SQLite has, correlated and
+/// not, in `FROM`, and the writes, each with the rows SQLite 3.50.4 gave for it (through
+/// Python 3.14's `sqlite3`, 26 November 2026), each query with an `ORDER BY` of every
+/// column, on `sub_names`'s tables. Left out, as a departure: `name IN (SELECT name FROM a
+/// ... UNION SELECT 'ann' ...)` of `b`'s `nocase` column, which SQLite compares by the left
+/// one's and this dialect refuses (`docs/sql-subqueries-plan.md`, assumption 12).
+#[test]
+fn compounds_as_sqlite_gave_them() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let cases: Vec<(&str, Vec<Vec<Option<i64>>>)> = vec![
+        (
+            "SELECT x FROM a UNION SELECT y FROM b ORDER BY x",
+            vec![
+                vec![s(10)],
+                vec![s(20)],
+                vec![s(30)],
+                vec![s(100)],
+                vec![s(200)],
+                vec![s(300)],
+                vec![s(400)],
+            ],
+        ),
+        (
+            "SELECT x FROM a UNION ALL SELECT z FROM c UNION ALL SELECT x FROM a ORDER BY x",
+            vec![
+                vec![s(7)],
+                vec![s(8)],
+                vec![s(10)],
+                vec![s(10)],
+                vec![s(20)],
+                vec![s(20)],
+                vec![s(30)],
+                vec![s(30)],
+            ],
+        ),
+        (
+            "SELECT a_id FROM b UNION SELECT id FROM c ORDER BY a_id",
+            vec![vec![N], vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT a_id AS n FROM b WHERE a_id IS NULL UNION SELECT NULL FROM c ORDER BY n",
+            vec![vec![N]],
+        ),
+        (
+            "SELECT x FROM a UNION SELECT y FROM b ORDER BY x DESC LIMIT 3 OFFSET 1",
+            vec![vec![s(300)], vec![s(200)], vec![s(100)]],
+        ),
+        (
+            "SELECT id, x FROM a UNION SELECT a_id, y / 10 FROM b UNION ALL SELECT id, z FROM c ORDER BY id, x",
+            vec![
+                vec![N, s(40)],
+                vec![s(1), s(7)],
+                vec![s(1), s(10)],
+                vec![s(1), s(20)],
+                vec![s(2), s(8)],
+                vec![s(2), s(20)],
+                vec![s(2), s(30)],
+                vec![s(3), s(30)],
+            ],
+        ),
+        (
+            "SELECT id FROM a WHERE id IN (SELECT a_id FROM b UNION SELECT id + 1 FROM c) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b WHERE a_id IS NOT NULL UNION ALL SELECT id + 1 FROM c WHERE id = 1) ORDER BY id",
+            vec![vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b UNION SELECT id FROM c) ORDER BY id",
+            vec![],
+        ),
+        (
+            "SELECT id, (SELECT y FROM b WHERE b.id = a.id UNION SELECT y FROM b WHERE b.id = a.id) FROM a ORDER BY id",
+            vec![vec![s(1), s(100)], vec![s(2), s(200)], vec![s(3), s(300)]],
+        ),
+        (
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id UNION ALL SELECT 1 FROM c WHERE c.id = a.id + 1) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id UNION SELECT 1 FROM c WHERE c.id = a.id) ORDER BY id",
+            vec![vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE x IN (SELECT y / 10 FROM b WHERE b.a_id = a.id UNION SELECT z * 10 - 50 FROM c WHERE c.id = a.id - 1) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT v, count(*) FROM (SELECT a_id AS v FROM b UNION ALL SELECT id FROM c) s GROUP BY v ORDER BY v",
+            vec![vec![N, s(1)], vec![s(1), s(3)], vec![s(2), s(2)]],
+        ),
+        (
+            "SELECT s.v, a.x FROM (SELECT id AS v FROM c UNION SELECT a_id FROM b) s JOIN a ON a.id = s.v ORDER BY s.v, a.x",
+            vec![vec![s(1), s(10)], vec![s(2), s(20)]],
+        ),
+        (
+            "SELECT id FROM a WHERE (id, x) IN (SELECT a_id, y / 10 FROM b UNION SELECT id, 20 FROM c) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT count(*) FROM (SELECT name FROM b UNION SELECT name FROM b WHERE id = 1) s",
+            vec![vec![s(4)]],
+        ),
+    ];
+    for (text, want) in &cases {
+        let want: Vec<Vec<Value>> = want.iter().map(|r| row(r)).collect();
+        assert_eq!(query(&mut tx, text), want, "{text}");
+    }
+    drop(tx);
+    let writes: Vec<Write> = vec![
+        (
+            "INSERT INTO e SELECT id, x FROM a UNION SELECT id + 10, z FROM c",
+            vec![(1, 10), (2, 20), (3, 30)],
+            vec![(1, 10), (2, 20), (3, 30), (11, 7), (12, 8)],
+        ),
+        (
+            "UPDATE a SET x = x + 1 WHERE id IN (SELECT a_id FROM b WHERE a_id > 1 UNION SELECT id + 2 FROM c WHERE id = 1)",
+            vec![(1, 10), (2, 21), (3, 31)],
+            vec![],
+        ),
+        (
+            "DELETE FROM a WHERE id NOT IN (SELECT id FROM a WHERE id = 1 UNION ALL SELECT a_id FROM b WHERE a_id = 2)",
+            vec![(1, 10), (2, 20)],
+            vec![],
+        ),
+        (
+            "INSERT INTO a SELECT id + 10, x, name FROM a UNION ALL SELECT id + 20, x + 1, name FROM a WHERE id = 1",
+            vec![
+                (1, 10),
+                (2, 20),
+                (3, 30),
+                (11, 10),
+                (12, 20),
+                (13, 30),
+                (21, 11),
+            ],
+            vec![],
+        ),
+    ];
+    for (text, a, e) in writes {
+        let mut tx = db.begin().unwrap();
+        setup(&mut tx);
+        run(&mut tx, text).unwrap();
+        let pairs = |tx: &mut _, q: &str| -> Vec<(i64, i64)> {
+            query(tx, q)
+                .into_iter()
+                .map(|r| match (&r[0], &r[1]) {
+                    (Value::Integer(i), Value::Integer(x)) => (*i, *x),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            pairs(&mut tx, "SELECT id, x FROM a ORDER BY id"),
+            a,
+            "{text}"
+        );
+        assert_eq!(
+            pairs(&mut tx, "SELECT id, v FROM e ORDER BY id"),
+            e,
+            "{text}"
+        );
+    }
+}

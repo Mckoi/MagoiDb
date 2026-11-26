@@ -14,8 +14,8 @@ pub enum Error {
     Parse(ParseError),
     /// The statement parses, and the layer does not run it: another statement, or a
     /// part of one it runs. `span` is the part's, and `None` for a whole statement or a
-    /// part the tree gives no span (`DISTINCT`, `UNION`, a column list of `*` alone, as
-    /// in `SELECT *, *`).
+    /// part the tree gives no span (`DISTINCT`, a column list of `*` alone, as in `SELECT
+    /// *, *`).
     Unsupported {
         what: &'static str,
         span: Option<Span>,

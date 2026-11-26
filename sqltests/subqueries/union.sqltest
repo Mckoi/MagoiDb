@@ -1,0 +1,161 @@
+# A compound as a subquery (docs/sql-union-plan.md, section 7): a scalar, EXISTS, IN,
+# the quantified comparisons, a row and a subquery in FROM, uncorrelated and correlated,
+# and nested. Its values are its arms' rows, a plain UNION's each once; a correlated one
+# captures once for all its arms. Under EXISTS the arms' items are left out where no
+# row is compared, and kept under a plain UNION, where they decide which rows are equal.
+
+setup shop {
+    CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, name TEXT);
+    CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y INTEGER, name TEXT COLLATE nocase);
+    CREATE TABLE c (id INTEGER PRIMARY KEY, z INTEGER);
+    INSERT INTO a VALUES (1, 10, 'ann'), (2, 20, 'bob'), (3, 30, 'cy');
+    INSERT INTO b VALUES (1, 1, 100, 'ANN'), (2, 1, 200, 'x'), (3, 2, 300, 'Bob'), (4, NULL, 400, NULL);
+    INSERT INTO c VALUES (1, 7), (2, 8);
+}
+
+@setup shop
+test a-scalar {
+    SELECT id, (SELECT y FROM b WHERE b.id = a.id UNION SELECT y FROM b WHERE b.id = a.id) FROM a;
+    @rows {
+        1, 100
+        2, 200
+        3, 300
+    }
+    SELECT (SELECT a_id FROM b WHERE id = 1 UNION ALL SELECT a_id FROM b WHERE id = 2) FROM a;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a value stands"
+    SELECT (SELECT y FROM b WHERE y > 999 UNION SELECT z FROM c WHERE z > 999) FROM a WHERE id = 1;
+    @rows {
+        NULL
+    }
+}
+
+@setup shop
+test exists {
+    SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id UNION ALL SELECT 1 FROM c WHERE c.id = a.id + 1);
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id UNION SELECT 1 FROM c WHERE c.id = a.id);
+    @rows {
+        3
+    }
+    # An item that would fail is never met under UNION ALL alone; under a plain UNION it
+    # is, whose rows it decides. SQLite evaluates it there too (its 1 / 0 is NULL, but an
+    # abs(-9223372036854775808) there is integer overflow).
+    SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION ALL SELECT y FROM b);
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b);
+                                          ^^^^^
+    @error Evaluation "division by zero"
+}
+
+@setup shop
+test in-and-the-quantified-comparisons {
+    SELECT id FROM a WHERE id IN (SELECT a_id FROM b UNION SELECT id + 1 FROM c);
+    @rows {
+        1
+        2
+        3
+    }
+    # A NULL among the values: NOT IN is NULL for an id not among them.
+    SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b UNION SELECT id FROM c);
+    @rows {}
+    SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b WHERE a_id IS NOT NULL UNION ALL SELECT id + 1 FROM c WHERE id = 1);
+    @rows {
+        3
+    }
+    SELECT id FROM a WHERE x > ALL (SELECT y / 10 FROM b WHERE y < 300 UNION SELECT z FROM c);
+    @rows {
+        3
+    }
+    SELECT id FROM a WHERE x = ANY (SELECT y / 10 FROM b WHERE id = 2 UNION ALL SELECT z + 23 FROM c WHERE id = 1);
+    @rows {
+        2
+        3
+    }
+    # Correlated, both arms naming the row around: for 1, 10 and 20; for 2, 30 and 20;
+    # for 3, 30.
+    SELECT id FROM a WHERE x IN (SELECT y / 10 FROM b WHERE b.a_id = a.id UNION SELECT z * 10 - 50 FROM c WHERE c.id = a.id - 1);
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM a WHERE x + 10 IN (SELECT y / 10 FROM b WHERE b.a_id = a.id UNION SELECT z * 10 - 50 FROM c WHERE c.id = a.id - 1);
+    @rows {
+        1
+        2
+    }
+}
+
+@setup shop
+test a-row {
+    SELECT id FROM a WHERE (id, x) IN (SELECT a_id, y / 10 FROM b UNION SELECT id, 20 FROM c);
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM a WHERE (id, x) = (SELECT a_id, y / 10 FROM b WHERE id = 1 UNION SELECT a_id, y / 10 FROM b WHERE id = 1);
+    @rows {
+        1
+    }
+}
+
+# A collation the compound settles, handed on: the IN compares by `nocase`, the
+# second arm's column's.
+@setup shop
+test the-collation-handed-on {
+    SELECT id FROM a WHERE id = 1 AND 'BOB' IN (SELECT 'q' FROM c UNION SELECT name FROM b);
+    @rows {
+        1
+    }
+    SELECT id FROM a WHERE id = 1 AND 'BOB' IN (SELECT 'q' FROM c UNION SELECT name COLLATE binary FROM b);
+    @rows {}
+}
+
+@setup shop
+test in-from {
+    SELECT v, count(*) FROM (SELECT a_id AS v FROM b UNION ALL SELECT id FROM c) s GROUP BY v;
+    @rows {
+        NULL, 1
+        1, 3
+        2, 2
+    }
+    SELECT s.v, a.x FROM (SELECT id AS v FROM c UNION SELECT a_id FROM b) s JOIN a ON a.id = s.v;
+    @rows {
+        1, 10
+        2, 20
+    }
+    SELECT * FROM (SELECT NULL AS n FROM a UNION SELECT NULL FROM b) s;
+                          ^^^^
+    @error Invalid "a column of no type in a subquery in FROM: write a CAST"
+    SELECT count(*) FROM (SELECT name FROM b UNION SELECT name FROM b WHERE id = 1) s;
+    @rows {
+        4
+    }
+}
+
+@setup shop
+test nested {
+    SELECT v FROM (SELECT v FROM (SELECT x AS v FROM a UNION ALL SELECT z FROM c) s1 UNION SELECT y FROM b WHERE y > 300) s2;
+    @rows {
+        7
+        8
+        10
+        20
+        30
+        400
+    }
+    SELECT id FROM a WHERE x IN (SELECT y / 10 FROM b WHERE a_id IN (SELECT id FROM c UNION SELECT 2 FROM c) UNION SELECT z FROM c);
+    @rows {
+        1
+        2
+        3
+    }
+}

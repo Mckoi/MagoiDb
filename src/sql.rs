@@ -2,7 +2,8 @@
 //! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
 //! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
 //! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
-//! `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`): a statement
+//! `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`,
+//! `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -111,6 +112,16 @@
 //! and whether there was a row, and answers from them; a correlated one stops at the first
 //! value that decides it. `c < ANY`, `<=`, `>` and `>=` of `ANY` or `ALL`, uncorrelated, read
 //! as one bound of an index on `c`, made when the read opens.
+//!
+//! **`UNION` and `UNION ALL`** (`docs/sql-union-plan.md`). Two `SELECT`s or more joined by
+//! `UNION` or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after the last: each
+//! `SELECT` planned and read as a query of its own, with no tail; a chain applying from
+//! left to right, so that the rows of the arms up to the one after the last plain `UNION`
+//! are given once, as `DISTINCT` compares rows, and the rest whole, arm by arm; the
+//! result's columns named by the first, each of one type and, for TEXT, one collation
+//! across them, settled as a comparison settles it; the sort keys any expression over the
+//! result row. A compound stands wherever a query does, a subquery of every form among
+//! them, and a `LIMIT` with no `ORDER BY` stops its read once the window is full.
 //!
 //! **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`** (`docs/sql-aggregates-plan.md`). A
 //! query with a `GROUP BY` or an aggregate (`count`, `sum`, `avg`, `min`, `max`) in a

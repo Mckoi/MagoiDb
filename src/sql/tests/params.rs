@@ -286,3 +286,45 @@ fn parameters_in_rows() {
         "{err:?}"
     );
 }
+
+/// Parameters across the arms of a compound and in its tail (`docs/sql-union-plan.md`,
+/// section 11), numbered by the text, each bound once: with two sets of values.
+#[test]
+fn parameters_across_the_arms_of_a_compound() {
+    let (_c, _magoi, db) = setup_tables("sql_params_union");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, y INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO b VALUES (1, 100), (2, 200), (3, 300)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(text).unwrap(), &Params::new()).unwrap();
+    }
+    let prepared = sql::prepare(
+        "SELECT x + ? AS v FROM a WHERE id <= ? UNION SELECT y FROM b WHERE y > ? \
+         UNION ALL SELECT :n FROM a WHERE id = 1 ORDER BY v DESC LIMIT ? OFFSET ?",
+    )
+    .unwrap();
+    let rows = |tx: &mut _, p: &Params| sql::execute(tx, &prepared, p).unwrap().rows().to_vec();
+    let int = Value::Integer;
+    let first = Params::positional([int(0), int(2), int(150), int(3), int(1)]).named(":n", int(5));
+    assert_eq!(rows(&mut tx, &first), [[int(200)], [int(20)], [int(10)]]);
+    let second =
+        Params::positional([int(1), int(1), int(250), int(9), int(0)]).named(":n", int(400));
+    assert_eq!(rows(&mut tx, &second), [[int(400)], [int(300)], [int(11)]]);
+    // A value no arm uses is refused, as for any statement.
+    let text = "SELECT x FROM a UNION SELECT y FROM b WHERE y = ?";
+    let params = Params::positional([int(1), int(2)]);
+    let err = sql::execute(&mut tx, &sql::prepare(text).unwrap(), &params).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Parameter {
+                kind: ParameterError::Unused,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}

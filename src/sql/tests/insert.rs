@@ -448,3 +448,60 @@ fn a_source_query_that_is_a_join() {
 fn run_text(tx: &mut Tx<super::support::Sim>, text: &str) {
     super::support::run(tx, text).unwrap();
 }
+
+/// An `INSERT` from a compound (`docs/sql-union-plan.md`, section 7): its rows, a plain
+/// `UNION`'s once; one that reads its target, as the statement found it; each result
+/// column's type checked at the item that gave it its type; its width at the target's
+/// name.
+#[test]
+fn an_insert_from_a_compound() {
+    let (_c, _magoi, db) = setup_tables("sql_insert_union");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE t (a INTEGER, s TEXT)",
+        "CREATE TABLE u (b INTEGER, x TEXT)",
+        "INSERT INTO u VALUES (1, 'p'), (2, 'q'), (1, 'p')",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let text = "INSERT INTO t SELECT b, x FROM u UNION SELECT b + 10, x FROM u WHERE b = 2";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    let values = |rows: Vec<(u64, Vec<Value>)>| -> Vec<Vec<Value>> {
+        rows.into_iter().map(|(_, r)| r).collect()
+    };
+    let row = |a: i64, s: &str| vec![Value::Integer(a), Value::text(s)];
+    assert_eq!(
+        values(rows(&tx, "t")),
+        [row(1, "p"), row(2, "q"), row(12, "q")]
+    );
+    // Its own rows as the statement found them: `u`'s two, then `t`'s three, each once.
+    let text = "INSERT INTO t SELECT * FROM u UNION SELECT a, s FROM t";
+    assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 3);
+    assert_eq!(rows(&tx, "t").len(), 6);
+    let text = "INSERT INTO t (a) SELECT NULL FROM u UNION ALL SELECT x FROM u";
+    match run(&mut tx, text).unwrap_err() {
+        Error::Type { what, found, span } => assert_eq!(
+            (what, found, span),
+            (
+                "a value for an INTEGER column",
+                vec![Some(Type::Text)],
+                at(text, "x")
+            )
+        ),
+        err => panic!("{err:?}"),
+    }
+    let text = "INSERT INTO t SELECT b FROM u UNION SELECT a FROM t";
+    let target = at(text, "INTO t");
+    assert_invalid(
+        run(&mut tx, text),
+        "the query does not give a value for each column",
+        Span::new(target.start + 5, target.start + 6),
+    );
+    // The compound's own refusals come first, before the target's.
+    let text = "INSERT INTO t SELECT b FROM u UNION SELECT a, s FROM t";
+    assert_invalid(
+        run(&mut tx, text),
+        crate::sql::plan::union::COUNTS,
+        at(text, "t"),
+    );
+}

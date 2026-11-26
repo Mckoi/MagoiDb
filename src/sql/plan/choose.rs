@@ -97,11 +97,18 @@ pub(in crate::sql) fn lengths<C: Connector>(
 
 /// The length of a subquery in `FROM`, for the estimate (`docs/sql-subqueries-plan.md`,
 /// section 10 and assumption 17): 1 for an aggregate query with no `GROUP BY`, else
-/// [`UNCOUNTED_ROWS`] or its `LIMIT`'s count if that is less. Nothing is read.
+/// [`UNCOUNTED_ROWS`] or its `LIMIT`'s count if that is less; for a compound
+/// (`docs/sql-union-plan.md`, assumption 9), the sum of its arms' lengths, saturating,
+/// or its `LIMIT`'s count if that is less. Nothing is read.
 fn derived_length(node: &super::Node) -> u64 {
     let (window, group) = match node {
         super::Node::Query { window, group, .. } | super::Node::Join { window, group, .. } => {
             (window, group)
+        }
+        super::Node::Union(union) => {
+            let arms = (union.arms.iter())
+                .fold(0, |sum: u64, arm| sum.saturating_add(derived_length(arm)));
+            return union.window.map_or(arms, |w| w.count.min(arms));
         }
         _ => unreachable!("a subquery plans as a query"),
     };

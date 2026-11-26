@@ -299,3 +299,70 @@ test groups-distinct-min-and-max-by-a-collation {
         FALSE, TRUE
     }
 }
+
+# A TEXT column of a UNION (docs/sql-union-plan.md, section 4) takes its collation over
+# all the arms as a comparison settles it, under UNION ALL too: a written COLLATE wins,
+# two written that differ are refused at the second; else the columns' own, which must
+# agree, refused at the later arm's item; else binary. A plain UNION compares by it, and
+# keeps the first met of equal rows; a sort key of the column takes it.
+@setup c
+test the-collation-of-a-column-of-a-union {
+    SELECT n FROM c UNION SELECT m FROM c;
+    @rows {
+        'A'
+        'b'
+        'x'
+    }
+    SELECT b FROM c UNION SELECT n FROM c;
+                                 ^
+    @error Invalid "a column of a UNION from columns of different collations: write COLLATE"
+    SELECT b FROM c UNION ALL SELECT n FROM c;
+                                     ^
+    @error Invalid "a column of a UNION from columns of different collations: write COLLATE"
+    SELECT b FROM c UNION SELECT n COLLATE binary FROM c;
+    @rows {
+        'a'
+        'B'
+        'c'
+        'A'
+        'b'
+        'x'
+    }
+    SELECT b COLLATE nocase FROM c UNION SELECT n FROM c;
+    @rows {
+        'a'
+        'B'
+        'c'
+        'x'
+    }
+    SELECT n FROM c UNION SELECT b FROM c UNION SELECT m COLLATE nocase FROM c;
+    @rows {
+        'A'
+        'b'
+        'x'
+        'c'
+    }
+    SELECT b COLLATE binary FROM c UNION SELECT n COLLATE nocase FROM c;
+                                                          ^^^^^^
+    @error Invalid "two collations written for one column of a UNION"
+    SELECT 'a' FROM c UNION SELECT 'A' FROM c;
+    @rows {
+        'a'
+        'A'
+    }
+    SELECT 'a' FROM c UNION SELECT n FROM c;
+    @rows {
+        'a'
+        'b'
+        'x'
+    }
+    SELECT n FROM c UNION ALL SELECT m FROM c ORDER BY n DESC, n COLLATE binary;
+    @rows ordered {
+        'X'
+        'x'
+        'B'
+        'b'
+        'A'
+        'a'
+    }
+}

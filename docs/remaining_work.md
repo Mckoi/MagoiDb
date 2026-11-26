@@ -11,17 +11,33 @@ plan (`docs/single-server-plan.md`) is built too, every step, and so are writing
 functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, `GROUP BY`,
 `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step), joins
 (`docs/sql-joins-plan.md`, every step), subqueries (`docs/sql-subqueries-plan.md`, every
-step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step) and row values
-(`docs/sql-row-values-plan.md`, every step). No plan is written and not built, and no plan's
+step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step), row values
+(`docs/sql-row-values-plan.md`, every step) and `UNION` and `UNION ALL`
+(`docs/sql-union-plan.md`, every step). No plan is written and not built, and no plan's
 gate is open (section 3 records the last decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-Nothing: no plan is written and not built.
+Nothing. The last plan built, `UNION` and `UNION ALL` (`docs/sql-union-plan.md`, step 7 of
+section 7's order), written and built on 26 November 2026, every step: the parser took a
+compound query already, so nothing in `sqlparse` changed: each `SELECT` is planned as a query
+with no tail,
+the result's columns are named by the first and each is of one type across them, a chain
+applies from left to right, a plain `UNION` drops equal rows as `DISTINCT` compares them, the
+rows come arm by arm as first met, and one `ORDER BY` and `LIMIT` apply to the whole; a
+compound stands wherever a query does, as a subquery of every form too. Four choices were the
+user's, the same day (its assumptions 1 to 4): an INTEGER across from a REAL is refused; a
+TEXT column's collation is settled as a comparison settles it, two that differ refused, under
+`UNION ALL` too; a sort key is any expression over the result columns; and the script tests
+go in the folders that are there. The twenty assumptions of the plan's own (5 to 24) were
+put to the user the same day and all confirmed as written (section 3). Five build steps, none
+with a gate. The stack: compounds nested 16 deep as subqueries first needed up to 640 KiB, and
+fit on 448 KiB once the planner's and the executor's frames under each arm were made small (its
+Implementation notes, step 4); every other shape measures as before.
 
-The last plan built, row values and subqueries of several columns
+The plan built before it, row values and subqueries of several columns
 (`docs/sql-row-values-plan.md`, step 9 of section 7's order: `(e1, e2, ...)` a node of the
 grammar wherever an expression stands, and `SET (a, b) = ...`; the layer taking a row as an
 operand of the six comparisons, `BETWEEN`, `IN` and a quantified comparison, and as an element
@@ -113,6 +129,23 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-union-plan.md`** were all answered on 26 November 2026. Four
+were decided before the plan was written, each with what SQLite 3.50.4 gave beside it, all
+departures from SQLite: an INTEGER across from a REAL in one column of a `UNION` is refused
+(1), where SQLite mixes any types; a TEXT column's collation is settled as a comparison
+settles it, two that differ refused, under `UNION ALL` too (2), where SQLite takes the
+leftmost `SELECT`'s that has one; a sort key is any expression over the result columns,
+named by the first `SELECT` (3), where SQLite takes a name of any `SELECT` and no other
+expression; and the script tests go in the folders that are there (4). The twenty that were
+the plan's own (5 to 24) were put to the user question by question, each with its other
+choice, and every one was confirmed as written. Four of them say what a statement gives:
+with no `ORDER BY` a plain `UNION`'s rows come as first met, so that a `LIMIT` alone takes
+the first met where SQLite takes the first of its sorted rows (5); `EXISTS` leaves the
+select items out only where the compound has no plain `UNION` (8), as SQLite ran; `-0.0`
+is not `0.0`, as for `DISTINCT` here, where SQLite gives one row (10); and two result
+columns of one name are `Ambiguous` where a sort key names one, where SQLite takes the
+first (14). The plan is built, every step.
 
 **The subqueries plan's step 7 gate** (`docs/sql-subqueries-plan.md`, step 7 and its
 Implementation notes). Measured on the development PC and the laptop server: an `IN`'s set read
@@ -557,6 +590,18 @@ quantified comparison of rows as a bound, and its rows kept as two ends and the 
 row as a value (a select item, a sort key, a key, an argument); and a correlated subquery's result kept by more of its captured values
 than the last, for every form.
 
+`UNION` and `UNION ALL` are built (`docs/sql-union-plan.md`), and its section 16 lists what it
+leaves: `INTERSECT` and `EXCEPT`, and `UNION DISTINCT` as a spelling, the parser's first (both
+compare rows as a plain `UNION` does, and `INTERSECT` binds tighter than `UNION`); parenthesised
+arms, and with them an arm's own `ORDER BY` and `LIMIT`, the grammar's first (a subquery in
+`FROM` does it today); a column's position as a sort key (`ORDER BY 1`), refused everywhere and
+the most asked for on a compound, whose columns have no good names; a sort key that names a
+later arm's column, `t.a`, or an item's expression as written, as SQLite takes them; an INTEGER
+across from a REAL made a REAL, as PostgreSQL has it, with a rule for where the layer converts
+without a `CAST`; `VALUES` as an arm, with `VALUES` as a query, and `WITH`, and a recursive one,
+whose body is a `UNION ALL` (section 7, "Outside the order"). What it leaves of the way a
+compound is read is in section 8, "Compounds".
+
 ## 6. Measuring
 
 Throughput decisions are taken from the second machine's numbers, not the development PC's: the
@@ -674,7 +719,9 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    subquery has run, so it reads through an index with step 5's ranges made when the plan runs. A
    subquery in `FROM` puts a query where a table stands, as a view will, so it comes last of them,
    just before views (below).
-7. **`UNION` and `UNION ALL`.** `INTERSECT` and `EXCEPT` are refused by the parser.
+7. **`UNION` and `UNION ALL`.** `INTERSECT` and `EXCEPT` are refused by the parser. Built
+   (`docs/sql-union-plan.md`, 26 November 2026, every step); what it leaves is in sections 5
+   and 8.
 8. **`ANY`, `ALL` and `SOME`** (the subqueries plan's section 20; added by the user on 26
    November 2026). Built (`docs/sql-quantified-plan.md`, 26 November 2026, every step); the
    lines below are what it was planned from, and the plan says where it departs from them. `x op ANY (subquery)` and `x op ALL (subquery)` for each comparison operator,
@@ -806,6 +853,30 @@ follow the plan).
 **A way to see a plan comes first.** There is no `EXPLAIN` and no `@plan` in the script files;
 the tests read a plan's `Debug` form. Checking any point below on a real query, or a change to
 one, needs it (the layer's plan, section 15; the SQL test suite plan, section 14).
+
+### Compounds
+
+From `docs/sql-union-plan.md`, sections 13 and 16. Each arm is planned and read as a query of
+its own; nothing of the compound's tail or of the query around it reaches an arm.
+
+- **The tail carried into the arms.** Under `UNION ALL` with keys and a `LIMIT`, each arm needs
+  only its first `offset + count` rows by the keys, and an arm whose index holds the order could
+  be read in it and the arms merged, so that no arm is read whole. Today every arm is read whole
+  and its rows held by the sort (`exec/union.rs`, `sorted`).
+- **A `WHERE` around a compound in `FROM` carried into its arms**, with the subqueries plan's
+  merging of a subquery in `FROM` (its section 20), which views need: today the compound's rows
+  are made whole and the outer `WHERE` filters them.
+- **`OR` read as a `UNION` of two index reads** (index picking, section 14): with a compound's
+  node there is something to rewrite it to.
+- **A plain `UNION` that holds less**: its rows hashed, not compared in a `BTreeSet` of
+  `Ordered` rows; the rows seen not cloned (each kept row is copied into the set today); one too
+  large for memory; a `UNION` proved a `UNION ALL` where the arms cannot share a row (a key in
+  each, disjoint ranges).
+- **`EXISTS` over a plain `UNION` not making its items** where no window counts the rows:
+  whether a row exists does not depend on which rows are equal.
+- **An estimate of a compound's rows**, for a subquery in `FROM` and a set: today a compound in
+  `FROM` is the sum of its arms' lengths by the subquery rule, or its `LIMIT` if less, not
+  measured, and a compound after `IN` a set of `SET_VALUES`.
 
 ### Subqueries
 

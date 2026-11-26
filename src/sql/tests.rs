@@ -53,6 +53,8 @@ mod subqueries;
 mod support;
 mod system;
 mod types;
+mod union;
+mod union_oracle;
 mod update;
 mod write_model;
 mod write_oracle;

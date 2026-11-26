@@ -89,9 +89,9 @@ test forms-not-run {
 # A source query is refused as a query is.
 @setup t
 test the-parts-of-a-source-query {
-    INSERT INTO t SELECT a, b FROM t UNION SELECT a, b FROM t;
-    @error Unsupported "UNION"
-    @span none
+    INSERT INTO t SELECT a, b FROM t UNION SELECT a, b FROM t FULL JOIN t u ON TRUE;
+                                                                        ^
+    @error Unsupported "FULL JOIN"
     INSERT INTO t SELECT a, b FROM t ORDER BY 1;
                                               ^
     @error Unsupported "a column's position in ORDER BY"
@@ -193,5 +193,39 @@ test the-refusals-of-an-assignment-to-several-columns {
     @error Invalid "a row value where one value stands"
     UPDATE t SET (a, nope) = (1, 'x');
                      ^^^^
+    @error Name NoColumn "nope"
+}
+
+# A UNION as a source query (docs/sql-union-plan.md): the walk over its arms before the
+# target, then the target, then the compound's own refusals, then its width and each
+# column's type against the target's.
+@setup t
+test the-refusals-of-a-union {
+    INSERT INTO nope SELECT a FROM t UNION SELECT a REGEXP 'x' FROM t;
+                                                  ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    INSERT INTO t SELECT a, b FROM t UNION SELECT a, b FROM t ORDER BY count(*);
+                                                                       ^^^^^^^^
+    @error Invalid "an aggregate function in the ORDER BY of a UNION"
+    INSERT INTO nope SELECT a FROM t UNION SELECT a, b FROM t;
+                ^^^^
+    @error Name NoTable "nope"
+    INSERT INTO t SELECT a FROM t UNION SELECT a, b FROM t;
+                                                         ^
+    @error Invalid "the SELECTs of a UNION give different numbers of columns"
+    INSERT INTO t (a) SELECT b FROM t UNION SELECT a FROM t;
+                                                   ^
+    @error Type "the SELECTs of a UNION give a column values of one type" TEXT, INTEGER
+    INSERT INTO t (a) SELECT NULL FROM t UNION SELECT b FROM t;
+                                                      ^
+    @error Type "a value for an INTEGER column" TEXT
+    INSERT INTO t SELECT a FROM t UNION SELECT a FROM t;
+                ^
+    @error Invalid "the query does not give a value for each column"
+    UPDATE t SET a = 1 WHERE a IN (SELECT a FROM t UNION SELECT b FROM t);
+                                                                ^
+    @error Type "the SELECTs of a UNION give a column values of one type" INTEGER, TEXT
+    DELETE FROM t WHERE a = (SELECT a FROM t UNION SELECT a FROM t ORDER BY nope);
+                                                                            ^^^^
     @error Name NoColumn "nope"
 }

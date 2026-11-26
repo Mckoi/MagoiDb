@@ -4,7 +4,9 @@
 //!
 //! A statement holds one to three subqueries, of each form, uncorrelated and correlated,
 //! the forms over a row of two columns among them (`docs/sql-row-values-plan.md`: a row
-//! subquery, `IN` and the quantified comparisons),
+//! subquery, `IN` and the quantified comparisons), and a compound of two arms among their
+//! subqueries (`docs/sql-union-plan.md`: a second `SELECT` of the same item under `UNION`
+//! or `UNION ALL`, its `WHERE` of its own, either arm correlated or both),
 //! nested to three, in a select item, a `WHERE` and an `ON`; their own `WHERE`s are
 //! `oracle`'s usable conjuncts, comparisons with a captured value or with a scalar
 //! subquery, sets, and `model`'s random BOOLEANs. A share has a subquery in `FROM` as the
@@ -14,7 +16,9 @@
 //! **The reference** runs every query over the rows in memory by plain loops, its
 //! expressions by `model`'s evaluator: a subquery when an expression's evaluation reaches
 //! it, an uncorrelated one once and its result kept, a scalar of more than one row an
-//! error at the subquery, the `AND` of a `WHERE` stopping at its first FALSE.
+//! error at the subquery, the `AND` of a `WHERE` stopping at its first FALSE; a
+//! compound's rows its first arm's and then its second's, a plain `UNION`'s each once by
+//! the item's columns, the first met kept.
 //!
 //! 1. **Every query scanned and held** (`Reads::Held`, on `sc`) gives exactly what the
 //!    reference gives: the rows in their order, or the error at its span.
@@ -108,16 +112,43 @@ impl Form {
 }
 
 /// A subquery: its number among the statement's, its alias, its form, its `WHERE`'s
-/// conjuncts, how many queries out it reads beyond itself (0 for an uncorrelated one),
-/// and its span once written.
+/// conjuncts, a second arm if it is a compound, how many queries out it reads beyond
+/// itself (0 for an uncorrelated one), and its span once written.
 #[derive(Debug, Clone)]
 struct Sub {
     id: usize,
     alias: String,
     form: Form,
     filter: Vec<X>,
+    union: Option<Box<Arm>>,
     reach: usize,
     span: (usize, usize),
+}
+
+/// A compound's second arm (`docs/sql-union-plan.md`): the same item of the twin by the
+/// same alias, after `UNION ALL` if `all` is set, else a plain `UNION`, and its own
+/// `WHERE`'s conjuncts.
+#[derive(Debug, Clone)]
+struct Arm {
+    all: bool,
+    filter: Vec<X>,
+}
+
+impl Form {
+    /// The columns a compound of this form compares its rows by: its item's, none for
+    /// `EXISTS`'s `1`; `None` for an aggregate's, of which no compound is made.
+    fn item_columns(&self) -> Option<Vec<usize>> {
+        match self {
+            Form::Scalar(Item::Column(c, _)) | Form::In(c, _) | Form::Quantified { c, .. } => {
+                Some(vec![*c])
+            }
+            Form::Exists => Some(Vec::new()),
+            Form::RowScalar { pair, .. }
+            | Form::RowIn { pair, .. }
+            | Form::RowQuantified { pair, .. } => Some(pair.1.to_vec()),
+            Form::Scalar(_) => None,
+        }
+    }
 }
 
 /// An expression of a query's `WHERE` or select item, over the row of that query.
@@ -268,32 +299,48 @@ impl G<'_> {
         }
     }
 
-    /// A subquery of `form` of the query at the top of `aliases`.
+    /// A subquery of `form` of the query at the top of `aliases`: one time in four, where
+    /// its item is columns, a compound of two arms.
     fn sub(&mut self, form: Form, depth: u32) -> Sub {
         self.left = self.left.saturating_sub(1);
         let id = self.next;
         self.next += 1;
         let alias = format!("s{id}");
         self.aliases.push(alias.clone());
+        let filter = self.arm_filter(depth);
+        let union = (form.item_columns().is_some() && self.g.rng.one_in(4)).then(|| {
+            let all = self.g.rng.one_in(2);
+            Box::new(Arm {
+                all,
+                filter: self.arm_filter(depth),
+            })
+        });
+        self.aliases.pop();
+        let arms = filter.iter().chain(union.iter().flat_map(|a| &a.filter));
+        let reach = arms.map(X::reach).max().unwrap_or(0);
+        Sub {
+            id,
+            alias,
+            form,
+            filter,
+            union,
+            reach,
+            span: (0, 0),
+        }
+    }
+
+    /// An arm's `WHERE`: zero to two conjuncts, and one in two correlated with the query
+    /// around it, in the column the form reads.
+    fn arm_filter(&mut self, depth: u32) -> Vec<X> {
         let n = self.g.rng.below(2) + u64::from(self.g.rng.one_in(4));
         let mut filter: Vec<X> = (0..n).map(|_| self.conjunct(depth)).collect();
-        // One in two correlated with the query around it, in the column the form reads.
         let here = self.aliases.len();
         if self.g.rng.one_in(2) {
             let c = self.column();
             let level = 1 + self.g.rng.below(here as u64 - 1).min(1) as usize;
             filter.push(X::Outer("=", c, level));
         }
-        self.aliases.pop();
-        let reach = filter.iter().map(X::reach).max().unwrap_or(0);
-        Sub {
-            id,
-            alias,
-            form,
-            filter,
-            reach,
-            span: (0, 0),
-        }
+        filter
     }
 }
 
@@ -441,6 +488,16 @@ impl Writer<'_> {
             out.push_str(" WHERE ");
             self.conjuncts(&mut sub.filter, out);
         }
+        // The second arm goes by the same alias, in a scope of its own.
+        if let Some(arm) = &mut sub.union {
+            let op = if arm.all { "UNION ALL" } else { "UNION" };
+            out.push_str(&format!(" {op} SELECT {item} FROM {} {a}", self.table));
+            if !arm.filter.is_empty() {
+                out.push_str(" WHERE ");
+                self.conjuncts(&mut arm.filter, out);
+            }
+        }
+        // The compound's `LIMIT`, after its last arm.
         if let Form::Scalar(Item::Column(_, true)) = sub.form {
             out.push_str(" LIMIT 1");
         }
@@ -792,7 +849,10 @@ impl Reference<'_> {
         })
     }
 
-    /// The rows of the twin `sub` keeps, each given to `each` until it answers `false`.
+    /// The rows of the twin `sub` keeps, each given to `each` until it answers `false`:
+    /// for a compound, its first arm's and then its second's, the second not read once
+    /// `each` has answered `false`; under a plain `UNION`, a row whose item's columns
+    /// equal those of a row given before (NULL equal to NULL) passed over.
     fn run(
         &mut self,
         sub: &Sub,
@@ -800,11 +860,37 @@ impl Reference<'_> {
         mut each: impl FnMut(&[Value]) -> Result<bool, Failure>,
     ) -> Result<(), Failure> {
         let rows = self.rows;
-        for row in rows {
-            let mut inner = stack.to_vec();
-            inner.push(row);
-            if self.all(&sub.filter, &inner)? == Some(true) && !each(row)? {
-                break;
+        let once = sub.union.as_ref().is_some_and(|arm| !arm.all);
+        if let Some(arm) = &sub.union {
+            union_met(sub, arm);
+        }
+        let columns = sub.form.item_columns().unwrap_or_default();
+        let mut given: Vec<Vec<Value>> = Vec::new();
+        let arms = std::iter::once(&sub.filter).chain(sub.union.iter().map(|arm| &arm.filter));
+        for filter in arms {
+            for row in rows {
+                let mut inner = stack.to_vec();
+                inner.push(row);
+                if self.all(filter, &inner)? != Some(true) {
+                    continue;
+                }
+                if once {
+                    let item: Vec<Value> = columns.iter().map(|&c| row[c].clone()).collect();
+                    let same = |g: &Vec<Value>| {
+                        (columns.iter().enumerate()).all(|(k, &c)| match (&g[k], &item[k]) {
+                            (Value::Null, Value::Null) => true,
+                            (Value::Null, _) | (_, Value::Null) => false,
+                            (a, b) => compare("=", c, a, b) == Some(true),
+                        })
+                    };
+                    if given.iter().any(same) {
+                        continue;
+                    }
+                    given.push(item);
+                }
+                if !each(row)? {
+                    return Ok(());
+                }
             }
         }
         Ok(())
@@ -939,6 +1025,28 @@ impl Reference<'_> {
         }
         Ok(if null { None } else { Some(false) })
     }
+}
+
+thread_local! {
+    /// What the reference ran of compounds: a plain `UNION`, a `UNION ALL`, one
+    /// correlated, and one whose two arms are each correlated.
+    static UNIONS_MET: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+/// Counts a run of the compound `sub`, whose second arm is `arm`.
+fn union_met(sub: &Sub, arm: &Arm) {
+    let reach = |list: &[X]| list.iter().map(X::reach).max().unwrap_or(0);
+    UNIONS_MET.with(|m| {
+        let mut counts = m.get();
+        counts[usize::from(arm.all)] += 1;
+        if sub.reach > 0 {
+            counts[2] += 1;
+        }
+        if reach(&sub.filter) > 0 && reach(&arm.filter) > 0 {
+            counts[3] += 1;
+        }
+        m.set(counts);
+    });
 }
 
 thread_local! {
@@ -1176,8 +1284,16 @@ fn range_spans(list: &[X], out: &mut Vec<(usize, usize)>) {
             X::Cmp(_, _, sub) | X::Sub(sub, false) => {
                 out.push(sub.span);
                 range_spans(&sub.filter, out);
+                if let Some(arm) = &sub.union {
+                    range_spans(&arm.filter, out);
+                }
             }
-            X::Sub(sub, true) => range_spans(&sub.filter, out),
+            X::Sub(sub, true) => {
+                range_spans(&sub.filter, out);
+                if let Some(arm) = &sub.union {
+                    range_spans(&arm.filter, out);
+                }
+            }
             _ => {}
         }
     }
@@ -1230,6 +1346,7 @@ fn random_statements_against_a_reference() {
                     alias: "s0".into(),
                     form: Form::Scalar(Item::Column(c, false)),
                     filter: Vec::new(),
+                    union: None,
                     reach: 0,
                     span: (0, 0),
                 };
@@ -1400,11 +1517,14 @@ fn random_statements_against_a_reference() {
     }
     let met = MET.with(|m| m.take());
     let rows_met = ROWS_MET.with(|m| m.take());
+    let unions_met = UNIONS_MET.with(|m| m.take());
     eprintln!(
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
          {checked_constants} values checked with constants, kinds {kinds:?}, \
-         quantified {met:?}, rows {rows_met:?}"
+         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}"
     );
+    // Compounds, plain and not, correlated, and with both arms correlated, run many times.
+    assert!(unions_met.iter().all(|&k| k > 10), "{unions_met:?}");
     // The forms over a row, each, and an operand that holds a NULL, each many times.
     assert!(rows_met.iter().all(|&k| k > 10), "{rows_met:?}");
     assert!(ran > 120 && failed > 10, "{ran} ran, {failed} failed");

@@ -391,3 +391,69 @@ fn the_lengths_a_plan_reads() {
     );
     assert_eq!(note::lengths(), 0);
 }
+
+/// A compound in `FROM` is taken to have the sum of its arms' lengths, or its `LIMIT`'s
+/// count if that is less (`docs/sql-union-plan.md`, assumption 9); a join of one is
+/// planned and run; and a join in an arm is planned by its own estimate, an order given
+/// for the statement not reaching it (assumption 20).
+#[test]
+fn a_compound_in_the_estimate() {
+    use crate::sql::plan::choose::{UNCOUNTED_ROWS, lengths};
+    let (_c, _magoi, db) = setup_tables("sql_join_order_union");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE p (id INTEGER)",
+        "CREATE TABLE q (id INTEGER)",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO q VALUES (2), (3)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    for (compound, length) in [
+        (
+            "SELECT id FROM p UNION ALL SELECT id FROM q",
+            2 * UNCOUNTED_ROWS,
+        ),
+        (
+            "SELECT id FROM p UNION SELECT count(*) FROM q",
+            UNCOUNTED_ROWS + 1,
+        ),
+        ("SELECT id FROM p UNION SELECT id FROM q LIMIT 5", 5),
+        (
+            "SELECT id FROM p UNION SELECT id FROM q UNION SELECT id FROM p LIMIT 5000",
+            3 * UNCOUNTED_ROWS,
+        ),
+    ] {
+        let text = format!("SELECT * FROM ({compound}) s");
+        let Node::Query { source, .. } = plan_with(&tx, &text, &Choices::default()).0 else {
+            panic!("{text}");
+        };
+        assert_eq!(lengths(&tx, &[source]).unwrap(), [length], "{text}");
+    }
+    let text = "SELECT p.id FROM p JOIN (SELECT id FROM p UNION SELECT id FROM q) s ON s.id = p.id";
+    let mut rows = super::support::query(&mut tx, text);
+    rows.sort_by_key(|r| format!("{r:?}"));
+    assert_eq!(rows, [[Value::Integer(1)], [Value::Integer(2)]]);
+    // The order given is the statement's: an arm's join is ordered by its estimate, here
+    // the order written of two tables of one length.
+    let text = "SELECT p.id FROM p JOIN q ON q.id = p.id UNION ALL SELECT id FROM q";
+    let given = Choices {
+        order: LoopOrder::Given(vec![1, 0]),
+        reads: Reads::Chosen,
+        lengths: None,
+    };
+    let Node::Union(compound) = plan_with(&tx, text, &given).0 else {
+        panic!("{text}");
+    };
+    let Node::Join { steps, .. } = &compound.arms[0] else {
+        panic!("{compound:?}");
+    };
+    let names: Vec<&str> = steps.iter().map(|s| s.source.name()).collect();
+    assert_eq!(names, ["p", "q"]);
+    let written = plan_with(&tx, "SELECT p.id FROM p JOIN q ON q.id = p.id", &given);
+    let Node::Join { steps, .. } = written.0 else {
+        panic!("not a join");
+    };
+    let names: Vec<&str> = steps.iter().map(|s| s.source.name()).collect();
+    assert_eq!(names, ["q", "p"]);
+}

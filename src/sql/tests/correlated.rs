@@ -445,3 +445,69 @@ fn a_form_over_rows() {
         ])
     );
 }
+
+/// A correlated compound (`docs/sql-union-plan.md`, sections 5 to 7): both arms naming
+/// the outer row, against the same statement with the outer values written in; one
+/// capture for the column both arms name, one for each of two; run for each row that
+/// reaches it; and `EXISTS` over one.
+#[test]
+fn a_correlated_compound() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_union");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let compound = |id: &str| {
+        format!(
+            "SELECT y / 10 FROM b WHERE b.a_id = {id} \
+             UNION SELECT z * 10 - 50 FROM c WHERE c.id = {id} - 1"
+        )
+    };
+    // `a` (1, 10), (2, 20) and (3, 30): for 1 the first arm gives 10 and 20; for 2 the
+    // first 30 and the second 20; for 3 the second 30.
+    let text = format!(
+        "SELECT id FROM a WHERE x + 10 IN ({}) ORDER BY id",
+        compound("a.id")
+    );
+    let got = query(&mut tx, &text);
+    assert_eq!(got, rows_of(&[&[1], &[2]]));
+    for (id, x) in [(1, 10), (2, 20), (3, 30)] {
+        let alone = format!(
+            "SELECT {x} + 10 IN ({}) FROM a WHERE id = 1",
+            compound(&id.to_string())
+        );
+        let kept = got.contains(&vec![Value::Integer(id)]);
+        assert_eq!(query(&mut tx, &alone), [[Value::Boolean(kept)]], "{alone}");
+    }
+    // One capture for the column both arms name, in one numbering.
+    let plan = node(&tx, &text);
+    let Node::Query {
+        filter: Some(filter),
+        ..
+    } = &plan
+    else {
+        panic!("{plan:?}");
+    };
+    let sub = subqueries(filter)[0];
+    assert_eq!(sub.captures, [Capture::Column(0)]);
+    let text = "SELECT id FROM a WHERE x IN (SELECT y / 10 FROM b WHERE b.a_id = a.id \
+        UNION ALL SELECT z FROM c WHERE c.z < a.x) ORDER BY id";
+    let plan = node(&tx, text);
+    let Node::Query {
+        filter: Some(filter),
+        ..
+    } = &plan
+    else {
+        panic!("{plan:?}");
+    };
+    let sub = subqueries(filter)[0];
+    assert_eq!(sub.captures, [Capture::Column(0), Capture::Column(1)]);
+    assert!(format!("{:?}", sub.node).contains("Outer(1)"));
+    // For 1, 10 and 20 then `c`'s 7 and 8 under 10; for 2, 30 then 7 and 8; for 3, 7 and 8.
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1]]));
+    // Run for each row that reaches it.
+    note::runs();
+    query(&mut tx, text);
+    assert_eq!(note::runs(), 3);
+    let text = "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id \
+        UNION ALL SELECT 1 FROM c WHERE c.id = a.id + 10) ORDER BY id";
+    assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2]]));
+}

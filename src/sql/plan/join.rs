@@ -25,12 +25,12 @@
 //!   are bound against the joined row as for one table; no index is read for an order.
 
 use sqlparse::Span;
-use sqlparse::ast::{Expr, LogicalOp, Query};
+use sqlparse::ast::{Expr, LogicalOp};
 
 use super::choose::{self, Problem};
 use super::group;
 use super::index;
-use super::query::{Made, Star, items, selection_of};
+use super::query::{Block, Made, Star, items, selection_of};
 use super::{Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, order};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Type};
@@ -292,19 +292,19 @@ pub(in crate::sql) fn and(mut conjuncts: Vec<Bound>) -> Option<Bound> {
     }
 }
 
-/// Plans `query`, which [`check`](super::query::check) has let through and found
-/// `grouped` or not, on the sources `written`, two or more, with `around` it: the items,
-/// each `ON`, the `WHERE` and the tail bound against the joined row, then the loops.
-/// Gives what `query::checked_with_spans` gives.
+/// Plans `block`, a `SELECT` and its tail, which [`check`](super::query::check) has let
+/// through and found `grouped` or not, on the sources `written`, two or more, with
+/// `around` it: the items, each `ON`, the `WHERE` and the tail bound against the joined
+/// row, then the loops. Gives what `query::planned` gives.
 pub(super) fn planned<C: Connector>(
     cx: &Cx<'_, C>,
-    query: &Query,
+    block: Block<'_>,
     grouped: bool,
     written: Vec<Written<'_>>,
     around: Around<'_>,
 ) -> Result<Planned, Error> {
     let (tx, text, choices) = (cx.tx, cx.text, cx.choices);
-    let select = &query.select;
+    let select = block.select;
     let collations = tx.db().collations();
     let mut columns: Vec<Column> = Vec::new();
     let mut starts = Vec::with_capacity(written.len());
@@ -334,7 +334,7 @@ pub(super) fn planned<C: Connector>(
     if grouped {
         binder.grouping();
     }
-    let mut made = Made::new(query);
+    let mut made = Made::new(select);
     binder.part(Part::Item);
     for item in &select.projection {
         items(
@@ -387,13 +387,13 @@ pub(super) fn planned<C: Connector>(
     let spans = std::mem::take(&mut made.spans);
     let origins = std::mem::take(&mut made.origins);
     let (group, order, window) = if grouped || made.distinct.is_some() {
-        let tail = group::tail(binder, collations, query, grouped)?;
+        let tail = group::tail(binder, collations, block, grouped)?;
         (tail.group, tail.order, tail.window)
     } else {
         binder.part(Part::Having);
-        let keys = order::keys(&mut binder, collations, &query.order_by)?;
+        let keys = order::keys(&mut binder, collations, block.order_by)?;
         let mut binder = binder.without_columns();
-        let window = order::window(&mut binder, collations, query.limit.as_ref())?;
+        let window = order::window(&mut binder, collations, block.limit)?;
         (None, keys, window)
     };
     // The conjuncts: each `ON`'s in the order written, then the `WHERE`'s.

@@ -1,0 +1,443 @@
+//! Random compounds against an oracle written apart (`docs/sql-union-plan.md`, sections
+//! 3, 10 and 11, `union_oracle`), on `oracle`'s twins: `ix` with indexes and `sc` with
+//! none, of `model`'s columns and rows.
+//!
+//! A compound is two to five arms of one to three result columns, each column standing
+//! for a column of [`COLUMNS`] of its type and collation, by whose name the first arm
+//! aliases it; an arm's item is that column, an untyped NULL now and then, or one of
+//! `model`'s expressions of its type (a TEXT one under a `COLLATE` of the column's
+//! collation); an arm's `WHERE` is `oracle`'s, which an index answers or not. The
+//! operators are mixed; the tail is up to two keys, result columns or `model`'s
+//! expressions over them, and a window now and then.
+//!
+//! 1. **The reference** (every table scanned, on `sc`) against section 10's oracle: each
+//!    arm's rows by `model`'s reference evaluator, as a statement of its own, then
+//!    appended, a plain `UNION`'s once arms' rows dropped where equal to one before, by a
+//!    comparison written here, sorted by the keys by `model`'s evaluator and cut to the
+//!    window. Where an arm fails, the reference fails with its error, or with a sort
+//!    key's, or with a window gives rows, the window filled first (with no key, or keys
+//!    that fold to constants and order nothing).
+//! 2. **Each plan** chosen on `ix`, at the factors 0, 16 and `u64::MAX`, gives the
+//!    reference's rows in its order wherever the reference runs.
+//! 3. **The same compound as a subquery** in `FROM` gives its rows in its order, and
+//!    after `IN` (of a row for two columns or more) keeps the rows of `sc` equal to one.
+
+use std::cmp::Ordering;
+
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, write};
+use super::oracle::{indexes, random_where, twins};
+use super::support::{Sim, setup_tables};
+use crate::model::tables::{Index, Tx, Value};
+use crate::sql::exec;
+use crate::sql::plan::{Choices, LoopOrder, Reads};
+use crate::sql::{self, Error, Params};
+use crate::test_support::{Rng, reference_cmp};
+
+/// A compound: the column of [`COLUMNS`] each result column stands for, its arms, the
+/// operator before each arm but the first (`true` for `UNION ALL`), its sort keys
+/// (each over the result row, and whether it is `DESC`) and its window.
+struct Compound {
+    columns: Vec<usize>,
+    arms: Vec<Arm>,
+    all: Vec<bool>,
+    keys: Vec<(E, bool)>,
+    window: Option<(u64, u64)>,
+}
+
+/// An arm: its items, one a result column, and its `WHERE`.
+struct Arm {
+    items: Vec<E>,
+    filter: E,
+}
+
+impl Compound {
+    /// How many of the first arms' rows are given once (section 3).
+    fn once(&self) -> usize {
+        match self.all.iter().rposition(|all| !all) {
+            Some(i) => i + 2,
+            None => 0,
+        }
+    }
+}
+
+/// Whether column `c` of [`COLUMNS`] is TEXT under `nocase`.
+fn nocase(c: usize) -> bool {
+    COLUMNS[c].2 == Some("nocase")
+}
+
+/// An item of the result column that stands for `c`: the column itself, an untyped
+/// NULL one time in eight, or `model`'s expression of its type or of none, a TEXT one
+/// under the column's collation written.
+fn item(g: &mut Gen, c: usize) -> E {
+    let (_, ty, collation) = COLUMNS[c];
+    if g.rng.one_in(8) {
+        return e(K::Lit(Value::Null));
+    }
+    if g.rng.one_in(2) {
+        return e(K::Col(c));
+    }
+    // The generator's expression of a type can be of another where a NULL is an operand
+    // (`NULL - 1` is an INTEGER): then the column.
+    let expr = g.of(ty, 2);
+    if model::type_of(&expr).is_some_and(|t| t != ty) {
+        return e(K::Col(c));
+    }
+    match collation {
+        Some(name) => e(K::Collate(Box::new(expr), name)),
+        None => expr,
+    }
+}
+
+/// A sort key: a result column, or `model`'s expression over the result columns, its
+/// columns each made the result column of its type and collation; `None` where one has
+/// none.
+fn key(g: &mut Gen, columns: &[usize]) -> Option<E> {
+    if g.rng.one_in(2) {
+        let j = g.rng.below(columns.len() as u64) as usize;
+        let mut k = e(K::Col(columns[j]));
+        k.qualify(&mut |c| (COLUMNS[c].0.to_string(), j));
+        return Some(k);
+    }
+    let ty = COLUMNS[g.pick(columns)].1;
+    let mut k = g.of(ty, 1);
+    let mut fits = true;
+    k.qualify(&mut |c| {
+        let at = columns
+            .iter()
+            .position(|&r| COLUMNS[r].1 == COLUMNS[c].1 && COLUMNS[r].2 == COLUMNS[c].2);
+        match at {
+            Some(j) => (COLUMNS[columns[j]].0.to_string(), j),
+            None => {
+                fits = false;
+                (String::new(), 0)
+            }
+        }
+    });
+    // A bare integer is a column's position, which is refused.
+    (fits && !k.is_integer_literal()).then_some(k)
+}
+
+/// A random compound over `indexes`' columns.
+fn compound(g: &mut Gen, indexes: &[Index]) -> Compound {
+    let width = 1 + g.rng.below(3) as usize;
+    let mut columns: Vec<usize> = Vec::with_capacity(width);
+    while columns.len() < width {
+        let c = g.rng.below(COLUMNS.len() as u64) as usize;
+        if !columns.contains(&c) {
+            columns.push(c);
+        }
+    }
+    let n = 2 + g.rng.below(4) as usize;
+    let mut arms: Vec<Arm> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let items = columns.iter().map(|&c| item(g, c)).collect();
+        let filter = random_where(g, indexes);
+        arms.push(Arm { items, filter });
+    }
+    // Every result column is of a type: in an arm drawn for each, the column itself
+    // (`model`'s expressions of a type can be an untyped NULL).
+    for (j, &c) in columns.iter().enumerate() {
+        let a = g.rng.below(n as u64) as usize;
+        arms[a].items[j] = e(K::Col(c));
+    }
+    let all = (1..n).map(|_| g.rng.one_in(2)).collect();
+    let keys = match g.rng.below(3) {
+        0 => Vec::new(),
+        k => (0..k)
+            .filter_map(|_| key(g, &columns).map(|k| (k, g.rng.one_in(3))))
+            .collect(),
+    };
+    let window = g.rng.one_in(2).then(|| {
+        let count = if g.rng.one_in(8) {
+            0
+        } else {
+            1 + g.rng.below(6)
+        };
+        let offset = if g.rng.one_in(3) { g.rng.below(5) } else { 0 };
+        (count, offset)
+    });
+    Compound {
+        columns,
+        arms,
+        all,
+        keys,
+        window,
+    }
+}
+
+/// The compound's text on `table`, its expressions' spans set where they are written,
+/// after `prefix`; and where its `ORDER BY` begins.
+fn text_of(c: &mut Compound, table: &str, prefix: &str) -> (String, usize) {
+    let mut out = String::from(prefix);
+    let Compound {
+        columns,
+        arms,
+        all,
+        keys,
+        window,
+    } = c;
+    for (a, arm) in arms.iter_mut().enumerate() {
+        if a > 0 {
+            out.push_str(if all[a - 1] { " UNION ALL " } else { " UNION " });
+        }
+        out.push_str("SELECT ");
+        for (j, item) in arm.items.iter_mut().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            write(item, &mut out);
+            if a == 0 {
+                out.push_str(&format!(" AS {}", COLUMNS[columns[j]].0));
+            }
+        }
+        out.push_str(&format!(" FROM {table} WHERE "));
+        write(&mut arm.filter, &mut out);
+    }
+    let order = out.len();
+    for (i, (k, descending)) in keys.iter_mut().enumerate() {
+        out.push_str(if i == 0 { " ORDER BY " } else { ", " });
+        write(k, &mut out);
+        if *descending {
+            out.push_str(" DESC");
+        }
+    }
+    if let Some((count, offset)) = window {
+        out.push_str(&format!(" LIMIT {count}"));
+        if *offset > 0 {
+            out.push_str(&format!(" OFFSET {offset}"));
+        }
+    }
+    (out, order)
+}
+
+/// Whether two result rows are equal, as a plain `UNION` compares them.
+fn equal(columns: &[usize], a: &[Value], b: &[Value]) -> bool {
+    (columns.iter().enumerate())
+        .all(|(j, &c)| reference_cmp(nocase(c), &a[j], &b[j]) == Ordering::Equal)
+}
+
+/// What section 10's oracle says the compound gives: `Expected::Rows`, the error of
+/// `Expected::Fails`, or, where an arm fails, its error, a sort key's or rows.
+#[derive(Debug)]
+enum Expected {
+    Rows(Vec<Vec<Value>>),
+    Fails(Failure),
+    /// An arm failed with this error, and these are the rows the arms before it gave:
+    /// the compound fails with it, or with a sort key's where it has keys, or, where it
+    /// has a window and no key that reads a column (keys of constants fold and order
+    /// nothing), gives the window's rows, filled before the failing row was reached.
+    ArmFails(Failure, Vec<Vec<Value>>),
+}
+
+/// The oracle: each arm by `model`'s reference over `rows`, then section 3's rows made
+/// of them, then the tail.
+fn oracle(c: &Compound, rows: &[Vec<Value>]) -> Expected {
+    if c.window.is_some_and(|(count, _)| count == 0) {
+        return Expected::Rows(Vec::new());
+    }
+    let once = c.once();
+    let mut given: Vec<Vec<Value>> = Vec::new();
+    for (a, arm) in c.arms.iter().enumerate() {
+        let arm_rows = match model::reference(rows, &arm.filter, &arm.items) {
+            Ok(r) => r,
+            Err(f) => return Expected::ArmFails(f, given),
+        };
+        for mut row in arm_rows {
+            row.remove(0);
+            if a < once && given.iter().any(|g| equal(&c.columns, g, &row)) {
+                continue;
+            }
+            given.push(row);
+        }
+    }
+    // The keys of each row in the order given, and the first that fails.
+    let mut keyed = Vec::with_capacity(given.len());
+    for row in given {
+        let mut values = Vec::with_capacity(c.keys.len());
+        for (k, _) in &c.keys {
+            match model::eval(k, &row) {
+                Ok(v) => values.push(v),
+                Err(f) => return Expected::Fails(f),
+            }
+        }
+        keyed.push((values, row));
+    }
+    // A stable sort, so that ties come as given.
+    keyed.sort_by(|(x, _), (y, _)| {
+        for ((k, descending), (a, b)) in c.keys.iter().zip(x.iter().zip(y)) {
+            let o = reference_cmp(key_collation(k) == "nocase", a, b);
+            let o = if *descending { o.reverse() } else { o };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
+    });
+    let mut out: Vec<Vec<Value>> = keyed.into_iter().map(|(_, row)| row).collect();
+    if let Some((count, offset)) = c.window {
+        out = out
+            .into_iter()
+            .skip(offset as usize)
+            .take(count as usize)
+            .collect();
+    }
+    Expected::Rows(out)
+}
+
+/// The layer's rows of `text` in `tx` under `choices`, at `factor`, or its evaluation
+/// error. Any other error fails the test.
+fn layer(tx: &mut Tx<Sim>, text: &str, choices: &Choices, factor: u64) -> model::Rows {
+    let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
+    let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices)
+        .unwrap_or_else(|err| panic!("{text}: {err:?}"));
+    match exec::run_held(tx, plan, factor, u64::MAX) {
+        Ok(result) => Ok(result.rows().to_vec()),
+        Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
+        Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// What the checks met.
+#[derive(Debug, Default)]
+struct Seen {
+    ran: usize,
+    exact_errors: usize,
+    arm_failed: usize,
+    plain: usize,
+    keyed: usize,
+    windowed: usize,
+    rows: usize,
+    by_index: usize,
+    in_kept: usize,
+}
+
+#[test]
+fn random_compounds_against_an_oracle() {
+    let (_c, _magoi, db) = setup_tables("sql_union_oracle");
+    let seed = std::env::var("UNION_ORACLE_SEED")
+        .ok()
+        .and_then(|n| n.parse().ok());
+    let mut rng = Rng::new(seed.unwrap_or(1_126));
+    let rows = model::rows(&mut rng, 30);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let indexes = indexes();
+    let count: usize = std::env::var("UNION_ORACLE_N")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(300);
+    let held = Choices {
+        order: LoopOrder::Chosen,
+        reads: Reads::Held,
+        lengths: None,
+    };
+    let chosen = Choices::default();
+    let mut seen = Seen::default();
+    for _ in 0..count {
+        let mut g = Gen { rng: &mut rng };
+        let mut c = compound(&mut g, &indexes);
+        let (scanned, order) = text_of(&mut c, "sc", "");
+        let mut tx = db.begin().unwrap();
+        // Check 1: the reference against the oracle.
+        let reference = layer(&mut tx, &scanned, &held, 16);
+        match (oracle(&c, &rows), &reference) {
+            (Expected::Rows(want), got) => assert_eq!(got, &Ok(want), "{scanned}"),
+            (Expected::Fails(want), got) => {
+                assert_eq!(got, &Err(want), "{scanned}");
+                seen.exact_errors += 1;
+            }
+            (Expected::ArmFails(f, before), got) => {
+                seen.arm_failed += 1;
+                let fits = match got {
+                    Err(e) if *e == f => true,
+                    // A sort key's error, at a key.
+                    Err((_, span)) => !c.keys.is_empty() && span.0 >= order,
+                    // A window filled before the failing row is reached: with no key, or
+                    // keys that read no column and fold to constants, which the plan
+                    // leaves out. Its rows begin with the window of the rows before the
+                    // failing arm, and fill it.
+                    Ok(rows) => match c.window {
+                        Some((count, offset))
+                            if c.keys.iter().all(|(k, _)| k.fields().is_empty()) =>
+                        {
+                            let first: Vec<Vec<Value>> = (before.iter())
+                                .skip(offset as usize)
+                                .take(count as usize)
+                                .cloned()
+                                .collect();
+                            rows.len() as u64 == count && rows.starts_with(&first)
+                        }
+                        _ => false,
+                    },
+                };
+                assert!(fits, "{scanned}: the arm's {f:?}, got {got:?}");
+            }
+        }
+        let Ok(want) = reference else {
+            continue;
+        };
+        seen.ran += 1;
+        seen.rows += want.len();
+        seen.plain += usize::from(c.once() > 0);
+        seen.keyed += usize::from(!c.keys.is_empty());
+        seen.windowed += usize::from(c.window.is_some());
+        // Check 2: each plan on the indexed twin, rows and order.
+        let (indexed, _) = text_of(&mut c, "ix", "");
+        let plan = format!(
+            "{:?}",
+            sql::create_plan(&tx, &sql::prepare(&indexed).unwrap(), &Params::new()).unwrap()
+        );
+        seen.by_index += usize::from(plan.contains("Index {") || plan.contains("Made {"));
+        for factor in [0, exec::WALK_FACTOR, u64::MAX] {
+            let got = layer(&mut tx, &indexed, &chosen, factor);
+            assert_eq!(got, Ok(want.clone()), "{indexed} at {factor}");
+        }
+        // Check 3: as a subquery in `FROM`, and after `IN`.
+        let prefix = "SELECT * FROM (";
+        let (inner, _) = text_of(&mut c, "sc", prefix);
+        let from = format!("{inner}) s");
+        assert_eq!(
+            layer(&mut tx, &from, &chosen, 16),
+            Ok(want.clone()),
+            "{from}"
+        );
+        let operand: Vec<&str> = c.columns.iter().map(|&k| COLUMNS[k].0).collect();
+        let operand = match operand.as_slice() {
+            [one] => one.to_string(),
+            many => format!("({})", many.join(", ")),
+        };
+        let prefix = format!("SELECT id FROM sc WHERE {operand} IN (");
+        let (inner, _) = text_of(&mut c, "sc", &prefix);
+        let within = format!("{inner}) ORDER BY id");
+        let kept: Vec<Vec<Value>> = rows
+            .iter()
+            .filter(|row| {
+                want.iter().any(|w| {
+                    (c.columns.iter().enumerate()).all(|(j, &k)| {
+                        !row[k].is_null()
+                            && !w[j].is_null()
+                            && reference_cmp(nocase(k), &row[k], &w[j]) == Ordering::Equal
+                    })
+                })
+            })
+            .map(|row| vec![row[0].clone()])
+            .collect();
+        seen.in_kept += kept.len();
+        assert_eq!(layer(&mut tx, &within, &chosen, 16), Ok(kept), "{within}");
+    }
+    eprintln!("union_oracle: {seen:?}");
+    assert!(seen.ran > count / 2 && seen.rows > count, "{seen:?}");
+    assert!(
+        seen.plain > count / 4 && seen.keyed > count / 4 && seen.windowed > count / 4,
+        "{seen:?}"
+    );
+    assert!(
+        seen.exact_errors > 0 && seen.arm_failed > count / 20,
+        "{seen:?}"
+    );
+    assert!(
+        seen.by_index > count / 4 && seen.in_kept > count / 4,
+        "{seen:?}"
+    );
+}

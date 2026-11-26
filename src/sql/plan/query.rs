@@ -16,9 +16,13 @@
 //! always was; one of several by [`join`](super::join), which takes the same items, the
 //! same `WHERE` and the same tail over the joined row.
 //!
+//! **A compound** (`docs/sql-union-plan.md`): each `SELECT` of a `UNION` is planned here
+//! as a [`Block`] with no tail, by [`union`](super::union), which settles the result's
+//! columns and plans the tail over them.
+//!
 //! **The order of refusals.** What is not supported, by a walk that reads nothing:
 //! the parts of the query in the order written (in `FROM`, each source's table and kind
-//! of join; then `UNION`), then the forms of its expressions, the select items', each
+//! of join), then the forms of its expressions, the select items', each
 //! `ON`'s, the `WHERE`'s, the `GROUP BY`'s (a position among them, at its item), the
 //! `HAVING`'s (on a query that groups nothing, the `HAVING` itself), the `ORDER BY`
 //! items' (a position among them, at its item), the `LIMIT`'s and the `OFFSET`'s, an
@@ -26,16 +30,21 @@
 //! then a second source of one name. Then the select items, each `ON`, the `WHERE`, each
 //! key of the `GROUP BY`, the `HAVING` and each sort key, bound from left to right; then
 //! the `LIMIT` and the `OFFSET`. A value no parameter used is refused last, by the
-//! dispatch.
+//! dispatch. For a compound: the walk over each arm, its parts and then its forms, from
+//! left to right, then the tail's forms (an aggregate refused in its sort keys); then
+//! each arm planned whole, from left to right; then the number of columns, the first
+//! arm that differs; then each result column from left to right, its type and then its
+//! collation; then the sort keys and the window.
 
 use sqlparse::Span;
 use sqlparse::ast::{
-    Expr, ExprKind, Ident, JoinKind, QualifiedName, Query, Select, SelectItem, TableRef,
+    Expr, ExprKind, Ident, JoinKind, Limit, OrderByItem, QualifiedName, Query, Select, SelectItem,
+    TableRef,
 };
 
 use super::index::Picked;
 use super::join::{Joined, Written};
-use super::{Access, Cx, Node, Output, Planned, Source, group, index, join, order};
+use super::{Access, Cx, Node, Output, Planned, Source, group, index, join, order, union};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Tx, Type};
 use crate::sql::expr::Bound;
@@ -55,12 +64,20 @@ pub(super) fn query<C: Connector>(
 
 /// Refuses what the layer does not run in `query`, reading nothing: its parts in the
 /// order written, then the forms of its expressions, a subquery in them checked whole
-/// where it stands. Gives whether it is an aggregate query: one with a `GROUP BY`, or an
-/// aggregate in a select item.
+/// where it stands; for a compound (`docs/sql-union-plan.md`, section 5), each arm's
+/// parts and then its forms, from left to right, then the tail's forms. Gives whether
+/// its first `SELECT` is an aggregate query: one with a `GROUP BY`, or an aggregate in a
+/// select item.
 pub(in crate::sql) fn check(query: &Query) -> Result<bool, Error> {
-    check_parts(query)?;
+    check_parts(&query.select)?;
     let grouped = check_forms(&query.select)?;
-    let place = if grouped {
+    for compound in &query.compounds {
+        check_parts(&compound.select)?;
+        check_forms(&compound.select)?;
+    }
+    let place = if !query.compounds.is_empty() {
+        Place::CompoundOrder
+    } else if grouped {
         Place::Aggregates
     } else {
         Place::PlainOrder
@@ -80,21 +97,56 @@ pub(super) fn checked<C: Connector>(
     Ok(checked_with_spans(cx, query, grouped, around)?.node)
 }
 
+/// One `SELECT` and the tail it is planned with: a query's own, or none for an arm of a
+/// compound (`docs/sql-union-plan.md`, section 5).
+#[derive(Clone, Copy)]
+pub(super) struct Block<'q> {
+    pub(super) select: &'q Select,
+    pub(super) order_by: &'q [OrderByItem],
+    pub(super) limit: Option<&'q Limit>,
+}
+
+impl<'q> Block<'q> {
+    /// The block of a query of one `SELECT`: its `SELECT` and its own tail.
+    fn of(query: &'q Query) -> Self {
+        Self {
+            select: &query.select,
+            order_by: &query.order_by,
+            limit: query.limit.as_ref(),
+        }
+    }
+}
+
 /// [`checked`], and for each result column where its collation comes from and the span
 /// of its select item's expression, `None` for a column of `*` or `t.*`: what an
-/// `INSERT` refuses a type at.
+/// `INSERT` refuses a type at. A compound is handed on whole to [`union::planned`], so
+/// that this frame, which sits under every level of a subquery, holds nothing of it.
 pub(super) fn checked_with_spans<C: Connector>(
     cx: &Cx<'_, C>,
     query: &Query,
     grouped: bool,
     around: Around<'_>,
 ) -> Result<Planned, Error> {
+    if !query.compounds.is_empty() {
+        return union::planned(cx, query, around);
+    }
+    planned(cx, Block::of(query), grouped, around)
+}
+
+/// Plans `block`, one `SELECT` with its tail, found `grouped` or not, with `around` it:
+/// what [`checked_with_spans`] gives.
+pub(super) fn planned<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: Block<'_>,
+    grouped: bool,
+    around: Around<'_>,
+) -> Result<Planned, Error> {
     let tx = cx.tx;
     let text = cx.text;
     let mut around = around;
-    let written = sources(cx, &query.select, &mut around)?;
+    let written = sources(cx, block.select, &mut around)?;
     if written.len() > 1 {
-        return join::planned(cx, query, grouped, written, around);
+        return join::planned(cx, block, grouped, written, around);
     }
     let Written {
         source,
@@ -102,14 +154,14 @@ pub(super) fn checked_with_spans<C: Connector>(
         name: star,
         ..
     } = written.into_iter().next().expect("FROM has a source");
-    let select = &query.select;
+    let select = block.select;
     let columns = source.columns();
     let collations = tx.db().collations();
     let mut binder = Binder::new(collations, &columns, &goes_by, cx.params, around, cx);
     if grouped {
         binder.grouping();
     }
-    let mut made = Made::new(query);
+    let mut made = Made::new(select);
     let scopes = [Star {
         goes_by: &goes_by,
         start: 0,
@@ -143,7 +195,7 @@ pub(super) fn checked_with_spans<C: Connector>(
             filter,
             distinct: made.distinct,
         };
-        let node = group::planned(source, binder, collations, query, before, scanned)?;
+        let node = group::planned(source, binder, collations, block, before, scanned)?;
         return Ok(Planned {
             node,
             origins,
@@ -151,9 +203,9 @@ pub(super) fn checked_with_spans<C: Connector>(
         });
     }
     binder.part(Part::Having);
-    let keys = order::keys(&mut binder, collations, &query.order_by)?;
+    let keys = order::keys(&mut binder, collations, block.order_by)?;
     let mut binder = binder.without_columns();
-    let window = order::window(&mut binder, collations, query.limit.as_ref())?;
+    let window = order::window(&mut binder, collations, block.limit)?;
     // A system table has no index, and is always scanned; so is every table of the
     // reference.
     let table = match &source {
@@ -222,20 +274,17 @@ pub(in crate::sql) fn flat(select: &Select) -> Vec<(&TableRef, Option<Joined>, O
     flat
 }
 
-/// Refuses the first part of the query the layer does not run, in the order written:
-/// in `FROM`, each source's table, a subquery there checked whole in its place, and kind
-/// of join (`FULL`); then `UNION`.
-fn check_parts(query: &Query) -> Result<(), Error> {
-    for (table, joined, _) in flat(&query.select) {
+/// Refuses the first part of `select` the layer does not run, in the order written: in
+/// `FROM`, each source's table, a subquery there checked whole in its place, and kind of
+/// join (`FULL`).
+fn check_parts(select: &Select) -> Result<(), Error> {
+    for (table, joined, _) in flat(select) {
         if let TableRef::Subquery { subquery, .. } = table {
             check(subquery)?;
         }
         if joined.is_none() {
             return unsupported("FULL JOIN", Some(table_span(table)));
         }
-    }
-    if !query.compounds.is_empty() {
-        return unsupported("UNION", None);
     }
     Ok(())
 }
@@ -245,7 +294,7 @@ fn check_parts(query: &Query) -> Result<(), Error> {
 /// the query is an aggregate query, which a `HAVING` needs: on any other it is refused,
 /// at its expression, before its forms are walked. An `ON` takes no aggregate, as a
 /// `GROUP BY` takes none.
-fn check_forms(select: &Select) -> Result<bool, Error> {
+pub(super) fn check_forms(select: &Select) -> Result<bool, Error> {
     let mut grouped = !select.group_by.is_empty();
     for item in &select.projection {
         if let SelectItem::Expr { expr, .. } = item {
@@ -400,10 +449,10 @@ pub(super) struct Made {
 }
 
 impl Made {
-    pub(super) fn new(query: &Query) -> Self {
+    pub(super) fn new(select: &Select) -> Self {
         Self {
             output: Vec::new(),
-            distinct: query.select.distinct.then(Vec::new),
+            distinct: select.distinct.then(Vec::new),
             origins: Vec::new(),
             spans: Vec::new(),
         }
@@ -529,7 +578,7 @@ fn text_of(text: &str, expr: &Expr) -> String {
 }
 
 /// The span of a table in `FROM`: its alias's for a subquery, its name's otherwise.
-fn table_span(table: &TableRef) -> Span {
+pub(super) fn table_span(table: &TableRef) -> Span {
     match table {
         TableRef::Table { name, .. } => name.name.span,
         TableRef::Subquery { alias, .. } => alias.span,

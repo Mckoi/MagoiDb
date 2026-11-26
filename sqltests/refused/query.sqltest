@@ -35,9 +35,9 @@ test the-parts-of-a-query {
     SELECT name FROM system.tables HAVING count(*) > 1;
                                           ^^^^^^^^^^^^
     @error Invalid "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items"
-    SELECT * FROM system.tables UNION SELECT * FROM system.tables;
-    @error Unsupported "UNION"
-    @span none
+    SELECT * FROM system.tables UNION SELECT * FROM system.tables FULL JOIN system.columns ON TRUE;
+                                                                                   ^^^^^^^
+    @error Unsupported "FULL JOIN"
     SELECT * FROM system.tables ORDER BY 2;
                                          ^
     @error Unsupported "a column's position in ORDER BY"
@@ -74,9 +74,9 @@ test the-forms-of-an-expression {
     SELECT * FROM t WHERE NOT EXISTS (SELECT * FROM u FULL JOIN v ON TRUE);
                                                                 ^
     @error Unsupported "FULL JOIN"
-    SELECT * FROM t WHERE a IN (SELECT a FROM u UNION SELECT a FROM v);
-    @error Unsupported "UNION"
-    @span none
+    SELECT * FROM t WHERE a IN (SELECT a FROM u UNION SELECT a REGEXP 'x' FROM v);
+                                                             ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
     SELECT lower((SELECT 1 FROM u GROUP BY 1)) FROM t;
                                            ^
     @error Unsupported "a column's position in GROUP BY"
@@ -226,21 +226,21 @@ test the-first-part-written-is-refused {
     SELECT * FROM system.tables, t FULL JOIN u ON 1 = 1, (SELECT * FROM t) s;
                                              ^
     @error Unsupported "FULL JOIN"
-    SELECT * FROM (SELECT * FROM t UNION SELECT * FROM t) s, t FULL JOIN u ON TRUE;
-    @error Unsupported "UNION"
-    @span none
+    SELECT * FROM (SELECT * FROM t UNION SELECT * FROM t FULL JOIN u ON TRUE) s, t FULL JOIN v ON TRUE;
+                                                                   ^
+    @error Unsupported "FULL JOIN"
     SELECT * FROM (SELECT * FROM t) s, t FULL JOIN u ON TRUE;
                                                    ^
     @error Unsupported "FULL JOIN"
     SELECT * FROM t JOIN t u ON TRUE, t v FULL OUTER JOIN t w ON TRUE;
                                                           ^
     @error Unsupported "FULL JOIN"
-    SELECT DISTINCT * FROM t x GROUP BY a HAVING 1 = 1 UNION SELECT * FROM t;
-    @error Unsupported "UNION"
-    @span none
+    SELECT DISTINCT * FROM t x GROUP BY a HAVING 1 = 1 UNION SELECT * FROM t FULL JOIN t y ON TRUE;
+                                                                                       ^
+    @error Unsupported "FULL JOIN"
     SELECT * FROM t UNION SELECT * FROM t ORDER BY 1;
-    @error Unsupported "UNION"
-    @span none
+                                                   ^
+    @error Unsupported "a column's position in ORDER BY"
 }
 
 test parts-before-forms-before-names {
@@ -506,5 +506,43 @@ test the-refusals-of-a-row-and-a-subquery {
     @error Unsupported "a subquery in LIMIT or OFFSET"
     SELECT nope FROM t WHERE (nope, a) IN (SELECT a, nothere FROM t);
            ^^^^
+    @error Name NoColumn "nope"
+}
+
+# A UNION (docs/sql-union-plan.md, sections 4 and 5): the walk over each arm, its parts
+# and then its forms, from left to right, then the compound's tail, where an aggregate
+# is refused whether or not an arm groups; then each arm planned whole; then the number
+# of columns; then each column's type and collation; then the tail.
+@setup t
+test the-refusals-of-a-union {
+    SELECT a REGEXP 'x' FROM t UNION SELECT a FROM t FULL JOIN t u ON TRUE;
+           ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT nope FROM t UNION SELECT a FROM t ORDER BY 1;
+                                                      ^
+    @error Unsupported "a column's position in ORDER BY"
+    SELECT a FROM t UNION SELECT a FROM t ORDER BY count(*);
+                                                   ^^^^^^^^
+    @error Invalid "an aggregate function in the ORDER BY of a UNION"
+    SELECT count(*) FROM t UNION SELECT count(*) FROM t ORDER BY max(a) + 1;
+                                                                 ^^^^^^
+    @error Invalid "an aggregate function in the ORDER BY of a UNION"
+    SELECT a FROM t UNION SELECT a FROM t LIMIT (SELECT 1 FROM t);
+                                                ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT a FROM t UNION SELECT a FROM t HAVING a > 1;
+                                                 ^^^^^
+    @error Invalid "`HAVING` in a query with no `GROUP BY` and no aggregate in its select items"
+    SELECT a, a FROM t UNION SELECT nope FROM t;
+                                    ^^^^
+    @error Name NoColumn "nope"
+    SELECT a, a FROM t UNION SELECT a FROM t ORDER BY nope;
+                                           ^
+    @error Invalid "the SELECTs of a UNION give different numbers of columns"
+    SELECT a, 'x' FROM t UNION SELECT a, 1 FROM t ORDER BY nope;
+                                         ^
+    @error Type "the SELECTs of a UNION give a column values of one type" TEXT, INTEGER
+    SELECT a FROM t UNION SELECT a FROM t ORDER BY nope;
+                                                   ^^^^
     @error Name NoColumn "nope"
 }

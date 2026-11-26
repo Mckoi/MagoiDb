@@ -1,0 +1,320 @@
+//! Planning a compound query (`docs/sql-union-plan.md`, sections 4 and 5): two `SELECT`s
+//! or more joined by `UNION` or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after
+//! the last.
+//!
+//! - **Each arm** is planned as a query of one `SELECT` with no tail
+//!   ([`query::planned`]), from left to right, its index picked by its own `WHERE`. The
+//!   arms are lent the compound's one [`Around`] in turn, so that the arms of a compound
+//!   that is a subquery capture through one numbering. An arm on one table that neither
+//!   groups nor is a `SELECT DISTINCT` reads its ids in row id order, so that the row a
+//!   plain `UNION` keeps of equal ones, and the rows a `LIMIT` alone takes, are the same
+//!   by any access.
+//! - **The result's columns** (section 4), once every arm is planned: as many in every
+//!   arm; the first arm's names; each column of one type across the arms, an untyped
+//!   NULL fitting any; a TEXT column's collation settled over all the arms as a
+//!   comparison settles it, under `UNION ALL` too.
+//! - **The tail**: the sort keys bound by a binder of no columns and one alias for each
+//!   result column, whose value is the column of the result row; the window as a
+//!   query's. Nothing of the tail reaches an arm.
+
+use sqlparse::Span;
+use sqlparse::ast::{CompoundOp, Ident, Query, Select};
+
+use super::group::in_row_id_order;
+use super::query::{self, Block, check_forms, table_span};
+use super::{Access, Cx, Node, Output, Planned, Union, order};
+use crate::magoi::Connector;
+use crate::model::tables::{Collations, DEFAULT_COLLATION, Type};
+use crate::sql::expr::Bound;
+use crate::sql::expr::bind::{Alias, Around, Binder, Origin, Part, Typed};
+use crate::sql::{Error, NameError};
+
+/// An arm whose number of columns is not the first arm's, at its first table's name.
+pub(in crate::sql) const COUNTS: &str = "the SELECTs of a UNION give different numbers of columns";
+
+/// An arm's item of another type than the column's, at the item.
+pub(in crate::sql) const TYPES: &str = "the SELECTs of a UNION give a column values of one type";
+
+/// A second collation written for a column, of another name, at its name.
+pub(in crate::sql) const WRITTEN: &str = "two collations written for one column of a UNION";
+
+/// Two columns' own collations that differ, none written, at the later arm's item.
+pub(in crate::sql) const OWN: &str =
+    "a column of a UNION from columns of different collations: write COLLATE";
+
+/// An arm planned, and the span of the name of its first table in `FROM` (a subquery's
+/// alias there), where a refusal with no item is made.
+struct Arm {
+    planned: Planned,
+    table: Span,
+}
+
+impl Arm {
+    /// The span a refusal of its column `c` is made at: its item's, or its first
+    /// table's name for a column of `*` or `t.*`.
+    fn at(&self, c: usize) -> Span {
+        self.planned.spans[c].unwrap_or(self.table)
+    }
+}
+
+/// A result column settled over the arms: its type, the span of the item that gave it
+/// its type (the first arm's for a column of no type, `None` for a column of `*`), and
+/// where its collation comes from.
+struct Settled {
+    ty: Option<Type>,
+    span: Option<Span>,
+    origin: Option<Origin>,
+}
+
+/// Plans `query`, a compound, with `around` it: what
+/// [`checked_with_spans`](query::checked_with_spans) gives. Each arm, from left to
+/// right, planned with no tail and lent `around`: its forms walked again for whether it
+/// groups (reading nothing, and failing nowhere the walk of the compound let through),
+/// then planned as a query of one `SELECT`, with the choices a subquery takes (an order
+/// given and the lengths given are a statement's of one `SELECT`). Then the rest, by
+/// [`finished`].
+///
+/// **This frame sits under every level of a subquery that is a compound** while its arm
+/// is planned (section 8), so it holds as little as it can: every value a debug build
+/// gives a slot of its own, the arm's plan once, and what is done with each arm is
+/// [`kept`]'s, after it. Measured in a debug build, with the rest of the plan in this
+/// frame it took some 7 KB of stack a level, and a function of its own for an arm some 4
+/// KB more: compounds nested 16 deep as scalar subqueries then needed 640 KiB.
+#[inline(never)]
+pub(super) fn planned<C: Connector>(
+    cx: &Cx<'_, C>,
+    query: &Query,
+    mut around: Around<'_>,
+) -> Result<Planned, Error> {
+    let choices = cx.choices.for_subqueries();
+    let arm_cx = Cx {
+        choices: &choices,
+        ..*cx
+    };
+    let mut arms = Vec::with_capacity(query.compounds.len() + 1);
+    for a in 0..=query.compounds.len() {
+        let select = match a {
+            0 => &query.select,
+            _ => &query.compounds[a - 1].select,
+        };
+        let grouped = check_forms(select)?;
+        let block = Block {
+            select,
+            order_by: &[],
+            limit: None,
+        };
+        let mut arm = query::planned(&arm_cx, block, grouped, around.lend());
+        kept(&mut arm, select, &mut arms)?;
+    }
+    finished(cx, query, arms, around)
+}
+
+/// The arm `select`, planned or its error, taken from `arm` and pushed to `arms`, its
+/// read in row id order where it is on one table and neither groups nor is a `SELECT
+/// DISTINCT`. Not inlined, and given the arm by reference, so that nothing of it is in
+/// [`planned`]'s frame: `planned` holds the one `Result` the arm's planning writes into,
+/// and this takes it from there, leaving an error in its place that nothing reads. An
+/// `Option` around it would be a second slot of its size in `planned`'s frame (a debug
+/// build makes `Some(..)` of the call's result a value of its own).
+#[inline(never)]
+fn kept(
+    arm: &mut Result<Planned, Error>,
+    select: &Select,
+    arms: &mut Vec<Arm>,
+) -> Result<(), Error> {
+    let taken = Err(Error::Unsupported {
+        what: "an arm taken",
+        span: None,
+    });
+    let mut arm = std::mem::replace(arm, taken)?;
+    if let Node::Query {
+        access,
+        group: None,
+        distinct: None,
+        ..
+    } = &mut arm.node
+    {
+        *access = in_row_id_order(std::mem::replace(access, Access::Scan));
+    }
+    arms.push(Arm {
+        planned: arm,
+        table: table_span(&select.from[0].table),
+    });
+    Ok(())
+}
+
+/// The rest of the compound `query` once its `arms` are planned: the counts, each result
+/// column, the sort keys and the window, with `around` it.
+#[inline(never)]
+fn finished<C: Connector>(
+    cx: &Cx<'_, C>,
+    query: &Query,
+    arms: Vec<Arm>,
+    around: Around<'_>,
+) -> Result<Planned, Error> {
+    let collations = cx.tx.db().collations();
+    let width = arms[0].planned.node.output().len();
+    if let Some(arm) = (arms[1..].iter()).find(|a| a.planned.node.output().len() != width) {
+        return Err(Error::Invalid {
+            what: COUNTS,
+            span: arm.table,
+        });
+    }
+    // The arms up to the one after the last plain `UNION` give their rows once.
+    let once = match (query.compounds.iter()).rposition(|c| c.op == CompoundOp::Union) {
+        Some(i) => i + 2,
+        None => 0,
+    };
+    let mut output = Vec::with_capacity(width);
+    let mut origins = Vec::with_capacity(width);
+    let mut spans = Vec::with_capacity(width);
+    let mut by = Vec::new();
+    for c in 0..width {
+        let settled = settled(&arms, c)?;
+        if once > 0 {
+            by.push(compared_by(collations, &arms[0], c, &settled)?);
+        }
+        output.push(Output {
+            name: arms[0].planned.node.output()[c].name.clone(),
+            ty: settled.ty,
+            value: Bound::Column(c),
+        });
+        origins.push(settled.origin);
+        spans.push(settled.span);
+    }
+    // The sort keys, against the result row: each result column an alias, there being no
+    // column before it; a name none has looked for around a subquery, as any sort key's.
+    // A result column is a column of its settled collation (section 4), though a
+    // `COLLATE` settled it, as it is to a query around the compound in `FROM`.
+    let mut binder = Binder::joined(collations, &[], Vec::new(), cx.params, around, cx);
+    for (c, out) in output.iter().enumerate() {
+        let own = match &origins[c] {
+            Some(Origin::Written { name, .. } | Origin::Column(name)) => {
+                Some(Origin::Column(name.clone()))
+            }
+            None => None,
+        };
+        binder.push_alias(Alias {
+            name: Ident {
+                name: out.name.as_str().into(),
+                quoted: false,
+                span: arms[0].at(c),
+            },
+            typed: Typed::result_column(c, out.ty, own),
+            aggregate: false,
+        });
+    }
+    binder.part(Part::Having);
+    let keys = order::keys(&mut binder, collations, &query.order_by)?;
+    let mut binder = binder.without_columns();
+    let window = order::window(&mut binder, collations, query.limit.as_ref())?;
+    let node = Node::Union(Box::new(Union {
+        arms: arms.into_iter().map(|a| a.planned.node).collect(),
+        once,
+        by,
+        output,
+        order: keys,
+        window,
+    }));
+    Ok(Planned {
+        node,
+        origins,
+        spans,
+    })
+}
+
+/// The result column `c` over the arms, from left to right (section 4): its type that of
+/// the first arm whose item has one, another type in a later arm refused at its item;
+/// then, for TEXT, its collation.
+fn settled(arms: &[Arm], c: usize) -> Result<Settled, Error> {
+    let mut ty = None;
+    let mut span = arms[0].planned.spans[c];
+    for arm in arms {
+        match (ty, arm.planned.node.output()[c].ty) {
+            (_, None) => {}
+            (None, Some(t)) => {
+                ty = Some(t);
+                span = arm.planned.spans[c];
+            }
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                return Err(Error::Type {
+                    what: TYPES,
+                    found: vec![Some(a), Some(b)],
+                    span: arm.at(c),
+                });
+            }
+        }
+    }
+    let origin = match ty {
+        Some(Type::Text) => collation(arms, c)?,
+        _ => None,
+    };
+    Ok(Settled { ty, span, origin })
+}
+
+/// Where a TEXT result column's collation comes from, over all the arms together, as a
+/// comparison settles two operands: a written one, all of one name (two names refused
+/// at the second); else the columns' own, all of one name (two refused at the later
+/// arm's item); else none.
+fn collation(arms: &[Arm], c: usize) -> Result<Option<Origin>, Error> {
+    let mut written: Option<&Origin> = None;
+    for arm in arms {
+        let Some(origin @ Origin::Written { name, span }) = &arm.planned.origins[c] else {
+            continue;
+        };
+        match written {
+            None => written = Some(origin),
+            Some(Origin::Written { name: first, .. }) if first != name => {
+                return Err(Error::Invalid {
+                    what: WRITTEN,
+                    span: *span,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(written) = written {
+        return Ok(Some(written.clone()));
+    }
+    let mut own: Option<&str> = None;
+    for arm in arms {
+        let Some(Origin::Column(name)) = &arm.planned.origins[c] else {
+            continue;
+        };
+        match own {
+            None => own = Some(name),
+            Some(first) if first != name => {
+                return Err(Error::Invalid {
+                    what: OWN,
+                    span: arm.at(c),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(own.map(|name| Origin::Column(name.to_string())))
+}
+
+/// The collation a plain `UNION` compares the result column `c` by, as a `SELECT
+/// DISTINCT` compares its own: for TEXT the settled one, `binary` for none; one the
+/// handle lacks refused at the first arm's item, or its first table's name; `None` for
+/// any other type.
+fn compared_by(
+    collations: &Collations,
+    first: &Arm,
+    c: usize,
+    settled: &Settled,
+) -> Result<Option<String>, Error> {
+    if settled.ty != Some(Type::Text) {
+        return Ok(None);
+    }
+    let name = match &settled.origin {
+        Some(Origin::Written { name, .. } | Origin::Column(name)) => name.as_str(),
+        None => DEFAULT_COLLATION,
+    };
+    if !collations.contains(name) {
+        return Err(Error::name(NameError::NoCollation, name, first.at(c)));
+    }
+    Ok(Some(name.to_string()))
+}

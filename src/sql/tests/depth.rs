@@ -8,7 +8,9 @@
 //! `OFFSET`, of a query, a write and a source query. Calls (`docs/sql-functions-plan.md`,
 //! section 13) nested as deep as the parser takes, as a call's argument and as each
 //! operand of a `LIKE`, and the tallest TEXT expressions as a `LIKE`'s value, pattern
-//! and escape.
+//! and escape. Compounds (`docs/sql-union-plan.md`, section 8) as subqueries nested,
+//! with the tallest expressions in a second arm and a sort key, and a chain of 2,000
+//! arms.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -87,6 +89,88 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(joins());
     out.extend(subqueries());
     out.extend(rows());
+    out.extend(unions());
+    out
+}
+
+/// Compounds (`docs/sql-union-plan.md`, section 8): a compound as each of the subqueries
+/// nested as deep as the parser takes them, a scalar's, one in `FROM`, one after an `IN`
+/// naming the statement's column, and one as the sort key of the compound around it; the tallest expression as a second arm's item,
+/// in a second arm's `WHERE` and as the compound's sort key, and an alias of it named in
+/// the compound's sort key's chain; and a chain of 2,000 arms. Each on `u`, which no
+/// write of the test changes, and of one row: its arms' rows are equal, or the second
+/// arm's none.
+fn unions() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT {}v.i{} FROM u v",
+            "(SELECT ".repeat(n),
+            " + v.i FROM u UNION SELECT i FROM u WHERE FALSE)".repeat(n)
+        )
+    });
+    out.push((
+        "compounds as scalar subqueries nested, each naming the statement's column",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{}",
+            "(SELECT * FROM ".repeat(n),
+            " UNION SELECT * FROM u) w".repeat(n)
+        )
+    });
+    out.push(("compounds in FROM nested", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "v.i IN (SELECT i FROM u WHERE ".repeat(n);
+        let close = " UNION SELECT i FROM u)".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{close}")
+    });
+    out.push((
+        "compounds after IN nested, each naming the statement's column",
+        n,
+        text,
+    ));
+    // Through the sort key: each compound's key a scalar subquery that is the next.
+    let (n, text) = tallest(20, |n| {
+        let open = "(SELECT i FROM u UNION SELECT i FROM u ORDER BY ".repeat(n);
+        format!(
+            "SELECT i FROM u UNION SELECT i FROM u ORDER BY {open}i{}",
+            ")".repeat(n)
+        )
+    });
+    out.push(("compounds nested through the sort key", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT i FROM u UNION SELECT i{} FROM u", " + i".repeat(n))
+    });
+    out.push(("a second arm's item: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM u UNION SELECT i FROM u WHERE i{} = i",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("a second arm's WHERE: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM u UNION SELECT i FROM u ORDER BY i{}",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("a compound's sort key: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        let chain = " + i".repeat(n);
+        let named = " + q".repeat(n);
+        format!("SELECT i{chain} AS q FROM u UNION SELECT i FROM u ORDER BY q{named}")
+    });
+    out.push((
+        "an alias of a chain of `+` in a compound's sort key's chain",
+        n,
+        text,
+    ));
+    let text = format!("SELECT i FROM u{}", " UNION SELECT i FROM u".repeat(1_999));
+    out.push(("a chain of 2,000 arms", 2_000, text));
     out
 }
 
@@ -662,16 +746,36 @@ fn writes() -> Vec<(&'static str, usize, String)> {
 /// Plans, formats, clones, compares, drops and runs each statement in `tx`.
 fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     let only = std::env::var("SQL_DEPTH_ONLY").ok();
+    // A shape named exactly, alone or left out: a stack overflow ends the process at
+    // the first shape that overflows, so the margin of the others is measured past it.
+    let exact = std::env::var("SQL_DEPTH_EXACT").ok();
+    let skip = std::env::var("SQL_DEPTH_SKIP").ok();
     for (what, n, text) in statements {
-        if only.as_ref().is_some_and(|o| !what.contains(o.as_str())) {
+        if only.as_ref().is_some_and(|o| !what.contains(o.as_str()))
+            || exact.as_ref().is_some_and(|e| e != what)
+            || skip
+                .as_ref()
+                .is_some_and(|s| s.split('|').any(|s| s == *what))
+        {
             continue;
         }
         let (what, n) = (*what, *n);
+        let trace = std::env::var("SQL_DEPTH_TRACE").is_ok();
+        let phase = |p: &str| {
+            if trace {
+                eprintln!("PHASE {p}");
+            }
+        };
+        phase("parse");
         let prepared = sql::prepare(text).unwrap();
+        phase("plan");
         let plan = sql::create_plan(tx, &prepared, &Params::new())
             .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        phase("debug");
         let short = format!("{plan:?}");
+        phase("pretty");
         let pretty = format!("{plan:#?}");
+        phase("clone");
         // `VALUES` folds its constants whole, to one value, and so do a `LIMIT` and
         // an `OFFSET`.
         let folded =
@@ -684,6 +788,7 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
         assert!(copy == plan.0, "{what}");
         drop(copy);
         drop(plan);
+        phase("run");
         let result = sql::execute(tx, &prepared, &Params::new())
             .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
         // NOT nested an odd number of times keeps no row.
@@ -822,6 +927,24 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("an UPDATE: several columns of the tallest values", 126),
             ("an UPDATE: row subqueries nested in a SET", 15),
             ("a DELETE: IN of rows nested, each naming the target", 16),
+            (
+                "compounds as scalar subqueries nested, each naming the statement's column",
+                16
+            ),
+            ("compounds in FROM nested", 16),
+            (
+                "compounds after IN nested, each naming the statement's column",
+                16
+            ),
+            ("compounds nested through the sort key", 16),
+            ("a second arm's item: a chain of `+`", 127),
+            ("a second arm's WHERE: a chain of `+`", 126),
+            ("a compound's sort key: a chain of `+`", 127),
+            (
+                "an alias of a chain of `+` in a compound's sort key's chain",
+                127
+            ),
+            ("a chain of 2,000 arms", 2_000),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

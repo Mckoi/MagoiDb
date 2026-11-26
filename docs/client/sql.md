@@ -140,7 +140,7 @@ through the unique key's index, `users_name_key`.
 | Variant | When |
 | --- | --- |
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
-| `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own (`UNION`). |
+| `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own. |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
 | `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
@@ -220,8 +220,9 @@ expression`, `RIGHT [OUTER] JOIN source ON expression` or `CROSS JOIN source`
   `name`), an item with `AS` by its alias as written, any other expression by its text
   in the statement, parentheses included (`age + 1`, `(age + 1)`, `CAST(id AS TEXT)`).
   Two columns can have one name. Each has the type of its expression, or none for an
-  untyped NULL (`SELECT NULL`): a value in it is of that type or NULL.
-- **Refused**, `Unsupported`: `FULL JOIN`, `UNION`; a column's position as a sort key
+  untyped NULL (`SELECT NULL`): a value in it is of that type or NULL. A compound's are
+  its first arm's, each of one type across its arms ("`UNION` and `UNION ALL`", below).
+- **Refused**, `Unsupported`: `FULL JOIN`; a column's position as a sort key
   or a key of a `GROUP BY` (`ORDER BY 2`, `GROUP BY 1`); `REGEXP`, inside a call's
   arguments, an aggregate's, a `LIKE` or a subquery too; a subquery in a `LIMIT` or an
   `OFFSET`. `Invalid`: an aggregate where none may stand (section 5.10), and a `HAVING`
@@ -240,7 +241,8 @@ expression`, `RIGHT [OUTER] JOIN source ON expression` or `CROSS JOIN source`
   parameter with no value or wrong type; then the `LIMIT` and the `OFFSET`; and last a
   value no parameter used. So `SELECT f(a) FROM nope` and `SELECT count(a) FROM nope`
   are `NoTable`, `SELECT a FROM nope WHERE count(a) > 1` the aggregate in the `WHERE`,
-  and `SELECT nope FROM t WHERE EXISTS (SELECT 1 FROM nothere)` `NoColumn`.
+  and `SELECT nope FROM t WHERE EXISTS (SELECT 1 FROM nothere)` `NoColumn`. A compound's
+  order is in "`UNION` and `UNION ALL`", below.
 - **What a query costs**, read by a scan: one read of the table's schema, then the
   whole rows record and the record of every large value in it, whether or not the
   query names its column. Through an index, what "Reading through an index" below
@@ -560,8 +562,8 @@ value of an assignment to several columns. It runs in a query and in a write.
   subquery, sixteen deep at most (the parser's limit). Not in a `LIMIT` or an `OFFSET`
   (`Unsupported`, `a subquery in LIMIT or OFFSET`), whose values are settled when the
   plan is made. A subquery takes its own `WHERE`, joins, `GROUP BY`, `HAVING`,
-  `DISTINCT`, `ORDER BY`, `LIMIT` and `OFFSET`, and subqueries; `UNION` and `FULL JOIN`
-  are refused in it as anywhere.
+  `DISTINCT`, `ORDER BY`, `LIMIT` and `OFFSET`, and subqueries, and may be a compound
+  ("`UNION` and `UNION ALL`", below); `FULL JOIN` is refused in it as anywhere.
 - **One column** for a scalar, an `IN` and a quantified comparison (`*` counting as the
   columns it gives), else `Invalid`, `a subquery of more than one column where a value
   stands`, `a subquery of more than one column after IN` or `a subquery of more than one
@@ -574,7 +576,8 @@ value of an assignment to several columns. It runs in a query and in a write.
   select items nor its sort keys, which are still bound: `EXISTS (SELECT 1 / 0 FROM t)`
   is TRUE over a row, and `EXISTS (SELECT nope FROM t)` `NoColumn`. Its `WHERE`,
   grouping, `HAVING`, `DISTINCT` and window are as written: `EXISTS (SELECT 1 FROM t LIMIT
-  0)` is FALSE.
+  0)` is FALSE. Of a compound, the arms' select items are evaluated where it has a plain
+  `UNION`, whose rows they decide ("`UNION` and `UNION ALL`", below).
 - **The comparison of an `IN`** is the one `x = c` would make: the types by the rule of
   `=` (else `Type`, `` `IN` takes values of one type ``, at the whole form), an INTEGER
   against REALs as numbers, TEXT by the collation rule, the item's collation the one a
@@ -739,6 +742,142 @@ let text = "UPDATE orders SET (user_id, total) = \
 assert_eq!(run(&mut tx, text)?.rows_changed(), 1);
 let text = "SELECT id FROM orders WHERE (user_id, total) IN ((1, 5), (2, 9)) ORDER BY id";
 assert_eq!(run(&mut tx, text)?.rows(), [[Value::Integer(10)], [Value::Integer(12)]]);
+drop(tx);
+```
+
+**`UNION` and `UNION ALL`.** A compound query is two `SELECT`s or more joined by `UNION`
+or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after the last:
+`select (UNION [ALL] select)... [ORDER BY key, ...] [LIMIT count [OFFSET offset]]`. Each
+`SELECT` is an **arm**.
+
+- **The rows.** `x UNION ALL y` is the rows of `x` and then those of `y`; `x UNION y`
+  those rows, each given once. A chain applies from left to right, so the rows of every
+  arm up to the one after the last plain `UNION` are given once, and the rows of the arms
+  after it are given whole: `a UNION ALL b UNION c` gives the rows of all three once, and
+  `a UNION b UNION ALL c` those of `a` and `b` once and then every row of `c`, those
+  equal to one before too. A plain `UNION` drops the equal rows of one arm as well:
+  `SELECT a FROM t UNION SELECT a FROM t WHERE FALSE` gives `SELECT DISTINCT a FROM t`'s
+  rows.
+- **Equal rows** are `SELECT DISTINCT`'s: every column equal, NULL equal to NULL, TEXT
+  by the column's collation (below), `-0.0` not `0.0` (SQLite gives one row for the two
+  zeros). Of equal rows the first met is given: of `Ann` and `ANN` under `nocase`, the
+  earlier arm's spelling, and within an arm the row read first.
+- **An arm is a query of its own**: its sources, joins, `WHERE`, grouping, `HAVING`,
+  `DISTINCT` and subqueries are its own, and its index is picked by its own `WHERE`
+  ("Reading through an index"). It has no `ORDER BY` and no `LIMIT` of its own and takes
+  no parentheses: `SELECT a FROM t ORDER BY a UNION ...` and `(SELECT ...) UNION ...` are
+  parse errors, as in SQLite. A subquery in `FROM` is how an arm is cut: `SELECT * FROM
+  (SELECT a FROM t ORDER BY a LIMIT 3) x UNION ALL ...`. `INTERSECT`, `EXCEPT` and `UNION
+  DISTINCT` do not parse.
+- **The result's columns.** Every arm gives as many, `*` and `t.*` counted as the
+  columns they give, else `Invalid`, `the SELECTs of a UNION give different numbers of
+  columns`, at the name of the first table of the first arm that differs (a subquery's
+  alias there). They are named by the first arm, as a query's result columns are; a
+  later arm's names and aliases name nothing outside it. Each is of one type across the
+  arms, the type of the first arm whose item has one, an untyped NULL fitting any;
+  another type in a later arm is `Type`, `the SELECTs of a UNION give a column values of
+  one type`, the two types found, at its item (at its first table's name for a column of
+  `*`). Nothing converts: `SELECT 1 FROM t UNION SELECT 1.0 FROM t` is that error, where
+  SQLite takes any mix; write a `CAST`. A column no arm types has no type.
+- **A TEXT column's collation** is settled over all the arms together, as a comparison
+  settles two operands, under `UNION ALL` too: a `COLLATE` written in an arm wins (two
+  written of different names are `Invalid`, `two collations written for one column of a
+  UNION`, at the second); else the columns' own, which must agree (else `Invalid`, `a
+  column of a UNION from columns of different collations: write COLLATE`, at the later
+  arm's item, or its first table's name); else none, `binary` wherever it is compared.
+  So `SELECT name FROM a UNION ALL SELECT title FROM b`, of a `nocase` `name` and a
+  `binary` `title`, is refused though a `UNION ALL` compares nothing: write `COLLATE` in
+  either arm. SQLite takes the leftmost arm's column's. A plain `UNION` compares by it, a
+  sort key takes it as a column's own (so that inside a key two result columns of
+  different collations compared are `Invalid` until a `COLLATE` is written there, though a
+  `COLLATE` in an arm settled one of them), and a compound that is a subquery hands it on
+  to an `IN`, a quantified comparison, a row subquery and the columns of a subquery in
+  `FROM`.
+- **The tail reads the result row.** A sort key is any expression over the result
+  columns, which go by the first arm's names: `ORDER BY n + 1` and `ORDER BY lower(name)`
+  run, where SQLite refuses an expression (PostgreSQL does too, as far as is known: not
+  run here). A later arm's name, an alias's
+  column and a qualified name find nothing: after `SELECT a AS n FROM t UNION SELECT b
+  FROM u`, `ORDER BY b` and `ORDER BY a` are `NoColumn` and `ORDER BY t.a` is `NoTable`
+  (SQLite takes all three). A column named by its text is named in quotes: after
+  `SELECT a + 1 FROM t UNION ...`, `ORDER BY "a + 1"` (`ORDER BY a + 1` is `NoColumn`);
+  an alias is the plain way. Two result columns of one name are `Ambiguous` where a key
+  names one (SQLite takes the first). An aggregate in a sort key is `Invalid`, `an
+  aggregate function in the ORDER BY of a UNION`, whether or not an arm groups; a
+  column's position is `Unsupported`, as everywhere. In a compound that is a subquery, a
+  name no result column has is looked for in the query around it, as any sort key's.
+  `LIMIT` and `OFFSET` are a query's.
+- **The order of the rows**: with an `ORDER BY`, its keys', ties in the order the rows
+  were given; with none, no order is promised. As built, the rows come arm by arm in the
+  order written, each arm's in the order it gives them (an arm on one table in row id
+  order, by any access; a join's in the order of its loops), a plain `UNION`'s row at its
+  first appearance. SQLite's come sorted, and a `SELECT DISTINCT`'s here in the order of
+  their columns. **With a `LIMIT` and no `ORDER BY` that decides the rows, not only their
+  order**: the first given, so that over `t`'s `a` of 3, 1, 3, NULL and NULL, `SELECT a
+  FROM t UNION SELECT b FROM u LIMIT 2` gives 3 and 1, where SQLite gives NULL and 1.
+- **What is read.** With no `ORDER BY`, a `LIMIT` stops the read once its window is full:
+  `SELECT a FROM t UNION ALL SELECT b FROM u LIMIT 3` reads three rows of `t` and nothing
+  of `u`, and runs none of `u`'s subqueries; `LIMIT 0` reads nothing. An `EXISTS` and a
+  correlated `IN` stop the read where they have their answer. With an `ORDER BY`, every
+  arm is read whole. Nothing of the tail reaches an arm: no index is read for the
+  compound's order, and no `LIMIT` is carried into an arm.
+- **What is held in memory**, outside the 64 MiB a join's held tables take: for a plain
+  `UNION`, every distinct row of the arms up to the one after the last plain `UNION`,
+  until the last of them ends, each a copy; with an `ORDER BY`, the rows the sort holds
+  (with a `LIMIT`, the rows wanted at most). Each arm has its own 64 MiB of held tables.
+- **Where one stands**: wherever a query does. A statement; an `INSERT`'s source, each
+  result column's type checked against its column at the item that gave it its type;
+  and a subquery of every form, correlated or not, and in `FROM`. A scalar subquery that
+  is a `UNION ALL` of two arms of one row each is the error of two rows; as a plain
+  `UNION` of two equal rows it is one row. A correlated compound captures once for all
+  its arms, a value two arms name once, and is run for each row that reaches it, as any
+  correlated subquery is. Under `EXISTS` the arms' select items are left out where the
+  compound has no plain `UNION`, so that `EXISTS (SELECT 1 / 0 FROM t UNION ALL SELECT x
+  FROM u)` is TRUE over a row of `t`; under a plain `UNION` they decide which rows are
+  equal, are evaluated, and `division by zero` is raised. SQLite evaluates them there too:
+  its `1 / 0` is NULL, but `abs(-9223372036854775808)` in the first arm is `integer
+  overflow` under a plain `UNION` and not under `UNION ALL`. A compound in
+  `FROM` is taken, for the planner's estimate, to have the sum of its arms' rows (each
+  arm's as a subquery in `FROM`'s, above), or its `LIMIT` if that is less.
+- **The order of refusals**: each arm's parts and then its forms, from left to right,
+  then the forms of the compound's `ORDER BY`, `LIMIT` and `OFFSET`, all before any name
+  is looked up; then each arm planned whole, from left to right, with its own refusals in
+  the order of a query's; then the number of columns, the first arm that differs; then
+  each result column from left to right, its type and then its collation; then the sort
+  keys and the window.
+- **The plan's `Debug` form** shows a compound as `Union(Union { arms, once, by, output,
+  order, window })`: `arms` each a query's plan with no sort key and no window, `once`
+  how many of the first arms' rows are given once (0 for a chain of `UNION ALL` alone),
+  `by` the collation each column is compared by.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase)")?;
+run(&mut tx, "INSERT INTO staff VALUES (1, 'ANN'), (2, 'Cy')")?;
+// A plain UNION gives each name once, by `nocase`, the first met kept: 'ANN' is 'Ann'.
+// The UNION ALL after it appends staff 1's again.
+let text = "SELECT name FROM users UNION SELECT name FROM staff \
+            UNION ALL SELECT name FROM staff WHERE id = 1 ORDER BY name";
+let names: Vec<Value> = run(&mut tx, text)?.rows().iter().map(|r| r[0].clone()).collect();
+assert_eq!(names, ["Ann", "ANN", "Bob", "Cy"].map(Value::text));
+// The first arm names the columns, and the tail reads the result row.
+let text = "SELECT id AS n FROM users UNION ALL SELECT id + 10 FROM staff \
+            ORDER BY n DESC LIMIT 2";
+let result = run(&mut tx, text)?;
+assert_eq!(result.columns(), ["n"]);
+assert_eq!(result.rows(), [[Value::Integer(12)], [Value::Integer(11)]]);
+// One type a column.
+match run(&mut tx, "SELECT id FROM users UNION SELECT name FROM staff") {
+    Err(Error::Type { what, .. }) => {
+        assert_eq!(what, "the SELECTs of a UNION give a column values of one type")
+    }
+    other => panic!("{other:?}"),
+}
+// As a subquery.
+let text = "SELECT name FROM users WHERE id IN (SELECT id FROM staff UNION SELECT 5 FROM staff) \
+            ORDER BY id";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Ann")], [Value::text("Bob")]]);
 drop(tx);
 ```
 
@@ -1984,8 +2123,20 @@ rows 1, 2 and 3:
   a pattern that is not a constant. An index on a function of a column. An index that
   holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
   in descending order, and a sort larger than memory. `NULLS FIRST` and `NULLS LAST`, a
-  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. `UNION`, `REGEXP`,
-  `||`, `%` and `CASE`.
+  column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. `REGEXP`, `||`, `%`
+  and `CASE`.
+- More of compounds: `INTERSECT` and `EXCEPT`, and `UNION DISTINCT` as a spelling;
+  parenthesised arms, and with them an arm's own `ORDER BY` and `LIMIT` (a subquery in
+  `FROM` does it); a column's position as a sort key (`ORDER BY 1`); a sort key that
+  names a later arm's column, `t.a` or an item's expression as written, as SQLite takes
+  them; an INTEGER across from a REAL made a REAL (PostgreSQL's way, as far as is known: not
+  run here); the tail carried
+  into the arms, each arm read in an index's order and merged, so that no arm is read
+  whole; a `WHERE` around a compound in `FROM` carried into its arms; `OR` read as a
+  `UNION` of two index reads; a plain `UNION` that holds less (its rows hashed, not
+  copied, larger than memory, or proved a `UNION ALL` where the arms cannot share a row);
+  `EXISTS` over a plain `UNION` that does not make its items; an estimate of a compound's
+  rows; `VALUES` as an arm; `WITH`, and a recursive one.
 - More of subqueries: a subquery made a join, so that the planner orders tables across
   its edge; a correlated one's result kept by its captured values, and a held table kept
   between its runs; a subquery in `FROM` merged into the query around it, or the `WHERE`
@@ -2098,3 +2249,11 @@ rows 1, 2 and 3:
     (placed, id) > (?, ?) ORDER BY placed, id LIMIT n`, on an index on `(placed, id)`,
     with a unique column last, reads each page in the index's order. It needs both, as
     any read in an index's order does.
+30. Cut an arm of a `UNION` with a subquery in `FROM`: an arm takes no `ORDER BY` and no
+    `LIMIT` of its own.
+31. Write `UNION ALL` where the arms cannot share a row: a plain `UNION` holds every row
+    it gives, a copy each, to compare the next with.
+32. Write a `CAST` or a `COLLATE` where the arms of a `UNION` disagree: a column takes one
+    type and one collation across its arms, under `UNION ALL` too. And write an `ORDER
+    BY` wherever its rows must come in an order, or a `LIMIT` must take the same rows
+    every time.

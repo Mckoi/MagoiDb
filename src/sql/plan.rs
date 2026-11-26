@@ -15,6 +15,7 @@ pub(super) mod join;
 mod order;
 pub(super) mod query;
 mod schema;
+pub(super) mod union;
 mod write;
 
 use std::fmt;
@@ -115,24 +116,52 @@ pub(super) enum Node {
         order: Vec<Key>,
         window: Option<Window>,
     },
+    /// A compound query (`docs/sql-union-plan.md`): the rows of its arms in turn, those of
+    /// the first `once` given once, then sorted by `order` and cut to `window`.
+    Union(Box<Union>),
     /// `IF NOT EXISTS` on something there, or `IF EXISTS` on something missing.
     Nothing,
 }
 
 impl Node {
-    /// A query's result columns, of a [`Node::Query`] or a [`Node::Join`].
+    /// A query's result columns, of a [`Node::Query`], a [`Node::Join`] or a
+    /// [`Node::Union`].
     pub(super) fn output(&self) -> &[Output] {
         match self {
             Node::Query { output, .. } | Node::Join { output, .. } => output,
+            Node::Union(union) => &union.output,
             other => unreachable!("not a query: {other:?}"),
         }
     }
 }
 
-/// A query planned, as a subquery or a statement's: its node, a [`Node::Query`] or a
-/// [`Node::Join`]; for each result column where its collation comes from, as a
-/// comparison of it takes it (`None` for no collation); and for each its select item's
-/// span, `None` for a column of `*` or `t.*`.
+/// A compound query (`docs/sql-union-plan.md`, section 9): two `SELECT`s or more joined
+/// by `UNION` or `UNION ALL`, and the tail after the last.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Union {
+    /// Each `SELECT`'s plan in the order written, a [`Node::Query`] or a [`Node::Join`]
+    /// with no sort key and no window; every one gives a row of `output`'s length, but
+    /// under `EXISTS`, where the items of a chain of `UNION ALL` alone are left out.
+    pub(super) arms: Vec<Node>,
+    /// How many of the first arms' rows are given once: those up to the arm after the
+    /// last plain `UNION`; 0 for a chain of `UNION ALL` alone.
+    pub(super) once: usize,
+    /// The collation each result column is compared by, as a `DISTINCT`'s; empty where
+    /// `once` is 0.
+    pub(super) by: Vec<Option<String>>,
+    /// The result columns: the first arm's names, the types of section 4, each value the
+    /// column of the result row.
+    pub(super) output: Vec<Output>,
+    /// The sort keys, bound against the result row.
+    pub(super) order: Vec<Key>,
+    pub(super) window: Option<Window>,
+}
+
+/// A query planned, as a subquery or a statement's: its node, a [`Node::Query`], a
+/// [`Node::Join`] or a [`Node::Union`]; for each result column where its collation comes
+/// from, as a comparison of it takes it (`None` for no collation); and for each its
+/// select item's span, `None` for a column of `*` or `t.*` (for a compound, the item
+/// that gave the column its type: `docs/sql-union-plan.md`, section 5).
 pub(in crate::sql) struct Planned {
     pub(in crate::sql) node: Node,
     pub(in crate::sql) origins: Vec<Option<Origin>>,
@@ -285,8 +314,9 @@ pub(super) enum Rows {
     /// `VALUES`: each row a value for each column of the table in order, `Const(Null)`
     /// for a column the list leaves out, bound against no columns.
     Values(Vec<Vec<Bound>>),
-    /// A query: its plan, a [`Node::Query`] or a [`Node::Join`], and for each column of
-    /// the table the result column it takes, `None` for a column the list leaves out.
+    /// A query: its plan, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`], and
+    /// for each column of the table the result column it takes, `None` for a column the
+    /// list leaves out.
     Query {
         query: Box<Node>,
         places: Vec<Option<usize>>,
@@ -306,7 +336,7 @@ pub(super) enum Source {
 /// A subquery in `FROM`: the name it goes by, its alias; its columns, its query's result
 /// columns, each of its result column's type and, for TEXT, its item's collation, or
 /// none; its number among the statement's subqueries, by which its rows are kept; and its
-/// plan, a [`Node::Query`] or a [`Node::Join`].
+/// plan, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`].
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Derived {
     pub(super) name: String,

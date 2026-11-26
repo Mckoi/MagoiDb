@@ -282,3 +282,35 @@ test the-nulls-of-rows-and-subqueries {
         4, FALSE, TRUE, NULL, TRUE
     }
 }
+
+# A plain UNION takes two NULLs as equal, as DISTINCT does, and an untyped NULL fits a
+# column of any type across the arms (docs/sql-union-plan.md, sections 3 and 4).
+@setup v
+test the-nulls-of-a-union {
+    SELECT a FROM v UNION SELECT b FROM v;
+    @rows {
+        1
+        2
+        5
+        NULL
+    }
+    SELECT a, s FROM v WHERE a IS NULL UNION SELECT NULL, s FROM v WHERE id = 3;
+    @rows {
+        NULL, NULL
+        NULL, 'z'
+    }
+    SELECT a FROM v UNION ALL SELECT NULL FROM v WHERE id = 1;
+    @columns a INTEGER
+    @rows {
+        1
+        NULL
+        NULL
+        5
+        NULL
+    }
+    SELECT NULL FROM v UNION SELECT NULL FROM v;
+    @columns NULL NULL
+    @rows {
+        NULL
+    }
+}

@@ -149,3 +149,31 @@ test an-assignment-of-a-row-subquery {
                            ^^^^^^^^^^^^^^^^^^^^^
     @error Evaluation "a subquery of more than one row where a row value stands"
 }
+
+# A UNION in a write (docs/sql-union-plan.md, section 7): an INSERT from one, and one
+# in an UPDATE's and a DELETE's WHERE, each reading the target as the statement found
+# it.
+@setup shop
+test a-union-in-a-write {
+    INSERT INTO a SELECT id + 10, x FROM a UNION ALL SELECT id + 20, y FROM b WHERE a_id = 2;
+    @changed 4
+    SELECT * FROM a;
+    @rows {
+        1, 10
+        2, 20
+        3, 30
+        11, 10
+        12, 20
+        13, 30
+        23, 300
+    }
+    UPDATE a SET x = 0 WHERE id IN (SELECT a_id FROM b UNION SELECT id FROM a WHERE id > 20);
+    @changed 3
+    DELETE FROM a WHERE x IN (SELECT x FROM a WHERE id > 12 UNION SELECT 0 FROM b);
+    @changed 5
+    SELECT * FROM a;
+    @rows {
+        11, 10
+        12, 20
+    }
+}

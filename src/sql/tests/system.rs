@@ -450,11 +450,6 @@ fn every_other_form_of_query_is_refused() {
             Some("columns"),
         ),
         (
-            "SELECT * FROM system.tables UNION SELECT * FROM system.tables",
-            "UNION",
-            None,
-        ),
-        (
             "SELECT * FROM system.tables ORDER BY 2",
             "a column's position in ORDER BY",
             Some("2"),
@@ -476,6 +471,16 @@ fn every_other_form_of_query_is_refused() {
         let span = part.map(|part| at(text, part));
         assert_unsupported(run(&mut tx, text), what, span);
     }
+    // What the union plan lifted (`docs/sql-union-plan.md`): a compound of system tables,
+    // each row of `system.tables` once.
+    let once = query(
+        &mut tx,
+        "SELECT * FROM system.tables UNION SELECT * FROM system.tables ORDER BY schema, name",
+    );
+    assert_eq!(
+        once,
+        query(&mut tx, "SELECT * FROM system.tables ORDER BY schema, name")
+    );
     // What the joins plan lifted (`docs/sql-joins-plan.md`): a system table joined to
     // another, by a comma and by `JOIN ... ON`; and `system.columns` joined to
     // `system.tables` on the schema and the name, a row for each column of each table.

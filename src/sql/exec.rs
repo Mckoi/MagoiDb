@@ -28,6 +28,10 @@
 //! 12) take the path of [`group`]: every row the `WHERE` keeps, read in row id order,
 //! gathered into groups or kept once, and only then sorted and cut.
 //!
+//! **A compound** (`docs/sql-union-plan.md`, section 6) takes the path of [`union`]: each
+//! arm run here in turn, in the compound's environment, a plain `UNION`'s rows given
+//! once, then its tail.
+//!
 //! **Subqueries** (`docs/sql-subqueries-plan.md`, section 15) are run by the [`Runner`]
 //! of [`subquery`], one a statement, made before its first read and dropped before a
 //! write's batch call; every evaluation here takes its [`Env`]. A read whose ranges are
@@ -38,6 +42,7 @@ mod group;
 pub(super) mod join;
 mod order;
 mod subquery;
+mod union;
 
 use std::ops::{self, ControlFlow};
 
@@ -113,7 +118,7 @@ pub(super) fn run_held<C: Connector>(
             tx.drop_table(&name)?;
             Ok(ResultSet::empty())
         }
-        node @ (Node::Query { .. } | Node::Join { .. }) => {
+        node @ (Node::Query { .. } | Node::Join { .. } | Node::Union(_)) => {
             let runner = Runner::new(tx, limits);
             query(tx, &node, &runner.env(), limits)
         }
@@ -366,8 +371,8 @@ fn delete<C: Connector>(
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
-/// A query, `node`, a [`Node::Query`] or a [`Node::Join`]: the rows of its source it
-/// takes, each made from its outputs, in `env`. A query that fails gives no rows: the
+/// A query, `node`, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`]: the rows
+/// of its source it takes, each made from its outputs, in `env`. A query that fails gives no rows: the
 /// error is the result.
 fn query<C: Connector>(
     tx: &Tx<C>,
@@ -383,10 +388,11 @@ fn query<C: Connector>(
     Ok(result_of(node.output(), rows))
 }
 
-/// The result rows of `node`, a [`Node::Query`] or a [`Node::Join`], each given to
-/// `each`, which can stop them, in `env`: a query with no sort and no grouping gives its
-/// rows as it reads them, so that stopping them stops the read; one that sorts or groups
-/// reads everything first (`docs/sql-subqueries-plan.md`, section 7).
+/// The result rows of `node`, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`],
+/// each given to `each`, which can stop them, in `env`: a query with no sort and no
+/// grouping gives its rows as it reads them, so that stopping them stops the read; one
+/// that sorts or groups reads everything first (`docs/sql-subqueries-plan.md`, section
+/// 7). A compound runs each arm through here ([`union`]).
 pub(super) fn query_each<C: Connector>(
     tx: &Tx<C>,
     node: &Node,
@@ -394,6 +400,9 @@ pub(super) fn query_each<C: Connector>(
     limits: Limits,
     mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
+    if let Node::Union(compound) = node {
+        return union::rows(tx, compound, env, limits, &mut each);
+    }
     let factor = limits.factor;
     if let Node::Join {
         steps,

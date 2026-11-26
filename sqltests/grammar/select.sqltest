@@ -212,3 +212,39 @@ test a-row-is-two-elements-or-more {
                                ^
     @error Parse "expected `,` or `)`, found end of input"
 }
+
+# A UNION's arms (docs/sql-union-plan.md): no ORDER BY, LIMIT or parentheses of an
+# arm's own; one ORDER BY and one LIMIT after the last. INTERSECT and EXCEPT are not
+# parsed, nor UNION DISTINCT.
+test the-arms-of-a-union {
+    @parse
+    SELECT a FROM t UNION SELECT b FROM u UNION ALL SELECT c FROM v ORDER BY a LIMIT 1 OFFSET 2;
+    @parse
+    SELECT a FROM t ORDER BY a UNION SELECT a FROM s;
+                               ^^^^^
+    @error Parse "expected end of input, found `UNION`"
+    @parse
+    SELECT a FROM t LIMIT 1 UNION SELECT a FROM s;
+                            ^^^^^
+    @error Parse "expected end of input, found `UNION`"
+    @parse
+    SELECT a FROM t UNION (SELECT a FROM s);
+                          ^
+    @error Parse "expected `SELECT`, found `(`"
+    @parse
+    (SELECT a FROM t) UNION SELECT a FROM s;
+    ^
+    @error Parse "expected a statement, found `(`"
+    @parse
+    SELECT a FROM t UNION SELECT a FROM s ORDER BY a ORDER BY b;
+                                                     ^^^^^
+    @error Parse "expected end of input, found `ORDER`"
+    @parse
+    SELECT a FROM t INTERSECT SELECT a FROM s;
+                              ^^^^^^
+    @error Parse "expected end of input, found `SELECT`"
+    @parse
+    SELECT a FROM t UNION DISTINCT SELECT a FROM s;
+                          ^^^^^^^^
+    @error Parse "expected `SELECT`, found `DISTINCT`"
+}

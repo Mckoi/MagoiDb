@@ -270,8 +270,8 @@ pub(super) struct Quantified {
 pub(super) struct Subquery {
     /// Its number among the statement's subqueries: what a result kept is kept by.
     pub(super) id: usize,
-    /// A `Node::Query` or a `Node::Join`, its expressions reading the values captured
-    /// as `Bound::Outer`.
+    /// A `Node::Query`, a `Node::Join` or a `Node::Union`, its expressions reading the
+    /// values captured as `Bound::Outer`.
     pub(super) node: crate::sql::plan::Node,
     /// Where each captured value comes from, in the order first named: none for an
     /// uncorrelated subquery.

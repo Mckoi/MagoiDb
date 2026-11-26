@@ -16,8 +16,7 @@
 //!   same by any access. Nothing of the tail reaches the read: no index is picked for
 //!   an order, and the read never stops early.
 
-use sqlparse::ast::Query;
-
+use super::query::Block;
 use super::{Access, Group, Ids, Key, Node, Output, Source, Window, index, order};
 use crate::model::tables::{Collations, Type};
 use crate::sql::Error;
@@ -36,14 +35,14 @@ pub(super) struct Before {
     pub(super) distinct: Option<Vec<Option<String>>>,
 }
 
-/// Plans the rest of `query`, an aggregate query or a `SELECT DISTINCT`, on `source`,
+/// Plans the rest of `block`, an aggregate query or a `SELECT DISTINCT`, on `source`,
 /// with `binder`, which bound what `before` holds; with `scanned`, its table scanned
 /// whatever its `WHERE` (the reference).
 pub(super) fn planned(
     source: Source,
     binder: Binder<'_>,
     collations: &Collations,
-    query: &Query,
+    block: Block<'_>,
     before: Before,
     scanned: bool,
 ) -> Result<Node, Error> {
@@ -57,7 +56,7 @@ pub(super) fn planned(
         group,
         order,
         window,
-    } = tail(binder, collations, query, grouped)?;
+    } = tail(binder, collations, block, grouped)?;
     let (access, filter) = match (&source, filter) {
         (Source::Table(table), Some(filter)) if !scanned => {
             let picked = index::pick(table, collations, filter);
@@ -85,16 +84,16 @@ pub(super) struct Tail {
     pub(super) window: Option<Window>,
 }
 
-/// The keys of the `GROUP BY`, the `HAVING`, the sort keys and the window of `query`,
+/// The keys of the `GROUP BY`, the `HAVING`, the sort keys and the window of `block`,
 /// bound by `binder` after the select items and the `WHERE`, over one source's row or a
 /// join's (`docs/sql-joins-plan.md`, section 13).
 pub(super) fn tail(
     mut binder: Binder<'_>,
     collations: &Collations,
-    query: &Query,
+    block: Block<'_>,
     grouped: bool,
 ) -> Result<Tail, Error> {
-    let select = &query.select;
+    let select = block.select;
     binder.part(Part::Key);
     let mut keys = Vec::with_capacity(select.group_by.len());
     for expr in &select.group_by {
@@ -121,10 +120,10 @@ pub(super) fn tail(
         }
         None => None,
     };
-    let order = order::keys(&mut binder, collations, &query.order_by)?;
+    let order = order::keys(&mut binder, collations, block.order_by)?;
     let aggregates = binder.take_aggregates();
     let mut binder = binder.without_columns();
-    let window = order::window(&mut binder, collations, query.limit.as_ref())?;
+    let window = order::window(&mut binder, collations, block.limit)?;
     let group = grouped.then(|| Group {
         keys,
         shown: shown(&aggregates),

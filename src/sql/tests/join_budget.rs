@@ -88,3 +88,25 @@ fn the_openings_query_at_both_budgets() {
         }
     }
 }
+
+/// Each arm of a compound has its own budget of held tables (`docs/sql-union-plan.md`,
+/// assumption 7): two arms that each hold `b`, under a budget of `b`'s bytes, hold it
+/// both times, each arm's rows dropped before the next is read.
+#[test]
+fn each_arm_of_a_compound_has_its_own_budget() {
+    let (_c, _magoi, db) = setup_tables("sql_join_budget_union");
+    let mut tx = db.begin().unwrap();
+    abc(&mut tx);
+    let b: u64 = super::support::query(&mut tx, "SELECT * FROM b")
+        .iter()
+        .map(|r| held_bytes(r))
+        .sum();
+    let text =
+        "SELECT a.id, b.id FROM a CROSS JOIN b UNION ALL SELECT a.id, b.id FROM a CROSS JOIN b";
+    let choices = given(&[0, 1], Reads::Held);
+    note::take();
+    let rows = rows_with(&mut tx, text, &choices, 0, b).unwrap();
+    assert_eq!(rows.len(), 2 * 3 * 4);
+    // `a`'s 3 rows and `b`'s 4 held, in each arm.
+    assert_eq!(note::take(), (0, 2 * (3 + 4)));
+}
