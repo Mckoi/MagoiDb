@@ -120,3 +120,39 @@ test in-an-aggregate-query {
         'AU', 1
     }
 }
+
+# Each quantifier naming an outer column (docs/sql-quantified-plan.md, section 6): run
+# for each row, over that user's orders; over none, ANY is FALSE and ALL TRUE. In a
+# join, and in an aggregate query's HAVING.
+@setup shop
+test quantified-comparisons {
+    SELECT name, 5 <= ALL (SELECT total FROM orders o WHERE o.user_id = u.id) AS k FROM users u;
+    @columns name TEXT, k BOOLEAN
+    @rows {
+        'Ann', TRUE
+        'Cy', TRUE
+        'bob', FALSE
+    }
+    SELECT name FROM users u WHERE 6 < ANY (SELECT total FROM orders o WHERE o.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'Ann'
+    }
+    SELECT name FROM users u WHERE 4 < ALL (SELECT total FROM orders o WHERE o.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'Ann'
+        'Cy'
+    }
+    SELECT u.name, o.id FROM users u JOIN orders o ON o.user_id = u.id WHERE o.total >= ALL (SELECT total FROM orders p WHERE p.user_id = u.id);
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 11
+        'bob', 12
+    }
+    SELECT country, count(*) FROM users u GROUP BY country HAVING count(*) > ALL (SELECT count(*) FROM users v WHERE v.country <> u.country GROUP BY country);
+    @columns country TEXT, "count(*)" INTEGER
+    @rows {
+        'NZ', 2
+    }
+}

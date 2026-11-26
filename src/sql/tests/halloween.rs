@@ -236,6 +236,34 @@ fn a_subquery_reads_the_target_as_the_statement_found_it() {
         ints(query(&mut tx, "SELECT id, x FROM t WHERE id <= 3")),
         [[1, 100], [2, 101], [3, 102]]
     );
+    // A quantified comparison of the target (`docs/sql-quantified-plan.md`, section 6):
+    // `x >= ALL` of the table as found keeps the one greatest row, and an `UPDATE` through
+    // the index it changes, which would find a new greatest at each row, changes it alone.
+    run(&mut tx, "UPDATE t SET x = id * 10").unwrap();
+    let changed = run(
+        &mut tx,
+        "UPDATE t SET x = x + 1000 WHERE x >= ALL (SELECT x FROM t)",
+    )
+    .unwrap()
+    .rows_changed();
+    assert_eq!(changed, 1);
+    assert_eq!(
+        ints(query(&mut tx, "SELECT id, x FROM t WHERE x > 3000")),
+        [[300, 4000]]
+    );
+    // And correlated: each row against the rows before it as found, each above them all;
+    // had the first written been seen, the second would be below it.
+    let changed = run(
+        &mut tx,
+        "UPDATE t SET x = 100000 WHERE id <= 20 AND x > ALL (SELECT u.x FROM t u WHERE u.id < t.id)",
+    )
+    .unwrap()
+    .rows_changed();
+    assert_eq!(changed, 20);
+    assert_eq!(
+        ints(query(&mut tx, "SELECT count(*) FROM t WHERE x = 100000")),
+        [[20]]
+    );
     drop(tx);
     // A `DELETE` whose `IN` reads the target through the index it deletes from, its set
     // of two values read as two points of 300 rows, by id and by a walk.

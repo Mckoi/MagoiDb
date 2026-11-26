@@ -241,5 +241,18 @@ fn a_subquery_that_fails_at_the_last_row_changes_nothing() {
         refused(&mut tx, text, &Params::new()),
         Error::Evaluation { .. }
     ));
+    // A quantified comparison whose correlated subquery fails at the last row
+    // (`docs/sql-quantified-plan.md`, section 6): every row before it was decided.
+    let text =
+        "UPDATE t SET w0 = 1 WHERE id > ALL (SELECT 10 / (3 - t.id) FROM t u WHERE u.id = 1)";
+    match refused(&mut tx, text, &Params::new()) {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
+    let text = "DELETE FROM t WHERE id < ANY (SELECT (SELECT id FROM t) FROM t u WHERE t.id = 3)";
+    assert!(matches!(
+        refused(&mut tx, text, &Params::new()),
+        Error::Evaluation { .. }
+    ));
     tx.commit().unwrap();
 }

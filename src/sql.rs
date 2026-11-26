@@ -2,7 +2,7 @@
 //! `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
 //! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
 //! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
-//! `docs/sql-subqueries-plan.md`): a statement
+//! `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`): a statement
 //! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
 //! run on it by [`execute`].
 //!
@@ -101,6 +101,16 @@
 //! subquery in `FROM`, `(SELECT ...) [AS] name`, is a source whose rows are run whole, once,
 //! into memory; it sees nothing outside itself. A `WHERE` and an `ON` find a select item's
 //! alias, after a column of the name.
+//!
+//! **Quantified comparisons** (`docs/sql-quantified-plan.md`). `x op ANY (SELECT ...)`,
+//! `SOME` the same, and `x op ALL (SELECT ...)`, for each of the six comparisons, of one
+//! column compared as `x op c` would be: `ANY` TRUE if a comparison is TRUE, `ALL` FALSE if
+//! one is FALSE, else NULL if one is NULL; over no rows `ANY` FALSE and `ALL` TRUE, whatever
+//! `x` is. `= ANY` is `IN` and `<> ALL` is `NOT IN`. An uncorrelated one reads its subquery
+//! once and keeps the least and the greatest of its values, whether a NULL was among them
+//! and whether there was a row, and answers from them; a correlated one stops at the first
+//! value that decides it. `c < ANY`, `<=`, `>` and `>=` of `ANY` or `ALL`, uncorrelated, read
+//! as one bound of an index on `c`, made when the read opens.
 //!
 //! **Aggregates, `GROUP BY`, `HAVING` and `DISTINCT`** (`docs/sql-aggregates-plan.md`). A
 //! query with a `GROUP BY` or an aggregate (`count`, `sum`, `avg`, `min`, `max`) in a

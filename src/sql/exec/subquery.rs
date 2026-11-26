@@ -12,7 +12,11 @@
 //!   of held tables. A run that fails keeps nothing, and fails the statement.
 //! - **What a form asks for**: a scalar two rows at most, the second its error;
 //!   `EXISTS` one row; a correlated `IN` rows until one equals the operand; an
-//!   uncorrelated `IN` every row, kept as a set.
+//!   uncorrelated `IN` every row, kept as a set. A quantified comparison
+//!   (`docs/sql-quantified-plan.md`, section 6), correlated, rows until one decides it,
+//!   or one row for a NULL operand; uncorrelated, every row, kept as its edges: the
+//!   least value, the greatest, whether a NULL was among them and whether there was a
+//!   row.
 //! - **No borrow of what is kept is held across a run**, since runs nest, 16 deep at
 //!   most: the evaluator calls the executor, which calls the evaluator.
 
@@ -28,7 +32,7 @@ use super::{Limits, note, query_each};
 use crate::magoi::Connector;
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
-use crate::sql::expr::eval::{Env, Set, Subqueries, eval, order};
+use crate::sql::expr::eval::{Edges, Env, How, Set, Subqueries, eval, order};
 use crate::sql::expr::{By, Capture, Fails, Subquery};
 use crate::sql::plan::Derived;
 
@@ -38,6 +42,8 @@ enum Kept {
     Scalar(Value),
     Exists(bool),
     Set(Rc<Set>),
+    /// A quantified comparison's edges (`docs/sql-quantified-plan.md`, section 6).
+    Edges(Rc<Edges>),
     /// A subquery in `FROM`'s rows.
     Rows(Rc<Vec<Vec<Value>>>),
 }
@@ -146,6 +152,74 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
         let set = Rc::new(Set::of(values, by, env.collations));
         self.keep(subquery.id, Kept::Set(set.clone()));
         Ok(set)
+    }
+
+    fn edges(
+        &self,
+        subquery: &Subquery,
+        by: &By,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Rc<Edges>> {
+        if let Some(Kept::Edges(edges)) = self.kept(subquery.id) {
+            return Ok(edges);
+        }
+        let mut edges = Edges::default();
+        self.run(subquery, row, env, |mut result| {
+            let value = result
+                .pop()
+                .expect("a quantified comparison's subquery has one column");
+            edges.take(value, by, env.collations);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        let edges = Rc::new(edges);
+        self.keep(subquery.id, Kept::Edges(edges.clone()));
+        Ok(edges)
+    }
+
+    fn quantified(
+        &self,
+        subquery: &Subquery,
+        x: &Value,
+        how: &How<'_>,
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>> {
+        if !subquery.is_correlated() {
+            let edges = self.edges(subquery, how.by, row, env)?;
+            return edges.answer(x, how, span, env.collations);
+        }
+        // Correlated: until a value decides it, or for a NULL `x` the first row.
+        let (mut any, mut null, mut decided) = (false, false, false);
+        self.run(subquery, row, env, |mut result| {
+            any = true;
+            let value = result
+                .pop()
+                .expect("a quantified comparison's subquery has one column");
+            if x.is_null() {
+                return Ok(ControlFlow::Break(()));
+            }
+            match how
+                .decides(x, &value, span, env.collations)
+                .map_err(|e| *e)?
+            {
+                Some(true) => {
+                    decided = true;
+                    Ok(ControlFlow::Break(()))
+                }
+                Some(false) => Ok(ControlFlow::Continue(())),
+                None => {
+                    null = true;
+                    Ok(ControlFlow::Continue(()))
+                }
+            }
+        })?;
+        Ok(match (any, decided) {
+            (false, _) => Some(how.all),
+            (true, true) => Some(!how.all),
+            (true, false) => how.undecided(x.is_null() || null),
+        })
     }
 
     fn scalar(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Value> {

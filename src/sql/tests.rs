@@ -38,6 +38,7 @@ mod outer;
 mod params;
 mod picking;
 mod pipeline;
+mod quantified;
 mod ranges;
 mod reads;
 mod select;

@@ -777,6 +777,16 @@ pub(in crate::sql) enum Form {
     /// `column IN (subquery)`, uncorrelated, not negated: the set's values as points,
     /// read if they cost less than a scan.
     Set { subquery: Box<Subquery>, by: By },
+    /// `column op ANY (subquery)` or `column op ALL (subquery)`
+    /// (`docs/sql-quantified-plan.md`, section 7), uncorrelated, `op` one of `<`, `<=`,
+    /// `>` and `>=`: one bound, from the least or the greatest of the subquery's values
+    /// when the read opens.
+    Quantified {
+        subquery: Box<Subquery>,
+        op: CompareOp,
+        all: bool,
+        by: By,
+    },
 }
 
 /// A usable conjunct of a later table (section 9): the position of its column among the
@@ -795,7 +805,9 @@ impl Template {
     pub(in crate::sql) fn has_outer(&self) -> bool {
         let outer = |o: &Operand| matches!(o, Operand::Outer(_));
         match &self.form {
-            Form::Gives(_) | Form::Value { .. } | Form::Set { .. } => false,
+            Form::Gives(_) | Form::Value { .. } | Form::Set { .. } | Form::Quantified { .. } => {
+                false
+            }
             Form::Compare { .. } => true,
             Form::Between { low, high, .. } => outer(low) || outer(high),
             Form::In(list) => list.iter().any(|(o, _)| outer(o)),
@@ -807,7 +819,7 @@ impl Template {
     pub(in crate::sql) fn waits(&self) -> bool {
         match &self.form {
             Form::Gives(_) | Form::Compare { .. } => false,
-            Form::Value { .. } | Form::Set { .. } => true,
+            Form::Value { .. } | Form::Set { .. } | Form::Quantified { .. } => true,
             Form::Between { low, high, .. } => low.waits() || high.waits(),
             Form::In(list) => list.iter().any(|(o, _)| o.waits()),
         }
@@ -823,7 +835,7 @@ impl Template {
         match &self.form {
             Form::Gives(gives) => matches!(gives, Gives::Points(_)),
             Form::Compare { op, .. } | Form::Value { op, .. } => *op == CompareOp::Eq,
-            Form::Between { .. } | Form::Set { .. } => false,
+            Form::Between { .. } | Form::Set { .. } | Form::Quantified { .. } => false,
             Form::In(_) => true,
         }
     }
@@ -835,11 +847,13 @@ impl Template {
             Form::Gives(Gives::Lower(_)) => (true, false),
             Form::Gives(Gives::Upper(_)) => (false, true),
             Form::Gives(Gives::Both(..)) | Form::Between { .. } | Form::Set { .. } => (true, true),
-            Form::Compare { op, .. } | Form::Value { op, .. } => match op {
-                CompareOp::Gt | CompareOp::GtEq => (true, false),
-                CompareOp::Lt | CompareOp::LtEq => (false, true),
-                CompareOp::Eq | CompareOp::NotEq => (false, false),
-            },
+            Form::Compare { op, .. } | Form::Value { op, .. } | Form::Quantified { op, .. } => {
+                match op {
+                    CompareOp::Gt | CompareOp::GtEq => (true, false),
+                    CompareOp::Lt | CompareOp::LtEq => (false, true),
+                    CompareOp::Eq | CompareOp::NotEq => (false, false),
+                }
+            }
         }
     }
 }
@@ -940,6 +954,28 @@ pub(in crate::sql) fn template(
                 },
                 leaves: false,
             });
+        }
+        // `c op ANY (subquery)` or `c op ALL (subquery)` (`docs/sql-quantified-plan.md`,
+        // section 7): its range holds exactly the rows it is TRUE for, so it leaves the
+        // filter.
+        Bound::Quantified { operand, rest: q }
+            if !q.subquery.is_correlated()
+                && matches!(
+                    q.op,
+                    CompareOp::Lt | CompareOp::LtEq | CompareOp::Gt | CompareOp::GtEq
+                ) =>
+        {
+            let c = own(operand, start, n)?;
+            if !in_order(&columns[c], &q.by) {
+                return None;
+            }
+            let form = Form::Quantified {
+                subquery: q.subquery.clone(),
+                op: q.op,
+                all: q.all,
+                by: q.by.clone(),
+            };
+            (c, form)
         }
         _ => return None,
     };
@@ -1155,11 +1191,23 @@ fn best(
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) enum Made {
     /// A value makes a conjunct that is never TRUE: a NULL in a comparison or a
-    /// `BETWEEN`.
+    /// `BETWEEN`, a quantified comparison's `ANY` of no value or `ALL` over a NULL.
     Nothing,
-    /// Every row: a set whose points cost more than a scan, and no other range.
+    /// Every row: a set whose points cost more than a scan, or a quantified
+    /// comparison's `ALL` over no rows, and no other range.
     Scan,
     Ranges(Vec<Range>),
+}
+
+/// What a template gives once its values are in.
+enum Instance {
+    /// A usable conjunct.
+    Usable(Usable),
+    /// A conjunct that is never TRUE: the read reads nothing.
+    Never,
+    /// A conjunct that is TRUE for every row, a NULL in its column too: no bound from it
+    /// (`docs/sql-quantified-plan.md`, section 7, an `ALL` over no rows).
+    Always,
 }
 
 /// The ranges of `index`, of a table of `columns`, that `templates` (a [`Looked`]'s or a
@@ -1183,9 +1231,11 @@ pub(in crate::sql) fn ranges_for(
             set = Some((t.column, subquery, by));
             continue;
         }
+        // A conjunct TRUE for every row is left out of the walk, as one no index answers.
         match instantiate(t, &columns[t.column], row, env)? {
-            Some(u) => usable.push(Some(u)),
-            None => return Ok(Made::Nothing),
+            Instance::Usable(u) => usable.push(Some(u)),
+            Instance::Never => return Ok(Made::Nothing),
+            Instance::Always => usable.push(None),
         }
     }
     let collations = env.collations;
@@ -1239,13 +1289,16 @@ pub(in crate::sql) fn ranges_for(
 
 /// `t` with the values put in, of `row` for an outer column and of `env` for the others:
 /// what it gives, as [`usable`] would for the same conjunct with those values as
-/// constants. `None` for a NULL in a comparison or a `BETWEEN`. A set is not given here.
+/// constants. Never TRUE for a NULL in a comparison or a `BETWEEN`. A quantified
+/// comparison's bound comes from its edges (`docs/sql-quantified-plan.md`, section 7):
+/// never TRUE for an `ANY` of no value or an `ALL` over a NULL, TRUE for every row for an
+/// `ALL` over no rows. A set is not given here.
 fn instantiate(
     t: &Template,
     column: &Column,
     row: &[Value],
     env: &Env<'_>,
-) -> Result<Option<Usable>, Error> {
+) -> Result<Instance, Error> {
     let value = |operand: &Operand| -> Result<Value, Error> {
         Ok(match operand {
             Operand::Const(k) => k.clone(),
@@ -1262,11 +1315,11 @@ fn instantiate(
         Form::Gives(gives) => gives.clone(),
         Form::Compare { op, value: p, by } => match compared(*op, &row[*p], by) {
             Some(gives) => gives,
-            None => return Ok(None),
+            None => return Ok(Instance::Never),
         },
         Form::Value { op, value: v, by } => match compared(*op, &value(v)?, by) {
             Some(gives) => gives,
-            None => return Ok(None),
+            None => return Ok(Instance::Never),
         },
         Form::Between { low, high, by } => {
             let (low, high) = (value(low)?, value(high)?);
@@ -1274,7 +1327,7 @@ fn instantiate(
                 compared(CompareOp::GtEq, &low, &by[0]),
                 compared(CompareOp::LtEq, &high, &by[1]),
             ) else {
-                return Ok(None);
+                return Ok(Instance::Never);
             };
             let (Gives::Lower(lower), Gives::Upper(upper)) = (lower, upper) else {
                 unreachable!("`>=` gives a lower bound and `<=` an upper one");
@@ -1294,9 +1347,45 @@ fn instantiate(
             }
             Gives::Points(points)
         }
+        Form::Quantified {
+            subquery,
+            op,
+            all,
+            by,
+        } => {
+            let edges = (env.subqueries)
+                .edges(subquery, by, row, env)
+                .map_err(|e| *e)?;
+            // Over no rows `ANY` is TRUE for no row and `ALL` for every row; with a NULL
+            // among the values `ALL` is TRUE for none, and so is `ANY` of NULLs alone.
+            if !edges.rows() {
+                return Ok(if *all {
+                    Instance::Always
+                } else {
+                    Instance::Never
+                });
+            }
+            if *all && edges.null() {
+                return Ok(Instance::Never);
+            }
+            let Some((least, greatest)) = edges.ends() else {
+                return Ok(Instance::Never);
+            };
+            // `ANY` is TRUE from the least up or to the greatest; `ALL` above the greatest
+            // or below the least.
+            let edge = match (op, all) {
+                (CompareOp::Gt | CompareOp::GtEq, false)
+                | (CompareOp::Lt | CompareOp::LtEq, true) => least,
+                _ => greatest,
+            };
+            match compared(*op, edge, by) {
+                Some(gives) => gives,
+                None => return Ok(Instance::Never),
+            }
+        }
         Form::Set { .. } => unreachable!("a set's points are put in by `ranges_for`"),
     };
-    Ok(Some(Usable {
+    Ok(Instance::Usable(Usable {
         column: t.column,
         gives,
         leaves: t.leaves,

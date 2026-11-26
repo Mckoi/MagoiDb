@@ -1,0 +1,243 @@
+# x op ANY (subquery), x op SOME (subquery) and x op ALL (subquery)
+# (docs/sql-quantified-plan.md, sections 4 to 6), op one of the six comparisons: ANY is
+# TRUE if x op c is TRUE for some value c of the subquery's one column, ALL FALSE if it
+# is FALSE for some; over no rows ANY is FALSE and ALL TRUE, whatever x is, a NULL
+# included; else a comparison that is NULL makes the answer NULL. SOME is ANY, = ANY is
+# IN and <> ALL is NOT IN. Compared as x op c would be: an INTEGER against REALs as
+# numbers, TEXT by the collation rule with the item's collation as a sort key of it
+# takes it.
+
+setup shop {
+    CREATE TABLE x (id INTEGER PRIMARY KEY, v INTEGER);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, g INTEGER, c INTEGER);
+    INSERT INTO x VALUES (1, 5), (2, 10), (3, 15), (4, 20), (5, 25), (6, NULL);
+    INSERT INTO q VALUES (1, 2, 10), (2, 2, 20), (3, 3, 20), (4, 3, 20), (5, 4, 10), (6, 4, NULL), (7, 5, NULL), (8, 5, NULL);
+}
+
+# Group 2 of q holds 10 and 20.
+@setup shop
+test any-of-two-values {
+    SELECT id, v < ANY (SELECT c FROM q WHERE g = 2) AS lt, v <= ANY (SELECT c FROM q WHERE g = 2) AS le, v > ANY (SELECT c FROM q WHERE g = 2) AS gt, v >= ANY (SELECT c FROM q WHERE g = 2) AS ge, v <> ANY (SELECT c FROM q WHERE g = 2) AS ne, v = ANY (SELECT c FROM q WHERE g = 2) AS eq FROM x;
+    @columns id INTEGER, lt BOOLEAN, le BOOLEAN, gt BOOLEAN, ge BOOLEAN, ne BOOLEAN, eq BOOLEAN
+    @rows {
+        1, TRUE, TRUE, FALSE, FALSE, TRUE, FALSE
+        2, TRUE, TRUE, FALSE, TRUE, TRUE, TRUE
+        3, TRUE, TRUE, TRUE, TRUE, TRUE, FALSE
+        4, FALSE, TRUE, TRUE, TRUE, TRUE, TRUE
+        5, FALSE, FALSE, TRUE, TRUE, TRUE, FALSE
+        6, NULL, NULL, NULL, NULL, NULL, NULL
+    }
+}
+
+@setup shop
+test all-of-two-values {
+    SELECT id, v < ALL (SELECT c FROM q WHERE g = 2) AS lt, v <= ALL (SELECT c FROM q WHERE g = 2) AS le, v > ALL (SELECT c FROM q WHERE g = 2) AS gt, v >= ALL (SELECT c FROM q WHERE g = 2) AS ge, v = ALL (SELECT c FROM q WHERE g = 2) AS eq, v <> ALL (SELECT c FROM q WHERE g = 2) AS ne FROM x;
+    @columns id INTEGER, lt BOOLEAN, le BOOLEAN, gt BOOLEAN, ge BOOLEAN, eq BOOLEAN, ne BOOLEAN
+    @rows {
+        1, TRUE, TRUE, FALSE, FALSE, FALSE, TRUE
+        2, FALSE, TRUE, FALSE, FALSE, FALSE, FALSE
+        3, FALSE, FALSE, FALSE, FALSE, FALSE, TRUE
+        4, FALSE, FALSE, FALSE, TRUE, FALSE, FALSE
+        5, FALSE, FALSE, TRUE, TRUE, FALSE, TRUE
+        6, NULL, NULL, NULL, NULL, NULL, NULL
+    }
+}
+
+# Group 3 holds 20 twice: <> ANY is TRUE where some value differs, and = ALL where every
+# value is the operand. <> ANY is not NOT IN.
+@setup shop
+test one-value-twice {
+    SELECT id, v <> ANY (SELECT c FROM q WHERE g = 3) AS ne_any, v = ALL (SELECT c FROM q WHERE g = 3) AS eq_all, v NOT IN (SELECT c FROM q WHERE g = 2) AS not_in, v <> ANY (SELECT c FROM q WHERE g = 2) AS ne_any_2 FROM x;
+    @columns id INTEGER, ne_any BOOLEAN, eq_all BOOLEAN, not_in BOOLEAN, ne_any_2 BOOLEAN
+    @rows {
+        1, TRUE, FALSE, TRUE, TRUE
+        2, TRUE, FALSE, FALSE, TRUE
+        3, TRUE, FALSE, TRUE, TRUE
+        4, FALSE, TRUE, FALSE, TRUE
+        5, TRUE, FALSE, TRUE, TRUE
+        6, NULL, NULL, NULL, NULL
+    }
+}
+
+# Group 4 holds 10 and a NULL: decided where 10 decides, else NULL.
+@setup shop
+test a-value-and-a-null {
+    SELECT id, v < ANY (SELECT c FROM q WHERE g = 4) AS lt_any, v > ANY (SELECT c FROM q WHERE g = 4) AS gt_any, v < ALL (SELECT c FROM q WHERE g = 4) AS lt_all, v > ALL (SELECT c FROM q WHERE g = 4) AS gt_all, v <> ANY (SELECT c FROM q WHERE g = 4) AS ne_any, v = ALL (SELECT c FROM q WHERE g = 4) AS eq_all FROM x;
+    @columns id INTEGER, lt_any BOOLEAN, gt_any BOOLEAN, lt_all BOOLEAN, gt_all BOOLEAN, ne_any BOOLEAN, eq_all BOOLEAN
+    @rows {
+        1, TRUE, NULL, NULL, FALSE, TRUE, FALSE
+        2, NULL, NULL, FALSE, FALSE, NULL, NULL
+        3, NULL, TRUE, FALSE, NULL, TRUE, FALSE
+        4, NULL, TRUE, FALSE, NULL, TRUE, FALSE
+        5, NULL, TRUE, FALSE, NULL, TRUE, FALSE
+        6, NULL, NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT id FROM x WHERE v > ALL (SELECT c FROM q WHERE g = 4);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM x WHERE NOT (v > ALL (SELECT c FROM q WHERE g = 4));
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM x WHERE v > ALL (SELECT c FROM q WHERE g = 4 AND c IS NOT NULL);
+    @columns id INTEGER
+    @rows {
+        3
+        4
+        5
+    }
+}
+
+# Group 5 holds NULLs alone, and group 1 nothing: over no rows ANY is FALSE and ALL TRUE,
+# a NULL operand's too.
+@setup shop
+test nulls-alone-and-no-rows {
+    SELECT id, v > ANY (SELECT c FROM q WHERE g = 5) AS any_nulls, v = ALL (SELECT c FROM q WHERE g = 5) AS all_nulls, v > ANY (SELECT c FROM q WHERE g = 1) AS any_none, v < ALL (SELECT c FROM q WHERE g = 1) AS all_none, v = ALL (SELECT c FROM q WHERE g = 1) AS eq_all_none, v <> ANY (SELECT c FROM q WHERE g = 1) AS ne_any_none FROM x WHERE id IN (1, 6);
+    @columns id INTEGER, any_nulls BOOLEAN, all_nulls BOOLEAN, any_none BOOLEAN, all_none BOOLEAN, eq_all_none BOOLEAN, ne_any_none BOOLEAN
+    @rows {
+        1, NULL, NULL, FALSE, TRUE, TRUE, FALSE
+        6, NULL, NULL, FALSE, TRUE, TRUE, FALSE
+    }
+    SELECT id FROM x WHERE v > ALL (SELECT c FROM q WHERE g = 1);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+        6
+    }
+    SELECT count(*) FROM x WHERE v <= ANY (SELECT c FROM q WHERE g = 1);
+    @columns "count(*)" INTEGER
+    @rows {
+        0
+    }
+}
+
+@setup shop
+test some-is-any {
+    SELECT id FROM x WHERE v < SOME (SELECT c FROM q WHERE g = 2);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+    }
+    SELECT id FROM x WHERE v = some (SELECT c FROM q WHERE g = 2);
+    @columns id INTEGER
+    @rows {
+        2
+        4
+    }
+    SELECT id FROM x WHERE v != ALL (SELECT c FROM q WHERE g = 2);
+    @columns id INTEGER
+    @rows {
+        1
+        3
+        5
+    }
+}
+
+setup kinds {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, n TEXT COLLATE nocase, b BLOB, l BOOLEAN);
+    INSERT INTO f VALUES (1, 1, 1.5, 'a', 'a', x'01', FALSE), (2, 3, 2.5, 'B', 'B', x'03', TRUE);
+}
+
+# An INTEGER against REALs and a REAL against INTEGERs, exactly, as numbers.
+@setup kinds
+test numbers-of-the-two-types {
+    SELECT 2 > ALL (SELECT r FROM f) AS a, 3 > ALL (SELECT r FROM f) AS b, 2 > ANY (SELECT r FROM f) AS c, 1.5 < ALL (SELECT i FROM f) AS d, 0.5 < ALL (SELECT i FROM f) AS e, 3.0 = ALL (SELECT i FROM f WHERE id = 2) AS g FROM f WHERE id = 1;
+    @columns a BOOLEAN, b BOOLEAN, c BOOLEAN, d BOOLEAN, e BOOLEAN, g BOOLEAN
+    @rows {
+        FALSE, TRUE, TRUE, FALSE, TRUE, TRUE
+    }
+}
+
+# TEXT by the collation rule: n is nocase, so its least is 'a' and its greatest 'B'; s is
+# binary, where 'B' is below 'a'. A written COLLATE is the comparison's.
+@setup kinds
+test the-collations {
+    SELECT 'aa' > ANY (SELECT n FROM f) AS a, 'A' < ALL (SELECT n FROM f) AS b, 'A' < ALL (SELECT s FROM f) AS c, 'b' > ALL (SELECT n FROM f) AS d, 'A' COLLATE binary < ALL (SELECT n FROM f) AS e, 'A' = ANY (SELECT n FROM f) AS g FROM f WHERE id = 1;
+    @columns a BOOLEAN, b BOOLEAN, c BOOLEAN, d BOOLEAN, e BOOLEAN, g BOOLEAN
+    @rows {
+        TRUE, FALSE, TRUE, FALSE, TRUE, TRUE
+    }
+    SELECT id FROM f WHERE s > ALL (SELECT n FROM f);
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "two columns of different collations compared: write `COLLATE`"
+    SELECT id FROM f WHERE s COLLATE nocase >= ALL (SELECT n FROM f);
+    @columns id INTEGER
+    @rows {
+        2
+    }
+}
+
+@setup kinds
+test blobs-and-booleans {
+    SELECT x'02' > ANY (SELECT b FROM f) AS a, x'02' < ALL (SELECT b FROM f) AS b, TRUE >= ALL (SELECT l FROM f) AS c, FALSE = ALL (SELECT l FROM f) AS d FROM f WHERE id = 1;
+    @columns a BOOLEAN, b BOOLEAN, c BOOLEAN, d BOOLEAN
+    @rows {
+        TRUE, FALSE, TRUE, FALSE
+    }
+}
+
+# Its type is BOOLEAN, a select item is named by its text, and it stands wherever an
+# expression does.
+@setup shop
+test in-each-clause {
+    SELECT v > ALL (SELECT c FROM q WHERE g = 2) FROM x WHERE id = 5;
+    @columns "v > ALL (SELECT c FROM q WHERE g = 2)" BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT x.id FROM x JOIN q ON q.id = x.id AND x.v > ALL (SELECT c FROM q WHERE g = 2);
+    @columns id INTEGER
+    @rows {
+        5
+    }
+    SELECT g, count(*) FROM q GROUP BY g HAVING count(*) >= ALL (SELECT count(*) FROM q GROUP BY g);
+    @columns g INTEGER, "count(*)" INTEGER
+    @rows {
+        2, 2
+        3, 2
+        4, 2
+        5, 2
+    }
+    SELECT id FROM x WHERE id <= 5 ORDER BY v > ANY (SELECT c FROM q WHERE g = 2) DESC, id;
+    @columns id INTEGER
+    @rows ordered {
+        3
+        4
+        5
+        1
+        2
+    }
+    SELECT id, coalesce(v > ALL (SELECT c FROM q WHERE g = 2), FALSE) AS k FROM x WHERE id IN (5, 6);
+    @columns id INTEGER, k BOOLEAN
+    @rows {
+        5, TRUE
+        6, FALSE
+    }
+    SELECT count(*) FROM x GROUP BY v > ALL (SELECT c FROM q WHERE g = 2);
+    @columns "count(*)" INTEGER
+    @rows {
+        1
+        1
+        4
+    }
+}
+
+# Nested: the values of q above every operand under 15 that is below some value of group
+# 4, and the operands at or above them all.
+@setup shop
+test nested {
+    SELECT id FROM x WHERE v >= ALL (SELECT c FROM q WHERE c > ALL (SELECT v FROM x WHERE v < ANY (SELECT c FROM q WHERE g = 4)));
+    @columns id INTEGER
+    @rows {
+        4
+        5
+    }
+}

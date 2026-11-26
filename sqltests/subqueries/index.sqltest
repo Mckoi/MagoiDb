@@ -120,3 +120,152 @@ test a-captured-value {
         NULL, NULL
     }
 }
+
+# A quantified comparison's bound (docs/sql-quantified-plan.md, section 7): from the least
+# or the greatest value when the read opens; nothing for an ANY of no value or an ALL
+# over a NULL; every row, a NULL in the column too, for an ALL over no rows. Each on
+# p and on its twin q.
+@setup twins
+test quantified-comparisons {
+    CREATE TABLE w (x INTEGER);
+    CREATE TABLE z (x INTEGER);
+    INSERT INTO w VALUES (3), (6);
+    SELECT id FROM p WHERE a > ANY (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        4
+        5
+        6
+        7
+        8
+        9
+    }
+    SELECT id FROM q WHERE a > ANY (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        4
+        5
+        6
+        7
+        8
+        9
+    }
+    SELECT id FROM p WHERE a < ALL (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM q WHERE a < ALL (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM p WHERE a >= ALL (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        6
+        7
+        8
+        9
+    }
+    SELECT id FROM q WHERE a >= ALL (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        6
+        7
+        8
+        9
+    }
+    SELECT id FROM p WHERE a <= SOME (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+        6
+    }
+    SELECT id FROM q WHERE a <= SOME (SELECT x FROM w);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+        6
+    }
+    SELECT id FROM p WHERE a > ANY (SELECT x FROM z);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM q WHERE a > ANY (SELECT x FROM z);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM p WHERE a < ANY (SELECT x FROM v WHERE x IS NULL);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM q WHERE a < ANY (SELECT x FROM v WHERE x IS NULL);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM p WHERE a > ALL (SELECT x FROM v);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM q WHERE a > ALL (SELECT x FROM v);
+    @columns id INTEGER
+    @rows {}
+    SELECT id FROM p WHERE a > ALL (SELECT x FROM z);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+        6
+        7
+        8
+        9
+        10
+    }
+    SELECT id FROM q WHERE a > ALL (SELECT x FROM z);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+        6
+        7
+        8
+        9
+        10
+    }
+    SELECT id FROM p WHERE k = 1 AND b > ALL (SELECT x FROM w WHERE x < 5);
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    SELECT id FROM q WHERE k = 1 AND b > ALL (SELECT x FROM w WHERE x < 5);
+    @columns id INTEGER
+    @rows {
+        4
+    }
+    SELECT id FROM p WHERE k = 1 AND b <= ALL (SELECT x FROM z);
+    @columns id INTEGER
+    @rows {
+        1
+        4
+        7
+    }
+    SELECT id FROM q WHERE k = 1 AND b <= ALL (SELECT x FROM z);
+    @columns id INTEGER
+    @rows {
+        1
+        4
+        7
+    }
+}

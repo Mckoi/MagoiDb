@@ -365,3 +365,31 @@ test in-subqueries {
         1
     }
 }
+
+# A parameter on each side of a quantified comparison (docs/sql-quantified-plan.md,
+# section 2), numbered by where it stands in the text.
+@setup one
+test in-a-quantified-comparison {
+    @params 0, 'a'
+    SELECT x FROM one WHERE ? < ALL (SELECT x FROM one WHERE t = ?);
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 5, 'b'
+    SELECT x FROM one WHERE ? < ALL (SELECT x FROM one WHERE t = ?);
+    @columns x INTEGER
+    @rows {
+        1
+    }
+    @params 5, 'a'
+    SELECT x FROM one WHERE ? < ALL (SELECT x FROM one WHERE t = ?);
+    @columns x INTEGER
+    @rows {}
+    @params 2
+    SELECT x FROM one WHERE x <= ANY (SELECT ?1 FROM one) AND ?1 > ALL (SELECT x FROM one);
+    @columns x INTEGER
+    @rows {
+        1
+    }
+}

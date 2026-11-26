@@ -4,8 +4,8 @@ use crate::ast::{
     AlterAction, AlterTable, Assignment, BinaryOp, ColumnConstraint, ColumnConstraintKind,
     ColumnDef, CompoundOp, CompoundSelect, CreateIndex, CreateTable, CreateView, DataType, Delete,
     DropIndex, DropTable, DropView, Expr, ExprKind, FromItem, FunctionArgs, Ident, IndexedColumn,
-    Insert, InsertSource, Join, JoinKind, Limit, LogicalOp, OrderByItem, QualifiedName, Query,
-    Reference, ReferentialAction, Select, SelectItem, SortOrder, Statement, TableConstraint,
+    Insert, InsertSource, Join, JoinKind, Limit, LogicalOp, OrderByItem, QualifiedName, Quantifier,
+    Query, Reference, ReferentialAction, Select, SelectItem, SortOrder, Statement, TableConstraint,
     TableConstraintKind, TableRef, UnaryOp, Update,
 };
 use crate::lexer::{self, Keyword, Token, TokenKind};
@@ -24,7 +24,9 @@ use crate::{ParseError, Span};
 //   unary -
 //
 // The binary operators are rows of `infix_binding_power`. The constants
-// below place the others on the same scale.
+// below place the others on the same scale. A comparison followed by `ANY`,
+// `SOME` or `ALL` and a subquery (`parse_quantified`) is on its comparison's
+// level.
 
 /// The operand of a prefix `NOT` takes everything tighter than `AND`.
 const NOT_BINDING_POWER: u8 = 5;
@@ -66,6 +68,26 @@ fn keyword_operator_power(kind: &TokenKind) -> Option<u8> {
             | Keyword::Between,
         ) => Some(EQUALITY_BINDING_POWER),
         TokenKind::Keyword(Keyword::Collate) => Some(COLLATE_BINDING_POWER),
+        _ => None,
+    }
+}
+
+/// The comparison `kind` stands for, with its left binding power: one of the
+/// six, which a quantifier may follow.
+fn comparison(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
+    match infix_binding_power(kind)? {
+        (
+            Infix::Binary(
+                op @ (BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq),
+            ),
+            left_power,
+            _,
+        ) => Some((op, left_power)),
         _ => None,
     }
 }
@@ -1262,7 +1284,7 @@ impl<'a> Parser<'a> {
         let (mut left, mut height) = self.parse_prefix()?;
         loop {
             let next = &self.peek().kind;
-            if let Some(power) = keyword_operator_power(next) {
+            if let Some(power) = self.keyword_operator_power() {
                 if power < min_binding_power {
                     break;
                 }
@@ -1281,6 +1303,64 @@ impl<'a> Parser<'a> {
         Ok((left, height))
     }
 
+    /// The binding power of the operator the next tokens start, if it is not
+    /// plain `expr op expr`: a keyword operator (`keyword_operator_power`), or
+    /// a comparison followed by a quantifier, which has the comparison's left
+    /// power. The quantified comparison goes through `parse_keyword_operator`,
+    /// as the keyword operators do, so that the Pratt loop's frame, which is on
+    /// the stack once a level of nesting, holds nothing more for it.
+    fn keyword_operator_power(&self) -> Option<u8> {
+        let next = &self.peek().kind;
+        keyword_operator_power(next).or_else(|| {
+            let (_, left_power) = comparison(next)?;
+            self.quantifier_at(1).then_some(left_power)
+        })
+    }
+
+    /// Whether a quantifier stands `offset` tokens ahead: the keyword `ALL`,
+    /// or a bare `any` or `some`, in any ASCII case, with `(` after it.
+    /// Neither word is reserved: before anything but `(`, or quoted, it is a
+    /// name, and anywhere but after a comparison too.
+    fn quantifier_at(&self, offset: usize) -> bool {
+        *self.peek_at(offset) == TokenKind::Keyword(Keyword::All)
+            || (self.word_at(offset, "ANY") || self.word_at(offset, "SOME"))
+                && *self.peek_at(offset + 1) == TokenKind::LParen
+    }
+
+    /// Parses `op quantifier (subquery)` after `left`, the next token the
+    /// comparison `op` and a quantifier after it, as
+    /// [`Self::keyword_operator_power`] has found. The node stands where the
+    /// comparison would, with the same left operand, so it has the
+    /// comparison's precedence. `SOME` is `ANY`.
+    fn parse_quantified(
+        &mut self,
+        left: Box<Expr>,
+        left_height: usize,
+    ) -> Result<Parsed, ParseError> {
+        let operator = self.bump();
+        let Some((op, _)) = comparison(&operator.kind) else {
+            unreachable!("a quantifier follows a comparison");
+        };
+        let operator = operator.span;
+        let quantifier = if self.eat_keyword(Keyword::All) {
+            Quantifier::All
+        } else {
+            self.bump(); // ANY or SOME
+            Quantifier::Any
+        };
+        let open = self.expect(&TokenKind::LParen, "`(`")?;
+        let (subquery, subquery_height, close) = self.parse_subquery(open.span)?;
+        let height = node_height(left_height.max(subquery_height), operator)?;
+        let span = Span::new(left.span.start, close.end);
+        let kind = ExprKind::Quantified {
+            left,
+            op,
+            quantifier,
+            subquery,
+        };
+        Ok((self.boxes.node(kind, span), height))
+    }
+
     /// Parses a keyword operator and whatever it takes, after its left
     /// operand `expr`. The next token is one `keyword_operator_power` accepts.
     fn parse_keyword_operator(
@@ -1288,6 +1368,9 @@ impl<'a> Parser<'a> {
         expr: Box<Expr>,
         expr_height: usize,
     ) -> Result<Parsed, ParseError> {
+        if comparison(&self.peek().kind).is_some() {
+            return self.parse_quantified(expr, expr_height);
+        }
         if self.at_keyword(Keyword::Is) {
             return self.parse_is(expr, expr_height);
         }
@@ -1739,8 +1822,14 @@ impl<'a> Parser<'a> {
     /// `IF`, `KEY` and the like). It must be written bare, in any ASCII case;
     /// quoted, it is a name. `word` is given in upper case.
     fn at_word(&self, word: &str) -> bool {
+        self.word_at(0, word)
+    }
+
+    /// Whether the token `offset` places ahead is the contextual word `word`,
+    /// as [`Self::at_word`] tests the next.
+    fn word_at(&self, offset: usize, word: &str) -> bool {
         matches!(
-            &self.peek().kind,
+            self.peek_at(offset),
             TokenKind::Ident { name, quoted: false } if name.eq_ignore_ascii_case(word)
         )
     }

@@ -207,6 +207,18 @@ fn held_looked_up_and_read_again() {
         names(&loops(&tx, text, &chosen(&[10, 200_000]))),
         ["y", "x"]
     );
+    // The same turning on a quantified comparison's share (`docs/sql-quantified-plan.md`,
+    // section 8): a quarter of 1,500,000 rows is held, a half is read again.
+    let text = "SELECT * FROM y, x WHERE x.v > ALL (SELECT w FROM y)";
+    assert_eq!(
+        names(&loops(&tx, text, &chosen(&[10, 1_500_000]))),
+        ["y", "x"]
+    );
+    let text = "SELECT * FROM y, x WHERE x.v <> ANY (SELECT w FROM y)";
+    assert_eq!(
+        names(&loops(&tx, text, &chosen(&[10, 1_500_000]))),
+        ["x", "y"]
+    );
     // A tie goes to the order written.
     let text = "SELECT * FROM x, y";
     assert_eq!(names(&loops(&tx, text, &chosen(&[50, 50]))), ["x", "y"]);
@@ -303,6 +315,16 @@ fn the_share_of_each_form() {
         ("p.k <> 1", 0.5),
         ("p.k = p.id", 0.5),
         ("p.k + 1 = 2", 0.5),
+        // Quantified comparisons (`docs/sql-quantified-plan.md`, section 8): a bound's
+        // as a comparison with a value, `= ANY` an `IN`'s, the rest a half.
+        ("p.k > ALL (SELECT k FROM q)", 0.25),
+        ("p.k <= ANY (SELECT k FROM q)", 0.25),
+        ("p.k = ANY (SELECT k FROM q)", 10.0 / 100.0),
+        ("p.k <> ALL (SELECT k FROM q)", 0.5),
+        ("p.k = ALL (SELECT k FROM q)", 0.5),
+        ("p.k <> ANY (SELECT k FROM q)", 0.5),
+        ("p.k + 1 > ALL (SELECT k FROM q)", 0.5),
+        ("p.k > ALL (SELECT k FROM q WHERE q.id = p.id)", 0.5),
     ] {
         let text = format!("SELECT * FROM p, q WHERE {conjunct}");
         let plan = plan_with(&tx, &text, &super::joins::given(&[0, 1], Reads::Held));

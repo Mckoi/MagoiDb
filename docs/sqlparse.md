@@ -1,6 +1,6 @@
 # The SQL parser (`sqlparse`)
 
-`sqlparse` is a workspace member crate (`sqlparse/`) that parses one statement of a simplified SQL dialect into an AST: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`), one of seven statements that change a schema (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`), or `COMMIT` or `ROLLBACK`. It only parses. It does not plan or run anything. The SQL layer, `db::sql`, turns its AST into calls on the table model (`db::model::tables`) for `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX`, runs a query on one table (`SELECT` of `*`, `t.*` and expressions, `FROM` one table, an optional `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET`), and runs `INSERT`, `UPDATE` and `DELETE` on one table through the model's batch calls, an `UPDATE` and a `DELETE` with the same tail, giving each expression a type and a value, calls of seventeen scalar functions and `LIKE` with `ESCAPE` among them; it refuses every other statement, an aggregate, `REGEXP` and a subquery (`docs/client/sql.md`). What a value means, which the parser leaves open, is settled there: a BOOLEAN is not a number, `- -9223372036854775808` overflows, and how a bare `?` is numbered.
+`sqlparse` is a workspace member crate (`sqlparse/`) that parses one statement of a simplified SQL dialect into an AST: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`), one of seven statements that change a schema (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`), or `COMMIT` or `ROLLBACK`. It only parses. It does not plan or run anything. The SQL layer, `db::sql`, turns its AST into calls on the table model (`db::model::tables`) for `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and `DROP INDEX`, runs a query (`SELECT [DISTINCT]` of `*`, `t.*` and expressions, `FROM` tables, system tables and subqueries joined by a comma, `CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`, an optional `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT` and `OFFSET`), and runs `INSERT`, `UPDATE` and `DELETE` on one table through the model's batch calls, an `UPDATE` and a `DELETE` with the same tail, giving each expression a type and a value: calls of seventeen scalar functions and five aggregates, `LIKE` with `ESCAPE`, and subqueries as a value, under `EXISTS`, after `IN` and in a quantified comparison among them; it refuses every other statement, `FULL JOIN`, `UNION`, `REGEXP` and a subquery in a `LIMIT` or an `OFFSET` (`docs/client/sql.md`). What a value means, which the parser leaves open, is settled there: a BOOLEAN is not a number, `- -9223372036854775808` overflows, and how a bare `?` is numbered.
 
 The dialect is its own. It keeps SQLite's operator precedence, and SQLite is the reference it is checked against, but SQLite's behaviour is not the target: where the dialect departs from it, the departure is a choice, listed under [Departures from SQLite](#departures-from-sqlite), and not a defect.
 
@@ -206,12 +206,14 @@ and these operators. **Precedence follows SQLite**, loosest first:
 | `OR` | |
 | `AND` | |
 | `NOT` | prefix |
-| `=` `<>` `!=`, `IS [NOT] NULL / TRUE / FALSE`, postfix `ISNULL` and `NOTNULL`, `[NOT] IN (expr, ...)`, `[NOT] IN (query)`, `[NOT] LIKE pattern [ESCAPE expr]`, `[NOT] REGEXP pattern`, `[NOT] BETWEEN low AND high` | the `IN` list may be empty |
-| `<` `<=` `>` `>=` | tighter than `=`, so `a = b < c` is `a = (b < c)` |
+| `=` `<>` `!=`, `IS [NOT] NULL / TRUE / FALSE`, postfix `ISNULL` and `NOTNULL`, `[NOT] IN (expr, ...)`, `[NOT] IN (query)`, `[NOT] LIKE pattern [ESCAPE expr]`, `[NOT] REGEXP pattern`, `[NOT] BETWEEN low AND high`, and `=` `<>` `!=` followed by `ANY`, `SOME` or `ALL` and `(query)` | the `IN` list may be empty |
+| `<` `<=` `>` `>=`, and each followed by `ANY`, `SOME` or `ALL` and `(query)` | tighter than `=`, so `a = b < c` is `a = (b < c)` |
 | `+` `-` | |
 | `*` `/` | |
 | `COLLATE name` | postfix; the name is an identifier, quoted or not |
 | `-` | prefix |
+
+**A quantified comparison**, `expr op ANY (query)`, `expr op SOME (query)` or `expr op ALL (query)`, is one of the six comparisons followed by a quantifier and a parenthesised query; `SOME` is another spelling of `ANY` and leaves no trace in the tree (`ExprKind::Quantified`, `Quantifier::Any`). It is built where the comparison would be, with the same left operand, so it has its comparison's precedence: `a + 1 > ALL (...)` is `(a + 1) > ALL (...)`, `a = b > ANY (...)` is `a = (b > ANY (...))`, `a = b = ANY (...)` is `(a = b) = ANY (...)`, and `NOT a = ANY (...)` is `NOT (a = ANY (...))`. Its subquery ends it, so an operator after it takes it whole, as after an `IN`: `a = ANY (...) < c` is `(a = ANY (...)) < c`. The quantifier stands on the right only, after a comparison only (`a + ALL (...)` and `a LIKE ANY (...)` are errors), and there is no `NOT` form. What follows the quantifier is `(`, then a query that starts with `SELECT`, then `)`: there is no list form (`a = ANY (1, 2)` is ``expected `SELECT`, found `1` ``; write `IN (1, 2)`), and no second pair of parentheses as `IN` takes (`a = ANY ((SELECT ...))` is an error too). An `=` of a `SET` is an assignment, not a comparison, so `SET a = ANY (SELECT ...)` is an error and `SET a = b = ANY (SELECT ...)` assigns the quantified comparison. A quantified comparison's subquery is a subquery like any other: it counts against the depth limits as an `IN`'s does.
 
 Binary operators are left-associative. `AND` and `OR` chains have no length limit. What an operand may be combined with (a blob added to a number, a BOOLEAN compared with an integer) is not the parser's business: `x'01' + 1` parses, as `'a' + 1` does.
 
@@ -226,9 +228,10 @@ Some words are deliberately **not** reserved, because they are common names. The
 - `IF`, after `CREATE TABLE`, `CREATE [UNIQUE] INDEX`, `CREATE VIEW`, `DROP TABLE`, `DROP INDEX` and `DROP VIEW`;
 - `VIEW`, after `CREATE` and after `DROP`;
 - `RENAME`, after the table of `ALTER TABLE`, and `COLUMN`, after its `ADD`, `DROP` and `RENAME`;
-- `NO`, `ACTION`, `CASCADE` and `RESTRICT`, after `ON DELETE` and `ON UPDATE`.
+- `NO`, `ACTION`, `CASCADE` and `RESTRICT`, after `ON DELETE` and `ON UPDATE`;
+- `ANY` and `SOME`, directly after one of the six comparisons and directly before `(`, where they are the quantifier of a quantified comparison (`ALL` is reserved). So `SELECT any FROM some WHERE any = 1`, `x = any`, `x = some.c` and `x = "any"(1)` take them as names, and so does a call `any(1)` anywhere but after a comparison; `x = any(1)` is an error, ``expected `SELECT`, found `1` ``.
 
-No name can stand after `CREATE` or `DROP`, so a bare `VIEW` there is always the word, and `CREATE "view" v ...` is an error. Where a name could stand too (`IF`, `COLUMN`), the bare word is always the word: `CREATE TABLE if (a INTEGER)`, `DROP TABLE if`, `CREATE VIEW if AS ...` and `DROP VIEW if` are errors, and `ALTER TABLE t ADD column INTEGER` adds a column called `INTEGER` with no type, an error. SQLite reads them the same way; it refuses the `if` ones too, and takes the `ALTER TABLE`, since it needs no type. After `IF NOT EXISTS` or `IF EXISTS` a name is looked for, so `DROP TABLE IF EXISTS if` drops a table called `if`.
+No name can stand after `CREATE` or `DROP`, so a bare `VIEW` there is always the word, and `CREATE "view" v ...` is an error. Where a name could stand too (`IF`, `COLUMN`, `ANY` and `SOME` before `(`), the bare word is always the word: `CREATE TABLE if (a INTEGER)`, `DROP TABLE if`, `CREATE VIEW if AS ...` and `DROP VIEW if` are errors, and `ALTER TABLE t ADD column INTEGER` adds a column called `INTEGER` with no type, an error. SQLite reads them the same way; it refuses the `if` ones too, and takes the `ALTER TABLE`, since it needs no type. After `IF NOT EXISTS` or `IF EXISTS` a name is looked for, so `DROP TABLE IF EXISTS if` drops a table called `if`.
 
 ## Departures from SQLite
 
@@ -275,6 +278,7 @@ Chosen, not found by accident. The one-off checks against SQLite 3.50.4 recorded
 | Rows of `VALUES` of different lengths, and a row longer than the column list, refused after parsing | Parsed; the SQL layer refuses them |
 | A qualifier on the table after `ON` in `CREATE INDEX` and after `REFERENCES`, refused | Accepted |
 | A column as `s.t.c` | An error; `s.t.*` is an error in both |
+| No quantified comparison: `x = ANY (SELECT ...)` and `x > ALL (SELECT ...)` are syntax errors, and `x = any(1)` is a call of a function named `any` (which SQLite has none of) | `ANY`, `SOME` and `ALL` after a comparison take a subquery (`x = any(1)` is an error); the SQL standard's meaning, as PostgreSQL has it |
 | `KEY`, `COLUMN`, `IF` and the like are names anywhere a name fits and reading them as the word fails | The same words, by position: each is the word wherever the grammar looks for it. The results agree wherever the check ran them, but where a departure above decides: `ALTER TABLE t ADD column INTEGER` (a column with no type) and `(a INTEGER, constraint INTEGER)` (`CONSTRAINT name` with nothing after it) |
 
 ## Not supported

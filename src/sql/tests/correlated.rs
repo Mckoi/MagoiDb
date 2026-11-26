@@ -36,6 +36,10 @@ fn subqueries(bound: &Bound) -> Vec<&crate::sql::expr::Subquery> {
                 stack.push(operand);
                 found.push(&**subquery);
             }
+            Bound::Quantified { operand, rest } => {
+                stack.push(operand);
+                found.push(&*rest.subquery);
+            }
             Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
                 stack.push(left);
                 stack.push(right);
@@ -246,6 +250,55 @@ fn a_conjunct_in_a_join() {
     assert_eq!((note::runs(), got.len()), (3, 4));
     // Waiting for an outer join's group: it sees the group's NULLs.
     let text = "SELECT a.id, c.id FROM a LEFT JOIN c ON c.id = a.id WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.y = c.z)";
+    assert_eq!(
+        sorted(query(&mut tx, text)),
+        sorted(vec![
+            vec![Value::Integer(1), Value::Integer(1)],
+            vec![Value::Integer(2), Value::Integer(2)],
+            vec![Value::Integer(3), Value::Null],
+        ])
+    );
+}
+
+/// A quantified comparison naming an outer column (`docs/sql-quantified-plan.md`,
+/// section 5): its captures in the plan; a conjunct that holds one placed at the tables
+/// it reads, by every order and read; waiting for an outer join's group.
+#[test]
+fn a_quantified_comparison() {
+    let (_c, _magoi, db) = setup_tables("sql_correlated_quantified");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let text = "SELECT a.x > ALL (SELECT y / 10 FROM b WHERE b.a_id = a.id AND b.y > a.id) FROM a";
+    let plan = node(&tx, text);
+    let subs = subqueries(first_output(&plan));
+    assert_eq!(subs[0].captures, [Capture::Column(0)]);
+    assert!(
+        format!("{plan:?}")
+            .contains("Quantified { operand: Column(1), rest: Quantified { op: Gt, all: true")
+    );
+    // `a.x` is 10, 20 and 30; `b.y / 10` of `a`'s rows 10 and 20, 30, and none.
+    let text = "SELECT id, x >= ALL (SELECT y / 10 FROM b WHERE b.a_id = a.id) FROM a ORDER BY id";
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            vec![Value::Integer(1), Value::Boolean(false)],
+            vec![Value::Integer(2), Value::Boolean(false)],
+            vec![Value::Integer(3), Value::Boolean(true)],
+        ]
+    );
+    // Placed at the tables it reads: the same rows by every order and read.
+    let text =
+        "SELECT a.id, c.id FROM a, c WHERE c.z * 20 < ANY (SELECT y FROM b WHERE b.a_id = a.id)";
+    let want = sorted(query(&mut tx, text));
+    assert_eq!(want, sorted(rows_of(&[&[1, 1], &[1, 2], &[2, 1], &[2, 2]])));
+    for order in [[0, 1], [1, 0]] {
+        for reads in [Reads::Held, Reads::Lookups, Reads::Chosen] {
+            let got = rows_with(&mut tx, text, &given(&order, reads), 16, u64::MAX).unwrap();
+            assert_eq!(sorted(got), want, "{order:?} {reads:?}");
+        }
+    }
+    // Waiting for an outer join's group: `c`'s NULLs, `ALL` over no rows TRUE.
+    let text = "SELECT a.id, c.id FROM a LEFT JOIN c ON c.id = a.id WHERE c.z > ALL (SELECT y FROM b WHERE b.y = c.z)";
     assert_eq!(
         sorted(query(&mut tx, text)),
         sorted(vec![

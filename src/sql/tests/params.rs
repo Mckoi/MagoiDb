@@ -161,3 +161,43 @@ fn parameters_in_subqueries() {
     let third = Params::positional([int(1000), int(0)]).named(":n", int(300));
     assert_eq!(rows(&mut tx, &third), [[int(1), int(300)]]);
 }
+
+/// A parameter in a quantified comparison's operand and in its subquery
+/// (`docs/sql-quantified-plan.md`, section 2), numbered by the text, each bound once.
+#[test]
+fn parameters_in_a_quantified_comparison() {
+    let (_c, _magoi, db) = setup_tables("sql_params_quantified");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER)",
+        "CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER, y INTEGER)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+        "INSERT INTO b VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(text).unwrap(), &Params::new()).unwrap();
+    }
+    let prepared = sql::prepare(
+        "SELECT id FROM a WHERE x * ? > ALL (SELECT y FROM b WHERE y < ?) AND ?3 <= ANY (SELECT y FROM b WHERE b.a_id = a.id) ORDER BY id",
+    )
+    .unwrap();
+    let rows = |tx: &mut _, p: &Params| sql::execute(tx, &prepared, p).unwrap().rows().to_vec();
+    let int = Value::Integer;
+    // `x * 15 > ALL` of 100 and 200: 20 and 30; with a `b` above 150: 1 and 2.
+    let first = Params::positional([int(15), int(250), int(150)]);
+    assert_eq!(rows(&mut tx, &first), [[int(2)]]);
+    // `x * 5 > ALL` of nothing: every row; with a `b` above 250: 2.
+    let second = Params::positional([int(5), int(0), int(250)]);
+    assert_eq!(rows(&mut tx, &second), [[int(2)]]);
+    let third = Params::positional([int(5), int(0), int(0)]);
+    assert_eq!(rows(&mut tx, &third), [[int(1)], [int(2)]]);
+    // A bare `?` after the subquery's takes the number after it, by the text: here 3.
+    let prepared = sql::prepare(
+        "SELECT id FROM a WHERE ? < ALL (SELECT y FROM b WHERE y > ?) AND x = ? ORDER BY id",
+    )
+    .unwrap();
+    let params = Params::positional([int(150), int(250), int(10)]);
+    assert_eq!(
+        sql::execute(&mut tx, &prepared, &params).unwrap().rows(),
+        [[int(1)]]
+    );
+}

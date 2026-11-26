@@ -53,6 +53,22 @@ enum Form {
     Exists,
     /// `x [NOT] IN (SELECT c ...)`, `x` the current row's column `c`.
     In(usize, bool),
+    /// `x op ANY (SELECT c ...)`, `SOME` or `ALL` as `word` says
+    /// (`docs/sql-quantified-plan.md`), `x` the current row's column `x` and `c` the
+    /// subquery's: the same column, or an INTEGER one against the REAL one.
+    Quantified {
+        x: usize,
+        c: usize,
+        op: &'static str,
+        word: &'static str,
+    },
+}
+
+impl Form {
+    /// Whether it is a quantified comparison's `ALL`.
+    fn all(&self) -> bool {
+        matches!(self, Form::Quantified { word: "ALL", .. })
+    }
 }
 
 /// A subquery: its number among the statement's, its alias, its form, its `WHERE`'s
@@ -113,7 +129,7 @@ impl G<'_> {
     /// of subqueries it may still hold.
     fn conjunct(&mut self, depth: u32) -> X {
         let here = self.aliases.len();
-        let roll = self.g.rng.below(10);
+        let roll = self.g.rng.below(13);
         // A statement holds three subqueries at most.
         let depth = if self.left == 0 { 0 } else { depth };
         match roll {
@@ -138,6 +154,11 @@ impl G<'_> {
                 let negated = self.g.rng.one_in(3);
                 X::Sub(Box::new(self.sub(Form::Exists, depth - 1)), negated)
             }
+            9..=10 if depth > 0 => {
+                let negated = self.g.rng.one_in(5);
+                let form = self.quantified();
+                X::Sub(Box::new(self.sub(form, depth - 1)), negated)
+            }
             _ => X::Model(self.model_conjunct()),
         }
     }
@@ -151,6 +172,20 @@ impl G<'_> {
             let c = self.column();
             conjunct(&mut self.g, c)
         }
+    }
+
+    /// A quantified comparison's form: each operator, each spelling of the quantifier,
+    /// a column against itself or an INTEGER one against the REAL one.
+    fn quantified(&mut self) -> Form {
+        let x = self.column();
+        let c = match COLUMNS[x].1 {
+            Type::Integer if self.g.rng.one_in(3) => 2,
+            Type::Real if self.g.rng.one_in(3) => 1,
+            _ => x,
+        };
+        let op = self.g.pick(&["=", "<>", "<", "<=", ">", ">="]);
+        let word = self.g.pick(&["ANY", "SOME", "ALL", "ALL"]);
+        Form::Quantified { x, c, op, word }
     }
 
     /// What a scalar subquery compared with column `c` gives: of `c`'s type.
@@ -293,6 +328,10 @@ impl Writer<'_> {
             out.push_str(&outer_column(self, c));
             out.push_str(if negated { " NOT IN " } else { " IN " });
         }
+        if let Form::Quantified { x, op, word, .. } = sub.form {
+            out.push_str(&outer_column(self, x));
+            out.push_str(&format!(" {op} {word} "));
+        }
         let at = out.len();
         if matches!(sub.form, Form::Exists) {
             out.push_str("EXISTS ");
@@ -300,7 +339,9 @@ impl Writer<'_> {
         self.aliases.push(sub.alias.clone());
         let a = sub.alias.clone();
         let item = match &sub.form {
-            Form::Scalar(Item::Column(c, _)) | Form::In(c, _) => format!("{a}.{}", COLUMNS[*c].0),
+            Form::Scalar(Item::Column(c, _)) | Form::In(c, _) | Form::Quantified { c, .. } => {
+                format!("{a}.{}", COLUMNS[*c].0)
+            }
             Form::Scalar(Item::Count) => "count(*)".into(),
             Form::Scalar(Item::Max(c)) => format!("max({a}.{})", COLUMNS[*c].0),
             Form::Scalar(Item::Min(c)) => format!("min({a}.{})", COLUMNS[*c].0),
@@ -318,7 +359,7 @@ impl Writer<'_> {
         self.aliases.pop();
         // A scalar's and an `EXISTS`'s span is its own; an `IN`'s the whole form's.
         sub.span = match sub.form {
-            Form::In(..) => (start, out.len()),
+            Form::In(..) | Form::Quantified { .. } => (start, out.len()),
             _ => (at, out.len()),
         };
     }
@@ -474,11 +515,17 @@ impl Reference<'_> {
                 let value = match sub.form {
                     Form::Exists => Some(self.exists(sub, stack)?),
                     Form::In(c, not) => self.contains(sub, c, &row[c], stack)?.map(|b| b != not),
+                    Form::Quantified { x, .. } => self.quantified(sub, &row[x], stack)?,
                     Form::Scalar(_) => unreachable!("a scalar is compared"),
                 };
                 Value::from_truth(value.map(|b| b != *negated))
             }
-            X::Item(sub) => self.scalar(sub, stack)?,
+            X::Item(sub) => match sub.form {
+                Form::Quantified { x, .. } => {
+                    Value::from_truth(self.quantified(sub, &row[x], stack)?)
+                }
+                _ => self.scalar(sub, stack)?,
+            },
         })
     }
 
@@ -631,6 +678,90 @@ impl Reference<'_> {
     }
 }
 
+thread_local! {
+    /// What the reference met of quantified comparisons: one evaluated, over no rows,
+    /// of a NULL operand over a row or more, over a NULL value that left it undecided,
+    /// decided by a value.
+    static MET: std::cell::Cell<[usize; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// Counts one of [`MET`]'s cases.
+fn met(i: usize) {
+    MET.with(|m| {
+        let mut counts = m.get();
+        counts[i] += 1;
+        m.set(counts);
+    });
+}
+
+impl Reference<'_> {
+    /// `x op ANY (sub)` or `x op ALL (sub)`, by section 4's first table, folded over every
+    /// value, three-valued, knowing nothing of edges: an uncorrelated one's values read
+    /// whole and kept; a correlated one read until a value decides it, or the first row
+    /// for a NULL `x`, as the layer reads it.
+    fn quantified(
+        &mut self,
+        sub: &Sub,
+        x: &Value,
+        stack: &[&[Value]],
+    ) -> Result<Option<bool>, Failure> {
+        let Form::Quantified { x: xc, c, op, .. } = sub.form else {
+            unreachable!("a quantified comparison's form");
+        };
+        let all = sub.form.all();
+        // `x op v` decides `ANY` where TRUE and `ALL` where FALSE.
+        let decides = |v: &Value| compare(op, xc, x, v).map(|b| b != all);
+        met(0);
+        let values = if sub.reach == 0 {
+            match self.kept.get(&sub.id) {
+                Some(Kept::Values(values)) => values.clone(),
+                _ => {
+                    let mut values = Vec::new();
+                    self.run(sub, stack, |row| {
+                        values.push(row[c].clone());
+                        Ok(true)
+                    })?;
+                    self.kept.insert(sub.id, Kept::Values(values.clone()));
+                    values
+                }
+            }
+        } else {
+            let mut values = Vec::new();
+            self.run(sub, stack, |row| {
+                let v = row[c].clone();
+                let stop = x.is_null() || decides(&v) == Some(true);
+                values.push(v);
+                Ok(!stop)
+            })?;
+            values
+        };
+        if values.is_empty() {
+            met(1);
+            return Ok(Some(all));
+        }
+        if x.is_null() {
+            met(2);
+            return Ok(None);
+        }
+        let mut null = false;
+        for v in &values {
+            match decides(v) {
+                Some(true) => {
+                    met(4);
+                    return Ok(Some(!all));
+                }
+                Some(false) => {}
+                None => null = true,
+            }
+        }
+        if null {
+            met(3);
+            return Ok(None);
+        }
+        Ok(Some(all))
+    }
+}
+
 trait FromTruth {
     fn from_truth(t: Option<bool>) -> Value;
 }
@@ -646,7 +777,9 @@ impl FromTruth for Value {
 fn reads_row(x: &X) -> bool {
     match x {
         X::Model(expr) => !expr.fields().is_empty(),
-        X::Sub(sub, _) => matches!(sub.form, Form::In(..)) || sub.reach > 0,
+        X::Sub(sub, _) => {
+            matches!(sub.form, Form::In(..) | Form::Quantified { .. }) || sub.reach > 0
+        }
         X::Cmp(..) | X::Outer(..) | X::Item(_) => true,
     }
 }
@@ -856,6 +989,10 @@ fn random_statements_against_a_reference() {
             }
             _ => {
                 let item = g.g.rng.one_in(2).then(|| {
+                    if g.g.rng.one_in(3) {
+                        let form = g.quantified();
+                        return X::Item(Box::new(g.sub(form, 2)));
+                    }
                     let c = g.column();
                     let item = g.item(c);
                     X::Item(Box::new(g.sub(Form::Scalar(item), 2)))
@@ -992,9 +1129,11 @@ fn random_statements_against_a_reference() {
             }
         }
     }
+    let met = MET.with(|m| m.take());
     eprintln!(
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
-         {checked_constants} values checked with constants, kinds {kinds:?}"
+         {checked_constants} values checked with constants, kinds {kinds:?}, \
+         quantified {met:?}"
     );
     assert!(ran > 120 && failed > 10, "{ran} ran, {failed} failed");
     assert!(
@@ -1003,6 +1142,9 @@ fn random_statements_against_a_reference() {
     );
     assert!(checked_constants > 50, "{checked_constants}");
     assert!(kinds.iter().all(|&k| k > 10), "{kinds:?}");
+    // Quantified comparisons evaluated over no rows, of a NULL operand, over a NULL
+    // value that left them undecided and decided by a value, each many times.
+    assert!(met.iter().all(|&k| k > 10), "{met:?}");
 }
 
 /// `rows` sorted by their text.

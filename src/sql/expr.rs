@@ -146,6 +146,27 @@ pub(super) enum Bound {
         negated: bool,
         span: Span,
     },
+    /// `operand op ANY (subquery)` or `operand op ALL (subquery)`
+    /// (`docs/sql-quantified-plan.md`). Never `= ANY` or `<> ALL`, which are
+    /// `InSubquery`. Two boxes, so that the derived traits of `Bound`, which recurse once
+    /// a level of an expression, hold two slots for it, and go down the operand as they go
+    /// down an `IN`'s: the rest is boxed whole, out of that recursion.
+    Quantified {
+        operand: Box<Bound>,
+        rest: Box<Quantified>,
+    },
+}
+
+/// A quantified comparison's parts but its operand: each value of the subquery's one
+/// column compared with the operand by `by`, `op` one of the six, `all` for `ALL` and else
+/// `ANY`. The subquery is boxed, so that this is small to copy.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Quantified {
+    pub(super) op: CompareOp,
+    pub(super) all: bool,
+    pub(super) subquery: Box<Subquery>,
+    pub(super) by: By,
+    pub(super) span: Span,
 }
 
 /// A subquery of an expression (`docs/sql-subqueries-plan.md`, sections 6 and 15): its
@@ -160,7 +181,8 @@ pub(super) struct Subquery {
     /// Where each captured value comes from, in the order first named: none for an
     /// uncorrelated subquery.
     pub(super) captures: Vec<Capture>,
-    /// The form's span: a scalar's and an `EXISTS`'s, or the whole `IN`'s.
+    /// The form's span: a scalar's and an `EXISTS`'s, or the whole `IN`'s or quantified
+    /// comparison's.
     pub(super) span: Span,
 }
 
@@ -276,6 +298,7 @@ impl Bound {
             Bound::Scalar(subquery)
             | Bound::Exists(subquery)
             | Bound::InSubquery { subquery, .. } => &subquery.captures,
+            Bound::Quantified { rest, .. } => &rest.subquery.captures,
             _ => &[],
         }
     }
@@ -294,7 +317,8 @@ impl Bound {
             | Bound::IsNull { operand, .. }
             | Bound::IsBoolean { operand, .. }
             | Bound::Cast { operand, .. }
-            | Bound::InSubquery { operand, .. } => stack.push(operand),
+            | Bound::InSubquery { operand, .. }
+            | Bound::Quantified { operand, .. } => stack.push(operand),
             Bound::Logical { operands, .. } => stack.extend(operands),
             Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
                 stack.push(left);

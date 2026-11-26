@@ -586,3 +586,39 @@ fn every_subquery_form_for_every_type() {
         }
     }
 }
+
+/// A quantified comparison (`docs/sql-quantified-plan.md`, section 5) for every type of
+/// the operand and of the subquery's column, each of the twelve: a BOOLEAN where its
+/// operator takes the two, else `Type` with the operator's own text at the whole form,
+/// for `= ANY` and `<> ALL` too.
+#[test]
+fn every_quantified_comparison_for_every_type() {
+    let (_c, _magoi, db) = setup_tables("sql_types_quantified");
+    let mut tx = db.begin().unwrap();
+    for create in [
+        "CREATE TABLE t (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+        "CREATE TABLE u (i INTEGER, r REAL, t TEXT, b BLOB, o BOOLEAN)",
+    ] {
+        sql::execute(&mut tx, &sql::prepare(create).unwrap(), &Params::new()).unwrap();
+    }
+    for (c, cty) in OPERANDS {
+        for (x, xty) in OPERANDS {
+            for op in ["=", "<>", "<", "<=", ">", ">="] {
+                for quantifier in ["ANY", "SOME", "ALL"] {
+                    let form = format!("{x} {op} {quantifier} (SELECT {c} FROM u)");
+                    let want = if comparable(xty, cty) {
+                        Want::Ok(Some(Type::Boolean))
+                    } else {
+                        Want::Type(compare_what(op), vec![xty, cty], form.clone())
+                    };
+                    for text in [
+                        format!("SELECT {form} FROM t"),
+                        format!("SELECT i FROM t WHERE {form}"),
+                    ] {
+                        assert_eq!(got(&mut tx, &text, &form), want, "{text}");
+                    }
+                }
+            }
+        }
+    }
+}

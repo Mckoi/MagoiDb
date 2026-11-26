@@ -134,6 +134,47 @@ fn subqueries() -> Vec<(&'static str, usize, String)> {
         format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
     });
     out.push(("IN nested, each naming the statement's column", n, text));
+    // Quantified comparisons (`docs/sql-quantified-plan.md`, section 13).
+    let (n, text) = tallest(20, |n| {
+        let open = "i < ANY (SELECT i FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push(("ANY nested, uncorrelated", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "v.i >= ALL (SELECT i FROM u WHERE ".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push(("ALL nested, each naming the statement's column", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "v.i <> ANY (SELECT i FROM u WHERE ".repeat(n);
+        format!("SELECT {open}TRUE{} FROM u v", ")".repeat(n))
+    });
+    out.push((
+        "ANY nested as a select item, each naming its column",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM u WHERE i{} > ALL (SELECT i FROM u)",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("an ALL's operand: a chain of `+`", n, text));
+    // A chain of them through the operand, BOOLEAN at each level, and the same as an
+    // alias copied into a `WHERE`'s chain: a bound tree of some 250 levels.
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT i FROM u WHERE o{}",
+            " >= ANY (SELECT o FROM u)".repeat(n)
+        )
+    });
+    out.push(("a chain of ANY", n, text));
+    let (n, text) = tallest(200, |n| {
+        let chain = " <= ALL (SELECT o FROM u)".repeat(n);
+        format!("SELECT o{chain} AS q FROM u WHERE q{chain}")
+    });
+    out.push(("an alias of a chain of ALL in a WHERE's chain", n, text));
     let (n, text) = tallest(20, |n| {
         format!(
             "SELECT * FROM {}u{}",
@@ -193,6 +234,16 @@ fn subqueries() -> Vec<(&'static str, usize, String)> {
         format!("DELETE FROM t WHERE {open}FALSE{}", ")".repeat(n))
     });
     out.push(("a DELETE: EXISTS nested", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "t.i > ALL (SELECT i FROM u WHERE ".repeat(n);
+        format!("UPDATE t SET i = 0 WHERE {open}TRUE{}", ")".repeat(n))
+    });
+    out.push(("an UPDATE: ALL nested, each naming the target", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "t.i < ANY (SELECT i FROM u WHERE ".repeat(n);
+        format!("DELETE FROM t WHERE {open}FALSE{}", ")".repeat(n))
+    });
+    out.push(("a DELETE: ANY nested, each naming the target", n, text));
     out
 }
 
@@ -628,6 +679,12 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("EXISTS nested, each naming the statement's column", 16),
             ("IN nested, uncorrelated", 16),
             ("IN nested, each naming the statement's column", 16),
+            ("ANY nested, uncorrelated", 16),
+            ("ALL nested, each naming the statement's column", 16),
+            ("ANY nested as a select item, each naming its column", 16),
+            ("an ALL's operand: a chain of `+`", 126),
+            ("a chain of ANY", 127),
+            ("an alias of a chain of ALL in a WHERE's chain", 127),
             ("subqueries in FROM nested", 16),
             ("a chain of `+` inside four subqueries", 124),
             ("an IN's operand: a chain of `+`", 126),
@@ -638,6 +695,8 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 16
             ),
             ("a DELETE: EXISTS nested", 16),
+            ("an UPDATE: ALL nested, each naming the target", 16),
+            ("a DELETE: ANY nested, each naming the target", 16),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

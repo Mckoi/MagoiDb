@@ -522,14 +522,33 @@ match run(&mut tx, "SELECT id FROM users u, orders o") {
 drop(tx);
 ```
 
-**Subqueries.** A query can stand inside an expression, as a value, under `EXISTS` and
-after `IN`, and in `FROM`, where a table stands. It runs in a query and in a write.
+**Subqueries.** A query can stand inside an expression, as a value, under `EXISTS`,
+after `IN`, and after a comparison and `ANY`, `SOME` or `ALL`, and in `FROM`, where a
+table stands. It runs in a query and in a write.
 
 | Form | Its value |
 | --- | --- |
 | `(SELECT c ...)` | The value of its one column for its one row; NULL for no row; `Evaluation`, `a subquery of more than one row where a value stands`, at the subquery, for more than one. Of its column's type, with no collation |
 | `EXISTS (SELECT ...)` | TRUE if it gives a row, else FALSE, never NULL. `NOT EXISTS` is its `NOT` |
 | `x [NOT] IN (SELECT c ...)` | TRUE if `x = c` is TRUE for a row, else NULL if `x` or a value is NULL, else FALSE; FALSE over no rows, and `NOT IN` TRUE, whatever `x` is, a NULL included. `NOT IN` is its `NOT` |
+| `x op ANY (SELECT c ...)`, `x op SOME (SELECT c ...)` | `op` one of `=`, `<>` (or `!=`), `<`, `<=`, `>`, `>=`: TRUE if `x op c` is TRUE for a row, else NULL if one is NULL, else FALSE; FALSE over no rows, whatever `x` is, a NULL included. `SOME` is `ANY`, and `= ANY` is `IN` |
+| `x op ALL (SELECT c ...)` | FALSE if `x op c` is FALSE for a row, else NULL if one is NULL, else TRUE; TRUE over no rows, whatever `x` is, a NULL included. `<> ALL` is `NOT IN` |
+
+- **Quantified comparisons**, the last two rows (the SQL standard's, as PostgreSQL has
+  them; SQLite has neither). **`x > ALL (...)` over no rows is TRUE, a NULL `x`'s too**,
+  so a `WHERE price > ALL (SELECT ...)` whose subquery finds nothing keeps every row;
+  and **once the subquery gives a NULL, `x > ALL` keeps no row**, as `NOT IN` does: it is
+  FALSE where a value decides it and NULL everywhere else (add `WHERE c IS NOT NULL`
+  inside). **`x <> ANY (...)` is not `NOT IN`**: it is TRUE where some value differs from
+  `x`, so over two different values TRUE for every `x` that is not NULL. **`x = ALL
+  (...)`** is TRUE only where every value is `x`: over no rows, or over rows of one value.
+  The quantifier stands on the right of the comparison, and takes `(SELECT ...)` alone:
+  `x = ANY (1, 2)` and `x = ANY ((SELECT ...))` are parse errors (write `IN`), and there
+  is no `NOT` form (write `NOT (x = ANY (...))`). It has its comparison's precedence:
+  `a + 1 > ALL (...)` compares `a + 1`, and `a = b > ANY (...)` is `a = (b > ANY
+  (...))`. `ANY` and `SOME` are not reserved: they are names everywhere but directly
+  after a comparison and before `(`, so `x = any(1)` is a parse error, not a call, and
+  `SELECT any FROM some` reads a column and a table of those names.
 
 - **Where one stands**: anywhere an expression stands, in a select item, a `WHERE`, an
   `ON`, a key of a `GROUP BY`, a `HAVING`, a sort key, an argument of a call or of an
@@ -539,9 +558,10 @@ after `IN`, and in `FROM`, where a table stands. It runs in a query and in a wri
   plan is made. A subquery takes its own `WHERE`, joins, `GROUP BY`, `HAVING`,
   `DISTINCT`, `ORDER BY`, `LIMIT` and `OFFSET`, and subqueries; `UNION` and `FULL JOIN`
   are refused in it as anywhere.
-- **One column** for a scalar and an `IN` (`*` counting as the columns it gives), else
-  `Invalid`, `a subquery of more than one column where a value stands` or `a subquery of
-  more than one column after IN`. `EXISTS` takes any number, and evaluates neither its
+- **One column** for a scalar, an `IN` and a quantified comparison (`*` counting as the
+  columns it gives), else `Invalid`, `a subquery of more than one column where a value
+  stands`, `a subquery of more than one column after IN` or `a subquery of more than one
+  column after ANY or ALL` (for `SOME` too), at the whole form. `EXISTS` takes any number, and evaluates neither its
   select items nor its sort keys, which are still bound: `EXISTS (SELECT 1 / 0 FROM t)`
   is TRUE over a row, and `EXISTS (SELECT nope FROM t)` `NoColumn`. Its `WHERE`,
   grouping, `HAVING`, `DISTINCT` and window are as written: `EXISTS (SELECT 1 FROM t LIMIT
@@ -550,7 +570,10 @@ after `IN`, and in `FROM`, where a table stands. It runs in a query and in a wri
   `=` (else `Type`, `` `IN` takes values of one type ``, at the whole form), an INTEGER
   against REALs as numbers, TEXT by the collation rule, the item's collation the one a
   sort key of it takes (a written `COLLATE`, else its column's), so that two columns of
-  different collations are `Invalid` until a `COLLATE` is written. A scalar subquery's
+  different collations are `Invalid` until a `COLLATE` is written. **A quantified
+  comparison's** is the one `x op c` would make, the same way; two types its operator
+  does not compare are `Type` with the operator's own text (`` `>` takes two values of
+  one type ``), at the whole form, for `= ANY` and `<> ALL` too. A scalar subquery's
   value has no collation: `(SELECT name FROM t WHERE id = 1) = 'ANN'` compares by
   `binary` though `name` is `nocase`, and `nocase_col = (SELECT ...)` by `nocase`.
 - **Names: the subquery's own first, then the query around it, outwards.** A bare name
@@ -582,17 +605,23 @@ after `IN`, and in `FROM`, where a table stands. It runs in a query and in a wri
   correlated subquery as a join): when the evaluation of an expression reaches it, after
   the operands before it, and not at all where `AND`, `OR`, `BETWEEN`, `IN` or `coalesce`
   stop first, nor over a table no row of which reaches it: `WHERE FALSE AND x =
-  (SELECT ...)` runs nothing. **An uncorrelated subquery is run at most once a
-  statement**, wherever it stands, inside a correlated one too, and its value, its
-  `EXISTS` or its `IN`'s values are kept in memory for the statement, outside the 64 MiB
-  of held tables. **A correlated one is run each time it is evaluated**, nothing kept: in
+  (SELECT ...)` runs nothing; but an `IN`'s and a quantified comparison's is run even
+  where `x` is NULL, since over no rows the answer is not NULL. **An uncorrelated
+  subquery is run at most once a statement**, wherever it stands, inside a correlated one
+  too, and its value, its `EXISTS` or its `IN`'s values are kept in memory for the
+  statement, outside the 64 MiB of held tables; a quantified comparison's every row is
+  read, even where its first value would decide every row, and four things of its values
+  kept: the least and the greatest in the comparison's order, whether a NULL was among
+  them, and whether there was a row. **A correlated one is run each time it is evaluated**, nothing kept: in
   a `WHERE` for each row the conjuncts before it keep, in a select item for each row of
   the result (with a tail, the window's rows alone), and each run reads its table. With
   an index on the column it compares with the outer one (`o.user_id = u.id`) a run is one
   search of that index ("Reading through an index"); with none it is a scan of the table
   for each outer row, as a join with no index tries every pair. A scalar run stops at its
-  second row, an `EXISTS` at its first, a correlated `IN` at the first equal value; one
-  that sorts or groups reads everything first.
+  second row, an `EXISTS` at its first, a correlated `IN` at the first equal value, a
+  correlated quantified comparison at the first value that decides it (a TRUE comparison
+  for `ANY`, a FALSE one for `ALL`) or, for a NULL `x`, at its first row; one that sorts
+  or groups reads everything first.
 - **A subquery is not turned into a join.** `WHERE id IN (SELECT user_id FROM orders)`
   runs the subquery once and looks its values up; `WHERE EXISTS (SELECT 1 FROM orders o
   WHERE o.user_id = u.id)` runs for each row of `u`. The planner orders no table across
@@ -626,7 +655,9 @@ after `IN`, and in `FROM`, where a table stands. It runs in a query and in a wri
   they stand in the text (section 5.7), a subquery in `FROM` among them though it is
   planned before the select items written before it.
 - **The plan's `Debug` form** shows a subquery where it stands, as `Scalar(Subquery { id,
-  node, captures, span })`, `Exists(..)` or `InSubquery { operand, subquery, .. }`, its
+  node, captures, span })`, `Exists(..)`, `InSubquery { operand, subquery, .. }` (for `=
+  ANY` and `<> ALL` too) or `Quantified { operand, rest: Quantified { op, all, subquery, ..
+  } }`, its
   `node` a query's plan and `captures` where each captured value comes from (`Column(p)`
   of the row around it, `Outer(k)` a value it captured itself, `Alias(..)`); a captured
   value in an expression is `Outer(k)`. A subquery in `FROM` is the source `Derived {
@@ -664,6 +695,12 @@ match run(&mut tx, "SELECT (SELECT total FROM orders WHERE user_id = 1) FROM use
     }
     other => panic!("{other:?}"),
 }
+// Quantified comparisons: Ann's orders total 5 and 7, and Bob has none, where ALL is TRUE.
+let text = "SELECT name FROM users u WHERE 6 < ANY (SELECT total FROM orders o WHERE o.user_id = u.id)";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Ann")]]);
+let text = "SELECT name FROM users u WHERE 4 < ALL (SELECT total FROM orders o WHERE o.user_id = u.id) \
+            ORDER BY name";
+assert_eq!(run(&mut tx, text)?.rows(), [[Value::text("Ann")], [Value::text("Bob")]]);
 drop(tx);
 ```
 
@@ -679,6 +716,8 @@ conjuncts, and finds those an index can answer:
 | `c IS NULL` | The point NULL |
 | `c IS NOT NULL` | The bound "after NULL" |
 | `c LIKE 'stem%'`, any pattern with a stem | The stem's range: from the stem, included, to its end, not included. The `LIKE` stays in the filter |
+| `c > ANY (subquery)`, `c >= ANY`, `c < ANY`, `c <= ANY` (or `SOME`), the subquery uncorrelated | A bound, made when the read opens: from the least value (`>`, `>=`) or to the greatest (`<`, `<=`) |
+| `c > ALL (subquery)`, `c >= ALL`, `c < ALL`, `c <= ALL`, the subquery uncorrelated | A bound, made when the read opens: from the greatest value (`>`, `>=`) or to the least (`<`, `<=`) |
 
 - **`k` is a constant**: a literal, a parameter, or an expression of constants that
   folds (`2 + 3`). It is never NULL: `c = NULL` and `c = ?` given NULL are NULL for
@@ -705,6 +744,17 @@ conjuncts, and finds those an index can answer:
   values, and **the `IN` stays in the filter**, each row read tested against the set in
   memory. A made read's ids are always gathered and read by id or by a walk, sorted
   under a tail or a grouping: it is never read in the index's order.
+- **A quantified comparison's bound** (the last two rows of the table) comes from the
+  four things kept of its subquery's values ("Subqueries"): the subquery is run when the
+  read opens, if it has not been. **An `ANY` of no value (no row, or NULLs alone) and an
+  `ALL` over a NULL read nothing**, being TRUE for no row; **an `ALL` over no rows gives
+  no bound**, being TRUE for every row, a row NULL in `c` too, so the read is the ranges
+  the other conjuncts make, or every row. Its range holds exactly the rows it is TRUE
+  for, so **it leaves the filter**. It ranks and counts as a comparison with a scalar
+  subquery's value: one bound, no point, nothing in the 64, a quarter of the rows in the
+  planner's estimate. `c = ANY (subquery)` is `c IN (subquery)`, a set; no index answers
+  `c = ALL`, `c <> ANY` or `c <> ALL` (which is `NOT IN`), a correlated one, or one whose
+  operand is not a bare column.
 - **The comparison is in the order the column's index keeps**: two values of the
   column's type in its own collation, or an INTEGER against a REAL, whose constant is
   placed in the column's order (`int_col > 1.5` reads from 2). A written `COLLATE`
@@ -1110,6 +1160,13 @@ Three values: TRUE, FALSE and NULL.
   where `x` is found and NULL everywhere else: add `WHERE c IS NOT NULL` inside, or write
   `NOT EXISTS`. A scalar subquery of no row is NULL, so `x = (SELECT ...)` keeps no row
   then; `EXISTS` is never NULL (section 4, "Subqueries").
+- `x op ANY (SELECT c ...)` is TRUE if `x op c` is TRUE for a value, else NULL if one
+  comparison is NULL, else FALSE; `x op ALL (SELECT c ...)` FALSE if one is FALSE, else
+  NULL if one is NULL, else TRUE. **Over no rows `ANY` is FALSE and `ALL` TRUE, whatever
+  `x` is**, a NULL included; over a row or more a NULL `x` gives NULL. So **`x > ALL
+  (SELECT ...)` keeps no row once the subquery gives a NULL**, as `NOT IN` does, and
+  `x > ALL` over no rows keeps every row: neither is what `x > (SELECT max(c) ...)`
+  gives, which is NULL over no rows and passes over a NULL among the values.
 - `WHERE` keeps a row whose value is TRUE.
 
 ### 5.3 Comparison
@@ -1148,8 +1205,11 @@ sorts by `nocase`. A sort key is ordered as this section compares two values of 
 type, its collation by the rule with one operand (section 4, "Sorting and the
 window").
 
-**A scalar subquery's value has no collation**, and `x IN (SELECT c ...)` takes `c`'s as
-an operand's, by the rule (section 4, "Subqueries"). **A function's TEXT result has no
+**A scalar subquery's value has no collation**, and `x IN (SELECT c ...)` and `x op ANY
+(SELECT c ...)` or `ALL` take `c`'s as an operand's, by the rule (section 4,
+"Subqueries"): over a `nocase` column, `'aa' > ANY (SELECT name ...)` compares by
+`nocase`, and the least and the greatest of its values are found by it. An INTEGER
+against REAL values, and the reverse, compares as numbers, as above. **A function's TEXT result has no
 collation**, as a cast's has none:
 `coalesce(name, '') = 'ANN'` on a `nocase` column compares by `binary`, and `lower(name)
 COLLATE nocase` gives it one. The rule also gives the collation a `LIKE` matches by
@@ -1225,7 +1285,10 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
 - **A subquery is run when the evaluation of an expression reaches it** (section 4,
   "Subqueries"), so one that would fail does not where nothing reaches it; but one whose
   value makes a range of an index is run when the read opens, and can fail where no row
-  would have reached it. A run that fails fails the statement, at the error's own span,
+  would have reached it. A quantified comparison evaluates `x`, then runs its subquery;
+  uncorrelated, it reads every row of it once, and a row that fails fails it wherever its
+  value would have stood; correlated, a run stops at the first value that decides it, so
+  a row after that one is not evaluated. A run that fails fails the statement, at the error's own span,
   inside the subquery. An outer alias's value is evaluated when its subquery is run.
 - **A query that fails gives no rows**: the error is the result.
 - **The select items are evaluated only for a row the `WHERE` kept**, and with an
@@ -1728,8 +1791,11 @@ rows 1, 2 and 3:
   names the query around a subquery it stands in, and `LATERAL`; an aggregate of the
   query around a subquery, as SQLite reads `(SELECT sum(a.x) FROM b)`; a correlated
   subquery as a range's value; `LIMIT (SELECT ...)`; a set, a subquery in `FROM` or a
-  sort larger than memory; row values (`(a, b) IN (SELECT x, y ...)`), `ANY`, `ALL` and
-  `SOME`; views.
+  sort larger than memory; row values (`(a, b) IN (SELECT x, y ...)`, `(a, b) = ANY
+  (SELECT x, y ...)`); a list or an array after `ANY` or `ALL` (`x = ANY (1, 2)`, `x >
+  ALL (?)`), and `x = ANY ((SELECT ...))`; `c = ALL (...)` read as a point; a quantified
+  comparison's least and greatest from an index's ends, without a read of its table;
+  views.
 - More of joins: `FULL JOIN`, `USING`, `NATURAL`, a parenthesised join, `UPDATE ...
   FROM` and `DELETE ... USING`, and a test of equality that takes two NULLs as equal;
   statistics for the estimate; an index made for a statement, so that a join with no
@@ -1807,3 +1873,10 @@ rows 1, 2 and 3:
     that says which row: of more than one it is an error.
 23. Write the join yourself where the order of the tables matters: a subquery is run as
     written, for each row that reaches it, and not reordered.
+24. Mind `ALL` over no rows: `x > ALL (SELECT ...)` is TRUE for every row when the
+    subquery finds nothing, a NULL `x` included. Add a test of the subquery's rows where
+    that must keep none.
+25. Mind `ALL` and `<> ALL` over a NULL: once the subquery gives a NULL, `x > ALL` and
+    `x <> ALL` (`NOT IN`) keep no row; write `WHERE c IS NOT NULL` inside.
+26. Mind `<> ANY`: it is not `NOT IN`, but TRUE where some value differs from `x`. Write
+    `<> ALL` or `NOT IN` for "none of them".

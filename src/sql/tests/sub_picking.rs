@@ -107,6 +107,9 @@ fn form(t: &Template) -> String {
             format!("in {}", list.join(" "))
         }
         Form::Set { .. } => "set".into(),
+        Form::Quantified { op, all, .. } => {
+            format!("{op:?} {}", if *all { "all" } else { "any" })
+        }
     }
 }
 
@@ -471,4 +474,335 @@ fn at_each_step_of_a_join() {
         text,
         &["held users_pkey", "lookup t_k [Eq outer, set]"],
     );
+}
+
+/// Quantified comparisons (`docs/sql-quantified-plan.md`, section 7): the eight usable
+/// forms, each one bound on its column from the least or the greatest value when the read
+/// opens, out of the filter; each row of section 7's table by the rows read (by id, so
+/// that the count is the range's rows); a column of points before it; an INTEGER column
+/// against REAL values at a cut; the forms not usable; under a tail, a grouping and the
+/// writes. `w` holds 3 and 6, `rv` 2.5 and 5.5, `z` nothing and `nn` NULLs alone; `v` 2,
+/// 4, NULL and 4. `a` is `i % 10`, 20 rows of each value.
+#[test]
+fn quantified_comparisons_read_from_their_edges() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_quantified");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    quantified_tables(&mut tx);
+    // The rows read by id and walked, and the rows given, read by id.
+    let by_ids = |tx: &mut Tx<Sim>, text: &str| {
+        let plan = node(tx, text);
+        note::take();
+        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan), 0)
+            .unwrap()
+            .rows()
+            .len() as u64;
+        let (by_id, walked) = note::take();
+        (by_id, walked, rows)
+    };
+    let count = |f: &dyn Fn(i64) -> bool| (1..=200).filter(|&i| f(i % 10)).count() as u64;
+    // The eight, by `w`'s two values: `w`'s scan, 2 rows, and the range's rows by id.
+    let eight: [(&str, &str, Kept); 9] = [
+        ("a > ANY", "Gt any", &|a| a > 3),
+        ("a >= ANY", "GtEq any", &|a| a >= 3),
+        ("a < ANY", "Lt any", &|a| a < 6),
+        ("a <= ANY", "LtEq any", &|a| a <= 6),
+        ("a > ALL", "Gt all", &|a| a > 6),
+        ("a >= ALL", "GtEq all", &|a| a >= 6),
+        ("a < ALL", "Lt all", &|a| a < 3),
+        ("a <= ALL", "LtEq all", &|a| a <= 3),
+        ("a <= SOME", "LtEq any", &|a| a <= 6),
+    ];
+    for (form, short, kept) in eight {
+        let text = format!("SELECT id FROM t WHERE {form} (SELECT x FROM w)");
+        assert_eq!(
+            read(&tx, &text),
+            format!("made t_a Any [{short}], no filter"),
+            "{text}"
+        );
+        let n = count(kept);
+        assert_eq!(by_ids(&mut tx, &text), (n, 2, n), "{text}");
+        same_rows_as_the_twin(&mut tx, &text);
+    }
+    // The rest of section 7's table: an `ANY` of no value and an `ALL` over a NULL read
+    // nothing; an `ALL` over no rows reads every row, a NULL in the column included.
+    let from_two = count(&|a| a >= 2);
+    for (text, want) in [
+        (
+            "SELECT id FROM t WHERE a > ANY (SELECT x FROM z)",
+            (0, 0, 0),
+        ),
+        (
+            "SELECT id FROM t WHERE a < ANY (SELECT x FROM nn)",
+            (0, 2, 0),
+        ),
+        (
+            "SELECT id FROM t WHERE a > ALL (SELECT x FROM v)",
+            (0, 4, 0),
+        ),
+        (
+            "SELECT id FROM t WHERE a <= ALL (SELECT x FROM nn)",
+            (0, 2, 0),
+        ),
+        (
+            "SELECT id FROM t WHERE a > ALL (SELECT x FROM z)",
+            (0, 200, 200),
+        ),
+        (
+            "SELECT id FROM t WHERE a >= ANY (SELECT x FROM v)",
+            (from_two, 4, from_two),
+        ),
+    ] {
+        assert_eq!(by_ids(&mut tx, text), want, "{text}");
+        same_rows_as_the_twin(&mut tx, text);
+    }
+    // An `ALL` over no rows keeps a row NULL in its column, which a bound would not.
+    let text = "SELECT id FROM n WHERE a > ALL (SELECT x FROM z)";
+    assert_eq!(read(&tx, text), "made n_a Any [Gt all], no filter");
+    assert_eq!(query(&mut tx, text).len(), 3);
+    // A column of points before it: `t_k` on `(k, b)`; over no rows the points' ranges
+    // alone, every `b` of them.
+    let k1b = |f: &dyn Fn(i64) -> bool| (1..=200).filter(|i| i % 3 == 1 && f(i % 7)).count() as u64;
+    for (text, want) in [
+        (
+            "SELECT id FROM t WHERE k = 1 AND b > ALL (SELECT x FROM w WHERE x < 5)",
+            k1b(&|b| b > 3),
+        ),
+        (
+            "SELECT id FROM t WHERE k = 1 AND b <= ANY (SELECT x FROM w)",
+            k1b(&|b| b <= 6),
+        ),
+        (
+            "SELECT id FROM t WHERE k = 1 AND b > ALL (SELECT x FROM z)",
+            k1b(&|_| true),
+        ),
+        (
+            "SELECT id FROM t WHERE k = 1 AND b > ANY (SELECT x FROM z)",
+            0,
+        ),
+    ] {
+        assert!(read(&tx, text).starts_with("made t_k Any"), "{text}");
+        let (by_id, _, rows) = by_ids(&mut tx, text);
+        assert_eq!((by_id, rows), (want, want), "{text}");
+        same_rows_as_the_twin(&mut tx, text);
+    }
+    // Beside a bound of its own column: over no rows the other bound alone, which gives
+    // no NULL.
+    let text = "SELECT id FROM t WHERE a > ALL (SELECT x FROM z) AND a < 4";
+    let n = count(&|a| a < 4);
+    assert_eq!(by_ids(&mut tx, text), (n, 0, n));
+    same_rows_as_the_twin(&mut tx, text);
+    // An INTEGER column against REAL values: cut in the column's order.
+    let cuts: [(&str, Kept); 4] = [
+        ("a > ANY", &|a| a > 2),
+        ("a < ALL", &|a| a < 3),
+        ("a <= ANY", &|a| a <= 5),
+        ("a >= ALL", &|a| a >= 6),
+    ];
+    for (form, kept) in cuts {
+        let text = format!("SELECT id FROM t WHERE {form} (SELECT x FROM rv)");
+        let n = count(kept);
+        assert_eq!(by_ids(&mut tx, &text), (n, 2, n), "{text}");
+        same_rows_as_the_twin(&mut tx, &text);
+    }
+    // Not usable: `= ALL`, `<> ANY`, `<> ALL` (`NOT IN`), a correlated one, an operand
+    // that is not a bare column; `= ANY` is a set.
+    for (text, want) in [
+        ("SELECT id FROM t WHERE a = ALL (SELECT x FROM w)", "scan"),
+        ("SELECT id FROM t WHERE a <> ANY (SELECT x FROM w)", "scan"),
+        ("SELECT id FROM t WHERE a <> ALL (SELECT x FROM w)", "scan"),
+        (
+            "SELECT id FROM t o WHERE a > ALL (SELECT x FROM w WHERE x < o.b)",
+            "scan",
+        ),
+        (
+            "SELECT id FROM t WHERE a + 0 > ALL (SELECT x FROM w)",
+            "scan",
+        ),
+        (
+            "SELECT id FROM t WHERE a = ANY (SELECT x FROM w)",
+            "made t_a Any [set]",
+        ),
+        // Usable, but not taken: another index ranks first, and it stays in the filter.
+        (
+            "SELECT id FROM t WHERE k = (SELECT min(x) FROM v) AND a > ALL (SELECT x FROM w)",
+            "made t_k Any [Eq scalar]",
+        ),
+    ] {
+        assert_eq!(read(&tx, text), want, "{text}");
+        same_rows_as_the_twin(&mut tx, text);
+    }
+    // Under a tail and a grouping, sorted; in a write's `WHERE`.
+    let text = "SELECT id FROM t WHERE a > ALL (SELECT x FROM w) ORDER BY id LIMIT 3";
+    assert_eq!(read(&tx, text), "made t_a Sorted [Gt all], no filter");
+    assert_eq!(
+        query(&mut tx, text),
+        [
+            [Value::Integer(7)],
+            [Value::Integer(8)],
+            [Value::Integer(9)]
+        ]
+    );
+    let text = "SELECT a, count(*) FROM t WHERE a < ANY (SELECT x FROM w) GROUP BY a";
+    assert_eq!(read(&tx, text), "made t_a Sorted [Lt any], no filter");
+    same_rows_as_the_twin(&mut tx, text);
+    let text = "UPDATE t SET b = b WHERE a >= ALL (SELECT x FROM w)";
+    assert_eq!(read(&tx, text), "made t_a Any [GtEq all], no filter");
+    assert_eq!(
+        run(&mut tx, text).unwrap().rows_changed(),
+        count(&|a| a >= 6)
+    );
+    let text = "DELETE FROM t WHERE a > ALL (SELECT x FROM w)";
+    assert_eq!(read(&tx, text), "made t_a Any [Gt all], no filter");
+    assert_eq!(
+        run(&mut tx, text).unwrap().rows_changed(),
+        count(&|a| a > 6)
+    );
+}
+
+/// Which values of a column a quantified comparison keeps.
+type Kept<'a> = &'a dyn Fn(i64) -> bool;
+
+/// `w`, `rv`, `z` and `nn` of [`quantified_comparisons_read_from_their_edges`], and `n`,
+/// indexed on `a`, with two rows NULL in it.
+fn quantified_tables(tx: &mut Tx<Sim>) {
+    for text in [
+        "CREATE TABLE w (x INTEGER)",
+        "INSERT INTO w VALUES (3), (6)",
+        "CREATE TABLE rv (x REAL)",
+        "INSERT INTO rv VALUES (2.5), (5.5)",
+        "CREATE TABLE z (x INTEGER)",
+        "CREATE TABLE nn (x INTEGER)",
+        "INSERT INTO nn VALUES (NULL), (NULL)",
+        "CREATE TABLE n (id INTEGER PRIMARY KEY, a INTEGER)",
+        "CREATE INDEX n_a ON n (a)",
+        "INSERT INTO n VALUES (1, NULL), (2, 2), (3, NULL)",
+    ] {
+        run(tx, text).unwrap();
+    }
+}
+
+/// A quantified comparison's bound at a join's first table, at a later table held
+/// through a made read, and in a later table's lookup: the same rows by every read.
+#[test]
+fn a_quantified_comparison_at_each_step_of_a_join() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_quantified_join");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    quantified_tables(&mut tx);
+    // Each with the rows it gives, where they are known: an `ALL` over no rows (`z`)
+    // reads every row of its table, or the lookup's points whole; an `ALL` over a NULL
+    // (`v`) and an `ANY` of NULLs alone (`nn`) read nothing.
+    let k = |k: i64| (1..=200).filter(|i| i % 3 == k).count();
+    let cases = [
+        (
+            "SELECT t.id, users.id FROM t JOIN users ON users.id = t.id WHERE t.a > ALL (SELECT x FROM w)",
+            "Made { index: \"t_a\"",
+            None,
+        ),
+        (
+            "SELECT users.id, t.id FROM users JOIN t ON t.a < ANY (SELECT x FROM w) WHERE users.id < 3",
+            "Made { index: \"t_a\"",
+            None,
+        ),
+        (
+            "SELECT users.id, t.id FROM users JOIN t ON t.k = users.id AND t.b >= ALL (SELECT x FROM w) WHERE users.id < 3",
+            "Lookup { index: \"t_k\"",
+            None,
+        ),
+        (
+            "SELECT users.id, t.id FROM users JOIN t ON t.a > ALL (SELECT x FROM z) WHERE users.id < 3",
+            "Made { index: \"t_a\"",
+            Some(2 * 200),
+        ),
+        (
+            "SELECT users.id, t.id FROM users JOIN t ON t.k = users.id AND t.b >= ALL (SELECT x FROM z) WHERE users.id < 3",
+            "Lookup { index: \"t_k\"",
+            Some(k(1) + k(2)),
+        ),
+        (
+            "SELECT users.id, t.id FROM users JOIN t ON t.k = users.id AND t.b > ALL (SELECT x FROM v) WHERE users.id < 3",
+            "Lookup { index: \"t_k\"",
+            Some(0),
+        ),
+        (
+            "SELECT t.id, users.id FROM t JOIN users ON users.id = t.id WHERE t.a < ANY (SELECT x FROM nn)",
+            "Made { index: \"t_a\"",
+            Some(0),
+        ),
+    ];
+    for (text, shown, rows) in cases {
+        let plan = format!(
+            "{:?}",
+            plan_with(&tx, text, &given(&[0, 1], Reads::Lookups)).0
+        );
+        assert!(plan.contains(shown), "{text}: {plan}");
+        assert!(plan.contains("Quantified { subquery"), "{text}: {plan}");
+        let want =
+            sorted(rows_with(&mut tx, text, &given(&[0, 1], Reads::Held), 0, u64::MAX).unwrap());
+        match rows {
+            Some(n) => assert_eq!(want.len(), n, "{text}"),
+            None => assert!(!want.is_empty(), "{text}"),
+        }
+        for reads in [Reads::Lookups, Reads::Chosen] {
+            for factor in [0, u64::MAX] {
+                let got = rows_with(&mut tx, text, &given(&[0, 1], reads), factor, u64::MAX);
+                assert_eq!(sorted(got.unwrap()), want, "{text} {reads:?} at {factor}");
+            }
+        }
+    }
+}
+
+/// The quantified plan's opening (`docs/sql-quantified-plan.md`): a made read of the
+/// index on `price` from the greatest `basic` price, the rows above it read by id and no
+/// other; every row where no product is `basic`; none where a `basic` price is NULL. The
+/// subquery's scan of `products` is the 100 rows walked each time.
+#[test]
+fn the_openings_statement() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_opening_all");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, category TEXT, price INTEGER)",
+        "CREATE INDEX products_price ON products (price)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let rows: Vec<String> = (1..=100)
+        .map(|i| {
+            let category = if i <= 5 { "basic" } else { "other" };
+            format!("({i}, '{category}', {})", i * 10)
+        })
+        .collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO products VALUES {}", rows.join(", ")),
+    )
+    .unwrap();
+    let text = "SELECT * FROM products WHERE price > ALL (SELECT price FROM products WHERE category = 'basic')";
+    assert_eq!(
+        read(&tx, text),
+        "made products_price Any [Gt all], no filter"
+    );
+    let reads = |tx: &mut Tx<Sim>| {
+        let plan = node(tx, text);
+        note::take();
+        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan), 0)
+            .unwrap()
+            .rows()
+            .len() as u64;
+        let (by_id, walked) = note::take();
+        (by_id, walked, rows)
+    };
+    // Above 50, the greatest `basic` price: 95 rows by id.
+    assert_eq!(reads(&mut tx), (95, 100, 95));
+    // No `basic` product: every row, by a scan.
+    run(
+        &mut tx,
+        "UPDATE products SET category = 'other' WHERE category = 'basic'",
+    )
+    .unwrap();
+    assert_eq!(reads(&mut tx), (0, 100 + 100, 100));
+    // A `basic` price that is NULL: no row is above every price, and none is read.
+    run(&mut tx, "INSERT INTO products VALUES (101, 'basic', NULL)").unwrap();
+    assert_eq!(reads(&mut tx), (0, 101, 0));
 }

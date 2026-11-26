@@ -7,7 +7,9 @@
 //! the first operand that decides them; `BETWEEN` is `x >= low AND x <= high`, and
 //! does not evaluate `high` when `x >= low` is FALSE; `IN` evaluates nothing with an
 //! empty list, no element when the operand is NULL, and no element after the first
-//! equal one; `coalesce` no argument after the first that is not NULL. Every other form
+//! equal one; `coalesce` no argument after the first that is not NULL; a quantified
+//! comparison evaluates its operand and then runs its subquery, a NULL operand's too, a
+//! correlated one only until a value decides it. Every other form
 //! evaluates all its operands, a call all its arguments and a `LIKE` its value, pattern
 //! and escape. An error is raised only by
 //! an operand that is evaluated.
@@ -89,6 +91,25 @@ pub(in crate::sql) trait Subqueries {
     /// range made from it (`docs/sql-subqueries-plan.md`, section 8), and for the `IN`.
     fn set(&self, subquery: &Subquery, by: &By, row: &[Value], env: &Env<'_>) -> Fails<Rc<Set>>;
 
+    /// The edges of an uncorrelated quantified comparison's subquery, by `by`
+    /// (`docs/sql-quantified-plan.md`, section 6): run when first asked for, and kept;
+    /// for a range made from them (section 7), and for the comparison.
+    fn edges(&self, subquery: &Subquery, by: &By, row: &[Value], env: &Env<'_>)
+    -> Fails<Rc<Edges>>;
+
+    /// `x op ANY (subquery)` or `x op ALL (subquery)` for `row`, `x` evaluated: `how` is
+    /// the operator, the quantifier and `by` together. From the edges where the subquery
+    /// is uncorrelated; by a run that stops when the answer is decided where it is not.
+    fn quantified(
+        &self,
+        subquery: &Subquery,
+        x: &Value,
+        how: &How<'_>,
+        span: Span,
+        row: &[Value],
+        env: &Env<'_>,
+    ) -> Fails<Option<bool>>;
+
     /// The rows of a subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10), in
     /// its query's order: run when it is first read, and kept for the statement.
     fn derived(&self, derived: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error>;
@@ -159,6 +180,151 @@ impl Set {
     }
 }
 
+/// How a quantified comparison compares (`docs/sql-quantified-plan.md`, section 4): its
+/// operator, its quantifier and `by`, which travel as one value.
+pub(in crate::sql) struct How<'a> {
+    pub(in crate::sql) op: CompareOp,
+    /// `ALL`, else `ANY`.
+    pub(in crate::sql) all: bool,
+    pub(in crate::sql) by: &'a By,
+}
+
+impl How<'_> {
+    /// Whether `x op v` is TRUE, `x` and `v` not NULL.
+    fn holds(&self, x: &Value, v: &Value, span: Span, collations: &Collations) -> Fails<bool> {
+        let o = order(self.by, x, v, span, collations)?.expect("neither is NULL");
+        Ok(holds(self.op, o))
+    }
+
+    /// Whether `x op v`, its comparison with one value, decides it: TRUE decides an `ANY`,
+    /// FALSE an `ALL`. `None` where the comparison is NULL.
+    pub(in crate::sql) fn decides(
+        &self,
+        x: &Value,
+        v: &Value,
+        span: Span,
+        collations: &Collations,
+    ) -> Fails<Option<bool>> {
+        let o = order(self.by, x, v, span, collations)?;
+        Ok(o.map(|o| holds(self.op, o) != self.all))
+    }
+
+    /// The answer where no value decided it: NULL if one comparison was NULL, else FALSE
+    /// for `ANY` and TRUE for `ALL`, which is also the answer over no rows.
+    pub(in crate::sql) fn undecided(&self, null: bool) -> Option<bool> {
+        (!null).then_some(self.all)
+    }
+}
+
+/// What an uncorrelated quantified comparison keeps of its subquery's values
+/// (`docs/sql-quantified-plan.md`, section 6): the least and the greatest, whether a
+/// NULL was among them, and whether there was a row. Gathered in one pass, nothing
+/// sorted, nothing else held.
+#[derive(Debug, Default)]
+pub(in crate::sql) struct Edges {
+    /// The least and the greatest that are not NULL, by the comparison's order: `None`
+    /// for no such value.
+    ends: Option<(Value, Value)>,
+    /// Whether a NULL was among them.
+    null: bool,
+    /// Whether the subquery gave a row.
+    rows: bool,
+}
+
+impl Edges {
+    /// Takes one more value, compared with the two ends in hand by the order
+    /// [`Set::of`] sorts by: the collation of `by` for TEXT, the values' own type's
+    /// order otherwise.
+    pub(in crate::sql) fn take(&mut self, v: Value, by: &By, collations: &Collations) {
+        self.rows = true;
+        if v.is_null() {
+            self.null = true;
+            return;
+        }
+        let collation = match by {
+            By::Index(collation) => collation.as_deref(),
+            By::Numbers => None,
+        };
+        let cmp = |a: &Value, b: &Value| {
+            collations
+                .compare(collation, a, b)
+                .expect("a column's values, of one type, in a collation the handle has")
+        };
+        match &mut self.ends {
+            None => self.ends = Some((v.clone(), v)),
+            Some((least, greatest)) => {
+                if cmp(&v, least) == Ordering::Less {
+                    *least = v;
+                } else if cmp(&v, greatest) == Ordering::Greater {
+                    *greatest = v;
+                }
+            }
+        }
+    }
+
+    /// Whether the subquery gave a row.
+    pub(in crate::sql) fn rows(&self) -> bool {
+        self.rows
+    }
+
+    /// Whether a NULL was among the values.
+    pub(in crate::sql) fn null(&self) -> bool {
+        self.null
+    }
+
+    /// The least and the greatest value that are not NULL, if there is one.
+    pub(in crate::sql) fn ends(&self) -> Option<(&Value, &Value)> {
+        self.ends.as_ref().map(|(l, g)| (l, g))
+    }
+
+    /// `x op ANY` or `x op ALL` of the values, by `how` (section 4, "From the edges"):
+    /// over no rows FALSE for `ANY` and TRUE for `ALL`, whatever `x`; then NULL for a
+    /// NULL `x`; then the answer the least or the greatest decides, two comparisons at
+    /// most; then NULL if a NULL was among the values, else FALSE for `ANY` and TRUE for
+    /// `ALL`.
+    pub(in crate::sql) fn answer(
+        &self,
+        x: &Value,
+        how: &How<'_>,
+        span: Span,
+        collations: &Collations,
+    ) -> Fails<Option<bool>> {
+        if !self.rows {
+            return Ok(Some(how.all));
+        }
+        if x.is_null() {
+            return Ok(None);
+        }
+        let decided = match self.ends() {
+            None => false,
+            Some((least, greatest)) => {
+                let holds = |v: &Value| how.holds(x, v, span, collations);
+                match (how.op, how.all) {
+                    // Some value is greater than `x` if the greatest is, and some smaller if
+                    // the least is.
+                    (CompareOp::Lt | CompareOp::LtEq, false) => holds(greatest)?,
+                    (CompareOp::Gt | CompareOp::GtEq, false) => holds(least)?,
+                    // Every value is greater than `x` if the least is, and every one
+                    // smaller if the greatest is.
+                    (CompareOp::Lt | CompareOp::LtEq, true) => !holds(least)?,
+                    (CompareOp::Gt | CompareOp::GtEq, true) => !holds(greatest)?,
+                    // Some value differs from `x`, and not every one equals it, if the
+                    // least or the greatest differs.
+                    (CompareOp::NotEq, false) => holds(least)? || holds(greatest)?,
+                    (CompareOp::Eq, true) => !holds(least)? || !holds(greatest)?,
+                    (CompareOp::Eq, false) | (CompareOp::NotEq, true) => {
+                        unreachable!("`= ANY` and `<> ALL` are bound to `IN`")
+                    }
+                }
+            }
+        };
+        if decided {
+            return Ok(Some(!how.all));
+        }
+        Ok(how.undecided(self.null))
+    }
+}
+
 /// What runs no subquery: the environment of what the planner evaluates.
 struct NoSubqueries;
 
@@ -184,6 +350,22 @@ impl Subqueries for NoSubqueries {
     }
 
     fn set(&self, _: &Subquery, _: &By, _: &[Value], _: &Env<'_>) -> Fails<Rc<Set>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn edges(&self, _: &Subquery, _: &By, _: &[Value], _: &Env<'_>) -> Fails<Rc<Edges>> {
+        unreachable!("nothing evaluated when the plan is made holds a subquery")
+    }
+
+    fn quantified(
+        &self,
+        _: &Subquery,
+        _: &Value,
+        _: &How<'_>,
+        _: Span,
+        _: &[Value],
+        _: &Env<'_>,
+    ) -> Fails<Option<bool>> {
         unreachable!("nothing evaluated when the plan is made holds a subquery")
     }
 
@@ -214,6 +396,7 @@ pub(in crate::sql) fn eval<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>
         Bound::Scalar(_) => scalar,
         Bound::Exists(_) => exists,
         Bound::InSubquery { .. } => in_subquery,
+        Bound::Quantified { .. } => quantified,
     };
     form(bound, row, env)
 }
@@ -671,4 +854,23 @@ fn in_subquery<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluat
     let x = eval(operand, row, env)?;
     let found = env.subqueries.contains(subquery, &x, by, *span, row, env)?;
     boolean(found.map(|b| b != *negated))
+}
+
+/// `x op ANY (subquery)` or `x op ALL (subquery)` (`docs/sql-quantified-plan.md`,
+/// section 6): `x` evaluated once, then the subquery run even where `x` is NULL, since
+/// whether it gives a row decides between NULL and the answer over no rows.
+fn quantified<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
+    let Bound::Quantified { operand, rest: q } = bound else {
+        unreachable!("quantified() is given a quantified comparison");
+    };
+    let x = eval(operand, row, env)?;
+    let how = How {
+        op: q.op,
+        all: q.all,
+        by: &q.by,
+    };
+    boolean(
+        env.subqueries
+            .quantified(&q.subquery, &x, &how, q.span, row, env)?,
+    )
 }

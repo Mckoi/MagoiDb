@@ -117,3 +117,55 @@ test two-statements {
                      ^^^^^^
     @error Parse "expected end of input, found `SELECT`"
 }
+
+test quantified-comparisons {
+    @parse
+    SELECT * FROM t WHERE a > ALL (SELECT b FROM u) AND a <= ANY (SELECT b FROM u);
+    @parse
+    SELECT a = SOME (SELECT b FROM u WHERE u.c = t.c) FROM t;
+    @parse
+    SELECT * FROM t WHERE a <> all (SELECT b FROM u) OR a != Some (SELECT b FROM u);
+    @parse
+    SELECT * FROM t WHERE NOT a = ANY (SELECT b FROM u UNION SELECT c FROM v);
+}
+
+test any-and-some-are-names {
+    @parse
+    SELECT any, some FROM some AS any WHERE any = some AND any < "any"(1);
+    @parse
+    SELECT any(a) FROM t WHERE a = some.b;
+}
+
+test a-quantifier-takes-a-query {
+    @parse
+    SELECT * FROM t WHERE a = ANY (1, 2);
+                                   ^
+    @error Parse "expected `SELECT`, found `1`"
+    @parse
+    SELECT * FROM t WHERE a = any(1);
+                                  ^
+    @error Parse "expected `SELECT`, found `1`"
+    @parse
+    SELECT * FROM t WHERE a > ALL ((SELECT b FROM u));
+                                   ^
+    @error Parse "expected `SELECT`, found `(`"
+    @parse
+    SELECT * FROM t WHERE a = ALL b;
+                                  ^
+    @error Parse "expected `(`, found `b`"
+}
+
+test a-quantifier-after-a-comparison-only {
+    @parse
+    SELECT * FROM t WHERE a + ALL (SELECT b FROM u);
+                              ^^^
+    @error Parse "expected an expression, found `ALL`"
+    @parse
+    SELECT * FROM t WHERE ANY (SELECT b FROM u) = a;
+                               ^^^^^^
+    @error Parse "expected an expression, found `SELECT`"
+    @parse
+    UPDATE t SET a = ALL (SELECT b FROM u);
+                     ^^^
+    @error Parse "expected an expression, found `ALL`"
+}

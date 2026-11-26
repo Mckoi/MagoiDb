@@ -374,3 +374,39 @@ test the-refusals-of-a-subquery {
                                   ^^^^^^^^^^^^
     @error Unsupported "REGEXP"
 }
+
+# A quantified comparison's refusals (docs/sql-quantified-plan.md, section 5): in a
+# LIMIT or an OFFSET, by the walk, at the form, before any name; a form inside its
+# subquery where the walk meets it; then, its operand bound first, the names, the
+# subquery's columns and the types, each at the whole form, the type's text the
+# operator's own, for = ANY and <> ALL too.
+@setup t
+test the-refusals-of-a-quantified-comparison {
+    SELECT a FROM t LIMIT 1 > ALL (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT nope FROM nope LIMIT 1 OFFSET 1 = ANY (SELECT a FROM t);
+                                         ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    SELECT nope FROM t WHERE a > ALL (SELECT a FROM t WHERE a REGEXP 'x');
+                                                            ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    SELECT a FROM t WHERE nope > ALL (SELECT nothere FROM t);
+                          ^^^^
+    @error Name NoColumn "nope"
+    SELECT a FROM t WHERE a > ALL (SELECT nothere FROM t);
+                                          ^^^^^^^
+    @error Name NoColumn "nothere"
+    SELECT a FROM t WHERE 'x' > ALL (SELECT a, a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column after ANY or ALL"
+    SELECT a FROM t WHERE 'x' < SOME (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`<` takes two values of one type" TEXT, INTEGER
+    SELECT a FROM t WHERE 'x' = ANY (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`=` takes two values of one type" TEXT, INTEGER
+    SELECT a FROM t WHERE 'x' <> ALL (SELECT a FROM t);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`<>` takes two values of one type" TEXT, INTEGER
+}

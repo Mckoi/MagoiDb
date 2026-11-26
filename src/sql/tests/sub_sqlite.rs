@@ -210,3 +210,116 @@ fn the_rows_sqlite_gave() {
         );
     }
 }
+
+/// A quantified statement, the text SQLite ran for it, and the rows SQLite gave.
+type Written = (&'static str, &'static str, Vec<Vec<Option<i64>>>);
+
+/// Quantified comparisons (`docs/sql-quantified-plan.md`, section 13, `sub_sqlite`).
+/// SQLite has none, so each is written there with `EXISTS` or `IN` as section 4 reads
+/// it (`ANY` as `EXISTS (... WHERE x op c)`, `ALL` as `NOT EXISTS (... WHERE (x op c) IS
+/// NOT TRUE)`, a select item's three values by a `CASE` of two `EXISTS`), and the rows
+/// SQLite 3.50.4 gave for that text (through Python 3.14's `sqlite3`, 26 November 2026)
+/// are written in here, beside the quantified statement that must give them. Not with
+/// `min` or `max`: `x > (SELECT max(c) ...)` is NULL over no rows, where `x > ALL (...)` is
+/// TRUE, and passes over a NULL among the values, where `ALL` does not.
+#[test]
+fn quantified_comparisons_as_sqlite_wrote_them() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_quantified");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    // The quantified statement, the text SQLite ran, and the rows it gave.
+    let cases: Vec<Written> = vec![
+        (
+            "SELECT id FROM a WHERE x * 10 > ALL (SELECT y FROM b WHERE b.a_id = a.id) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND (a.x * 10 > b.y) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE x * 10 < ANY (SELECT y FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.x * 10 < b.y) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE x * 10 >= ALL (SELECT y FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE (a.x * 10 >= b.y) IS NOT TRUE) ORDER BY id",
+            vec![],
+        ),
+        (
+            "SELECT id FROM a WHERE id <> ALL (SELECT a_id FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b) ORDER BY id",
+            vec![],
+        ),
+        (
+            "SELECT id FROM a WHERE id = ANY (SELECT a_id FROM b) ORDER BY id",
+            "SELECT id FROM a WHERE id IN (SELECT a_id FROM b) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE id <> ANY (SELECT a_id FROM b WHERE a_id IS NOT NULL) ORDER BY id",
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id IS NOT NULL AND a.id <> b.a_id) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE id = ALL (SELECT a_id FROM b WHERE b.y < 250) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.y < 250 AND (a.id = b.a_id) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT id FROM a WHERE x > ALL (SELECT v FROM e) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM e WHERE (a.x > e.v) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT id FROM a WHERE x > ANY (SELECT v FROM e) ORDER BY id",
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM e WHERE a.x > e.v) ORDER BY id",
+            vec![],
+        ),
+        (
+            "SELECT id FROM a WHERE 'ANN' < ALL (SELECT name FROM b WHERE b.id = 3) ORDER BY id",
+            "SELECT id FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.id = 3 AND ('ANN' < b.name) IS NOT TRUE) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT a.id, c.id FROM a, c WHERE c.z * 20 < ANY (SELECT y FROM b WHERE b.a_id = a.id) ORDER BY a.id, c.id",
+            "SELECT a.id, c.id FROM a, c WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND c.z * 20 < b.y) ORDER BY a.id, c.id",
+            vec![
+                vec![s(1), s(1)],
+                vec![s(1), s(2)],
+                vec![s(2), s(1)],
+                vec![s(2), s(2)],
+            ],
+        ),
+    ];
+    for (quantified, written, want) in &cases {
+        let want: Vec<Vec<Value>> = want.iter().map(|r| row(r)).collect();
+        assert_eq!(query(&mut tx, quantified), want, "{quantified}");
+        assert_eq!(query(&mut tx, written), want, "{written}");
+    }
+    // A select item's three values: SQLite's 1, 0 and NULL as TRUE, FALSE and NULL.
+    let truths: Vec<(&str, &str, Vec<Option<i64>>)> = vec![
+        (
+            "SELECT id, x > ALL (SELECT a_id * 10 FROM b) FROM a ORDER BY id",
+            "SELECT id, CASE WHEN EXISTS (SELECT 1 FROM b WHERE NOT (a.x > b.a_id * 10)) THEN 0 WHEN EXISTS (SELECT 1 FROM b WHERE (a.x > b.a_id * 10) IS NULL) THEN NULL ELSE 1 END FROM a ORDER BY id",
+            vec![s(0), s(0), N],
+        ),
+        (
+            "SELECT id, x > ANY (SELECT a_id * 10 FROM b) FROM a ORDER BY id",
+            "SELECT id, CASE WHEN EXISTS (SELECT 1 FROM b WHERE a.x > b.a_id * 10) THEN 1 WHEN EXISTS (SELECT 1 FROM b WHERE (a.x > b.a_id * 10) IS NULL) THEN NULL ELSE 0 END FROM a ORDER BY id",
+            vec![N, s(1), s(1)],
+        ),
+        (
+            "SELECT id, x * 10 <= ALL (SELECT y FROM b WHERE b.a_id = a.id) FROM a ORDER BY id",
+            "SELECT id, CASE WHEN EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND NOT (a.x * 10 <= b.y)) THEN 0 WHEN EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND (a.x * 10 <= b.y) IS NULL) THEN NULL ELSE 1 END FROM a ORDER BY id",
+            vec![s(1), s(1), s(1)],
+        ),
+    ];
+    for (quantified, _sqlite, want) in &truths {
+        let want: Vec<Vec<Value>> = (want.iter().enumerate())
+            .map(|(i, t)| {
+                let t = t.map_or(Value::Null, |t| Value::Boolean(t == 1));
+                vec![Value::Integer(i as i64 + 1), t]
+            })
+            .collect();
+        assert_eq!(query(&mut tx, quantified), want, "{quantified}");
+    }
+}

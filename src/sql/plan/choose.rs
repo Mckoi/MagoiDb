@@ -217,7 +217,9 @@ impl<'a> Problem<'a> {
     /// The share of rows `conjunct` keeps, by its form (section 10's table, and
     /// `docs/sql-subqueries-plan.md`, section 9: a captured value and an uncorrelated
     /// scalar subquery's weighed as a constant, an `IN` of a subquery as an `IN` of
-    /// [`SET_VALUES`] values, anything else that holds a subquery a half).
+    /// [`SET_VALUES`] values, anything else that holds a subquery a half; and
+    /// `docs/sql-quantified-plan.md`, section 8: a column's `<`, `<=`, `>` or `>=` of `ANY`
+    /// or `ALL` of an uncorrelated subquery a quarter, as a comparison with a value).
     fn share(&self, conjunct: &Bound) -> f64 {
         let column = |b: &Bound| match b {
             Bound::Column(p) => Some(*p),
@@ -267,6 +269,18 @@ impl<'a> Problem<'a> {
                 Some(p) => (SET_VALUES as f64 / self.values(p)).min(1.0),
                 None => 0.5,
             },
+            // A quantified comparison that gives a bound, as a comparison with a value
+            // (`docs/sql-quantified-plan.md`, section 8).
+            Bound::Quantified { operand, rest: q }
+                if column(operand).is_some()
+                    && !q.subquery.is_correlated()
+                    && matches!(
+                        q.op,
+                        CompareOp::Lt | CompareOp::LtEq | CompareOp::Gt | CompareOp::GtEq
+                    ) =>
+            {
+                0.25
+            }
             Bound::IsNull { operand, negated } => match (column(operand), negated) {
                 (Some(_), true) => 1.0,
                 (Some(p), false) => 1.0 / self.values(p),

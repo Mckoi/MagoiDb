@@ -150,3 +150,22 @@ test the-refusals-of-a-subquery {
                         ^^^^^^^^^^^^^^^^^^^^^^^^^
     @error Invalid "a subquery of more than one column after IN"
 }
+
+# A quantified comparison in a write's LIMIT is refused as in a query's, before the
+# target; one of more than one column, or of two types its operator does not compare,
+# at the whole form.
+@setup t
+test the-refusals-of-a-quantified-comparison {
+    DELETE FROM nope LIMIT 1 > ALL (SELECT a FROM t);
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in LIMIT or OFFSET"
+    UPDATE t SET a = 1 WHERE a < ANY (SELECT a, b FROM t);
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a subquery of more than one column after ANY or ALL"
+    DELETE FROM t WHERE b >= ALL (SELECT a FROM t);
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`>=` takes two values of one type" TEXT, INTEGER
+    INSERT INTO t VALUES (1, 'x' = ANY (SELECT a FROM t));
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`=` takes two values of one type" TEXT, INTEGER
+}

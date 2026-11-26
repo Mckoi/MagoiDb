@@ -530,6 +530,16 @@ pub enum ExprKind {
         subquery: Box<Query>,
         negated: bool,
     },
+    /// `left op ANY (subquery)`, `left op SOME (subquery)` or `left op ALL (subquery)`.
+    /// `op` is one of the six comparisons, never arithmetic. `SOME` is `ANY`. The
+    /// quantifier takes `(SELECT ...)` and nothing else: no list, and no second pair of
+    /// parentheses as `IN` takes.
+    Quantified {
+        left: Box<Expr>,
+        op: BinaryOp,
+        quantifier: Quantifier,
+        subquery: Box<Query>,
+    },
     /// `expr [NOT] LIKE pattern [ESCAPE escape]`
     Like {
         expr: Box<Expr>,
@@ -609,6 +619,14 @@ pub enum FunctionArgs {
     Wildcard,
     /// Zero or more expressions.
     List(Vec<Expr>),
+}
+
+/// The quantifier of an [`ExprKind::Quantified`]: `ANY` (written `ANY` or `SOME`) or
+/// `ALL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quantifier {
+    Any,
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

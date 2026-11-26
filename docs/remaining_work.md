@@ -10,17 +10,31 @@ plan (`docs/single-server-plan.md`) is built too, every step, and so are writing
 (`docs/sql-writes-plan.md`), `ORDER BY` and `LIMIT` (`docs/sql-order-limit-plan.md`),
 functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, `GROUP BY`,
 `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step), joins
-(`docs/sql-joins-plan.md`, every step) and subqueries (`docs/sql-subqueries-plan.md`, every
-step). No plan is written and not built, and no plan's gate is open (section 3 records the last
-decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
+(`docs/sql-joins-plan.md`, every step), subqueries (`docs/sql-subqueries-plan.md`, every
+step) and `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step). No plan is written
+and not built, and no plan's gate is open (section 3 records the last decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-None.
+Nothing: no plan is written and not built.
 
-The last plan built, subqueries (`docs/sql-subqueries-plan.md`, step 6 of section 7's order: a
+The last plan built, `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, step 8 of section
+7's order: `x op ANY (subquery)`, `x op SOME (subquery)` and `x op ALL (subquery)` for each of the
+six comparisons, wherever an expression stands, uncorrelated and correlated; `ANY` and `SOME`
+not reserved, the quantifier only after a comparison and before `(`; `= ANY` and `<> ALL` bound
+to `IN` and `NOT IN`; the other ten answered from four things kept of an uncorrelated
+subquery's values, the least, the greatest, whether a NULL was among them and whether there was
+a row, and a correlated one's run stopping when the answer is decided; and eight of them read as
+one bound of an index made when the read opens, an `ALL` over no rows giving no bound), was built
+on 26 November 2026, every step. Two of its steps stopped at a stack gate, and the user kept the
+remedy each time: step 1's quantifier found as a keyword operator is, so that the Pratt loop's
+frame did not grow, and step 2's `Bound::Quantified` holding its parts boxed whole, so that the
+derived `Clone` of a plan did not grow past 448 KiB. Its section 16 lists what it leaves for
+later.
+
+The plan before it, subqueries (`docs/sql-subqueries-plan.md`, step 6 of section 7's order: a
 scalar subquery, `EXISTS` and `IN (subquery)` wherever an expression stands but a `LIMIT`, in a
 query and in a write; a name not found in a subquery looked for in the query around it, and an
 outer column captured when the subquery is run; an uncorrelated subquery run at most once a
@@ -617,7 +631,8 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    just before views (below).
 7. **`UNION` and `UNION ALL`.** `INTERSECT` and `EXCEPT` are refused by the parser.
 8. **`ANY`, `ALL` and `SOME`** (the subqueries plan's section 20; added by the user on 26
-   November 2026). `x op ANY (subquery)` and `x op ALL (subquery)` for each comparison operator,
+   November 2026). Built (`docs/sql-quantified-plan.md`, 26 November 2026, every step); the
+   lines below are what it was planned from, and the plan says where it departs from them. `x op ANY (subquery)` and `x op ALL (subquery)` for each comparison operator,
    `SOME` the same as `ANY`. It rests on step 6 alone, so its place after step 7 is not fixed.
    - **The grammar first.** `ANY` and `SOME` are not keywords (`ALL` is, for `UNION ALL`), and
      no node of `sqlparse`'s tree holds a quantified comparison: a change to `sqlparse` and
@@ -642,6 +657,11 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    - **Then** the guide's "Subqueries", script tests in `sqltests/subqueries/`, rows in
      `sub_oracle`'s language and reference, and `depth`. Row values (`(a, b) = ANY (...)`) need
      row values in the grammar first.
+   - **Planned and built** (`docs/sql-quantified-plan.md`, 26 November 2026). The plan says where
+     it departs from these lines: `ANY` and `SOME` stay names but directly before `(` after a
+     comparison; `= ALL` and `<> ANY` are answered from the least and the greatest together;
+     four things are kept of the values, not the set; and a made read's conjunct leaves the
+     filter, with the subquery of no rows, where `ALL` is TRUE for every row, giving no bound.
 
 **Why aggregates come before joins.** Joins are the largest piece, and `count(*)` and `GROUP BY`
 on one table are needed as often, for far less work. Building aggregates first makes joins no
@@ -715,6 +735,13 @@ one, needs it (the layer's plan, section 15; the SQL test suite plan, section 14
   row. Section 20 and assumption 18.
 - **A correlated subquery is never a range's value** at a later table of a join (`b.k =
   (SELECT max(k) FROM c WHERE c.a = a.id)`): the conjunct is a filter. Assumption 21.
+- **An uncorrelated quantified comparison reads its whole subquery** (the quantified plan,
+  section 6): every row, once, to keep the least and the greatest, even where its first value
+  would decide every row. **Its edges from an index's two ends**, where the subquery is a bare
+  column of a table with an index on it, would read two entries and whether the table has a row,
+  with "Aggregates answered from an index" (section 5). A correlated one stops when decided, and
+  is run for each row as any correlated subquery is; a correlated one's least and greatest are
+  never a range's value at a later table of a join. Its section 16.
 - **What a subquery costs is not weighed**: the order of the loops comes from the tables'
   lengths and the conjuncts' shares, and a conjunct that runs a subquery for each row costs
   what a comparison costs. `SET_VALUES` (10), the size a set is taken to have when the plan is

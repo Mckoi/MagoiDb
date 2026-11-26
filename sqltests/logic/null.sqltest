@@ -227,3 +227,27 @@ test the-nulls-of-a-subquery {
         4, 1
     }
 }
+
+# The quantifiers' NULLs beside IN's (docs/sql-quantified-plan.md, section 4): = ANY is
+# IN and <> ALL is NOT IN; ANY is NULL where none is TRUE and one is NULL, ALL where
+# none is FALSE and one is NULL; over no rows ANY is FALSE and ALL TRUE, a NULL
+# operand's too.
+@setup v
+test the-nulls-of-a-quantified-comparison {
+    SELECT id, a = ANY (SELECT b FROM v) AS eq_any, a IN (SELECT b FROM v) AS is_in, a <> ALL (SELECT b FROM v) AS ne_all, a NOT IN (SELECT b FROM v) AS not_in FROM v;
+    @columns id INTEGER, eq_any BOOLEAN, is_in BOOLEAN, ne_all BOOLEAN, not_in BOOLEAN
+    @rows {
+        1, NULL, NULL, NULL, NULL
+        2, NULL, NULL, NULL, NULL
+        3, NULL, NULL, NULL, NULL
+        4, TRUE, TRUE, FALSE, FALSE
+    }
+    SELECT id, a > ALL (SELECT b FROM v) AS gt_all, a > ANY (SELECT b FROM v) AS gt_any, a < ALL (SELECT b FROM v WHERE b IS NOT NULL) AS lt_all, a > ALL (SELECT b FROM v WHERE id > 9) AS none_all, NULL > ALL (SELECT b FROM v WHERE id > 9) AS null_all, NULL < ANY (SELECT b FROM v WHERE id > 9) AS null_any FROM v;
+    @columns id INTEGER, gt_all BOOLEAN, gt_any BOOLEAN, lt_all BOOLEAN, none_all BOOLEAN, null_all BOOLEAN, null_any BOOLEAN
+    @rows {
+        1, FALSE, NULL, TRUE, TRUE, TRUE, FALSE
+        2, NULL, NULL, NULL, TRUE, TRUE, FALSE
+        3, NULL, NULL, NULL, TRUE, TRUE, FALSE
+        4, FALSE, TRUE, FALSE, TRUE, TRUE, FALSE
+    }
+}

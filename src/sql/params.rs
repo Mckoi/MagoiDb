@@ -278,7 +278,12 @@ fn parameters(statement: &Statement) -> Vec<(usize, Option<u32>)> {
                     stack.push(Visit::Expr(expr));
                     stack.extend(list.iter().map(Visit::Expr));
                 }
-                ExprKind::InSubquery { expr, subquery, .. } => {
+                ExprKind::InSubquery { expr, subquery, .. }
+                | ExprKind::Quantified {
+                    left: expr,
+                    subquery,
+                    ..
+                } => {
                     stack.push(Visit::Expr(expr));
                     stack.push(Visit::Query(subquery));
                 }

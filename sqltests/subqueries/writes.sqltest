@@ -91,3 +91,33 @@ test a-refused-write-changes-nothing {
         3, 30
     }
 }
+
+# A quantified comparison in each write (docs/sql-quantified-plan.md, section 6), its
+# subquery reading the target as the statement found it; <> ALL over a NULL keeps no
+# row, as NOT IN does.
+@setup shop
+test quantified-comparisons {
+    UPDATE a SET x = x + 1 WHERE x >= ALL (SELECT x FROM a);
+    @changed 1
+    DELETE FROM a WHERE x < ANY (SELECT x / 2 FROM a);
+    @changed 1
+    INSERT INTO a SELECT id + 10, y FROM b WHERE y > ALL (SELECT x * 10 FROM a);
+    @changed 1
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        2, 20
+        3, 31
+        14, 400
+    }
+    UPDATE a SET x = 0 WHERE id <> ALL (SELECT a_id FROM b);
+    UPDATE a SET x = 0 WHERE id <> ALL (SELECT a_id FROM b WHERE a_id IS NOT NULL);
+    @changed 2
+    SELECT * FROM a;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        2, 20
+        3, 0
+        14, 0
+    }
+}

@@ -3,8 +3,8 @@
 use sqlparse::ast::{
     AlterAction, ColumnConstraint, ColumnConstraintKind, ColumnDef, CompoundOp, Expr, ExprKind,
     FromItem, FunctionArgs, Ident, IndexedColumn, InsertSource, JoinKind, Limit, LogicalOp,
-    OrderByItem, Parameter, QualifiedName, Query, Reference, Select, SelectItem, SortOrder,
-    Statement, TableConstraint, TableConstraintKind, TableRef,
+    OrderByItem, Parameter, QualifiedName, Quantifier, Query, Reference, Select, SelectItem,
+    SortOrder, Statement, TableConstraint, TableConstraintKind, TableRef,
 };
 use sqlparse::{ParseError, Span, parse};
 
@@ -154,6 +154,16 @@ fn render(expr: &Expr) -> String {
             let op = in_operator(*negated);
             format!("({op} {} {})", render(expr), render_subquery(subquery))
         }
+        ExprKind::Quantified {
+            left,
+            op,
+            quantifier,
+            subquery,
+        } => format!(
+            "({op:?} {quantifier:?} {} {})",
+            render(left),
+            render_subquery(subquery)
+        ),
     }
 }
 
@@ -3133,6 +3143,287 @@ fn in_subquery() {
     }
 }
 
+/// `x op ANY (subquery)`, `x op SOME (subquery)` and `x op ALL (subquery)`, after each
+/// of the six comparisons, the words in any case; `SOME` gives `ANY`'s tree.
+#[test]
+fn quantified_comparisons() {
+    let operators = [
+        ("=", "Eq"),
+        ("<>", "NotEq"),
+        ("!=", "NotEq"),
+        ("<", "Lt"),
+        ("<=", "LtEq"),
+        (">", "Gt"),
+        (">=", "GtEq"),
+    ];
+    let quantifiers = [
+        ("ANY", Quantifier::Any),
+        ("any", Quantifier::Any),
+        ("SOME", Quantifier::Any),
+        ("sOmE", Quantifier::Any),
+        ("ALL", Quantifier::All),
+        ("all", Quantifier::All),
+    ];
+    for (operator, op) in operators {
+        for (word, expected) in quantifiers {
+            let condition = format!("price {operator} {word} (SELECT price FROM s WHERE k = 1)");
+            let (sql, quantified) = where_clause(&condition);
+            // The span runs from the operand to the closing parenthesis.
+            assert_eq!(&sql[quantified.span.start..quantified.span.end], condition);
+            assert_eq!(
+                render(&quantified),
+                format!("({op} {expected:?} price [s (Eq k 1)])"),
+                "for `{condition}`"
+            );
+            let ExprKind::Quantified {
+                left,
+                quantifier,
+                subquery,
+                ..
+            } = quantified.kind
+            else {
+                panic!("expected a quantified comparison for `{condition}`");
+            };
+            assert_eq!(quantifier, expected);
+            assert_eq!(&sql[left.span.start..left.span.end], "price");
+            assert_eq!(render_projection(&subquery.select), ["price"]);
+        }
+    }
+    // Spaces and comments between the parts change nothing; the span still ends at the
+    // closing parenthesis.
+    let condition = "a>=ALL(SELECT b FROM s)";
+    let (sql, quantified) = where_clause(condition);
+    assert_eq!(&sql[quantified.span.start..quantified.span.end], condition);
+    assert_eq!(render(&quantified), "(GtEq All a [s])");
+    assert_eq!(
+        shape("a < /* c */ some -- d\n (SELECT b FROM s)"),
+        "(Lt Any a [s])"
+    );
+    // A subquery of every kind of query: a `UNION`, a tail, a join, a correlated one.
+    assert_eq!(
+        shape("a > ALL (SELECT b FROM s UNION ALL SELECT c FROM r)"),
+        "(Gt All a [s] UnionAll [r])"
+    );
+    assert_eq!(
+        shape("a = ANY (SELECT b FROM s JOIN r ON r.k = t.k ORDER BY b LIMIT 1)"),
+        "(Eq Any a [s Inner r ON (Eq r.k t.k)])"
+    );
+    // In each place an expression stands.
+    assert_eq!(
+        render_projection(&select(
+            "SELECT a > ALL (SELECT b FROM s) AS x, f(a = ANY (SELECT b FROM s)) FROM t"
+        )),
+        ["(Gt All a [s]) AS x", "f((Eq Any a [s]))"]
+    );
+    assert_eq!(
+        render_from_item(only_item(&select(
+            "SELECT * FROM t JOIN r ON r.a < SOME (SELECT b FROM s)"
+        ))),
+        "t Inner r ON (Lt Any r.a [s])"
+    );
+    let query = query(
+        "SELECT * FROM t GROUP BY a HAVING count(*) >= ALL (SELECT c FROM s) \
+         ORDER BY a <> ANY (SELECT c FROM s)",
+    );
+    assert_eq!(
+        render(query.select.having.as_ref().unwrap()),
+        "(GtEq All count(*) [s])"
+    );
+    assert_eq!(render(&query.order_by[0].expr), "(NotEq Any a [s])");
+}
+
+/// A quantified comparison has its operator's precedence: it is built where the
+/// comparison would be, with the same left operand, and is then an operand like any
+/// other.
+#[test]
+fn quantified_comparison_precedence() {
+    assert_shapes(&[
+        ("a + 1 > ALL (SELECT b FROM s)", "(Gt All (Add a 1) [s])"),
+        ("- a > ALL (SELECT b FROM s)", "(Gt All (Negate a) [s])"),
+        // `<` binds tighter than `=`, on either side.
+        ("a = b > ANY (SELECT c FROM s)", "(Eq a (Gt Any b [s]))"),
+        ("a = b < SOME (SELECT c FROM s)", "(Eq a (Lt Any b [s]))"),
+        ("a < b = ANY (SELECT c FROM s)", "(Eq Any (Lt a b) [s])"),
+        ("a = b = ANY (SELECT c FROM s)", "(Eq Any (Eq a b) [s])"),
+        (
+            "a <> b <> ALL (SELECT c FROM s)",
+            "(NotEq All (NotEq a b) [s])",
+        ),
+        // A chain of them groups to the left, as the comparisons do.
+        (
+            "a < ANY (SELECT b FROM s) = ALL (SELECT c FROM r)",
+            "(Eq All (Lt Any a [s]) [r])",
+        ),
+        (
+            "a > ALL (SELECT b FROM s) > ANY (SELECT c FROM r)",
+            "(Gt Any (Gt All a [s]) [r])",
+        ),
+        (
+            "a = ANY (SELECT b FROM s) = ANY (SELECT c FROM r)",
+            "(Eq Any (Eq Any a [s]) [r])",
+        ),
+        // And with the comparison after it, of its level or of a looser one.
+        ("a < ALL (SELECT b FROM s) = c", "(Eq (Lt All a [s]) c)"),
+        ("a = ALL (SELECT b FROM s) = c", "(Eq (Eq All a [s]) c)"),
+        // Its subquery ends it, so a tighter operator after it takes it whole, as after
+        // an `IN`: `a IN (1) < c` is `(a IN (1)) < c`.
+        ("a = ANY (SELECT b FROM s) < c", "(Lt (Eq Any a [s]) c)"),
+        ("a IN (SELECT b FROM s) < c", "(Lt (In a [s]) c)"),
+        // `NOT`, `AND`, `OR`, `IS`, `COLLATE` and `IN` around it.
+        ("NOT a = ANY (SELECT b FROM s)", "(Not (Eq Any a [s]))"),
+        (
+            "a = ANY (SELECT b FROM s) AND c OR d",
+            "(Or (And (Eq Any a [s]) c) d)",
+        ),
+        (
+            "a = ANY (SELECT b FROM s) IS TRUE",
+            "(IsTrue (Eq Any a [s]))",
+        ),
+        (
+            "a > ALL (SELECT b FROM s) IS NOT NULL",
+            "(IsNotNull (Gt All a [s]))",
+        ),
+        (
+            "a COLLATE nocase < ALL (SELECT b FROM s)",
+            "(Lt All (Collate a nocase) [s])",
+        ),
+        (
+            "a IN (1) = ANY (SELECT b FROM s)",
+            "(Eq Any (In a (1)) [s])",
+        ),
+        (
+            "(a = ANY (SELECT b FROM s)) IN (TRUE)",
+            "(In (Eq Any a [s]) (TRUE))",
+        ),
+        (
+            "a BETWEEN 1 AND 2 = ALL (SELECT b FROM s)",
+            "(Eq All (Between a 1 2) [s])",
+        ),
+        // Nested: one in the subquery of another.
+        (
+            "a > ALL (SELECT b FROM s WHERE b < ANY (SELECT c FROM r))",
+            "(Gt All a [s (Lt Any b [r])])",
+        ),
+    ]);
+}
+
+/// `any` and `some` are not reserved: they are names everywhere but directly after a
+/// comparison and directly before `(`, and quoted they are names there too.
+#[test]
+fn any_and_some_are_names() {
+    assert_eq!(
+        render_projection(&select("SELECT any, some, any AS some FROM any")),
+        ["any", "some", "any AS some"]
+    );
+    let select = select("SELECT any.some FROM some AS any WHERE any = 1");
+    assert_eq!(render_projection(&select), ["any.some"]);
+    assert_eq!(render_from_item(only_item(&select)), "some AS any");
+    assert_eq!(render(select.selection.as_ref().unwrap()), "(Eq any 1)");
+    assert_shapes(&[
+        ("x = any", "(Eq x any)"),
+        ("x = some.c", "(Eq x some.c)"),
+        ("x < SOME", "(Lt x SOME)"),
+        ("x = any AND y", "(And (Eq x any) y)"),
+        // Quoted, a call of a function of that name.
+        ("x = \"any\"(1)", "(Eq x \"any\"(1))"),
+        ("x > \"some\"(1, 2)", "(Gt x \"some\"(1, 2))"),
+        // A call anywhere but after a comparison.
+        ("any(1) = x", "(Eq any(1) x)"),
+        ("x + any(1) = 1", "(Eq (Add x any(1)) 1)"),
+        ("f(any(1))", "f(any(1))"),
+        ("x IN (some(1))", "(In x (some(1)))"),
+        ("x LIKE any(1)", "(Like x any(1))"),
+        ("NOT any(1)", "(Not any(1))"),
+    ]);
+}
+
+#[test]
+fn quantified_comparison_errors() {
+    assert_condition_errors(&[
+        ("x = ALL 1", "expected `(`, found `1`", "1"),
+        ("x = ALL", "expected `(`, found end of input", ""),
+        ("x <> ALL x", "expected `(`, found `x`", "x"),
+        // No list form: the parenthesis must hold a query.
+        ("x = ANY (1, 2)", "expected `SELECT`, found `1`", "1"),
+        ("x = ANY ()", "expected `SELECT`, found `)`", ")"),
+        ("x > SOME (?)", "expected `SELECT`, found `?`", "?"),
+        // Nor doubled parentheses, which `IN` takes.
+        (
+            "x = ANY ((SELECT a FROM s))",
+            "expected `SELECT`, found `(`",
+            "(",
+        ),
+        // A bare `any` before `(` after a comparison is the quantifier, a call never.
+        ("x = any(1)", "expected `SELECT`, found `1`", "1"),
+        ("x = some(a)", "expected `SELECT`, found `a`", "a"),
+        (
+            "x = ALL (SELECT a FROM s",
+            "expected `)`, found end of input",
+            "",
+        ),
+        // After anything but a comparison, the errors of before.
+        (
+            "x + ALL (SELECT a FROM s)",
+            "expected an expression, found `ALL`",
+            "ALL",
+        ),
+        (
+            "x LIKE ANY (SELECT a FROM s)",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "x LIKE ALL (SELECT a FROM s)",
+            "expected an expression, found `ALL`",
+            "ALL",
+        ),
+        (
+            "x IN ALL (SELECT a FROM s)",
+            "expected `(`, found `ALL`",
+            "ALL",
+        ),
+        (
+            "x NOT = ANY (SELECT a FROM s)",
+            "expected `IN`, `LIKE`, `REGEXP` or `BETWEEN`, found `=`",
+            "=",
+        ),
+        // The quantifier stands on the right only.
+        (
+            "ANY (SELECT a FROM s) = x",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "ALL (SELECT a FROM s) = x",
+            "expected an expression, found `ALL`",
+            "ALL",
+        ),
+    ]);
+    // An assignment's `=` is not a comparison: the errors of before.
+    assert_errors(&[
+        (
+            "UPDATE t SET a = ALL (SELECT b FROM s)",
+            "expected an expression, found `ALL`",
+            "ALL",
+        ),
+        (
+            "UPDATE t SET a = ANY (SELECT b FROM s)",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "UPDATE t SET a = SOME (SELECT b FROM s)",
+            "expected an expression, found `SELECT`",
+            "SELECT",
+        ),
+    ]);
+    // But a comparison in the value takes one.
+    assert_statements(&[(
+        "UPDATE t SET a = b = ANY (SELECT c FROM s)",
+        "Update t Set a = (Eq Any b [s])",
+    )]);
+}
+
 #[test]
 fn subqueries_have_their_own_clauses() {
     let query = query(
@@ -3579,6 +3870,18 @@ fn nested_exists(levels: usize, condition: &str) -> String {
     wrapped("EXISTS (SELECT * FROM a JOIN b ON ", ")", levels, condition)
 }
 
+/// `condition` wrapped in the given number of nested quantified comparisons, each of
+/// which holds the next in its subquery's `WHERE`.
+fn nested_quantified(levels: usize, condition: &str) -> String {
+    wrapped("a > ALL (SELECT b FROM s WHERE ", ")", levels, condition)
+}
+
+/// `a` followed by the given number of quantified comparisons, each taking the one
+/// before it as its operand.
+fn quantified_chain(operators: usize) -> String {
+    format!("a{}", " = ANY (SELECT b FROM s)".repeat(operators))
+}
+
 /// `innermost` wrapped in the given number of subqueries in `FROM`.
 fn nested_in_from(levels: usize, innermost: &str) -> String {
     let open = "SELECT * FROM (".repeat(levels);
@@ -3635,9 +3938,11 @@ fn expression_depth_is_limited() {
 
 #[test]
 fn subquery_depth_is_limited() {
-    let kinds: [&dyn Fn(usize) -> String; 6] = [
+    let kinds: [&dyn Fn(usize) -> String; 8] = [
         &|levels| in_where(&nested_exists(levels, "1")),
         &|levels| in_where(&wrapped("1 IN (SELECT a FROM s WHERE ", ")", levels, "1")),
+        &|levels| in_where(&nested_quantified(levels, "1")),
+        &|levels| in_where(&wrapped("1 >= SOME (SELECT ", " FROM s)", levels, "1")),
         &|levels| in_where(&wrapped("(SELECT ", " FROM s)", levels, "1")),
         &|levels| nested_in_from(levels, "SELECT * FROM t"),
         &|levels| wrapped("SELECT * FROM t, (", ") x", levels, "SELECT * FROM t"),
@@ -3728,6 +4033,20 @@ fn long_operator_chains_are_an_error_not_a_stack_overflow() {
     assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
         in_where(&format!("a{}", " COLLATE nocase".repeat(count)))
     });
+    // A quantified comparison is one taller than its operand and its subquery, as an
+    // `IN` of a subquery is.
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&quantified_chain(count))
+    });
+    assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+        in_where(&format!("a{}", " IN (SELECT b FROM s)".repeat(count)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("a < ALL (SELECT {} FROM s)", chain(operators)))
+    });
+    assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+        in_where(&format!("{} <> SOME (SELECT b FROM s)", chain(operators)))
+    });
 }
 
 #[test]
@@ -3799,6 +4118,9 @@ fn height_is_counted_through_subqueries() {
             in_where(&format!("1 IN ({})", subquery(operators)))
         });
         assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
+            in_where(&format!("1 > ALL ({})", subquery(operators)))
+        });
+        assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
             in_where(&format!("({})", subquery(operators)))
         });
         assert_limit(MAX_HEIGHT - 2, TOO_DEEP, |operators| {
@@ -3863,6 +4185,29 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         )),
         in_where(&nested_exists(16, &nots(15))),
         in_where(&nested_exists(16, &parenthesised(14, "x'00' = x'00'"))),
+        // Quantified comparisons: nested through their subqueries' `WHERE`s and select
+        // items, a chain of them to the height limit, and the tallest operand.
+        in_where(&nested_quantified(
+            16,
+            &parenthesised(14, &chain(MAX_HEIGHT - 17)),
+        )),
+        in_where(&nested_quantified(16, &nots(15))),
+        in_where(&wrapped("1 <= SOME (SELECT a, ", " FROM s)", 16, &nots(15))),
+        in_where(&wrapped(
+            "1 <> ALL (SELECT 1 FROM r UNION ALL SELECT a, ",
+            " FROM s)",
+            16,
+            &nots(15),
+        )),
+        in_where(&quantified_chain(MAX_HEIGHT - 1)),
+        in_where(&format!(
+            "{} = ANY (SELECT b FROM s)",
+            chain(MAX_HEIGHT - 2)
+        )),
+        nested_in_from(
+            15,
+            &format!("SELECT * FROM t WHERE {}", nested_quantified(1, &nots(26))),
+        ),
         // The same through list clauses, which cost the parser the most
         // stack per subquery.
         in_where(&wrapped(
@@ -3991,7 +4336,10 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         calls(31, &chain(MAX_HEIGHT - 32)),
         nested_exists(16, &parenthesised(14, &chain(MAX_HEIGHT - 17))),
         nested_exists(16, &nots(15)),
+        nested_quantified(16, &nots(15)),
+        quantified_chain(MAX_HEIGHT - 1),
         wrapped("1 IN (SELECT a, ", " FROM s)", 16, &nots(15)),
+        wrapped("1 > ALL (SELECT a, ", " FROM s)", 16, &nots(15)),
         wrapped("(SELECT a, ", " FROM s)", 16, &calls(7, "1")),
         // A scalar subquery holding subqueries in FROM, sixteen in all.
         format!(
@@ -5386,6 +5734,12 @@ fn assert_limits_in(wrappers: &[fn(&str) -> String]) {
                 "EXISTS (SELECT * FROM s WHERE {})",
                 chain(operators)
             ))
+        });
+        assert_limit(16, SUBQUERIES_TOO_DEEP, |levels| {
+            wrap(&nested_quantified(levels, "1"))
+        });
+        assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+            wrap(&quantified_chain(count))
         });
         // A scalar subquery and fifteen in FROM below it leave room for 30
         // nested casts, a case of the stack test.
@@ -7169,6 +7523,12 @@ fn limits_in_held_queries() {
         });
         assert_limit(16, SUBQUERIES_TOO_DEEP, |levels| {
             held(in_where(&nested_exists(levels, "1")))
+        });
+        assert_limit(16, SUBQUERIES_TOO_DEEP, |levels| {
+            held(in_where(&nested_quantified(levels, "1")))
+        });
+        assert_limit(MAX_HEIGHT - 1, TOO_DEEP, |count| {
+            held(in_where(&quantified_chain(count)))
         });
         assert_limit(63, TOO_DEEP, |depth| {
             held(in_where(&parenthesised(depth, "1")))

@@ -25,7 +25,9 @@
 //! since `Error` is 112 bytes; and [`Typed`] is three words, its collation boxed.
 
 use sqlparse::Span;
-use sqlparse::ast::{BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, Query, UnaryOp};
+use sqlparse::ast::{
+    BinaryOp, DataType, Expr, ExprKind, FunctionArgs, Ident, Quantifier, Query, UnaryOp,
+};
 
 use super::aggregate::Aggregate;
 use super::eval::{Env, eval};
@@ -118,7 +120,10 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
         };
         let subquery = matches!(
             expr.kind,
-            ExprKind::Subquery(_) | ExprKind::Exists(_) | ExprKind::InSubquery { .. }
+            ExprKind::Subquery(_)
+                | ExprKind::Exists(_)
+                | ExprKind::InSubquery { .. }
+                | ExprKind::Quantified { .. }
         );
         if subquery && place == Place::Window {
             return Err(Error::Unsupported {
@@ -192,7 +197,12 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
             ExprKind::Subquery(query) | ExprKind::Exists(query) => {
                 stack.push((Walked::Query(query), inside));
             }
-            ExprKind::InSubquery { expr, subquery, .. } => {
+            ExprKind::InSubquery { expr, subquery, .. }
+            | ExprKind::Quantified {
+                left: expr,
+                subquery,
+                ..
+            } => {
                 push(expr);
                 stack.push((Walked::Query(subquery), inside));
             }
@@ -655,6 +665,7 @@ impl<'a> Binder<'a> {
             ExprKind::Subquery(_) => Self::scalar,
             ExprKind::Exists(_) => Self::exists,
             ExprKind::InSubquery { .. } => Self::in_subquery,
+            ExprKind::Quantified { .. } => Self::quantified,
             ExprKind::Regexp { .. } => Self::refused,
         };
         form(self, expr)
@@ -857,14 +868,7 @@ impl<'a> Binder<'a> {
         let ExprKind::Binary { left, op, right } = &expr.kind else {
             unreachable!("compare() is given a binary operator");
         };
-        let (op, what) = match op {
-            BinaryOp::Eq => (CompareOp::Eq, "`=` takes two values of one type"),
-            BinaryOp::NotEq => (CompareOp::NotEq, "`<>` takes two values of one type"),
-            BinaryOp::Lt => (CompareOp::Lt, "`<` takes two values of one type"),
-            BinaryOp::LtEq => (CompareOp::LtEq, "`<=` takes two values of one type"),
-            BinaryOp::Gt => (CompareOp::Gt, "`>` takes two values of one type"),
-            _ => (CompareOp::GtEq, "`>=` takes two values of one type"),
-        };
+        let (op, what) = comparison(*op);
         let l = self.bind(left)?;
         let r = self.bind(right)?;
         let by = self.by(&l, &r, what, expr.span)?;
@@ -1347,21 +1351,13 @@ impl<'a> Binder<'a> {
             unreachable!("in_subquery() is given IN (subquery)");
         };
         let x = self.bind(operand)?;
-        let (planned, captures) = self.subquery(query)?;
-        let output = planned.node.output();
-        if output.len() != 1 {
-            return Err(invalid(
-                "a subquery of more than one column after IN",
-                expr.span,
-            ));
-        }
-        let c = Typed {
-            bound: Box::new(Bound::Const(Value::Null)),
-            ty: output[0].ty,
-            collation: planned.origins[0].clone().map(Box::new),
-        };
-        let by = self.by(&x, &c, "`IN` takes values of one type", expr.span)?;
-        let subquery = self.numbered(planned.node, captures, expr.span);
+        let (subquery, by) = self.compared(
+            &x,
+            query,
+            "a subquery of more than one column after IN",
+            "`IN` takes values of one type",
+            expr.span,
+        )?;
         let bound = Bound::InSubquery {
             operand: x.bound,
             subquery,
@@ -1370,6 +1366,64 @@ impl<'a> Binder<'a> {
             span: expr.span,
         };
         Ok(Typed::new(bound, Some(Type::Boolean)))
+    }
+
+    /// `x op ANY (subquery)`, `x op SOME (subquery)` or `x op ALL (subquery)`
+    /// (`docs/sql-quantified-plan.md`, section 5): `x` bound, then the subquery, as for
+    /// `IN`, of one column, else [`Error::Invalid`] at the form; compared as `x op c` would
+    /// be, two types that do not compare the operator's own [`Error::Type`], at the form.
+    /// `= ANY` is bound to the `IN` it is, and `<> ALL` to `NOT IN`; the other ten to
+    /// [`Bound::Quantified`]. BOOLEAN, and never folded.
+    fn quantified(&mut self, expr: &Expr) -> Bind {
+        let ExprKind::Quantified {
+            left: operand,
+            op,
+            quantifier,
+            subquery: query,
+        } = &expr.kind
+        else {
+            unreachable!("quantified() is given a quantified comparison");
+        };
+        let (op, what) = comparison(*op);
+        let all = *quantifier == Quantifier::All;
+        let x = self.bind(operand)?;
+        let (subquery, by) = self.compared(
+            &x,
+            query,
+            "a subquery of more than one column after ANY or ALL",
+            what,
+            expr.span,
+        )?;
+        let bound = quantified_bound(x.bound, op, all, subquery, by, expr.span);
+        Ok(Typed::new(bound, Some(Type::Boolean)))
+    }
+
+    /// Plans `query`, the subquery of an `IN` or a quantified comparison whose operand is
+    /// `x`: of one column, else `columns`, [`Error::Invalid`] at `span`, the form's; and
+    /// how `x` compares with its column `c`, as `x = c` or `x op c` would (`what` the
+    /// refusal of two types that do not compare, at `span`), with the item's collation
+    /// as a sort key of it takes it (`docs/sql-subqueries-plan.md`, assumption 12).
+    fn compared(
+        &mut self,
+        x: &Typed,
+        query: &Query,
+        columns: &'static str,
+        what: &'static str,
+        span: Span,
+    ) -> Fails<(Box<Subquery>, By)> {
+        let (planned, captures) = self.subquery(query)?;
+        let output = planned.node.output();
+        if output.len() != 1 {
+            return Err(invalid(columns, span));
+        }
+        let c = Typed {
+            bound: Box::new(Bound::Const(Value::Null)),
+            ty: output[0].ty,
+            collation: planned.origins[0].clone().map(Box::new),
+        };
+        let by = self.by(x, &c, what, span)?;
+        let subquery = self.numbered(planned.node, captures, span);
+        Ok((subquery, by))
     }
 
     /// A form the walk refuses, should the binder meet one.
@@ -1461,6 +1515,53 @@ fn invalid(what: &'static str, span: Span) -> Box<Error> {
     Box::new(Error::Invalid { what, span })
 }
 
+/// The form `operand op ANY (subquery)` or, `all`, `ALL` is bound to: `InSubquery` for `=
+/// ANY` and `<> ALL`, else `Quantified`. Apart from [`Binder::quantified`], and not
+/// inlined, so that the frame of the binder's form, which is on the stack for each level
+/// of a chain of them, holds none of the nodes made here.
+#[inline(never)]
+fn quantified_bound(
+    operand: Box<Bound>,
+    op: CompareOp,
+    all: bool,
+    subquery: Box<Subquery>,
+    by: By,
+    span: Span,
+) -> Bound {
+    match (op, all) {
+        (CompareOp::Eq, false) | (CompareOp::NotEq, true) => Bound::InSubquery {
+            operand,
+            subquery,
+            by,
+            negated: all,
+            span,
+        },
+        _ => Bound::Quantified {
+            operand,
+            rest: Box::new(super::Quantified {
+                op,
+                all,
+                subquery,
+                by,
+                span,
+            }),
+        },
+    }
+}
+
+/// The comparison `op`, one of the six, and the refusal of two values it does not
+/// compare: a comparison's and a quantified comparison's.
+fn comparison(op: BinaryOp) -> (CompareOp, &'static str) {
+    match op {
+        BinaryOp::Eq => (CompareOp::Eq, "`=` takes two values of one type"),
+        BinaryOp::NotEq => (CompareOp::NotEq, "`<>` takes two values of one type"),
+        BinaryOp::Lt => (CompareOp::Lt, "`<` takes two values of one type"),
+        BinaryOp::LtEq => (CompareOp::LtEq, "`<=` takes two values of one type"),
+        BinaryOp::Gt => (CompareOp::Gt, "`>` takes two values of one type"),
+        _ => (CompareOp::GtEq, "`>=` takes two values of one type"),
+    }
+}
+
 /// Refuses `typed` unless `ok` holds of its type, an untyped NULL always passing:
 /// `what`, at `span`, the operand's.
 fn check(typed: &Typed, ok: fn(Type) -> bool, what: &'static str, span: Span) -> Fails<()> {
@@ -1495,7 +1596,8 @@ fn foldable(bound: &Bound) -> bool {
         | Bound::Outer(_)
         | Bound::Scalar(_)
         | Bound::Exists(_)
-        | Bound::InSubquery { .. } => false,
+        | Bound::InSubquery { .. }
+        | Bound::Quantified { .. } => false,
         Bound::Not(operand)
         | Bound::Negate { operand, .. }
         | Bound::IsNull { operand, .. }
