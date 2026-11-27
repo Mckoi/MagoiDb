@@ -10,7 +10,7 @@
 //!   settled here, when the plan is made: below zero or NULL is [`Error::Invalid`], one
 //!   that cannot be computed is the evaluation's error.
 //! - **What a tail asks of the read** (sections 6, 8, 11 and 14), settled after
-//!   [`index::pick`]: with keys and a `LIMIT`, an index whose order is the keys' is read
+//!   [`index::pick_at`]: with keys and a `LIMIT`, an index whose order is the keys' is read
 //!   in it ([`Ids::InIndexOrder`], or [`Ids::InReverseOrder`] for `DESC`), and with no
 //!   `WHERE` an index can be picked for the order alone; every other read through an
 //!   index is [`Ids::Sorted`], so that rows come in row id order before a sort and a
@@ -228,7 +228,7 @@ fn held(index: &Index, columns: &[Column], fixed: &[usize], keys: &[Key]) -> Opt
 }
 
 /// The read a statement with this tail makes, and its keys: `picked`, the access
-/// [`index::pick`](super::index::pick) chose (a scan for no `WHERE`), on `table`, `None`
+/// [`index::pick_at`](super::index::pick_at) chose (a scan for no `WHERE`), on `table`, `None`
 /// for a system table, with what the tail asks of its ids; and the keys, emptied where
 /// the index holds every row tied.
 pub(super) fn access(

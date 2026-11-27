@@ -12,8 +12,10 @@
 //!   of the ranges.
 //! - **No id comes twice**, and the ids are in the index's order.
 //!
-//! A number column is compared with constants of the other number type too, through
-//! their cuts. A TEXT column gets `LIKE` conjuncts (`docs/sql-functions-plan.md`,
+//! A column's conjuncts of points are met, and cut by its bounds
+//! (`docs/sql-conditions-plan.md`, section 6), where the random `WHERE` holds several on
+//! one column. A number column is compared with constants of the other number type too,
+//! through their cuts. A TEXT column gets `LIKE` conjuncts (`docs/sql-functions-plan.md`,
 //! section 10), whose stem's range holds every row the pattern matches: none is lost,
 //! and a `LIKE` is never among the answered.
 
@@ -24,6 +26,7 @@ use sqlparse::ast::Statement;
 
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::expr::bind::{Binder, NoSubqueries};
 use crate::sql::expr::eval::{Env, is_true};
 use crate::sql::expr::{Bound, By, CompareOp};
@@ -435,6 +438,9 @@ struct Seen {
     /// Walks with a `LIKE`'s bound, and with a bound beside a `LIKE`'s on its column.
     like_bounds: usize,
     like_and_other: usize,
+    /// Walks that met a column's points with another conjunct of points or a bound
+    /// (`docs/sql-conditions-plan.md`, section 6).
+    met: usize,
 }
 
 fn check_index(
@@ -458,10 +464,12 @@ fn check_index(
             .iter()
             .map(|c| usable(c, table.columns(), collations))
             .collect();
+        note::rules();
         let Some(walk) = walk(index, table.columns(), &usable, collations) else {
             seen.none += 1;
             continue;
         };
+        seen.met += usize::from(note::rules()[Rule::Met as usize] > 0);
         let what = format!("{text} with {params:?} on {index:?}: {walk:?}");
         let mut ids = Vec::new();
         let ranges = ranges(&walk);
@@ -601,4 +609,5 @@ fn the_ranges_agree_with_the_evaluator() {
         seen.like_bounds > 50 && seen.like_and_other > 10,
         "{seen:?}"
     );
+    assert!(seen.met > 30, "{seen:?}");
 }

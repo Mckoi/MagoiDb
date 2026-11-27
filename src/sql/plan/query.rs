@@ -42,9 +42,8 @@ use sqlparse::ast::{
     TableRef,
 };
 
-use super::index::Picked;
 use super::join::{Joined, Written};
-use super::{Access, Cx, Node, Output, Planned, Source, group, index, join, order, union};
+use super::{Cx, Node, Output, Planned, Source, conditions, group, join, order, union};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Tx, Type};
 use crate::sql::expr::Bound;
@@ -195,7 +194,7 @@ pub(super) fn planned<C: Connector>(
             filter,
             distinct: made.distinct,
         };
-        let node = group::planned(source, binder, collations, block, before, scanned)?;
+        let node = group::planned(source, binder, collations, block, before, cx.choices)?;
         return Ok(Planned {
             node,
             origins,
@@ -212,14 +211,7 @@ pub(super) fn planned<C: Connector>(
         Source::Table(table, _) if !scanned => Some(table),
         _ => None,
     };
-    let picked = match (table, filter) {
-        (Some(table), Some(filter)) => index::pick(table, collations, filter),
-        (_, filter) => Picked {
-            access: Access::Scan,
-            filter,
-            fixed: Vec::new(),
-        },
-    };
+    let picked = conditions::picked(table, collations, filter, cx.choices.rewrites());
     let (access, filter, order) = order::access(table, collations, picked, keys, window);
     let node = Node::Query {
         source,

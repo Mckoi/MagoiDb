@@ -36,9 +36,10 @@
 use std::collections::HashMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
-use super::oracle::{conjunct, twins};
+use super::oracle::{conjunct, equality, twins};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::plan::{Choices, LoopOrder, Reads};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
@@ -185,6 +186,9 @@ struct G<'a> {
     aliases: Vec<String>,
     /// How many more subqueries the statement may hold: one to three in all.
     left: usize,
+    /// What draws the equalities [`G::with_an_equality`] adds, apart from `g`, so that
+    /// every statement drawn before they were added is drawn as it was.
+    extra: &'a mut Rng,
 }
 
 impl G<'_> {
@@ -329,8 +333,20 @@ impl G<'_> {
         }
     }
 
+    /// `filter` with, one time in two, `oracle`'s column equal to a column at a place
+    /// drawn as it comes, through which a condition beside it, a captured value's among
+    /// them, is inferred (`docs/sql-conditions-plan.md`, section 8). Drawn by `extra`.
+    fn with_an_equality(&mut self, filter: &mut Vec<X>) {
+        let mut extra = Gen { rng: self.extra };
+        if !extra.rng.one_in(2) {
+            return;
+        }
+        let at = extra.rng.upto(filter.len() as u64) as usize;
+        filter.insert(at, X::Model(equality(&mut extra).0));
+    }
+
     /// An arm's `WHERE`: zero to two conjuncts, and one in two correlated with the query
-    /// around it, in the column the form reads.
+    /// around it, in the column the form reads; and now and then an equality more.
     fn arm_filter(&mut self, depth: u32) -> Vec<X> {
         let n = self.g.rng.below(2) + u64::from(self.g.rng.one_in(4));
         let mut filter: Vec<X> = (0..n).map(|_| self.conjunct(depth)).collect();
@@ -340,6 +356,7 @@ impl G<'_> {
             let level = 1 + self.g.rng.below(here as u64 - 1).min(1) as usize;
             filter.push(X::Outer("=", c, level));
         }
+        self.with_an_equality(&mut filter);
         filter
     }
 }
@@ -1320,8 +1337,12 @@ fn random_statements_against_a_reference() {
         },
         reads,
         lengths: None,
+        ..Default::default()
     };
     let (mut ran, mut failed, mut exceptions, mut checked_constants) = (0, 0, 0, 0);
+    // The statements a condition was inferred in, planned on `ix` as chosen.
+    let mut inferred = 0;
+    let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
         .ok()
@@ -1333,6 +1354,7 @@ fn random_statements_against_a_reference() {
             next: 0,
             aliases: vec!["m".into()],
             left: 0,
+            extra: &mut extra,
         };
         g.left = 1 + g.g.rng.below(3) as usize;
         let shape = g.g.rng.below(10);
@@ -1450,6 +1472,10 @@ fn random_statements_against_a_reference() {
                 range_spans(filter, &mut spans);
             }
         }
+        note::rules();
+        let prepared = sql::prepare(&indexed).unwrap();
+        sql::create_plan_with(&db.begin().unwrap(), &prepared, &Params::new(), &chosen).unwrap();
+        inferred += usize::from(note::rules()[Rule::Inferred as usize] > 0);
         // Two budgets for a join, whose held table they decide.
         let budgets: &[u64] = match &statement {
             Statement::Query { on: true, .. } => &[0, u64::MAX],
@@ -1522,7 +1548,11 @@ fn random_statements_against_a_reference() {
     eprintln!(
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
          {checked_constants} values checked with constants, kinds {kinds:?}, \
-         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}"
+         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}, {inferred} inferred"
+    );
+    assert!(
+        inferred > 20,
+        "{inferred} statements a condition was inferred in"
     );
     // Compounds, plain and not, correlated, and with both arms correlated, run many times.
     assert!(unions_met.iter().all(|&k| k > 10), "{unions_met:?}");

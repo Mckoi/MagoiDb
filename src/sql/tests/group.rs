@@ -671,3 +671,40 @@ fn a_grouping_over_a_join() {
         [[int(1), int(2)], [Value::Null, int(1)], [int(2), int(1)]]
     );
 }
+
+/// A `HAVING` on a key (`docs/sql-conditions-plan.md`, section 10) moves to the `WHERE`:
+/// read through the key's index, its groups the same; and a statement whose other groups'
+/// aggregates fail runs, since their rows are never read (section 12), where the
+/// reference, which reads every row, fails.
+#[test]
+fn a_having_on_a_key_moves() {
+    let (_c, _magoi, db) = setup("sql_group_having_moves");
+    let mut tx = db.begin().unwrap();
+    let text = "SELECT city, sum(joined) FROM users GROUP BY city HAVING city = 'York'";
+    let prepared = sql::prepare(text).unwrap();
+    let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+    let debug = format!("{plan:?}");
+    assert!(
+        debug.contains("index: \"users_city\"") && debug.contains("having: None"),
+        "{debug}"
+    );
+    assert_eq!(
+        query(&mut tx, text),
+        vec![vec![Value::text("York"), int(200)]]
+    );
+    // Bob's `joined` is 100, in Leeds.
+    let text = "SELECT city, sum(1 / (joined - 100)) FROM users GROUP BY city HAVING city = 'York'";
+    assert_eq!(
+        query(&mut tx, text),
+        vec![vec![Value::text("York"), int(0)]]
+    );
+    let reference = crate::sql::plan::Choices {
+        reads: crate::sql::plan::Reads::Held,
+        ..Default::default()
+    };
+    let plan = super::support::plan_with(&tx, text, &reference);
+    match exec::run_with(&mut tx, plan, 0).unwrap_err() {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
+}

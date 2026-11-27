@@ -70,6 +70,7 @@ pub(super) fn given(order: &[usize], reads: Reads) -> Choices {
         order: LoopOrder::Given(order.to_vec()),
         reads,
         lengths: None,
+        ..Default::default()
     }
 }
 

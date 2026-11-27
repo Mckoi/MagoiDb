@@ -30,6 +30,7 @@ use std::ops::Bound as Edge;
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
 use crate::sql::expr::Bound;
 use crate::sql::expr::like::{Pattern, stem};
@@ -305,6 +306,174 @@ pub(super) fn random_where(g: &mut Gen, indexes: &[Index]) -> E {
     }
 }
 
+/// `filter` with, one time in four, a conjunct more: the column `o` bare, under `NOT`, or
+/// under `IS [NOT] TRUE` or `FALSE` (`docs/sql-conditions-plan.md`, section 7), first or
+/// last. This oracle's alone, so that the oracles that share [`random_where`] draw as
+/// they did.
+fn with_a_boolean(g: &mut Gen, filter: E) -> E {
+    if !g.rng.one_in(4) {
+        return filter;
+    }
+    let column = e(K::Col(COLUMNS.iter().position(|c| c.0 == "o").unwrap()));
+    let form = match g.rng.below(4) {
+        0 => column,
+        1 => e(K::Not(Box::new(column))),
+        _ => e(K::IsBool(
+            Box::new(column),
+            g.rng.one_in(2),
+            g.rng.one_in(2),
+        )),
+    };
+    let mut list = match filter.kind() {
+        K::Logic(true, list) => list.clone(),
+        _ => vec![filter],
+    };
+    if g.rng.one_in(2) {
+        list.insert(0, form);
+    } else {
+        list.push(form);
+    }
+    e(K::Logic(true, list))
+}
+
+/// An `OR` the rewrite takes (`docs/sql-conditions-plan.md`, section 5), on the column
+/// `c`, its other arms' conjuncts on `other`: two to four points of `c` (`c = k`, `k = c`,
+/// `c IN (...)`, a NULL among the constants now and then), one time in five with an arm
+/// on `other` that keeps it whole; arms with a common factor, `(f AND x) OR (f AND y)`,
+/// `f` a conjunct on `c` or one time in three a random BOOLEAN of `model`'s generator,
+/// which may fail, first in both arms or one time in three second in the first; or `f
+/// OR (f AND x)`, an arm left with nothing.
+pub(super) fn or_conjunct(g: &mut Gen, c: usize, other: usize) -> E {
+    let point = |g: &mut Gen| {
+        let ty = COLUMNS[c].1;
+        let k = |g: &mut Gen| {
+            if g.rng.one_in(8) {
+                e(K::Lit(Value::Null))
+            } else {
+                e(K::Lit(g.literal(ty)))
+            }
+        };
+        let column = e(K::Col(c));
+        match g.rng.below(4) {
+            0 => e(K::Cmp("=", Box::new(k(g)), Box::new(column))),
+            1 => {
+                let list = (0..1 + g.rng.below(3)).map(|_| k(g)).collect();
+                e(K::In(Box::new(column), list, false))
+            }
+            _ => e(K::Cmp("=", Box::new(column), Box::new(k(g)))),
+        }
+    };
+    match g.rng.below(4) {
+        0 | 1 => {
+            let mut arms: Vec<E> = (0..2 + g.rng.below(3)).map(|_| point(g)).collect();
+            if g.rng.one_in(5) {
+                let at = g.rng.below(arms.len() as u64) as usize;
+                arms.insert(at, conjunct(g, other));
+            }
+            e(K::Logic(false, arms))
+        }
+        2 => {
+            let f = if g.rng.one_in(3) {
+                g.of(Type::Boolean, 2)
+            } else {
+                conjunct(g, c)
+            };
+            let (x, y) = (conjunct(g, other), conjunct(g, other));
+            let first = if g.rng.one_in(3) {
+                vec![x, f.clone()]
+            } else {
+                vec![f.clone(), x]
+            };
+            e(K::Logic(
+                false,
+                vec![e(K::Logic(true, first)), e(K::Logic(true, vec![f, y]))],
+            ))
+        }
+        _ => {
+            let f = conjunct(g, c);
+            let x = conjunct(g, other);
+            e(K::Logic(
+                false,
+                vec![f.clone(), e(K::Logic(true, vec![f, x]))],
+            ))
+        }
+    }
+}
+
+/// A column equal to a column (`docs/sql-conditions-plan.md`, section 8): `id` and `i`,
+/// either way round; `t` and `n` with a collation written, binary or `nocase`, so that a
+/// condition in the other carries nothing; or now and then `i` and `r`, an INTEGER and a
+/// REAL, which is no equality there. Gives the conjunct and the two columns.
+pub(super) fn equality(g: &mut Gen) -> (E, [usize; 2]) {
+    let at = |name: &str| COLUMNS.iter().position(|c| c.0 == name).unwrap();
+    let (a, b) = match g.rng.below(5) {
+        0 | 1 => (at("id"), at("i")),
+        2 | 3 => (at("t"), at("n")),
+        _ => (at("i"), at("r")),
+    };
+    let (a, b) = if g.rng.one_in(2) { (a, b) } else { (b, a) };
+    let mut right = e(K::Col(b));
+    if COLUMNS[a].1 == Type::Text {
+        right = e(K::Collate(Box::new(right), g.pick(&["binary", "nocase"])));
+    }
+    (
+        e(K::Cmp("=", Box::new(e(K::Col(a))), Box::new(right))),
+        [a, b],
+    )
+}
+
+/// `filter` with, one time in four, an [`equality`] more and, but one time in four, a
+/// conjunct on one of its columns, each first or last: the shape a condition is inferred
+/// from.
+pub(super) fn with_an_equality(g: &mut Gen, filter: E) -> E {
+    if !g.rng.one_in(4) {
+        return filter;
+    }
+    let (equal, columns) = equality(g);
+    let mut list = match filter.kind() {
+        K::Logic(true, list) => list.clone(),
+        _ => vec![filter],
+    };
+    let mut forms = vec![equal];
+    if !g.rng.one_in(4) {
+        let c = g.pick(&columns);
+        forms.push(conjunct(g, c));
+    }
+    for form in forms {
+        if g.rng.one_in(2) {
+            list.insert(0, form);
+        } else {
+            list.push(form);
+        }
+    }
+    e(K::Logic(true, list))
+}
+
+/// `filter` with, one time in four, an [`or_conjunct`] more, on the first column of one
+/// of `indexes` and a column drawn as it comes, first or last.
+pub(super) fn with_an_or(g: &mut Gen, filter: E, indexes: &[Index]) -> E {
+    if !g.rng.one_in(4) {
+        return filter;
+    }
+    let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+    let c = COLUMNS
+        .iter()
+        .position(|col| col.0 == index.columns()[0])
+        .unwrap();
+    let other = g.rng.below(COLUMNS.len() as u64) as usize;
+    let form = or_conjunct(g, c, other);
+    let mut list = match filter.kind() {
+        K::Logic(true, list) => list.clone(),
+        _ => vec![filter],
+    };
+    if g.rng.one_in(2) {
+        list.insert(0, form);
+    } else {
+        list.push(form);
+    }
+    e(K::Logic(true, list))
+}
+
 /// What the reference gives for one row of `SELECT id, outputs ... WHERE filter`.
 #[derive(Debug, Clone, PartialEq)]
 enum Outcome {
@@ -395,6 +564,14 @@ struct Seen {
     /// the ones whose filter keeps none.
     rows_through_an_index: usize,
     rows_left_the_filter: usize,
+    /// Plans through an index whose first range starts at a BOOLEAN value, of a `WHERE`
+    /// that holds `o` bare, under `NOT` or under `IS` (`docs/sql-conditions-plan.md`,
+    /// section 7), and of those the ones whose filter keeps no such form.
+    booleans_through_an_index: usize,
+    booleans_left_the_filter: usize,
+    /// The index plans each rule of `docs/sql-conditions-plan.md` fired on, in the order
+    /// of `exec::note::Rule`.
+    fired: [usize; 5],
 }
 
 #[test]
@@ -415,7 +592,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
     let mut seen = Seen::default();
     for _ in 0..1_000 {
         let mut g = Gen { rng: &mut rng };
-        let mut filter = random_where(&mut g, &indexes);
+        let filter = random_where(&mut g, &indexes);
+        let filter = with_a_boolean(&mut g, filter);
+        let filter = with_an_or(&mut g, filter, &indexes);
+        let mut filter = with_an_equality(&mut g, filter);
         let n = g.rng.below(3);
         let mut outputs: Vec<E> = (0..n)
             .map(|_| {
@@ -438,7 +618,11 @@ fn an_index_plan_gives_what_the_scan_gives() {
         assert_eq!(scan, model::reference(&rows, &filter, &outputs), "{text}");
         // The index plan, against the scan.
         let prepared = sql::prepare(&on_index).unwrap();
+        note::rules();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        for (seen, fired) in seen.fired.iter_mut().zip(note::rules()) {
+            *seen += usize::from(fired > 0);
+        }
         super::support::check_text(&plan);
         let index = match access_of(&plan) {
             Access::Scan => None,
@@ -476,6 +660,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
             if !shown.contains("Row(Compare") && !shown.contains("Row(In {") {
                 seen.rows_left_the_filter += 1;
             }
+        }
+        if let Some(left) = boolean_read(&plan, &filter) {
+            seen.booleans_through_an_index += 1;
+            seen.booleans_left_the_filter += usize::from(left);
         }
         let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
         let in_scan_order: Vec<Vec<Value>> = outcomes
@@ -564,4 +752,61 @@ fn an_index_plan_gives_what_the_scan_gives() {
         seen.rows_through_an_index > 30 && seen.rows_left_the_filter > 10,
         "{seen:?}"
     );
+    assert!(
+        seen.booleans_through_an_index > 100 && seen.booleans_left_the_filter > 100,
+        "{seen:?}"
+    );
+    assert!(seen.fired[Rule::Met as usize] > 100, "{seen:?}");
+    assert!(
+        seen.fired[Rule::Factor as usize] > 50 && seen.fired[Rule::In as usize] > 50,
+        "{seen:?}"
+    );
+    assert!(seen.fired[Rule::Inferred as usize] > 50, "{seen:?}");
+}
+
+/// For a plan of `filter` through an index whose first range starts at a BOOLEAN value,
+/// where `filter` holds a conjunct that is the column `o` bare, under `NOT` or under `IS
+/// [NOT] TRUE` or `FALSE`: whether the plan's filter keeps no such form. `None` for any
+/// other plan.
+fn boolean_read(plan: &Plan, filter: &E) -> Option<bool> {
+    let o = COLUMNS.iter().position(|c| c.0 == "o").unwrap();
+    let Node::Query {
+        access: Access::Index { ranges, .. },
+        filter: left,
+        ..
+    } = &plan.0
+    else {
+        return None;
+    };
+    let boolean = |k: &Option<Vec<Value>>| matches!(k.as_deref(), Some([Value::Boolean(_), ..]));
+    let from = |r: &crate::sql::plan::Range| match &r.from {
+        Edge::Included(k) | Edge::Excluded(k) => Some(k.clone()),
+        Edge::Unbounded => None,
+    };
+    if !ranges.first().map(from).is_some_and(|k| boolean(&k)) {
+        return None;
+    }
+    let is_form = |x: &E| match x.kind() {
+        K::Col(c) => *c == o,
+        K::Not(a) | K::IsBool(a, ..) => matches!(a.kind(), K::Col(c) if *c == o),
+        _ => false,
+    };
+    let held = match filter.kind() {
+        K::Logic(true, list) => list.iter().any(is_form),
+        _ => is_form(filter),
+    };
+    if !held {
+        return None;
+    }
+    let forms = |b: &Bound| match b {
+        Bound::Column(c) => *c == o,
+        Bound::Not(a) | Bound::IsBoolean { operand: a, .. } => {
+            matches!(**a, Bound::Column(c) if c == o)
+        }
+        _ => false,
+    };
+    Some(
+        left.clone()
+            .is_none_or(|left| !conjuncts(left).iter().any(forms)),
+    )
 }

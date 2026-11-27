@@ -108,3 +108,59 @@ test cross-join-keeps-its-place {
         'output: id INTEGER = q.id, id INTEGER = p.id'
     }
 }
+
+# Conditions inferred through an equality (docs/sql-conditions-plan.md, section 8): an
+# inner join's ON and the WHERE one scope, a copy read at the first table; a LEFT join's
+# ON its own scope, a copy read inside the group; the WHERE carried into no ON; and a
+# copy no read takes, on a column with no index, a filter of the table read first (the
+# plan's "After the review").
+@setup tables
+test inferred-conditions {
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.k = p.k WHERE q.k = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search q'
+        '    index q_k: k = 2'
+        '    ids: sorted'
+        '  hold p'
+        '    index p_k: k = 2'
+        '    joining: q.k = p.k'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p LEFT JOIN q ON q.k = p.k AND p.k = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  fill with NULLs'
+        '    before: p.k = 1'
+        '    hold q'
+        '      index q_k: k = 1'
+        '      joining: q.k = p.k'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p LEFT JOIN q ON q.k = p.k WHERE p.k = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search p'
+        '    index p_k: k = 1'
+        '    ids: sorted'
+        '  fill with NULLs'
+        '    hold q'
+        '      joining: q.k = p.k'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT a.id, b.id FROM p a CROSS JOIN p b WHERE b.r = a.r AND b.r = 1.0;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p AS a'
+        '    filter: a.r = 1.0'
+        '  hold p AS b'
+        '    filter: b.r = 1.0'
+        '    joining: b.r = a.r'
+        'output: id INTEGER = a.id, id INTEGER = b.id'
+    }
+}

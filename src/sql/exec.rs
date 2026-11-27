@@ -772,4 +772,64 @@ pub(super) mod note {
     pub(in crate::sql) fn take() -> (u64, u64) {
         (BY_ID.replace(0), WALKED.replace(0))
     }
+
+    /// A rule of the rewrite of a block's conditions (`docs/sql-conditions-plan.md`), as
+    /// the planner notes that it fired, for the oracles to count the statements each
+    /// fired on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::sql) enum Rule {
+        /// A column's points met with another conjunct of points, or cut by a bound
+        /// (section 6).
+        Met,
+        /// A common factor taken out of an `OR` (section 5).
+        Factor,
+        /// An `OR` of one column made an `IN` (section 5).
+        In,
+        /// A condition inferred through an equality (section 8).
+        Inferred,
+        /// A conjunct of a `HAVING` moved to the `WHERE` (section 10).
+        Having,
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static FIRED: Cell<[u64; 5]> = const { Cell::new([0; 5]) };
+    }
+
+    /// `rule` fired, once.
+    pub(in crate::sql) fn fired(rule: Rule) {
+        #[cfg(test)]
+        FIRED.with(|n| {
+            let mut counts = n.get();
+            counts[rule as usize] += 1;
+            n.set(counts);
+        });
+        let _ = rule;
+    }
+
+    /// How often each rule fired since the last call, on this thread, in the order of
+    /// [`Rule`].
+    #[cfg(test)]
+    pub(in crate::sql) fn rules() -> [u64; 5] {
+        FIRED.replace([0; 5])
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static ESTIMATES: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The estimate's cost of the loops a join's planner settled on, in rows walked.
+    #[cfg(test)]
+    pub(in crate::sql) fn estimated(cost: f64) {
+        ESTIMATES.with(|e| e.borrow_mut().push(cost));
+    }
+
+    /// The estimates of the joins planned since the last call, on this thread, in the
+    /// order planned.
+    #[cfg(test)]
+    pub(in crate::sql) fn estimates() -> Vec<f64> {
+        ESTIMATES.with(|e| std::mem::take(&mut *e.borrow_mut()))
+    }
 }

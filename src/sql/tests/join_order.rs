@@ -11,7 +11,7 @@ use crate::sql::expr::Bound;
 use crate::sql::plan::choose::{EXACT_TABLES, share_of};
 use crate::sql::plan::join::{Group, Joined, Layout, Segment};
 use crate::sql::plan::query::flat;
-use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads, Source};
+use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads, Rewrites, Source};
 
 /// How the sources of `text` are joined, in the order written.
 fn joined(text: &str) -> Vec<Joined> {
@@ -30,7 +30,24 @@ fn chosen(lengths: &[u64]) -> Choices {
         order: LoopOrder::Chosen,
         reads: Reads::Chosen,
         lengths: Some(lengths.to_vec()),
+        ..Default::default()
     }
+}
+
+/// The estimate's cost of the loops of `text` in `order`, by the lengths given, its
+/// rewrites on or off (`docs/sql-conditions-plan.md`, section 9).
+fn estimate(tx: &Tx<Sim>, text: &str, order: &[usize], lengths: &[u64], on: bool) -> f64 {
+    let choices = Choices {
+        order: LoopOrder::Given(order.to_vec()),
+        reads: Reads::Chosen,
+        lengths: Some(lengths.to_vec()),
+        rewrites: if on { Rewrites::On } else { Rewrites::Off },
+    };
+    note::estimates();
+    plan_with(tx, text, &choices);
+    let estimates = note::estimates();
+    assert_eq!(estimates.len(), 1, "{text}");
+    estimates[0]
 }
 
 /// The order of the loops of `text`'s plan under `choices`, as the stored names of the
@@ -441,6 +458,7 @@ fn a_compound_in_the_estimate() {
         order: LoopOrder::Given(vec![1, 0]),
         reads: Reads::Chosen,
         lengths: None,
+        ..Default::default()
     };
     let Node::Union(compound) = plan_with(&tx, text, &given).0 else {
         panic!("{text}");
@@ -456,4 +474,54 @@ fn a_compound_in_the_estimate() {
     };
     let names: Vec<&str> = steps.iter().map(|s| s.source.name()).collect();
     assert_eq!(names, ["q", "p"]);
+}
+
+/// Section 9 of `docs/sql-conditions-plan.md`: a condition and its copies count once, and
+/// of the equalities of one class that join a table to those before it one counts. On
+/// tables with no index on `x`, so that every read is the same and the estimate differs
+/// by the rows alone: `p.x = q.x AND p.x = 5` costs what it costs with nothing inferred,
+/// its copy `q.x = 5` weighing 1 at `q`, and less once `q.x = 5` is written; a ring of
+/// three equalities costs what the two of a chain cost, the third inferred or written,
+/// where a fourth table after them is read for the rows they leave.
+#[test]
+fn the_estimate_counts_a_condition_once() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_counted_once");
+    let mut tx = db.begin().unwrap();
+    for name in ["p", "q", "r", "s"] {
+        run(
+            &mut tx,
+            &format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, x INTEGER)"),
+        )
+        .unwrap();
+    }
+    let lengths = [1_000, 1_000, 1_000, 1_000];
+    let copied = "SELECT p.id FROM p, q WHERE p.x = q.x AND p.x = 5";
+    let written = "SELECT p.id FROM p, q WHERE p.x = q.x AND p.x = 5 AND q.x = 5";
+    let on = estimate(&tx, copied, &[0, 1], &lengths, true);
+    assert_eq!(on, estimate(&tx, copied, &[0, 1], &lengths, false));
+    assert!(estimate(&tx, written, &[0, 1], &lengths, true) < on, "{on}");
+    // A ring of equalities counts as the chain it holds, with its third inferred or not.
+    let ring = "SELECT p.id FROM p, q, r, s                 WHERE p.x = q.x AND q.x = r.x AND p.x = r.x AND s.id = r.id";
+    let chain = "SELECT p.id FROM p, q, r, s WHERE p.x = q.x AND q.x = r.x AND s.id = r.id";
+    for order in [[0, 1, 2, 3], [2, 0, 1, 3], [1, 2, 0, 3]] {
+        let ring_on = estimate(&tx, ring, &order, &lengths, true);
+        assert_eq!(
+            ring_on,
+            estimate(&tx, chain, &order, &lengths, true),
+            "{order:?}"
+        );
+        // Off, the ring's three each count.
+        assert!(
+            estimate(&tx, ring, &order, &lengths, false) < ring_on,
+            "{order:?}"
+        );
+        // Off, the chain joins `p` to `r` by nothing where they are read before `q`: the
+        // equality inferred between them makes that order no product of the two.
+        let chain_off = estimate(&tx, chain, &order, &lengths, false);
+        if order[..2] == [2, 0] {
+            assert!(chain_off > ring_on, "{order:?}");
+        } else {
+            assert_eq!(chain_off, ring_on, "{order:?}");
+        }
+    }
 }

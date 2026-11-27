@@ -31,9 +31,11 @@ use super::choose::{self, Problem};
 use super::group;
 use super::index;
 use super::query::{Block, Made, Star, items, selection_of};
-use super::{Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, order};
+use super::{
+    Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, conditions, order,
+};
 use crate::magoi::Connector;
-use crate::model::tables::{Column, Type};
+use crate::model::tables::{Column, Table, Type};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
 use crate::sql::expr::bind::{Around, Binder, Part, Scope};
@@ -201,12 +203,37 @@ impl Layout {
 }
 
 /// A conjunct of an `ON` or of the `WHERE`, bound: the place of the source whose `ON`
-/// it is (`None` for the `WHERE`'s), and the places of the sources it reads.
+/// it is (`None` for the `WHERE`'s), and the places of the sources it reads; and what the
+/// rewrite of the conditions made of it (`docs/sql-conditions-plan.md`, sections 8 and 9).
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) struct Conjunct {
     pub(in crate::sql) bound: Bound,
     pub(in crate::sql) on: Option<usize>,
     pub(in crate::sql) reads: Vec<usize>,
+    /// Whether it was inferred: then it is in the plan where it is at a table, as a
+    /// written one is (a range of a read, a value of a lookup, or a conjunct of the
+    /// table's `filter` or `joining`), so that what the estimate counts there is applied;
+    /// one that waits for a group, or stands before one, is in no fill.
+    pub(in crate::sql) inferred: bool,
+    /// Its family: the place in the list of the written condition of constants that it
+    /// is, or that it copies, where a copy was made.
+    pub(in crate::sql) family: Option<usize>,
+    /// An equality's class, written or inferred, among the join's.
+    pub(in crate::sql) class: Option<usize>,
+}
+
+impl Conjunct {
+    /// A conjunct written, as the rewrite found it.
+    pub(in crate::sql) fn written(bound: Bound, on: Option<usize>, reads: Vec<usize>) -> Self {
+        Self {
+            bound,
+            on,
+            reads,
+            inferred: false,
+            family: None,
+            class: None,
+        }
+    }
 }
 
 /// Where in the loops a conjunct is evaluated (section 5).
@@ -408,7 +435,7 @@ pub(super) fn planned<C: Connector>(
         let mut reads: Vec<usize> = bound.columns().into_iter().map(source_of).collect();
         reads.sort_unstable();
         reads.dedup();
-        conjuncts.push(Conjunct { bound, on, reads });
+        conjuncts.push(Conjunct::written(bound, on, reads));
     };
     for (w, on) in ons.into_iter().enumerate() {
         if let Some(on) = on {
@@ -422,6 +449,7 @@ pub(super) fn planned<C: Connector>(
             .into_iter()
             .for_each(|c| push(c, None));
     }
+    conditions::joined(&mut conjuncts, &layout, &starts, choices.rewrites());
     let sources: Vec<Source> = written.iter().map(|w| w.source.clone()).collect();
     let needs_lengths = choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
     let lengths = match (&choices.lengths, needs_lengths) {
@@ -438,11 +466,25 @@ pub(super) fn planned<C: Connector>(
             order.clone()
         }
     };
+    #[cfg(test)]
+    crate::sql::exec::note::estimated(problem.costed(&loops).0);
     let looked_up = match choices.reads {
         Reads::Chosen => problem.reads(&loops),
         Reads::Held => vec![false; sources.len()],
         Reads::Lookups => vec![true; sources.len()],
     };
+    // The inferred conditions no scope wrote: one may be the same as a conjunct another
+    // scope wrote, which is in a fill where it stands.
+    #[cfg(test)]
+    let inferred: Vec<Bound> = (conjuncts.iter())
+        .filter(|c| c.inferred)
+        .filter(|c| {
+            !conjuncts
+                .iter()
+                .any(|w| !w.inferred && w.bound.same(&c.bound))
+        })
+        .map(|c| c.bound.clone())
+        .collect();
     let (steps, fills) = steps(
         &layout,
         &loops,
@@ -453,6 +495,13 @@ pub(super) fn planned<C: Connector>(
         choices.reads == Reads::Held,
         collations,
     );
+    // No inferred condition is in a fill (`docs/sql-conditions-plan.md`, "After the
+    // review"): at a table it is evaluated where no read takes it.
+    #[cfg(test)]
+    for fill in &fills {
+        conditions::kept_out(&inferred, fill.before.as_ref());
+        conditions::kept_out(&inferred, fill.after.as_ref());
+    }
     let node = Node::Join {
         steps,
         fills,
@@ -502,20 +551,64 @@ fn steps(
             (Source::Table(table, _), false) => Some(table),
             _ => None,
         };
+        // Whether the conjunct at `i` of `at` is an inferred one that what is applied at this
+        // table or before it already implies, as the estimate's two rules have it
+        // (`docs/sql-conditions-plan.md`, section 9 and "After the review"): a copy where
+        // another of its family is at a table read before, or earlier among `at`, the
+        // equality that carries it applied here; an equality that joins this table to those
+        // before it where another of its class, earlier among `at`, does. Such a one is in
+        // the plan only where a read takes it.
+        let implied = |i: usize| {
+            let c = at[i];
+            if !c.inferred {
+                return false;
+            }
+            if let Some(f) = c.family {
+                let before = (conjuncts.iter().zip(&places)).any(|(d, place)| {
+                    d.family == Some(f) && matches!(place, Place::At(q) if *q < p)
+                });
+                return before || at[..i].iter().any(|d| d.family == Some(f));
+            }
+            match c.class {
+                Some(k) if !is_own(c) => (at[..i].iter()).any(|d| d.class == Some(k) && !is_own(d)),
+                _ => false,
+            }
+        };
+        // The conjuncts of `list`, places among `at`, that are evaluated: the written ones,
+        // and each inferred one nothing implies, so that the rows the estimate counted on
+        // it keeping are kept.
+        let kept = |list: Vec<usize>| {
+            and((list.into_iter())
+                .filter(|&i| !implied(i))
+                .map(|i| at[i].bound.clone())
+                .collect())
+        };
+        // A read of this table alone over `list`, places among `at`: each conjunct the read
+        // does not answer stays in its filter, but the implied ones, put last, which only
+        // a read takes.
+        let picked = |table: &Table, list: Vec<usize>| {
+            let (stay, rest): (Vec<usize>, Vec<usize>) =
+                list.into_iter().partition(|&i| !implied(i));
+            let count = stay.len();
+            let list: Vec<Bound> = (stay.into_iter().chain(rest))
+                .map(|i| at[i].bound.clone())
+                .collect();
+            index::pick_at(table, start, collations, list, count)
+        };
+        let all = || (0..at.len()).collect::<Vec<usize>>();
         let read = if p == 0 {
-            let filter = and(at.iter().map(|c| c.bound.clone()).collect());
-            match (table, filter) {
-                (Some(table), Some(filter)) => {
-                    let picked = index::pick_at(table, start, collations, filter);
+            match table {
+                Some(table) if !at.is_empty() => {
+                    let picked = picked(table, all());
                     Reading::Held {
                         access: group::in_row_id_order(picked.access),
                         filter: picked.filter,
                         joining: None,
                     }
                 }
-                (_, filter) => Reading::Held {
+                _ => Reading::Held {
                     access: Access::Scan,
-                    filter,
+                    filter: kept(all()),
                     joining: None,
                 },
             }
@@ -527,13 +620,15 @@ fn steps(
                 }
                 _ => None,
             };
+            let of = |own: bool| -> Vec<usize> {
+                (0..at.len()).filter(|&i| is_own(at[i]) == own).collect()
+            };
             match looked {
                 Some(looked) => {
                     let left = |own: bool| {
-                        and((at.iter().enumerate())
-                            .filter(|(i, c)| !looked.answered.contains(i) && is_own(c) == own)
-                            .map(|(_, c)| c.bound.clone())
-                            .collect())
+                        let mut list = of(own);
+                        list.retain(|i| !looked.answered.contains(i));
+                        kept(list)
                     };
                     Reading::Lookup {
                         filter: left(true),
@@ -543,22 +638,14 @@ fn steps(
                     }
                 }
                 None => {
-                    let own = and(at
-                        .iter()
-                        .filter(|c| is_own(c))
-                        .map(|c| c.bound.clone())
-                        .collect());
-                    let joining = and(at
-                        .iter()
-                        .filter(|c| !is_own(c))
-                        .map(|c| c.bound.clone())
-                        .collect());
-                    let (access, filter) = match (table, own) {
-                        (Some(table), Some(own)) => {
-                            let picked = index::pick_at(table, start, collations, own);
+                    let own = of(true);
+                    let joining = kept(of(false));
+                    let (access, filter) = match table {
+                        Some(table) if !own.is_empty() => {
+                            let picked = picked(table, own);
                             (group::in_row_id_order(picked.access), picked.filter)
                         }
-                        (_, own) => (Access::Scan, own),
+                        _ => (Access::Scan, kept(own)),
                     };
                     Reading::Held {
                         access,
@@ -579,7 +666,7 @@ fn steps(
             let at = group.members.iter().map(|&m| position[m]);
             let of = |want: Place| {
                 and((conjuncts.iter().zip(&places))
-                    .filter(|(_, place)| **place == want)
+                    .filter(|(c, place)| **place == want && !c.inferred)
                     .map(|(c, _)| c.bound.clone())
                     .collect())
             };

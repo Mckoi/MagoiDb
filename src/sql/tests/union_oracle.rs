@@ -332,6 +332,7 @@ fn random_compounds_against_an_oracle() {
         order: LoopOrder::Chosen,
         reads: Reads::Held,
         lengths: None,
+        ..Default::default()
     };
     let chosen = Choices::default();
     let mut seen = Seen::default();

@@ -293,6 +293,7 @@ fn an_index_the_handle_cannot_open() {
             order: crate::sql::plan::LoopOrder::Chosen,
             reads,
             lengths: None,
+            ..Default::default()
         };
         let got = rows_with(&mut tx, text, &choices, 0, u64::MAX).unwrap();
         assert_eq!(sorted(got), sorted(all.clone()), "{reads:?}");
@@ -471,4 +472,91 @@ fn a_row_equals_is_looked_up_as_its_pairs() {
         panic!("{got:?}");
     };
     assert_eq!((values.len(), filter, joining), (2, &None, &None));
+}
+
+/// A point of a constant does not hide a lookup (`docs/sql-conditions-plan.md`, "After the
+/// review"): an index that takes an outer column's value comes before one that takes
+/// constants alone, whatever their ranks. `q_k`, made before `q_r`, takes `q.k = 2` and
+/// is the first of two equal indexes; `q_ab`, unique, takes both its columns' points and
+/// outranks every other; an index on a BOOLEAN column takes the bare column's point. In
+/// each the lookup is through the index of the joining equality, and the constants'
+/// conjuncts stay in its filter. Each against the rows of the order held.
+#[test]
+fn a_constant_point_does_not_hide_a_lookup() {
+    let (_c, _magoi, db) = setup_tables("sql_join_picking_hidden");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    for text in [
+        "CREATE TABLE f (id INTEGER PRIMARY KEY, k INTEGER, o BOOLEAN)",
+        "CREATE INDEX f_o ON f (o)",
+        "CREATE INDEX f_k ON f (k)",
+        "INSERT INTO f VALUES (1, 1, TRUE), (2, 2, FALSE), (3, 2, TRUE), (4, 3, NULL)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    for (text, want, kept) in [
+        (
+            "SELECT p.id, q.id FROM p JOIN q ON q.r = p.r AND q.k = 2",
+            "lookup q_r",
+            1,
+        ),
+        (
+            "SELECT p.id, q.id FROM p JOIN q ON q.r = p.r AND q.a = 1 AND q.b = 2",
+            "lookup q_r",
+            2,
+        ),
+        (
+            "SELECT p.id, f.id FROM p JOIN f ON f.k = p.k AND f.o",
+            "lookup f_k",
+            1,
+        ),
+        (
+            "SELECT p.id, f.id FROM p JOIN f ON f.k = p.k AND f.o IS NOT TRUE",
+            "lookup f_k",
+            1,
+        ),
+    ] {
+        assert_read(&mut tx, text, &[0, 1], want);
+        let looked = steps(&tx, text, &[0, 1], Reads::Lookups);
+        let Reading::Lookup { filter, .. } = &looked[1].read else {
+            panic!("{looked:?}");
+        };
+        let filter = filter.clone().expect("the constants' conjuncts stay");
+        assert_eq!(
+            crate::sql::plan::index::conjuncts(filter).len(),
+            kept,
+            "{text}"
+        );
+        // The rows are not none, so that the comparison with the order held says something.
+        let rows = rows_with(&mut tx, text, &given(&[0, 1], Reads::Lookups), 0, u64::MAX);
+        assert!(!rows.unwrap().is_empty(), "{text}");
+    }
+    // Where no index takes an outer value, the best by the rank, as before.
+    let text = "SELECT p.id, q.id FROM p JOIN q ON q.t = p.n COLLATE nocase AND q.k = 2";
+    assert_read(&mut tx, text, &[0, 1], "held q_k");
+}
+
+/// A lookup through a condition inferred (`docs/sql-conditions-plan.md`, section 8): `q.k
+/// = p.k`, from `q.a = p.k AND q.a = q.k`, its value the outer column, through `q_k`, the
+/// first of the two equal indexes; and a copy of a constant beside a written lookup, read
+/// in its ranges. Each against the rows of the order held.
+#[test]
+fn an_inferred_condition_looked_up() {
+    let (_c, _magoi, db) = setup_tables("sql_join_picking_inferred");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let text = "SELECT p.id, q.id FROM p JOIN q ON q.a = p.k WHERE q.a = q.k";
+    assert_read(&mut tx, text, &[0, 1], "lookup q_k");
+    let text = "SELECT p.id, q.id FROM p JOIN q ON q.k = p.k WHERE p.k = 2 AND q.a = q.k";
+    assert_read(&mut tx, text, &[0, 1], "lookup q_k");
+    let looked = steps(&tx, text, &[0, 1], Reads::Lookups);
+    let Reading::Lookup { values, .. } = &looked[1].read else {
+        panic!("{looked:?}");
+    };
+    assert!(
+        values
+            .iter()
+            .any(|t| matches!(t.form, Form::Compare { .. })),
+        "{values:?}"
+    );
 }

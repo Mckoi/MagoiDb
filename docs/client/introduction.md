@@ -392,7 +392,9 @@ planner's, by an estimate from their lengths; and `INSERT`, `UPDATE` and `DELETE
 writes and then writing it with one batch call on `tables`, checked whole before its
 first edit. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column,
 or a row of an index's columns (`(a, b) > (?, ?)`), with a constant, or matches it with a `LIKE` pattern that starts with literal text,
-reads through one index, picked by a rule from the schema, and one with a `LIMIT` whose
+reads through one index, picked by a rule from the schema after its conditions are
+rewritten (an `OR` of points of one column read as an `IN`, a condition inferred through
+an equality of two columns, a `HAVING` on a key moved to the `WHERE`), and one with a `LIMIT` whose
 `ORDER BY` an index holds can read in its order and stop; any other reads its whole
 table. A join's later table is looked up through an index on the joined column for each
 row before it, or held in memory and tried row by row. Expressions are typed strictly when the plan is made, NULL is three-valued, a

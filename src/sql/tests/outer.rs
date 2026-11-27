@@ -5,7 +5,8 @@
 //! held, looked up and read again, in every order the runs allow and in the order the
 //! planner chooses, against the rows SQLite 3.50.4 gave for the same statement on the
 //! same tables (section 21; run on 25 November 2026 through Python's `sqlite3`), as a
-//! set.
+//! set. Conditions inferred in each scope of an outer join's (`docs/sql-conditions-plan.md`,
+//! section 8) among them.
 
 use super::joins::{abc, given, ints, sorted};
 use super::support::{query, rows_with, run, setup_tables};
@@ -232,6 +233,71 @@ const CASES: &[(&str, &[&[Option<i64>]])] = &[
             &[Some(1), Some(1), None],
             &[Some(1), Some(2), None],
             &[Some(2), Some(3), Some(2)],
+            &[Some(3), None, None],
+        ],
+    ),
+    // Conditions inferred in each scope (`docs/sql-conditions-plan.md`, section 8; SQLite
+    // run on 27 November 2026): a `LEFT` join's `ON` alone, its copy onto the outer table
+    // never read, its copy onto its own table read; the `WHERE` carried into no `ON`; an
+    // inner join's `ON` and the `WHERE` one scope; a `RIGHT` join's `ON` alone and after an
+    // inner join, its copies onto the table it keeps never read; three tables in a chain;
+    // two `LEFT` joins, each its own scope.
+    (
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.a_id = 1",
+        &[
+            &[Some(1), Some(1)],
+            &[Some(1), Some(2)],
+            &[Some(2), None],
+            &[Some(3), None],
+        ],
+    ),
+    (
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id AND a.id = 2",
+        &[&[Some(1), None], &[Some(2), Some(2)], &[Some(3), None]],
+    ),
+    (
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id WHERE a.id = 2",
+        &[&[Some(2), Some(2)]],
+    ),
+    (
+        "SELECT a.id, b.id FROM a JOIN b ON b.id = a.id WHERE a.id = 2",
+        &[&[Some(2), Some(2)]],
+    ),
+    (
+        "SELECT a.id, b.id FROM a RIGHT JOIN b ON b.id = a.id AND b.id = 3",
+        &[
+            &[Some(3), Some(3)],
+            &[None, Some(1)],
+            &[None, Some(2)],
+            &[None, Some(4)],
+        ],
+    ),
+    (
+        "SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id \
+         RIGHT JOIN c ON c.b_id = b.id AND b.id = 1",
+        &[
+            &[Some(1), Some(1), Some(1)],
+            &[None, None, Some(2)],
+            &[None, None, Some(3)],
+            &[None, None, Some(4)],
+        ],
+    ),
+    (
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE b.a_id = 1",
+        &[&[Some(1), Some(1)], &[Some(1), Some(2)]],
+    ),
+    (
+        "SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.a_id \
+         WHERE a.id = 1",
+        &[&[Some(1), Some(1), Some(1)], &[Some(1), Some(2), Some(1)]],
+    ),
+    (
+        "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id AND a.id < 2 \
+         LEFT JOIN c ON c.b_id = b.id AND b.id > 1",
+        &[
+            &[Some(1), Some(1), None],
+            &[Some(1), Some(2), None],
+            &[Some(2), None, None],
             &[Some(3), None, None],
         ],
     ),

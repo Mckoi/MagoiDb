@@ -294,3 +294,50 @@ test an-on-reads-no-later-table {
         8, 2, 3
     }
 }
+
+# Conditions inferred through an equality in each scope (docs/sql-conditions-plan.md,
+# section 8): a LEFT join's ON alone, its copy onto the table before it never dropping a
+# row; a RIGHT join's ON alone and after an inner join, its copy onto the table it keeps
+# never dropping one; two LEFT joins, each its own scope.
+@setup abc
+test inferred-conditions {
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.a_id = 1;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        1, 2
+        2, NULL
+        3, NULL
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.id = a.id AND a.id = 2;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, NULL
+        2, 2
+        3, NULL
+    }
+    SELECT a.id, b.id FROM a RIGHT JOIN b ON b.id = a.id AND b.id = 3;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        3, 3
+        NULL, 1
+        NULL, 2
+        NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.b_id = b.id AND b.id = 1;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        NULL, NULL, 2
+        NULL, NULL, 3
+        NULL, NULL, 4
+    }
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id AND a.id < 2 LEFT JOIN c ON c.b_id = b.id AND b.id > 1;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, NULL
+        1, 2, NULL
+        2, NULL, NULL
+        3, NULL, NULL
+    }
+}

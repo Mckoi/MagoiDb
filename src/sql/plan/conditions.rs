@@ -1,0 +1,647 @@
+//! A block's conditions rewritten before its reads are chosen
+//! (`docs/sql-conditions-plan.md`): the list of conjuncts a read is chosen over, a
+//! `WHERE`'s, an `ON`'s and a `HAVING`'s that moves, changed by the rules of its section
+//! 3, in order, in one pass. Nothing else of the plan changes here.
+//!
+//! **Two things the list keeps**, which the code after it rests on: no conjunct is an
+//! `AND`, and a conjunct's place in the list is its name, the conjuncts written (as
+//! rewritten) first and the inferred ones after them, so that one number, how many were
+//! written, says which are which.
+//!
+//! Every rule is a loop over lists of its own, and calls nothing that recurses over an
+//! expression (section 13).
+
+use sqlparse::ast::LogicalOp;
+
+use super::index::{self, Picked};
+use super::join::{Conjunct, Layout, and};
+use super::{Access, Group, Key};
+use crate::model::tables::{Collations, Table};
+use crate::sql::exec::note::{self, Rule};
+use crate::sql::expr::{Bound, By, CompareOp};
+
+/// How the rows of one source are read, its `WHERE`'s conjuncts (and a `HAVING`'s that
+/// moved) rewritten where `rewrites` says (section 3): through the best index of `table`,
+/// a table of the partition, or by a scan where it is `None` (a system table, a subquery
+/// in `FROM`, or the reference), the inferred conditions then dropped. Not inlined, so
+/// that the frames of the planners that call it, which sit under every level of
+/// subqueries, do not hold the list.
+#[inline(never)]
+pub(super) fn picked(
+    table: Option<&Table>,
+    collations: &Collations,
+    filter: Option<Bound>,
+    rewrites: bool,
+) -> Picked {
+    let Some(filter) = filter else {
+        return Picked {
+            access: Access::Scan,
+            filter: None,
+            fixed: Vec::new(),
+        };
+    };
+    let mut conjuncts = index::conjuncts(filter);
+    let written = rewritten(&mut conjuncts, rewrites);
+    #[cfg(test)]
+    let inferred = conjuncts[written..].to_vec();
+    let picked = match table {
+        Some(table) => index::pick_at(table, 0, collations, conjuncts, written),
+        None => {
+            conjuncts.truncate(written);
+            Picked {
+                access: Access::Scan,
+                filter: and(conjuncts),
+                fixed: Vec::new(),
+            }
+        }
+    };
+    #[cfg(test)]
+    kept_out(&inferred, picked.filter.as_ref());
+    picked
+}
+
+/// The rules of section 3 over the conjuncts of one source's block, where `rewrites`
+/// says: how many of the list are written, the inferred ones after them, one scope's.
+fn rewritten(conjuncts: &mut Vec<Bound>, rewrites: bool) -> usize {
+    if !rewrites {
+        return conjuncts.len();
+    }
+    for conjunct in std::mem::take(conjuncts) {
+        conjuncts.extend(factored(conjunct, true).into_iter().map(one_column));
+    }
+    let written = conjuncts.len();
+    let scope: Vec<&Bound> = conjuncts.iter().collect();
+    let inferred = inferred(&scope).inferred;
+    conjuncts.extend(inferred.into_iter().map(|i| i.bound));
+    written
+}
+
+/// Panics where `filter` holds a conjunct the same as one of `inferred`: on one table,
+/// and in a join's fill, an inferred condition is never evaluated (section 8, and "After
+/// the review"). For the tests, which plan every statement through here.
+#[cfg(test)]
+pub(super) fn kept_out(inferred: &[Bound], filter: Option<&Bound>) {
+    let kept: &[Bound] = match filter {
+        Some(Bound::Logical {
+            op: LogicalOp::And,
+            operands,
+        }) => operands,
+        Some(one) => std::slice::from_ref(one),
+        None => &[],
+    };
+    for i in inferred {
+        assert!(
+            !kept.iter().any(|k| k.same(i)),
+            "an inferred condition in a filter: {i:?}"
+        );
+    }
+}
+
+/// The rules of section 3 over a join's conjuncts, each `ON`'s in the order written and
+/// then the `WHERE`'s, where `rewrites` says, in the scopes of `layout`: a factor of an
+/// `ON`'s or the `WHERE`'s `OR` a conjunct of it, its reads found by `starts`, where each
+/// source's columns start in the joined row; and the conditions each scope infers put
+/// after the written ones, with each written equality's class and each family. Not
+/// inlined, as [`picked`] is not.
+#[inline(never)]
+pub(super) fn joined(
+    conjuncts: &mut Vec<Conjunct>,
+    layout: &Layout,
+    starts: &[usize],
+    rewrites: bool,
+) {
+    if !rewrites {
+        return;
+    }
+    for Conjunct { bound, on, .. } in std::mem::take(conjuncts) {
+        for bound in factored(bound, false).into_iter().map(one_column) {
+            let reads = reads_of(&bound, starts);
+            conjuncts.push(Conjunct::written(bound, on, reads));
+        }
+    }
+    // The scopes (section 8): the block's, the `WHERE` and every `ON` inside no group;
+    // then one for each set of groups an `ON` is inside, every `ON` inside exactly it.
+    let mut scopes: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
+    for (i, c) in conjuncts.iter().enumerate() {
+        let inside = layout.inside(c.on);
+        match scopes.iter_mut().find(|(set, _)| *set == inside) {
+            Some((_, members)) => members.push(i),
+            None => scopes.push((inside, vec![i])),
+        }
+    }
+    let mut classes = 0;
+    let mut made = Vec::new();
+    for (set, members) in &scopes {
+        let scope: Vec<&Bound> = members.iter().map(|&i| &conjuncts[i].bound).collect();
+        let Inferences {
+            inferred,
+            classes: of,
+        } = inferred(&scope);
+        // The `on` an inferred condition carries: the block's are the `WHERE`'s; a group's,
+        // the first equality's of its class, which is inside what every `ON` of the scope
+        // is.
+        let on_of = |class: usize| {
+            let first = of.iter().position(|k| *k == Some(class));
+            let first = first.expect("a class has an equality");
+            (!set.is_empty())
+                .then(|| conjuncts[members[first]].on)
+                .flatten()
+        };
+        for i in inferred {
+            let (on, family, class) = match i.kind {
+                Kind::Copy { of: at, class } => (on_of(class), Some(members[at]), None),
+                Kind::Equality { class: k } => (on_of(k), None, Some(classes + k)),
+            };
+            let reads = reads_of(&i.bound, starts);
+            // A join evaluates it where no read takes it: it raises nothing.
+            debug_assert!(!i.bound.fails(), "an inferred condition that can fail");
+            made.push(Conjunct {
+                bound: i.bound,
+                on,
+                reads,
+                inferred: true,
+                family,
+                class,
+            });
+        }
+        for (&m, k) in members.iter().zip(&of) {
+            conjuncts[m].class = k.map(|k| classes + k);
+        }
+        classes += of.iter().flatten().max().map_or(0, |&k| k + 1);
+    }
+    for c in &made {
+        if let Some(f) = c.family {
+            conjuncts[f].family = Some(f);
+        }
+    }
+    conjuncts.extend(made);
+}
+
+/// The places of the sources whose columns `bound` reads, each once and in order, the
+/// sources' columns starting at `starts` in the joined row.
+fn reads_of(bound: &Bound, starts: &[usize]) -> Vec<usize> {
+    let source_of = |p: usize| {
+        (starts.iter())
+            .rposition(|&s| s <= p)
+            .expect("a column's source")
+    };
+    let mut reads: Vec<usize> = bound.columns().into_iter().map(source_of).collect();
+    reads.sort_unstable();
+    reads.dedup();
+    reads
+}
+
+// A `HAVING` on a key (section 10).
+
+/// The conjuncts of `group`'s `HAVING` that move to the `WHERE` (section 10), put after
+/// `filter`'s, the source's row of `width` columns: of a query with a `GROUP BY`, each that
+/// reads one column `c` of the source's row, bare, and besides it constants and captured
+/// values alone, a comparison, a `BETWEEN`, an `IN` of a list or an `IS NULL`, negated or
+/// not, `c` a key of the `GROUP BY` bare, and for TEXT every comparison in that key's
+/// collation. Every row of a group is equal in `c` by that collation, so such a conjunct
+/// is the same for each of them, the shown row among them: the rows it refuses taken out
+/// before the grouping leave the groups it keeps whole and make no other.
+pub(super) fn having(group: &mut Group, filter: &mut Option<Bound>, width: usize) {
+    // With no `GROUP BY` there is one group, there even when no row is: nothing moves.
+    if group.keys.is_empty() {
+        return;
+    }
+    let Some(having) = group.having.take() else {
+        return;
+    };
+    let keys = &group.keys;
+    let (moved, kept): (Vec<Bound>, Vec<Bound>) = index::conjuncts(having)
+        .into_iter()
+        .partition(|c| on_a_key(c, keys, width));
+    group.having = and(kept);
+    if moved.is_empty() {
+        return;
+    }
+    note::fired(Rule::Having);
+    let mut conjuncts = filter.take().map(index::conjuncts).unwrap_or_default();
+    conjuncts.extend(moved);
+    *filter = and(conjuncts);
+}
+
+/// Whether the `HAVING`'s conjunct `c` is one that moves, as [`having`] says.
+fn on_a_key(c: &Bound, keys: &[Key], width: usize) -> bool {
+    let value = |b: &Bound| matches!(b, Bound::Const(_) | Bound::Outer(_));
+    let (column, bys): (&Bound, Vec<&By>) = match c {
+        Bound::Compare {
+            left, right, by, ..
+        } => match (&**left, &**right) {
+            (x @ Bound::Column(_), k) | (k, x @ Bound::Column(_)) if value(k) => (x, vec![by]),
+            _ => return false,
+        },
+        Bound::Between {
+            operand,
+            low,
+            high,
+            by,
+            ..
+        } if value(low) && value(high) => (operand, by.iter().collect()),
+        Bound::In { operand, list, .. } if list.iter().all(|(k, _)| value(k)) => {
+            (operand, list.iter().map(|(_, by)| by).collect())
+        }
+        Bound::IsNull { operand, .. } => (operand, Vec::new()),
+        _ => return false,
+    };
+    let Bound::Column(p) = column else {
+        return false;
+    };
+    // A column of the source's row, not an aggregate's place after it.
+    if *p >= width {
+        return false;
+    }
+    keys.iter().any(|key| {
+        key.value == Bound::Column(*p)
+            && match &key.collation {
+                // A TEXT key: every comparison in its collation.
+                Some(collation) => {
+                    (bys.iter()).all(|by| matches!(by, By::Index(Some(c)) if c == collation))
+                }
+                None => true,
+            }
+    })
+}
+
+// Inferred conditions (section 8).
+
+/// What one scope infers: each condition inferred, in the order made, and the class of
+/// each of the scope's conjuncts that is an equality.
+pub(in crate::sql) struct Inferences {
+    pub(in crate::sql) inferred: Vec<Inferred>,
+    pub(in crate::sql) classes: Vec<Option<usize>>,
+}
+
+/// A condition inferred, and what it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Inferred {
+    pub(in crate::sql) bound: Bound,
+    pub(in crate::sql) kind: Kind,
+}
+
+/// What an inferred condition came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum Kind {
+    /// A copy of the scope's conjunct at this position, through an equality of this class.
+    Copy { of: usize, class: usize },
+    /// An equality of this class between two members no written one joins.
+    Equality { class: usize },
+}
+
+/// A class (section 8): the columns the equalities of one `By` join, in the order first
+/// met, and the position of its first equality.
+struct Class<'a> {
+    by: &'a By,
+    members: Vec<usize>,
+    first: usize,
+}
+
+/// `bound` as an equality: two bare columns, not the same one, by `=`, compared as two
+/// values of one type (`By::Index`).
+fn equality(bound: &Bound) -> Option<(usize, usize, &By)> {
+    let Bound::Compare {
+        op: CompareOp::Eq,
+        left,
+        right,
+        by: by @ By::Index(_),
+        ..
+    } = bound
+    else {
+        return None;
+    };
+    match (&**left, &**right) {
+        (Bound::Column(p), Bound::Column(q)) if p != q => Some((*p, *q, by)),
+        _ => None,
+    }
+}
+
+/// `bound` as a condition of constants: the column it reads, and every `By` it compares
+/// by. `p op k` or `k op p`, `op` one of `=`, `<`, `<=`, `>` and `>=`, `k` a constant or a
+/// captured value; `p BETWEEN k1 AND k2` and `p IN (k1, ...)`, not negated, of constants.
+fn condition(bound: &Bound) -> Option<(usize, Vec<&By>)> {
+    let value = |b: &Bound| matches!(b, Bound::Const(_) | Bound::Outer(_));
+    match bound {
+        Bound::Compare {
+            op,
+            left,
+            right,
+            by,
+            ..
+        } if *op != CompareOp::NotEq => match (&**left, &**right) {
+            (Bound::Column(p), k) | (k, Bound::Column(p)) if value(k) => Some((*p, vec![by])),
+            _ => None,
+        },
+        Bound::Between {
+            operand,
+            low,
+            high,
+            negated: false,
+            by,
+            ..
+        } => match &**operand {
+            Bound::Column(p) if low.is_const() && high.is_const() => {
+                Some((*p, by.iter().collect()))
+            }
+            _ => None,
+        },
+        Bound::In {
+            operand,
+            list,
+            negated: false,
+            ..
+        } => match &**operand {
+            Bound::Column(p) if list.iter().all(|(k, _)| k.is_const()) => {
+                Some((*p, list.iter().map(|(_, by)| by).collect()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The condition of constants `bound`, on the column `from`, with the column `to` in its
+/// place.
+fn moved(bound: &Bound, from: usize, to: usize) -> Bound {
+    let mut copy = bound.clone();
+    let swap = |b: &mut Box<Bound>| {
+        if **b == Bound::Column(from) {
+            **b = Bound::Column(to);
+        }
+    };
+    match &mut copy {
+        Bound::Compare { left, right, .. } => {
+            swap(left);
+            swap(right);
+        }
+        Bound::Between { operand, .. } | Bound::In { operand, .. } => swap(operand),
+        _ => unreachable!("a condition of constants"),
+    }
+    copy
+}
+
+/// What the conjuncts of one `scope`, which are true together, infer through their
+/// equalities (section 8): the classes of the equalities of each `By`; each condition of
+/// constants on a member copied to every other member, where the columns are not TEXT or
+/// every comparison of the condition is in the class's collation; an equality between
+/// each two members no written equality joins, compared as the class's are, at the span
+/// of its first; none the same as a conjunct of the scope or one inferred before it.
+pub(in crate::sql) fn inferred(scope: &[&Bound]) -> Inferences {
+    let mut classes: Vec<Class<'_>> = Vec::new();
+    for (i, conjunct) in scope.iter().enumerate() {
+        let Some((p, q, by)) = equality(conjunct) else {
+            continue;
+        };
+        let of = |c: usize, classes: &[Class<'_>]| {
+            (classes.iter()).position(|k| k.by == by && k.members.contains(&c))
+        };
+        match (of(p, &classes), of(q, &classes)) {
+            (Some(a), Some(b)) if a != b => {
+                let (keep, gone) = (a.min(b), a.max(b));
+                let gone = classes.remove(gone);
+                classes[keep].members.extend(gone.members);
+                classes[keep].first = classes[keep].first.min(gone.first);
+            }
+            (Some(_), Some(_)) => {}
+            (Some(a), None) => classes[a].members.push(q),
+            (None, Some(b)) => classes[b].members.push(p),
+            (None, None) => classes.push(Class {
+                by,
+                members: vec![p, q],
+                first: i,
+            }),
+        }
+    }
+    classes.sort_by_key(|k| k.first);
+    let class_of =
+        |by: &By, c: usize| (classes.iter()).position(|k| k.by == by && k.members.contains(&c));
+    let classes_of_conjuncts: Vec<Option<usize>> = (scope.iter())
+        .map(|c| equality(c).and_then(|(p, _, by)| class_of(by, p)))
+        .collect();
+    let mut inferred: Vec<Inferred> = Vec::new();
+    let held = |b: &Bound, inferred: &[Inferred]| {
+        scope.iter().any(|c| c.same(b)) || inferred.iter().any(|i| i.bound.same(b))
+    };
+    for (k, class) in classes.iter().enumerate() {
+        // An equality in a collation carries a condition in that collation alone.
+        let carries = |bys: &[&By]| match class.by {
+            By::Index(None) => true,
+            by => bys.iter().all(|b| *b == by),
+        };
+        for (i, conjunct) in scope.iter().enumerate() {
+            let Some((p, bys)) = condition(conjunct) else {
+                continue;
+            };
+            if !class.members.contains(&p) || !carries(&bys) {
+                continue;
+            }
+            for &q in &class.members {
+                if q == p {
+                    continue;
+                }
+                let copy = moved(conjunct, p, q);
+                if !held(&copy, &inferred) {
+                    let kind = Kind::Copy { of: i, class: k };
+                    inferred.push(Inferred { bound: copy, kind });
+                }
+            }
+        }
+        let Bound::Compare { span, .. } = scope[class.first] else {
+            unreachable!("a class's first is an equality");
+        };
+        for (x, &a) in class.members.iter().enumerate() {
+            for &b in &class.members[x + 1..] {
+                let joined = (scope.iter()).any(|c| {
+                    equality(c).is_some_and(|(p, q, by)| {
+                        by == class.by && ((p, q) == (a, b) || (p, q) == (b, a))
+                    })
+                });
+                if joined {
+                    continue;
+                }
+                let bound = Bound::Compare {
+                    op: CompareOp::Eq,
+                    left: Box::new(Bound::Column(a)),
+                    right: Box::new(Bound::Column(b)),
+                    by: class.by.clone(),
+                    span: *span,
+                };
+                if !held(&bound, &inferred) {
+                    let kind = Kind::Equality { class: k };
+                    inferred.push(Inferred { bound, kind });
+                }
+            }
+        }
+    }
+    if !inferred.is_empty() {
+        note::fired(Rule::Inferred);
+    }
+    Inferences {
+        inferred,
+        classes: classes_of_conjuncts,
+    }
+}
+
+// An `OR` (section 5).
+
+/// `conjunct` with its common factors taken out, if it is an `OR` that has some: the
+/// factors in the first arm's order, then what is left of the `OR`, which is dropped
+/// where an arm is left with nothing; else `conjunct` alone. An operand of the first arm
+/// is a factor where every other arm has one the same, and it cannot fail, or, with
+/// `one_source`, it stands first in every arm, among the operands not yet taken: so that
+/// the rewritten form evaluates, for any row, nothing that can fail which the `OR` did
+/// not. The factors are found over the `OR` as it stands, and its arms are taken apart
+/// only once one is: nothing is copied (section 13).
+fn factored(conjunct: Bound, one_source: bool) -> Vec<Bound> {
+    let Bound::Logical {
+        op: LogicalOp::Or,
+        operands,
+    } = conjunct
+    else {
+        return vec![conjunct];
+    };
+    let taken = factors(&operands, one_source);
+    if !taken[0].contains(&true) {
+        return vec![Bound::Logical {
+            op: LogicalOp::Or,
+            operands,
+        }];
+    }
+    note::fired(Rule::Factor);
+    let mut factors = Vec::new();
+    let mut arms = Vec::with_capacity(operands.len());
+    for (a, (arm, taken)) in operands.into_iter().zip(taken).enumerate() {
+        let operands = match arm {
+            Bound::Logical {
+                op: LogicalOp::And,
+                operands,
+            } => operands,
+            other => vec![other],
+        };
+        let mut left = Vec::new();
+        for (operand, taken) in operands.into_iter().zip(taken) {
+            match (taken, a) {
+                (false, _) => left.push(operand),
+                (true, 0) => factors.push(operand),
+                // The same as a factor: it goes.
+                (true, _) => {}
+            }
+        }
+        arms.push(left);
+    }
+    // An arm left with nothing is TRUE wherever the factors are: so is the `OR`.
+    if arms.iter().all(|arm| !arm.is_empty()) {
+        let arms = arms.into_iter().map(|arm| and(arm).expect("an arm left"));
+        factors.push(Bound::Logical {
+            op: LogicalOp::Or,
+            operands: arms.collect(),
+        });
+    }
+    factors
+}
+
+/// Which operands of each arm of an `OR` go as its common factors, as [`factored`] says:
+/// for each arm, in the order of `arms`, one flag for each operand of its top `AND` (an
+/// arm that is no `AND` is one operand). The first arm's are the factors; each other
+/// arm's, the operand the same as each. Looked for in one pass over the first arm.
+fn factors(arms: &[Bound], one_source: bool) -> Vec<Vec<bool>> {
+    let arms: Vec<&[Bound]> = (arms.iter())
+        .map(|arm| match arm {
+            Bound::Logical {
+                op: LogicalOp::And,
+                operands,
+            } => operands.as_slice(),
+            other => std::slice::from_ref(other),
+        })
+        .collect();
+    let mut taken: Vec<Vec<bool>> = arms.iter().map(|arm| vec![false; arm.len()]).collect();
+    for (k, f) in arms[0].iter().enumerate() {
+        // The first operand of an arm not yet taken, and the first the same as `f`.
+        let first = |a: usize, taken: &[Vec<bool>]| taken[a].iter().position(|t| !t);
+        let same = |a: usize, taken: &[Vec<bool>]| {
+            (0..arms[a].len()).find(|&i| !taken[a][i] && arms[a][i].same(f))
+        };
+        let leads = one_source
+            && first(0, &taken) == Some(k)
+            && (1..arms.len()).all(|a| first(a, &taken).is_some_and(|i| arms[a][i].same(f)));
+        let places: Option<Vec<usize>> = if leads {
+            (1..arms.len()).map(|a| first(a, &taken)).collect()
+        } else if !f.fails() {
+            (1..arms.len()).map(|a| same(a, &taken)).collect()
+        } else {
+            None
+        };
+        let Some(places) = places else {
+            continue;
+        };
+        taken[0][k] = true;
+        for (a, p) in places.into_iter().enumerate() {
+            taken[a + 1][p] = true;
+        }
+    }
+    taken
+}
+
+/// `conjunct` as an `IN`, if it is an `OR` whose every arm is a point of one column: `c =
+/// k` or `k = c`, `c` a bare column and `k` a constant, or `c IN (k1, ...)`, not negated,
+/// of constants. The `IN` holds the arms' constants in the order written, each with the
+/// `By` its arm compared by, and the first arm's span; it has the `OR`'s value for every
+/// row, and evaluates as it did, from the left to the first that is equal. Else
+/// `conjunct` as it is.
+fn one_column(conjunct: Bound) -> Bound {
+    let Bound::Logical {
+        op: LogicalOp::Or,
+        operands,
+    } = &conjunct
+    else {
+        return conjunct;
+    };
+    let mut column = None;
+    let mut span = None;
+    let mut list = Vec::new();
+    for arm in operands {
+        let (c, at, mut values) = match arm {
+            Bound::Compare {
+                op: CompareOp::Eq,
+                left,
+                right,
+                by,
+                span,
+            } => match (&**left, &**right) {
+                (Bound::Column(c), k @ Bound::Const(_))
+                | (k @ Bound::Const(_), Bound::Column(c)) => {
+                    (*c, *span, vec![(k.clone(), by.clone())])
+                }
+                _ => return conjunct,
+            },
+            Bound::In {
+                operand,
+                list,
+                negated: false,
+                span,
+            } => match &**operand {
+                Bound::Column(c) if list.iter().all(|(k, _)| k.is_const()) => {
+                    (*c, *span, list.clone())
+                }
+                _ => return conjunct,
+            },
+            _ => return conjunct,
+        };
+        if *column.get_or_insert(c) != c {
+            return conjunct;
+        }
+        span.get_or_insert(at);
+        list.append(&mut values);
+    }
+    let (Some(c), Some(span)) = (column, span) else {
+        return conjunct;
+    };
+    note::fired(Rule::In);
+    Bound::In {
+        operand: Box::new(Bound::Column(c)),
+        list,
+        negated: false,
+        span,
+    }
+}

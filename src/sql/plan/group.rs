@@ -17,7 +17,7 @@
 //!   an order, and the read never stops early.
 
 use super::query::Block;
-use super::{Access, Group, Ids, Key, Node, Output, Source, Window, index, order};
+use super::{Access, Choices, Group, Ids, Key, Node, Output, Source, Window, conditions, order};
 use crate::model::tables::{Collations, Type};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
@@ -36,15 +36,16 @@ pub(super) struct Before {
 }
 
 /// Plans the rest of `block`, an aggregate query or a `SELECT DISTINCT`, on `source`,
-/// with `binder`, which bound what `before` holds; with `scanned`, its table scanned
-/// whatever its `WHERE` (the reference).
+/// with `binder`, which bound what `before` holds; by `choices`, its table scanned
+/// whatever its `WHERE` in the reference, and its conditions rewritten where they say
+/// (`docs/sql-conditions-plan.md`, section 3).
 pub(super) fn planned(
     source: Source,
     binder: Binder<'_>,
     collations: &Collations,
     block: Block<'_>,
     before: Before,
-    scanned: bool,
+    choices: &Choices,
 ) -> Result<Node, Error> {
     let Before {
         grouped,
@@ -53,21 +54,25 @@ pub(super) fn planned(
         distinct,
     } = before;
     let Tail {
-        group,
+        mut group,
         order,
         window,
     } = tail(binder, collations, block, grouped)?;
-    let (access, filter) = match (&source, filter) {
-        (Source::Table(table, _), Some(filter)) if !scanned => {
-            let picked = index::pick(table, collations, filter);
-            (in_row_id_order(picked.access), picked.filter)
-        }
-        (_, filter) => (Access::Scan, filter),
+    let table = match &source {
+        Source::Table(table, _) if !choices.scanned() => Some(table),
+        _ => None,
     };
+    let mut filter = filter;
+    if choices.rewrites()
+        && let Some(group) = &mut group
+    {
+        conditions::having(group, &mut filter, source.columns().len());
+    }
+    let picked = conditions::picked(table, collations, filter, choices.rewrites());
     Ok(Node::Query {
+        access: in_row_id_order(picked.access),
+        filter: picked.filter,
         source,
-        access,
-        filter,
         output,
         order,
         window,

@@ -84,6 +84,11 @@ pub(super) fn e(kind: K) -> E {
 }
 
 impl E {
+    /// Its form.
+    pub(super) fn kind(&self) -> &K {
+        &self.kind
+    }
+
     /// Whether it is an INTEGER literal, which `ORDER BY` takes for a column's position.
     pub(super) fn is_integer_literal(&self) -> bool {
         matches!(self.kind, K::Lit(Value::Integer(_)))

@@ -166,3 +166,128 @@ test ids-and-the-order-from-an-index {
         'output: id INTEGER = id'
     }
 }
+
+# A BOOLEAN column read as a point, and as two (docs/sql-conditions-plan.md, section 7).
+setup flags {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, o BOOLEAN, a INTEGER);
+    CREATE INDEX f_o ON f (o);
+}
+
+@setup flags
+test a-boolean-column {
+    EXPLAIN SELECT id FROM f WHERE o;
+    @columns plan TEXT
+    @rows ordered {
+        'search f'
+        '  index f_o: o = TRUE'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM f WHERE NOT o AND a = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'search f'
+        '  index f_o: o = FALSE'
+        '  filter: a = 1'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM f WHERE o IS NOT TRUE;
+    @columns plan TEXT
+    @rows ordered {
+        'search f'
+        '  index f_o: o IS NULL OR o = FALSE'
+        'output: id INTEGER = id'
+    }
+}
+
+# The conditions on one column met (docs/sql-conditions-plan.md, section 6): the points
+# both hold, none, and points cut by a bound, which leaves the filter.
+@setup t
+test conditions-on-one-column {
+    EXPLAIN SELECT id FROM t WHERE id = 1 AND id = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_pkey: nothing'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a IN (1, 2, 3) AND a IN (2, 3, 4) AND c = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: (a = 2 AND c = 1) OR (a = 3 AND c = 1)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE id IN (1, 5, 9) AND id > 2 AND r > 0.5;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_pkey: id = 5 OR id = 9'
+        '  filter: r > 0.5'
+        'output: id INTEGER = id'
+    }
+}
+
+# An `OR` (docs/sql-conditions-plan.md, section 5): an `OR` of one column read as the
+# `IN` it becomes, and a common factor taken out, the rest of the `OR` an `IN` too.
+@setup t
+test an-or {
+    EXPLAIN SELECT id FROM t WHERE id = 1 OR id IN (2, 3);
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_pkey: id = 1 OR id = 2 OR id = 3'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE (a = 30 AND b = 'a') OR (a = 30 AND b = 'c');
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_b: b = ''a'' OR b = ''c'''
+        '  filter: a = 30'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE (r > 1.0 AND a = 1) OR (a = 1 AND r < 0.0);
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: a = 1'
+        '  filter: r > 1.0 OR r < 0.0'
+        'output: id INTEGER = id'
+    }
+}
+
+# A condition inferred through an equality (docs/sql-conditions-plan.md, section 8): the
+# opening's `id = boss AND boss = 2`, read at the primary key's point, the written
+# conditions it stands for kept; one no index answers, not in the plan.
+setup people {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, boss INTEGER);
+    CREATE INDEX users_boss ON users (boss);
+}
+
+@setup people
+test inferred-conditions {
+    EXPLAIN SELECT * FROM users WHERE id = boss AND boss = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'search users'
+        '  index users_pkey: id = 2'
+        '  filter: id = boss AND boss = 2'
+        'output: id INTEGER = id, name TEXT = name, age INTEGER = age, boss INTEGER = boss'
+    }
+    EXPLAIN SELECT id FROM users WHERE age = boss AND age = 40;
+    @columns plan TEXT
+    @rows ordered {
+        'search users'
+        '  index users_boss: boss = 40'
+        '  filter: age = boss AND age = 40'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM users WHERE name = 'x' AND age = id AND age > 30;
+    @columns plan TEXT
+    @rows ordered {
+        'search users'
+        '  index users_pkey: id > 30'
+        '  filter: name COLLATE binary = ''x'' AND age = id AND age > 30'
+        'output: id INTEGER = id'
+    }
+}

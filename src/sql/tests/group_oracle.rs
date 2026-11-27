@@ -27,7 +27,9 @@ use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, t
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
 use crate::model::tables::{Type, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::plan::{Choices, Reads};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -54,6 +56,8 @@ enum Item {
 enum Operand {
     Agg(usize),
     Col(usize),
+    /// A TEXT column with a collation written: `nocase` where true, else `binary`.
+    Collated(usize, bool),
 }
 
 /// A sort key: a select item by its alias, an aggregate, or an expression.
@@ -193,7 +197,7 @@ fn random_query(g: &mut Gen) -> Query {
             Operand::Agg(aggs.len() - 1)
         };
         let ty = match &operand {
-            Operand::Col(c) => Some(COLUMNS[*c].1),
+            Operand::Col(c) | Operand::Collated(c, _) => Some(COLUMNS[*c].1),
             Operand::Agg(a) => agg_type(&aggs[*a]),
         }
         .unwrap_or(Type::Integer);
@@ -315,7 +319,10 @@ fn text_of(q: &mut Query) -> String {
         let (op, value) = (*op, value.clone());
         let operand = match operand {
             Operand::Agg(a) => Ok(*a),
-            Operand::Col(c) => Err(*c),
+            Operand::Col(c) => Err((*c, None)),
+            Operand::Collated(c, nocase) => {
+                Err((*c, Some(if *nocase { "nocase" } else { "binary" })))
+            }
         };
         text.push_str(" HAVING ");
         match operand {
@@ -338,7 +345,10 @@ fn text_of(q: &mut Query) -> String {
                 q.having = Some((Operand::Agg(first_sort_agg), op, value.clone()));
             }
             Ok(a) => write_agg(&mut q.aggs[a], &mut text),
-            Err(c) => text.push_str(COLUMNS[c].0),
+            Err((c, None)) => text.push_str(COLUMNS[c].0),
+            Err((c, Some(collation))) => {
+                text.push_str(&format!("{} COLLATE {collation}", COLUMNS[c].0));
+            }
         }
         text.push_str(&format!(" {op} "));
         write(&mut e(K::Lit(value)), &mut text);
@@ -488,22 +498,27 @@ fn reference(
     q: &Query,
     rows: &[Vec<Value>],
     skip_failing: bool,
+    moved: bool,
 ) -> Result<Vec<Vec<Value>>, Failure> {
     if q.window.is_some_and(|(_, count)| count == 0) {
         return Ok(Vec::new());
     }
+    // A `HAVING` on a key read as a conjunct of the `WHERE` after its own, where `moved`
+    // (`docs/sql-conditions-plan.md`, section 10).
+    let moved = moved && having_moves(q);
     let nocase: Vec<bool> = q.items.iter().map(item_nocase).collect();
     let key_nocase_: Vec<bool> = q.order.iter().map(|(k, _)| key_nocase(q, k)).collect();
     let descending: Vec<bool> = q.order.iter().map(|(_, d)| *d).collect();
     let kept = |row: &[Value]| -> Result<bool, Failure> {
-        let Some(filter) = &q.filter else {
-            return Ok(true);
+        let written = match &q.filter {
+            None => true,
+            Some(filter) => match model::eval(filter, row) {
+                Err(_) if skip_failing => false,
+                Err(f) => return Err(f),
+                Ok(v) => truth(&v) == Some(true),
+            },
         };
-        match model::eval(filter, row) {
-            Err(_) if skip_failing => Ok(false),
-            Err(f) => Err(f),
-            Ok(v) => Ok(truth(&v) == Some(true)),
-        }
+        Ok(written && (!moved || having_holds(q, row, &[])))
     };
     let item_value = |i: usize, row: &[Value], results: &[Value]| -> Result<Value, Failure> {
         match &q.items[i] {
@@ -612,26 +627,9 @@ fn reference(
             }
             held.push((shown.to_vec(), ended));
         }
-        // The `HAVING`, for every group.
-        if let Some((operand, op, value)) = &q.having {
-            held.retain(|(row, ended)| {
-                let (v, nocase) = match operand {
-                    Operand::Agg(a) => (&ended[*a], false),
-                    Operand::Col(c) => (&row[*c], COLUMNS[*c].2 == Some("nocase")),
-                };
-                if v.is_null() {
-                    return false;
-                }
-                let o = reference_cmp(nocase, v, value);
-                match *op {
-                    "=" => o.is_eq(),
-                    "<>" => o.is_ne(),
-                    "<" => o.is_lt(),
-                    "<=" => o.is_le(),
-                    ">" => o.is_gt(),
-                    _ => o.is_ge(),
-                }
-            });
+        // The `HAVING`, for every group, but where it moved.
+        if !moved {
+            held.retain(|(row, ended)| having_holds(q, row, ended));
         }
         for (row, ended) in held {
             if q.distinct {
@@ -725,12 +723,97 @@ struct Seen {
     through_an_index: u64,
     index_ran_where_scan_failed: u64,
     rows: u64,
+    /// Plans a conjunct of whose `HAVING` moved to the `WHERE`
+    /// (`docs/sql-conditions-plan.md`, section 10).
+    moved: u64,
+}
+
+/// Whether `q`'s `HAVING`, if it has one, holds for a group showing `row` whose
+/// aggregates ended as `ended`.
+fn having_holds(q: &Query, row: &[Value], ended: &[Value]) -> bool {
+    let Some((operand, op, value)) = &q.having else {
+        return true;
+    };
+    let (v, nocase) = match operand {
+        Operand::Agg(a) => (&ended[*a], false),
+        Operand::Col(c) => (&row[*c], COLUMNS[*c].2 == Some("nocase")),
+        Operand::Collated(c, nocase) => (&row[*c], *nocase),
+    };
+    if v.is_null() {
+        return false;
+    }
+    let o = reference_cmp(nocase, v, value);
+    match *op {
+        "=" => o.is_eq(),
+        "<>" => o.is_ne(),
+        "<" => o.is_lt(),
+        "<=" => o.is_le(),
+        ">" => o.is_gt(),
+        _ => o.is_ge(),
+    }
+}
+
+/// Whether `q`'s `HAVING` is one that moves to the `WHERE` (`docs/sql-conditions-plan.md`,
+/// section 10), worked out here again: of a `GROUP BY`, a column compared with a constant,
+/// a key of it bare, in the key's collation, which is a `COLLATE` written on the key, else
+/// the column's own.
+fn having_moves(q: &Query) -> bool {
+    let Some((operand, ..)) = &q.having else {
+        return false;
+    };
+    let nocase_of = |c: usize| COLUMNS[c].2 == Some("nocase");
+    let (c, nocase) = match operand {
+        Operand::Agg(_) => return false,
+        Operand::Col(c) => (*c, nocase_of(*c)),
+        Operand::Collated(c, nocase) => (*c, *nocase),
+    };
+    let text = COLUMNS[c].1 == Type::Text;
+    (q.keys.iter()).any(|k| match k.kind() {
+        K::Col(k) => *k == c && (!text || nocase_of(c) == nocase),
+        K::Collate(x, collation) => {
+            matches!(x.kind(), K::Col(k) if *k == c) && (*collation == "nocase") == nocase
+        }
+        _ => false,
+    })
+}
+
+/// `q`'s `HAVING`, where it has none, one time in two a key's column of a `GROUP BY`
+/// compared with a constant (`docs/sql-conditions-plan.md`, section 10): bare, or for a TEXT one one time
+/// in two with a collation written, its own or the other, which moves to the `WHERE` only
+/// in the key's. Drawn by `extra`, so that every query drawn before is drawn as it was.
+fn on_a_key(extra: &mut Rng, q: &mut Query) {
+    let mut g = Gen { rng: extra };
+    if !q.grouped || q.having.is_some() || !g.rng.one_in(2) {
+        return;
+    }
+    let columns: Vec<usize> = (q.keys.iter())
+        .filter_map(|k| match k.kind() {
+            K::Col(c) => Some(*c),
+            K::Collate(x, _) => match x.kind() {
+                K::Col(c) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    if columns.is_empty() {
+        return;
+    }
+    let c = g.pick(&columns);
+    let operand = if COLUMNS[c].1 == Type::Text && g.rng.one_in(2) {
+        Operand::Collated(c, g.rng.one_in(2))
+    } else {
+        Operand::Col(c)
+    };
+    let op = g.pick(&["=", "<>", "<", "<=", ">", ">="]);
+    q.having = Some((operand, op, g.literal(COLUMNS[c].1)));
 }
 
 #[test]
 fn a_grouping_through_an_index_gives_what_the_scan_gives() {
     let (_c, _magoi, db) = setup_tables("sql_group_oracle");
     let mut rng = Rng::new(4242);
+    let mut extra = Rng::new(4242 ^ 0x5eed);
     let rows = model::rows(&mut rng, 60);
     let mut tx = db.begin().unwrap();
     twins(&mut tx, &rows);
@@ -738,6 +821,7 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
     for _ in 0..800 {
         let mut g = Gen { rng: &mut rng };
         let mut q = random_query(&mut g);
+        on_a_key(&mut extra, &mut q);
         let text = text_of(&mut q);
         let from = text.find(" FROM sc").unwrap();
         let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
@@ -746,9 +830,15 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         seen.distinct += u64::from(q.distinct);
         seen.having += u64::from(q.having.is_some());
         // The scan, against the reference.
-        let want = reference(&q, &rows, false);
+        let want = reference(&q, &rows, false, false);
         let prepared = sql::prepare(&text).unwrap();
-        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        let reference_choices = Choices {
+            reads: Reads::Held,
+            ..Choices::default()
+        };
+        let plan =
+            sql::create_plan_with(&tx, &prepared, &Params::new(), &reference_choices).unwrap();
+        let scan = result(exec::run(&mut tx, plan), &text);
         match (&scan, &want) {
             (Ok(got), Ok(made)) => assert_eq!(got, made, "{text}"),
             (Err(f), Err(g)) => assert_eq!(f, g, "{text}"),
@@ -761,7 +851,9 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         }
         // The indexed twin, three ways.
         let prepared = sql::prepare(&on_index).unwrap();
+        note::rules();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        seen.moved += u64::from(note::rules()[Rule::Having as usize] > 0);
         super::support::check_text(&plan);
         let debug = format!("{plan:?}");
         if debug.contains("access: Index") {
@@ -769,7 +861,9 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
             seen.through_an_index += 1;
         }
         let failures = every_failure(&q, &rows);
-        let alternative = reference(&q, &rows, true);
+        let alternative = reference(&q, &rows, true, false);
+        // Where the `HAVING` moved, the plan reads only the rows it keeps.
+        let moved = [false, true].map(|skip| reference(&q, &rows, skip, true));
         for factor in [0, WALK_FACTOR, u64::MAX] {
             let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
             let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
@@ -779,10 +873,15 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
                 (Ok(_), Err(f)) => panic!("{context}: failed where the scan ran: {f:?}"),
                 (Err(_), Err(f)) => assert!(failures.contains(f), "{context}: {f:?}"),
                 (Err(_), Ok(got)) => {
-                    let Ok(made) = &alternative else {
-                        panic!("{context}: ran where every reading fails: {got:?}");
-                    };
-                    assert_eq!(got, made, "{context}");
+                    let readings: Vec<&Vec<Vec<Value>>> = [&alternative, &moved[0], &moved[1]]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    assert!(
+                        !readings.is_empty(),
+                        "{context}: ran where every reading fails: {got:?}"
+                    );
+                    assert!(readings.contains(&got), "{context}: {got:?}");
                     seen.index_ran_where_scan_failed += u64::from(factor == 0);
                 }
             }
@@ -805,4 +904,5 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         seen.index_ran_where_scan_failed > 2 && seen.rows > 3_000,
         "{seen:?}"
     );
+    assert!(seen.moved > 50, "{seen:?}");
 }

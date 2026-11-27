@@ -13,17 +13,52 @@ functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, 
 (`docs/sql-joins-plan.md`, every step), subqueries (`docs/sql-subqueries-plan.md`, every
 step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step), row values
 (`docs/sql-row-values-plan.md`, every step), `UNION` and `UNION ALL`
-(`docs/sql-union-plan.md`, every step) and `EXPLAIN` (`docs/sql-explain-plan.md`, every
-step). No plan is written and not built, and no plan's gate is open (section 3 records the
-last decisions, the last a finding of the `EXPLAIN` build). Section 8 gathers the points where queries could be made faster. Nothing here is
+(`docs/sql-union-plan.md`, every step), `EXPLAIN` (`docs/sql-explain-plan.md`, every
+step) and the conditions rewritten (`docs/sql-conditions-plan.md`, every step), stage 1 of
+section 8's order. One plan is written and not built, stage 2 (section 1), its assumptions
+confirmed by the user (section 3); no plan's gate is open. Section 8
+gathers the points where queries could be made faster, and proposes an order to take them
+in. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-None.
+One plan, written on 27 November 2026 at the user's request, against `e4579f5`, and not
+built. It was not put to the user before it was written: every assumption in it is the
+writer's, with its other choice beside it, and the user confirmed them all the same day
+(section 3).
 
-The last plan built, **`EXPLAIN`** (`docs/sql-explain-plan.md`, written and built on 27
+- **The planner in two halves** (`docs/sql-planner-form-plan.md`), stage 2: each planning
+  function cut into a half that binds, which gives a `Block`, and a half that chooses the
+  reads; one `Block` for a query of one source and of several; a subquery and a subquery in
+  `FROM` kept bound until the read half of the query around them runs; a place for the pass,
+  which does nothing; the walk that moves a bound expression's positions; and what is known of
+  a block's rows (never NULL, unique, one row at most, a grouping's order). No statement and no
+  plan changes. Eight steps, no gate. Its first assumption, which of section 8's three ways
+  the planner gets its block by, is settled: the functions are cut in two.
+
+The last plan built, **conditions rewritten** (`docs/sql-conditions-plan.md`, stage 1 of
+section 8's order, written and built on 27 November 2026, every step): a block's conjuncts
+rewritten between their binding and the choice of a read, in `src/sql/plan/conditions.rs`;
+`Bound::same` and `Bound::fails`; an `OR` of points of one column read as an `IN`, and an
+`OR`'s common factor taken out where it cannot fail or, on one table, stands first in every
+arm; a column's points met in the index's walk, cut by its bounds, so that `id = 1 AND id =
+2` reads nothing; a BOOLEAN column a point; conditions inferred through an equality, in the
+scopes of a join, kept where a read takes them, and in a join evaluated at their table where
+none does and nothing implies them (the review's change, below); a `HAVING` on a key
+moved to the `WHERE`; the estimate counting a condition and its copies once, and one
+equality of a chain at a table; and `Choices::rewrites`, off for the reference. At step 6's
+gate 27 join plans of the suite's moved, all but one through an inferred condition, none by
+a ring of equalities or an `OR` read as an `IN`; the user kept the two rules as written. A
+review the same day found the estimate counting inferred conditions that nothing applied (a
+chain of three tables read as a product, a join of two as a lookup for every row), and the
+user chose to have a join evaluate them (the plan's "After the review"). It
+leaves three of the points section 8 gives stage 1 (its section 17): the `LIKE` points, a
+call simplified, and `c = ALL` as a point; and it carries nothing from a `WHERE` into an
+outer join's `ON`. Two findings of its build are in section 4.
+
+Before it, **`EXPLAIN`** (`docs/sql-explain-plan.md`, written and built on 27
 November 2026, every step): `EXPLAIN <statement>` in the grammar, a contextual word at a
 statement's start and `Statement::Explain(Box<Statement>)`; its result one TEXT column,
 `plan`, a row a line, and `Plan`'s `Display` form the same text (`src/sql/explain.rs`, a
@@ -151,6 +186,19 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-conditions-plan.md` (17) and of
+`docs/sql-planner-form-plan.md` (13)** were answered on 27 November 2026. Each plan was written
+with no question asked first; the user then went through them question by question, each with
+its other choice, and confirmed every one as written (of the second plan, 11 and 13 have no
+other choice and were not asked). The ones that decide most: the planning functions are cut in
+two, not the conjuncts made again from a finished plan; a common factor leaves an `OR` only
+where no statement can newly fail; nothing is carried from a `WHERE` into an outer join's `ON`;
+the estimate takes the plan's two rules, which the user kept as written at step 6's gate the
+same day, its plans changing as expected; the walk and the
+facts are built in stage 2, before anything uses them; and stage 1 is built first. With stage
+1's assumption 2 (the `LIKE` points left out) the user asked for an entry here: section 5,
+"`LIKE` exploits indexes when able".
 
 **The assumptions of `docs/sql-explain-plan.md`** were all answered on 27 November 2026.
 Four were decided before the plan was written: `EXPLAIN` is a statement and `Plan` has a
@@ -416,6 +464,18 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
 
 ### Tests
 
+- **`sub_oracle`'s reference and the layer disagree on an error** where a join's `ON` holds a
+  conjunct that folds to a constant NULL (found building `docs/sql-conditions-plan.md`, step
+  5): `... JOIN sc m ON m.id = p.id AND ... AND ((NULL, substr(...), ...) = (upper('true'),
+  substr(m.n, 9007199254740993, -1), m.r))`. The row's first pair folds to `Const(Null)`, a
+  conjunct that reads nothing, which the joins plan places at the first table, so no pair
+  is tried and no row comes; the reference evaluates the `ON` from the left, NULL not
+  stopping its `AND`, and reaches the `substr` of a negative length. The rows agree; which
+  operands are evaluated does not, which `docs/client/sql.md` section 5.6 allows, and the
+  oracle holds the error exactly. Not met by the oracle's statements as they are drawn:
+  the step drew its new equalities by a second generator, so that every statement drawn
+  before is drawn as it was. Either the reference stops an `AND` at a constant NULL of an
+  `ON`, or the oracle allows it.
 - Over 8 times its seeds the cluster model test fails on one (seed 42) with read workers, from the
   simulator dropping frames on the link to a worker; its own 8 seeds pass.
 - The library's tests take about 41 to 45 s on the development PC (882 tests, 24 November 2026).
@@ -744,6 +804,31 @@ of lookups once they have read a share of a table. Step 8 of the joins plan time
 no index: on the laptop server 1,000 rows against 100,000 took 7.6 s, about 0.28 rows walked
 for each pair tried, where the lookup of the same join took 0.05 s.
 
+**`LIKE` exploits indexes when able** (`docs/sql-functions-plan.md`, sections 10 and 16;
+`docs/sql-conditions-plan.md`, assumption 2 and section 17; the user, 27 November 2026: left out
+of that plan, and entered here). As built, a `LIKE` reaches an index one way
+(`plan/index.rs`, `usable_at`): it is not negated, its value is a bare column, its pattern was
+read when the plan was made and starts with a stem of one character or more, and it compares in
+the column's own collation, which has an end function. The read is then the range from the stem
+to its end, or from the stem up where it has no end, and the `LIKE` stays in the filter for
+every row of the range. Where it could do more:
+
+- **A pattern with no wildcard read as a point**: `name LIKE 'abc'` as `name = 'abc'`, one
+  search of the index, and with a unique index one row.
+- **A `LIKE` that leaves the filter** where its stem's range holds exactly the rows the pattern
+  matches (`'abc%'`, a stem and then `%` alone), so that no row of the range is matched again.
+- **A stem known only when the read opens**: a pattern that is a captured value or an
+  uncorrelated scalar subquery's, as a made read's template; and one that is an outer column of
+  a join, as a lookup's value (the joins plan, section 20).
+- **A pattern that does not start with a stem** (`'%abc'`), which no index of a column answers:
+  an index on a function of the column, which `tables` does not have.
+
+What has to be settled first: a `LIKE` compares character by character
+(`Collations::compare_text` on strings of one character) and an index compares whole strings,
+so the first two are true only in a collation where the two agree, and the collation has to say
+so: a call on `tables::Collations` beside `stem_end`. They would agree in a collation that
+compares bytes; whether `binary` is one was not read. A `NOT LIKE` gives no range in any case.
+
 **Correlated subqueries made joins** (`docs/sql-subqueries-plan.md`, sections 15 and 20 and
 assumption 24; the user, 26 November 2026: not in the subqueries plan, but correlated subqueries
 will probably go through an optimizer on the plan at some point, and the build is to keep that
@@ -796,7 +881,8 @@ planned next; it is part of the query optimization work (sections 3 and 8). What
 come": binding finished before a read is chosen, a correlating conjunct kept a conjunct until
 then, the captures the one road into a subquery, the executor knowing a subquery in one place,
 the tests that hold a result apart from those that hold the way it was run, and a guide that
-promises the result and not the way.
+promises the result and not the way. The first holds inside one query and not across a
+subquery's edge, where the subquery's reads are chosen first (section 8, "The planner's form").
 
 Row values are built (`docs/sql-row-values-plan.md`), and its section 16 lists what it leaves:
 `IS` and `IS NOT` between rows, and `(a, b) IS NULL`, with a general `x IS y`; `IN (VALUES (1,
@@ -1144,6 +1230,159 @@ statement run, with what each read and each choice of its section 6 came to;
 to the text, `@plan` in the script files, and a name written in quotes where it is a
 reserved word.
 
+### The order to take them in
+
+Written on 27 November 2026 at the user's request, from a read of the planner and from plans
+printed by `EXPLAIN` that day on a scratch database (`users` and `orders`, three rows each, an
+index on `users.age` and one on `orders (user_id, at)`): what a plan is said to lack is from
+those runs, and nothing was timed. It is proposed, not decided, and an order, not a schedule:
+each stage is for the user to take up or leave, and each would get a plan of its own. A stage
+names its points by their bold names in the subsections below, says what it needs first, and
+stands before what leans on it. Stages 1 to 4 need no number from the planner: each does less
+work whatever the tables hold. Stage 5 gives the numbers, and the stages after it choose by
+them.
+
+1. **The conditions rewritten.** Needs nothing before it: it works on the conjuncts of one
+   block, after they are bound and before `index::pick_at` or a join's places. "Nothing is
+   inferred from an equality" (Joins), whose classes of equal columns stages 3 and 7 read;
+   "Two conditions on one column are not met", "An `OR` of bounds of one column is a scan",
+   "A `LIKE` stays in the filter" and "No walk that skips" (One table, each now saying what
+   is left); "A call is not simplified" (Expressions); and a `HAVING` on keys alone moved into the `WHERE` ("Work a
+   grouping does not need"). Built: `docs/sql-conditions-plan.md` (27 November 2026), which
+   leaves the `LIKE` points, the call and `c = ALL` as a point for later (its section 17),
+   and with them: the `WHERE` carried into an outer join's `ON` (stage 3, with the outer join
+   made an inner one); an equality of an INTEGER and a REAL as a class, and one in `binary`
+   carrying a condition in another collation; `a = b` the same as `b = a`, and two
+   subqueries the same (stage 3's widening of `same`); an `OR` of bounds as several ranges,
+   of two columns, or nested in an arm; a condition never true with no index to say so
+   (`WHERE FALSE` and `note = 'a' AND note = 'b'` on a column with no index scan every row);
+   crossed bounds made a read of nothing; conditions met in a lookup's and a made read's
+   templates; conditions weighed against each other (`a = b AND a IS NULL`); a BOOLEAN
+   column's share in the estimate (stage 5); and a copy that no read takes counted in the
+   estimate all the same, as its section 9 has it (kept so at its gate).
+2. **The planner in two halves.** "The planner's form", below: a block bound and not yet given
+   its reads, the walk that moves a bound expression's positions, what is known of a block's
+   rows, and a switch for the tests. No statement runs differently, so the stage is done when
+   every plan's text is what it was. Planned, not built: `docs/sql-planner-form-plan.md`
+   (the switch is stage 1's plan's, built: `Choices::rewrites`).
+3. **Sorts, rows and joins proved away.** Needs stage 2's knowledge of a block, and reads
+   stage 1's classes where they are built. "A sort that sorts nothing is still made" and "A
+   sort inside a subquery whose order nothing reads"; a `DISTINCT` proved away and an aggregate
+   written twice ("Work a grouping does not need"); a `UNION` proved a `UNION ALL` ("A plain
+   `UNION` that holds less") and "`EXISTS` over a plain `UNION` not making its items"; "A
+   subquery written twice is run twice", and an alias named twice evaluated once ("A filter's
+   conjuncts are evaluated as written"), by the same test of two expressions; "An outer join
+   is kept where its table gives nothing"; and an outer join made an inner one, and a table
+   moved across one ("Ways of reading a join not tried"), which give the order of the loops
+   more to choose from.
+4. **A subquery in `FROM` merged into the query around it.** Needs stage 2 (the block and the
+   walk) and stage 3 (what may cross an outer join's NULLs). "A subquery in `FROM` is read
+   whole", and for one that cannot be merged the conjuncts carried in, "A `WHERE` around a
+   compound in `FROM` carried into its arms" among them. Views (section 7, "Outside the
+   order") wait for this stage, and make stage 3's join that gives nothing common.
+5. **Numbers for the planner.** Needs `tables` first: a count of a range, and the statistics
+   of section 5 ("Statistics for the planner"). Nothing in stages 1 to 4 waits for it, so it
+   can be taken beside them; it stands here because stages 6 to 8 cannot choose without it.
+   "The index is picked by rule, not by cost", "`WALK_FACTOR` (16) is not measured",
+   "Estimates from the tables' lengths alone", "What a subquery costs is not weighed" (with
+   `SEARCH` and `SET_VALUES`, which the user left to this work), "An estimate of a compound's
+   rows", and an estimate of the rows any query gives. The planner's numbers in the text of an
+   `EXPLAIN` (above) belong with it: they are how a choice is checked.
+6. **Subqueries made joins.** Needs stage 2; stage 3 (a `NOT IN` needs both sides never NULL,
+   and a join that keeps each outer row once is a plain join where the subquery's column is
+   unique); and stage 5, for "where it is cheaper". "Correlated subqueries made joins"
+   (section 5), the quantified comparisons with them. Section 5's join keeps the query around
+   the subquery as the outer side; the loops can start from the subquery's table only where
+   its column is unique or its values are first made a set, each once, as an uncorrelated
+   `IN`'s are today. "No aggregate is taken below a join" stands here too: it is one way to
+   run a scalar subquery with an aggregate once it is a join. Two smaller points give part of
+   it and need no stage before them: "A correlated subquery's result kept by its captured
+   values", and the held table kept between runs beside it.
+7. **An order read, not sorted.** Needs stage 1's classes, stage 2's order of a block's rows
+   and stage 5's numbers. "A join's sort keys are always sorted"; "The tail carried into the
+   arms"; "A made read is never in the index's order"; "An index read in order that gives up
+   starts again", with the index that holds only the first keys; and a `GROUP BY` an index
+   holds the order of ("An aggregate reads every row its `WHERE` keeps").
+8. **New reads.** Each is one more read for the chooser to weigh, so after stage 5. "No index
+   made for a statement"; "Each lookup reads its rows by id", and lookups kept by their values
+   ("Ways of reading a join not tried"); "Every column of a row is read", which needs `tables`
+   first and is what makes an index's order pay without a `LIMIT`, and with it a held table
+   of only the columns a query names and a join through the order of two indexes; "One index
+   a query" and "`OR` read as a `UNION` of two index reads"; "No index is read past a first
+   column it has no condition on"; `count(*)`, `min` and `max` from an index ("An aggregate
+   reads every row its `WHERE` keeps"), and the edges from an index's two ends ("An
+   uncorrelated quantified comparison reads its whole subquery"); and "A correlated subquery
+   is never a range's value", with an expression over outer columns as one and a `LIKE` whose
+   pattern is an outer column.
+
+**Outside the order**, each to take up at any point, and none waited for:
+
+- What is held: "Everything held is held in memory", "A held table past `HOLD_BYTES` is read
+  again", "Groups and `DISTINCT` rows are held in a `BTreeMap`", the rest of "A plain `UNION`
+  that holds less", the shown row held whole ("Work a grouping does not need"), and "A result
+  is held whole in memory".
+- "A plan is made at every `execute`".
+- "`LIKE` exploits indexes when able" (section 5; "A `LIKE` stays in the filter" below), which
+  stage 1's plan leaves and which needs a call in `tables::Collations` first.
+- The small ones: "A collation is found by name", "A set is cut again for each outer row", "A
+  `DELETE` reads every row it deletes", "A system table is made from every schema", "Past
+  eight tables a run's order is chosen greedily", a walk that skips between far clusters of
+  ids ("No walk that skips"), and "A filter's conjuncts are evaluated as
+  written".
+
+**Open, for the plans to ask:**
+
+- **How stage 2 gets its block**: "The planner's form" gives three ways. Settled by the user
+  on 27 November 2026: each path cut in two (`docs/sql-planner-form-plan.md`, assumption 1).
+- **Whether stage 6 waits for stage 5.** Section 5 has a subquery made a join "where it can
+  and where the estimate says it is cheaper". A rule could come first (a join wherever no
+  index answers the correlating conjunct, the case measured at 13 times), the estimate after.
+- **Whether a filter's conjuncts may be evaluated in another order than written**, which
+  changes what `docs/client/sql.md` section 5.6 says this build does.
+- **Whether a subquery in `FROM` keeps its `ORDER BY`** for a query around it that has none
+  ("A sort inside a subquery whose order nothing reads"). What SQLite does was not run.
+- **Whether an index's order is read without a `LIMIT`** before stage 8's read of an index
+  alone: until then a row read by its id costs more than its place in a sort held in memory.
+
+### The planner's form
+
+What stage 2 builds and the stages after it stand on. Found by reading `plan/query.rs`,
+`plan/join.rs` and `expr/bind.rs`; none of it is designed.
+
+- **A block has no form between bound and planned.** `query::planned`, `join::planned` and the
+  grouping's path each bind a `SELECT` and choose its reads in one function, and a subquery is
+  planned whole while the block around it is still being bound: `Binder::subquery` calls
+  `Plans::subquery`, which gives a finished `Node`, and `Subquery` and `Derived` keep that
+  node alone. So the subqueries plan's "binding is finished before a read is chosen" (its
+  section 15, "Built for a rewrite to come") holds inside a block and not across a subquery's
+  edge: when the query around a correlated `EXISTS` is in hand, the correlating conjunct is
+  already a made read (`index orders_user, made when the read opens: user_id = outer(id)`, in
+  the runs above). A pass needs the conjuncts back. Three ways, for the plan to choose
+  between: each path cut into a half that binds and a half that chooses the reads, a subquery
+  kept bound until the pass around it has run; the conjuncts made again from a plan's
+  templates and ranges, as `explain.rs` writes them; or the subquery planned a second time
+  from its tree once the pass has decided. A subquery in `FROM` merged into a query of one
+  source makes it a join, so the two paths want one form to start from.
+- **Positions move when blocks are joined.** A column is its place in the block's row, and an
+  aggregate's is the count of the columns and then its place, so a row made wider moves the
+  positions of the block around it too. The subqueries plan left this as one walk of a `Bound`
+  that maps its positions and its captures, written once in `expr.rs` and not recursing. A
+  subquery's output put where its column was named copies a tree, as an alias does: the
+  copies that overflowed the depth test before (`.claude/rules/sql.md`, "The stack").
+- **Nothing is known of a block's rows.** No stage proves anything without it: which columns
+  are never NULL (the schema's, less those an outer join fills), which sets of columns are
+  unique (a unique index whose columns are NOT NULL, a grouping's keys, a `DISTINCT`'s items),
+  whether a block gives one row at most, which columns are equal or held to one value, and
+  the order its rows come in. `order::held` works the last out for one index of one table,
+  and nothing else is kept.
+- **The tests have no switch for a rewrite.** `Choices` gives a join's order and its reads,
+  and `Choices::scanned` the reference. A rewrite wants one more choice, off for the
+  reference, so that every oracle holds a statement rewritten against the same one left
+  alone. The counts by `exec::note` in `subqueries`, `correlated` and `sub_picking` hold
+  today's way and change with stage 6; the files of `sqltests/explain/` are pinned again at
+  each stage; `explain.rs` gets a line for each new kind of step; and `docs/client/sql.md`
+  says how often a subquery runs and that none is made a join.
+
 ### Compounds
 
 From `docs/sql-union-plan.md`, sections 13 and 16. Each arm is planned and read as a query of
@@ -1212,6 +1451,17 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   made, is a guess nothing measures; the rule of the set's `SEARCH` was measured at step 7.
   At that step's gate the user kept both as built for now, to be revisited after or during this
   work (26 November 2026).
+- **A subquery written twice is run twice.** `WHERE age > (SELECT min(total) FROM orders) AND
+  id > (SELECT min(total) FROM orders)` plans two subqueries, each run at most once: nothing
+  tests two subqueries, or two expressions, for being the same. An aggregate written twice
+  (below) wants the same test.
+- **A sort inside a subquery whose order nothing reads.** `id IN (SELECT user_id FROM orders
+  ORDER BY at)` sorts `orders` before its set is made, and `FROM (SELECT * FROM orders ORDER
+  BY at) t` before its rows are held: only `EXISTS` drops its subquery's sort keys (`bind.rs`,
+  `existing`). With no `LIMIT` beside them the keys decide no row of a set, of a quantified
+  comparison or of a scalar subquery. For a subquery in `FROM` they decide the order of the
+  rows of a query around it that has no `ORDER BY`, which is not promised: the user's to
+  decide.
 
 ### Joins
 
@@ -1234,10 +1484,43 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   10,000 rows against 10,000 some 10^8 conditions (section 5).
 - **A held table past `HOLD_BYTES` is read again** for every outer row; nothing goes to disk.
 - **Past eight tables a run's order is chosen greedily** (`EXACT_TABLES`), not exactly.
+- **A join's sort keys are always sorted.** `FROM users u JOIN orders o ON o.user_id = u.id
+  ORDER BY u.id LIMIT 2` reads every joined row and sorts: a `LIMIT` alone stops the loops,
+  keys never do (`exec/order.rs`, `joined`), and every index read of a join is `Ids::Sorted`.
+  The loops give their rows in the first table's order, so the sort can go where an index of
+  the first table holds the keys by `order::held`'s rules: every key a column of that table;
+  or a column an equality makes equal to one (`ORDER BY o.user_id` under `o.user_id = u.id`,
+  by the classes below); or, past keys that are unique in the first table, columns of the
+  next, looked up in its index's order. It needs the first step read `InIndexOrder` or
+  `InReverseOrder` and a lookup read in its index's order (the reads exist for one table),
+  and `plan/choose.rs` keeping, beside the cheapest order of each set of tables, the cheapest
+  whose rows come in the keys' order, to weigh against the cheapest with its sort. It pays
+  with a `LIMIT`, where the loops stop at `offset + count` rows. With none, a row read by its
+  id costs more than its place in a sort held in memory, until an index is read alone ("Every
+  column of a row is read").
+- **Nothing is inferred from an equality.** Built (`docs/sql-conditions-plan.md`, 27 November
+  2026): a condition of constants copied through an equality, and an equality between the
+  members of a chain, in each scope of a join, kept where a read takes it and, in a join,
+  evaluated at its table where none does. Left: the
+  `WHERE` carried into an outer join's `ON`, so that `u LEFT JOIN o ON o.user_id = u.id
+  WHERE u.id = 2` still reads `orders` whole; the classes are not kept past the rewrite for
+  the order above and stage 3's proofs.
+- **An outer join is kept where its table gives nothing.** `SELECT u.name FROM users u LEFT
+  JOIN orders o ON o.id = u.id` holds `orders`, though no column of it is read and its key
+  matches a row of `users` once at most: the rows are those of `users` alone. Views that join
+  more than a query asks of them make this common.
+- **Each lookup reads its rows by id.** A looked-up table is searched for each outer row and
+  each id found is read by `Tx::get`, where a read of one table gathers its ids, sorts them
+  and past `WALK_FACTOR` walks the rows once. Outer rows taken a batch at a time would let a
+  join do the same; within a batch the joined rows then come in another order, unless they
+  are put back.
+- **No aggregate is taken below a join.** A grouping over a join joins every row and then
+  groups. Where the keys and the aggregates' arguments allow, the side of many rows could be
+  grouped first and its groups joined.
 
 ### One table: the index and the rows
 
-- **The index is picked by rule, not by cost** (`index::pick`'s `Rank`): with no count of a
+- **The index is picked by rule, not by cost** (`index::pick_at`'s `Rank`): with no count of a
   range the planner cannot weigh two indexes against each other, or the `WHERE`'s index against
   one that holds the `ORDER BY` (it keeps the `WHERE`'s). Index picking's section 14, the order
   plan's section 19, and section 5's count of a range.
@@ -1254,9 +1537,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   section 19.
 - **A `LIKE` stays in the filter** where its stem's range is exact, and one with no wildcard is
   not read as a point; a stem from a pattern that is not a constant makes no range, and no index
-  is on a function of a column (the functions plan's section 16).
-- **No point from a bare BOOLEAN column, `IS TRUE` or `IS FALSE`**, and **no walk that skips**
-  between far clusters of ids (index picking, section 14). `c = ALL (...)` is not read as a
+  is on a function of a column (the functions plan's section 16). Written out in section 5,
+  "`LIKE` exploits indexes when able".
+- **No walk that skips** between far clusters of ids (index picking, section 14). A bare
+  BOOLEAN column, `IS TRUE` and `IS FALSE` are points now (`docs/sql-conditions-plan.md`,
+  section 7), weighed as a half in the estimate still. `c = ALL (...)` is not read as a
   point where the edges are one value and no NULL (the quantified plan, section 16).
 - **A `DELETE` reads every row it deletes**, large values too, even where no filter is left
   after the ranges and the index's ids would be enough; with no `WHERE`, `tables` could empty a
@@ -1266,6 +1551,17 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   plan, section 19).
 - **A system table is made from every schema** at each read, and its filter is not taken into
   the read (the layer's plan, section 15).
+- **Two conditions on one column are not met.** Built (`docs/sql-conditions-plan.md`, section
+  6): a column's points are met and cut by its bounds, so `WHERE id = 1 AND id = 2` reads
+  nothing. Left: points met in a lookup's and a made read's templates, and on a column with no
+  index.
+- **An `OR` of bounds of one column is a scan.** An `OR` of points of one column is read as
+  its `IN`, and an `OR`'s common factor is taken out (`docs/sql-conditions-plan.md`, section
+  5); `WHERE id < 5 OR id > 10` still scans, where it could be two ranges. An `OR` over
+  different columns is "One index a query", above.
+- **No index is read past a first column it has no condition on.** An index on `(a, b)` does
+  nothing for `WHERE b = 5`; where `a` has few values it could be read once for each. Knowing
+  that `a` has few needs the statistics.
 
 ### Expressions
 
@@ -1273,6 +1569,12 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   the name), not resolved once when the plan is made (the expressions plan's section 18).
 - **A call is not simplified** when only some of its arguments are constants (the functions
   plan's section 16).
+- **A filter's conjuncts are evaluated as written**, a subquery run for a row before a
+  comparison of two columns that would refuse it. The cheapest first needs what a conjunct
+  costs (stage 5), and changes which operand is evaluated: `docs/client/sql.md` section 5.6
+  says the dialect does not promise that, and that this build goes from left to right. And an
+  alias named twice is evaluated twice: `SELECT age + 1 AS n ... WHERE n > 5 AND n < 100`
+  filters by `age + 1 > 5 AND age + 1 < 100`, the bound value copied to each naming.
 
 ### Aggregates, `DISTINCT` and sorts
 
@@ -1284,10 +1586,23 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   A hash of a key would be a function a collation gives, beside its comparison.
 - **Work a grouping does not need** (the aggregates plan's section 20): the shown row held
   whole, even where no column of it is asked for; an aggregate written twice computed twice; a
-  `HAVING` on keys alone not moved into the `WHERE`, where an index could answer it; and a
-  `DISTINCT` not proved away where a unique column that is not NULL is among the items.
+  `HAVING` over keys moved only where it compares one key with constants
+  (`docs/sql-conditions-plan.md`, section 10), and not a join's; and a `DISTINCT` not proved
+  away where a unique column that is not NULL is among the items.
 - **Everything held is held in memory**: a set, a subquery in `FROM`, a sort and a grouping,
   with no spill to disk.
+- **A sort that sorts nothing is still made.** Three cases. A key on a column the `WHERE`
+  holds to one value is dropped only beside a `LIMIT`: `WHERE age = 30 ORDER BY age` sorts,
+  and with `LIMIT 2` does not (`order::access` looks at the index only when `limited`). A
+  grouping's rows are sorted by its own keys: `GROUP BY age ORDER BY age` sorts, though the
+  groups come out of the `BTreeMap` in the order of their keys, by the comparison a sort key
+  uses (`aggregate::Ordered`; read in the code, not run). The sort does nothing where the
+  query is not a `SELECT DISTINCT`, whose rows are held again in the order of their columns,
+  and the sort keys are the first of the grouping's keys, in order, each in the key's
+  collation and all ascending; every key of the grouping, all descending, is the groups read
+  backwards. And keys past a unique index's
+  columns ("An index read in order that gives up starts again", above): `ORDER BY id, name`
+  sorts by both, `id` a primary key.
 
 ### Plans
 

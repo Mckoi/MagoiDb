@@ -91,6 +91,67 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(subqueries());
     out.extend(rows());
     out.extend(unions());
+    out.extend(conditions());
+    out
+}
+
+/// A block's conditions rewritten (`docs/sql-conditions-plan.md`, section 13): an `OR` of
+/// 200 points of one column, made an `IN`; an `OR` of two arms whose common factor is the
+/// tallest chain of `+` compared with a constant, so that `same` walks it and it is taken
+/// out; an `OR` of two arms of the tallest chains with no factor, which the rule reads and
+/// leaves as it is, alone and innermost of the deepest `EXISTS` (with chains of 100);
+/// 127 equalities of two columns of two tables, a class, beside a condition copied
+/// through it; and a `HAVING` on a key of
+/// the tallest kinds, a constant folded from the tallest chain, which moves, and the
+/// tallest chain over the key, which does not.
+fn conditions() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        let arms: Vec<String> = (0..n).map(|k| format!("i = {}", -1 - k as i64)).collect();
+        format!("SELECT i FROM t WHERE {}", arms.join(" OR "))
+    });
+    out.push(("an OR of points of one column", n, text));
+    let (n, text) = tallest(200, |n| {
+        let chain = format!("i{} = 1", " + i".repeat(n));
+        format!("SELECT i FROM t WHERE ({chain} AND o) OR ({chain} AND NOT o)")
+    });
+    out.push(("an OR whose factor is a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        let chain = format!("i{}", " + i".repeat(n));
+        format!("SELECT i FROM t WHERE ({chain} = 1 AND o) OR ({chain} = 2 AND NOT o)")
+    });
+    out.push(("an OR of two arms of chains of `+`, no factor", n, text));
+    let (n, text) = tallest(20, |n| {
+        let chain = format!("i{}", " + i".repeat(100));
+        let open = "EXISTS (SELECT 1 FROM u WHERE ".repeat(n);
+        format!(
+            "SELECT i FROM u v WHERE {open}({chain} = 1 AND o) OR ({chain} = 2 AND NOT o){}",
+            ")".repeat(n)
+        )
+    });
+    out.push(("EXISTS nested, over an OR of two chains of `+`", n, text));
+    let (n, text) = tallest(127, |n| {
+        let all: Vec<&str> = (0..n).map(|_| "t.i = u.i").collect();
+        format!(
+            "SELECT t.i FROM t, u WHERE {} AND t.i = 1",
+            all.join(" AND ")
+        )
+    });
+    out.push(("a chain of equalities of two columns", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t GROUP BY i HAVING i = 1{}",
+            " + 1".repeat(n)
+        )
+    });
+    out.push(("a HAVING on a key: a constant of a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT count(*) FROM t GROUP BY i HAVING i{} = 0",
+            " + i".repeat(n)
+        )
+    });
+    out.push(("a HAVING on a key: a chain of `+` over the key", n, text));
     out
 }
 
@@ -988,6 +1049,13 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 127
             ),
             ("a chain of 2,000 arms", 2_000),
+            ("an OR of points of one column", 200),
+            ("an OR whose factor is a chain of `+`", 124),
+            ("an OR of two arms of chains of `+`, no factor", 124),
+            ("EXISTS nested, over an OR of two chains of `+`", 16),
+            ("a chain of equalities of two columns", 127),
+            ("a HAVING on a key: a constant of a chain of `+`", 126),
+            ("a HAVING on a key: a chain of `+` over the key", 126),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

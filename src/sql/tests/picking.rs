@@ -193,6 +193,67 @@ fn each_usable_form_and_its_ranges() {
             "x = x'01'",
             one("t_x", "Included([Blob([1])])", "Included([Blob([1])])"),
         ),
+        // An `OR` of one column, an `IN` (`docs/sql-conditions-plan.md`, section 5).
+        (
+            "c = 1 OR c = 2",
+            concat!(
+                "Index { index: \"t_c\", ranges: [Range { from: Included([Integer(1)]), ",
+                "to: Included([Integer(1)]) }, Range { from: Included([Integer(2)]), ",
+                "to: Included([Integer(2)]) }], ids: Any }"
+            )
+            .to_string(),
+        ),
+        // A BOOLEAN column (`docs/sql-conditions-plan.md`, section 7).
+        (
+            "o",
+            one(
+                "t_o",
+                "Included([Boolean(true)])",
+                "Included([Boolean(true)])",
+            ),
+        ),
+        (
+            "NOT o",
+            one(
+                "t_o",
+                "Included([Boolean(false)])",
+                "Included([Boolean(false)])",
+            ),
+        ),
+        (
+            "o IS TRUE",
+            one(
+                "t_o",
+                "Included([Boolean(true)])",
+                "Included([Boolean(true)])",
+            ),
+        ),
+        (
+            "o IS FALSE",
+            one(
+                "t_o",
+                "Included([Boolean(false)])",
+                "Included([Boolean(false)])",
+            ),
+        ),
+        (
+            "o IS NOT TRUE",
+            concat!(
+                "Index { index: \"t_o\", ranges: [Range { from: Included([Null]), ",
+                "to: Included([Null]) }, Range { from: Included([Boolean(false)]), ",
+                "to: Included([Boolean(false)]) }], ids: Any }"
+            )
+            .to_string(),
+        ),
+        (
+            "o IS NOT FALSE",
+            concat!(
+                "Index { index: \"t_o\", ranges: [Range { from: Included([Null]), ",
+                "to: Included([Null]) }, Range { from: Included([Boolean(true)]), ",
+                "to: Included([Boolean(true)]) }], ids: Any }"
+            )
+            .to_string(),
+        ),
     ];
     for (where_text, want) in cases {
         let debug = plan_with(
@@ -225,7 +286,6 @@ fn the_forms_that_are_not_usable() {
         "c + 0 = 5",
         "c = d + 1",
         "CAST(c AS INTEGER) = 5",
-        "c = 1 OR c = 2",
         "c = NULL",
         "NULL = c",
         "c < NULL",
@@ -236,11 +296,7 @@ fn the_forms_that_are_not_usable() {
         "s COLLATE nocase = 'a'",
         "n = 'a' COLLATE binary",
         "n COLLATE binary = 'a'",
-        "o",
-        "NOT o",
-        "o IS TRUE",
-        "o IS FALSE",
-        "o IS NOT TRUE",
+        "NOT (o IS TRUE)",
         "TRUE",
         "NULL",
         "c IS NULL OR c = 1",
@@ -320,28 +376,23 @@ fn the_filter_left() {
         "{f}"
     );
     assert!(f.contains(&d("Gt", 0)) && !f.contains(&c("Gt", 1)), "{f}");
-    // A column with points keeps its bounds in the filter, whichever comes first; of
-    // two points conjuncts, the first written is taken.
+    // A column with points has them met (`docs/sql-conditions-plan.md`, section 6): its
+    // bounds cut them and leave the filter, whichever comes first; of two points
+    // conjuncts, the values both hold, none here, and both leave.
     for w in ["c = 5 AND c > 1", "c > 1 AND c = 5"] {
         let debug = plan(w);
         assert_eq!(
             access(&debug),
             one("t_c", "Included([Integer(5)])", "Included([Integer(5)])")
         );
-        assert!(
-            filter(&debug).starts_with(&format!("Some({}", c("Gt", 1))),
-            "{w}: {debug}"
-        );
+        assert_eq!(filter(&debug), "None", "{w}");
     }
     let debug = plan("c = 5 AND c = 6");
     assert_eq!(
         access(&debug),
-        one("t_c", "Included([Integer(5)])", "Included([Integer(5)])")
+        "Index { index: \"t_c\", ranges: [], ids: Any }"
     );
-    assert!(
-        filter(&debug).starts_with(&format!("Some({}", c("Eq", 6))),
-        "{debug}"
-    );
+    assert_eq!(filter(&debug), "None");
     // Bounds that cross need nothing.
     let debug = plan("c > 5 AND c < 3");
     assert_eq!(
@@ -549,8 +600,8 @@ fn between_in_and_several_ranges() {
         assert_eq!(access(&debug), one("t_c", from, to), "{w}");
         assert_eq!(filter(&debug), "None", "{w}");
     }
-    // A bound on a column with points is no part of a range, and stays: `a > 0` beside
-    // `a = 1`, unlike the bounds on `b`.
+    // A bound on a column with points cuts them and leaves (`docs/sql-conditions-plan.md`,
+    // section 6): `a > 0` beside `a = 1`, as the bounds on `b` do.
     let debug = plan(
         "p",
         "a = 1 AND a > 0 AND b > 2 AND b BETWEEN 1 AND 9 AND b >= 3",
@@ -565,11 +616,11 @@ fn between_in_and_several_ranges() {
             )]
         )
     );
-    let a_above = "Some(Compare { op: Gt, left: Column(0), right: Const(Integer(0))";
-    assert!(filter(&debug).starts_with(a_above), "{debug}");
-    // The first points conjunct of a column is taken, an `IN` or not.
+    assert_eq!(filter(&debug), "None", "{debug}");
+    // Every points conjunct of a column is met, an `IN` or not.
     let debug = plan("t", "c IN (1, 2) AND c = 2");
-    assert_eq!(access(&debug), points("t_c", &[int(1), int(2)]));
+    assert_eq!(access(&debug), points("t_c", &[int(2)]));
+    assert_eq!(filter(&debug), "None", "{debug}");
     // The limit: 64 ranges, and past it the `IN` is not taken and the walk stops.
     let list = |n: i64| {
         (1..=n)

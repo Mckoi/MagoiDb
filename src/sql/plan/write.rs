@@ -27,7 +27,9 @@ use sqlparse::ast::{
 };
 
 use super::index::Picked;
-use super::{Access, Cx, Key, Node, Planned, Rows, Target, Window, index, order, query};
+use super::{
+    Access, Choices, Cx, Key, Node, Planned, Rows, Target, Window, conditions, order, query,
+};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
@@ -149,13 +151,12 @@ pub(super) fn update<C: Connector>(
             set.push((columns[p].name().to_string(), bound));
         }
     }
-    let scanned = cx.choices.scanned();
     let picked = selection(
         &table,
         collations,
         &mut binder,
         update.selection.as_ref(),
-        scanned,
+        cx.choices,
     )?;
     let tail = (update.order_by.as_slice(), update.limit.as_ref());
     let read = tail_of(&table, collations, binder, picked, tail)?;
@@ -184,13 +185,12 @@ pub(super) fn delete<C: Connector>(
     let columns = table.columns();
     let collations = tx.db().collations();
     let mut binder = Binder::new(collations, columns, table.name(), cx.params, uses, cx);
-    let scanned = cx.choices.scanned();
     let picked = selection(
         &table,
         collations,
         &mut binder,
         delete.selection.as_ref(),
-        scanned,
+        cx.choices,
     )?;
     let tail = (delete.order_by.as_slice(), delete.limit.as_ref());
     let read = tail_of(&table, collations, binder, picked, tail)?;
@@ -322,31 +322,27 @@ fn column_list(table: &Table, list: &[Ident]) -> Result<Vec<usize>, Error> {
 }
 
 /// A write's `WHERE`, bound as a query's is, and the read it gives: through an index
-/// where the same `WHERE` in a query reads through one, else a scan, as it always is
-/// when `scanned` (the reference).
+/// where the same `WHERE` in a query reads through one, else a scan, as it always is in
+/// the reference; its conditions rewritten as a query's are, where `choices` say
+/// (`docs/sql-conditions-plan.md`, section 11).
 fn selection(
     table: &Table,
     collations: &Collations,
     binder: &mut Binder<'_>,
     selection: Option<&Expr>,
-    scanned: bool,
+    choices: &Choices,
 ) -> Result<Picked, Error> {
-    let Some(selection) = selection else {
-        return Ok(Picked {
-            access: Access::Scan,
-            filter: None,
-            fixed: Vec::new(),
-        });
+    let filter = match selection {
+        Some(selection) => Some(query::selection_of(binder, selection)?),
+        None => None,
     };
-    let filter = query::selection_of(binder, selection)?;
-    if scanned {
-        return Ok(Picked {
-            access: Access::Scan,
-            filter: Some(filter),
-            fixed: Vec::new(),
-        });
-    }
-    Ok(index::pick(table, collations, filter))
+    let table = (!choices.scanned()).then_some(table);
+    Ok(conditions::picked(
+        table,
+        collations,
+        filter,
+        choices.rewrites(),
+    ))
 }
 
 /// Refuses a value of type `ty` for `column`: a value is of its column's type, or an

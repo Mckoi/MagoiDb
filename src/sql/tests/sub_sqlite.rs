@@ -161,6 +161,25 @@ fn the_rows_sqlite_gave() {
             "SELECT id, (SELECT count(*) FROM (SELECT a_id FROM b) t WHERE t.a_id = a.id) FROM a ORDER BY id",
             vec![vec![s(1), s(2)], vec![s(2), s(1)], vec![s(3), s(0)]],
         ),
+        // A captured value copied through an equality (`docs/sql-conditions-plan.md`,
+        // section 8; SQLite run on 27 November 2026): into a join's later table, into one
+        // table's, and not out of a `LEFT` join's `ON`, which keeps every row of `b`.
+        (
+            "SELECT id FROM a WHERE EXISTS (SELECT 1 FROM b JOIN c ON c.id = b.a_id WHERE c.id = a.id) ORDER BY id",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT a.id, (SELECT count(*) FROM b, c WHERE b.a_id = c.id AND c.id = a.id) FROM a ORDER BY a.id",
+            vec![vec![s(1), s(2)], vec![s(2), s(1)], vec![s(3), s(0)]],
+        ),
+        (
+            "SELECT id, (SELECT count(*) FROM b LEFT JOIN c ON c.id = b.a_id AND b.a_id = a.id) FROM a ORDER BY id",
+            vec![vec![s(1), s(4)], vec![s(2), s(4)], vec![s(3), s(4)]],
+        ),
+        (
+            "SELECT id, (SELECT max(b.y) FROM b WHERE b.a_id = b.id AND b.id = a.id) FROM a ORDER BY id",
+            vec![vec![s(1), s(100)], vec![s(2), N], vec![s(3), N]],
+        ),
     ];
     for (text, want) in &cases {
         let want: Vec<Vec<Value>> = want.iter().map(|r| row(r)).collect();

@@ -6,8 +6,10 @@
 //!   `>`, `>=` (a constant on either side), `BETWEEN`, `IN`, `IS NULL`, `IS NOT NULL`;
 //!   or is a `LIKE` of a column whose pattern was read when the plan was made and has a
 //!   stem, in the column's own collation, which has an end function
-//!   (`docs/sql-functions-plan.md`, section 10). Recognising one is one `match` on the
-//!   conjunct and its operands' nodes: nothing recurses.
+//!   (`docs/sql-functions-plan.md`, section 10); or is a BOOLEAN column bare, under `NOT`,
+//!   or under `IS [NOT] TRUE` or `FALSE`, which gives points (`docs/sql-conditions-plan.md`,
+//!   section 7). Recognising one is one `match` on the conjunct and its operands' nodes:
+//!   nothing recurses.
 //! - **A `LIKE` stays in the filter.** Its stem's range holds every row the pattern
 //!   matches and may hold others, so it gives bounds and is not answered; every other
 //!   usable conjunct the walk takes leaves the filter.
@@ -16,7 +18,9 @@
 //!   constant of the column's own type does.
 //! - **An index's walk** (section 4) takes points on its first columns, then at most
 //!   one range on the next; each combination of points is one range, and the ranges
-//!   never overlap and are in the index's order.
+//!   never overlap and are in the index's order. A column's points are met
+//!   (`docs/sql-conditions-plan.md`, section 6): the values every conjunct of points on it
+//!   has, cut by its bounds that leave the filter, so that `c = 1 AND c = 2` reads nothing.
 //! - **The pick** (section 6): of the indexes the handle can open whose walk took
 //!   something, the best by a rule that reads the table's handle alone; the conjuncts
 //!   its ranges answer leave the filter, and the rest stay in the order written.
@@ -45,11 +49,12 @@ use super::choose::SEARCH;
 use super::{Access, Ids, Range};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, Type, Value};
 use crate::sql::Error;
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::expr::eval::{Env, integer_against_real};
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::expr::{Bound, By, CompareOp, RowForm, Subquery};
 
-/// What [`pick`] chose: how the rows are read, the filter left for them, and, for an
+/// What [`pick_at`] chose: how the rows are read, the filter left for them, and, for an
 /// index, the positions among its columns that every range holds to one point
 /// (`docs/sql-order-limit-plan.md`, section 8), in the index's order.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,36 +64,29 @@ pub(in crate::sql) struct Picked {
     pub(in crate::sql) fixed: Vec<usize>,
 }
 
-/// How a query on `table` reads its rows, and the filter left for them (section 6):
-/// the best index by the rule, with the conjuncts its ranges answer taken out of
-/// `filter`; or, if no index the handle can open takes anything, the scan with the
-/// whole filter. It reads the table's handle and the handle's collations, nothing else.
-pub(in crate::sql) fn pick(table: &Table, collations: &Collations, filter: Bound) -> Picked {
-    pick_at(table, 0, collations, filter)
-}
-
-/// [`pick`] for a table whose columns start at `start` in the row the filter reads: a
-/// join's (`docs/sql-joins-plan.md`, section 7), whose filter is over the joined row and
-/// reads this table alone.
+/// How a query on `table`, whose columns start at `start` in the row the conjuncts read,
+/// reads its rows, and the filter left for them (section 6): the best index by the rule,
+/// with the conjuncts its ranges answer taken out; or, if no index the handle can open
+/// takes anything, the scan with every conjunct written. A table of a join
+/// (`docs/sql-joins-plan.md`, section 7) has its conjuncts over the joined row, each
+/// reading this table alone. The first `written` of `conjuncts` stay in the filter where
+/// the read does not answer them: the conjuncts written, and for a table of a join the
+/// inferred ones it evaluates (`docs/sql-conditions-plan.md`, "After the review"); the
+/// rest, inferred (section 8), are taken by a read and never left in the filter. It
+/// reads the table's handle and the handle's collations, nothing else.
 pub(in crate::sql) fn pick_at(
     table: &Table,
     start: usize,
     collations: &Collations,
-    filter: Bound,
+    conjuncts: Vec<Bound>,
+    written: usize,
 ) -> Picked {
-    if let Some(made) = made_pick(table, start, collations, &filter) {
+    if let Some(made) = made_pick(table, start, collations, &conjuncts, written) {
         return made;
     }
     let columns = table.columns();
     let best = {
-        let written: Vec<&Bound> = match &filter {
-            Bound::Logical {
-                op: LogicalOp::And,
-                operands,
-            } => operands.iter().collect(),
-            other => vec![other],
-        };
-        let usable: Vec<Option<Usable>> = written
+        let usable: Vec<Option<Usable>> = conjuncts
             .iter()
             .map(|c| usable_at(c, start, columns, collations))
             .collect();
@@ -109,9 +107,11 @@ pub(in crate::sql) fn pick_at(
         best.map(|(_, index, walk)| (index.name().to_string(), walk))
     };
     let Some((index, walk)) = best else {
+        let mut conjuncts = conjuncts;
+        conjuncts.truncate(written);
         return Picked {
             access: Access::Scan,
-            filter: Some(filter),
+            filter: super::join::and(conjuncts),
             fixed: Vec::new(),
         };
     };
@@ -120,20 +120,12 @@ pub(in crate::sql) fn pick_at(
         .map(|(i, _)| i)
         .collect();
     let ranges = ranges(&walk);
-    let mut residual: Vec<Bound> = conjuncts(filter)
-        .into_iter()
-        .enumerate()
+    let residual: Vec<Bound> = (conjuncts.into_iter().enumerate())
+        .take(written)
         .filter(|(i, _)| !walk.answered.contains(i))
         .map(|(_, conjunct)| conjunct)
         .collect();
-    let filter = match residual.len() {
-        0 => None,
-        1 => residual.pop(),
-        _ => Some(Bound::Logical {
-            op: LogicalOp::And,
-            operands: residual,
-        }),
-    };
+    let filter = super::join::and(residual);
     // What a tail needs of the ids is settled after the pick, by `plan/order.rs`.
     let ids = Ids::Any;
     Picked {
@@ -144,37 +136,33 @@ pub(in crate::sql) fn pick_at(
 }
 
 /// The pick of a made read (`docs/sql-subqueries-plan.md`, section 8), if the best index
-/// over `filter`'s conjuncts takes a value known only when the read opens: the index by
-/// the rank of [`look_up`] over the conjuncts' templates, a set counted as a range of both
-/// bounds; its conjuncts that leave the filter taken out, a set's kept. `None` where no
-/// conjunct waits for the read, or the best index takes none that does: the pick of
+/// over the conjuncts takes a value known only when the read opens: the index by the rank
+/// of [`look_up`] over the conjuncts' templates, a set counted as a range of both bounds;
+/// its conjuncts that leave the filter taken out, a set's kept, and the conjuncts after
+/// the first `written`, inferred ones that only a read takes, never kept. `None` where
+/// no conjunct waits for the read, or the best index takes none that does: the pick of
 /// today, by constants alone.
 fn made_pick(
     table: &Table,
     start: usize,
     collations: &Collations,
-    filter: &Bound,
+    conjuncts: &[Bound],
+    written: usize,
 ) -> Option<Picked> {
-    let written: Vec<&Bound> = match filter {
-        Bound::Logical {
-            op: LogicalOp::And,
-            operands,
-        } => operands.iter().collect(),
-        other => vec![other],
-    };
     let columns = table.columns();
     // A value of another source's column has no place in a read of this table alone.
-    let templates: Vec<Option<Template>> = (written.iter())
+    let templates: Vec<Option<Template>> = (conjuncts.iter())
         .map(|c| template(c, start, columns, collations).filter(|t| !t.has_outer()))
         .collect();
     if !templates.iter().flatten().any(Template::waits) {
         return None;
     }
-    let looked = best(table, columns, &templates, collations)?;
+    let looked = best(table, columns, &templates, collations, false)?;
     if !looked.templates.iter().any(Template::waits) {
         return None;
     }
-    let residual: Vec<Bound> = (written.into_iter().enumerate())
+    let residual: Vec<Bound> = (conjuncts.iter().enumerate())
+        .take(written)
         .filter(|(i, _)| !looked.answered.contains(i))
         .map(|(_, conjunct)| conjunct.clone())
         .collect();
@@ -525,6 +513,9 @@ pub(in crate::sql) fn usable_at(
             };
             (c, gives)
         }
+        Bound::Column(_) | Bound::Not(_) | Bound::IsBoolean { .. } => {
+            return boolean_points(conjunct, start, columns);
+        }
         Bound::Row(form) => {
             return match &**form {
                 RowForm::In {
@@ -578,6 +569,35 @@ pub(in crate::sql) fn usable_at(
     Some(Usable {
         column,
         gives,
+        leaves: true,
+    })
+}
+
+/// A BOOLEAN column of the table whose columns start at `start` as points
+/// (`docs/sql-conditions-plan.md`, section 7): the bare column the point TRUE, `NOT` it
+/// FALSE, `IS TRUE` and `IS FALSE` their value, and `IS NOT TRUE` and `IS NOT FALSE` the
+/// other value and NULL: the values for which the conjunct is TRUE, so that it leaves the
+/// filter.
+fn boolean_points(conjunct: &Bound, start: usize, columns: &[Column]) -> Option<Usable> {
+    let (operand, points) = match conjunct {
+        Bound::Column(_) => (conjunct, vec![Value::Boolean(true)]),
+        Bound::Not(operand) => (&**operand, vec![Value::Boolean(false)]),
+        Bound::IsBoolean {
+            operand,
+            value,
+            negated: false,
+        } => (&**operand, vec![Value::Boolean(*value)]),
+        Bound::IsBoolean {
+            operand,
+            value,
+            negated: true,
+        } => (&**operand, vec![Value::Boolean(!*value), Value::Null]),
+        _ => return None,
+    };
+    let c = own(operand, start, columns.len())?;
+    (columns[c].ty() == Type::Boolean).then_some(Usable {
+        column: c,
+        gives: Gives::Points(points),
         leaves: true,
     })
 }
@@ -1002,16 +1022,17 @@ pub(in crate::sql) fn walk(
             }
         });
         match first {
-            Some((i, Ok(points))) => {
-                let mut points = points.clone();
-                points.sort_by(order);
-                points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
+            // The column's points met (`docs/sql-conditions-plan.md`, section 6): those
+            // every conjunct of points on it has, cut by each of its bounds that leaves the
+            // filter; each of them answered. The 64 is counted after.
+            Some((_, Ok(_))) => {
+                let (points, met) = met_points(on_column(), order);
                 if ranges * points.len() > MAX_RANGES {
                     break;
                 }
                 ranges *= points.len();
                 walk.points.push(points);
-                walk.answered.push(i);
+                walk.answered.extend(met);
                 j += 1;
                 continue;
             }
@@ -1123,6 +1144,70 @@ pub(in crate::sql) fn walk(
     }
     walk.answered.sort_unstable();
     walk.took().then_some(walk)
+}
+
+/// A column's points met (`docs/sql-conditions-plan.md`, section 6), over `on_column`,
+/// the usable conjuncts on it and their positions, the first of points among them its
+/// own: the values every conjunct of points has, each kept once and in the column's
+/// `order`, then those inside each bound that leaves the filter (`Lower`, `Upper` and
+/// `Both`, a `LIKE`'s and a row bound's left out, which cut nothing). A NULL point, which
+/// only `IS NULL` gives, is outside every bound. With the positions of the conjuncts they
+/// answer: every conjunct of points and every bound that cut.
+fn met_points<'u>(
+    on_column: impl Iterator<Item = (usize, &'u Usable)> + Clone,
+    order: impl Fn(&Value, &Value) -> Ordering,
+) -> (Vec<Value>, Vec<usize>) {
+    let mut met = Vec::new();
+    let mut points: Option<Vec<Value>> = None;
+    for (i, u) in on_column.clone() {
+        let Gives::Points(these) = &u.gives else {
+            continue;
+        };
+        let mut these = these.clone();
+        these.sort_by(&order);
+        these.dedup_by(|a, b| order(a, b) == Ordering::Equal);
+        points = Some(match points {
+            None => these,
+            Some(have) => (have.into_iter())
+                .filter(|v| these.binary_search_by(|x| order(x, v)).is_ok())
+                .collect(),
+        });
+        met.push(i);
+    }
+    let mut points = points.expect("the column's first conjunct of points is among them");
+    for (i, u) in on_column {
+        let (lower, upper) = match &u.gives {
+            Gives::Lower(lower) => (Some(lower), None),
+            Gives::Upper(upper) => (None, Some(upper)),
+            Gives::Both(lower, upper) => (Some(lower), Some(upper)),
+            _ => continue,
+        };
+        if !u.leaves {
+            continue;
+        }
+        points.retain(|p| {
+            let above = lower.is_none_or(|lo| {
+                // "After NULL", from `IS NOT NULL`: every value that is not NULL.
+                lo.value.is_null()
+                    || match order(p, &lo.value) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => lo.included,
+                        Ordering::Less => false,
+                    }
+            });
+            let below = upper.is_none_or(|hi| match order(p, &hi.value) {
+                Ordering::Less => true,
+                Ordering::Equal => hi.included,
+                Ordering::Greater => false,
+            });
+            !p.is_null() && above && below
+        });
+        met.push(i);
+    }
+    if met.len() > 1 {
+        note::fired(Rule::Met);
+    }
+    (points, met)
 }
 
 /// A bound's place in an index's order, from the column the walk takes it at: a key of
@@ -1729,7 +1814,8 @@ fn shape(
 }
 
 /// The best index of a later table for a lookup (section 9): among the indexes the
-/// handle can open, by the rank of [`pick`], over the table's own and joining conjuncts
+/// handle can open, one whose walk takes a value of an outer column before one that takes
+/// none, then by the rank of [`pick_at`], over the table's own and joining conjuncts
 /// together; the first of equal ones.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) struct Looked {
@@ -1751,7 +1837,10 @@ pub(in crate::sql) struct Looked {
 
 /// The index a lookup of `table`, whose columns start at `start` in the joined row,
 /// would read over `conjuncts`, those at its place in the loops; `None` if no index takes
-/// anything.
+/// anything. An index that takes an outer column's value comes before one that takes
+/// constants alone, whatever their ranks: only the first is a lookup, and a point of a
+/// constant on another index (`ON t.x = u.x AND t.flag`) must not hide it. Which of the
+/// lookup and the held read through the other index is made, the estimate says.
 pub(in crate::sql) fn look_up(
     table: &Table,
     start: usize,
@@ -1763,18 +1852,21 @@ pub(in crate::sql) fn look_up(
         .iter()
         .map(|c| template(c, start, columns, collations))
         .collect();
-    best(table, columns, &templates, collations)
+    best(table, columns, &templates, collations, true)
 }
 
-/// The best index of `table` over `templates`, by the rank of [`pick`]; the first of
-/// equal ones.
+/// The best index of `table` over `templates`, by the rank of [`pick_at`]; with
+/// `outer_first`, one whose walk takes a template with an outer column before any that
+/// takes none; the first of equal ones.
 fn best(
     table: &Table,
     columns: &[Column],
     templates: &[Option<Template>],
     collations: &Collations,
+    outer_first: bool,
 ) -> Option<Looked> {
-    let mut best: Option<(Rank, &Index, Shape)> = None;
+    let has_outer = |i: &usize| templates[*i].as_ref().is_some_and(Template::has_outer);
+    let mut best: Option<((bool, Rank), &Index, Shape)> = None;
     for index in table.indexes() {
         if !can_open(index, columns, collations) {
             continue;
@@ -1789,11 +1881,12 @@ fn best(
             range: u8::from(shape.lower) + u8::from(shape.upper),
             narrow: Reverse(width),
         };
+        let rank = (outer_first && shape.taken.iter().any(has_outer), rank);
         if best.as_ref().is_none_or(|(b, ..)| rank > *b) {
             best = Some((rank, index, shape));
         }
     }
-    let (rank, index, shape) = best?;
+    let ((_, rank), index, shape) = best?;
     let mut taken = shape.taken.clone();
     taken.sort_unstable();
     let templates: Vec<Template> = taken

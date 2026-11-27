@@ -7,6 +7,7 @@ mod atomic;
 mod cast;
 mod compare;
 mod concurrent;
+mod conditions;
 mod correlated;
 mod create_table;
 mod cut;

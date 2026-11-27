@@ -9,7 +9,9 @@
 //!   none; the rows its module makes for a system table.
 //! - **The share of rows a conjunct keeps**, by its form, from how many values a column
 //!   is taken to have: the table's length for the one column of a unique index, else a
-//!   [`ROWS_A_VALUE`]th of it, and at least 1.
+//!   [`ROWS_A_VALUE`]th of it, and at least 1. A condition and its copies count once, and
+//!   of the equalities of one class that join a table to those before it one counts
+//!   (`docs/sql-conditions-plan.md`, section 9): the others weigh 1.
 //! - **What a read costs**: a scan its length; an index's ranges [`SEARCH`] for each
 //!   range and, for the rows, [`BY_ID`] each or the table's length if that is less; a
 //!   held table its read once and [`TRY`] for each held row and outer row; a table
@@ -362,14 +364,69 @@ impl<'a> Problem<'a> {
         index::look_up(table, self.starts[t], self.collations, &bounds)
     }
 
+    /// What the conjunct at `i` weighs among `list`, the conjuncts of one place or one read
+    /// of the table at `t`, the tables `before` read before it
+    /// (`docs/sql-conditions-plan.md`, section 9): its share, or 1 where another counts for
+    /// it. A condition of a family weighs 1 where another of its family is at a table read
+    /// before, or earlier in `list`; of the equalities of one class in `list` that join `t`
+    /// to tables read before it, the one of least share counts, the first of equal ones,
+    /// and the others weigh 1.
+    fn weight(&self, i: usize, list: &[usize], t: usize, before: &[bool]) -> f64 {
+        let c = &self.conjuncts[i];
+        if let Some(f) = c.family {
+            let at_one_before = |j: usize, d: &Conjunct| {
+                j != i
+                    && d.family == Some(f)
+                    && self.at[j]
+                    && !d.reads.is_empty()
+                    && d.reads.iter().all(|&r| before[r])
+            };
+            let counted = (self.conjuncts.iter().enumerate()).any(|(j, d)| at_one_before(j, d))
+                || list
+                    .iter()
+                    .any(|&j| j < i && self.conjuncts[j].family == Some(f));
+            if counted {
+                return 1.0;
+            }
+        }
+        if let Some(k) = c.class {
+            let joins = |j: usize| {
+                let reads = &self.conjuncts[j].reads;
+                reads.contains(&t) && reads.len() > 1 && reads.iter().all(|&r| r == t || before[r])
+            };
+            if joins(i) {
+                let counts = (list.iter().copied())
+                    .filter(|&j| self.conjuncts[j].class == Some(k) && joins(j))
+                    .min_by(|&a, &b| self.shares[a].total_cmp(&self.shares[b]).then(a.cmp(&b)));
+                if counts != Some(i) {
+                    return 1.0;
+                }
+            }
+        }
+        self.shares[i]
+    }
+
+    /// The product of what each conjunct of `list` weighs among them.
+    fn weighed(&self, list: &[usize], t: usize, before: &[bool]) -> f64 {
+        (list.iter())
+            .map(|&i| self.weight(i, list, t, before))
+            .product()
+    }
+
     /// What one read of an index's ranges costs, and the rows it gives, for the table at
-    /// `t` and the conjuncts `list` it was looked at over: a set taken as [`SET_VALUES`]
-    /// ranges, its share as an `IN`'s, though it stays in the filter.
-    fn ranges_cost(&self, t: usize, list: &[usize], looked: &Looked) -> (f64, f64) {
+    /// `t` and the conjuncts `list` it was looked at over, the tables `before` read before
+    /// it: a set taken as [`SET_VALUES`] ranges, its share as an `IN`'s, though it stays in
+    /// the filter.
+    fn ranges_cost(
+        &self,
+        t: usize,
+        list: &[usize],
+        looked: &Looked,
+        before: &[bool],
+    ) -> (f64, f64) {
         let length = self.lengths[t];
-        let answered: f64 = (looked.answered.iter())
-            .map(|&i| self.shares[list[i]])
-            .product();
+        let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
+        let answered = self.weighed(&answered, t, before);
         let mut given = length * answered;
         let mut ranges = looked.ranges as f64;
         if looked.set {
@@ -404,11 +461,11 @@ impl<'a> Problem<'a> {
         let own: Vec<usize> = (at.iter().copied())
             .filter(|&i| self.conjuncts[i].reads.iter().all(|&r| r == t))
             .collect();
-        let share = |list: &[usize]| list.iter().map(|&i| self.shares[i]).product::<f64>();
+        let share = |list: &[usize]| self.weighed(list, t, before);
         let length = self.lengths[t];
         let rows = length * share(&at);
         let read_once = match self.looked(t, &own) {
-            Some(looked) => self.ranges_cost(t, &own, &looked).0,
+            Some(looked) => self.ranges_cost(t, &own, &looked, before).0,
             None => length,
         };
         if first {
@@ -425,7 +482,7 @@ impl<'a> Problem<'a> {
             read_once + TRY * held_rows * outer
         };
         if let Some(looked) = self.looked(t, &at).filter(|l| l.outer) {
-            let (per, _) = self.ranges_cost(t, &at, &looked);
+            let (per, _) = self.ranges_cost(t, &at, &looked, before);
             let cost = outer * per;
             if cost <= held {
                 let rows = if looked.unique {

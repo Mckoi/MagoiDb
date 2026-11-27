@@ -69,6 +69,52 @@ fn an_update_through_the_index_it_changes_moves_each_row_once() {
     }
 }
 
+/// A write whose `WHERE` the rewrite changes (`docs/sql-conditions-plan.md`, section 11),
+/// through the index it changes: a condition inferred through an equality, an `OR` of
+/// points, points met, and a common factor; read by id and by a walk, each row moves
+/// once, and a `DELETE` takes the rows the `WHERE` keeps.
+#[test]
+fn a_write_rewritten_through_the_index_it_changes() {
+    let (_c, _magoi, db) = setup_tables("sql_halloween_rewritten");
+    let mut tx = db.begin().unwrap();
+    run(
+        &mut tx,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+    )
+    .unwrap();
+    run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
+    let values: Vec<String> = (1..=40).map(|i| format!("({i}, {i}, {i})")).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO t VALUES {}", values.join(", ")),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    for factor in [0, u64::MAX] {
+        let mut tx = db.begin().unwrap();
+        // `a <= 30`, inferred from `a = b AND b <= 30`, read through `t_a`.
+        let text = "UPDATE t SET a = a + 5 WHERE a = b AND b <= 30";
+        assert_eq!(run_through(&mut tx, text, "t_a", factor), 30);
+        let rows = ints(query(&mut tx, "SELECT id, a FROM t WHERE id <= 30"));
+        assert_eq!(rows, (1..=30).map(|i| vec![i, i + 5]).collect::<Vec<_>>());
+        // An `OR` of points, and two `IN`s met: the rows of `a` 36 to 39 and 40, once.
+        let text = "UPDATE t SET a = a + 100 WHERE a = 36 OR a = 37 OR a IN (38, 39)";
+        assert_eq!(run_through(&mut tx, text, "t_a", factor), 4);
+        let text = "UPDATE t SET a = a + 100 WHERE a IN (40, 140, 240) AND a IN (40, 41)";
+        assert_eq!(run_through(&mut tx, text, "t_a", factor), 1);
+        let rows = ints(query(&mut tx, "SELECT id, a FROM t WHERE id > 35"));
+        assert_eq!(
+            rows,
+            (36..=40).map(|i| vec![i, i + 100]).collect::<Vec<_>>()
+        );
+        // A common factor, `a > 100`, read through `t_a`.
+        let text = "DELETE FROM t WHERE (a > 100 AND b < 38) OR (a > 100 AND b = 40)";
+        assert_eq!(run_through(&mut tx, text, "t_a", factor), 3);
+        let rows = ints(query(&mut tx, "SELECT id FROM t WHERE id > 35"));
+        assert_eq!(rows, [[38], [39]]);
+    }
+}
+
 /// `SET id = id + 1` through the primary key: with a factor of 0 the rows come in the
 /// index's order, each read by its id; with `u64::MAX` in row id order, by a walk; and
 /// the rows were inserted in descending key order, so the two differ. Either way each

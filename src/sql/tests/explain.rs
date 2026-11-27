@@ -687,15 +687,33 @@ fn joins() {
                 ],
             ),
             (
-                "SELECT t.id, u.id FROM t JOIN u ON u.k = t.a AND u.k > 1",
+                "SELECT t.id, u.id FROM t JOIN u ON u.k = t.a AND u.k IS NOT NULL",
                 &[0, 1],
                 Reads::Chosen,
                 &[
                     "join",
                     "  scan t",
                     "  hold u",
-                    "    index u_k: k > 1",
+                    "    index u_k: k > NULL",
                     "    joining: u.k = t.a",
+                    "output: id INTEGER = t.id, id INTEGER = u.id",
+                ],
+            ),
+            // A condition copied through an equality (`docs/sql-conditions-plan.md`, section
+            // 8): `t.a > 1` from `u.k = t.a AND u.k > 1`, read through `t_ac`, and the
+            // outer rows it leaves looked up.
+            (
+                "SELECT t.id, u.id FROM t JOIN u ON u.k = t.a AND u.k > 1",
+                &[0, 1],
+                Reads::Chosen,
+                &[
+                    "join",
+                    "  search t",
+                    "    index t_ac: a > 1",
+                    "    ids: sorted",
+                    "  lookup u",
+                    "    index u_k, for each outer row: k = t.a",
+                    "    filter: u.k > 1",
                     "output: id INTEGER = t.id, id INTEGER = u.id",
                 ],
             ),

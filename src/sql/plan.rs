@@ -14,6 +14,7 @@
 //! is alone, and the [`Plan`] marked, so that the executor gives its text.
 
 pub(super) mod choose;
+pub(super) mod conditions;
 mod group;
 pub(super) mod index;
 pub(super) mod join;
@@ -266,13 +267,16 @@ pub(in crate::sql) struct Choices {
     pub(in crate::sql) reads: Reads,
     /// Each source's length, in the order written, in place of the lengths read.
     pub(in crate::sql) lengths: Option<Vec<u64>>,
+    /// Whether a block's conditions are rewritten before its reads are chosen
+    /// (`docs/sql-conditions-plan.md`, section 14): on, but in the reference.
+    pub(in crate::sql) rewrites: Rewrites,
 }
 
 impl Choices {
     /// The choices a subquery is planned by (`docs/sql-subqueries-plan.md`, assumption
-    /// 23): the reads, and the order chosen or as written, as the statement's query
-    /// takes them; an order given, and the lengths given, are the statement's query's
-    /// alone.
+    /// 23): the reads, the rewrites, and the order chosen or as written, as the
+    /// statement's query takes them; an order given, and the lengths given, are the
+    /// statement's query's alone.
     pub(in crate::sql) fn for_subqueries(&self) -> Choices {
         Choices {
             order: match self.order {
@@ -281,6 +285,7 @@ impl Choices {
             },
             reads: self.reads,
             lengths: None,
+            rewrites: self.rewrites,
         }
     }
 
@@ -289,6 +294,24 @@ impl Choices {
     pub(in crate::sql) fn scanned(&self) -> bool {
         self.reads == Reads::Held
     }
+
+    /// Whether a block's conditions are rewritten (`docs/sql-conditions-plan.md`, section
+    /// 14): where the rewrites are on and the statement is not the reference, which is
+    /// planned as written.
+    pub(in crate::sql) fn rewrites(&self) -> bool {
+        self.rewrites == Rewrites::On && !self.scanned()
+    }
+}
+
+/// The rewrites of a block's conditions (`docs/sql-conditions-plan.md`, section 14).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum Rewrites {
+    /// Rewritten, but in the reference.
+    #[default]
+    On,
+    /// Planned as written, the reads chosen: a plan as it was before the rewrites.
+    Off,
 }
 
 /// The order of the loops.

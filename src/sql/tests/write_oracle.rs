@@ -25,9 +25,10 @@
 use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, truth, write};
-use super::oracle::{indexes, random_where, twins};
+use super::oracle::{indexes, random_where, twins, with_an_equality, with_an_or};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{WALK_FACTOR, run_with};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -224,6 +225,9 @@ struct Seen {
     rows_changed: u64,
     with_a_tail: u64,
     in_index_order: u64,
+    /// The statements each rule of `docs/sql-conditions-plan.md` fired on, in the order of
+    /// `exec::note::Rule`.
+    fired: [u64; 5],
 }
 
 /// Writes `set`'s assignments after `SET`: each `c = x`, or now and then two side by side
@@ -272,7 +276,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     let mut seen = Seen::default();
     for _ in 0..500 {
         let mut g = Gen { rng: &mut rng };
-        let mut filter = random_where(&mut g, &indexes);
+        let filter = random_where(&mut g, &indexes);
         let update = g.rng.one_in(2);
         let mut set: Vec<(usize, E)> = Vec::new();
         let mut text = if update {
@@ -290,6 +294,11 @@ fn an_index_write_does_what_the_scan_write_does() {
             String::from("DELETE FROM sc")
         };
         text.push_str(" WHERE ");
+        // An `OR` the rewrite takes, one time in four (`docs/sql-conditions-plan.md`,
+        // section 5), drawn after the rest, so that the statements drawn before are as
+        // they were.
+        let filter = with_an_or(&mut g, filter, &indexes);
+        let mut filter = with_an_equality(&mut g, filter);
         write(&mut filter, &mut text);
         let tail = Tail::random(&mut g, 2);
         if let Some(tail) = &tail {
@@ -300,6 +309,11 @@ fn an_index_write_does_what_the_scan_write_does() {
         let on_index = text.replacen(" sc", " ix", 1);
         seen.statements += 1;
         let set = update.then_some(set.as_slice());
+        note::rules();
+        plan_of(&db, &on_index);
+        for (seen, fired) in seen.fired.iter_mut().zip(note::rules()) {
+            *seen += u64::from(fired > 0);
+        }
         let (scan, scanned, _) = run_on(&db, &text, "sc", 0);
         let want = reference(&base, &filter, set, tail, false);
         match (&scan, &want) {
@@ -352,6 +366,11 @@ fn an_index_write_does_what_the_scan_write_does() {
         seen.with_a_tail > 100 && seen.in_index_order > 8,
         "{seen:?}"
     );
+    assert!(
+        seen.fired[Rule::Factor as usize] > 20 && seen.fired[Rule::In as usize] > 20,
+        "{seen:?}"
+    );
+    assert!(seen.fired[Rule::Inferred as usize] > 20, "{seen:?}");
 }
 
 /// An `INSERT` from a compound of two of `oracle`'s random `WHERE`s on the indexed twin,

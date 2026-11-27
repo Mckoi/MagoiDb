@@ -61,3 +61,29 @@ test distinct {
         'output: b TEXT = b, a INTEGER = a'
     }
 }
+
+# A HAVING on a key (docs/sql-conditions-plan.md, section 10): read through the key's
+# index, the conjunct that is no key's left above the group; in another collation, left.
+@setup t
+test a-having-on-a-key {
+    EXPLAIN SELECT a, count(*) FROM t GROUP BY a HAVING a = 1 AND count(*) > 1;
+    @columns plan TEXT
+    @rows ordered {
+        'having count(*) > 1'
+        '  group by a'
+        '    aggregates: count(*), count(*)'
+        '    search t'
+        '      index t_a: a = 1'
+        '      ids: sorted'
+        'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT b, count(*) FROM t GROUP BY b HAVING b = 'x' COLLATE binary;
+    @columns plan TEXT
+    @rows ordered {
+        'having b COLLATE binary = ''x'''
+        '  group by b COLLATE nocase'
+        '    aggregates: count(*)'
+        '    scan t'
+        'output: b TEXT = b, "count(*)" INTEGER = count(*)'
+    }
+}

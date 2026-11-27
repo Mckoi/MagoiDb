@@ -21,6 +21,10 @@
 //!   runs; the order chosen against the order written, both held, wherever both run, for
 //!   a statement whose rows do not rest on their order; and every order chosen, under
 //!   random lengths, one the runs allow.
+//! - **Conditions inferred** (`docs/sql-conditions-plan.md`, section 8): one time in two, a
+//!   column equal to the same column of another source, a chain of three now and then,
+//!   with a condition of constants beside it, in the `WHERE` or in an `ON` of each kind
+//!   of join, drawn apart from the rest; held to the reference as every join is.
 //! - **And a fold**: where nothing fails, the rows are those of `FROM` folded from left
 //!   to right, each join made of all it is written after (an inner join a filter of the
 //!   pairs, `LEFT` keeping the left rows that match nothing, `RIGHT` the right ones), and
@@ -32,6 +36,7 @@ use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, indexes, row_conjunct};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads};
 use crate::sql::{self, Error, Params};
@@ -246,6 +251,58 @@ fn random_conjunct(g: &mut Gen, own: usize, seen: usize) -> Vec<E> {
         }
     };
     x.conjuncts()
+}
+
+/// `j` with, one time in two, the shape a condition is inferred from
+/// (`docs/sql-conditions-plan.md`, section 8): a column of one source equal to the same
+/// column of another and, but one time in four, `oracle`'s conjunct on one of the two; one
+/// time in three a third source equal to the second, a chain of three. In the `WHERE` or
+/// in the `ON` of an inner, a `LEFT` or a `RIGHT` join, which names only the sources
+/// before it and its own. Drawn by a generator of its own, so that every join drawn
+/// before is drawn as it was.
+fn with_equalities(extra: &mut Rng, j: &mut Join) {
+    let mut g = Gen { rng: extra };
+    if !g.rng.one_in(2) {
+        return;
+    }
+    let n = j.sources.len();
+    let ons: Vec<usize> = (0..n)
+        .filter(|&k| matches!(j.sources[k].kind, Kind::Inner | Kind::Left | Kind::Right))
+        .collect();
+    // The `WHERE` one time in three, or where no source has an `ON`.
+    let at = if ons.is_empty() || g.rng.one_in(3) {
+        None
+    } else {
+        Some(g.pick(&ons))
+    };
+    // The sources it may name: every one for the `WHERE`, else those up to its own.
+    let seen = at.map_or(n, |k| k + 1);
+    let own = at.unwrap_or_else(|| g.rng.below(n as u64) as usize);
+    let mut other = g.rng.below(seen as u64) as usize;
+    if other == own {
+        other = (own + 1) % seen;
+    }
+    let c = 1 + g.rng.below(WIDTH as u64 - 1) as usize;
+    let cmp = |a: E, b: E| e(K::Cmp("=", Box::new(a), Box::new(b)));
+    let mut list = vec![cmp(field(own, c), field(other, c))];
+    if seen > 2 && g.rng.one_in(3) {
+        let third = (0..seen).find(|&k| k != own && k != other).unwrap();
+        list.push(cmp(field(other, c), field(third, c)));
+    }
+    if !g.rng.one_in(4) {
+        let k = if g.rng.one_in(2) { own } else { other };
+        let mut x = conjunct(&mut g, c);
+        x.qualify(&mut |c| (format!("s{k}.{}", COLUMNS[c].0), k * WIDTH + c));
+        list.push(x);
+    }
+    let into = match at {
+        Some(k) => &mut j.sources[k].on,
+        None => &mut j.filter,
+    };
+    for x in list {
+        let place = g.rng.upto(into.len() as u64) as usize;
+        into.insert(place, x);
+    }
 }
 
 fn random_window(g: &mut Gen) -> (u64, u64) {
@@ -1081,6 +1138,10 @@ struct Seen {
     tails: usize,
     /// Of the lookups, those of a statement with a row form.
     row_lookups: usize,
+    /// Statements a condition was inferred in (`docs/sql-conditions-plan.md`, section 8),
+    /// their reads chosen, and of those the ones with an outer join.
+    inferred: usize,
+    inferred_outer: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1132,12 +1193,14 @@ fn tables_of(tx: &mut Tx<Sim>, rng: &mut Rng) -> Vec<Vec<Vec<Value>>> {
 fn a_join_gives_what_its_reference_gives() {
     let (_c, _magoi, db) = setup_tables("sql_join_oracle");
     let mut rng = Rng::new(707);
+    let mut extra = Rng::new(707 ^ 0x5eed);
     let mut tx = db.begin().unwrap();
     let tables = tables_of(&mut tx, &mut rng);
     let mut seen = Seen::default();
     for round in 0..700 {
         let mut g = Gen { rng: &mut rng };
         let mut j = random_join(&mut g);
+        with_equalities(&mut extra, &mut j);
         let n = j.sources.len();
         let kinds: Vec<Kind> = j.sources.iter().map(|s| s.kind).collect();
         for kind in &kinds[1..] {
@@ -1229,6 +1292,7 @@ fn a_join_gives_what_its_reference_gives() {
             order: LoopOrder::Given(order.clone()),
             reads: Reads::Held,
             lengths: None,
+            ..Default::default()
         };
         let prepared = sql::prepare(&text).unwrap();
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &held).unwrap();
@@ -1284,8 +1348,15 @@ fn a_join_gives_what_its_reference_gives() {
                     order: LoopOrder::Given(order.clone()),
                     reads,
                     lengths: None,
+                    ..Default::default()
                 };
+                note::rules();
                 let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                if reads == Reads::Chosen && note::rules()[Rule::Inferred as usize] > 0 {
+                    seen.inferred += 1;
+                    seen.inferred_outer +=
+                        usize::from(kinds.iter().any(|k| matches!(k, Kind::Left | Kind::Right)));
+                }
                 super::support::check_text(&plan);
                 if let Node::Join { steps, .. } = &plan.0
                     && steps
@@ -1317,6 +1388,7 @@ fn a_join_gives_what_its_reference_gives() {
                     order,
                     reads: Reads::Held,
                     lengths,
+                    ..Default::default()
                 };
                 let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices).unwrap();
                 super::support::check_text(&plan);
@@ -1364,6 +1436,7 @@ fn a_join_gives_what_its_reference_gives() {
             order: LoopOrder::Chosen,
             reads: Reads::Chosen,
             lengths: Some(lengths),
+            ..Default::default()
         };
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
         super::support::check_text(&plan);
@@ -1390,4 +1463,5 @@ fn a_join_gives_what_its_reference_gives() {
     );
     assert!(seen.grouped > 50 && seen.tails > 50, "{seen:?}");
     assert!(seen.row_lookups > 40, "{seen:?}");
+    assert!(seen.inferred > 100 && seen.inferred_outer > 50, "{seen:?}");
 }

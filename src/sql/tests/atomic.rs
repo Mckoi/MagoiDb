@@ -195,6 +195,42 @@ fn a_refused_update_changes_nothing() {
         Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
         err => panic!("{err:?}"),
     }
+    // A `WHERE` the rewrite changes (`docs/sql-conditions-plan.md`, section 11): the same
+    // rows, the same refusal, and nothing written.
+    let err = db_err(refused(
+        &mut tx,
+        "UPDATE t SET id = id + 1 WHERE id = 1 OR id = 2",
+        &none,
+    ));
+    assert!(
+        matches!(&err, tables::Error::Duplicate { index, row: 3 } if index == "t_pkey"),
+        "{err:?}"
+    );
+    let err = db_err(refused(
+        &mut tx,
+        "UPDATE t SET k = 'same' WHERE id IN (1, 2, 3) AND id IN (2, 3, 4)",
+        &none,
+    ));
+    assert!(
+        matches!(
+            &err,
+            tables::Error::DuplicateRows {
+                first: 0,
+                second: 1,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    match refused(
+        &mut tx,
+        "DELETE FROM t WHERE (id > 0 AND k <> 'z') OR (id > 0 AND big IS NULL) \
+         ORDER BY 6 / (3 - id) LIMIT 1",
+        &none,
+    ) {
+        Error::Evaluation { what, .. } => assert_eq!(what, "division by zero"),
+        err => panic!("{err:?}"),
+    }
     let err = db_err(refused(&mut tx, "UPDATE t SET k = big", &none));
     assert!(
         matches!(&err, tables::Error::NotNull(n) if n == "k"),

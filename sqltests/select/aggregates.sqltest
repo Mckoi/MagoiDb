@@ -127,3 +127,34 @@ test on-a-system-table {
         'columns', 4, 33
     }
 }
+
+# A HAVING on a key moves to the WHERE (docs/sql-conditions-plan.md, section 10), its
+# groups the same: a comparison, IS NULL, IN, an aggregate beside it that stays; in the
+# key's collation `n`'s group of 'Ann' and 'ann' kept whole; in another, not moved, so
+# that the group's shown 'Ann' is compared, and no row.
+@setup t
+test a-having-on-a-key {
+    SELECT i, count(*) FROM t GROUP BY i HAVING i = 3;
+    @columns i INTEGER, "count(*)" INTEGER
+    @rows {
+        3, 2
+    }
+    SELECT i, count(*) FROM t GROUP BY i HAVING i IS NULL;
+    @columns i INTEGER, "count(*)" INTEGER
+    @rows {
+        NULL, 1
+    }
+    SELECT i, count(*) FROM t GROUP BY i HAVING i IN (-1, 3) AND count(*) > 1;
+    @columns i INTEGER, "count(*)" INTEGER
+    @rows {
+        3, 2
+    }
+    SELECT n, count(*) FROM t GROUP BY n HAVING n = 'ANN';
+    @columns n TEXT, "count(*)" INTEGER
+    @rows {
+        'Ann', 2
+    }
+    SELECT n, count(*) FROM t GROUP BY n HAVING n = 'ann' COLLATE binary;
+    @columns n TEXT, "count(*)" INTEGER
+    @rows {}
+}

@@ -15,7 +15,11 @@ a value, under `EXISTS` and after `IN`, and in `FROM` where a table stands (sect
 `DELETE` whose `WHERE` compares an
 indexed column with a constant, or matches it with a pattern that starts with literal
 text, reads through that index, and one whose `ORDER BY` an index holds, with a
-`LIMIT`, can read in that index's order and stop; any other reads its whole table.
+`LIMIT`, can read in that index's order and stop; any other reads its whole table. Its
+conditions are rewritten before the read is chosen: an `OR` of points of one column is
+an `IN`, an `OR`'s common factor is taken out, a condition is inferred through an
+equality of two columns, and a `HAVING` on a key is a condition of the `WHERE` (section
+4, "Reading through an index").
 `EXPLAIN` before any statement it runs gives that statement's plan as text, a row a line,
 and runs nothing (section 4, "`EXPLAIN`"). Every other statement parses and is refused.
 The calls of `tables.md` work beside it, in the same transaction if you wish.
@@ -24,14 +28,18 @@ The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
 `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
 `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
-`docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md` and
-`docs/sql-subqueries-plan.md` are the design. The dialect
+`docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
+`docs/sql-subqueries-plan.md` and `docs/sql-conditions-plan.md` are the design. The dialect
 the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
 2026, those of subqueries and of section 7 on 26 November, and that of `EXPLAIN` on 27
-November. The rows of the two-client tables in section 8 are run by the tests in
+November, run again the same day with the conditions rewritten, with the snippet of the
+rewrite in section 4. The rewrite's rules that no snippet shows (section 4, "Reading
+through an index", and the estimate's two rules in its part on joins) were not run as
+snippets: the tests of `src/sql/tests/conditions.rs` and `join_order.rs` hold them. The
+rows of the two-client tables in section 8 are run by the tests in
 `src/sql/tests/concurrent.rs` and the script files of `sqltests/transactions/`, on a
 simulated cluster.
 
@@ -344,8 +352,18 @@ aggregate in its select items ``), and so is an aggregate in its `ORDER BY`.
 - **`HAVING`** keeps the groups it makes TRUE; FALSE and NULL drop them. It reads the
   group row: an aggregate there (`HAVING max(joined) > 100`) is computed though no
   select item names it, and a bare name finds a column first, then a select item's
-  alias (`count(*) AS n ... HAVING n > 10`), inside an aggregate's argument too. It is
-  not moved into the `WHERE`, and reads no index.
+  alias (`count(*) AS n ... HAVING n > 10`), inside an aggregate's argument too.
+  **A conjunct on a key moves to the `WHERE`**: in a query with a `GROUP BY`, one that
+  compares a key's column, bare, with constants or a captured value (`=`, `<>`, `<`,
+  `<=`, `>`, `>=`, `BETWEEN`, `IN` of a list, `IS NULL`, negated or not), for a TEXT key
+  in the key's collation, is the same for every row of a group, so it is a condition of
+  the `WHERE`, after its own: it reads through an index as any other does ("Reading
+  through an index"), and keeps the same groups. `GROUP BY city HAVING city = 'Leeds'
+  AND count(*) > 1` reads the index on `city` and keeps `count(*) > 1` above the groups.
+  A conjunct in another collation stays (`HAVING name = 'ann' COLLATE binary` on a
+  `nocase` key: the group of `Ann` and `ann` shows one of them), and so does everything
+  of a `HAVING` with no `GROUP BY`, whose one group is there even when no row is. The
+  rest of a `HAVING` reads no index.
 - **The tail** sorts the group rows: a sort key is bound against the group row, a
   whole-key alias first, so `ORDER BY count(*) DESC`, `ORDER BY n`, `ORDER BY -n`,
   `ORDER BY max(a) - min(a)` and `ORDER BY name` (the shown row's) all run. Groups that
@@ -449,7 +467,14 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   length of its first index; 1,000 for a table with no index; a system table's rows,
   counted) and a share of rows assumed for each form of conjunct: there are no
   statistics, so a column whose rows are nearly all of one value is weighed as though
-  they were spread. A `LEFT` join's table comes after the tables written before it, a
+  they were spread. **A condition and the conditions inferred from it count once**, at
+  the first of their tables the loops reach, and **of the equalities of one chain that
+  join a table to those before it one counts**, the one that keeps fewest rows: so `a.x
+  = b.x AND b.x = c.x AND a.x = c.x` is weighed as the two of a chain, whether its third
+  was written or inferred. What the estimate counts is applied: in a join an inferred
+  condition is evaluated at its table where no read takes it, unless what is applied
+  before it implies it ("The conditions are rewritten first"). A `LEFT` join's table
+  comes after the tables written before it, a
   `RIGHT` join's before them, and no table crosses an outer join. **`CROSS JOIN` fixes
   an order**: its table is read after every table written before it, though one written
   after it is free (`FROM a CROSS JOIN b CROSS JOIN c` fixes all three). A plan of one
@@ -459,7 +484,10 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
 - **A later table is looked up or held.** **Looked up**: through an index that answers
   a conjunct comparing one of its columns with a column of a table read before it
   (`u.id = o.user_id`; "Reading through an index", below), its ranges made from each
-  outer row, the rows of the ids read each by its id or by a walk as for one table.
+  outer row, the rows of the ids read each by its id or by a walk as for one table. Of
+  the table's indexes, one that takes an outer column's value comes before one that
+  takes constants alone, whatever the rule of one table would pick: in `ON t.x = u.x AND
+  t.flag` the lookup is through the index on `x`, and `t.flag` stays in its filter.
   **Held**: read once, when the first outer row reaches it (through an index where
   constants answer one), the rows its own conjuncts keep held in memory in row id order,
   and each tried against each outer row. The planner weighs the two by its estimate, in
@@ -894,6 +922,9 @@ conjuncts, and finds those an index can answer:
 | `c IN (k1, k2, ...)` | A point for each element that is not NULL; each value once |
 | `c IS NULL` | The point NULL |
 | `c IS NOT NULL` | The bound "after NULL" |
+| `c = k1 OR k2 = c OR c IN (k3, ...)`, every arm a point of one column | The `IN` it is read as: a point for each element that is not NULL |
+| `flag`, `NOT flag`, `flag IS TRUE`, `flag IS FALSE`, `flag` a BOOLEAN column | The point TRUE, or FALSE |
+| `flag IS NOT TRUE`, `flag IS NOT FALSE` | The other value's point and the point NULL |
 | `c LIKE 'stem%'`, any pattern with a stem | The stem's range: from the stem, included, to its end, not included. The `LIKE` stays in the filter |
 | `c > ANY (subquery)`, `c >= ANY`, `c < ANY`, `c <= ANY` (or `SOME`), the subquery uncorrelated | A bound, made when the read opens: from the least value (`>`, `>=`) or to the greatest (`<`, `<=`) |
 | `c > ALL (subquery)`, `c >= ALL`, `c < ALL`, `c <= ALL`, the subquery uncorrelated | A bound, made when the read opens: from the greatest value (`>`, `>=`) or to the least (`<`, `<=`) |
@@ -997,11 +1028,12 @@ conjuncts, and finds those an index can answer:
   placed in the column's order (`int_col > 1.5` reads from 2). A written `COLLATE`
   other than the column's uses no index (`name COLLATE binary = 'x'` on a `nocase`
   column), nor does an `IN` with one element in another collation.
-- **No index answers** `<>`, `NOT` of anything (`NOT BETWEEN`, `NOT IN`, `NOT LIKE`),
-  `OR`, two columns compared, a column inside arithmetic, a `CAST`, a call or a
-  `COLLATE` of another order (`a + 0 = 5`, `lower(name) = 'ann'`), a bare BOOLEAN
-  column (`WHERE flag`), `IS TRUE` or `IS FALSE`. A call of constants folds, so `name =
-  lower(?)` does read the index.
+- **No index answers** `<>`, `NOT` of anything but a BOOLEAN column (`NOT BETWEEN`,
+  `NOT IN`, `NOT LIKE`), an `OR` but one of points of one column (`c < 5 OR c > 10`, `a =
+  1 OR b = 2`), two columns compared but where a condition is inferred through them
+  (below), a column inside arithmetic, a `CAST`, a call or a `COLLATE` of another order
+  (`a + 0 = 5`, `lower(name) = 'ann'`). A call of constants folds, so `name = lower(?)`
+  does read the index.
 - **A `LIKE`'s stem** is its pattern's characters before the first wildcard, an escaped
   one being a character (`'a!%b%' ESCAPE '!'` has the stem `a%b`): `'ann%'` has `ann`,
   `'a_c%'` has `a`, and `'%son'`, `'_nn%'` and `''` have none and use no index. An index
@@ -1019,11 +1051,56 @@ conjuncts, and finds those an index can answer:
   `[` to `` ` ``). A pattern with no wildcard (`name LIKE 'ann'`) reads its stem's range
   too, not a point.
 - **An index's ranges**: for its columns in order, the points of each column that has
-  a points conjunct (the first written), and then at most one range on the next
-  column, from its tightest bounds. `a = 1 AND b > 2` on an index `(a, b)` is one
-  range; `a IN (1, 2) AND b IN (3, 4)` four. At most 64: an `IN` that would take the
-  ranges past 64 is not used, and neither is anything after it. A conjunct on a column
-  the index does not reach (`b = 2` alone on `(a, b)`) uses nothing of it.
+  points, and then at most one range on the next column, from its tightest bounds. `a
+  = 1 AND b > 2` on an index `(a, b)` is one range; `a IN (1, 2) AND b IN (3, 4)` four.
+  **A column's points are met**: they are the values every conjunct of points on it
+  holds, cut by each of its bounds that leaves the filter (not a `LIKE`'s, not a row
+  bound's), so `a = 1 AND a = 2` and `a = 1 AND a > 5` read nothing (`index ...:
+  nothing`), `a IN (1, 2, 3) AND a IN (2, 3, 4)` reads 2 and 3, and `a IN (1, 5) AND a
+  > 2` reads 5; where row points come first on a column they are read as below, and a
+  conjunct of points on it stays in the filter. At most 64, counted after the points
+  are met: an `IN` that would take the ranges past 64 is not used, and neither is
+  anything after it. A conjunct on a column the index does not reach (`b = 2` alone on
+  `(a, b)`) uses nothing of it. Bounds that cross (`a > 5 AND a < 3`) are still one
+  range, which holds no row. A table with no index on the column is scanned whatever
+  its conditions say: `WHERE note = 'a' AND note = 'b'` reads every row, and so does
+  `WHERE FALSE`.
+- **The conditions are rewritten first** (`docs/sql-conditions-plan.md`), and the reads
+  chosen over what the rewrite leaves; no statement's rows change, only which rows are
+  read, and with no `ORDER BY` their order. **An `OR`'s common factor** is taken out:
+  `(age = 30 AND name = 'a') OR (age = 30 AND name = 'c')` is `age = 30 AND name IN
+  ('a', 'c')`, and `flag OR (flag AND x)` is `flag`. An operand of the first arm is a
+  factor where every other arm has one the same, the operands in the order written
+  (`a = b` is not `b = a`, and nothing that holds a subquery is the same as anything), and
+  where it cannot fail (a column, a constant, a captured value, a comparison, `BETWEEN`,
+  `IN` of a list, `IS [NOT] NULL`, `IS [NOT] TRUE`, `NOT`, `AND` and `OR`, over operands
+  that cannot) or, on one table, it stands first in every arm. **An `OR` of points of
+  one column** is the `IN` of its arms' constants (table above). **A condition is
+  inferred through an equality**: from `a = b` of two columns of one type and a
+  condition of constants on `a` (`a op k`, `op` one of `=`, `<`, `<=`, `>`, `>=`, `k` a
+  constant or a captured value; `a BETWEEN k1 AND k2`; `a IN (k1, ...)`), the same
+  condition on `b`; through a chain of equalities to every column of it, and `a = c`
+  from `a = b AND b = c`. For TEXT only where every comparison of the condition is in
+  the equality's collation; never from an INTEGER equal to a REAL, nor from a condition
+  of a subquery's value. **On one table an inferred condition is never evaluated**: it
+  is used only where a read takes it, as a range, and dropped where none does, every
+  written condition left in the filter as written. So `WHERE id = boss AND boss = 2`
+  reads the primary key at 2, `id = boss AND boss = 2` its filter; where no index
+  answers a copy, nothing changes. **In a join an inferred condition is applied at its
+  table**, as a written one is: a read takes it, as a range or a lookup's value, or it
+  is a conjunct of the table's `filter:` or `joining:`, so that the rows the estimate
+  counts on it keeping are kept (`p JOIN q ON p.x = q.x WHERE q.x = 5` filters `p` by
+  `p.x = 5` where `p` is read first and has no index on `x`). It is left out where what
+  is applied before it implies it: a copy where the condition it copies, or another
+  copy of it, is at a table read before; an inferred equality where another of its
+  chain joins the table to those before it. One that waits for an outer join's group,
+  or stands before one, is in no `before:` or `after:`. It raises no error: it compares
+  columns and constants. In a join, the `WHERE` and every inner
+  join's `ON` inside no outer join's group infer together; each outer join's `ON`
+  (with, for a `RIGHT` join, the inner `ON`s before it) infers alone, so nothing is
+  carried from the `WHERE` into an outer join's `ON`: `u LEFT JOIN o ON o.user_id = u.id
+  WHERE u.id = 2` reads `o` whole. The reads these give are held by a statement's tests
+  against the same statement planned as written.
 - **The rule**: of the indexes whose ranges take anything, the first by: a unique index
   with a point on every column; then more columns with points; then the range on the
   next column, both bounds before one before none; then fewer columns; then the order
@@ -1031,13 +1108,13 @@ conjuncts, and finds those an index can answer:
   many rows a range holds: `a > 0` on an indexed `a` reads through the index even if
   it holds every row. An index on a TEXT column whose collation the handle lacks is
   passed over. No index of a system table, which is always scanned.
-- **What leaves the `WHERE`**: each conjunct the ranges answer: the points conjunct of
-  each column that has points, and every bound on the range's column but a `LIKE`'s,
-  the looser ones too (the ranges hold the tightest of each side, so a looser one is TRUE
-  for every row they give); a row bound by `>` or `>=` whose whole key the index took,
-  and row points whose every column it took. The rest are a filter on the rows the ranges give, in the order written:
-  a second conjunct on a column that had its points (`a = 1 AND a > 0`), anything past
-  the index's reach, and anything no index answers.
+- **What leaves the `WHERE`**: each conjunct the ranges answer: every conjunct of
+  points of each column that has points, and every bound there that cut them, a
+  `LIKE`'s aside; every bound on the range's column but a `LIKE`'s, the looser ones too
+  (the ranges hold the tightest of each side, so a looser one is TRUE for every row they
+  give); a row bound by `>` or `>=` whose whole key the index took, and row points whose
+  every column it took. The rest are a filter on the rows the ranges give, in the order
+  written: anything past the index's reach, and anything no index answers.
 - **How the rows are read.** The ids of the ranges are gathered and counted. A few
   are read each by its id, a search of the table's rows record each (some twenty
   entries read to return one), and come in the index's order. Many, 1/16 of the
@@ -1160,6 +1237,55 @@ assert_eq!(run(&mut tx, page, &after(20, 5))?.rows(), [row(30, 1)]);
 let plan = format!("{:?}", sql::create_plan(&tx, &sql::prepare(page)?, &after(10, 4))?);
 assert!(plan.contains("from: Excluded([Integer(10), Integer(4)])"));
 assert!(plan.contains("ids: InIndexOrder") && plan.contains("filter: None"));
+drop(tx);
+```
+
+The conditions rewritten before the reads are chosen, as `EXPLAIN` shows them:
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "CREATE TABLE staff (id INTEGER PRIMARY KEY, age INTEGER, boss INTEGER)")?;
+run(&mut tx, "CREATE INDEX staff_boss ON staff (boss)")?;
+run(&mut tx, "INSERT INTO staff VALUES (1, 30, 2), (2, 40, 2), (3, 30, 1), (4, 50, NULL)")?;
+let explain = |tx: &mut tables::Tx, query: &str| -> Result<Vec<String>, sql::Error> {
+    let result = run(tx, &format!("EXPLAIN {query}"))?;
+    Ok((result.rows().iter())
+        .map(|row| match &row[0] {
+            Value::Text(line) => line.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect())
+};
+// An `OR` of points of one column is read as its `IN`.
+let query = "SELECT id FROM staff WHERE id = 1 OR id IN (2, 3)";
+let lines = ["search staff", "  index staff_pkey: id = 1 OR id = 2 OR id = 3", "output: id INTEGER = id"];
+assert_eq!(explain(&mut tx, query)?, lines);
+// `id = 2`, inferred through `id = boss`, reads the key; what was written stays.
+let query = "SELECT id FROM staff WHERE id = boss AND boss = 2";
+let lines = [
+    "search staff",
+    "  index staff_pkey: id = 2",
+    "  filter: id = boss AND boss = 2",
+    "output: id INTEGER = id",
+];
+assert_eq!(explain(&mut tx, query)?, lines);
+assert_eq!(run(&mut tx, query)?.rows(), [[Value::Integer(2)]]);
+// Two points of one column that meet in none read nothing.
+let lines = explain(&mut tx, "SELECT id FROM staff WHERE id = 1 AND id = 2")?;
+assert_eq!(lines[1], "  index staff_pkey: nothing");
+// A `HAVING` on a key is a condition of the `WHERE`.
+let query = "SELECT boss, count(*) FROM staff GROUP BY boss HAVING boss = 2";
+let lines = [
+    "group by boss",
+    "  aggregates: count(*)",
+    "  search staff",
+    "    index staff_boss: boss = 2",
+    "    ids: sorted",
+    "output: boss INTEGER = boss, \"count(*)\" INTEGER = count(*)",
+];
+assert_eq!(explain(&mut tx, query)?, lines);
+assert_eq!(run(&mut tx, query)?.rows(), [[Value::Integer(2), Value::Integer(2)]]);
 drop(tx);
 ```
 
@@ -1416,7 +1542,13 @@ a subquery names is written as its expression, `outer(a + 1)`; inside it, an ali
 names in turn from further out is written whole the first time and `outer(...)` after, so
 that the text grows with the statement. Parentheses
 stand only where precedence needs them. A NULL folded from a typed expression
-(`CAST(NULL AS REAL)`) is written `NULL`: its type is not shown.
+(`CAST(NULL AS REAL)`) is written `NULL`: its type is not shown. **The conditions are
+shown as rewritten** ("Reading through an index"): an `OR` of points of one column as
+its `IN`, an `OR`'s common factor beside what is left of it, a `HAVING` on a key in the
+`WHERE`'s place, and an inferred condition where a read takes it, on an `index` line
+or a lookup's (`index users_pkey: id = 2` for `WHERE id = boss AND boss = 2`); in a
+join also in a table's `filter:` or `joining:`, where no read takes it and nothing
+applied before implies it; never in a `before:` or an `after:`.
 
 **A range** is written as conditions on the index's columns, a place in the index's order
 and not a comparison: `c = 5` where both its ends hold one value, `c IS NULL` for the point
@@ -1469,10 +1601,10 @@ assert_eq!(
     [
         "sort o.total DESC",
         "  join",
-        "    scan users AS u",
-        "    hold orders AS o",
+        "    scan orders AS o",
         "      filter: o.user_id = 1 AND o.total > 100.0",
-        "      joining: u.id = o.user_id",
+        "    lookup users AS u",
+        "      index users_pkey, for each outer row: id = o.user_id",
         "output: name TEXT = u.name, total REAL = o.total",
     ]
 );
@@ -1482,11 +1614,12 @@ assert_eq!(
     [
         "sort o.total DESC",
         "  join",
-        "    scan users AS u",
-        "    hold orders AS o",
+        "    search orders AS o",
         "      index orders_user: user_id = 1",
+        "      ids: sorted",
         "      filter: o.total > 100.0",
-        "      joining: u.id = o.user_id",
+        "    lookup users AS u",
+        "      index users_pkey, for each outer row: id = o.user_id",
         "output: name TEXT = u.name, total REAL = o.total",
     ]
 );
@@ -1764,7 +1897,15 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   give rows where the same query through a scan fails: with a key on `id`, `WHERE 1 /
   (id - 3) = 1 AND id = 4` reads row 4 alone and gives it, where a scan reaches row 3
   and fails. It fails only with an error a scan's evaluation of some row gives, and
-  never where a scan runs.
+  never where a scan runs. The conditions rewritten keep this ("Reading through an
+  index"): **an `OR`'s common factor is evaluated before what is left of the `OR`**, and
+  one that can fail is taken out only where it stands first in every arm, on one table,
+  so that nothing that can fail is evaluated for a row the `OR` would not have
+  evaluated it for; an inferred condition, which only a join evaluates, compares
+  columns and constants and raises nothing; and points met, a read of
+  nothing among them, and a `HAVING` on a key moved to the `WHERE`, read fewer rows, so
+  a statement that fails by a scan can run: `WHERE 1 / (d - 4) = 1 AND id = 1 AND id = 2`
+  reads no row.
 - **In a join, a conjunct is evaluated as soon as the tables it reads have their rows**,
   in the order of the loops, not where it is written; one that must see an outer join's
   rows or NULLs waits for them. So which of two failing conjuncts raises its error, and
@@ -2267,7 +2408,8 @@ rows 1, 2 and 3:
   section 4).
 - A write too large for memory: a statement holds every row it writes until it ends,
   and a `DELETE` reads every row it deletes, with its large values.
-- More than one index a query: `OR` as several ranges, two indexes for one `AND`, a
+- More than one index a query: an `OR` of bounds as several ranges (`c < 5 OR c > 10`),
+  an `OR` of two columns or an `OR` nested in an arm, two indexes for one `AND`, a
   read of an index alone, a choice by the size of a range (between the index a `WHERE`
   uses and one that holds the order, too), and a way to turn picking off for one query.
   A `LIKE` that leaves the filter, one with no wildcard read as a point, and a stem from
@@ -2320,7 +2462,8 @@ rows 1, 2 and 3:
   a `GROUP BY` read in an index's order, which a `LIMIT` could stop; a shown row held
   only as the columns asked for; SQLite's row for several `min` and `max`; a refusal of
   a column that is not grouped; an aggregate written twice computed once; a `HAVING`
-  on keys moved into the `WHERE`; a `DISTINCT` proved away; more aggregates (`total`,
+  over keys moved by a rule of its forms beyond a column compared with constants, and
+  a join's; a `DISTINCT` proved away; more aggregates (`total`,
   `group_concat`, a variance, `count(DISTINCT a, b)`, `FILTER`), ones an application
   adds, window functions, `ROLLUP`, `CUBE` and `GROUPING SETS`; a grouping larger than
   memory.

@@ -255,6 +255,85 @@ impl PartialEq for RowColumn {
     }
 }
 
+/// Whether two row forms are the same node, as [`Bound::same_node`] says of a `Bound`:
+/// their operands pushed to `pairs`. One that holds a subquery (`InSubquery`,
+/// `Quantified`, `Element`) is never the same as anything.
+fn same_row<'a>(a: &'a RowForm, b: &'a RowForm, pairs: &mut Vec<(&'a Bound, &'a Bound)>) -> bool {
+    // Two rows of elements, each with its `By`, of one length and the same `By`s.
+    fn of_pairs<'a>(
+        a: &'a [(Bound, By)],
+        b: &'a [(Bound, By)],
+        pairs: &mut Vec<(&'a Bound, &'a Bound)>,
+    ) -> bool {
+        if a.len() != b.len() || a.iter().zip(b).any(|(x, y)| x.1 != y.1) {
+            return false;
+        }
+        pairs.extend(a.iter().zip(b).map(|(x, y)| (&x.0, &y.0)));
+        true
+    }
+    fn of<'a>(a: &'a [Bound], b: &'a [Bound], pairs: &mut Vec<(&'a Bound, &'a Bound)>) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        pairs.extend(a.iter().zip(b));
+        true
+    }
+    match (a, b) {
+        (
+            RowForm::Compare {
+                op: oa,
+                left: la,
+                right: ra,
+                by: ba,
+                ..
+            },
+            RowForm::Compare {
+                op: ob,
+                left: lb,
+                right: rb,
+                by: bb,
+                ..
+            },
+        ) => oa == ob && ba == bb && of(la, lb, pairs) && of(ra, rb, pairs),
+        (
+            RowForm::Between {
+                operand: xa,
+                low: la,
+                high: ha,
+                negated: na,
+                ..
+            },
+            RowForm::Between {
+                operand: xb,
+                low: lb,
+                high: hb,
+                negated: nb,
+                ..
+            },
+        ) => na == nb && of(xa, xb, pairs) && of_pairs(la, lb, pairs) && of_pairs(ha, hb, pairs),
+        (
+            RowForm::In {
+                operand: xa,
+                list: la,
+                negated: na,
+                ..
+            },
+            RowForm::In {
+                operand: xb,
+                list: lb,
+                negated: nb,
+                ..
+            },
+        ) => {
+            na == nb
+                && la.len() == lb.len()
+                && of(xa, xb, pairs)
+                && la.iter().zip(lb).all(|(a, b)| of_pairs(a, b, pairs))
+        }
+        _ => false,
+    }
+}
+
 /// A quantified comparison's parts but its operand: each value of the subquery's one
 /// column compared with the operand by `by`, `op` one of the six, `all` for `ALL` and else
 /// `ANY`. The subquery is boxed, so that this is small to copy.
@@ -388,6 +467,258 @@ impl Bound {
             bound.operands(&mut stack);
         }
         false
+    }
+
+    /// Whether evaluating it can raise an error (`docs/sql-conditions-plan.md`, section
+    /// 5): no for a constant, a column, a captured value, `NOT`, `AND` and `OR`, a
+    /// comparison, `BETWEEN`, `IN` of a list, `IS [NOT] NULL` and `IS [NOT] TRUE` or
+    /// `FALSE`, each over operands that cannot fail; yes for every other form. Read from
+    /// `eval.rs`: `eval` borrows a constant, a column and a captured value; `not`,
+    /// `logical`, `is_null` and `is_boolean` raise nothing of their own; `compare`,
+    /// `between` and `in_list` raise only what `order` does, "values that do not
+    /// compare", which needs a pair the binder's `by` never lets through (two values of
+    /// one type, TEXT by a collation the handle has, or an INTEGER and a REAL). A loop
+    /// over a list of its own: it does not recurse.
+    pub(super) fn fails(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            match bound {
+                Bound::Const(_) | Bound::Column(_) | Bound::Outer(_) => {}
+                Bound::Not(operand)
+                | Bound::IsNull { operand, .. }
+                | Bound::IsBoolean { operand, .. } => stack.push(operand),
+                Bound::Logical { operands, .. } => stack.extend(operands),
+                Bound::Compare { left, right, .. } => stack.extend([&**left, &**right]),
+                Bound::Between {
+                    operand, low, high, ..
+                } => stack.extend([&**operand, &**low, &**high]),
+                Bound::In { operand, list, .. } => {
+                    stack.push(operand);
+                    stack.extend(list.iter().map(|(e, _)| e));
+                }
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// Whether it is the same expression as `other`, spans aside
+    /// (`docs/sql-conditions-plan.md`, section 4): the same form, operator, `By`s,
+    /// collation, `negated`, function and type, constants equal by `Value`'s `==` (a
+    /// REAL's bits), and the operands the same in the order written, so that `a = b` is
+    /// not `b = a`. Anything that holds a subquery, and a `LIKE` whose pattern was not read
+    /// when the plan was made, is never the same as anything. It may say two expressions
+    /// that are the same are not; it never says two that are not are. A loop over a list
+    /// of pairs of its own: it does not recurse.
+    pub(super) fn same(&self, other: &Bound) -> bool {
+        let mut pairs = vec![(self, other)];
+        while let Some((a, b)) = pairs.pop() {
+            if !a.same_node(b, &mut pairs) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `self` and `other` are the same node, their operands aside, which it pushes
+    /// to `pairs`, each with the other's of its place, once it has found the counts equal.
+    fn same_node<'a>(&'a self, other: &'a Bound, pairs: &mut Vec<(&'a Bound, &'a Bound)>) -> bool {
+        use Bound as B;
+        match (self, other) {
+            (B::Const(a), B::Const(b)) => a == b,
+            (B::Column(a), B::Column(b)) | (B::Outer(a), B::Outer(b)) => a == b,
+            (B::Not(a), B::Not(b))
+            | (B::Negate { operand: a, .. }, B::Negate { operand: b, .. }) => {
+                pairs.push((a, b));
+                true
+            }
+            (
+                B::Logical {
+                    op: oa,
+                    operands: a,
+                },
+                B::Logical {
+                    op: ob,
+                    operands: b,
+                },
+            ) => {
+                if oa != ob || a.len() != b.len() {
+                    return false;
+                }
+                pairs.extend(a.iter().zip(b));
+                true
+            }
+            (
+                B::Compare {
+                    op: oa,
+                    left: la,
+                    right: ra,
+                    by: ba,
+                    ..
+                },
+                B::Compare {
+                    op: ob,
+                    left: lb,
+                    right: rb,
+                    by: bb,
+                    ..
+                },
+            ) => {
+                if oa != ob || ba != bb {
+                    return false;
+                }
+                pairs.extend([(&**la, &**lb), (&**ra, &**rb)]);
+                true
+            }
+            (
+                B::Between {
+                    operand: xa,
+                    low: la,
+                    high: ha,
+                    negated: na,
+                    by: ba,
+                    ..
+                },
+                B::Between {
+                    operand: xb,
+                    low: lb,
+                    high: hb,
+                    negated: nb,
+                    by: bb,
+                    ..
+                },
+            ) => {
+                if na != nb || ba != bb {
+                    return false;
+                }
+                pairs.extend([(&**xa, &**xb), (&**la, &**lb), (&**ha, &**hb)]);
+                true
+            }
+            (
+                B::In {
+                    operand: xa,
+                    list: la,
+                    negated: na,
+                    ..
+                },
+                B::In {
+                    operand: xb,
+                    list: lb,
+                    negated: nb,
+                    ..
+                },
+            ) => {
+                if na != nb || la.len() != lb.len() || la.iter().zip(lb).any(|(a, b)| a.1 != b.1) {
+                    return false;
+                }
+                pairs.push((xa, xb));
+                pairs.extend(la.iter().zip(lb).map(|(a, b)| (&a.0, &b.0)));
+                true
+            }
+            (
+                B::IsNull {
+                    operand: a,
+                    negated: na,
+                },
+                B::IsNull {
+                    operand: b,
+                    negated: nb,
+                },
+            ) => {
+                pairs.push((a, b));
+                na == nb
+            }
+            (
+                B::IsBoolean {
+                    operand: a,
+                    value: va,
+                    negated: na,
+                },
+                B::IsBoolean {
+                    operand: b,
+                    value: vb,
+                    negated: nb,
+                },
+            ) => {
+                pairs.push((a, b));
+                va == vb && na == nb
+            }
+            (
+                B::Arithmetic {
+                    op: oa,
+                    left: la,
+                    right: ra,
+                    ..
+                },
+                B::Arithmetic {
+                    op: ob,
+                    left: lb,
+                    right: rb,
+                    ..
+                },
+            ) => {
+                pairs.extend([(&**la, &**lb), (&**ra, &**rb)]);
+                oa == ob
+            }
+            (
+                B::Cast {
+                    operand: a, to: ta, ..
+                },
+                B::Cast {
+                    operand: b, to: tb, ..
+                },
+            ) => {
+                pairs.push((a, b));
+                ta == tb
+            }
+            (
+                B::Call {
+                    function: fa,
+                    args: aa,
+                    by: ba,
+                    ..
+                },
+                B::Call {
+                    function: fb,
+                    args: ab,
+                    by: bb,
+                    ..
+                },
+            ) => {
+                if fa != fb || ba != bb || aa.len() != ab.len() {
+                    return false;
+                }
+                pairs.extend(aa.iter().zip(ab));
+                true
+            }
+            (
+                B::Like {
+                    value: va,
+                    pattern: pa,
+                    negated: na,
+                    collation: ca,
+                    ..
+                },
+                B::Like {
+                    value: vb,
+                    pattern: pb,
+                    negated: nb,
+                    collation: cb,
+                    ..
+                },
+            ) => {
+                // A pattern read for each row is an operand, which may fail: never the same.
+                let (Pattern::Read(a), Pattern::Read(b)) = (&**pa, &**pb) else {
+                    return false;
+                };
+                pairs.push((va, vb));
+                a == b && na == nb && ca == cb
+            }
+            (B::Row(a), B::Row(b)) => same_row(a, b, pairs),
+            // A subquery (`Scalar`, `Exists`, `InSubquery`, `Quantified`), and two forms that
+            // differ.
+            _ => false,
+        }
     }
 
     /// The captures of its subquery, if it is one: none for any other form.
