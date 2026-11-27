@@ -52,3 +52,14 @@ test refused-before-its-name {
     @error Unsupported "WHERE"
     CREATE INDEX IF NOT EXISTS i ON t (a);
 }
+
+# Under `EXPLAIN`, a part refused as without it (docs/sql-explain-plan.md, section 7).
+@setup t
+test a-part-explained {
+    EXPLAIN CREATE TABLE u (a INTEGER CHECK (a > 0));
+                                      ^^^^^^^^^^^^^
+    @error Unsupported "CHECK"
+    EXPLAIN CREATE INDEX i ON t (a DESC);
+                                 ^
+    @error Unsupported "DESC"
+}

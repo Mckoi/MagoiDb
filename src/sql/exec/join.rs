@@ -323,7 +323,7 @@ impl<'a, C: Connector> Loops<'a, C> {
                 })
             }
             Reading::Lookup { index, values, .. } => {
-                let Source::Table(table) = &step.source else {
+                let Source::Table(table, _) = &step.source else {
                     unreachable!("a system table has no index");
                 };
                 let ix = (table.indexes())
@@ -378,8 +378,10 @@ impl<'a, C: Connector> Loops<'a, C> {
         let tx = self.tx;
         let steps: &'a [Step] = self.steps;
         match (&steps[q].source, access) {
-            (Source::Table(table), Access::Scan) => Ok(Stream::Scan(Box::new(tx.rows(table, 0)?))),
-            (Source::System(system), Access::Scan) => {
+            (Source::Table(table, _), Access::Scan) => {
+                Ok(Stream::Scan(Box::new(tx.rows(table, 0)?)))
+            }
+            (Source::System(system, _), Access::Scan) => {
                 let schemas = names::schemas(tx, system.reads_schemas())?;
                 Ok(Stream::Made(system.rows(&schemas).into_iter()))
             }
@@ -388,11 +390,11 @@ impl<'a, C: Connector> Loops<'a, C> {
                 let rows = self.env.subqueries.derived(derived)?;
                 Ok(Stream::Made(Vec::clone(&rows).into_iter()))
             }
-            (Source::Table(table), Access::Index { index, ranges, ids }) => {
+            (Source::Table(table, _), Access::Index { index, ranges, ids }) => {
                 self.ids(q, table, index, ranges, *ids)
             }
             // Made when the read opens: of the joined row as it stands, and of the run.
-            (Source::Table(table), Access::Made { index, values, ids }) => {
+            (Source::Table(table, _), Access::Made { index, values, ids }) => {
                 let env = self.env;
                 match made(tx, table, index, values, &self.row, &env)? {
                     Made::Nothing => Ok(Stream::Empty),
@@ -401,7 +403,7 @@ impl<'a, C: Connector> Loops<'a, C> {
                 }
             }
             (
-                Source::System(_) | Source::Derived(_),
+                Source::System(..) | Source::Derived(_),
                 Access::Index { .. } | Access::Made { .. },
             ) => {
                 unreachable!("a system table and a subquery in FROM have no index")

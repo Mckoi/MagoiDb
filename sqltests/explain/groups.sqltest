@@ -1,0 +1,63 @@
+# `EXPLAIN` of an aggregate query and of SELECT DISTINCT (docs/sql-explain-plan.md,
+# section 4): `group` and its keys, its aggregates and the row it shows, `having` above
+# it, `distinct` and the collation each TEXT result column is compared by.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase, r REAL);
+    CREATE INDEX t_a ON t (a);
+    INSERT INTO t VALUES (1, 1, 'x', 1.0), (2, 1, 'X', 2.0), (3, 2, 'y', NULL);
+}
+
+@setup t
+test groups {
+    EXPLAIN SELECT count(*), sum(r) FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), sum(r)'
+        '  scan t'
+        'output: "count(*)" INTEGER = count(*), "sum(r)" REAL = sum(r)'
+    }
+    EXPLAIN SELECT b, max(r) FROM t WHERE a > 0 GROUP BY b HAVING count(*) > 1 ORDER BY b DESC LIMIT 5;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 5'
+        '  sort b COLLATE nocase DESC'
+        '    having count(*) > 1'
+        '      group by b COLLATE nocase'
+        '        aggregates: max(r), count(*)'
+        '        shows: the row of max(r)'
+        '        search t'
+        '          index t_a: a > 0'
+        '          ids: sorted'
+        'output: b TEXT = b, "max(r)" REAL = max(r)'
+    }
+    EXPLAIN SELECT a, count(DISTINCT b), min(b) FROM t GROUP BY a;
+    @columns plan TEXT
+    @rows ordered {
+        'group by a'
+        '  aggregates: count(DISTINCT b COLLATE nocase), min(b COLLATE nocase)'
+        '  shows: the row of min(b COLLATE nocase)'
+        '  scan t'
+        'output: a INTEGER = a, "count(DISTINCT b)" INTEGER = count(DISTINCT b COLLATE nocase), "min(b)" TEXT = min(b COLLATE nocase)'
+    }
+}
+
+@setup t
+test distinct {
+    EXPLAIN SELECT DISTINCT a FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'distinct'
+        '  scan t'
+        'output: a INTEGER = a'
+    }
+    EXPLAIN SELECT DISTINCT b, a FROM t ORDER BY a;
+    @columns plan TEXT
+    @rows ordered {
+        'sort a'
+        '  distinct by b COLLATE nocase'
+        '    scan t'
+        'output: b TEXT = b, a INTEGER = a'
+    }
+}

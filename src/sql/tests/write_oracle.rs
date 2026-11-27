@@ -57,6 +57,7 @@ fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
     let plan = sql::create_plan(&tx, &prepared, &Params::new())
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
+    super::support::check_text(&plan);
     let indexed = format!("{plan:?}").contains("access: Index");
     let got = changed(run_with(&mut tx, plan, factor), text);
     (got, read(&tx, name), indexed)
@@ -171,10 +172,9 @@ pub(super) fn taken(
 fn plan_of(db: &Db<Sim>, text: &str) -> String {
     let tx = db.begin().unwrap();
     let prepared = sql::prepare(text).unwrap();
-    format!(
-        "{:?}",
-        sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
-    )
+    let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+    super::support::check_text(&plan);
+    format!("{plan:?}")
 }
 
 /// The rows the reference gives for the statement: for each row it takes, its new
@@ -411,6 +411,7 @@ fn an_insert_from_a_compound_of_random_wheres() {
             let mut tx = db.begin().unwrap();
             let prepared = sql::prepare(&text).unwrap();
             let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+            super::support::check_text(&plan);
             let changed = run_with(&mut tx, plan, factor)
                 .unwrap_or_else(|err| panic!("{text}: {err:?}"))
                 .rows_changed();

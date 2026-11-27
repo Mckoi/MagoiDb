@@ -10,7 +10,8 @@
 //! operand of a `LIKE`, and the tallest TEXT expressions as a `LIKE`'s value, pattern
 //! and escape. Compounds (`docs/sql-union-plan.md`, section 8) as subqueries nested,
 //! with the tallest expressions in a second arm and a sort key, and a chain of 2,000
-//! arms.
+//! arms. The text of each plan is written (`docs/sql-explain-plan.md`, section 10), and
+//! then, on the same thread, each statement run under `EXPLAIN` through `execute`.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -743,6 +744,46 @@ fn writes() -> Vec<(&'static str, usize, String)> {
     out
 }
 
+/// The text of `plan`, which is not empty: a function of its own, not inlined, so that
+/// what it holds is not in `run_all`'s frame, which sits under every phase. The writer
+/// does not recurse over an expression, and recurses once a block inside a block.
+#[inline(never)]
+fn written(plan: &sql::Plan, what: &str) {
+    assert!(!plan.to_string().is_empty(), "{what}");
+}
+
+/// Whether the measurement's variables leave out the shape `what`, as [`run_all`]
+/// reads them.
+#[inline(never)]
+fn left_out(what: &str) -> bool {
+    let only = std::env::var("SQL_DEPTH_ONLY").ok();
+    let exact = std::env::var("SQL_DEPTH_EXACT").ok();
+    let skip = std::env::var("SQL_DEPTH_SKIP").ok();
+    only.as_ref().is_some_and(|o| !what.contains(o.as_str()))
+        || exact.as_ref().is_some_and(|e| e != what)
+        || skip
+            .as_ref()
+            .is_some_and(|s| s.split('|').any(|s| s == what))
+}
+
+/// Runs each statement in `tx` under `EXPLAIN`, through `execute`: planned as it is, run
+/// not at all, its text the rows. A pass of its own after [`run_all`], whose frame is
+/// larger than this one's, so that each is planned at no more depth than when it runs.
+fn explain_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE explain run");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN {text}")).unwrap();
+        let result = sql::execute(tx, &explained, &Params::new())
+            .unwrap_or_else(|err| panic!("EXPLAIN {what} ({n}): {err:?}"));
+        assert!(!result.is_empty() && result.rows_changed() == 0, "{what}");
+    }
+}
+
 /// Plans, formats, clones, compares, drops and runs each statement in `tx`.
 fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     let only = std::env::var("SQL_DEPTH_ONLY").ok();
@@ -775,6 +816,8 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
         let short = format!("{plan:?}");
         phase("pretty");
         let pretty = format!("{plan:#?}");
+        phase("explain");
+        written(&plan, what);
         phase("clone");
         // `VALUES` folds its constants whole, to one value, and so do a `LIMIT` and
         // an `OFFSET`.
@@ -964,7 +1007,10 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(stack())
-            .spawn_scoped(scope, || run_all(&mut tx, &statements))
+            .spawn_scoped(scope, || {
+                run_all(&mut tx, &statements);
+                explain_all(&mut tx, &statements);
+            })
             .unwrap()
             .join()
             .unwrap();

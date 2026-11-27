@@ -1,0 +1,168 @@
+# `EXPLAIN` of a query on one table (docs/sql-explain-plan.md, sections 4 and 6): a
+# scan and its filter, a range of each shape, the `ids` an order or a limit asks for, a
+# LIKE's stem, what the ranges leave of the WHERE, the order read from an index whole.
+# The text is for reading and is not promised: these pin what this build writes, a row
+# a line, the indentation inside the quotes.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase, c INTEGER, r REAL);
+    CREATE INDEX t_ac ON t (a, c);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES (1, 1, 'a', 1, 1.0), (2, 2, 'B', 2, 2.5);
+}
+
+@setup t
+test a-scan-and-its-filter {
+    EXPLAIN SELECT id, b FROM t WHERE r > 1.5;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: r > 1.5'
+        'output: id INTEGER = id, b TEXT = b'
+    }
+    EXPLAIN SELECT * FROM t AS x;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t AS x'
+        'output: id INTEGER = id, a INTEGER = a, b TEXT = b, c INTEGER = c, r REAL = r'
+    }
+}
+
+@setup t
+test each-kind-of-range {
+    EXPLAIN SELECT id FROM t WHERE id = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_pkey: id = 2'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a = 5 AND c BETWEEN 1 AND 9;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: a = 5 AND c >= 1 AND c <= 9'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a IN (2, 1) AND c > 4;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: (a = 1 AND c > 4) OR (a = 2 AND c > 4)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a < 10;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: a > NULL AND a < 10'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a IS NULL;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: a IS NULL'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a IS NOT NULL;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: a > NULL'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE (a, c) > (1, 2);
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: (a, c) > (1, 2)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE (a, c) IN ((1, 2), (3, 4));
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: (a = 1 AND c = 2) OR (a = 3 AND c = 4)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a IN ();
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_ac: nothing'
+        'output: id INTEGER = id'
+    }
+}
+
+@setup t
+test a-like-stem-and-a-filter-left {
+    EXPLAIN SELECT id FROM t WHERE b LIKE 'ab%' AND r > 0.5;
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_b: b >= ''ab'' AND b < ''ac'''
+        '  filter: b LIKE ''ab%'' COLLATE nocase AND r > 0.5'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE b LIKE '%b';
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: b LIKE ''%b'' COLLATE nocase'
+        'output: id INTEGER = id'
+    }
+}
+
+@setup t
+test ids-and-the-order-from-an-index {
+    EXPLAIN SELECT id FROM t WHERE a > 1 ORDER BY a LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort a'
+        '    search t'
+        '      index t_ac: a > 1'
+        '      ids: index order'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a > 1 ORDER BY a DESC LIMIT 2 OFFSET 1;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2 offset 1'
+        '  sort a DESC'
+        '    search t'
+        '      index t_ac: a > 1'
+        '      ids: reverse index order'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a > 1 ORDER BY r LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort r'
+        '    search t'
+        '      index t_ac: a > 1'
+        '      ids: sorted'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t ORDER BY b LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  sort b COLLATE nocase'
+        '    search t'
+        '      index t_b: all'
+        '      ids: index order'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a = 1 + 2 ORDER BY 1 + 1, id DESC;
+    @columns plan TEXT
+    @rows ordered {
+        'sort id DESC'
+        '  search t'
+        '    index t_ac: a = 3'
+        '    ids: sorted'
+        'output: id INTEGER = id'
+    }
+}

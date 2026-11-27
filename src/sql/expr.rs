@@ -24,9 +24,12 @@
 //! names a function of the binder, which binds the operands from left to right and
 //! checks each type as soon as it is known; a [`Bound`] variant, with its span if it
 //! can fail; an arm of [`eval::eval`]'s `match` that names a function; the form in the
-//! walk for unsupported forms if it is refused instead; its rows in the client guide's
-//! section on expressions; script files in `sqltests/`; and its deepest form in the
-//! depth test, run on the smaller stacks as `.claude/rules/sql.md` says.
+//! walk for unsupported forms if it is refused instead; its text in `explain.rs` (an arm
+//! of `form`, and its power in `level`, so that it is put in parentheses where the
+//! dialect's precedence needs them), and its row in `explain_round`'s generator, which
+//! is `model`'s; its rows in the client guide's section on expressions; script files in
+//! `sqltests/`; and its deepest form in the depth test, run on the smaller stacks as
+//! `.claude/rules/sql.md` says.
 
 pub(super) mod aggregate;
 pub(super) mod bind;

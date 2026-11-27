@@ -70,6 +70,46 @@ pub(super) fn assert_name<T: std::fmt::Debug>(
     }
 }
 
+/// The text of `plan` (`docs/sql-explain-plan.md`, section 11), checked as each oracle
+/// checks every plan it makes: it is not empty, no line holds a line break, and the
+/// indexes its `index` lines name are the indexes its `Debug` form names.
+#[track_caller]
+pub(super) fn check_text(plan: &crate::sql::Plan) -> String {
+    let lines = crate::sql::explain::lines(&plan.0);
+    assert!(!lines.is_empty(), "{plan:?}");
+    for line in &lines {
+        assert!(!line.contains(['\n', '\r']), "{line:?}");
+        assert!(!line.trim().is_empty(), "an empty line: {plan:?}");
+    }
+    let mut written = std::collections::BTreeSet::new();
+    for line in &lines {
+        let line = line.trim_start();
+        let name = if let Some(rest) = line.strip_prefix("index ") {
+            &rest[..rest.find([':', ',']).expect("an index line has a colon")]
+        } else if let Some(rest) = line.strip_prefix("drop index ") {
+            &rest[..rest.find(" on ").expect("a drop index line has its table")]
+        } else {
+            continue;
+        };
+        let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => name.to_string(),
+        };
+        written.insert(name);
+    }
+    let debug = format!("{plan:?}");
+    let mut named = std::collections::BTreeSet::new();
+    let mut rest = debug.as_str();
+    while let Some(i) = rest.find("index: \"") {
+        let start = i + "index: \"".len();
+        let end = start + rest[start..].find('"').expect("a name ends");
+        named.insert(rest[start..end].to_string());
+        rest = &rest[end..];
+    }
+    assert_eq!(written, named, "{}\n{debug}", lines.join("\n"));
+    lines.join("\n")
+}
+
 /// Asserts that `result` is [`Error::Unsupported`] for `what`, at `span`.
 #[track_caller]
 pub(super) fn assert_unsupported<T: std::fmt::Debug>(

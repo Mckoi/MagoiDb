@@ -290,6 +290,7 @@ fn layer(tx: &mut Tx<Sim>, text: &str, choices: &Choices, factor: u64) -> model:
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
     let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices)
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
+    super::support::check_text(&plan);
     match exec::run_held(tx, plan, factor, u64::MAX) {
         Ok(result) => Ok(result.rows().to_vec()),
         Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
@@ -384,10 +385,9 @@ fn random_compounds_against_an_oracle() {
         seen.windowed += usize::from(c.window.is_some());
         // Check 2: each plan on the indexed twin, rows and order.
         let (indexed, _) = text_of(&mut c, "ix", "");
-        let plan = format!(
-            "{:?}",
-            sql::create_plan(&tx, &sql::prepare(&indexed).unwrap(), &Params::new()).unwrap()
-        );
+        let plan = sql::create_plan(&tx, &sql::prepare(&indexed).unwrap(), &Params::new()).unwrap();
+        super::support::check_text(&plan);
+        let plan = format!("{plan:?}");
         seen.by_index += usize::from(plan.contains("Index {") || plan.contains("Made {"));
         for factor in [0, exec::WALK_FACTOR, u64::MAX] {
             let got = layer(&mut tx, &indexed, &chosen, factor);

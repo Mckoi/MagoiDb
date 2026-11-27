@@ -92,6 +92,10 @@ pub(super) fn run_held<C: Connector>(
     factor: u64,
     budget: u64,
 ) -> Result<ResultSet, Error> {
+    if plan.1 {
+        // `EXPLAIN`: the text of the plan, and nothing run.
+        return Ok(super::explain::result(&plan.0));
+    }
     let limits = Limits { factor, budget };
     match plan.0 {
         Node::CreateTable {
@@ -331,7 +335,7 @@ fn update<C: Connector>(
     limits: Limits,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
-    let source = Source::Table(table.clone());
+    let source = Source::Table(table.clone(), None);
     let runner = Runner::new(tx, limits);
     let env = runner.env();
     taken(tx, &source, read, &env, |id, row| {
@@ -360,7 +364,7 @@ fn delete<C: Connector>(
     limits: Limits,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
-    let source = Source::Table(table.clone());
+    let source = Source::Table(table.clone(), None);
     let runner = Runner::new(tx, limits);
     taken(tx, &source, read, &runner.env(), |id, _row| {
         gathered.push(id.expect("a table's rows have ids"));
@@ -501,8 +505,8 @@ fn read<C: Connector>(
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     match (source, access) {
-        (Source::Table(table), Access::Scan) => scan(tx, table, each)?,
-        (Source::System(table), Access::Scan) => {
+        (Source::Table(table, _), Access::Scan) => scan(tx, table, each)?,
+        (Source::System(table, _), Access::Scan) => {
             let schemas = names::schemas(tx, table.reads_schemas())?;
             for row in table.rows(&schemas) {
                 if each(None, row)?.is_break() {
@@ -518,17 +522,17 @@ fn read<C: Connector>(
                 }
             }
         }
-        (Source::Table(table), Access::Index { index, ranges, ids }) => {
+        (Source::Table(table, _), Access::Index { index, ranges, ids }) => {
             read_index(tx, table, index, ranges, *ids, factor, each)?
         }
-        (Source::Table(table), Access::Made { index, values, ids }) => {
+        (Source::Table(table, _), Access::Made { index, values, ids }) => {
             match made(tx, table, index, values, &[], env)? {
                 Made::Nothing => {}
                 Made::Scan => scan(tx, table, each)?,
                 Made::Ranges(ranges) => read_index(tx, table, index, &ranges, *ids, factor, each)?,
             }
         }
-        (Source::System(_) | Source::Derived(_), Access::Index { .. } | Access::Made { .. }) => {
+        (Source::System(..) | Source::Derived(_), Access::Index { .. } | Access::Made { .. }) => {
             unreachable!("a system table and a subquery in FROM have no index")
         }
     }

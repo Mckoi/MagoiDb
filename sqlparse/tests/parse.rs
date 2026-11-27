@@ -524,6 +524,7 @@ fn render_statement(statement: &Statement) -> String {
         ),
         Statement::Commit => "Commit".to_string(),
         Statement::Rollback => "Rollback".to_string(),
+        Statement::Explain(explained) => format!("Explain {}", render_statement(explained)),
         Statement::CreateTable(create) => {
             let columns: Vec<_> = create.columns.iter().map(render_column).collect();
             let mut rendered = format!(
@@ -4593,14 +4594,16 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
         wrappers.map(move |wrap| wrap(condition))
     });
     // Every query again as the query of a view, where two more frames
-    // (`parse_create`, `parse_create_view`) sit above it, and as the query
-    // of an `INSERT`, where one more (`parse_insert`) does.
+    // (`parse_create`, `parse_create_view`) sit above it, as the query of an
+    // `INSERT`, where one more (`parse_insert`) does, and under `EXPLAIN`,
+    // whose flag `parse_statement` holds.
     let held: Vec<_> = cases
         .iter()
         .flat_map(|query| {
             [
                 format!("CREATE VIEW v AS {query}"),
                 format!("INSERT INTO t (a) {query}"),
+                format!("EXPLAIN {query}"),
             ]
         })
         .collect();
@@ -6748,6 +6751,137 @@ fn transaction_ends() {
             "\"commit\"",
             "expected a statement, found `\"commit\"`",
             "\"commit\"",
+        ),
+    ]);
+}
+
+/// `EXPLAIN` before each kind of statement, in any case, with and without a `;`
+/// (`docs/sql-explain-plan.md`, section 3): the statement it holds is the one parsed
+/// without it, and its spans are of the whole text.
+#[test]
+fn explain_before_each_statement() {
+    let statements = [
+        "SELECT a FROM t",
+        "SELECT a FROM t UNION SELECT b FROM u ORDER BY 1 LIMIT 2",
+        "INSERT INTO t VALUES (1)",
+        "INSERT INTO t (a) SELECT b FROM u",
+        "UPDATE t SET a = 1 WHERE b = 2",
+        "DELETE FROM t WHERE a = 1 ORDER BY a LIMIT 1",
+        "CREATE TABLE t (a INTEGER PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS t (a INTEGER)",
+        "DROP TABLE t",
+        "ALTER TABLE t ADD b TEXT",
+        "CREATE UNIQUE INDEX i ON t (a)",
+        "DROP INDEX IF EXISTS i",
+        "CREATE VIEW v AS SELECT a FROM t",
+        "DROP VIEW v",
+        "COMMIT",
+        "ROLLBACK",
+    ];
+    for text in statements {
+        let inner = render_statement(&statement(text));
+        for prefix in [
+            "EXPLAIN ",
+            "explain ",
+            "ExPlAiN\n",
+            "  /* a plan */ EXPLAIN -- of\n",
+        ] {
+            for end in ["", ";", " ;"] {
+                let sql = format!("{prefix}{text}{end}");
+                assert_eq!(
+                    render_statement(&statement(&sql)),
+                    format!("Explain {inner}"),
+                    "for `{sql}`"
+                );
+            }
+        }
+    }
+    // The statement inside is the one parsed alone, its spans of the whole text.
+    let sql = "EXPLAIN SELECT a FROM t WHERE b = 1";
+    let Statement::Explain(explained) = statement(sql) else {
+        panic!("not an EXPLAIN");
+    };
+    let Statement::Query(query) = *explained else {
+        panic!("not a query");
+    };
+    let selection = query.select.selection.expect("a WHERE");
+    assert_eq!(&sql[selection.span.start..selection.span.end], "b = 1");
+    // `EXPLAIN` holds the statement boxed, so a statement is as large as it was.
+    assert_eq!(std::mem::size_of::<Statement>(), 384);
+}
+
+/// What `EXPLAIN` refuses: a second `EXPLAIN`, SQLite's `EXPLAIN QUERY PLAN`, the word
+/// quoted, and no statement after it.
+#[test]
+fn explain_errors() {
+    assert_errors(&[
+        (
+            "EXPLAIN EXPLAIN SELECT a FROM t",
+            "expected a statement, found `EXPLAIN`",
+            "EXPLAIN",
+        ),
+        (
+            "explain Explain SELECT a FROM t",
+            "expected a statement, found `Explain`",
+            "Explain",
+        ),
+        (
+            "EXPLAIN QUERY PLAN SELECT a FROM t",
+            "expected a statement, found `QUERY`",
+            "QUERY",
+        ),
+        (
+            "\"explain\" SELECT a FROM t",
+            "expected a statement, found `\"explain\"`",
+            "\"explain\"",
+        ),
+        ("EXPLAIN", "expected a statement, found end of input", ""),
+        ("EXPLAIN ;", "expected a statement, found `;`", ";"),
+        (
+            "EXPLAIN SELECT a FROM t; SELECT b FROM t",
+            "expected end of input, found `SELECT`",
+            "SELECT",
+        ),
+        (
+            "SELECT a FROM t u EXPLAIN",
+            "expected end of input, found `EXPLAIN`",
+            "EXPLAIN",
+        ),
+    ]);
+}
+
+/// `explain` is a name everywhere but a statement's first word: a column, a table, an
+/// alias and a function, as in SQLite.
+#[test]
+fn explain_is_a_name_elsewhere() {
+    let sql = "SELECT explain, e.explain AS explain, explain(1) FROM explain AS e";
+    let select = select(sql);
+    let rendered: Vec<String> = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, alias } => match alias {
+                Some(alias) => format!("{} AS {}", render(expr), show(alias)),
+                None => render(expr),
+            },
+            other => panic!("not an expression: {other:?}"),
+        })
+        .collect();
+    assert_eq!(rendered, ["explain", "e.explain AS explain", "explain(1)"]);
+    let tables: Vec<_> = select.from.iter().map(render_from_item).collect();
+    assert_eq!(tables, ["explain AS e"]);
+    assert_statements(&[
+        (
+            "EXPLAIN SELECT explain FROM explain",
+            "Explain Query [explain]",
+        ),
+        (
+            "INSERT INTO explain (explain) VALUES (explain)",
+            "Insert explain (explain) Values (explain)",
+        ),
+        (
+            "EXPLAIN DELETE FROM explain WHERE explain = 1",
+            "Explain Delete explain Where (Eq explain 1)",
         ),
     ]);
 }

@@ -1539,7 +1539,7 @@ pub(super) fn reference(rows: &[Vec<Value>], filter: &E, outputs: &[E]) -> Rows 
     Ok(out)
 }
 
-fn setup(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) {
+pub(super) fn setup(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) {
     let columns: Vec<String> = COLUMNS
         .iter()
         .map(|(name, ty, collation)| match collation {

@@ -546,3 +546,21 @@ test the-refusals-of-a-union {
                                                    ^^^^
     @error Name NoColumn "nope"
 }
+
+# Under `EXPLAIN`, a query's refusal is the query's, its span in the whole text
+# (docs/sql-explain-plan.md, section 7).
+@setup t
+test a-query-explained {
+    EXPLAIN SELECT * FROM system.tables ORDER BY 2;
+                                                 ^
+    @error Unsupported "a column's position in ORDER BY"
+    EXPLAIN SELECT a FROM t WHERE a REGEXP 'x';
+                                  ^^^^^^^^^^^^
+    @error Unsupported "REGEXP"
+    EXPLAIN SELECT a FROM t WHERE count(*) > 1;
+                                  ^^^^^^^^
+    @error Invalid "an aggregate function in `WHERE`"
+    EXPLAIN SELECT nope FROM t;
+                   ^^^^
+    @error Name NoColumn "nope"
+}

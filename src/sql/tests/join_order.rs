@@ -43,8 +43,8 @@ fn loops(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<(String, &'static s
         .iter()
         .map(|s| {
             let name = match &s.source {
-                Source::Table(t) => t.name().to_string(),
-                Source::System(t) => t.name().to_string(),
+                Source::Table(t, _) => t.name().to_string(),
+                Source::System(t, _) => t.name().to_string(),
                 Source::Derived(d) => d.name.clone(),
             };
             let read = match &s.read {

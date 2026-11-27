@@ -6,10 +6,12 @@
 use crate::Span;
 
 /// One statement: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`),
-/// a statement that changes a schema, or the end of a transaction.
+/// a statement that changes a schema, or the end of a transaction; or any of
+/// them after `EXPLAIN`.
 ///
-/// No statement holds another, but two hold a query: an `INSERT` whose rows
-/// come from one, and `CREATE VIEW`.
+/// No statement holds another but `EXPLAIN`, which holds the statement it
+/// explains; two hold a query: an `INSERT` whose rows come from one, and
+/// `CREATE VIEW`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// Boxed: a `Query` is larger than any other statement.
@@ -29,6 +31,11 @@ pub enum Statement {
     /// `ROLLBACK`, the bare word. No statement opens a transaction: when
     /// one starts is the SQL layer's.
     Rollback,
+    /// `EXPLAIN statement`: `EXPLAIN` is a contextual word, the word only as
+    /// a statement's first token, written bare. It holds any statement but
+    /// another `EXPLAIN`, which does not parse. Boxed, so that `Statement`
+    /// keeps its size.
+    Explain(Box<Statement>),
 }
 
 /// `INSERT INTO table [(column, ...)] (VALUES row, ... | query)`

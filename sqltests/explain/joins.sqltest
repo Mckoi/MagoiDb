@@ -1,0 +1,110 @@
+# `EXPLAIN` of a join (docs/sql-explain-plan.md, section 4): the steps in the order of
+# the loops, each held or looked up, a fill and its conditions, CROSS JOIN keeping its
+# table's place. The planner chooses the order and the reads from the tables' lengths,
+# read when the plan is made, so the same EXPLAIN gives other lines once a table has
+# grown.
+
+setup tables {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, r REAL);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER, n TEXT);
+    CREATE INDEX p_k ON p (k);
+    CREATE INDEX q_k ON q (k);
+    INSERT INTO p VALUES (1, 1, 1.0), (2, 2, 2.0);
+    INSERT INTO q VALUES (1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c'), (4, 4, 'd'), (5, 5, 'e'), (6, 6, 'f'), (7, 7, 'g'), (8, 8, 'h'), (9, 9, 'i'), (10, 10, 'j'), (11, 11, 'k'), (12, 12, 'l'), (13, 13, 'm'), (14, 14, 'n'), (15, 15, 'o'), (16, 16, 'p');
+}
+
+@setup tables
+test the-plan-after-a-table-grows {
+    EXPLAIN SELECT p.id, q.n FROM p JOIN q ON q.id = p.k WHERE p.id = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search p'
+        '    index p_pkey: id = 1'
+        '    ids: sorted'
+        '  hold q'
+        '    joining: q.id = p.k'
+        'output: id INTEGER = p.id, n TEXT = q.n'
+    }
+    INSERT INTO q SELECT id + 16, k + 16, n FROM q;
+    INSERT INTO q SELECT id + 32, k + 32, n FROM q;
+    INSERT INTO q SELECT id + 64, k + 64, n FROM q;
+    EXPLAIN SELECT p.id, q.n FROM p JOIN q ON q.id = p.k WHERE p.id = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search p'
+        '    index p_pkey: id = 1'
+        '    ids: sorted'
+        '  lookup q'
+        '    index q_pkey, for each outer row: id = p.k'
+        'output: id INTEGER = p.id, n TEXT = q.n'
+    }
+}
+
+@setup tables
+test held {
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.k > p.k WHERE q.n > 'a';
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  hold q'
+        '    filter: q.n COLLATE binary > ''a'''
+        '    joining: q.k > p.k'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT a.id, b.id FROM p AS a, p AS b WHERE b.r = a.r;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p AS a'
+        '  hold p AS b'
+        '    joining: b.r = a.r'
+        'output: id INTEGER = a.id, id INTEGER = b.id'
+    }
+}
+
+@setup tables
+test a-fill {
+    EXPLAIN SELECT p.id, q.id FROM p LEFT JOIN q ON q.k = p.k AND p.r > 1.0 WHERE q.id IS NULL OR q.id > p.id;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  fill with NULLs'
+        '    before: p.r > 1.0'
+        '    hold q'
+        '      joining: q.k = p.k'
+        '    after: q.id IS NULL OR q.id > p.id'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+}
+
+# A RIGHT JOIN: the loops read the table it keeps first, and each column is named from
+# its source's place in the joined row, which is in the order written.
+@setup tables
+test a-right-join {
+    EXPLAIN SELECT p.id, p.r, q.n FROM p RIGHT JOIN q ON q.k = p.k;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan q'
+        '  fill with NULLs'
+        '    hold p'
+        '      joining: q.k = p.k'
+        'output: id INTEGER = p.id, r REAL = p.r, n TEXT = q.n'
+    }
+}
+
+@setup tables
+test cross-join-keeps-its-place {
+    EXPLAIN SELECT q.id, p.id FROM q CROSS JOIN p;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan q'
+        '  hold p'
+        'output: id INTEGER = q.id, id INTEGER = p.id'
+    }
+}

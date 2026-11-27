@@ -56,6 +56,29 @@ fn one_statement_with_two_sets_of_values() {
     // A value given as `Value::Null` is an untyped NULL.
     let nulls = Params::positional([Value::Null]).named(":b", Value::Null);
     assert!(query_with(&mut tx, "SELECT a FROM t WHERE b = :b OR a > ?", &nulls).is_empty());
+    // Under `EXPLAIN` the statement takes its values, and its text shows them
+    // (`docs/sql-explain-plan.md`, assumption 11); one short is refused as without it.
+    let explained = sql::prepare("EXPLAIN SELECT a FROM t WHERE b = :b AND a > ?").unwrap();
+    let lines: Vec<Value> = (sql::execute(&mut tx, &explained, &second).unwrap().rows())
+        .iter()
+        .map(|row| row[0].clone())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            Value::text("scan t"),
+            Value::text("  filter: b COLLATE binary = 'y' AND a > 1"),
+            Value::text("output: a INTEGER = a"),
+        ]
+    );
+    match sql::execute(&mut tx, &explained, &short) {
+        Err(Error::Parameter {
+            kind: ParameterError::NoValue,
+            name,
+            span: Some(span),
+        }) => assert_eq!((name.as_str(), span.start), ("?1", 45)),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// One `Prepared` aggregate query with two sets of values, in a key, an aggregate's

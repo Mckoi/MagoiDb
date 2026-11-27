@@ -209,7 +209,7 @@ pub(super) fn planned<C: Connector>(
     // A system table has no index, and is always scanned; so is every table of the
     // reference.
     let table = match &source {
-        Source::Table(table) if !scanned => Some(table),
+        Source::Table(table, _) if !scanned => Some(table),
         _ => None,
     };
     let picked = match (table, filter) {
@@ -353,7 +353,7 @@ fn sources<'q, C: Connector>(
                 continue;
             }
         };
-        let source = source(cx.tx, name)?;
+        let source = source(cx.tx, name, alias.as_ref())?;
         let (goes_by, at) = match alias {
             Some(alias) => (alias.name.to_string(), alias.span),
             None => (source.name().to_string(), name.name.span),
@@ -423,13 +423,22 @@ fn derived<C: Connector>(
 
 /// The table `name` names: with no qualifier, a table of the partition; with
 /// `system`, a system table; any other qualifier is [`NameError::NoSchema`]. In
-/// expressions it goes by its alias if it has one, else by its stored name.
-fn source<C: Connector>(tx: &Tx<C>, name: &QualifiedName) -> Result<Source, Error> {
+/// expressions it goes by its alias if it has one, else by its stored name; the alias
+/// is kept as written, for the text of an `EXPLAIN`.
+fn source<C: Connector>(
+    tx: &Tx<C>,
+    name: &QualifiedName,
+    alias: Option<&Ident>,
+) -> Result<Source, Error> {
+    let alias = alias.map(|alias| alias.name.clone());
     if let Some(schema) = &name.schema {
-        return Ok(Source::System(names::system_table(schema, &name.name)?));
+        return Ok(Source::System(
+            names::system_table(schema, &name.name)?,
+            alias,
+        ));
     }
     match names::table(tx, &name.name)? {
-        Some(table) => Ok(Source::Table(table)),
+        Some(table) => Ok(Source::Table(table, alias)),
         None => {
             let ident = &name.name;
             Err(Error::name(NameError::NoTable, &ident.name, ident.span))

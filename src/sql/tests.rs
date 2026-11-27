@@ -14,6 +14,8 @@ mod delete;
 mod depth;
 mod derived;
 mod distinct;
+mod explain;
+mod explain_round;
 mod functions;
 mod group;
 mod group_oracle;

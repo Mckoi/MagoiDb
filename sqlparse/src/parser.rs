@@ -92,6 +92,14 @@ fn comparison(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
     }
 }
 
+/// `statement` boxed in [`Statement::Explain`]: a function of its own, not
+/// inlined, so that `parse_statement`'s frame, which sits above the deepest
+/// recursion of a query, holds no more for `EXPLAIN` than a flag.
+#[inline(never)]
+fn explained(statement: Statement) -> Statement {
+    Statement::Explain(Box::new(statement))
+}
+
 /// Caps recursion inside the parser, so that nesting cannot overflow the
 /// parser's own stack. It is a budget of levels, not a count of parentheses.
 /// A level is taken by each nested expression (`parse_subexpr`) and each
@@ -366,7 +374,14 @@ impl<'a> Parser<'a> {
     /// `?` comes after the `match`: in a debug build a `?` in an arm keeps
     /// its own copies of the statement in this frame, about a kilobyte an
     /// arm, and the deepest query has only a few to spare on 448 KiB.
+    ///
+    /// `EXPLAIN` before the statement is a contextual word, the word only
+    /// here, written bare: it is eaten before the `match`, a flag in this
+    /// frame, and the statement is boxed in [`Statement::Explain`] after it,
+    /// by [`explained`], which is not inlined. A second `EXPLAIN` is then a
+    /// name where a statement should start.
     pub(crate) fn parse_statement(&mut self) -> Result<Statement, ParseError> {
+        let explain = self.eat_word("EXPLAIN");
         let parsed = match self.peek().kind {
             TokenKind::Keyword(Keyword::Select) => {
                 self.parse_query().map(|(query, _)| Statement::Query(query))
@@ -383,7 +398,11 @@ impl<'a> Parser<'a> {
         let statement = parsed?;
         self.eat(&TokenKind::Semicolon);
         self.expect(&TokenKind::Eof, "end of input")?;
-        Ok(statement)
+        Ok(if explain {
+            explained(statement)
+        } else {
+            statement
+        })
     }
 
     /// Parses `INSERT INTO table [(column, ...)]` and then `VALUES row, ...`

@@ -1,0 +1,114 @@
+# `EXPLAIN` of the writes and the schema statements (docs/sql-explain-plan.md, sections
+# 4 and 7): each gives its lines and changes nothing, the table read after it as it was.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase);
+    CREATE INDEX t_a ON t (a);
+    INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y');
+}
+
+@setup t
+test each-write {
+    EXPLAIN INSERT INTO t VALUES (3, 3, 'z'), (4, 4, 'w');
+    @columns plan TEXT
+    @rows ordered {
+        'insert into t'
+        '  values: 2 rows'
+        '  row: 3, 3, ''z'''
+        '  row: 4, 4, ''w'''
+    }
+    EXPLAIN INSERT INTO t (b, id) SELECT b, id + 10 FROM t WHERE a = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'insert into t'
+        '  columns: id = #2, a = NULL, b = #1'
+        '  search t'
+        '    index t_a: a = 1'
+        '  output: b TEXT = b, "id + 10" INTEGER = id + 10'
+    }
+    EXPLAIN UPDATE t SET a = a + 1, b = 'q' WHERE a = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'update t'
+        '  set: a = a + 1, b = ''q'''
+        '  search t'
+        '    index t_a: a = 2'
+    }
+    EXPLAIN DELETE FROM t WHERE b LIKE 'x%' ORDER BY a DESC LIMIT 1;
+    @columns plan TEXT
+    @rows ordered {
+        'delete from t'
+        '  limit 1'
+        '    sort a DESC'
+        '      search t'
+        '        index t_a: all'
+        '        ids: reverse index order'
+        '        filter: b LIKE ''x%'' COLLATE nocase'
+    }
+}
+
+@setup t
+test each-schema-statement {
+    EXPLAIN CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT NOT NULL, UNIQUE (name));
+    @columns plan TEXT
+    @rows ordered {
+        'create table users'
+        '  column: id INTEGER NOT NULL'
+        '  column: name TEXT COLLATE nocase'
+        '  column: city TEXT NOT NULL'
+        '  index: users_pkey PRIMARY KEY (id)'
+        '  index: users_name_key UNIQUE (name)'
+    }
+    EXPLAIN CREATE UNIQUE INDEX t_b ON t (b);
+    @columns plan TEXT
+    @rows ordered {
+        'create unique index t_b on t (b)'
+    }
+    EXPLAIN DROP INDEX t_a;
+    @columns plan TEXT
+    @rows ordered {
+        'drop index t_a on t'
+    }
+    EXPLAIN DROP TABLE t;
+    @columns plan TEXT
+    @rows ordered {
+        'drop table t'
+    }
+    EXPLAIN CREATE TABLE IF NOT EXISTS t (x INTEGER);
+    @columns plan TEXT
+    @rows ordered {
+        'nothing'
+    }
+}
+
+@setup t
+test a-write-explained-changes-nothing {
+    EXPLAIN DELETE FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'delete from t'
+        '  scan t'
+    }
+    EXPLAIN INSERT INTO t VALUES (1, 1, 'x');
+    @columns plan TEXT
+    @rows ordered {
+        'insert into t'
+        '  values: 1 row'
+        '  row: 1, 1, ''x'''
+    }
+    EXPLAIN DROP TABLE t;
+    @columns plan TEXT
+    @rows ordered {
+        'drop table t'
+    }
+    SELECT * FROM t;
+    @rows {
+        1, 1, 'x'
+        2, 2, 'y'
+    }
+    SELECT name FROM system.indexes WHERE table_name = 't';
+    @rows {
+        't_a'
+        't_pkey'
+    }
+}

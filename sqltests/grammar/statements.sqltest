@@ -85,3 +85,43 @@ test an-empty-statement {
     ^
     @error Parse "expected a statement, found end of input"
 }
+
+# `EXPLAIN` before a statement, the word only as a statement's first token, written bare
+# (docs/sql-explain-plan.md, section 3): before each kind, once, and a name anywhere else.
+test explain-before-each-statement {
+    @parse
+    EXPLAIN SELECT a FROM t WHERE b = 1;
+    @parse
+    explain INSERT INTO t VALUES (1), (2);
+    @parse
+    Explain UPDATE t SET a = 1 WHERE b = 2;
+    @parse
+    EXPLAIN DELETE FROM t ORDER BY a LIMIT 1;
+    @parse
+    EXPLAIN CREATE TABLE t (a INTEGER PRIMARY KEY);
+    @parse
+    EXPLAIN DROP INDEX IF EXISTS i;
+    @parse
+    EXPLAIN COMMIT;
+    @parse
+    SELECT explain FROM explain AS explain WHERE explain(1) = explain.explain;
+}
+
+test explain-is-taken-once {
+    @parse
+    EXPLAIN EXPLAIN SELECT a FROM t;
+            ^^^^^^^
+    @error Parse "expected a statement, found `EXPLAIN`"
+    @parse
+    EXPLAIN QUERY PLAN SELECT a FROM t;
+            ^^^^^
+    @error Parse "expected a statement, found `QUERY`"
+    @parse
+    "explain" SELECT a FROM t;
+    ^^^^^^^^^
+    @error Parse "expected a statement, found `""explain""`"
+    @parse
+    EXPLAIN;
+           ^
+    @error Parse "expected a statement, found end of input"
+}

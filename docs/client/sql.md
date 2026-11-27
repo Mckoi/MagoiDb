@@ -16,8 +16,9 @@ a value, under `EXISTS` and after `IN`, and in `FROM` where a table stands (sect
 indexed column with a constant, or matches it with a pattern that starts with literal
 text, reads through that index, and one whose `ORDER BY` an index holds, with a
 `LIMIT`, can read in that index's order and stop; any other reads its whole table.
-Every other statement parses and is refused. The calls of `tables.md` work beside it, in the same transaction if
-you wish.
+`EXPLAIN` before any statement it runs gives that statement's plan as text, a row a line,
+and runs nothing (section 4, "`EXPLAIN`"). Every other statement parses and is refused.
+The calls of `tables.md` work beside it, in the same transaction if you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`,
@@ -29,7 +30,8 @@ the parser takes is in
 `docs/sqlparse.md`.
 
 Every snippet here was compiled and run as written on a local system on 25 November
-2026, and those of subqueries and of section 7 on 26 November. The rows of the two-client tables in section 8 are run by the tests in
+2026, those of subqueries and of section 7 on 26 November, and that of `EXPLAIN` on 27
+November. The rows of the two-client tables in section 8 are run by the tests in
 `src/sql/tests/concurrent.rs` and the script files of `sqltests/transactions/`, on a
 simulated cluster.
 
@@ -129,8 +131,8 @@ through the unique key's index, `users_name_key`.
 | `sql::prepare(text)` | Parses one statement, optionally ended by `;`, and returns a `Prepared`. `Error::Parse` if it does not parse; nothing else. |
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
-| `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read, no index opened and nothing edited. A plan has a `Debug` form, which shows the index a query reads (section 4), and no other call yet. |
+| `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run (section 4, "`EXPLAIN`"). |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read, no index opened and nothing edited. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
@@ -1110,7 +1112,9 @@ output: [..], order: [], window: None, group: None, distinct: None }
   `ids` is `Any` with no `ORDER BY` or `LIMIT` (an `ORDER BY` whose keys all fold to
   constants counts as none), `Sorted` under a sort and for a `LIMIT` alone, and `InIndexOrder` or `InReverseOrder` where the index holds the order. A read
   made when it opens is `Made { index, values, ids }`, `values` the conjuncts its ranges
-  are made from. The form is for looking at, not part of the API.
+  are made from. The form is for looking at, not part of the API. The same plan's text,
+  which `EXPLAIN` gives, writes the read with names: `search users`, `index users_pkey:
+  id = 5` ("`EXPLAIN`", below).
 - **In a join**, the first table of the loops reads through an index as one table does,
   its ids sorted. A later table's conjunct may compare its column with **a bare column
   of a table read before it**, an outer column, where a constant stands in the table
@@ -1345,6 +1349,153 @@ name is unique in the database. **The index of a primary key, or of a `UNIQUE` o
 `CREATE TABLE`, is refused** (`Invalid`), with `IF EXISTS` too: nothing drops a
 constraint, short of dropping its table. One that `CREATE UNIQUE INDEX` made is
 dropped like any other. The Rust API drops them all.
+
+**`EXPLAIN statement`**: the plan of any statement the layer runs, as text
+(`docs/sql-explain-plan.md`). `EXPLAIN` is the word only as a statement's first word, so
+`explain` is a name anywhere else; it is taken once (`EXPLAIN EXPLAIN ...` does not parse)
+and SQLite's `EXPLAIN QUERY PLAN` is a parse error.
+
+- **It runs nothing.** The statement is planned as `execute` would plan it, which reads
+  the schemas and, for a join, the tables' lengths; no row is read, no subquery is run,
+  and a write or a schema statement changes nothing: `rows_changed()` is 0. So what only
+  a run finds is not found: `EXPLAIN SELECT 1 / 0 FROM t` gives a plan, and so does an
+  `INSERT` that would break a unique key.
+- **The result** is one column, `plan`, of type TEXT, a row a line, in order: the lines
+  `sql::create_plan(&tx, &prepared, &params)?.to_string()` gives for the statement,
+  joined by line feeds.
+- **It refuses what its statement refuses**, with the same error, its span in the whole
+  text, the word included: a name, a type, a part the layer does not run (`EXPLAIN
+  COMMIT` is `Unsupported` as `COMMIT` is). It takes the statement's parameters, which
+  are planned in: a missing value or one no parameter uses is `Parameter`, and the text
+  shows each value, not `?`.
+- **The text is for reading, and is not promised**: it changes as the planner does.
+  What is promised is the column and that each row is a line.
+
+A line is its indentation, two spaces a level, and what it says. An operation's input is
+indented under it, so a query reads from the last thing done to the first, the reads
+innermost; a line with a colon after its first word or words is a detail of the line
+above it.
+
+| Line | What it says |
+| --- | --- |
+| `limit <count> [offset <offset>]` | The window, settled |
+| `sort <key>, ...` | Each sort key; `COLLATE <c>` for a TEXT one, ` DESC` if descending. A key that folds to a constant is not there |
+| `distinct`, `distinct by <column> COLLATE <c>, ...` | `SELECT DISTINCT`, and the collation each TEXT result column is compared by |
+| `having <expression>` | Over the group row, above the `group` it applies to |
+| `group`, `group by <key>, ...` | One group, or the keys; under it `aggregates: <call>, ...` and, where a group shows the row of its one `min` or `max`, `shows: the row of <call>` |
+| `scan <source>` | Every row, in row id order |
+| `search <source>` | Through an index: under it `index <name>: <ranges>`, or `index <name>, made when the read opens: <conditions>` for ranges made from a captured value or a subquery's result |
+| `ids: sorted`, `ids: index order`, `ids: reverse index order` | What a sort, a `LIMIT` or an order the index holds needs of the ids; no line where nothing does |
+| `filter: <expression>` | What the ranges leave of the `WHERE` |
+| `join` | A join; under it its tables in the order of the loops, the outermost first |
+| `hold <source>` | A later table read once and held; its `index` line if read through one, its `filter:`, and `joining: <expression>`, the conjuncts that read an outer table too |
+| `lookup <source>` | A later table looked up: `index <name>, for each outer row: <conditions>`, `filter:`, `joining:` |
+| `fill with NULLs` | The tables an outer join fills with NULLs, under it; `before: <expression>` and `after: <expression>`, nested as the groups are |
+| `union all`, `union, arms 1 to <n> given once by <column> COLLATE <c>, ...` | A compound; each arm under it as `arm <n>` and its block |
+| `subquery <n>, run at most once`, `..., run for each row` | A subquery, under the line that first names it, its block under it; named again it is `(subquery <n>)` alone. A subquery in `FROM` is `subquery <n>, in FROM, run once and held` under its `scan` |
+| `output: <name> <TYPE> = <expression>, ...` | The result columns, last, at the block's own indentation (`NULL` for a column of no type); a compound's gives names and types alone. None under `EXISTS` |
+| `update <table>`, `set: ...`; `delete from <table>` | A write, then its read as a query's, its `limit` and `sort` above it |
+| `insert into <table>`, `values: <n> rows`, `row: ...`; `columns: <column> = #<n>, ...` | The rows of `VALUES`, the first 8 shown; or, for a query, the result column each column takes, from 1, or `NULL`, and the query's block |
+| `create table`, `column:`, `index:`; `create [unique] index`; `drop index <name> on <table>`; `drop table`; `nothing` | What a schema statement would make, every name the stored one; `nothing` where `IF [NOT] EXISTS` leaves nothing to do |
+
+**Expressions are written as SQL, with names.** A column is its name for one table and
+`<source>.<column>` in a join, the source by its alias, else its name; a source of a read
+line is its stored name, `system.<name>` or `(subquery <n>)`, then ` AS <alias>`. A value a
+subquery takes from a query around it is `outer(<what it is there>)`, so a name two levels
+out is `outer(outer(a.id))`. A subquery is `(subquery <n>)`, a row subquery's column
+`(subquery <n>).2`. A constant is the folded one (`WHERE a = 1 + 2` shows `a = 3`) and a
+parameter its value. A comparison of TEXT shows the collation it was settled to, always:
+after its left operand, on a `BETWEEN`'s or an `IN`'s operand where its bounds or elements
+share one, after a `LIKE`'s pattern, and on `nullif`'s second argument. A TEXT past 64
+characters or a BLOB past 64 bytes is cut and followed by `...`, a control character is
+`\u{..}`, a REAL is written with a point or an exponent (`NaN`, `inf`). A name is bare if
+it is an ASCII letter or `_` and then letters, digits and `_`, else in double quotes, a
+control character in it `\u{..}` too, so that no line holds a line break; a reserved word
+used as a name is written bare, so such a line does not parse. A select item's alias that
+a subquery names is written as its expression, `outer(a + 1)`; inside it, an alias it
+names in turn from further out is written whole the first time and `outer(...)` after, so
+that the text grows with the statement. Parentheses
+stand only where precedence needs them. A NULL folded from a typed expression
+(`CAST(NULL AS REAL)`) is written `NULL`: its type is not shown.
+
+**A range** is written as conditions on the index's columns, a place in the index's order
+and not a comparison: `c = 5` where both its ends hold one value, `c IS NULL` for the point
+an `IS NULL` gives, `c >= 1 AND c < 9` for its bounds, `(a, b) > (1, 2)` for a key that
+goes on past a column (keyset paging), and `c > NULL`, the rows after the NULLs, where a
+range has no lower bound of its own. Several ranges are joined by `OR`; `nothing` is no
+range and `all` the whole index. A made read writes a template of constants as its range
+would be. A filter is what the ranges left; a `LIKE`, a row `BETWEEN`, a set, a row's
+upper bound and a row bound whose key the index cuts (`(c, id) > (2, 3)` on an index of
+`(a, c)` reads `c >= 2`) stay in it as well.
+
+**What is decided when the statement runs is not in the text**, since the plan does not
+hold it:
+
+| Decided when it runs | By |
+| --- | --- |
+| The rows of an index's ranges read by id or by a walk of the table | `WALK_FACTOR` ("Reading through an index") |
+| An index read in its order that gives up and sorts | Its budget of rows read by id |
+| A held table read again for each outer row | `HOLD_BYTES`, 64 MiB |
+| A set read as ranges or the table scanned | The rule of the set ("Subqueries") |
+| A quantified comparison's bound: a range, nothing, or every row | The subquery's values |
+| Whether an uncorrelated subquery runs at all | Whether an expression reaches it |
+| `LIMIT 0` reading nothing | The executor |
+
+Nor are the planner's own numbers there: the lengths it read, and the costs it weighed. A
+plan that holds a join depends on the tables' lengths, so the same `EXPLAIN` can give
+other lines once a table has grown.
+
+A join explained before and after an index is made:
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, total REAL)")?;
+run(&mut tx, "INSERT INTO orders VALUES (1, 1, 10.5), (2, 1, 200.0), (3, 2, 150.0)")?;
+let query = "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.user_id \
+    WHERE o.user_id = 1 AND o.total > 100.0 ORDER BY o.total DESC";
+let lines = |tx: &mut tables::Tx| -> Result<Vec<String>, sql::Error> {
+    let result = run(tx, &format!("EXPLAIN {query}"))?;
+    assert_eq!(result.columns(), ["plan"]);
+    Ok((result.rows().iter())
+        .map(|row| match &row[0] {
+            Value::Text(line) => line.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect())
+};
+assert_eq!(
+    lines(&mut tx)?,
+    [
+        "sort o.total DESC",
+        "  join",
+        "    scan users AS u",
+        "    hold orders AS o",
+        "      filter: o.user_id = 1 AND o.total > 100.0",
+        "      joining: u.id = o.user_id",
+        "output: name TEXT = u.name, total REAL = o.total",
+    ]
+);
+run(&mut tx, "CREATE INDEX orders_user ON orders (user_id)")?;
+assert_eq!(
+    lines(&mut tx)?,
+    [
+        "sort o.total DESC",
+        "  join",
+        "    scan users AS u",
+        "    hold orders AS o",
+        "      index orders_user: user_id = 1",
+        "      filter: o.total > 100.0",
+        "      joining: u.id = o.user_id",
+        "output: name TEXT = u.name, total REAL = o.total",
+    ]
+);
+// The same text from `create_plan`'s `Display` form; and nothing ran.
+let plan = sql::create_plan(&tx, &sql::prepare(query)?, &params)?;
+assert_eq!(plan.to_string(), lines(&mut tx)?.join("\n"));
+assert_eq!(run(&mut tx, "SELECT count(*) FROM orders")?.rows(), [[Value::Integer(3)]]);
+drop(tx);
+```
 
 **Every other statement** is `Unsupported` with no span: `ALTER TABLE`, `CREATE VIEW`,
 `DROP VIEW`, `COMMIT` and `ROLLBACK`. A value given to a
@@ -2163,8 +2314,8 @@ rows 1, 2 and 3:
   expression over outer columns, or a `LIKE` pattern from an outer row, as a range's
   value; lookups kept by their values; a join's `ORDER BY` read in an index's order; an
   outer join made an inner one where its `WHERE` refuses the NULLs; a held table of
-  only the columns named; a join through the order of two indexes; and a way to see or
-  fix a plan from SQL, but `CROSS JOIN`.
+  only the columns named; a join through the order of two indexes; and a way to fix a
+  plan from SQL, but `CROSS JOIN`.
 - More of grouping: `count(*)` from an index's length and `min` and `max` from its ends;
   a `GROUP BY` read in an index's order, which a `LIMIT` could stop; a shown row held
   only as the columns asked for; SQLite's row for several `min` and `max`; a refusal of
@@ -2183,8 +2334,14 @@ rows 1, 2 and 3:
   dropping the table, and so a column a key names cannot be dropped through SQL.
 - A plan made without values and kept across them: a parameter takes its value's
   type when the plan is made.
-- Running on a `tables::View`, a session that owns its transaction, `EXPLAIN`, or a
-  result read as you go: a result is held whole in memory.
+- More of `EXPLAIN`: the planner's numbers in its text (the lengths it read, each step's
+  rows expected and its cost, the orders it weighed); `EXPLAIN ANALYZE`, the statement
+  run with what each read did; the plan as rows of columns for a tool to read, and
+  SQLite's `EXPLAIN QUERY PLAN`; a plan made without values, a parameter shown as `?`; a
+  call that runs a plan `create_plan` made; a name written in quotes where it is a
+  reserved word, so that every line of an expression parses.
+- Running on a `tables::View`, a session that owns its transaction, or a result read as
+  you go: a result is held whole in memory.
 - Choosing an index's form of slots.
 
 ## 10. Rules to keep

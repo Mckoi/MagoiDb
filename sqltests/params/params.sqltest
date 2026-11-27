@@ -440,3 +440,25 @@ test in-a-union {
     SELECT ? FROM one UNION SELECT x FROM one;
     @error Parameter Unused ?2
 }
+
+# Under `EXPLAIN` a statement takes its values, and its text shows them; one with no
+# value is refused as without the word (docs/sql-explain-plan.md, assumption 11).
+@setup one
+test under-explain {
+    @params 7, 'a'
+    EXPLAIN SELECT x FROM one WHERE x = ? AND t = ?;
+    @columns plan TEXT
+    @rows ordered {
+        'scan one'
+        '  filter: x = 7 AND t COLLATE binary = ''a'''
+        'output: x INTEGER = x'
+    }
+    @params 7
+    EXPLAIN SELECT x FROM one WHERE x = ? AND t = ?;
+                                                  ^
+    @error Parameter NoValue ?2
+    @params 7, 'a', 1
+    EXPLAIN SELECT x FROM one WHERE x = ? AND t = ?;
+    @error Parameter Unused ?3
+    @span none
+}

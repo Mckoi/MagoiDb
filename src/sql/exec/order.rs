@@ -45,7 +45,7 @@ pub(super) fn rows<C: Connector>(
         return Ok(Vec::new());
     }
     if let (
-        Source::Table(table),
+        Source::Table(table, _),
         Access::Index {
             index,
             ranges,

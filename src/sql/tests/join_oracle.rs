@@ -1232,6 +1232,7 @@ fn a_join_gives_what_its_reference_gives() {
         };
         let prepared = sql::prepare(&text).unwrap();
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &held).unwrap();
+        super::support::check_text(&plan);
         if let Node::Join { fills, .. } = &plan.0 {
             seen.fills += usize::from(!fills.is_empty());
         }
@@ -1285,6 +1286,7 @@ fn a_join_gives_what_its_reference_gives() {
                     lengths: None,
                 };
                 let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                super::support::check_text(&plan);
                 if let Node::Join { steps, .. } = &plan.0
                     && steps
                         .iter()
@@ -1295,7 +1297,7 @@ fn a_join_gives_what_its_reference_gives() {
                 }
                 for factor in FACTORS {
                     for budget in BUDGETS {
-                        let plan = sql::Plan(plan.0.clone());
+                        let plan = sql::Plan(plan.0.clone(), false);
                         let other = result(exec::run_held(&mut tx, plan, factor, budget), &text);
                         assert_eq!(other, got, "{text}\n{order:?} {reads:?} {factor} {budget}");
                         seen.other_reads += 1;
@@ -1317,6 +1319,7 @@ fn a_join_gives_what_its_reference_gives() {
                     lengths,
                 };
                 let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices).unwrap();
+                super::support::check_text(&plan);
                 let order = loop_order(&plan);
                 let got = result(exec::run_held(tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
                 (order, got)
@@ -1363,6 +1366,7 @@ fn a_join_gives_what_its_reference_gives() {
             lengths: Some(lengths),
         };
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+        super::support::check_text(&plan);
         let chosen = loop_order(&plan);
         assert!(shape.allows(&chosen), "{text}: {chosen:?}");
     }

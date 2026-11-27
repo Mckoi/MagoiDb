@@ -74,7 +74,7 @@ pub(in crate::sql) fn lengths<C: Connector>(
     let mut lengths = Vec::with_capacity(sources.len());
     for source in sources {
         lengths.push(match source {
-            Source::Table(table) => {
+            Source::Table(table, _) => {
                 let first =
                     (table.indexes()).find(|ix| index::can_open(ix, table.columns(), collations));
                 match first {
@@ -85,7 +85,7 @@ pub(in crate::sql) fn lengths<C: Connector>(
                     None => UNCOUNTED_ROWS,
                 }
             }
-            Source::System(system) => {
+            Source::System(system, _) => {
                 let schemas = names::schemas(tx, system.reads_schemas())?;
                 system.rows(&schemas).len() as u64
             }
@@ -202,7 +202,7 @@ impl<'a> Problem<'a> {
         let s = self.source_of(p);
         let length = self.lengths[s];
         let unique = match &self.sources[s] {
-            Source::Table(table) => {
+            Source::Table(table, _) => {
                 let name = table.columns()[p - self.starts[s]].name();
                 table.indexes().any(|ix| {
                     ix.is_unique()
@@ -211,7 +211,7 @@ impl<'a> Problem<'a> {
                         && index::can_open(ix, table.columns(), self.collations)
                 })
             }
-            Source::System(_) | Source::Derived(_) => false,
+            Source::System(..) | Source::Derived(_) => false,
         };
         let values = if unique {
             length
@@ -355,7 +355,7 @@ impl<'a> Problem<'a> {
     /// The index a read of the table at `t` takes over the conjuncts `list`, if it is a
     /// table of the partition and one takes anything.
     fn looked(&self, t: usize, list: &[usize]) -> Option<Looked> {
-        let Source::Table(table) = &self.sources[t] else {
+        let Source::Table(table, _) = &self.sources[t] else {
             return None;
         };
         let bounds: Vec<&Bound> = list.iter().map(|&i| &self.conjuncts[i].bound).collect();

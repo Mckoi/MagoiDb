@@ -762,6 +762,7 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         // The indexed twin, three ways.
         let prepared = sql::prepare(&on_index).unwrap();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        super::support::check_text(&plan);
         let debug = format!("{plan:?}");
         if debug.contains("access: Index") {
             assert!(debug.contains("ids: Sorted"), "{debug}");

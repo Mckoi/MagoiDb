@@ -58,7 +58,7 @@ pub(super) fn planned(
         window,
     } = tail(binder, collations, block, grouped)?;
     let (access, filter) = match (&source, filter) {
-        (Source::Table(table), Some(filter)) if !scanned => {
+        (Source::Table(table, _), Some(filter)) if !scanned => {
             let picked = index::pick(table, collations, filter);
             (in_row_id_order(picked.access), picked.filter)
         }

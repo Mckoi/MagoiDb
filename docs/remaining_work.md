@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 26 November 2026. Every item of the original request (the throughput,
+What is left to do, as of 27 November 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -12,15 +12,37 @@ functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, 
 `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`, every step), joins
 (`docs/sql-joins-plan.md`, every step), subqueries (`docs/sql-subqueries-plan.md`, every
 step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step), row values
-(`docs/sql-row-values-plan.md`, every step) and `UNION` and `UNION ALL`
-(`docs/sql-union-plan.md`, every step). No plan is written and not built, and no plan's
-gate is open (section 3 records the last decisions). Section 8 gathers the points where queries could be made faster. Nothing here is
+(`docs/sql-row-values-plan.md`, every step), `UNION` and `UNION ALL`
+(`docs/sql-union-plan.md`, every step) and `EXPLAIN` (`docs/sql-explain-plan.md`, every
+step). No plan is written and not built, and no plan's gate is open (section 3 records the
+last decisions, the last a finding of the `EXPLAIN` build). Section 8 gathers the points where queries could be made faster. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
 
-Nothing. The last plan built, `UNION` and `UNION ALL` (`docs/sql-union-plan.md`, step 7 of
+None.
+
+The last plan built, **`EXPLAIN`** (`docs/sql-explain-plan.md`, written and built on 27
+November 2026, every step): `EXPLAIN <statement>` in the grammar, a contextual word at a
+statement's start and `Statement::Explain(Box<Statement>)`; its result one TEXT column,
+`plan`, a row a line, and `Plan`'s `Display` form the same text (`src/sql/explain.rs`, a
+writer that does not recurse over an expression); the text the plan as made, every
+expression as SQL with names, nothing run and no number of the planner's shown; a
+source's alias kept in `Source` and a flag on `Plan`, `Node` and every `Debug` form as
+they were; tests by hand, a round trip of `model`'s expressions through the writer, the
+parser and the binder (`explain_round`), the oracles writing every plan they make, and
+`sqltests/explain/`, 20 tests pinned with `@rows ordered`. Its Implementation notes give
+each step's report. What the build found: `nullif`'s collation is written on its second
+argument, not its first (on the first it changes what `nullif` gives); a NULL folded from
+a typed expression is written `NULL`, its type not in the plan, so that its text can be
+refused when planned again (section 3); the planner's cost makes "the loops' order after
+a table grows" hard to show on tables a script holds, so `explain/joins` shows a hold
+turned into a lookup; and the depth test's `run_all` frame sits under every phase, two
+shapes within about a frame of the edge on 448 KiB (step 5). Its section 15 lists what it
+leaves for later, and section 8 below starts from it.
+
+The plan before it, `UNION` and `UNION ALL` (`docs/sql-union-plan.md`, step 7 of
 section 7's order), written and built on 26 November 2026, every step: the parser took a
 compound query already, so nothing in `sqlparse` changed: each `SELECT` is planned as a query
 with no tail,
@@ -129,6 +151,31 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-explain-plan.md`** were all answered on 27 November 2026.
+Four were decided before the plan was written: `EXPLAIN` is a statement and `Plan` has a
+`Display` form, with no new directive in the script files (1); it is spelled `EXPLAIN
+<statement>` and gives one TEXT column, a row a line, where SQLite 3.50.4's bare
+`EXPLAIN` gives bytecode and its `EXPLAIN QUERY PLAN` four columns (2); the text is the
+plan as made, nothing run and no number shown (3); and the script tests take a folder of
+their own, `sqltests/explain/` (4). The twenty-two that were the plan's own (5 to 26)
+were put to the user question by question, each with its other choice, and every one was
+confirmed as written, assumption 9 first: a source's alias is kept in `Source`, so that
+the text names a table as the statement did, as SQLite's does, at 16 bytes more in
+`Node` and two plans that differ only in an alias no longer equal. Three say what a
+statement gives: `EXPLAIN QUERY PLAN` and `EXPLAIN EXPLAIN` are parse errors (6 and 7),
+`EXPLAIN` runs nothing, an uncorrelated subquery included (12), and a schema statement is
+explained too, where SQLite gave no rows (25). The plan is built.
+
+**A NULL folded from a typed expression is written `NULL`** (`docs/sql-explain-plan.md`,
+step 3, found by `explain_round`). The binder folds `CAST(NULL AS REAL)`, and any constant
+expression that gives NULL, to `Bound::Const(Null)`, and the plan keeps no type for it,
+so `floor(CAST(NULL AS REAL) / i)` is written `floor(NULL / i)`, which `floor` refuses
+when the text is planned again (`NULL / i` is an INTEGER). The values are the same; the
+text alone loses the type. The round trip counts such expressions apart (2 to 6 in
+10,000). The user's decision, 27 November 2026: left as it is (the plan keeps `Bound`
+unchanged). The other choice was a typed NULL kept in the plan and written `CAST(NULL AS
+REAL)`, a change to `Bound` or to the binder's folding.
 
 **The assumptions of `docs/sql-union-plan.md`** were all answered on 26 November 2026. Four
 were decided before the plan was written, each with what SQLite 3.50.4 gave beside it, all
@@ -393,18 +440,185 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
 
 ## 5. Ideas the plans leave for later
 
-Each plan's "Later" section: the throughput plan's section 12 (pipelined commits, real sockets,
-several service threads for one block server, batched reads in the B-tree, the block cache, read
-workers holding more than one job), the partition plan's section 18, the client API plan's section
-14, the append plan's section 12, the sync-thread plan's section 17, the collections plan's section
-15, the data-model plan's section 20, the table model plan's section 16, the SQL types plan's
-section 9, the quoted-identifiers plan's section 16, the SQL test suite plan's section 14
-(`@plan`, setups in `INSERT`, `UPDATE` and `DELETE` in two transactions, a repeat for many
-rows, the same files on a real system, moving cases out of `src/sql/tests/`, and a block for
-a statement the `;` rule cannot write), and the block-services plan's "Deferred to the
-networking work". Before any use beyond exploring, the partition plan's section 18 marks
-**shortening the commit log** as one that must be settled (every commit grows each member's memory
-and file for ever), and also lists replacing lost members and a highly available lookup service.
+What each plan's "Later" section leaves that is not built, by area, each with the plan and
+section it comes from. An item several plans list is written once.
+
+### To settle before any use beyond exploring
+
+- **Shortening the commit log**, in the file and in memory (partition plan, section 18, which
+  marks it so; single-server plan, section 14). Every commit adds 41 bytes to each member's
+  memory and file for ever, and a long-lived local installation meets this first. The likely
+  shape is a recent tail in memory with older entries read from the file, then cutting the file
+  once reclaiming space defines which roots are kept.
+
+### Storage, space and the tree
+
+- **Reclaiming space** (B-tree plan, section 13; block-services, section 15; partition, section
+  18; table model, section 16; schema change, section 14). Nothing is freed, so the store only
+  grows. It means deciding which versions are kept (the commit log defines the roots) and freeing
+  what only the others use, by a reference count for each block or by a sweep that marks from the
+  kept roots, which also finds the orphans of partial flushes and of rejected and merged commits.
+  A sweep needs the `BlockStore` to list its keys. Blocks must be found by walking from the
+  roots, since `clone_record` shares leaves between trees that different clients wrote; trees
+  still being built must be spared (`max_base_age`, once entries carry a real time); and sealed
+  blocks are rewritten to remove orphans and dead allocations. With it go the records of dropped
+  tables, and a dropped column: a call that writes every row again, and one that removes its
+  large values' records.
+- **Removing a range of keys** in the tree, which `drop_table` and the reclaiming of a dropped
+  column would use, and **streaming a large value in**, which `tables` now writes from bytes in
+  memory (table model, section 16).
+- **Cloning a range of a record, `clone_range`** (partition, sections 7 and 18): the ends of
+  the range fall inside leaves, so their bytes are rewritten and may need merging with their
+  neighbours. **Merging inserts in the middle of a record** rests on it (append, section 12).
+- **Skipping the subtrees two trees share** when a record is cloned (partition, section 7), and
+  **`same_record_at` over a range of keys**, with a walk that lists the records that differ
+  between two trees (partition, section 18).
+- **Appends** (append plan, section 12): a splice addressed by record end, so that an append is
+  one descent; appending a hole, so that a write after a seek past the end can be a declared
+  append; and packing the right edge's branches full for records written in key order.
+- **Compacting automatically**, once records can report how many leaves they have (append,
+  section 12).
+- **The partial flush on `write_linked`** (single-server, section 14).
+- **Batched reads in the B-tree** (throughput, section 12; client API, section 14):
+  `read_range` and a cursor's read-ahead asking for several leaves at once, with a batched read
+  on `BlockStore` like `write_many`.
+- **A block cache shared by every client set in a process** (throughput, section 12; client API,
+  section 14). Blocks never change, so it cannot be stale.
+
+### Block servers and syncing
+
+- **The block cache** of the throughput plan's section 8, the one piece of the built plans left
+  out: it would answer its hits on the server's thread with no job (throughput, section 12;
+  sync thread, section 17).
+- **Read workers that hold more than one job**, so that a server hands out more than
+  `read_workers` reads in a sync cycle, and **a read worker that answers the client itself**
+  (throughput, section 12; sync thread, section 17).
+- **Several service threads for one block server**, each holding the blocks of some block ids,
+  if one thread's CPU becomes the limit (throughput, section 12).
+- **The server-side walk**: a block server following branch entries itself and returning a whole
+  path, only if bottom-level round trips still dominate after neighbour reads (block-services,
+  section 15).
+- **Read-ahead for open blocks** (block-services, section 15), which answer one allocation a
+  read.
+- **File creation off the service's thread** (sync thread, section 17): `NewBlock` creates and
+  syncs a file in its handler (section 4).
+- **Appends kept in memory during a sync**, written when it ends, only if the probe shows that
+  appends wait for an `fsync`; and **more than one sync in flight**, one for each file (sync
+  thread, section 17).
+- **Syncing directories** after a file is created or renamed (sync thread, section 17; the
+  fault is in section 4).
+- **Reading the sound chunks of a damaged sealed file** when it is the only copy
+  (single-server, section 14).
+
+### Partitions, replication and availability
+
+- **Pipelined commits** (partition, section 18; throughput, section 12): evaluating the next
+  commit against the last appended entry, and committing several in one entry. Sound under
+  Raft's log rules, but it changes the decided rule that one commit is evaluated at a time.
+  With it, **the flush's sync and the log's sync as one** (single-server, section 14).
+- **The fast path** (partition, sections 4 and 18): a proposal whose base is the head added
+  without running the merge function, for types that say it is safe.
+- **Replacing a member** that is gone for good or lost its directory, which needs a period in
+  which the old and the new set must both agree (partition, section 18); and with it
+  **reshaping a running system**, changing members and block sets under load, **adding servers**
+  without a reshape, **reshaping in place** for a system too large to hold twice (a record of
+  intent and steps that can each be run again), and **a source or target shape that is not
+  whole** (single-server, section 14).
+- **A primary that steps down** when it can reach the lookup service but not a majority
+  (partition, section 18).
+- **A highly available lookup service** (partition, section 18; block-services, section 15), and
+  **a system without the lookup service**, for a single shape that will never be promoted
+  (single-server, section 14).
+- **Reads from replicas, and telling clients about a new head** (partition, section 18).
+- **Checking declared changes in the service**, by comparing the trees (partition, section 18).
+- **Isolation** (partition, section 18; client API and table model, sections 14 and 16): read
+  sets, ranges included, as conflicts, chosen for each type. In the table model, checked reads
+  would close write skew and phantoms (and let a `WHERE` be guarded at commit, SQL writes,
+  section 18); the merge would have to know what other commits wrote.
+- **Commits that span partitions**, by a two-phase commit between primaries (partition,
+  section 18).
+- **Telling the application that a service has stopped**, with its error, in place of timeouts
+  (single-server, section 14).
+
+### Networking
+
+- **Real sockets** (block-services, section 15 and "Deferred to the networking work";
+  throughput, section 12): threads that read whole frames from many connections into a service's
+  channel. Not decided: framing on a stream, how a node finds the lookup service and the other
+  servers, authentication and encryption between nodes, whether a server's identity and address
+  differ, and back-pressure. With it, **joining a remote system** (client API, section 14),
+  **servers on other machines** (single-server, section 14: a promoted system's directories are
+  already one for each server), and a reconsidering of **an async runtime**, which is not
+  planned (throughput, section 12).
+
+### Client API, collections and data models
+
+- **An async wrapper** that runs calls on a thread pool (client API, section 14).
+- **Write handles that skip the tree's bound walks** by passing the start they know; it saves
+  CPU only (client API, section 14).
+- **A `PendingCommit` that outlives the process** (client API, section 14): an encoding for it,
+  so that an application can store it, with the commit id known before the commit
+  (`PartitionClient::next_commit_id`, which exists), and resume after a restart.
+- **Telling an appender where its bytes landed**, in the commit's reply (append, section 12).
+- **A transaction that survives a rejection**, rebased on the new head (data model, section 20).
+- **A file system model** (directories, metadata, renames), the other model the layer is for;
+  whether it joins the library is the user's to say (data model, section 20; the partition
+  plan's section 18 had filesystem-style functions).
+- **For models** (data model, section 20): a limit on a log's length, checked at commit, so that
+  a transaction too long to replay fails early (the table model's section 16 asks the same for
+  its row entries); `RecordMut` and `Appender` over `Edit`, for a model that streams in its
+  merge; a three-way merge of the entries of one sorted record, if several models write the
+  same one; validation on the head, for models that do not trust their clients; and a true
+  system key known to every layer, if one is needed.
+- **Collections** (collections, section 15): a handle kept open over several calls, loading many
+  sorted elements at once (these two to be decided by the batch test's numbers), `Tx::replace`
+  so that `replace_at` is one edit, delimited values that are
+  not strings (which need escaping), floating-point elements (which need an order chosen),
+  iterating a delimited collection backwards, and a load tool scenario for these calls.
+
+### The table model
+
+From its section 16 and the schema change plan's section 14; foreign keys, `CHECK` and
+defaults are under the SQL schema below.
+
+- **The column layout**: a sorted list of row ids gives each row a position, each fixed-width
+  column is a list of slots at those positions and each TEXT column a map from row id. It needs
+  a fixed-width list whose width is known at run time. And **a row a record**, a third layout,
+  found in one walk and merged by the record rules at a block a row, to be measured beside the
+  others.
+- **Indexes in descending order, or on part of a value.**
+- **Merging changes to different columns of one row.**
+- **The merge function keeping parsed schemas** between commits.
+- **Schema changes**: renaming a table, a column or an index (a column's or an index's new name
+  is a change to the schema record alone); changing a column's type or collation; dropping a
+  column with its indexes in one call; and a second way for a build that keeps losing to other
+  commits (a comparison of versions, or a tree call: the schema change plan's section 8).
+
+### The SQL schema and the grammar
+
+- **Statements the layer refuses**: `ALTER TABLE` (add and drop column have calls in `tables`,
+  the renames none), views (`CREATE VIEW`, `DROP VIEW`), and `CHECK`, `DEFAULT`, foreign keys,
+  and an index with `DESC`, a `WHERE` or a `COLLATE` other than its column's, each of which
+  needs `tables` first (SQL schema, sections 10 and 15; layer, section 15; section 7, "Outside
+  the order").
+- **Not in the grammar** (SQL schema, section 15): other type names, `AUTOINCREMENT`, generated
+  columns, `CREATE TABLE ... AS`, temporary tables, triggers, expressions as indexed columns,
+  and `MATCH` and `DEFERRABLE` on a foreign key.
+- **More than one statement a call** (SQL schema, section 15; DML, section 11); a tool that
+  reads a script splits it itself.
+- **Names** (quoted identifiers, section 16): Unicode normalisation; `"a"."b"."c"` and
+  `s.t.c` or `s.t.*` (DML, section 11); a hint in the error for a backtick or a bracket; and
+  reserving fewer words, which quoting makes safe. The quoted identifiers plan also lists a
+  byte order mark at the start of a statement, which `docs/sqlparse.md` records as a chosen
+  departure from SQLite.
+- **Literals** (SQL types, section 8): hex integers (`0x1F`), `-(9223372036854775808)`, which
+  the parser refuses, and an infinity or a NaN, which `tables` can hold and the dialect cannot
+  write (the layer's question first). The plan also lists `.5`, `5.` and other type names in
+  `CAST` (`INT`, `VARCHAR(10)`, `NUMERIC`), which `docs/sqlparse.md` records as chosen
+  departures from SQLite.
+
+### The SQL layer, expressions, index picking, order and functions
+
 The SQL layer's first piece is built (`db::sql`, `docs/sql-layer-plan.md`): four schema statements
 and four system tables. The expressions plan (`docs/sql-expressions-plan.md`) is built on it: a
 query on one table, with expressions, parameters and result columns with types.
@@ -412,17 +626,17 @@ Index picking (`docs/index-picking-plan.md`) is built on it: a query's `WHERE` c
 compare an indexed column with a constant read through one index picked by rule, the rest a
 filter, the executor reading a few rows each by its id and many by one walk of the rows record.
 Its section 14 lists what it leaves: a count of a range before it is read (so that two indexes
-could be weighed by cost); a walk that skips between far clusters of ids; `ORDER BY` and `LIMIT`
-on `Ids::InIndexOrder`; `OR` as several ranges, and two indexes for one `AND` (below), on
-`Ids::Sorted`;
+could be weighed by cost); a walk that skips between far clusters of ids (a walk of each, or a
+search from where the last ended, which needs a call in `tables`); `ORDER BY` and `LIMIT`
+on `Ids::InIndexOrder` (built by the order plan, with a `LIMIT`); `OR` as several ranges, and two
+indexes for one `AND` (below), on `Ids::Sorted`;
 a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for `LIKE` (built by
 the functions plan); a read of an index alone; `@plan` in the script files and a way to turn picking off for one query;
 and a scenario in the load tool on the second machine, which would give `WALK_FACTOR` its
 number (step 3's first look, on the development PC, put a row read by id at about 40 rows
-walked, not 16). The expressions plan's section 18 lists what it leaves: in an order to choose (section 7 gives one), `ORDER BY`,
-`LIMIT` and `OFFSET`; `INSERT`, `UPDATE` and `DELETE` on its expressions and its read of rows
-(`exec::read`, so that they pick an index as a query does); functions and
-`LIKE` (built); aggregates, `GROUP BY` and `DISTINCT`; joins; subqueries; `UNION`; and later, a scan of
+walked, not 16). The expressions plan's section 18 lists what it leaves: the features of section 7's
+order, each since built (`ORDER BY`, writes, functions, aggregates, joins, subqueries and
+`UNION`); and later, a scan of
 chosen columns in `tables` (a query reads every large value of its rows), a result read as the
 caller asks, a comparison resolved once in place of a collation found by name for each row, a
 filter taken into the read of a system table, a query on a `tables::View`, a parameter's type
@@ -432,9 +646,10 @@ views, `CHECK`, `DEFAULT` and foreign keys, each needing something in `tables` f
 `tables::View`; a session that owns its transaction, runs `COMMIT` and `ROLLBACK`, and has a policy
 for a rejected commit, for a command line tool to sit on; dropping a constraint, and a column under
 one (the user, 23 November 2026: later work), which nothing in the dialect can do now; constraints
-as a list of their own in the schema; `EXPLAIN` and a call that runs a plan made by `create_plan`;
+as a list of their own in the schema; a call that runs a plan made by `create_plan`;
 plans kept across calls; what a read of a system table costs (every schema at each read), a
-filter taken into the read, more system tables, and stored ones, which the user set aside; syntax
+filter taken into the read, more system tables (the collations, the partition's head and schema
+count), and stored ones, which the user set aside; syntax
 for an index's form of slots; and a scenario in the load tool. `ORDER BY`, `LIMIT` and `OFFSET`
 are built (`docs/sql-order-limit-plan.md`), and its section 19 lists what it leaves: a count of a
 range, so that the planner can weigh the `WHERE`'s index against one that holds the order (it keeps
@@ -444,11 +659,11 @@ an index read gave up in place of starting again; an index path without a `LIMIT
 read as the caller asks; ties settled by the row id; `NULLS FIRST`, `NULLS LAST`, a column's
 position and `LIMIT a, b`; indexes in descending order; a sort larger than memory; a read of chosen
 columns; a key compared without finding its collation by name each time; `DISTINCT`, `GROUP BY`
-and aggregates, whose `ORDER BY` sorts the rows they make; `@plan` in the script files; and a
+and aggregates, whose `ORDER BY` sorts the rows they make (built); `@plan` in the script files; and a
 scenario in the load tool, with `WALK_FACTOR`'s number, which the budget now leans on too.
 Functions and `LIKE` are built (`docs/sql-functions-plan.md`), and its section 16 lists what it
-leaves: aggregates with `GROUP BY`, `HAVING` and `DISTINCT` (step 4 below, from its section 7's
-table); a function that makes a key, or reads a clock or a random number, each needing a rule for
+leaves: aggregates with `GROUP BY`, `HAVING` and `DISTINCT` (built, step 4 of section 7); a
+function that makes a key, or reads a clock or a random number, each needing a rule for
 folding and for a transaction run again; functions an application adds, and
 `system.functions`; more functions (a number of digits for `round`, `sign`, `power`, `sqrt`,
 `least`, `greatest`, `hex`, `typeof`, `lower` and `upper` past ASCII, dates); `||`, `%` and
@@ -458,6 +673,8 @@ pattern that is not a constant (ranges made when the plan runs, which joins make
 index on a function of a column; a collation resolved once; a call simplified when only some
 arguments are constants; a function's result carrying a collation; and `@plan` and a scenario in
 the load tool.
+
+### SQL entries written out
 
 **Index intersection**, two indexes for one `AND` (index picking, section 14; talked through with
 the user on 24 November 2026). For `WHERE a = 10 AND b = 50` with an index on each column, a plan
@@ -566,6 +783,9 @@ reference runs without an error. What may: their order with no `ORDER BY`, and w
 raised, since a join reads the subquery's table whether or not a row reaches the subquery; both
 already follow the plan for a join.
 
+A quantified comparison would go through the same pass (the quantified plan's section 16): `>
+ANY` a semi-join and `> ALL` an anti-join, with its NULLs and its empty case kept.
+
 Two smaller things give part of it and are listed with it in the plan's section 20: a
 correlated subquery's result kept by its captured values, and a held table kept between its
 runs. The plan's step 7 timed a correlated `EXISTS` and a correlated `count(*)` against the
@@ -601,6 +821,68 @@ across from a REAL made a REAL, as PostgreSQL has it, with a rule for where the 
 without a `CAST`; `VALUES` as an arm, with `VALUES` as a query, and `WITH`, and a recursive one,
 whose body is a `UNION ALL` (section 7, "Outside the order"). What it leaves of the way a
 compound is read is in section 8, "Compounds".
+
+### SQL writes
+
+From the writes plan's section 18 and the DML plan's section 11. `ORDER BY` and `LIMIT` on a
+write, and a subquery in its `WHERE`, are built.
+
+- **`DEFAULT`**, in `tables` first: a column an `INSERT` leaves out then takes it.
+- **A key the database makes**: a column that numbers itself, from the leased row ids or a
+  sequence of its own; `RETURNING`; the row id as a column; or a function that makes a random
+  value. Each is a plan.
+- The writes plan also lists an INTEGER into a REAL column without a `CAST`, only if its
+  assumption 4 goes the other way; it was confirmed as written.
+- **A savepoint**, for a statement that cannot be checked whole, and **a statement that
+  streams**, rows applied as they are gathered, for a write too large for memory, which needs
+  the savepoint or gives up that a refused statement changes nothing. The DML plan records
+  `BEGIN` and savepoints in SQL as set aside by the user.
+- **`UPDATE ... FROM` and `DELETE ... USING`**: the grammar's first.
+- **`ON CONFLICT`, `INSERT OR ...` and `REPLACE`**: not in the grammar. The DML plan's section
+  11 keeps them out by the user's test for syntax (`INSERT OR ...` is SQLite's alone, and so
+  `ON CONFLICT`, `ON DUPLICATE KEY` and `MERGE` stay out too).
+- What a write reads is in section 8, "One table".
+
+### SQL aggregates, joins and subqueries
+
+What their sections 20, and the quantified plan's section 16, leave besides the entries above
+(statistics, `FULL JOIN`, an index made for a statement, subqueries made joins and aggregates
+answered from an index) and section 8's. Views are under the schema above.
+
+- **More aggregates**: `total`, `group_concat` or `string_agg`, `bool_and` and `bool_or`, a
+  variance; `count(DISTINCT a, b)`; `FILTER (WHERE ...)`, which the grammar lacks; and
+  aggregates an application adds.
+- **Window functions** (`OVER`), `ROLLUP`, `CUBE` and `GROUPING SETS`: the grammar's first.
+- **A position in `GROUP BY`**, with one in `ORDER BY`.
+- **SQLite's row for several `min` and `max`** (that of the last one written, in the runs
+  made).
+- The aggregates plan also lists a refusal, or a warning, for a column that is not grouped; the
+  user decided on 25 November 2026 to take the column from a row, as SQLite does (section 3).
+- **`USING`, `NATURAL` and parenthesised joins**, and **`IS NOT DISTINCT FROM`**, for a join
+  that takes two NULLs as equal: the grammar's first.
+- **A subquery in `FROM` that names the query around a subquery it stands in**, as SQLite
+  runs, and **`LATERAL`**.
+- **An aggregate of the query around a subquery**, as SQLite reads `(SELECT sum(a.x) FROM b)`,
+  and an outer aggregate or alias named inside a subquery.
+- **`LIMIT (SELECT ...)`**, which needs a window settled when the statement runs.
+- **A list or an array after `ANY` or `ALL`** (`x = ANY (1, 2)`, `x > ALL (?)`), which the
+  standard does not have, and the doubled parentheses of `x = ANY ((SELECT ...))`.
+
+### SQL tests
+
+From the SQL test suite plan's section 14. Setups written in `INSERT`, and `UPDATE` and
+`DELETE` in two transactions, are built.
+
+- **`@plan`**: a plan's `Debug` form as an expectation, blessed (also index picking and the
+  later SQL plans).
+- **A way to make many rows** in a setup (a repeat).
+- **The same files on a real system**, `Magoi::local` or a cluster, from a binary, which needs
+  the runner outside `cfg(test)`.
+- **Moving cases out of `src/sql/tests/`** that are a statement and its result.
+- **A block for a statement the `;` rule cannot write.**
+- **Load tool scenarios for SQL** on the second machine (the expressions, layer, index picking,
+  order, functions, aggregates, joins and writes plans), which would give `WALK_FACTOR` and the
+  planner's other numbers their values; the tool has none.
 
 ## 6. Measuring
 
@@ -850,9 +1132,17 @@ not the way they are read, so each of these changes how a statement runs and not
 (with no `ORDER BY`, the order of its rows and which error is raised may change, as they already
 follow the plan).
 
-**A way to see a plan comes first.** There is no `EXPLAIN` and no `@plan` in the script files;
-the tests read a plan's `Debug` form. Checking any point below on a real query, or a change to
-one, needs it (the layer's plan, section 15; the SQL test suite plan, section 14).
+**A way to see a plan is built.** `EXPLAIN <statement>` and `Plan`'s `Display` form
+(`docs/sql-explain-plan.md`) write a plan as text, a row a line, and `sqltests/explain/`
+pins plans with `@rows ordered`; checking any point below on a real query, or a change to
+one, starts there. Each point below changes the text, which is not promised. The plan's
+section 15 leaves for later the planner's numbers in the text (the lengths it read, each
+step's rows expected and its cost, the orders it weighed), `EXPLAIN ANALYZE` (the
+statement run, with what each read and each choice of its section 6 came to;
+`exec::note`'s counts are test-only today), the plan as rows of columns and SQLite's
+`EXPLAIN QUERY PLAN`, a plan made without values, the tests of a plan's `Debug` form moved
+to the text, `@plan` in the script files, and a name written in quotes where it is a
+reserved word.
 
 ### Compounds
 
@@ -925,6 +1215,16 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
 
 ### Joins
 
+- **Ways of reading a join not tried** (the joins plan's section 20): a table moved across an
+  outer join where none of its conjuncts reads the group, as SQLite does; an outer join made an
+  inner one where the `WHERE` refuses its NULLs, which would free its tables to be ordered;
+  lookups kept by their values, so that a thousand orders of one user read the user once; an
+  expression over outer columns (`u.id = o.user_id + 1`), or a `LIKE` pattern from an outer
+  column, as a range's value (the first can fail for an outer row whose lookup finds nothing, so
+  the plan's promise would need an exception); the sort keys read in the first table's index
+  order, with a `LIMIT` that stops the loops and the order of the loops chosen with the `ORDER
+  BY` in mind; a held table of only the columns the query names; a read of an index alone; and
+  a join through the order of two indexes, merged, with no search for each row.
 - **Estimates from the tables' lengths alone**: no statistics, and no count of a range, so a
   skewed column, a unique index of several columns and a narrow range are weighed by fixed
   shares (section 5, "Statistics for the planner"). The shares of each form of conjunct,
@@ -953,7 +1253,17 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   inside each group; keys past a unique index's columns are not dropped. The order plan's
   section 19.
 - **A `LIKE` stays in the filter** where its stem's range is exact, and one with no wildcard is
-  not read as a point (the functions plan's section 16).
+  not read as a point; a stem from a pattern that is not a constant makes no range, and no index
+  is on a function of a column (the functions plan's section 16).
+- **No point from a bare BOOLEAN column, `IS TRUE` or `IS FALSE`**, and **no walk that skips**
+  between far clusters of ids (index picking, section 14). `c = ALL (...)` is not read as a
+  point where the edges are one value and no NULL (the quantified plan, section 16).
+- **A `DELETE` reads every row it deletes**, large values too, even where no filter is left
+  after the ranges and the index's ids would be enough; with no `WHERE`, `tables` could empty a
+  table in one call (the writes plan, section 18).
+- **A result is held whole in memory**, not read as the caller asks, which is also what an
+  index path without a `LIMIT` waits for (the expressions plan, section 18, and the order
+  plan, section 19).
 - **A system table is made from every schema** at each read, and its filter is not taken into
   the read (the layer's plan, section 15).
 
@@ -971,6 +1281,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   group, are section 5's "Aggregates answered from an index".
 - **Groups and `DISTINCT` rows are held in a `BTreeMap`**, compared value by value in their
   collations, with no hashing; a `GROUP BY` of many groups holds them all until the read ends.
+  A hash of a key would be a function a collation gives, beside its comparison.
+- **Work a grouping does not need** (the aggregates plan's section 20): the shown row held
+  whole, even where no column of it is asked for; an aggregate written twice computed twice; a
+  `HAVING` on keys alone not moved into the `WHERE`, where an index could answer it; and a
+  `DISTINCT` not proved away where a unique column that is not NULL is among the items.
 - **Everything held is held in memory**: a set, a subquery in `FROM`, a sort and a grouping,
   with no spill to disk.
 

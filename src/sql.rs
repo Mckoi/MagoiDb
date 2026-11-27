@@ -3,9 +3,9 @@
 //! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
 //! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
 //! `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`,
-//! `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`): a statement
-//! is parsed by [`prepare`], planned against a transaction of a `tables` partition, and
-//! run on it by [`execute`].
+//! `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`): a
+//! statement is parsed by [`prepare`], planned against a transaction of a `tables`
+//! partition, and run on it by [`execute`].
 //!
 //! ```no_run
 //! use db::magoi::{LocalConfig, Magoi, TreeCaps};
@@ -38,7 +38,16 @@
 //! given, which reads but edits nothing, and then runs the plan: for a schema
 //! statement, one call on the transaction, which checks everything of its own before
 //! its first edit. A statement that is refused leaves the transaction as it was.
-//! [`create_plan`] gives the plan `execute` would run, without running it.
+//! [`create_plan`] gives the plan `execute` would run, without running it; its
+//! `Display` form is its text.
+//!
+//! **`EXPLAIN`** (`docs/sql-explain-plan.md`). `EXPLAIN <statement>` plans the statement as
+//! `execute` would and gives the plan's text, one TEXT column, `plan`, a row a line, and
+//! runs nothing: no row is read, no subquery run, and a write or a schema statement
+//! changes nothing. Its refusals are the statement's, its parameters the statement's. The
+//! text writes every read, the loops' order, the filters, grouping, sort, window,
+//! subqueries and writes, each expression as SQL with names; it is for reading, and
+//! changes with the planner.
 //!
 //! **The transaction is the caller's.** `execute` neither begins nor commits: several
 //! statements, and calls of the Rust API, can run in one transaction, and all of it
@@ -162,11 +171,12 @@
 //! a query's `ORDER BY` and `LIMIT`, and write the window's rows.
 //!
 //! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
-//! one table or a join, with subqueries, `INSERT`, `UPDATE` and `DELETE`. Every other statement parses and is
-//! refused ([`Error::Unsupported`]).
+//! one table or a join, with subqueries, `INSERT`, `UPDATE` and `DELETE`, and `EXPLAIN` of
+//! any of them. Every other statement parses and is refused ([`Error::Unsupported`]).
 
 mod error;
 mod exec;
+mod explain;
 mod expr;
 mod names;
 mod params;
@@ -218,6 +228,10 @@ pub fn prepare(sql: &str) -> Result<Prepared, Error> {
 /// resolved and everything the planner checks checked, and nothing edited. It returns
 /// every error the planner gives `execute`. A plan that is made can still be refused
 /// when it runs, by what the transaction alone checks.
+///
+/// `plan.to_string()` is the plan's text, the lines an `EXPLAIN` of the statement gives
+/// joined by line feeds. The plan of an `EXPLAIN` is the plan of the statement inside,
+/// marked: its text is that statement's, and `execute` gives it as rows.
 pub fn create_plan<C: Connector>(
     tx: &Tx<C>,
     prepared: &Prepared,

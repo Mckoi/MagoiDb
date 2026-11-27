@@ -1264,6 +1264,7 @@ fn layer(
         Ok(plan) => plan,
         Err(err) => panic!("{text}: {err:?}"),
     };
+    super::support::check_text(&plan);
     match sql::exec::run_held(tx, plan, factor, budget) {
         Ok(result) => Ok(result.rows().to_vec()),
         Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),

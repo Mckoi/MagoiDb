@@ -439,6 +439,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
         // The index plan, against the scan.
         let prepared = sql::prepare(&on_index).unwrap();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        super::support::check_text(&plan);
         let index = match access_of(&plan) {
             Access::Scan => None,
             Access::Index { index, ranges, .. } => {
@@ -512,7 +513,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
             (Ids::Any, WALK_FACTOR, &[index_order, scan_order]),
         ];
         for (ids, factor, orders) in reads {
-            let mut plan = Plan(plan.0.clone());
+            let mut plan = Plan(plan.0.clone(), false);
             match &mut plan.0 {
                 Node::Query {
                     access: Access::Index { ids: made, .. },

@@ -1,0 +1,60 @@
+# `EXPLAIN` of a compound (docs/sql-explain-plan.md, section 4): a chain with a plain
+# UNION and what it is given once by, a chain of UNION ALL, the tail over the result
+# row, each arm a block of its own with its output, the result's names and types.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase);
+    CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, n TEXT);
+    CREATE INDEX t_a ON t (a);
+}
+
+@setup t
+test chains {
+    EXPLAIN SELECT b, a FROM t WHERE a = 1 UNION SELECT n COLLATE nocase, k FROM u UNION ALL SELECT b, id FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'union, arms 1 to 2 given once by b COLLATE nocase'
+        '  arm 1'
+        '    search t'
+        '      index t_a: a = 1'
+        '      ids: sorted'
+        '    output: b TEXT = b, a INTEGER = a'
+        '  arm 2'
+        '    scan u'
+        '    output: "n COLLATE nocase" TEXT = n, k INTEGER = k'
+        '  arm 3'
+        '    scan t'
+        '    output: b TEXT = b, id INTEGER = id'
+        'output: b TEXT, a INTEGER'
+    }
+    EXPLAIN SELECT id FROM t UNION ALL SELECT id FROM u;
+    @columns plan TEXT
+    @rows ordered {
+        'union all'
+        '  arm 1'
+        '    scan t'
+        '    output: id INTEGER = id'
+        '  arm 2'
+        '    scan u'
+        '    output: id INTEGER = id'
+        'output: id INTEGER'
+    }
+}
+
+@setup t
+test the-tail {
+    EXPLAIN SELECT id, a FROM t UNION SELECT id, k FROM u ORDER BY a DESC, id LIMIT 3 OFFSET 1;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3 offset 1'
+        '  sort a DESC, id'
+        '    union, arms 1 to 2 given once'
+        '      arm 1'
+        '        scan t'
+        '        output: id INTEGER = id, a INTEGER = a'
+        '      arm 2'
+        '        scan u'
+        '        output: id INTEGER = id, k INTEGER = k'
+        'output: id INTEGER, a INTEGER'
+    }
+}

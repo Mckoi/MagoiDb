@@ -397,14 +397,15 @@ reads through one index, picked by a rule from the schema, and one with a `LIMIT
 table. A join's later table is looked up through an index on the joined column for each
 row before it, or held in memory and tried row by row. Expressions are typed strictly when the plan is made, NULL is three-valued, a
 comparison is the order an index of `tables` keeps, and seventeen scalar functions,
-`LIKE`, five aggregates and row values run. Every other statement is refused.
+`LIKE`, five aggregates and row values run. `EXPLAIN` before a statement gives its
+plan as text, a row a line, and runs nothing. Every other statement is refused.
 
 | Call | What it does |
 | --- | --- |
 | `sql::prepare(text)` | Parses one statement into a `Prepared`, which runs in any transaction any number of times. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of the parameters, `?`, `?N` and `:name`; each parameter takes its value's type. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there; a `ResultSet` (`columns`, `types`, `rows`, and `rows_changed` for a write). A refused statement changes nothing, however many rows it writes. |
-| `sql::create_plan(&tx, &prepared, &params)` | The plan `execute` would run, made and not run. |
+| `sql::create_plan(&tx, &prepared, &params)` | The plan `execute` would run, made and not run; `plan.to_string()` is its text, the lines `EXPLAIN` gives. |
 
 Its errors are a `sql::Error`: among them `Type`, an expression of the wrong type,
 `Evaluation`, a value that cannot be computed for a row, and `Parameter`, a parameter

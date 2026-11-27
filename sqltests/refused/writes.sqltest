@@ -229,3 +229,17 @@ test the-refusals-of-a-union {
                                                                             ^^^^
     @error Name NoColumn "nope"
 }
+
+# Under `EXPLAIN`, a write's refusal is the write's (docs/sql-explain-plan.md, section 7).
+@setup t
+test a-write-explained {
+    EXPLAIN DELETE FROM t ORDER BY 1 LIMIT 1;
+                                   ^
+    @error Unsupported "a column's position in ORDER BY"
+    EXPLAIN UPDATE t SET a = sum(1);
+                             ^^^^^^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
+    EXPLAIN INSERT INTO system.tables VALUES (1);
+                        ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+}

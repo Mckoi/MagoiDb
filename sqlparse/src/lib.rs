@@ -12,7 +12,8 @@ pub use span::Span;
 /// Parses a single SQL statement, optionally terminated by `;`: a query; a
 /// data statement (`INSERT`, `UPDATE`, `DELETE`); a schema statement
 /// (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE INDEX`,
-/// `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`); or `COMMIT` or `ROLLBACK`.
+/// `DROP INDEX`, `CREATE VIEW`, `DROP VIEW`); or `COMMIT` or `ROLLBACK`;
+/// or any of them after `EXPLAIN`.
 ///
 /// ```
 /// use sqlparse::ast::{SelectItem, Statement, TableRef};

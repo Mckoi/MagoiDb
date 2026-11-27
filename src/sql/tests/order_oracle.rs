@@ -271,10 +271,9 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         seen.windows += u64::from(window.is_some());
         // The scan, against the reference.
         let prepared = sql::prepare(&text).unwrap();
-        let scan_plan = format!(
-            "{:?}",
-            sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
-        );
+        let scan_plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        super::support::check_text(&scan_plan);
+        let scan_plan = format!("{scan_plan:?}");
         let alone = scan_plan.contains(", order: [], ");
         let want = reference(
             &rows,
@@ -295,6 +294,7 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         // The indexed twin, three ways.
         let prepared = sql::prepare(&on_index).unwrap();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        super::support::check_text(&plan);
         let debug = format!("{plan:?}");
         for ids in ["InIndexOrder", "InReverseOrder"] {
             if debug.contains(&format!("ids: {ids}")) {

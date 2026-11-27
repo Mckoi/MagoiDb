@@ -499,7 +499,7 @@ fn steps(
         let start = starts[w];
         let source = sources[w].clone();
         let table = match (&source, scanned) {
-            (Source::Table(table), false) => Some(table),
+            (Source::Table(table, _), false) => Some(table),
             _ => None,
         };
         let read = if p == 0 {

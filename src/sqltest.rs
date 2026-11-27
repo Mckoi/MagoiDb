@@ -51,6 +51,7 @@ folders!(
     arithmetic,
     cast,
     compare,
+    explain,
     grammar,
     index,
     joins,

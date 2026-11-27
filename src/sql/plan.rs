@@ -6,7 +6,12 @@
 //! **Adding a statement**: an arm in [`plan`]'s `match` that is one call, a function of
 //! its own, a [`Node`] variant, and an arm in the executor. Its parameters are bound
 //! through `Params::value`, with the statement's `Uses`; a value it does not use is
-//! refused after it is planned.
+//! refused after it is planned. Its lines in `explain.rs` (`docs/sql-explain-plan.md`,
+//! section 4), so that `EXPLAIN` and a plan's `Display` form write it, and its file in
+//! `sqltests/explain/`.
+//!
+//! **`EXPLAIN`** is seen through in [`plan_with`]: the statement inside is planned as it
+//! is alone, and the [`Plan`] marked, so that the executor gives its text.
 
 pub(super) mod choose;
 mod group;
@@ -35,9 +40,14 @@ use index::Template;
 
 /// What [`execute`](super::execute) runs for a statement in one transaction: every
 /// name resolved to its stored spelling, everything the planner checks checked. Made
-/// by [`create_plan`](super::create_plan), for looking at: it has a `Debug` form, and
-/// what it holds is not part of the API.
-pub struct Plan(pub(super) Node);
+/// by [`create_plan`](super::create_plan), for looking at: its `Display` form is its
+/// text, the lines an `EXPLAIN` gives; it has a `Debug` form; and what it holds is not
+/// part of the API.
+///
+/// The plan of `EXPLAIN <statement>` is the plan of the statement, marked
+/// (`docs/sql-explain-plan.md`, section 9): the flag is true, and the executor gives its
+/// text and runs nothing.
+pub struct Plan(pub(super) Node, pub(super) bool);
 
 /// A plan's step.
 #[derive(Debug, Clone, PartialEq)]
@@ -323,12 +333,14 @@ pub(super) enum Rows {
     },
 }
 
-/// The table a query reads.
+/// The table a query reads. A table's alias, as the statement wrote it (`None` for
+/// none), is kept for the text of an `EXPLAIN` (`docs/sql-explain-plan.md`, section 9):
+/// no `Debug` form shows it.
 #[derive(Clone, PartialEq)]
 pub(super) enum Source {
     /// A table of the partition.
-    Table(Table),
-    System(SystemTable),
+    Table(Table, Option<Box<str>>),
+    System(SystemTable, Option<Box<str>>),
     /// A subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10).
     Derived(Box<Derived>),
 }
@@ -349,8 +361,8 @@ impl Source {
     /// Its stored name: `tables` for `system.tables`; a subquery's alias.
     pub(super) fn name(&self) -> &str {
         match self {
-            Source::Table(table) => table.name(),
-            Source::System(table) => table.name(),
+            Source::Table(table, _) => table.name(),
+            Source::System(table, _) => table.name(),
             Source::Derived(derived) => &derived.name,
         }
     }
@@ -358,8 +370,8 @@ impl Source {
     /// Its columns, in the order of its rows' values.
     pub(super) fn columns(&self) -> Vec<Column> {
         match self {
-            Source::Table(table) => table.columns().to_vec(),
-            Source::System(table) => table.columns(),
+            Source::Table(table, _) => table.columns().to_vec(),
+            Source::System(table, _) => table.columns(),
             Source::Derived(derived) => derived.columns.clone(),
         }
     }
@@ -368,8 +380,8 @@ impl Source {
 impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Source::Table(table) => f.debug_tuple("Table").field(&table.name()).finish(),
-            Source::System(table) => f.debug_tuple("System").field(&table.name()).finish(),
+            Source::Table(table, _) => f.debug_tuple("Table").field(&table.name()).finish(),
+            Source::System(table, _) => f.debug_tuple("System").field(&table.name()).finish(),
             Source::Derived(derived) => f
                 .debug_struct("Derived")
                 .field("name", &derived.name)
@@ -496,7 +508,24 @@ pub(super) struct Output {
 
 impl fmt::Debug for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
+        if self.1 {
+            f.debug_tuple("Explain").field(&self.0).finish()
+        } else {
+            self.0.fmt(f)
+        }
+    }
+}
+
+/// The text of the plan (`docs/sql-explain-plan.md`, sections 4 to 8): the lines an
+/// `EXPLAIN` of its statement gives, joined by a line feed, none after the last; the plan
+/// of an `EXPLAIN` is written as the plan of the statement inside. It is for reading, and
+/// is not promised from version to version.
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&super::explain::lines(&self.0).join(
+            "
+",
+        ))
     }
 }
 
@@ -512,6 +541,9 @@ pub(super) fn plan<C: Connector>(
 }
 
 /// [`plan`], a join planned by `choices` in place of the planner's: for the tests.
+///
+/// An `EXPLAIN` is seen through: the statement inside is planned, as it would be alone,
+/// and the plan is marked (`docs/sql-explain-plan.md`, section 9).
 pub(super) fn plan_with<C: Connector>(
     tx: &Tx<C>,
     text: &str,
@@ -519,6 +551,10 @@ pub(super) fn plan_with<C: Connector>(
     params: &Params,
     choices: &Choices,
 ) -> Result<Plan, Error> {
+    let (explain, statement) = match statement {
+        Statement::Explain(inner) => (true, &**inner),
+        statement => (false, statement),
+    };
     let mut uses = params.uses_of(statement);
     let cx = Cx {
         tx,
@@ -544,9 +580,11 @@ pub(super) fn plan_with<C: Connector>(
         Statement::Rollback => {
             unsupported("ROLLBACK: the transaction is the caller's, rolled back by dropping it")
         }
+        // The parser takes the word once: an `EXPLAIN` holds no `EXPLAIN`.
+        Statement::Explain(_) => unsupported("EXPLAIN of an EXPLAIN"),
     }?;
     params.check_used(&uses)?;
-    Ok(Plan(node))
+    Ok(Plan(node, explain))
 }
 
 /// A statement the layer does not run.

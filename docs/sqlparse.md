@@ -38,7 +38,7 @@ This is the doc test on `parse` in `sqlparse/src/lib.rs`. A name is an `Ident`, 
 ## Statements
 
 ```
-statement := (query | insert | update | delete
+statement := [EXPLAIN] (query | insert | update | delete
               | create_table | drop_table | alter_table
               | create_index | drop_index
               | create_view | drop_view
@@ -62,6 +62,8 @@ ident     := word | '"' (any character but '"' | '""')+ '"'
 The clauses must appear in that order. Every subquery is a `query`, so it may be a `UNION` and may have its own `ORDER BY` and `LIMIT`. `ORDER BY` and `LIMIT` come once, after the last `SELECT` of a `UNION`, and apply to the whole query. The `SELECT`s of a `UNION` cannot be parenthesised. `FROM` is required. A subquery in `FROM` or `JOIN` must have an alias. A table there takes a schema qualifier (`FROM s.t x`, see [Schema qualifiers](#schema-qualifiers)). `HAVING` is accepted without `GROUP BY`, as in standard SQL, where all the rows then form one group. `OFFSET` can only follow `LIMIT`; SQLite's `LIMIT offset, count` form is not accepted.
 
 A statement starts with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `COMMIT` or `ROLLBACK`; anything else is `expected a statement, found ...`. The data statements and the schema statements are under the next two headings.
+
+**`EXPLAIN`** before any of them is `Statement::Explain`, which holds the statement it explains, boxed: the one statement that holds another. The statement inside is parsed as it is alone, its spans of the whole text. `EXPLAIN` is taken once: `EXPLAIN EXPLAIN SELECT ...` is ``expected a statement, found `EXPLAIN` ``, and SQLite's `EXPLAIN QUERY PLAN SELECT ...` is ``expected a statement, found `QUERY` ``. What the SQL layer makes of it is the client guide's (`docs/client/sql.md`).
 
 Comments are skipped like whitespace, as in SQLite. `-- ...` runs to the end of the line. `/* ... */` runs to the next `*/`, or to the end of the input if it is never closed, and does not nest. So `a--b` is `a` followed by a comment; `a - -b` subtracts a negation.
 
@@ -231,6 +233,7 @@ Some words are deliberately **not** reserved, because they are common names. The
 - `VIEW`, after `CREATE` and after `DROP`;
 - `RENAME`, after the table of `ALTER TABLE`, and `COLUMN`, after its `ADD`, `DROP` and `RENAME`;
 - `NO`, `ACTION`, `CASCADE` and `RESTRICT`, after `ON DELETE` and `ON UPDATE`;
+- `EXPLAIN`, as a statement's first word. Anywhere else it is a name: `SELECT explain FROM explain` parses, as in SQLite, and `"explain" SELECT ...` is ``expected a statement, found `"explain"` ``;
 - `ANY` and `SOME`, directly after one of the six comparisons and directly before `(`, where they are the quantifier of a quantified comparison (`ALL` is reserved). So `SELECT any FROM some WHERE any = 1`, `x = any`, `x = some.c` and `x = "any"(1)` take them as names, and so does a call `any(1)` anywhere but after a comparison; `x = any(1)` is an error, ``expected `SELECT`, found `1` ``.
 
 No name can stand after `CREATE` or `DROP`, so a bare `VIEW` there is always the word, and `CREATE "view" v ...` is an error. Where a name could stand too (`IF`, `COLUMN`, `ANY` and `SOME` before `(`), the bare word is always the word: `CREATE TABLE if (a INTEGER)`, `DROP TABLE if`, `CREATE VIEW if AS ...` and `DROP VIEW if` are errors, and `ALTER TABLE t ADD column INTEGER` adds a column called `INTEGER` with no type, an error. SQLite reads them the same way; it refuses the `if` ones too, and takes the `ALTER TABLE`, since it needs no type. After `IF NOT EXISTS` or `IF EXISTS` a name is looked for, so `DROP TABLE IF EXISTS if` drops a table called `if`.
@@ -286,6 +289,7 @@ Chosen, not found by accident. The one-off checks against SQLite 3.50.4 recorded
 | Two subqueries of several columns compared (`(SELECT a, b ...) = (SELECT x, y ...)`), and one as the operand of an `IN` | Parsed; the SQL layer refuses them: one side is written as a row |
 | `SET (a, a) = (1, 2)` assigns the last | Parsed; the SQL layer refuses it, `DuplicateColumn` |
 | An `IN` list of rows evaluates every element | Evaluated as far as it decides: each row until a pair is FALSE, and no row after the first that is equal |
+| `EXPLAIN` gives the statement's bytecode, in eight columns, and `EXPLAIN QUERY PLAN` its plan, in four (`id`, `parent`, `notused`, `detail`) | `EXPLAIN` alone, whose plan the SQL layer gives as one TEXT column, a row a line; `EXPLAIN QUERY PLAN` is an error |
 | No quantified comparison: `x = ANY (SELECT ...)` and `x > ALL (SELECT ...)` are syntax errors, and `x = any(1)` is a call of a function named `any` (which SQLite has none of) | `ANY`, `SOME` and `ALL` after a comparison take a subquery (`x = any(1)` is an error); the SQL standard's meaning, as PostgreSQL has it |
 | `KEY`, `COLUMN`, `IF` and the like are names anywhere a name fits and reading them as the word fails | The same words, by position: each is the word wherever the grammar looks for it. The results agree wherever the check ran them, but where a departure above decides: `ALTER TABLE t ADD column INTEGER` (a column with no type) and `(a INTEGER, constraint INTEGER)` (`CONSTRAINT name` with nothing after it) |
 

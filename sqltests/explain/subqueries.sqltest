@@ -1,0 +1,134 @@
+# `EXPLAIN` of subqueries (docs/sql-explain-plan.md, sections 4 to 6): each form,
+# uncorrelated and correlated, its block under the line that first names it and its
+# number alone after; a captured value as `outer(...)`; a made read, its ranges written
+# as what they are made from; a subquery in FROM. Nothing is run.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b TEXT);
+    CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, v REAL);
+    CREATE INDEX u_k ON u (k);
+    INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y');
+    INSERT INTO u VALUES (1, 1, 1.0), (2, 2, 2.0);
+}
+
+@setup t
+test each-form {
+    EXPLAIN SELECT id, (SELECT max(v) FROM u) AS m FROM t WHERE EXISTS (SELECT 1 FROM u WHERE v > 1.0) AND a IN (SELECT k FROM u) AND a > ALL (SELECT k FROM u WHERE v > 5.0);
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: EXISTS (subquery 1) AND a IN (subquery 2) AND a > ALL (subquery 3)'
+        '    subquery 1, run at most once'
+        '      scan u'
+        '        filter: v > 1.0'
+        '    subquery 2, run at most once'
+        '      scan u'
+        '      output: k INTEGER = k'
+        '    subquery 3, run at most once'
+        '      scan u'
+        '        filter: v > 5.0'
+        '      output: k INTEGER = k'
+        'output: id INTEGER = id, m REAL = (subquery 0)'
+        '  subquery 0, run at most once'
+        '    group'
+        '      aggregates: max(v)'
+        '      shows: the row of max(v)'
+        '      scan u'
+        '    output: "max(v)" REAL = max(v)'
+    }
+    EXPLAIN SELECT id FROM t WHERE (a, id) = (SELECT k, id FROM u WHERE id = 1);
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: a = (subquery 0).1 AND id = (subquery 0).2'
+        '    subquery 0, run at most once'
+        '      search u'
+        '        index u_pkey: id = 1'
+        '      output: k INTEGER = k, id INTEGER = id'
+        'output: id INTEGER = id'
+    }
+}
+
+@setup t
+test correlated {
+    EXPLAIN SELECT id, (SELECT count(*) FROM u WHERE u.k = t.a) FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        'output: id INTEGER = id, "(SELECT count(*) FROM u WHERE u.k = t.a)" INTEGER = (subquery 0)'
+        '  subquery 0, run for each row'
+        '    group'
+        '      aggregates: count(*)'
+        '      search u'
+        '        index u_k, made when the read opens: k = outer(a)'
+        '        ids: sorted'
+        '    output: "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.a AND EXISTS (SELECT 1 FROM t AS t2 WHERE t2.id = t.id));
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: EXISTS (subquery 1)'
+        '    subquery 1, run for each row'
+        '      search u'
+        '        index u_k, made when the read opens: k = outer(a)'
+        '        filter: EXISTS (subquery 0)'
+        '          subquery 0, run for each row'
+        '            search t AS t2'
+        '              index t_pkey, made when the read opens: id = outer(outer(id))'
+        'output: id INTEGER = id'
+    }
+}
+
+@setup t
+test made-reads {
+    EXPLAIN SELECT id FROM u WHERE k = (SELECT max(a) FROM t);
+    @columns plan TEXT
+    @rows ordered {
+        'search u'
+        '  index u_k, made when the read opens: k = (subquery 0)'
+        '    subquery 0, run at most once'
+        '      group'
+        '        aggregates: max(a)'
+        '        shows: the row of max(a)'
+        '        scan t'
+        '      output: "max(a)" INTEGER = max(a)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM u WHERE k IN (SELECT a FROM t);
+    @columns plan TEXT
+    @rows ordered {
+        'search u'
+        '  index u_k, made when the read opens: k IN (subquery 0)'
+        '    subquery 0, run at most once'
+        '      scan t'
+        '      output: a INTEGER = a'
+        '  filter: k IN (subquery 0)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM u WHERE k < ANY (SELECT a FROM t);
+    @columns plan TEXT
+    @rows ordered {
+        'search u'
+        '  index u_k, made when the read opens: k < ANY (subquery 0)'
+        '    subquery 0, run at most once'
+        '      scan t'
+        '      output: a INTEGER = a'
+        'output: id INTEGER = id'
+    }
+}
+
+@setup t
+test a-subquery-in-from {
+    EXPLAIN SELECT d.c FROM (SELECT a AS c FROM t WHERE id > 1) AS d WHERE d.c > 0;
+    @columns plan TEXT
+    @rows ordered {
+        'scan (subquery 0) AS d'
+        '  subquery 0, in FROM, run once and held'
+        '    search t'
+        '      index t_pkey: id > 1'
+        '    output: c INTEGER = a'
+        '  filter: c > 0'
+        'output: c INTEGER = c'
+    }
+}
