@@ -6,7 +6,7 @@ default-members = [".", "sqlparse"]
 name = "db"
 version = "0.1.0"
 edition = "2024"
-# Two binaries, `load` and `admin`: `cargo run` runs the load tool.
+# Three binaries, `load`, `admin` and `sql`: `cargo run` runs the load tool.
 default-run = "load"
 
 [dependencies]

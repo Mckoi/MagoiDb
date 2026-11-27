@@ -41,6 +41,7 @@ The root `Cargo.toml` lists both members as `default-members`, so `cargo test` a
 ```bash
 cargo run --release -- all          # the load tool: every scenario on a real cluster (--help lists them)
 cargo run --release --bin admin -- shape DIR   # a system's shape; also: reshape SOURCE TARGET --servers N
+cargo run --release --bin sql -- DIR "SELECT ..."   # SQL on the system in DIR, made if new; EXPLAIN shows a plan; with no statement, a shell (\help)
 cargo test                          # all tests (unit tests and doc tests)
 cargo test -p db sqltest            # the SQL test files (SQLTEST=<text> narrows, SQLTEST_BLESS=1 blesses)
 cargo clippy --all-targets -- -D warnings
@@ -58,7 +59,7 @@ Each area has a description in a file of its own under `.claude/rules/`, which C
 - `.claude/rules/magoi.md`: Client API, the tree transaction, shapes and the reshape (`src/magoi.rs`, `src/bin/admin.rs`, `docs/client-api-plan.md`, `docs/operations.md`)
 - `.claude/rules/model.md`: Data models (`src/model.rs`, `docs/data-model-plan.md`)
 - `.claude/rules/tables.md`: The table model (`src/model/tables.rs`, `docs/table-model-plan.md`)
-- `.claude/rules/sql.md`: The SQL layer (`src/sql.rs`, `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`, `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`, `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`, `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`, `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`, `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`)
+- `.claude/rules/sql.md`: The SQL layer (`src/sql.rs`, `src/bin/sql.rs`, `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`, `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`, `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`, `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`, `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`, `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`)
 - `.claude/rules/collections.md`: Collections (`src/collections.rs`, `docs/collections-plan.md`)
 - `.claude/rules/load-tool.md`: Load tool (`src/bin/load/`)
 - `.claude/rules/sqltest.md`: The SQL test suite (`src/sqltest.rs`, `sqltests/`, `docs/sql-test-suite-plan.md`, `docs/sqltest.md`)
