@@ -16,6 +16,9 @@
 //! - **Without it**, the rule for ties: the window's rows have the reference's keys
 //!   place by place, a row that ties with none outside the window is among them, and
 //!   each is a row the `WHERE` keeps, with its own outputs.
+//! - **The proofs** (`docs/sql-proofs-plan.md`, section 19) plan both twins: a sort key on
+//!   a column the `WHERE` fixes, or named again, is dropped, and the scan still gives the
+//!   reference's rows in its order (counted, `keys_dropped`).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +28,7 @@ use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
 use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -215,6 +219,9 @@ struct Seen {
     ties_at_the_edge: u64,
     index_ran_where_scan_failed: u64,
     rows: u64,
+    /// The scans whose sort keys the proofs dropped some of (`docs/sql-proofs-plan.md`,
+    /// section 8).
+    keys_dropped: u64,
 }
 
 #[test]
@@ -273,7 +280,9 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         seen.windows += u64::from(window.is_some());
         // The scan, against the reference.
         let prepared = sql::prepare(&text).unwrap();
+        note::rules();
         let scan_plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        seen.keys_dropped += u64::from(note::rules()[Rule::Keys as usize] > 0);
         super::support::check_text(&scan_plan);
         let scan_plan = format!("{scan_plan:?}");
         let alone = scan_plan.contains(", order: [], ");
@@ -391,6 +400,6 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         seen.scan_failed > 30 && seen.index_ran_where_scan_failed > 3 && seen.ties_at_the_edge > 20,
         "{seen:?}"
     );
-    assert!(seen.rows > 5_000, "{seen:?}");
+    assert!(seen.rows > 5_000 && seen.keys_dropped > 20, "{seen:?}");
     facts.require("order_oracle", &["not null", "one row"]);
 }

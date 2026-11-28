@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 27 November 2026. Every item of the original request (the throughput,
+What is left to do, as of 28 November 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -14,9 +14,12 @@ functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, 
 step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step), row values
 (`docs/sql-row-values-plan.md`, every step), `UNION` and `UNION ALL`
 (`docs/sql-union-plan.md`, every step), `EXPLAIN` (`docs/sql-explain-plan.md`, every
-step), the conditions rewritten (`docs/sql-conditions-plan.md`, every step) and the planner
-in two halves (`docs/sql-planner-form-plan.md`, every step), stages 1 and 2 of section 8's
-order. No plan is written and not built (section 1), and no plan's gate is open. Section 8
+step), the conditions rewritten (`docs/sql-conditions-plan.md`, every step), the planner
+in two halves (`docs/sql-planner-form-plan.md`, every step) and the pass's first proofs
+(`docs/sql-proofs-plan.md`, every step), stages 1 to 3 of section 8's order. No plan is
+written and not built. The proofs plan's two gates (steps 6 and 7: the join plans its rules
+moved) are listed in its Implementation notes, the rules built as written and kept by the
+user the same day. Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
@@ -24,7 +27,28 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
-Nothing. The last plan built, **the planner in two halves** (`docs/sql-planner-form-plan.md`,
+Nothing. The last plan built, **sorts, rows and joins proved away**
+(`docs/sql-proofs-plan.md`, stage 3 of section 8's order, written and built on 28 November
+2026, every step, its twenty assumptions confirmed by the user before it was built): more
+facts of a block's rows in `src/sql/plan/known.rs` (the NULLs its scope refuses, columns
+fixed and equal, a key of a join's rows, one row at most reaching the tail, a `SELECT
+DISTINCT`'s order); a wider test of two expressions (`Bound::alike`, beside `same`) and
+`Bound::refuses`; and the pass's first rules, in `src/sql/plan/proofs.rs`: an aggregate
+written twice computed once, a `DISTINCT` proved away, sort keys that order nothing dropped,
+what a subquery's holder does not read left out before its read, two uncorrelated
+subqueries the same run once, a `UNION` proved a `UNION ALL`, a `LEFT` join whose table gives
+nothing dropped, an outer join made an inner one (a conjunct that can fail waiting for its
+`ON`), the `WHERE` lent to an outer join's `ON`, and a table read across a `LEFT` join where
+the estimate takes the second layout. `Node`, the executor and the evaluator did not
+change. One departure: under an order given, a `RIGHT` join is made inner only where the new
+layout allows that order (its Implementation notes, step 6); and after its review, a
+`DISTINCT` and a subquery's sort are kept wherever their order reaches a grouping's, a
+`DISTINCT`'s or a plain `UNION`'s values, through any number of blocks, where SQLite drops
+the sort (its Implementation notes, the review; kept by the user the same day). Its gates (steps 6 and 7) are listed
+there, the rules kept as built by the user the same day. It leaves an alias named twice, a correlated subquery written
+twice and a grouping read backwards (its section 22).
+
+Before it, **the planner in two halves** (`docs/sql-planner-form-plan.md`,
 stage 2 of section 8's order, written and built on 27 November 2026, every step, its
 assumptions confirmed by the user before it was built: section 3): each planning function cut
 into a half that binds, which gives a `Block` (`src/sql/plan/block.rs`), and a half that
@@ -1289,7 +1313,13 @@ them.
    conjuncts are evaluated as written"), by the same test of two expressions; "An outer join
    is kept where its table gives nothing"; and an outer join made an inner one, and a table
    moved across one ("Ways of reading a join not tried"), which give the order of the loops
-   more to choose from.
+   more to choose from. Built: `docs/sql-proofs-plan.md` (28 November 2026, every step),
+   which also took stage 1's `WHERE` carried into an outer join's `ON` and the facts stage
+   2 left, and leaves the alias named twice (a value kept for a row is a form of `Bound` and
+   an arm of the evaluator), a correlated subquery written twice, the groups read
+   backwards, a join dropped where its duplicates do not show, an outer join made inner by
+   a conjunct inside another group, a proof across collations and a grouping proved away
+   (its section 22).
 4. **A subquery in `FROM` merged into the query around it.** Needs stage 2 (the block and the
    walk) and stage 3 (what may cross an outer join's NULLs). "A subquery in `FROM` is read
    whole", and for one that cannot be merged the conjuncts carried in, "A `WHERE` around a
@@ -1356,7 +1386,13 @@ them.
 - **Whether a filter's conjuncts may be evaluated in another order than written**, which
   changes what `docs/client/sql.md` section 5.6 says this build does.
 - **Whether a subquery in `FROM` keeps its `ORDER BY`** for a query around it that has none
-  ("A sort inside a subquery whose order nothing reads"). What SQLite does was not run.
+  ("A sort inside a subquery whose order nothing reads"). SQLite 3.50.4, run on 28 November
+  2026 for `docs/sql-proofs-plan.md` (its section 23), keeps it where the subquery is the
+  query's one source and the query has no `ORDER BY` (a `LIMIT`, a `GROUP BY` and a
+  `DISTINCT` around it see its order), and drops it in a join and under an `ORDER BY` of the
+  query around, under a grouping too, where a group's bare column then changes its value.
+  Settled by the user on 28 November 2026 (the plan's assumption 4): SQLite's rule, but
+  under a grouping or a `DISTINCT` the sort stays.
 - **Whether an index's order is read without a `LIMIT`** before stage 8's read of an index
   alone: until then a row read by its id costs more than its place in a sort held in memory.
 
@@ -1368,8 +1404,8 @@ it (27 November 2026): each point below says what the plan built of it.
 
 - **A block has no form between bound and planned.** Built: each path cut in two, one `Block`
   for one source and several, a subquery and one in `FROM` held bound until the read half of
-  the block around it, after that block's pass (`plan/block.rs`, `pass`, which does nothing
-  yet); the second and the third ways were not taken. As it was: `query::planned`, `join::planned` and the
+  the block around it, after that block's pass (`plan/block.rs`, `pass`, whose rules stage 3
+  built: `plan/proofs.rs`); the second and the third ways were not taken. As it was: `query::planned`, `join::planned` and the
   grouping's path each bind a `SELECT` and choose its reads in one function, and a subquery is
   planned whole while the block around it is still being bound: `Binder::subquery` calls
   `Plans::subquery`, which gives a finished `Node`, and `Subquery` and `Derived` keep that
@@ -1384,21 +1420,23 @@ it (27 November 2026): each point below says what the plan built of it.
   from its tree once the pass has decided. A subquery in `FROM` merged into a query of one
   source makes it a join, so the two paths want one form to start from.
 - **Positions move when blocks are joined.** Built: `Bound::moved`, one loop over the list of
-  operands `Bound::columns` reads, with no caller yet, held against the evaluator and against
+  operands `Bound::columns` reads, called by stage 3's aggregates merged and `LEFT` join
+  dropped, held against the evaluator and against
   a subquery's runs (`tests/moved.rs`). As it was: a column is its place in the block's row, and an
   aggregate's is the count of the columns and then its place, so a row made wider moves the
   positions of the block around it too. The subqueries plan left this as one walk of a `Bound`
   that maps its positions and its captures, written once in `expr.rs` and not recursing. A
   subquery's output put where its column was named copies a tree, as an alias does: the
   copies that overflowed the depth test before (`.claude/rules/sql.md`, "The stack").
-- **Nothing is known of a block's rows.** Built in part (`plan/known.rs`, no caller yet, held
-  against the rows of six oracles): which columns are never NULL (the schema's, less those an
-  outer join fills), which sets of columns are unique (a unique index whose columns are NOT
-  NULL, a grouping's keys, a `DISTINCT`'s items), whether a block gives one row at most, and
-  the order a grouping's rows come in. Left: which columns are equal or held to one value
-  beyond a unique set's (stage 1's classes), and the order a read gives, which `order::held`
-  works out for one index of one table (stage 7). As it was, no stage proved anything without
-  it.
+- **Nothing is known of a block's rows.** Built (`plan/known.rs`, held against the rows of
+  seven oracles, the proofs' among them, and read by stage 3's pass): which columns are never
+  NULL (the schema's, less those an outer join fills, and those its scope refuses the NULLs
+  of), which sets of columns are unique (a unique index whose columns are NOT NULL, a key of
+  a join's rows, a grouping's keys, a `DISTINCT`'s items), the columns held to one value and
+  equal to one another (stage 1's classes), whether one row at most reaches the tail, and the
+  order a grouping's or a `SELECT DISTINCT`'s rows come in. Left: the order a read gives,
+  which `order::held` works out for one index of one table (stage 7), and a proof across
+  collations (`docs/sql-proofs-plan.md`, section 22).
 - **The tests have no switch for a rewrite.** Built with stage 1: `Choices::rewrites`. As it
   was: `Choices` gives a join's order and its reads,
   and `Choices::scanned` the reference. A rewrite wants one more choice, off for the
@@ -1424,10 +1462,10 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   node there is something to rewrite it to.
 - **A plain `UNION` that holds less**: its rows hashed, not compared in a `BTreeSet` of
   `Ordered` rows; the rows seen not cloned (each kept row is copied into the set today); one too
-  large for memory; a `UNION` proved a `UNION ALL` where the arms cannot share a row (a key in
-  each, disjoint ranges).
-- **`EXISTS` over a plain `UNION` not making its items** where no window counts the rows:
-  whether a row exists does not depend on which rows are equal.
+  large for memory. A `UNION` proved a `UNION ALL` where the arms cannot share a row (a key in
+  each, constants or disjoint conditions of constants) is built (`docs/sql-proofs-plan.md`,
+  section 11), and so is `EXISTS` over a plain `UNION` not making its items (its section 9);
+  a proof wider than one column's constants is left.
 - **An estimate of a compound's rows**, for a subquery in `FROM` and a set: today a compound in
   `FROM` is the sum of its arms' lengths by the subquery rule, or its `LIMIT` if less, not
   measured, and a compound after `IN` a set of `SET_VALUES`.
@@ -1476,23 +1514,21 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   made, is a guess nothing measures; the rule of the set's `SEARCH` was measured at step 7.
   At that step's gate the user kept both as built for now, to be revisited after or during this
   work (26 November 2026).
-- **A subquery written twice is run twice.** `WHERE age > (SELECT min(total) FROM orders) AND
-  id > (SELECT min(total) FROM orders)` plans two subqueries, each run at most once: nothing
-  tests two subqueries, or two expressions, for being the same. An aggregate written twice
-  (below) wants the same test.
-- **A sort inside a subquery whose order nothing reads.** `id IN (SELECT user_id FROM orders
-  ORDER BY at)` sorts `orders` before its set is made, and `FROM (SELECT * FROM orders ORDER
-  BY at) t` before its rows are held: only `EXISTS` drops its subquery's sort keys (`bind.rs`,
-  `existing`). With no `LIMIT` beside them the keys decide no row of a set, of a quantified
-  comparison or of a scalar subquery. For a subquery in `FROM` they decide the order of the
-  rows of a query around it that has no `ORDER BY`, which is not promised: the user's to
-  decide.
+- **A correlated subquery written twice is run twice.** Two uncorrelated subqueries alike
+  share one number and run once (`docs/sql-proofs-plan.md`, section 10); two correlated ones
+  are each run for each row, which waits for "a correlated subquery's result kept by its
+  captured values" (its section 22).
+- **A sort inside a subquery whose order nothing reads** is left out of its blocks before
+  its read (`docs/sql-proofs-plan.md`, section 9): under `EXISTS`, `IN`, `ANY`, `ALL` and a
+  scalar subquery with no window, and in `FROM` where the query around joins it or sorts
+  (the user's choice, its assumption 4). A column of a row subquery keeps its keys.
 
 ### Joins
 
-- **Ways of reading a join not tried** (the joins plan's section 20): a table moved across an
-  outer join where none of its conjuncts reads the group, as SQLite does; an outer join made an
-  inner one where the `WHERE` refuses its NULLs, which would free its tables to be ordered;
+- **Ways of reading a join not tried** (the joins plan's section 20): a table moved across a
+  `RIGHT` join (one moved across a `LEFT` join, and an outer join made an inner one where the
+  `WHERE` refuses its NULLs, are built: `docs/sql-proofs-plan.md`, sections 13 and 15; an
+  outer join made inner by a conjunct inside another group is left, its section 22);
   lookups kept by their values, so that a thousand orders of one user read the user once; an
   expression over outer columns (`u.id = o.user_id + 1`), or a `LIKE` pattern from an outer
   column, as a range's value (the first can fail for an outer row whose lookup finds nothing, so
@@ -1527,13 +1563,13 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   2026): a condition of constants copied through an equality, and an equality between the
   members of a chain, in each scope of a join, kept where a read takes it and, in a join,
   evaluated at its table where none does. Left: the
-  `WHERE` carried into an outer join's `ON`, so that `u LEFT JOIN o ON o.user_id = u.id
-  WHERE u.id = 2` still reads `orders` whole; the classes are not kept past the rewrite for
-  the order above and stage 3's proofs.
-- **An outer join is kept where its table gives nothing.** `SELECT u.name FROM users u LEFT
-  JOIN orders o ON o.id = u.id` holds `orders`, though no column of it is read and its key
-  matches a row of `users` once at most: the rows are those of `users` alone. Views that join
-  more than a query asks of them make this common.
+  classes kept past the rewrite for the order above (the `WHERE` carried into an outer
+  join's `ON` is built: `docs/sql-proofs-plan.md`, section 14; stage 3's facts read the
+  classes again in the pass).
+- **A join kept where its duplicates do not show.** A `LEFT` join whose table nothing reads
+  and whose `ON` pins it is dropped (`docs/sql-proofs-plan.md`, section 12); one under a
+  `SELECT DISTINCT` or an `EXISTS`, whose duplicates would not show, an inner one (which
+  needs a foreign key), and a `RIGHT` join's group are left (its section 22).
 - **Each lookup reads its rows by id.** A looked-up table is searched for each outer row and
   each id found is read by `Tx::get`, where a read of one table gathers its ids, sorts them
   and past `WALK_FACTOR` walks the rows once. Outer rows taken a batch at a time would let a
@@ -1610,24 +1646,18 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   collations, with no hashing; a `GROUP BY` of many groups holds them all until the read ends.
   A hash of a key would be a function a collation gives, beside its comparison.
 - **Work a grouping does not need** (the aggregates plan's section 20): the shown row held
-  whole, even where no column of it is asked for; an aggregate written twice computed twice; a
-  `HAVING` over keys moved only where it compares one key with constants
-  (`docs/sql-conditions-plan.md`, section 10), and not a join's; and a `DISTINCT` not proved
-  away where a unique column that is not NULL is among the items.
+  whole, even where no column of it is asked for; a `HAVING` over keys moved only where it
+  compares one key with constants (`docs/sql-conditions-plan.md`, section 10), and not a
+  join's; and a grouping proved away (a `GROUP BY` of a key). An aggregate written twice is
+  computed once, and a `DISTINCT` whose rows differ already is proved away
+  (`docs/sql-proofs-plan.md`, sections 6 and 7).
 - **Everything held is held in memory**: a set, a subquery in `FROM`, a sort and a grouping,
   with no spill to disk.
-- **A sort that sorts nothing is still made.** Three cases. A key on a column the `WHERE`
-  holds to one value is dropped only beside a `LIMIT`: `WHERE age = 30 ORDER BY age` sorts,
-  and with `LIMIT 2` does not (`order::access` looks at the index only when `limited`). A
-  grouping's rows are sorted by its own keys: `GROUP BY age ORDER BY age` sorts, though the
-  groups come out of the `BTreeMap` in the order of their keys, by the comparison a sort key
-  uses (`aggregate::Ordered`; read in the code, not run). The sort does nothing where the
-  query is not a `SELECT DISTINCT`, whose rows are held again in the order of their columns,
-  and the sort keys are the first of the grouping's keys, in order, each in the key's
-  collation and all ascending; every key of the grouping, all descending, is the groups read
-  backwards. And keys past a unique index's
-  columns ("An index read in order that gives up starts again", above): `ORDER BY id, name`
-  sorts by both, `id` a primary key.
+- **A grouping's rows read backwards.** Sort keys that order nothing are dropped
+  (`docs/sql-proofs-plan.md`, section 8: one row, a fixed column, a key again, keys past a key
+  of the rows, and the first keys of the grouping or of a `SELECT DISTINCT` in order,
+  ascending); every key of the grouping, all descending, is still a sort: the groups read
+  backwards is a field of `Group` and a line of the executor (its section 22).
 
 ### Plans
 

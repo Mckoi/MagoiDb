@@ -19,13 +19,16 @@ use crate::sql::exec::note;
 use crate::sql::expr::{Bound, Capture, CompareOp, RowColumn, RowForm};
 use crate::sql::plan::block::{Block, Blocks};
 use crate::sql::plan::join::Joined;
-use crate::sql::plan::{self, Access, Choices, Ids, LoopOrder, Node, Reading, Source, Window};
+use crate::sql::plan::{
+    self, Access, Choices, Ids, LoopOrder, Node, Reading, Rewrites, Source, Window,
+};
 use crate::sql::{self, Params};
 use crate::test_support::SimCluster;
 
 /// The text of the plan the planner gave each statement [`halves`] reads at `5dcec8c`,
 /// before it was cut in two, through the `sql` binary of that commit on these tables:
-/// what the read half of the bound blocks must give.
+/// what the read half of the bound blocks must give with stage 1's rewrites alone
+/// (`Rewrites::Conditions`), the proofs of `docs/sql-proofs-plan.md` left out.
 const AT_HEAD: [(&str, &str); 12] = [
     (
         "SELECT x, name FROM a WHERE x > 1 AND name = 'ann' ORDER BY x LIMIT 2",
@@ -188,8 +191,10 @@ fn halves(tx: &Tx<Sim>, text: &str) -> (Blocks, Node, Node) {
     let prepared = sql::prepare(text).unwrap();
     let planned = plan::bound_of(tx, &prepared).unwrap();
     let blocks = planned.blocks;
-    let read = plan::read_of(tx, &prepared, blocks.clone()).unwrap();
-    let whole = sql::create_plan(tx, &prepared, &Params::new()).unwrap().0;
+    let read = plan::read_of(tx, &prepared, blocks.clone(), &stage_1()).unwrap();
+    let whole = sql::create_plan_with(tx, &prepared, &Params::new(), &stage_1())
+        .unwrap()
+        .0;
     assert_eq!(
         crate::sql::explain::lines(&read).join(
             "
@@ -199,6 +204,14 @@ fn halves(tx: &Tx<Sim>, text: &str) -> (Blocks, Node, Node) {
         "{text}"
     );
     (blocks, read, whole)
+}
+
+/// Stage 1's rewrites alone: a plan as it was before the proofs.
+fn stage_1() -> Choices {
+    Choices {
+        rewrites: Rewrites::Conditions,
+        ..Choices::default()
+    }
 }
 
 /// The block of `blocks`, one.
@@ -632,12 +645,16 @@ fn a_row_subquerys_columns_share_one_plan() {
     assert_eq!(query(&mut tx, text), [vec![Value::Boolean(false)]]);
 }
 
+/// An `EXISTS`'s sort keys: with stage 1's rewrites alone, left out once the read is
+/// chosen, which they shape (the planner-form plan's departure, step 4); with the proofs,
+/// left out before it (`docs/sql-proofs-plan.md`, section 9), so that its read asks
+/// nothing of its ids, and with a `LIMIT` no index is read for the order.
 #[test]
-fn an_exists_sort_keys_still_shape_its_read() {
+fn an_exists_sort_keys_go_before_its_read() {
     let (_c, _magoi, db) = tables("sql_block_exists");
     let tx = db.begin().unwrap();
-    // The keys are left out once the read is chosen: an index read sorted for them, and
-    // one in the index's order for keys and a `LIMIT` it holds.
+    // Stage 1 alone: an index read sorted for the keys, and one in the index's order for
+    // keys and a `LIMIT` it holds.
     for (text, ids) in [
         (
             "SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a_id = 1 ORDER BY y)",
@@ -671,6 +688,43 @@ fn an_exists_sort_keys_still_shape_its_read() {
             panic!("{text}: an index read");
         };
         assert_eq!(*got, ids, "{text}");
+        assert!(output.is_empty() && order.is_empty(), "{text}");
+    }
+    // The proofs: the keys gone before the read, its ids asked nothing, or, with a
+    // `LIMIT` alone, the rows of lowest id; and no index read for the order.
+    for (text, access) in [
+        (
+            "SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a_id = 1 ORDER BY y)",
+            Some(Ids::Any),
+        ),
+        (
+            "SELECT x FROM a WHERE EXISTS (SELECT 1 FROM b ORDER BY y LIMIT 1)",
+            None,
+        ),
+    ] {
+        let prepared = sql::prepare(text).unwrap();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap().0;
+        let Node::Query {
+            filter: Some(filter),
+            ..
+        } = &plan
+        else {
+            panic!("{plan:?}");
+        };
+        let Node::Query {
+            access: got,
+            output,
+            order,
+            ..
+        } = &subquery_of(filter).node
+        else {
+            panic!("{text}: a query");
+        };
+        match (got, access) {
+            (Access::Index { ids, .. }, Some(want)) => assert_eq!(*ids, want, "{text}"),
+            (Access::Scan, None) => {}
+            other => panic!("{text}: {other:?}"),
+        }
         assert!(output.is_empty() && order.is_empty(), "{text}");
     }
 }

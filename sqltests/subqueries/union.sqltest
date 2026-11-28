@@ -41,9 +41,10 @@ test exists {
     @rows {
         3
     }
-    # An item that would fail is never met under UNION ALL alone; under a plain UNION it
-    # is, whose rows it decides. SQLite evaluates it there too (its 1 / 0 is NULL, but an
-    # abs(-9223372036854775808) there is integer overflow).
+    # An item that would fail is never met under UNION ALL alone, nor under a plain UNION,
+    # which EXISTS does not need (docs/sql-proofs-plan.md, section 9). SQLite evaluates it
+    # under a plain UNION (its 1 / 0 is NULL, but an abs(-9223372036854775808) there is
+    # integer overflow).
     SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION ALL SELECT y FROM b);
     @rows {
         1
@@ -51,8 +52,11 @@ test exists {
         3
     }
     SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b);
-                                          ^^^^^
-    @error Evaluation "division by zero"
+    @rows {
+        1
+        2
+        3
+    }
 }
 
 @setup shop

@@ -15,12 +15,17 @@
 //!   of the first output that fails before the loops' error, or else that error; a
 //!   `LIMIT` alone to the loops' error; anything else to some error the loops or the
 //!   tail's expressions raise for the rows the loops gave first.
-//! - **Four checks** (section 17): an order the runs allow, every table scanned and
+//! - **Five checks** (section 17): an order the runs allow, every table scanned and
 //!   held, against the reference of that order, exactly; the same order with lookups and
 //!   with the reads chosen, at three factors and three budgets, against it wherever it
-//!   runs; the order chosen against the order written, both held, wherever both run, for
-//!   a statement whose rows do not rest on their order; and every order chosen, under
-//!   random lengths, one the runs allow.
+//!   runs (with the proofs of `docs/sql-proofs-plan.md`, which keep every order the runs
+//!   allowed: an outer join made inner, the `WHERE` lent to an `ON`); the order chosen
+//!   against the order written, both held, wherever both run, for a statement whose rows
+//!   do not rest on their order; every order chosen, under random lengths, one the runs
+//!   allow, stage 1's rewrites alone (an outer join the proofs make inner frees its
+//!   table); and the statement as the planner chooses it, the proofs on, its lengths read
+//!   and random, against the order written held, as sets, wherever both run, for a
+//!   statement whose rows do not rest on their order (the proofs' section 19).
 //! - **Conditions inferred** (`docs/sql-conditions-plan.md`, section 8): one time in two, a
 //!   column equal to the same column of another source, a chain of three now and then,
 //!   with a condition of constants beside it, in the `WHERE` or in an `ON` of each kind
@@ -39,7 +44,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
-use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads};
+use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads, Rewrites};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -640,8 +645,45 @@ impl Shape {
 
     /// A random order the runs allow.
     fn random_order(&self, g: &mut Gen) -> Vec<usize> {
+        self.random_order_in(&self.segments(), g)
+    }
+
+    /// The segments of the second layout (`docs/sql-proofs-plan.md`, section 15), worked
+    /// out again here, where it differs: each table of a run after a `LEFT` join's table,
+    /// joined by `JOIN` or a comma and whose `ON` reads no column of that table (by
+    /// `on_reads`, the sources each `ON` reads), put in the run before the `LEFT` join's
+    /// table; none where a `RIGHT` join is written.
+    fn crossed(&self, on_reads: &[Vec<usize>]) -> Option<Vec<(bool, Vec<usize>)>> {
+        if self.kinds.contains(&Kind::Right) {
+            return None;
+        }
+        let mut segments = self.segments();
+        let mut changed = false;
+        for i in 1..segments.len().saturating_sub(1) {
+            if segments[i].0 || !segments[i - 1].0 || !segments[i + 1].0 {
+                continue;
+            }
+            let t = segments[i].1[0];
+            let (moved, kept): (Vec<usize>, Vec<usize>) =
+                segments[i + 1].1.iter().partition(|&&m| {
+                    matches!(self.kinds[m], Kind::Inner | Kind::Comma) && !on_reads[m].contains(&t)
+                });
+            if moved.is_empty() {
+                continue;
+            }
+            changed = true;
+            segments[i - 1].1.extend(moved);
+            segments[i + 1].1 = kept;
+        }
+        segments.retain(|(run, members)| !*run || !members.is_empty());
+        changed.then_some(segments)
+    }
+
+    /// A random order of `segments`, each run's tables in any order but that a `CROSS
+    /// JOIN`'s table comes after its run's tables written before it.
+    fn random_order_in(&self, segments: &[(bool, Vec<usize>)], g: &mut Gen) -> Vec<usize> {
         let mut order = Vec::new();
-        for (_, members) in self.segments() {
+        for (_, members) in segments {
             let mut left = members.clone();
             while !left.is_empty() {
                 let free: Vec<usize> = (0..left.len())
@@ -1143,6 +1185,19 @@ struct Seen {
     /// their reads chosen, and of those the ones with an outer join.
     inferred: usize,
     inferred_outer: usize,
+    /// Plans an outer join was made inner in (`docs/sql-proofs-plan.md`, section 13); and
+    /// those the fifth check held. Its tables have no key that is NOT NULL, so no `LEFT`
+    /// join is dropped, and a `WHERE` is lent rarely: `proof_oracle` holds both.
+    made_inner: usize,
+    proved_against_written: usize,
+    /// Plans of the fifth check held to run where the reference ran: the loops as
+    /// written; the reference's order given, and of those, the ones where a `RIGHT` join
+    /// was made inner (no `LEFT` join beside it).
+    as_written: usize,
+    reference_order: usize,
+    reference_order_right: usize,
+    /// Statements whose order of checks 1 and 2 only the second layout allows.
+    crossed: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1271,8 +1326,28 @@ fn a_join_gives_what_its_reference_gives() {
         let from = format!(" FROM {name}");
         flat_text.push_str(&format!("{from:<from_len$}"));
         write_post(&mut flat, &mut flat_text);
-        // Check 1: a random order, every table held, against its reference.
+        // Check 1: a random order, every table held, against its reference; two times in
+        // three, where the second layout differs, an order of it, drawn by `extra` so that
+        // the statements drawn before are drawn as they were.
         let order = shape.random_order(&mut g);
+        let on_reads: Vec<Vec<usize>> = (j.sources.iter())
+            .map(|s| {
+                let mut reads: Vec<usize> = (s.on.iter())
+                    .flat_map(|x| x.fields())
+                    .map(|p| p / WIDTH)
+                    .collect();
+                reads.sort_unstable();
+                reads.dedup();
+                reads
+            })
+            .collect();
+        let order = match shape.crossed(&on_reads) {
+            Some(segments) if extra.below(3) > 0 => {
+                seen.crossed += 1;
+                shape.random_order_in(&segments, &mut Gen { rng: &mut extra })
+            }
+            _ => order,
+        };
         // `LIMIT 0` reads nothing; a `LIMIT` alone stops the loops once it is full.
         let stop = match &j.tail {
             Tail::Limit(_, 0)
@@ -1401,8 +1476,66 @@ fn a_join_gives_what_its_reference_gives() {
                 let got = result(exec::run_held(tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
                 (order, got)
             };
-            let (chosen_order, chosen) = run(&mut tx, LoopOrder::Chosen, Some(lengths));
+            let (chosen_order, chosen) = run(&mut tx, LoopOrder::Chosen, Some(lengths.clone()));
             let (written_order, written) = run(&mut tx, LoopOrder::Written, None);
+            // Check 5: the statement as the planner chooses it, the proofs on, its lengths
+            // read (so that a `LEFT` join can be dropped) and random, wherever both run;
+            // with the loops as written, which runs wherever the reference runs
+            // (`docs/sql-proofs-plan.md`, section 17), but where a `RIGHT` join was made
+            // inner: the reference reads its table first, the inner join's written layout
+            // after the tables before it, a new order of loops; and in the reference's
+            // own order of loops, given, which runs wherever the reference runs.
+            for (order, lengths) in [
+                (LoopOrder::Chosen, None),
+                (LoopOrder::Chosen, Some(lengths)),
+                (LoopOrder::Written, None),
+                (LoopOrder::Given(written_order.clone()), None),
+            ] {
+                let choices = Choices {
+                    order: order.clone(),
+                    lengths,
+                    ..Default::default()
+                };
+                note::rules();
+                let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                let fired = note::rules();
+                super::support::check_text(&plan);
+                let inner = fired[Rule::Inner as usize] > 0;
+                seen.made_inner += usize::from(inner);
+                let right = inner && kinds.iter().any(|k| matches!(k, Kind::Right));
+                let as_written = match &order {
+                    LoopOrder::Written => !right,
+                    LoopOrder::Given(_) => true,
+                    LoopOrder::Chosen => false,
+                };
+                if written.is_ok() {
+                    match &order {
+                        LoopOrder::Written => seen.as_written += usize::from(as_written),
+                        LoopOrder::Given(_) => {
+                            seen.reference_order += 1;
+                            // A `RIGHT` join the outer join made inner: no `LEFT` one.
+                            seen.reference_order_right += usize::from(
+                                right && !kinds.iter().any(|k| matches!(k, Kind::Left)),
+                            );
+                        }
+                        LoopOrder::Chosen => {}
+                    }
+                }
+                let proved = result(
+                    exec::run_held(&mut tx, plan, WALK_FACTOR, HOLD_BYTES),
+                    &text,
+                );
+                match (&proved, &written) {
+                    (Ok(a), Ok(b)) => {
+                        assert_eq!(sorted(a.clone()), sorted(b.clone()), "{text}: the proofs");
+                        seen.proved_against_written += 1;
+                    }
+                    (Err(e), Ok(_)) if as_written => {
+                        panic!("{text}: the proofs as written fail where the reference runs: {e:?}")
+                    }
+                    _ => {}
+                }
+            }
             if let (Ok(a), Ok(b)) = (&chosen, &written) {
                 assert_eq!(
                     sorted(a.clone()),
@@ -1433,7 +1566,10 @@ fn a_join_gives_what_its_reference_gives() {
                 }
             }
         }
-        // Check 4: every order chosen, under random lengths, is one the runs allow.
+        // Check 4: every order chosen, under random lengths, is one the runs allow, stage
+        // 1's rewrites alone. With the proofs the layout is another (an outer join made
+        // inner, a table dropped, the second layout), which this test does not work out:
+        // check 5 holds the orders they choose by their rows.
         let lengths: Vec<u64> = (0..n)
             .map(|_| g.pick(&[0, 1, 10, 1_000, 100_000]))
             .collect();
@@ -1441,7 +1577,7 @@ fn a_join_gives_what_its_reference_gives() {
             order: LoopOrder::Chosen,
             reads: Reads::Chosen,
             lengths: Some(lengths),
-            ..Default::default()
+            rewrites: Rewrites::Conditions,
         };
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
         super::support::check_text(&plan);
@@ -1469,5 +1605,14 @@ fn a_join_gives_what_its_reference_gives() {
     assert!(seen.grouped > 50 && seen.tails > 50, "{seen:?}");
     assert!(seen.row_lookups > 40, "{seen:?}");
     assert!(seen.inferred > 100 && seen.inferred_outer > 50, "{seen:?}");
+    assert!(
+        seen.made_inner > 50
+            && seen.proved_against_written > 200
+            && seen.as_written > 100
+            && seen.reference_order > 200
+            && seen.reference_order_right > 10
+            && seen.crossed > 10,
+        "{seen:?}"
+    );
     facts.require("join_oracle", &["not null", "unique", "one row", "order"]);
 }

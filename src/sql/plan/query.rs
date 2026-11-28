@@ -205,6 +205,7 @@ pub(super) fn planned<C: Connector>(
         order: tail.order,
         window: tail.window,
         by_row_id: false,
+        ordered: false,
     };
     Ok(Planned {
         blocks: Blocks::One(Box::new(block)),

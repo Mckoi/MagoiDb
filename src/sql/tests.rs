@@ -44,6 +44,8 @@ mod outer;
 mod params;
 mod picking;
 mod pipeline;
+mod proof_oracle;
+mod proofs;
 mod quantified;
 mod ranges;
 mod reads;

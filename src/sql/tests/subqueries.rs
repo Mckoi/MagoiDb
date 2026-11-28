@@ -523,16 +523,27 @@ fn a_compound_as_each_form() {
     let text = "SELECT (SELECT y FROM b WHERE id > 9 UNION SELECT z FROM c WHERE id > 9) \
         FROM a WHERE id = 1";
     assert_eq!(query(&mut tx, text), [[Value::Null]]);
-    // `EXISTS`: an item that would fail is not met where no row is compared.
+    // `EXISTS`: an item that would fail is not met where no row is compared; under a
+    // plain `UNION` neither, since the `UNION` goes (`docs/sql-proofs-plan.md`, section
+    // 9), and stage 1's plan alone meets it.
     for text in [
         "SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION ALL SELECT y FROM b)",
         "SELECT id FROM a WHERE EXISTS (SELECT y FROM b WHERE y > 999 \
          UNION ALL SELECT 1 / 0 FROM c)",
+        "SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b)",
     ] {
         assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2], &[3]]), "{text}");
     }
     let text = "SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b)";
-    assert_evaluation(run(&mut tx, text), "division by zero", at(text, "1 / 0"));
+    let stage_1 = crate::sql::plan::Choices {
+        rewrites: crate::sql::plan::Rewrites::Conditions,
+        ..crate::sql::plan::Choices::default()
+    };
+    assert_evaluation(
+        super::support::rows_with(&mut tx, text, &stage_1, 0, u64::MAX),
+        "division by zero",
+        at(text, "1 / 0"),
+    );
     let text = "SELECT id FROM a WHERE NOT EXISTS (SELECT y FROM b WHERE y > 999 \
         UNION SELECT z FROM c WHERE z > 999)";
     assert_eq!(query(&mut tx, text), rows_of(&[&[1], &[2], &[3]]));

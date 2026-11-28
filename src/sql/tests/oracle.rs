@@ -572,7 +572,7 @@ struct Seen {
     booleans_left_the_filter: usize,
     /// The index plans each rule of `docs/sql-conditions-plan.md` fired on, in the order
     /// of `exec::note::Rule`.
-    fired: [usize; 5],
+    fired: [usize; crate::sql::exec::note::RULES],
 }
 
 #[test]

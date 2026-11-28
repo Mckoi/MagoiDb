@@ -335,6 +335,80 @@ fn same_row<'a>(a: &'a RowForm, b: &'a RowForm, pairs: &mut Vec<(&'a Bound, &'a 
     }
 }
 
+/// What [`Bound::alike`] has still to compare (`docs/sql-proofs-plan.md`, section 4): pairs
+/// of expressions, and pairs of subqueries' blocks, which `block::alike_blocks` takes
+/// apart into more pairs. A loop over the two lists: nothing recurses.
+#[derive(Default)]
+pub(in crate::sql) struct Alike<'a> {
+    pub(in crate::sql) bounds: Vec<(&'a Bound, &'a Bound)>,
+    pub(in crate::sql) blocks: Vec<(&'a Blocks, &'a Blocks)>,
+}
+
+impl<'a> Alike<'a> {
+    /// Whether every pair is alike.
+    pub(in crate::sql) fn run(mut self) -> bool {
+        loop {
+            if let Some((a, b)) = self.bounds.pop() {
+                if !a.alike_node(b, &mut self) {
+                    return false;
+                }
+            } else if let Some((a, b)) = self.blocks.pop() {
+                if !crate::sql::plan::block::alike_blocks(a, b, &mut self) {
+                    return false;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+}
+
+/// Whether `a` and `b`, the left operands of two comparisons, are of one form, and for a
+/// column, a constant or a captured value equal: then the two comparisons' operands are
+/// paired straight.
+fn one_form(a: &Bound, b: &Bound) -> bool {
+    match (a, b) {
+        (Bound::Column(_) | Bound::Const(_) | Bound::Outer(_), _) => a == b,
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+/// An answer of [`Bound::refuses`] for a node, for a row in which every column it names is
+/// NULL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// NULL, or an error.
+    Null,
+    /// FALSE or NULL, or an error.
+    NotTrue,
+    /// Anything.
+    Unknown,
+}
+
+impl Subquery {
+    /// Whether it and `other` take the same captures and their blocks, still bound, are
+    /// alike: the captures compared here, an alias's value and the blocks pushed to `work`.
+    /// A subquery read already is alike nothing.
+    fn alike_into<'a>(&'a self, other: &'a Subquery, work: &mut Alike<'a>) -> bool {
+        let (Some(a), Some(b)) = (&self.bound, &other.bound) else {
+            return false;
+        };
+        if self.captures.len() != other.captures.len() {
+            return false;
+        }
+        for pair in self.captures.iter().zip(&other.captures) {
+            match pair {
+                (Capture::Column(p), Capture::Column(q)) if p == q => {}
+                (Capture::Outer(j), Capture::Outer(k)) if j == k => {}
+                (Capture::Alias(x), Capture::Alias(y)) => work.bounds.push((x, y)),
+                _ => return false,
+            }
+        }
+        work.blocks.push((a, b));
+        true
+    }
+}
+
 /// A quantified comparison's parts but its operand: each value of the subquery's one
 /// column compared with the operand by `by`, `op` one of the six, `all` for `ALL` and else
 /// `ANY`. The subquery is boxed, so that this is small to copy.
@@ -562,6 +636,20 @@ pub(super) enum CompareOp {
     GtEq,
 }
 
+impl CompareOp {
+    /// The comparison with its operands swapped: `a < b` is `b > a`.
+    pub(super) fn mirrored(self) -> CompareOp {
+        match self {
+            CompareOp::Eq => CompareOp::Eq,
+            CompareOp::NotEq => CompareOp::NotEq,
+            CompareOp::Lt => CompareOp::Gt,
+            CompareOp::LtEq => CompareOp::GtEq,
+            CompareOp::Gt => CompareOp::Lt,
+            CompareOp::GtEq => CompareOp::LtEq,
+        }
+    }
+}
+
 /// The four operators of arithmetic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ArithmeticOp {
@@ -647,8 +735,8 @@ impl Bound {
     /// get a plan of their own, which the read half shares again by its number); one that
     /// captures nothing, with nothing to move, is left as it is.
     /// It is for a bound expression: a finished plan holds positions it does not reach (a
-    /// made read's templates, a lookup's values, a step's `start`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// made read's templates, a lookup's values, a step's `start`). The proofs' `merged` and
+    /// `drop_source` call it (`docs/sql-proofs-plan.md`, sections 6 and 12).
     pub(super) fn moved(&mut self, column: &dyn Fn(usize) -> usize, outer: Option<&[Bound]>) {
         // A row subquery's plans by the address of the one its columns shared, once moved.
         let mut rows: Vec<(*const Subquery, Arc<Subquery>)> = Vec::new();
@@ -952,6 +1040,291 @@ impl Bound {
             // A subquery (`Scalar`, `Exists`, `InSubquery`, `Quantified`), and two forms that
             // differ.
             _ => false,
+        }
+    }
+
+    /// Whether it is the same expression as `other` by a wider test than [`Self::same`]
+    /// (`docs/sql-proofs-plan.md`, section 4): `same`'s, and besides a comparison alike its
+    /// mirror (`a = b` and `b = a`, `a < b` and `b > a`, by the same `By`), and two
+    /// subqueries in the same form, with the same `By`, operator and quantifier, the same
+    /// captures and blocks that are alike ([`Blocks::alike`]). For `=` and `<>` the
+    /// operands are paired straight where the two left operands are of one form (and, for a
+    /// column, a constant or a captured value, equal), crossed otherwise: one pairing is
+    /// tried, never both. It may say two expressions that are the same are not; it never
+    /// says two that are not are. A loop over lists of pairs of its own, of expressions
+    /// and of blocks: it does not recurse.
+    pub(super) fn alike(&self, other: &Bound) -> bool {
+        let mut work = Alike::default();
+        work.bounds.push((self, other));
+        work.run()
+    }
+
+    /// Whether `self` and `other` are alike as nodes, their operands and their subqueries'
+    /// blocks aside, which it pushes to `work`.
+    fn alike_node<'a>(&'a self, other: &'a Bound, work: &mut Alike<'a>) -> bool {
+        use Bound as B;
+        match (self, other) {
+            (
+                B::Compare {
+                    op: oa,
+                    left: la,
+                    right: ra,
+                    by: ba,
+                    ..
+                },
+                B::Compare {
+                    op: ob,
+                    left: lb,
+                    right: rb,
+                    by: bb,
+                    ..
+                },
+            ) => {
+                if ba != bb {
+                    return false;
+                }
+                let straight = if oa == ob {
+                    !matches!(oa, CompareOp::Eq | CompareOp::NotEq) || one_form(la, lb)
+                } else if oa.mirrored() == *ob {
+                    false
+                } else {
+                    return false;
+                };
+                if straight {
+                    work.bounds.extend([(&**la, &**lb), (&**ra, &**rb)]);
+                } else {
+                    work.bounds.extend([(&**la, &**rb), (&**ra, &**lb)]);
+                }
+                true
+            }
+            (B::Scalar(a), B::Scalar(b)) | (B::Exists(a), B::Exists(b)) => a.alike_into(b, work),
+            (
+                B::InSubquery {
+                    operand: xa,
+                    subquery: sa,
+                    by: ba,
+                    negated: na,
+                    ..
+                },
+                B::InSubquery {
+                    operand: xb,
+                    subquery: sb,
+                    by: bb,
+                    negated: nb,
+                    ..
+                },
+            ) => {
+                if ba != bb || na != nb {
+                    return false;
+                }
+                work.bounds.push((xa, xb));
+                sa.alike_into(sb, work)
+            }
+            (
+                B::Quantified {
+                    operand: xa,
+                    rest: qa,
+                },
+                B::Quantified {
+                    operand: xb,
+                    rest: qb,
+                },
+            ) => {
+                if qa.op != qb.op || qa.all != qb.all || qa.by != qb.by {
+                    return false;
+                }
+                work.bounds.push((xa, xb));
+                qa.subquery.alike_into(&qb.subquery, work)
+            }
+            (B::Row(a), B::Row(b)) => match (&**a, &**b) {
+                (
+                    RowForm::InSubquery {
+                        operand: xa,
+                        subquery: sa,
+                        by: ba,
+                        negated: na,
+                        ..
+                    },
+                    RowForm::InSubquery {
+                        operand: xb,
+                        subquery: sb,
+                        by: bb,
+                        negated: nb,
+                        ..
+                    },
+                ) => {
+                    if ba != bb || na != nb || xa.len() != xb.len() {
+                        return false;
+                    }
+                    work.bounds.extend(xa.iter().zip(xb));
+                    sa.alike_into(sb, work)
+                }
+                (
+                    RowForm::Quantified {
+                        operand: xa,
+                        op: oa,
+                        all: aa,
+                        subquery: sa,
+                        by: ba,
+                        ..
+                    },
+                    RowForm::Quantified {
+                        operand: xb,
+                        op: ob,
+                        all: ab,
+                        subquery: sb,
+                        by: bb,
+                        ..
+                    },
+                ) => {
+                    if oa != ob || aa != ab || ba != bb || xa.len() != xb.len() {
+                        return false;
+                    }
+                    work.bounds.extend(xa.iter().zip(xb));
+                    sa.alike_into(sb, work)
+                }
+                _ => same_row(a, b, &mut work.bounds),
+            },
+            _ => self.same_node(other, &mut work.bounds),
+        }
+    }
+
+    /// Whether it is never TRUE for a row in which every column `null` names is NULL
+    /// (`docs/sql-proofs-plan.md`, section 4), raising an error counted as not TRUE: a loop
+    /// of its own, which gives each node of the expression one of three answers, its
+    /// operands' first, and does not recurse. Read from `eval.rs`, form by form:
+    ///
+    /// | Form | Answer |
+    /// | --- | --- |
+    /// | A column `null` names | NULL |
+    /// | Unary `-`, arithmetic, `CAST`, a call but `coalesce` and `nullif`: an operand NULL | NULL |
+    /// | A comparison, either operand NULL | NULL |
+    /// | `x [NOT] BETWEEN l AND h`, `x` NULL; not negated, `l` or `h` NULL | NULL; not TRUE |
+    /// | `x [NOT] IN (list)`, `x` NULL: the list not empty; empty and not negated | NULL; not TRUE |
+    /// | `x [NOT] LIKE p [ESCAPE e]`, `x`, or a pattern or an escape read for each row, NULL | NULL |
+    /// | `x IS NOT NULL`, `x` NULL; `x IS TRUE`, `x` not TRUE; `x IS FALSE`, `x` NULL | not TRUE |
+    /// | `NOT x`, `x` NULL | NULL |
+    /// | `AND`, an operand NULL or not TRUE | not TRUE |
+    /// | `OR`, every operand NULL or not TRUE | not TRUE |
+    /// | `x IN (subquery)` not negated, `x op ANY (subquery)`: `x` NULL | not TRUE |
+    /// | Anything else | unknown |
+    ///
+    /// NULL is NULL or an error: `eval`'s functions give NULL for a NULL operand before
+    /// they read the others' values, but evaluate every operand first, which may fail. It
+    /// refuses where the answer is NULL or not TRUE.
+    pub(super) fn refuses(&self, null: &dyn Fn(usize) -> bool) -> bool {
+        // Each node's operands that its answer reads, after it: a node's are at
+        // `first[i]..first[i + 1]`, and every one is later in the list than the node.
+        let mut nodes: Vec<&Bound> = vec![self];
+        let mut first: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < nodes.len() {
+            first.push(nodes.len());
+            nodes[i].refusal_operands(&mut nodes);
+            i += 1;
+        }
+        let mut answers = vec![Refusal::Unknown; nodes.len()];
+        for i in (0..nodes.len()).rev() {
+            let end = first.get(i + 1).copied().unwrap_or(nodes.len());
+            answers[i] = nodes[i].refusal(&answers[first[i]..end], null);
+        }
+        answers[0] != Refusal::Unknown
+    }
+
+    /// Pushes the operands whose answers [`Self::refusal`] reads, in the order it reads
+    /// them.
+    fn refusal_operands<'a>(&'a self, nodes: &mut Vec<&'a Bound>) {
+        match self {
+            Bound::Not(x)
+            | Bound::Negate { operand: x, .. }
+            | Bound::Cast { operand: x, .. }
+            | Bound::IsBoolean { operand: x, .. }
+            | Bound::IsNull {
+                operand: x,
+                negated: true,
+            }
+            | Bound::In { operand: x, .. }
+            | Bound::InSubquery {
+                operand: x,
+                negated: false,
+                ..
+            } => nodes.push(x),
+            Bound::Quantified { operand, rest } if !rest.all => nodes.push(operand),
+            Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
+                nodes.extend([&**left, &**right]);
+            }
+            Bound::Between {
+                operand, low, high, ..
+            } => nodes.extend([&**operand, &**low, &**high]),
+            Bound::Call { function, args, .. }
+                if !matches!(function, Function::Coalesce | Function::Nullif) =>
+            {
+                nodes.extend(args);
+            }
+            Bound::Logical { operands, .. } => nodes.extend(operands),
+            Bound::Like { value, pattern, .. } => {
+                nodes.push(value);
+                if let Pattern::Operands { pattern, escape } = &**pattern {
+                    nodes.push(pattern);
+                    nodes.extend(escape.as_deref());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Its answer for a row in which every column `null` names is NULL, given its
+    /// operands' answers in the order [`Self::refusal_operands`] pushed them.
+    fn refusal(&self, operands: &[Refusal], null: &dyn Fn(usize) -> bool) -> Refusal {
+        use Refusal::{NotTrue, Null, Unknown};
+        let any_null = operands.contains(&Null);
+        let not_true = |r: &Refusal| matches!(r, Null | NotTrue);
+        match self {
+            Bound::Column(p) if null(*p) => Null,
+            Bound::Negate { .. }
+            | Bound::Arithmetic { .. }
+            | Bound::Cast { .. }
+            | Bound::Call { .. }
+            | Bound::Compare { .. }
+            | Bound::Like { .. }
+            | Bound::Not(_)
+                if any_null =>
+            {
+                Null
+            }
+            Bound::Between { negated, .. } => match (operands[0], negated) {
+                (Null, _) => Null,
+                (_, false) if operands[1] == Null || operands[2] == Null => NotTrue,
+                _ => Unknown,
+            },
+            Bound::In { list, negated, .. } if operands[0] == Null => {
+                if !list.is_empty() {
+                    Null
+                } else if !negated {
+                    NotTrue
+                } else {
+                    Unknown
+                }
+            }
+            Bound::IsNull { negated: true, .. } if operands[0] == Null => NotTrue,
+            Bound::IsBoolean {
+                value: true,
+                negated: false,
+                ..
+            } if not_true(&operands[0]) => NotTrue,
+            Bound::IsBoolean {
+                value: false,
+                negated: false,
+                ..
+            } if operands[0] == Null => NotTrue,
+            Bound::Logical {
+                op: LogicalOp::And, ..
+            } if operands.iter().any(not_true) => NotTrue,
+            Bound::Logical {
+                op: LogicalOp::Or, ..
+            } if operands.iter().all(not_true) => NotTrue,
+            Bound::InSubquery { .. } | Bound::Quantified { .. } if any_null => NotTrue,
+            _ => Unknown,
         }
     }
 

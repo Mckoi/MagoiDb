@@ -219,3 +219,25 @@ test the-tail-over-groups {
     @columns "count(*)" INTEGER
     @rows {}
 }
+
+# A sort by a grouping's keys in their order (docs/sql-proofs-plan.md, section 8): the
+# groups come in it, and no sort is made; by its second key alone, they are sorted.
+@setup users
+test a-sort-by-the-keys {
+    SELECT city, joined, count(*) FROM users GROUP BY city, joined ORDER BY city, joined;
+    @columns city TEXT, joined INTEGER, "count(*)" INTEGER
+    @rows ordered {
+        'Leeds', 100, 1
+        'Leeds', 300, 1
+        'Leeds', 400, 1
+        'York', 200, 1
+    }
+    SELECT city, joined, count(*) FROM users GROUP BY city, joined ORDER BY joined;
+    @columns city TEXT, joined INTEGER, "count(*)" INTEGER
+    @rows ordered {
+        'Leeds', 100, 1
+        'York', 200, 1
+        'Leeds', 300, 1
+        'Leeds', 400, 1
+    }
+}

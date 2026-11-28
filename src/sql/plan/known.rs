@@ -1,27 +1,27 @@
-//! What is known of a block's rows (`docs/sql-planner-form-plan.md`, section 10): for a
-//! query bound, which result columns are never NULL, which sets of them are unique,
-//! whether it gives one row at most, and the order its rows reach the tail's sort in;
-//! and for a block's row, before its items, the first two. Read from the schema and the
-//! block's shape alone: no row and no length.
+//! What is known of a block's rows (`docs/sql-planner-form-plan.md`, section 10, and
+//! `docs/sql-proofs-plan.md`, section 5): for a query bound, which result columns are never
+//! NULL, which sets of them are unique, whether it gives one row at most, and the order
+//! its rows reach the tail's sort in; and for a block's row, before its items, of the rows
+//! **the block keeps** (those its scope's conjuncts make TRUE): the columns never NULL,
+//! the columns fixed to one value and those equal to one another, which sets of columns
+//! are a key of its rows, and whether one row at most reaches its grouping or its tail.
+//! Read from the schema and the block's shape alone: no row and no length.
 //!
-//! It is deliberately short of what could be known (section 10's last paragraph): a column
-//! a `WHERE` refuses the NULLs of, an equality that makes a join one row for each outer
-//! row, a sort key held to one value, and the classes of equal columns are left to the
-//! stages that use them.
+//! **The block's scope**: its `WHERE`'s conjuncts and those of every `ON` inside no group.
+//! They are true of every row the block keeps: the `WHERE` is evaluated on the joined row,
+//! an inner join's `ON` at its table or once the groups it reads are finished.
 //!
 //! **A unique set takes NULL as equal to NULL**, as `DISTINCT` and a grouping do, so that
 //! a unique index counts only where every column of it is NOT NULL: it admits several
-//! rows that are NULL in a column of it.
+//! rows that are NULL in a column of it. **A proof holds in one collation** (assumption
+//! 20): a column fixed, or equal to another, in one collation says nothing in another.
 //!
-//! Nothing calls it yet but the tests, which hold it against the rows the reference
+//! The pass reads it (`proofs.rs`), and the tests hold it against the rows the reference
 //! gives in every oracle (`support::check_known`).
 
-#![cfg_attr(not(test), allow(dead_code))]
-
-use std::collections::BTreeSet;
-
 use super::block::{Block, Blocks, Compound};
-use super::join::Layout;
+use super::conditions;
+use super::join::{Conjunct, Layout};
 use super::{Group, Source};
 use crate::model::tables::{Column, DEFAULT_COLLATION, Type, Value};
 use crate::sql::expr::func::AggregateFn;
@@ -45,14 +45,21 @@ pub(in crate::sql) struct Known {
     pub(in crate::sql) order: Vec<(usize, Option<String>)>,
 }
 
-/// What is known of a block's row, its sources' columns side by side, before its items:
-/// what a join proved away asks.
+/// What is known of the rows a block keeps, its sources' columns side by side, before its
+/// items.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::sql) struct Row {
     /// For each column of the row, whether it is never NULL.
     pub(in crate::sql) not_null: Vec<bool>,
     /// Sets of columns of the row no two rows are equal in.
     pub(in crate::sql) unique: Vec<Unique>,
+    /// The columns of one value in every row, each with the collation it is one value in.
+    pub(in crate::sql) fixed: Vec<(usize, Option<String>)>,
+    /// The classes of the scope's equalities: each with the collation its columns are
+    /// equal in, and its columns.
+    pub(in crate::sql) classes: Vec<(Option<String>, Vec<usize>)>,
+    /// Whether one row at most reaches the grouping or the tail.
+    pub(in crate::sql) single: bool,
 }
 
 /// What is known of the rows `blocks` give.
@@ -63,37 +70,268 @@ pub(in crate::sql) fn of(blocks: &Blocks) -> Known {
     }
 }
 
-/// What is known of `block`'s row: its sources' rows side by side, a source inside a group
-/// an outer join fills with no column never NULL; for one source its unique sets, for
-/// several one set, each source's first set joined together, where every source has one.
-/// Two joined rows equal in that set were made of the same row of each source, and a
-/// row of NULLs is equal only to a row of NULLs, which a group gives once for each row
-/// around it that nothing of the group matched.
+/// What is known of `block`'s row: [`Scope`]'s facts, and its unique sets: for one source
+/// its own; for several each source's that is a key of the rows (section 5), and stage
+/// 2's set, each source's first set joined together, where every source has one. Two
+/// joined rows equal in that set were made of the same row of each source, and a row of
+/// NULLs is equal only to a row of NULLs, which a group gives once for each row around it
+/// that nothing of the group matched.
 pub(in crate::sql) fn row(block: &Block) -> Row {
-    let layout = Layout::of(&block.joined);
-    let filled: BTreeSet<usize> = (layout.groups.iter())
-        .flat_map(|g| g.members.iter().copied())
-        .collect();
-    let rows: Vec<Row> = block.sources.iter().map(source).collect();
-    let mut not_null = Vec::new();
-    for (w, r) in rows.iter().enumerate() {
-        let filled = filled.contains(&w);
-        not_null.extend(r.not_null.iter().map(|&n| n && !filled));
-    }
-    let unique = if rows.len() == 1 {
-        rows[0].unique.clone()
-    } else if rows.iter().all(|r| !r.unique.is_empty()) {
-        let joined = (rows.iter().enumerate())
-            .flat_map(|(w, r)| {
-                let start = block.starts[w];
-                r.unique[0].iter().map(move |(p, c)| (start + p, c.clone()))
+    Scope::of(block).row()
+}
+
+/// Whether `set`, columns of `block`'s row each with a collation, is a key of the rows it
+/// keeps: whether every source is pinned by it (section 5). For the tests: the pass reads
+/// [`Scope::key`], its facts read once.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) fn key(block: &Block, set: &[(usize, Option<String>)]) -> bool {
+    Scope::of(block).key(set)
+}
+
+/// What is known of a block's rows, read once, for its facts and its keys.
+pub(in crate::sql) struct Scope<'a> {
+    block: &'a Block,
+    layout: Layout,
+    /// Whether each source is a member of a group an outer join fills.
+    filled: Vec<bool>,
+    /// The conjuncts of the block's scope.
+    scope: Vec<&'a Conjunct>,
+    /// Each source's unique sets, as positions of the block's row.
+    sets: Vec<Vec<Unique>>,
+    not_null: Vec<bool>,
+    fixed: Vec<(usize, Option<String>)>,
+    classes: Vec<(Option<String>, Vec<usize>)>,
+}
+
+impl<'a> Scope<'a> {
+    /// The facts of `block`, read from its sources' schemas and its conjuncts.
+    pub(in crate::sql) fn of(block: &'a Block) -> Scope<'a> {
+        let layout = Layout::of(&block.joined);
+        let mut filled = vec![false; block.sources.len()];
+        for g in &layout.groups {
+            for &m in &g.members {
+                filled[m] = true;
+            }
+        }
+        let scope: Vec<&Conjunct> = (block.conjuncts.iter())
+            .filter(|c| layout.inside(c.on).is_empty())
+            .collect();
+        let rows: Vec<Row> = block.sources.iter().map(source).collect();
+        let mut not_null = Vec::new();
+        let mut sets = Vec::with_capacity(rows.len());
+        for (w, r) in rows.into_iter().enumerate() {
+            not_null.extend(r.not_null.iter().map(|&n| n && !filled[w]));
+            let start = block.starts[w];
+            sets.push(
+                (r.unique.into_iter())
+                    .map(|set| set.into_iter().map(|(p, c)| (start + p, c)).collect())
+                    .collect(),
+            );
+        }
+        // A column a conjunct of the scope refuses the NULLs of.
+        for c in &scope {
+            for p in c.bound.columns() {
+                if !not_null[p] && c.bound.refuses(&|q| q == p) {
+                    not_null[p] = true;
+                }
+            }
+        }
+        let bounds: Vec<&Bound> = scope.iter().map(|c| &c.bound).collect();
+        let classes: Vec<(Option<String>, Vec<usize>)> = (conditions::classes(&bounds).into_iter())
+            .filter_map(|(by, members)| match by {
+                By::Index(collation) => Some((collation.clone(), members)),
+                By::Numbers => None,
             })
             .collect();
-        vec![joined]
-    } else {
-        Vec::new()
+        let mut fixed: Vec<(usize, Option<String>)> = Vec::new();
+        for c in &scope {
+            for (p, by, k) in column_equals(&c.bound) {
+                let one = match k {
+                    Bound::Const(v) => *v != Value::Null,
+                    Bound::Outer(_) => true,
+                    _ => false,
+                };
+                if one && !fixed.contains(&(p, by.clone())) {
+                    fixed.push((p, by.clone()));
+                }
+            }
+        }
+        // A column a class joins to a fixed one, in the class's collation alone.
+        loop {
+            let mut more = Vec::new();
+            for (collation, members) in &classes {
+                if !members
+                    .iter()
+                    .any(|&m| fixed.contains(&(m, collation.clone())))
+                {
+                    continue;
+                }
+                for &m in members {
+                    let f = (m, collation.clone());
+                    if !fixed.contains(&f) && !more.contains(&f) {
+                        more.push(f);
+                    }
+                }
+            }
+            if more.is_empty() {
+                break;
+            }
+            fixed.extend(more);
+        }
+        Scope {
+            block,
+            layout,
+            filled,
+            scope,
+            sets,
+            not_null,
+            fixed,
+            classes,
+        }
+    }
+
+    /// The source whose columns hold the position `p` of the row.
+    fn source_of(&self, p: usize) -> usize {
+        (self.block.starts.iter())
+            .rposition(|&s| s <= p)
+            .expect("a column's source")
+    }
+
+    /// Which sources `set` pins (section 5): a source is pinned where one of its unique
+    /// sets has every column, in the set's collation, in `set`, or fixed, or equal by a
+    /// class of the scope to a column of a source pinned already, or held by a conjunct
+    /// of the scope `c = e`, `e` reading no column of the source and only columns of
+    /// sources pinned already; or, for a source an outer join fills, held so by a conjunct
+    /// of an `ON` inside only groups the source is a member of. A loop that pins sources
+    /// until none is added: with `set`'s values given, the first source pinned has one
+    /// row at most; each later one is held, column by column of a unique set, to values
+    /// that are then given; a filled source that matches nothing gives its one row of
+    /// NULLs.
+    pub(in crate::sql) fn pinned(&self, set: &[(usize, Option<String>)]) -> Vec<bool> {
+        let n = self.block.sources.len();
+        let mut pinned = vec![false; n];
+        loop {
+            let mut added = false;
+            for t in 0..n {
+                if pinned[t] {
+                    continue;
+                }
+                let held =
+                    |p: usize, collation: &Option<String>| self.held(t, p, collation, set, &pinned);
+                if (self.sets[t].iter()).any(|u| u.iter().all(|(p, c)| held(*p, c))) {
+                    pinned[t] = true;
+                    added = true;
+                }
+            }
+            if !added {
+                return pinned;
+            }
+        }
+    }
+
+    /// Whether the column `p` of the source `t` is held to one value in `collation` given
+    /// the values of `set` and the rows of the sources `pinned`, as [`Self::pinned`] says.
+    fn held(
+        &self,
+        t: usize,
+        p: usize,
+        collation: &Option<String>,
+        set: &[(usize, Option<String>)],
+        pinned: &[bool],
+    ) -> bool {
+        let column = (p, collation.clone());
+        if set.contains(&column) || self.fixed.contains(&column) {
+            return true;
+        }
+        let given = |q: usize| {
+            let s = self.source_of(q);
+            s != t && pinned[s]
+        };
+        let by_class = (self.classes.iter()).any(|(c, members)| {
+            c == collation && members.contains(&p) && members.iter().any(|&q| given(q))
+        });
+        if by_class {
+            return true;
+        }
+        let held_by = |c: &Conjunct| {
+            (column_equals(&c.bound).into_iter())
+                .any(|(q, by, e)| q == p && by == collation && e.columns().into_iter().all(given))
+        };
+        if self.scope.iter().any(|c| held_by(c)) {
+            return true;
+        }
+        self.filled[t]
+            && (self.block.conjuncts.iter()).any(|c| {
+                let inside = self.layout.inside(c.on);
+                !inside.is_empty()
+                    && (inside.iter()).all(|&g| self.layout.groups[g].members.contains(&t))
+                    && held_by(c)
+            })
+    }
+
+    /// The unique sets of the source at `t`, as positions of the block's row.
+    pub(in crate::sql) fn sets(&self, t: usize) -> &[Unique] {
+        &self.sets[t]
+    }
+
+    /// Whether `set` is a key of the rows: whether it pins every source.
+    pub(in crate::sql) fn key(&self, set: &[(usize, Option<String>)]) -> bool {
+        self.pinned(set).iter().all(|&p| p)
+    }
+
+    /// The facts as a [`Row`].
+    pub(in crate::sql) fn row(&self) -> Row {
+        let mut unique: Vec<Unique> = Vec::new();
+        if self.sets.len() == 1 {
+            unique = self.sets[0].clone();
+        } else {
+            for sets in &self.sets {
+                for set in sets {
+                    if !unique.contains(set) && self.key(set) {
+                        unique.push(set.clone());
+                    }
+                }
+            }
+            if self.sets.iter().all(|s| !s.is_empty()) {
+                let joined: Unique = self.sets.iter().flat_map(|s| s[0].clone()).collect();
+                if !unique.contains(&joined) {
+                    unique.push(joined);
+                }
+            }
+        }
+        Row {
+            not_null: self.not_null.clone(),
+            unique,
+            fixed: self.fixed.clone(),
+            classes: self.classes.clone(),
+            single: self.key(&[]),
+        }
+    }
+}
+
+/// `bound` as `c = e`, a bare column `c` of the row on either side, compared as two values
+/// of one type (`By::Index`): the column, its collation and `e`; for two columns, both
+/// ways round.
+pub(super) fn column_equals(bound: &Bound) -> Vec<(usize, &Option<String>, &Bound)> {
+    let Bound::Compare {
+        op: CompareOp::Eq,
+        left,
+        right,
+        by: By::Index(collation),
+        ..
+    } = bound
+    else {
+        return Vec::new();
     };
-    Row { not_null, unique }
+    let mut out = Vec::new();
+    if let Bound::Column(p) = **left {
+        out.push((p, collation, &**right));
+    }
+    if let Bound::Column(p) = **right {
+        out.push((p, collation, &**left));
+    }
+    out.retain(|(p, _, e)| **e != Bound::Column(*p));
+    out
 }
 
 /// What is known of a source's row: for a table of the partition, a column never NULL
@@ -118,11 +356,15 @@ fn source(source: &Source) -> Row {
                         .collect::<Option<Unique>>()
                 })
                 .collect();
-            Row { not_null, unique }
+            Row {
+                not_null,
+                unique,
+                ..Row::default()
+            }
         }
         Source::System(table, _) => Row {
             not_null: vec![false; table.columns().len()],
-            unique: Vec::new(),
+            ..Row::default()
         },
         Source::Derived(derived) => match &derived.bound {
             Some(blocks) => {
@@ -130,11 +372,12 @@ fn source(source: &Source) -> Row {
                 Row {
                     not_null: known.not_null,
                     unique: known.unique,
+                    ..Row::default()
                 }
             }
             None => Row {
                 not_null: vec![false; derived.columns.len()],
-                unique: Vec::new(),
+                ..Row::default()
             },
         },
     }
@@ -149,8 +392,11 @@ fn own_collation(column: &Column) -> Option<String> {
     }
 }
 
-/// What is known of the rows `block` gives (section 10, "A block's rows").
-fn of_block(block: &Block) -> Known {
+/// What is known of the rows `block` gives (section 10, "A block's rows"; the proofs plan,
+/// section 5): a result column never NULL where its column is; a plain block's unique sets
+/// from its row's; one row at most for one row reaching the tail; the order of a
+/// grouping's keys, or of a `SELECT DISTINCT`'s result columns.
+pub(super) fn of_block(block: &Block) -> Known {
     let row = row(block);
     let width = row.not_null.len();
     let group = block.group.as_ref();
@@ -177,14 +423,11 @@ fn of_block(block: &Block) -> Known {
             })
             .collect(),
     };
-    let one_row = no_keys
-        || block.window.is_some_and(|w| w.count <= 1)
-        || (block.sources.len() == 1
-            && (row.unique.iter()).any(|set| {
-                (set.iter()).all(|(p, c)| (block.conjuncts.iter()).any(|k| held(&k.bound, *p, c)))
-            }));
-    let order = match group {
-        Some(group) if !group.keys.is_empty() && block.distinct.is_none() => {
+    let one_row = no_keys || block.window.is_some_and(|w| w.count <= 1) || row.single;
+    let order = match (&block.distinct, group) {
+        // The executor's map gives a `DISTINCT`'s rows in the order of its result columns.
+        (Some(by), _) => by.iter().cloned().enumerate().collect(),
+        (None, Some(group)) if !group.keys.is_empty() => {
             let mut order = Vec::new();
             for key in &group.keys {
                 match (block.output.iter()).position(|o| o.value.same(&key.value)) {
@@ -224,28 +467,6 @@ fn keys(block: &Block, group: &Group, width: usize) -> Option<Unique> {
             _ => None,
         })
         .collect()
-}
-
-/// Whether `conjunct` holds the column `p` to one value: `c = k` in the column's own order,
-/// `collation` its, `k` a constant that is not NULL or a captured value.
-fn held(conjunct: &Bound, p: usize, collation: &Option<String>) -> bool {
-    let Bound::Compare {
-        op: CompareOp::Eq,
-        left,
-        right,
-        by: By::Index(by),
-        ..
-    } = conjunct
-    else {
-        return false;
-    };
-    let one = |k: &Bound| match k {
-        Bound::Const(value) => *value != Value::Null,
-        Bound::Outer(_) => true,
-        _ => false,
-    };
-    let column = Bound::Column(p);
-    by == collation && ((**left == column && one(right)) || (**right == column && one(left)))
 }
 
 /// What is known of the rows a compound gives: a column never NULL where it is in every

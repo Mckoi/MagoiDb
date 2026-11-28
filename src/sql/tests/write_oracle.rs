@@ -227,7 +227,7 @@ struct Seen {
     in_index_order: u64,
     /// The statements each rule of `docs/sql-conditions-plan.md` fired on, in the order of
     /// `exec::note::Rule`.
-    fired: [u64; 5],
+    fired: [u64; crate::sql::exec::note::RULES],
 }
 
 /// Writes `set`'s assignments after `SET`: each `c = x`, or now and then two side by side

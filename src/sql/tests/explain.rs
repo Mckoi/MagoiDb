@@ -565,9 +565,9 @@ fn groups_and_distinct() {
                 &["distinct", "  scan t", "output: a INTEGER = a"],
             ),
             (
-                "SELECT DISTINCT a, b, b COLLATE binary AS bb FROM t ORDER BY a",
+                "SELECT DISTINCT a, b, b COLLATE binary AS bb FROM t ORDER BY a DESC",
                 &[
-                    "sort a",
+                    "sort a DESC",
                     "  distinct by b COLLATE nocase, bb COLLATE binary",
                     "    scan t",
                     "output: a INTEGER = a, b TEXT = b, bb TEXT = b",

@@ -14,7 +14,8 @@
 //! then, on the same thread, each statement run under `EXPLAIN` through `execute`. Then
 //! each query bound alone (`docs/sql-planner-form-plan.md`, section 12): what is known of
 //! its rows, through its subqueries in `FROM`, and each of its block's expressions moved,
-//! the grouping's too.
+//! the grouping's too. The proofs' shapes (`docs/sql-proofs-plan.md`, section 18), on `k`,
+//! a table with a key, among them.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -95,6 +96,7 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(rows());
     out.extend(unions());
     out.extend(conditions());
+    out.extend(proofs());
     out
 }
 
@@ -155,6 +157,89 @@ fn conditions() -> Vec<(&'static str, usize, String)> {
         )
     });
     out.push(("a HAVING on a key: a chain of `+` over the key", n, text));
+    out
+}
+
+/// The proofs (`docs/sql-proofs-plan.md`, section 18), on `t`, `u` and `k`, `t` again with
+/// `id` its key: 127 aggregates the same in a chain, merged; an alias of the tallest item
+/// as a `DISTINCT`'s item and as a sort key, both proved away; two of the tallest
+/// uncorrelated subqueries the same, alone and innermost of 16 `EXISTS`, given one number;
+/// an `EXISTS` of a `DISTINCT` and of a plain `UNION`, nested 16 deep, left out; a `LEFT`
+/// join dropped whose `ON` is the tallest chain; one made inner under the tallest `WHERE`,
+/// which can fail and waits; and a `UNION` of 2,000 arms each of another constant, made a
+/// `UNION ALL`.
+fn proofs() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        format!("SELECT count(*){} FROM t", " + count(*)".repeat(n))
+    });
+    out.push(("a chain of the same aggregate", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT DISTINCT i{} AS a, id FROM k WHERE id = 0 ORDER BY a",
+            " + i".repeat(n)
+        )
+    });
+    out.push((
+        "an alias of a chain of `+` as a DISTINCT's item and a sort key that go",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(200, |n| {
+        let chain = format!("i{}", " + i".repeat(n));
+        format!(
+            "SELECT i FROM u v WHERE v.i <= (SELECT {chain} FROM u) AND v.i >= (SELECT {chain} FROM u)"
+        )
+    });
+    out.push(("two subqueries the same of a chain of `+`", n, text));
+    let (n, text) = tallest(20, |n| {
+        let chain = format!("i{}", " + i".repeat(100));
+        let open = "EXISTS (SELECT 1 FROM u WHERE ".repeat(n);
+        format!(
+            "SELECT i FROM u v WHERE {open}(SELECT {chain} FROM u) = (SELECT {chain} FROM u){}",
+            ")".repeat(n)
+        )
+    });
+    out.push(("EXISTS nested, over two subqueries the same", n, text));
+    let (n, text) = tallest(20, |n| {
+        let open = "EXISTS (SELECT DISTINCT i FROM u WHERE ".repeat(n);
+        let close = " UNION SELECT i FROM t)".repeat(n);
+        format!("SELECT i FROM u v WHERE {open}o{close}")
+    });
+    out.push(("EXISTS nested, of a DISTINCT and a plain UNION", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT u.i FROM u LEFT JOIN k ON k.id = u.i AND u.o{}",
+            " BETWEEN u.o AND u.o".repeat(n)
+        )
+    });
+    out.push(("a LEFT join dropped, its ON a chain of BETWEEN", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT u.i FROM u LEFT JOIN k ON k.i = u.i WHERE k.i{} = 0",
+            " + k.i".repeat(n)
+        )
+    });
+    out.push(("a LEFT join made inner, its WHERE a chain of `+`", n, text));
+    // Each level's pass reads the facts of the level under it (`known::of`), drops its
+    // `LEFT` join and keeps its `DISTINCT` and its sort, which the level above reads.
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{} w",
+            "(SELECT DISTINCT w.i, w.o FROM ".repeat(n),
+            " w LEFT JOIN k ON k.id = w.i ORDER BY w.i)".repeat(n)
+        )
+    });
+    out.push((
+        "subqueries in FROM nested, each sorted, a DISTINCT and a LEFT join",
+        n,
+        text,
+    ));
+    let arms: Vec<String> = (0..2_000)
+        .map(|k| format!("SELECT {k}, id FROM k"))
+        .collect();
+    let text = format!("{} LIMIT 1", arms.join(" UNION "));
+    out.push(("a UNION of 2,000 arms of constants", 2_000, text));
     out
 }
 
@@ -1125,6 +1210,21 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("a chain of equalities of two columns", 127),
             ("a HAVING on a key: a constant of a chain of `+`", 126),
             ("a HAVING on a key: a chain of `+` over the key", 126),
+            ("a chain of the same aggregate", 127),
+            (
+                "an alias of a chain of `+` as a DISTINCT's item and a sort key that go",
+                127
+            ),
+            ("two subqueries the same of a chain of `+`", 124),
+            ("EXISTS nested, over two subqueries the same", 15),
+            ("EXISTS nested, of a DISTINCT and a plain UNION", 16),
+            ("a LEFT join dropped, its ON a chain of BETWEEN", 126),
+            ("a LEFT join made inner, its WHERE a chain of `+`", 126),
+            (
+                "subqueries in FROM nested, each sorted, a DISTINCT and a LEFT join",
+                16
+            ),
+            ("a UNION of 2,000 arms of constants", 2_000),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.
@@ -1141,6 +1241,21 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
         )
         .unwrap();
     }
+    // `k`, `t` with `id` its key (`docs/sql-proofs-plan.md`, section 18).
+    let create = "CREATE TABLE k (id INTEGER PRIMARY KEY, i INTEGER, o BOOLEAN, s TEXT)";
+    let create = sql::prepare(create).unwrap();
+    sql::execute(&mut tx, &create, &Params::new()).unwrap();
+    let table = tx.table("k").unwrap().unwrap();
+    tx.insert(
+        &table,
+        &[
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Boolean(true),
+            Value::text("a"),
+        ],
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(stack())

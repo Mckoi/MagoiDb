@@ -291,3 +291,36 @@ test inferred-conditions {
         'output: id INTEGER = id'
     }
 }
+
+# The proofs on one table (docs/sql-proofs-plan.md, sections 7 and 8): a DISTINCT of a
+# key a plain query, its index read in its order; a sort key on a fixed column, and one
+# past the key.
+@setup t
+test the-proofs {
+    EXPLAIN SELECT DISTINCT id, b FROM t ORDER BY id, b LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort id'
+        '    search t'
+        '      index t_pkey: all'
+        '      ids: index order'
+        'output: id INTEGER = id, b TEXT = b'
+    }
+    EXPLAIN SELECT id FROM t WHERE a = 1 ORDER BY a, id;
+    @columns plan TEXT
+    @rows ordered {
+        'sort id'
+        '  search t'
+        '    index t_ac: a = 1'
+        '    ids: sorted'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id, b FROM t ORDER BY id, b;
+    @columns plan TEXT
+    @rows ordered {
+        'sort id'
+        '  scan t'
+        'output: id INTEGER = id, b TEXT = b'
+    }
+}

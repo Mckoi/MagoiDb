@@ -15,10 +15,16 @@
 //!   turn; then each group's aggregates (a `sum` outside `i64`), in the keys' order;
 //!   then the `HAVING` of every group; then the sort keys (for a `DISTINCT`, each row's
 //!   outputs and, for a result row not met before, its sort keys).
-//! - **The indexed twin gives the scan's rows, in the scan's order**, at a factor of
-//!   0, of `WALK_FACTOR` and of `u64::MAX`, ties at a `LIMIT`'s edge included (section
-//!   13); where the scan fails, an error some row gives, or the rows of the reference
-//!   that passes over a row whose `WHERE` fails.
+//! - **The scan with the proofs** (`docs/sql-proofs-plan.md`, section 19): aggregates
+//!   merged and the sort by a grouping's keys fire on these tables, which have no key. It
+//!   gives the reference's rows in its order, or, where a `DISTINCT` was proved away, the
+//!   same rows as a set, and with a window as many rows, each of the rows of the
+//!   statement without its window; it fails only where the reference fails, and may run
+//!   where it fails (a sort key left out).
+//! - **The indexed twin gives the scan's rows, in the scan's order**, the proofs on in
+//!   both, at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`, ties at a `LIMIT`'s edge
+//!   included (section 13); where the scan fails, an error some row gives, or the rows of
+//!   the reference that passes over a row whose `WHERE` fails.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -37,6 +43,7 @@ use crate::test_support::{Rng, reference_cmp};
 /// A call of an aggregate: its name, its argument (`None` for `count(*)`), whether
 /// `DISTINCT` is written inside, whether its TEXT values are compared under `nocase`,
 /// and its span once written.
+#[derive(Clone)]
 struct Agg {
     f: &'static str,
     arg: Option<E>,
@@ -47,6 +54,7 @@ struct Agg {
 
 /// A select item: an aggregate (its place among the query's), a column outside one,
 /// or an expression of `model`'s, of the shown row's columns in an aggregate query.
+#[derive(Clone)]
 enum Item {
     Agg(usize),
     Col(usize),
@@ -54,6 +62,7 @@ enum Item {
 }
 
 /// What a `HAVING` compares with its constant.
+#[derive(Clone)]
 enum Operand {
     Agg(usize),
     Col(usize),
@@ -62,6 +71,7 @@ enum Operand {
 }
 
 /// A sort key: a select item by its alias, an aggregate, or an expression.
+#[derive(Clone)]
 enum SortKey {
     Alias(usize),
     Agg(usize),
@@ -69,6 +79,7 @@ enum SortKey {
 }
 
 /// A random query.
+#[derive(Clone)]
 struct Query {
     distinct: bool,
     grouped: bool,
@@ -727,6 +738,20 @@ struct Seen {
     /// Plans a conjunct of whose `HAVING` moved to the `WHERE`
     /// (`docs/sql-conditions-plan.md`, section 10).
     moved: u64,
+    /// The scans with the proofs each of their rules fired on
+    /// (`docs/sql-proofs-plan.md`): aggregates merged, a `DISTINCT` proved away, sort
+    /// keys dropped; and those that ran where the reference failed.
+    merged: u64,
+    distinct_proved: u64,
+    keys_dropped: u64,
+    proved_ran_where_reference_failed: u64,
+}
+
+/// `rows` sorted, so that two lists of the same rows compare as sets.
+fn sorted(rows: &[Vec<Value>]) -> Vec<String> {
+    let mut all: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
+    all.sort();
+    all
 }
 
 /// Whether `q`'s `HAVING`, if it has one, holds for a group showing `row` whose
@@ -854,6 +879,53 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         if q.grouped && scan.as_ref().is_ok_and(|r| r.len() > 1) {
             seen.several_groups += 1;
         }
+        // The scan with the proofs, against the reference (`docs/sql-proofs-plan.md`,
+        // section 19).
+        note::rules();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let fired = note::rules();
+        seen.merged += u64::from(fired[Rule::Merged as usize] > 0);
+        seen.distinct_proved += u64::from(fired[Rule::Distinct as usize] > 0);
+        seen.keys_dropped += u64::from(fired[Rule::Keys as usize] > 0);
+        let proved = result(exec::run(&mut tx, plan), &text);
+        match (&scan, &proved) {
+            (Ok(want), Ok(got)) if fired[Rule::Distinct as usize] == 0 => {
+                assert_eq!(got, want, "{text}, with the proofs");
+            }
+            (Ok(want), Ok(got)) => match q.window {
+                None => assert_eq!(sorted(got), sorted(want), "{text}, with the proofs"),
+                Some((offset, count)) => {
+                    let whole = Query {
+                        window: None,
+                        ..q.clone()
+                    };
+                    let Ok(all) = reference(&whole, &rows, false, false) else {
+                        panic!("{text}: no window, and the reference fails");
+                    };
+                    let n = (count as usize).min(all.len().saturating_sub(offset as usize));
+                    assert_eq!(got.len(), n, "{text}, with the proofs");
+                    let mut left = sorted(&all);
+                    for row in got {
+                        let at = left.iter().position(|r| *r == format!("{row:?}"));
+                        left.remove(at.unwrap_or_else(|| panic!("{text}: {row:?}")));
+                    }
+                }
+            },
+            (Ok(_), Err(f)) => panic!("{text}: with the proofs, failed where it ran: {f:?}"),
+            // A statement that fails today may run where a rule took an evaluation away
+            // (stage 1's `HAVING` on a key moved to the `WHERE` among them).
+            (Err(_), Ok(_)) => {
+                assert!(
+                    [Rule::Having, Rule::Merged, Rule::Distinct, Rule::Keys]
+                        .iter()
+                        .any(|&r| fired[r as usize] > 0),
+                    "{text}: with the proofs, ran where the reference failed and no rule fired"
+                );
+                seen.proved_ran_where_reference_failed += 1;
+            }
+            (Err(_), Err(_)) => {}
+        }
+        let scan = proved;
         // The indexed twin, three ways.
         let prepared = sql::prepare(&on_index).unwrap();
         note::rules();
@@ -910,5 +982,9 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.moved > 50, "{seen:?}");
+    assert!(
+        seen.merged > 20 && seen.distinct_proved > 20 && seen.keys_dropped > 20,
+        "{seen:?}"
+    );
     facts.require("group_oracle", &["not null", "unique", "one row", "order"]);
 }

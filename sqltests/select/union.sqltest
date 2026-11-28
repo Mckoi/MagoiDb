@@ -284,3 +284,41 @@ test the-number-of-columns {
                                                                                    ^
     @error Invalid "the SELECTs of a UNION give different numbers of columns"
 }
+
+# A UNION whose arms share no row and give their own rows once is a UNION ALL
+# (docs/sql-proofs-plan.md, section 11): the same rows, in the same order.
+@setup tu
+test a-union-that-holds-no-row {
+    SELECT 't', id FROM t UNION SELECT 'u', id FROM u;
+    @columns "'t'" TEXT, id INTEGER
+    @rows {
+        't', 1
+        't', 2
+        't', 3
+        't', 4
+        't', 5
+        'u', 1
+        'u', 2
+        'u', 3
+        'u', 4
+    }
+    SELECT id FROM t WHERE id < 3 UNION SELECT id FROM t WHERE id >= 3;
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+    }
+    # Arms that meet in one value: 3 given once.
+    SELECT id FROM t WHERE id <= 3 UNION SELECT id FROM t WHERE id >= 3;
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+        5
+    }
+}

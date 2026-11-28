@@ -719,3 +719,60 @@ fn compounds_as_sqlite_gave_them() {
         );
     }
 }
+
+/// Statements the proofs rewrite (`docs/sql-proofs-plan.md`, section 19): a `DISTINCT`
+/// proved away (section 7), and what a subquery's holder does not read (section 9), each
+/// with the rows SQLite 3.50.4 gave for it (through Python's `sqlite3`, 28 November 2026),
+/// as a set, and the same rows with stage 1's rewrites alone.
+#[test]
+fn the_proofs_as_sqlite_gave_them() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_proofs");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let cases: Vec<(&str, Vec<Vec<Option<i64>>>)> = vec![
+        (
+            "SELECT DISTINCT id, x FROM a ORDER BY id, x LIMIT 2",
+            vec![vec![s(1), s(10)], vec![s(2), s(20)]],
+        ),
+        (
+            "SELECT DISTINCT b.id, b.y FROM b WHERE b.y > 150",
+            vec![vec![s(2), s(200)], vec![s(3), s(300)], vec![s(4), s(400)]],
+        ),
+        (
+            "SELECT id FROM a WHERE EXISTS (SELECT DISTINCT y FROM b WHERE b.a_id = a.id ORDER BY y)",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE EXISTS (SELECT y FROM b WHERE b.a_id = a.id \
+             UNION SELECT z FROM c WHERE c.id = a.id)",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id FROM a WHERE id IN (SELECT a_id FROM b ORDER BY y)",
+            vec![vec![s(1)], vec![s(2)]],
+        ),
+        (
+            "SELECT id, (SELECT y FROM b WHERE b.id = a.id ORDER BY y) FROM a",
+            vec![vec![s(1), s(100)], vec![s(2), s(200)], vec![s(3), s(300)]],
+        ),
+        (
+            "SELECT t.a_id, a.x FROM (SELECT a_id, y FROM b ORDER BY y DESC) t \
+             JOIN a ON a.id = t.a_id",
+            vec![vec![s(1), s(10)], vec![s(1), s(10)], vec![s(2), s(20)]],
+        ),
+    ];
+    let stage_1 = crate::sql::plan::Choices {
+        rewrites: crate::sql::plan::Rewrites::Conditions,
+        ..crate::sql::plan::Choices::default()
+    };
+    let sorted = |mut rows: Vec<Vec<Value>>| {
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
+    };
+    for (text, want) in &cases {
+        let want: Vec<Vec<Value>> = sorted(want.iter().map(|r| row(r)).collect());
+        assert_eq!(sorted(query(&mut tx, text)), want, "{text}");
+        let before = super::support::rows_with(&mut tx, text, &stage_1, 0, u64::MAX).unwrap();
+        assert_eq!(sorted(before), want, "{text}: stage 1 alone");
+    }
+}

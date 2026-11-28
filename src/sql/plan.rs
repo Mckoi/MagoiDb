@@ -21,6 +21,7 @@ pub(super) mod index;
 pub(super) mod join;
 pub(super) mod known;
 mod order;
+mod proofs;
 pub(super) mod query;
 mod schema;
 pub(super) mod union;
@@ -296,20 +297,29 @@ impl Choices {
     }
 
     /// Whether a block's conditions are rewritten (`docs/sql-conditions-plan.md`, section
-    /// 14): where the rewrites are on and the statement is not the reference, which is
-    /// planned as written.
+    /// 14): where the rewrites are on, with the proofs or without, and the statement is not
+    /// the reference, which is planned as written.
     pub(in crate::sql) fn rewrites(&self) -> bool {
+        matches!(self.rewrites, Rewrites::On | Rewrites::Conditions) && !self.scanned()
+    }
+
+    /// Whether the pass's rules prove work away (`docs/sql-proofs-plan.md`, section 3):
+    /// where the rewrites are on whole and the statement is not the reference.
+    pub(in crate::sql) fn proofs(&self) -> bool {
         self.rewrites == Rewrites::On && !self.scanned()
     }
 }
 
-/// The rewrites of a block's conditions (`docs/sql-conditions-plan.md`, section 14).
+/// The rewrites of a block (`docs/sql-conditions-plan.md`, section 14;
+/// `docs/sql-proofs-plan.md`, section 3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::sql) enum Rewrites {
-    /// Rewritten, but in the reference.
+    /// Its conditions rewritten and its work proved away, but in the reference.
     #[default]
     On,
+    /// Its conditions rewritten alone: a plan as it was before the proofs.
+    Conditions,
     /// Planned as written, the reads chosen: a plan as it was before the rewrites.
     Off,
 }
@@ -403,6 +413,15 @@ impl Source {
             Source::Table(table, _) => table.name(),
             Source::System(table, _) => table.name(),
             Source::Derived(derived) => &derived.name,
+        }
+    }
+
+    /// How many columns it has.
+    pub(super) fn width(&self) -> usize {
+        match self {
+            Source::Table(table, _) => table.columns().len(),
+            Source::System(table, _) => table.columns().len(),
+            Source::Derived(derived) => derived.columns.len(),
         }
     }
 
@@ -650,20 +669,20 @@ pub(in crate::sql) fn bound_of<C: Connector>(
     query::bound(&cx, query, grouped, Around::Nothing(&mut uses))
 }
 
-/// The read half of `blocks`, [`bound_of`] `prepared`, for the tests.
+/// The read half of `blocks`, [`bound_of`] `prepared`, by `choices`, for the tests.
 #[cfg(test)]
 pub(in crate::sql) fn read_of<C: Connector>(
     tx: &Tx<C>,
     prepared: &super::Prepared,
     blocks: block::Blocks,
+    choices: &Choices,
 ) -> Result<Node, Error> {
     let params = Params::new();
-    let choices = Choices::default();
     let cx = Cx {
         tx,
         text: &prepared.sql,
         params: &params,
-        choices: &choices,
+        choices,
     };
     block::read(&cx, blocks, &mut block::Done::new())
 }

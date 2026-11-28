@@ -170,6 +170,53 @@ impl Layout {
         order
     }
 
+    /// The second layout (`docs/sql-proofs-plan.md`, section 15), where it differs from
+    /// this one: each table of a run written after a `LEFT` join's table put in the run
+    /// before that table, where it is joined by `JOIN` or a comma (a `CROSS JOIN` keeps its
+    /// place) and no conjunct of its own `ON`, among `conjuncts`, reads the `LEFT` join's
+    /// table; none where a `RIGHT` join is written. `(a LEFT JOIN b ON p) JOIN c ON q` gives
+    /// the rows of `(a JOIN c ON q) LEFT JOIN b ON p` where `q` reads no column of `b`: the
+    /// inner join keeps or multiplies a row of `a` whatever `b` gave it. The sources, their
+    /// groups and every expression are as written: only the segments move.
+    pub(in crate::sql) fn crossed(&self, conjuncts: &[Conjunct]) -> Option<Layout> {
+        if self.joined.contains(&Joined::Right) {
+            return None;
+        }
+        let mut segments = self.segments.clone();
+        let mut changed = false;
+        for i in 1..segments.len().saturating_sub(1) {
+            let Segment::Outer(t) = segments[i] else {
+                continue;
+            };
+            let (Segment::Run(_), Segment::Run(after)) = (&segments[i - 1], &segments[i + 1])
+            else {
+                continue;
+            };
+            let reads_t =
+                |m: usize| (conjuncts.iter()).any(|c| c.on == Some(m) && c.reads.contains(&t));
+            let (moved, kept): (Vec<usize>, Vec<usize>) = (after.iter()).partition(|&&m| {
+                matches!(self.joined[m], Joined::Inner | Joined::Comma) && !reads_t(m)
+            });
+            if moved.is_empty() {
+                continue;
+            }
+            changed = true;
+            if let Segment::Run(before) = &mut segments[i - 1] {
+                before.extend(moved);
+            }
+            segments[i + 1] = Segment::Run(kept);
+        }
+        if !changed {
+            return None;
+        }
+        segments.retain(|s| !matches!(s, Segment::Run(run) if run.is_empty()));
+        Some(Layout {
+            segments,
+            groups: self.groups.clone(),
+            joined: self.joined.clone(),
+        })
+    }
+
     /// Whether `order`, sources' places in the order of the loops, is one the layout
     /// allows: each segment's tables in its place, a run's in any order but that a
     /// `CROSS JOIN`'s table comes after every table of its run written before it.
@@ -219,6 +266,11 @@ pub(in crate::sql) struct Conjunct {
     pub(in crate::sql) family: Option<usize>,
     /// An equality's class, written or inferred, among the join's.
     pub(in crate::sql) class: Option<usize>,
+    /// The sources it waits for besides those it reads (`docs/sql-proofs-plan.md`, section
+    /// 13): a conjunct that can fail of an outer join made inner, which is placed at the
+    /// latest of them all, and there as a joining conjunct, evaluated after the `ON`'s
+    /// conjuncts placed with it, on no more rows than the outer join evaluated it on.
+    pub(in crate::sql) waits: Vec<usize>,
 }
 
 impl Conjunct {
@@ -231,7 +283,14 @@ impl Conjunct {
             inferred: false,
             family: None,
             class: None,
+            waits: Vec::new(),
         }
+    }
+
+    /// The sources whose rows it must see before it is evaluated: those it reads, and
+    /// those it waits for.
+    pub(in crate::sql) fn needs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.reads.iter().chain(&self.waits).copied()
     }
 }
 
@@ -280,7 +339,7 @@ pub(in crate::sql) fn places(
             // The latest place among the tables it reads: (position, 0) at a table's
             // own place, (position, rank) once a group ending there is finished.
             let mut latest: Option<(usize, usize, Option<usize>)> = None;
-            for &r in &c.reads {
+            for r in c.needs() {
                 let waits = (0..layout.groups.len())
                     .filter(|g| !inside.contains(g) && layout.groups[*g].members.contains(&r))
                     .map(|g| (spans[g].1, rank(g), Some(g)))
@@ -439,6 +498,7 @@ pub(super) fn planned<C: Connector>(
         order: tail.order,
         window: tail.window,
         by_row_id: false,
+        ordered: false,
     };
     Ok(Planned {
         blocks: Blocks::One(Box::new(block)),
@@ -468,23 +528,59 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         window,
         ..
     } = block;
-    let layout = Layout::of(&joined);
-    conditions::joined(&mut conjuncts, &layout, &starts, choices.rewrites());
+    let written = Layout::of(&joined);
+    conditions::joined(
+        &mut conjuncts,
+        &written,
+        &starts,
+        choices.rewrites(),
+        choices.proofs(),
+    );
+    // The second layout (`docs/sql-proofs-plan.md`, section 15): with the proofs, and for an
+    // order given that only it allows.
+    let given_needs = matches!(&choices.order, LoopOrder::Given(o) if !written.allows(o));
+    let second = match choices.proofs() || given_needs {
+        true => written.crossed(&conjuncts),
+        false => None,
+    };
     let needs_lengths = choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
     let lengths = match (&choices.lengths, needs_lengths) {
         (Some(given), _) => given.clone(),
         (None, true) => choose::lengths(tx, &sources)?,
         (None, false) => vec![0; sources.len()],
     };
-    let problem = Problem::new(&sources, &starts, &layout, &conjuncts, &lengths, collations);
-    let loops = match &choices.order {
-        LoopOrder::Chosen => problem.order(),
-        LoopOrder::Written => layout.written(),
-        LoopOrder::Given(order) => {
-            assert!(layout.allows(order), "an order the runs allow: {order:?}");
-            order.clone()
+    let problem = Problem::new(
+        &sources, &starts, &written, &conjuncts, &lengths, collations,
+    );
+    let other = (second.as_ref())
+        .map(|second| Problem::new(&sources, &starts, second, &conjuncts, &lengths, collations));
+    // The layout and the loops: with the order chosen, each layout's best, the cheaper
+    // taken, the written one of equal costs; with the order written, the written layout's;
+    // with an order given, the first layout that allows it.
+    let (layout, problem, loops) = match (&choices.order, &other) {
+        (LoopOrder::Chosen, Some(crossed)) => {
+            let (a, b) = (problem.order(), crossed.order());
+            if crossed.costed(&b).0 < problem.costed(&a).0 {
+                (second.as_ref().expect("the second layout"), crossed, b)
+            } else {
+                (&written, &problem, a)
+            }
         }
+        (LoopOrder::Chosen, None) => (&written, &problem, problem.order()),
+        (LoopOrder::Written, _) => (&written, &problem, written.written()),
+        (LoopOrder::Given(order), _) if written.allows(order) => {
+            (&written, &problem, order.clone())
+        }
+        (LoopOrder::Given(order), Some(crossed)) => {
+            let second = second.as_ref().expect("the second layout");
+            assert!(second.allows(order), "an order the runs allow: {order:?}");
+            (second, crossed, order.clone())
+        }
+        (LoopOrder::Given(order), None) => panic!("an order the runs allow: {order:?}"),
     };
+    if !std::ptr::eq(layout, &written) {
+        crate::sql::exec::note::fired(crate::sql::exec::note::Rule::Crossed);
+    }
     #[cfg(test)]
     crate::sql::exec::note::estimated(problem.costed(&loops).0);
     let looked_up = match choices.reads {
@@ -505,7 +601,7 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         .map(|c| c.bound.clone())
         .collect();
     let (steps, fills) = steps(
-        &layout,
+        layout,
         &loops,
         conjuncts,
         sources,
@@ -558,7 +654,8 @@ fn steps(
             .filter(|(_, place)| **place == Place::At(p))
             .map(|(c, _)| c)
             .collect();
-        let is_own = |c: &Conjunct| c.reads.iter().all(|&r| r == w);
+        // A conjunct that waits is a joining one, evaluated after those of its table.
+        let is_own = |c: &Conjunct| c.waits.is_empty() && c.reads.iter().all(|&r| r == w);
         let start = starts[w];
         let source = sources[w].clone();
         let table = match (&source, scanned) {

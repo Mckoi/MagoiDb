@@ -132,3 +132,44 @@ test a-subquery-in-from {
         'output: c INTEGER = c'
     }
 }
+
+# The proofs over subqueries (docs/sql-proofs-plan.md, sections 9 and 10): an EXISTS's sort
+# keys and DISTINCT left out before its read; an IN's sort keys; two subqueries alike, one
+# number.
+@setup t
+test the-proofs {
+    EXPLAIN SELECT id FROM t WHERE EXISTS (SELECT DISTINCT v FROM u WHERE u.k = t.a ORDER BY v);
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: EXISTS (subquery 0)'
+        '    subquery 0, run for each row'
+        '      search u'
+        '        index u_k, made when the read opens: k = outer(a)'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a IN (SELECT k FROM u ORDER BY v);
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  filter: a IN (subquery 0)'
+        '    subquery 0, run at most once'
+        '      scan u'
+        '      output: k INTEGER = k'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE a > (SELECT min(k) FROM u) AND id > (SELECT min(k) FROM u);
+    @columns plan TEXT
+    @rows ordered {
+        'search t'
+        '  index t_pkey, made when the read opens: id > (subquery 0)'
+        '    subquery 0, run at most once'
+        '      group'
+        '        aggregates: min(k)'
+        '        shows: the row of min(k)'
+        '        scan u'
+        '      output: "min(k)" INTEGER = min(k)'
+        '  filter: a > (subquery 0)'
+        'output: id INTEGER = id'
+    }
+}

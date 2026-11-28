@@ -341,3 +341,40 @@ test inferred-conditions {
         3, NULL, NULL
     }
 }
+
+# The proofs' outer joins (docs/sql-proofs-plan.md, sections 12 to 15): a LEFT join whose
+# table nothing reads and its ON pins, dropped; one the WHERE refuses the NULLs of, made
+# inner; the WHERE lent to an ON; a table read across a LEFT join; rows as SQLite gave
+# them, as a set.
+@setup abc
+test the-proofs-joins {
+    SELECT a.id, a.x FROM a LEFT JOIN b ON b.id = a.id;
+    @columns id INTEGER, x INTEGER
+    @rows {
+        1, 10
+        2, 20
+        3, 30
+    }
+    SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id LEFT JOIN c ON c.b_id = b.id WHERE c.z > 6;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+        2, 3, 2
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.y <> 200 WHERE 100 / (b.y - 200) < 0;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+    }
+    SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.id = 1;
+    @columns id INTEGER, id INTEGER
+    @rows {
+        1, 1
+        1, 2
+    }
+    SELECT a.id, c.id, b.id FROM a LEFT JOIN c ON c.b_id = a.id JOIN b ON b.a_id = a.id AND b.id = 1;
+    @columns id INTEGER, id INTEGER, id INTEGER
+    @rows {
+        1, 1, 1
+    }
+}

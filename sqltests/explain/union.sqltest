@@ -58,3 +58,36 @@ test the-tail {
         'output: id INTEGER, a INTEGER'
     }
 }
+
+# A UNION proved a UNION ALL (docs/sql-proofs-plan.md, section 11).
+@setup t
+test a-union-proved-a-union-all {
+    EXPLAIN SELECT 't', id FROM t UNION SELECT 'u', id FROM u;
+    @columns plan TEXT
+    @rows ordered {
+        'union all'
+        '  arm 1'
+        '    scan t'
+        '    output: "''t''" TEXT = ''t'', id INTEGER = id'
+        '  arm 2'
+        '    scan u'
+        '    output: "''u''" TEXT = ''u'', id INTEGER = id'
+        'output: "''t''" TEXT, id INTEGER'
+    }
+    EXPLAIN SELECT id FROM t WHERE id < 2 UNION SELECT id FROM t WHERE id >= 2;
+    @columns plan TEXT
+    @rows ordered {
+        'union all'
+        '  arm 1'
+        '    search t'
+        '      index t_pkey: id > NULL AND id < 2'
+        '      ids: sorted'
+        '    output: id INTEGER = id'
+        '  arm 2'
+        '    search t'
+        '      index t_pkey: id >= 2'
+        '      ids: sorted'
+        '    output: id INTEGER = id'
+        'output: id INTEGER'
+    }
+}

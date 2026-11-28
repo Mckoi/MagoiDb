@@ -1240,8 +1240,14 @@ fn each_scope_of_a_join() {
             ],
         ),
     ];
+    // Stage 1's scopes alone: the proofs lend the `WHERE` to an `ON` and make an outer
+    // join the `WHERE` refuses the NULLs of an inner one (`docs/sql-proofs-plan.md`,
+    // sections 13 and 14).
     for (text, order, lines) in cases {
-        let choices = super::joins::given(order, Reads::Chosen);
+        let choices = Choices {
+            rewrites: Rewrites::Conditions,
+            ..super::joins::given(order, Reads::Chosen)
+        };
         let plan = plan_with(&tx, text, &choices);
         assert_eq!(
             super::support::check_text(&plan),

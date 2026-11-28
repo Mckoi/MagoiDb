@@ -17,7 +17,7 @@
 use sqlparse::ast::LogicalOp;
 
 use super::index::{self, Picked};
-use super::join::{Conjunct, Layout, and};
+use super::join::{Conjunct, Layout, Segment, and};
 use super::{Access, Group, Key};
 use crate::model::tables::{Collations, Table};
 use crate::sql::exec::note::{self, Rule};
@@ -104,22 +104,30 @@ pub(super) fn kept_out(inferred: &[Bound], filter: Option<&Bound>) {
 /// then the `WHERE`'s, where `rewrites` says, in the scopes of `layout`: a factor of an
 /// `ON`'s or the `WHERE`'s `OR` a conjunct of it, its reads found by `starts`, where each
 /// source's columns start in the joined row; and the conditions each scope infers put
-/// after the written ones, with each written equality's class and each family. Not
-/// inlined, as [`picked`] is not.
+/// after the written ones, with each written equality's class and each family. A factor
+/// keeps its `OR`'s `waits` (`docs/sql-proofs-plan.md`, section 13). Where `lend` says, the
+/// scope of exactly one group is lent conditions of the block's (section 14, [`lent`]).
+/// Not inlined, as [`picked`] is not.
 #[inline(never)]
 pub(super) fn joined(
     conjuncts: &mut Vec<Conjunct>,
     layout: &Layout,
     starts: &[usize],
     rewrites: bool,
+    lend: bool,
 ) {
     if !rewrites {
         return;
     }
-    for Conjunct { bound, on, .. } in std::mem::take(conjuncts) {
+    for Conjunct {
+        bound, on, waits, ..
+    } in std::mem::take(conjuncts)
+    {
         for bound in factored(bound, false).into_iter().map(one_column) {
             let reads = reads_of(&bound, starts);
-            conjuncts.push(Conjunct::written(bound, on, reads));
+            let mut conjunct = Conjunct::written(bound, on, reads);
+            conjunct.waits = waits.clone();
+            conjuncts.push(conjunct);
         }
     }
     // The scopes (section 8): the block's, the `WHERE` and every `ON` inside no group;
@@ -135,11 +143,21 @@ pub(super) fn joined(
     let mut classes = 0;
     let mut made = Vec::new();
     for (set, members) in &scopes {
-        let scope: Vec<&Bound> = members.iter().map(|&i| &conjuncts[i].bound).collect();
+        // The conditions of the block's scope lent to this one, after its own.
+        let lent = match (lend, set.as_slice()) {
+            (true, &[g]) => lent(conjuncts, &scopes[0].1, layout, starts, g),
+            _ => Vec::new(),
+        };
+        let all: Vec<usize> = members.iter().chain(&lent).copied().collect();
+        let scope: Vec<&Bound> = all.iter().map(|&i| &conjuncts[i].bound).collect();
         let Inferences {
             inferred,
             classes: of,
         } = inferred(&scope);
+        if (inferred.iter()).any(|i| matches!(i.kind, Kind::Copy { of, .. } if of >= members.len()))
+        {
+            note::fired(Rule::Lent);
+        }
         // The `on` an inferred condition carries: the block's are the `WHERE`'s; a group's,
         // the first equality's of its class, which is inside what every `ON` of the scope
         // is.
@@ -152,7 +170,7 @@ pub(super) fn joined(
         };
         for i in inferred {
             let (on, family, class) = match i.kind {
-                Kind::Copy { of: at, class } => (on_of(class), Some(members[at]), None),
+                Kind::Copy { of: at, class } => (on_of(class), Some(all[at]), None),
                 Kind::Equality { class: k } => (on_of(k), None, Some(classes + k)),
             };
             let reads = reads_of(&i.bound, starts);
@@ -165,6 +183,7 @@ pub(super) fn joined(
                 inferred: true,
                 family,
                 class,
+                waits: Vec::new(),
             });
         }
         for (&m, k) in members.iter().zip(&of) {
@@ -178,6 +197,46 @@ pub(super) fn joined(
         }
     }
     conjuncts.extend(made);
+}
+
+/// The conditions of the block's scope, among `block` (the places of its conjuncts), lent
+/// to the scope of the one group `g` (`docs/sql-proofs-plan.md`, section 14): each
+/// condition of constants on a column of a source that is a member of no group and that
+/// every order the layout allows reads before every member of `g`. Such a condition is
+/// evaluated at its source, before the group is entered, so that every row that reaches
+/// the group makes it TRUE: a copy of it through an equality of the group's `ON` refuses
+/// no row the `ON` matched for a row that reached it, and the fills are what they were.
+fn lent(
+    conjuncts: &[Conjunct],
+    block: &[usize],
+    layout: &Layout,
+    starts: &[usize],
+    g: usize,
+) -> Vec<usize> {
+    let segment = |w: usize| {
+        (layout.segments.iter())
+            .position(|s| match s {
+                Segment::Run(run) => run.contains(&w),
+                Segment::Outer(t) => *t == w,
+            })
+            .expect("every source is in a segment")
+    };
+    let first_member = (layout.groups[g].members.iter())
+        .map(|&m| segment(m))
+        .min()
+        .expect("a group has a member");
+    let in_no_group = |w: usize| !layout.groups.iter().any(|h| h.members.contains(&w));
+    (block.iter().copied())
+        .filter(|&i| {
+            let Some((p, _)) = condition(&conjuncts[i].bound) else {
+                return false;
+            };
+            let source = (starts.iter())
+                .rposition(|&s| s <= p)
+                .expect("a column's source");
+            in_no_group(source) && segment(source) < first_member
+        })
+        .collect()
 }
 
 /// The places of the sources whose columns `bound` reads, each once and in order, the
@@ -391,32 +450,7 @@ fn moved(bound: &Bound, from: usize, to: usize) -> Bound {
 /// each two members no written equality joins, compared as the class's are, at the span
 /// of its first; none the same as a conjunct of the scope or one inferred before it.
 pub(in crate::sql) fn inferred(scope: &[&Bound]) -> Inferences {
-    let mut classes: Vec<Class<'_>> = Vec::new();
-    for (i, conjunct) in scope.iter().enumerate() {
-        let Some((p, q, by)) = equality(conjunct) else {
-            continue;
-        };
-        let of = |c: usize, classes: &[Class<'_>]| {
-            (classes.iter()).position(|k| k.by == by && k.members.contains(&c))
-        };
-        match (of(p, &classes), of(q, &classes)) {
-            (Some(a), Some(b)) if a != b => {
-                let (keep, gone) = (a.min(b), a.max(b));
-                let gone = classes.remove(gone);
-                classes[keep].members.extend(gone.members);
-                classes[keep].first = classes[keep].first.min(gone.first);
-            }
-            (Some(_), Some(_)) => {}
-            (Some(a), None) => classes[a].members.push(q),
-            (None, Some(b)) => classes[b].members.push(p),
-            (None, None) => classes.push(Class {
-                by,
-                members: vec![p, q],
-                first: i,
-            }),
-        }
-    }
-    classes.sort_by_key(|k| k.first);
+    let classes = classes_of(scope);
     let class_of =
         |by: &By, c: usize| (classes.iter()).position(|k| k.by == by && k.members.contains(&c));
     let classes_of_conjuncts: Vec<Option<usize>> = (scope.iter())
@@ -484,6 +518,47 @@ pub(in crate::sql) fn inferred(scope: &[&Bound]) -> Inferences {
         inferred,
         classes: classes_of_conjuncts,
     }
+}
+
+/// The classes of the equalities of `scope` (section 8), each with the `By` its
+/// equalities compare by and its members, the columns, in the order first met: what
+/// [`inferred`] infers through, in a form that infers and notes nothing, for what is
+/// known of a block's rows (`docs/sql-proofs-plan.md`, section 5).
+pub(in crate::sql) fn classes<'a>(scope: &[&'a Bound]) -> Vec<(&'a By, Vec<usize>)> {
+    (classes_of(scope).into_iter())
+        .map(|k| (k.by, k.members))
+        .collect()
+}
+
+/// The classes of the equalities of `scope`, in the order of their first equalities.
+fn classes_of<'a>(scope: &[&'a Bound]) -> Vec<Class<'a>> {
+    let mut classes: Vec<Class<'a>> = Vec::new();
+    for (i, conjunct) in scope.iter().enumerate() {
+        let Some((p, q, by)) = equality(conjunct) else {
+            continue;
+        };
+        let of = |c: usize, classes: &[Class<'_>]| {
+            (classes.iter()).position(|k| k.by == by && k.members.contains(&c))
+        };
+        match (of(p, &classes), of(q, &classes)) {
+            (Some(a), Some(b)) if a != b => {
+                let (keep, gone) = (a.min(b), a.max(b));
+                let gone = classes.remove(gone);
+                classes[keep].members.extend(gone.members);
+                classes[keep].first = classes[keep].first.min(gone.first);
+            }
+            (Some(_), Some(_)) => {}
+            (Some(a), None) => classes[a].members.push(q),
+            (None, Some(b)) => classes[b].members.push(p),
+            (None, None) => classes.push(Class {
+                by,
+                members: vec![p, q],
+                first: i,
+            }),
+        }
+    }
+    classes.sort_by_key(|k| k.first);
+    classes
 }
 
 // An `OR` (section 5).

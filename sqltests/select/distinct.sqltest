@@ -119,3 +119,75 @@ test every-output-is-made {
                     ^^^^^^^^^^^^
     @error Evaluation "division by zero"
 }
+
+# A DISTINCT whose rows differ already is left out (docs/sql-proofs-plan.md, section 7):
+# its items hold the key `id`, or one row is read, or it is an aggregate's of its keys.
+# The query is then a plain one: a LIMIT with no ORDER BY takes the rows of lowest id.
+@setup t
+test a-distinct-proved-away {
+    SELECT DISTINCT id, a FROM t;
+    @columns id INTEGER, a INTEGER
+    @rows {
+        1, 1
+        2, 2
+        3, 1
+        4, NULL
+        5, 2
+        6, NULL
+    }
+    SELECT DISTINCT id, n FROM t LIMIT 2;
+    @columns id INTEGER, n TEXT
+    @rows ordered {
+        1, 'Ann'
+        2, 'ANN'
+    }
+    SELECT DISTINCT a, n FROM t WHERE id = 5;
+    @columns a INTEGER, n TEXT
+    @rows {
+        2, 'ann'
+    }
+    SELECT DISTINCT a, count(*) FROM t GROUP BY a;
+    @columns a INTEGER, "count(*)" INTEGER
+    @rows {
+        1, 2
+        2, 2
+        NULL, 2
+    }
+    SELECT DISTINCT count(*) FROM t;
+    @columns "count(*)" INTEGER
+    @rows {
+        6
+    }
+    # Not proved away: `a` holds no key; the LIMIT takes the least `a`.
+    SELECT DISTINCT a FROM t LIMIT 1;
+    @columns a INTEGER
+    @rows ordered {
+        NULL
+    }
+}
+
+setup keyed {
+    CREATE TABLE c (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, g INTEGER, name TEXT, UNIQUE (code));
+    INSERT INTO c VALUES (1, 30, 1, 'a'), (2, 20, 1, 'b'), (3, 10, 1, 'c');
+    CREATE TABLE w (id INTEGER PRIMARY KEY, s TEXT NOT NULL, UNIQUE (s));
+    INSERT INTO w VALUES (1, 'b'), (2, 'B');
+    CREATE TABLE e (s TEXT);
+}
+
+# Kept, though its rows differ already, where their order decides a value (the proofs
+# plan's Implementation notes, the review): under a grouping, whose group shows its first
+# row, the one of least `code`; and as an arm of a plain UNION in `nocase`, which keeps
+# the first of 'b' and 'B' met, 'B' in the DISTINCT's order.
+@setup keyed
+test a-distinct-whose-order-decides-a-value {
+    SELECT g, name FROM (SELECT DISTINCT code, g, name FROM c) s GROUP BY g;
+    @columns g INTEGER, name TEXT
+    @rows {
+        1, 'c'
+    }
+    SELECT DISTINCT s FROM w UNION SELECT s COLLATE nocase FROM e;
+    @columns s TEXT
+    @rows {
+        'B'
+    }
+}

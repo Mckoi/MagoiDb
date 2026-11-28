@@ -773,9 +773,9 @@ pub(super) mod note {
         (BY_ID.replace(0), WALKED.replace(0))
     }
 
-    /// A rule of the rewrite of a block's conditions (`docs/sql-conditions-plan.md`), as
-    /// the planner notes that it fired, for the oracles to count the statements each
-    /// fired on.
+    /// A rule of the rewrite of a block's conditions (`docs/sql-conditions-plan.md`) or of
+    /// the pass's proofs (`docs/sql-proofs-plan.md`), as the planner notes that it fired,
+    /// for the oracles to count the statements each fired on.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::sql) enum Rule {
@@ -790,11 +790,35 @@ pub(super) mod note {
         Inferred,
         /// A conjunct of a `HAVING` moved to the `WHERE` (section 10).
         Having,
+        /// Aggregates written twice computed once (the proofs plan, section 6).
+        Merged,
+        /// A `DISTINCT` proved away (section 7).
+        Distinct,
+        /// Sort keys that order nothing dropped (section 8).
+        Keys,
+        /// What a subquery's holder does not read left out (section 9).
+        Holder,
+        /// Two subqueries alike given one number (section 10).
+        Shared,
+        /// A `UNION`'s arm proved to share no row (section 11).
+        UnionAll,
+        /// A `LEFT` join whose table gives nothing dropped (section 12).
+        Dropped,
+        /// An outer join made an inner one (section 13).
+        Inner,
+        /// A condition of the `WHERE` lent to an outer join's `ON` (section 14).
+        Lent,
+        /// A table read across a `LEFT` join (section 15).
+        Crossed,
     }
+
+    /// How many values [`Rule`] has.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::sql) const RULES: usize = Rule::Crossed as usize + 1;
 
     #[cfg(test)]
     thread_local! {
-        static FIRED: Cell<[u64; 5]> = const { Cell::new([0; 5]) };
+        static FIRED: Cell<[u64; RULES]> = const { Cell::new([0; RULES]) };
     }
 
     /// `rule` fired, once.
@@ -811,8 +835,8 @@ pub(super) mod note {
     /// How often each rule fired since the last call, on this thread, in the order of
     /// [`Rule`].
     #[cfg(test)]
-    pub(in crate::sql) fn rules() -> [u64; 5] {
-        FIRED.replace([0; 5])
+    pub(in crate::sql) fn rules() -> [u64; RULES] {
+        FIRED.replace([0; RULES])
     }
 
     #[cfg(test)]

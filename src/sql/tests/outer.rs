@@ -6,7 +6,11 @@
 //! planner chooses, against the rows SQLite 3.50.4 gave for the same statement on the
 //! same tables (section 21; run on 25 November 2026 through Python's `sqlite3`), as a
 //! set. Conditions inferred in each scope of an outer join's (`docs/sql-conditions-plan.md`,
-//! section 8) among them.
+//! section 8) among them; and the proofs' joins (`docs/sql-proofs-plan.md`, sections 12 to
+//! 14: a `LEFT` join dropped, under a grouping and in the middle of three, outer joins made
+//! inner, a chain and a `RIGHT` join, a division that waits for the `ON`, the `WHERE` lent
+//! to an `ON`), run on 28 November 2026. Each order given is the written layout's, under
+//! which no join is dropped; the planner's order drops it.
 
 use super::joins::{abc, given, ints, sorted};
 use super::support::{query, rows_with, run, setup_tables};
@@ -18,6 +22,45 @@ use crate::sql::plan::query::flat;
 
 /// Each statement, and the rows SQLite gave for it.
 const CASES: &[(&str, &[&[Option<i64>]])] = &[
+    (
+        "SELECT a.id, a.x FROM a LEFT JOIN b ON b.id = a.id",
+        &[
+            &[Some(1), Some(10)],
+            &[Some(2), Some(20)],
+            &[Some(3), Some(30)],
+        ],
+    ),
+    (
+        "SELECT a.x, count(*) FROM a LEFT JOIN c ON c.id = a.id GROUP BY a.x",
+        &[
+            &[Some(10), Some(1)],
+            &[Some(20), Some(1)],
+            &[Some(30), Some(1)],
+        ],
+    ),
+    (
+        "SELECT b.id, c.z FROM b LEFT JOIN a ON a.id = b.a_id JOIN c ON c.b_id = b.id",
+        &[&[Some(1), Some(7)], &[Some(3), Some(8)]],
+    ),
+    (
+        "SELECT a.id, b.id, c.id FROM a LEFT JOIN b ON b.a_id = a.id \
+         LEFT JOIN c ON c.b_id = b.id WHERE c.z > 6",
+        &[&[Some(1), Some(1), Some(1)], &[Some(2), Some(3), Some(2)]],
+    ),
+    (
+        "SELECT a.id, b.id FROM b RIGHT JOIN a ON b.a_id = a.id WHERE b.y >= 200",
+        &[&[Some(1), Some(2)], &[Some(2), Some(3)]],
+    ),
+    // SQLite's division by zero is NULL: here it is never met.
+    (
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id AND b.y <> 200 \
+         WHERE 100 / (b.y - 200) < 0",
+        &[&[Some(1), Some(1)]],
+    ),
+    (
+        "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id WHERE a.id = 1",
+        &[&[Some(1), Some(1)], &[Some(1), Some(2)]],
+    ),
     (
         "SELECT a.id, b.id FROM a LEFT JOIN b ON b.a_id = a.id",
         &[

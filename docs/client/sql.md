@@ -266,7 +266,8 @@ expression`, `RIGHT [OUTER] JOIN source ON expression` or `CROSS JOIN source`
   rows it found, so the same query can change its order as the table grows. A row's id
   is not its age: ids are leased to a handle 256 at a time, so two clients' rows
   interleave by run. An aggregate query and a `SELECT DISTINCT` have orders of their
-  own, below.
+  own, below; a `SELECT DISTINCT` whose rows are proved to differ already is a plain
+  query, and its rows come as one's.
 
 **Sorting and the window.**
 
@@ -369,8 +370,17 @@ aggregate in its select items ``), and so is an aggregate in its `ORDER BY`.
   `ORDER BY max(a) - min(a)` and `ORDER BY name` (the shown row's) all run. Groups that
   tie come in the order of their keys. **With no `ORDER BY` the groups come in no
   promised order**; in this build, the order of their keys, ascending, NULL first, by
-  any access. The window cuts the group rows; a `LIMIT` does not stop the read, and
-  `LIMIT 0` reads nothing.
+  any access. **A sort that orders nothing is not made**: keys in the order of the
+  `GROUP BY`'s first keys, ascending, each in its key's collation (`GROUP BY city ORDER BY
+  city`), since the groups come in it; keys past those that cover every key of the `GROUP
+  BY`; a key on a column the `WHERE` holds to one value, or one written again; and every
+  key of a query with no `GROUP BY`, or of one row. The window cuts the group rows; a
+  `LIMIT` does not stop the read, and `LIMIT 0` reads nothing.
+- **An aggregate written twice is computed once**: two of one function, `DISTINCT`
+  inside and collation, of the same argument (`count(*)` and `count(*)`, `max(a)` in a
+  select item and in the `HAVING`), give one result, read in each place. The row a group
+  shows stays the one the aggregates as written decide: `min(a), min(a), name` shows each
+  group's first row, as two `min` written do.
 - **What it reads and holds**: every row the `WHERE` keeps, in row id order through an
   index too, so a group's first row, a REAL `sum`, and the result, are the same by any
   access. Each group holds its keys, its shown row whole with its large values (even
@@ -394,6 +404,24 @@ aggregate in its select items ``), and so is an aggregate in its `ORDER BY`.
   `HAVING` keeps) before the sort and the window, and the window counts the rows that
   differ. With no `ORDER BY` no order is promised; in this build, the order of the
   result's columns. On an aggregate query it compares the outputs of the groups.
+- **A `DISTINCT` whose rows differ already is left out**, and the query is a plain
+  one: where the items that are bare columns, each compared as the `DISTINCT` compares
+  it, hold a key of the rows (a column of the primary key, or every column of a unique
+  index of NOT NULL columns, in its own collation, through a join where each other
+  table is held to one row by them), where one row at most is read, or where an
+  aggregate query's keys are among its items, or it has no `GROUP BY`. Its rows then
+  come as a plain query's: in the order the read gives them, a `LIMIT` with no `ORDER
+  BY` takes the rows of lowest id, an `ORDER BY` with a `LIMIT` may read an index in its
+  order and stop, and each item is made for the window's rows alone. So `SELECT
+  DISTINCT id, name FROM users LIMIT 2` gives the first two rows by id, where `SELECT
+  DISTINCT age FROM users LIMIT 2` gives the two least ages. **It is kept where the order
+  of its rows decides a value** further out: as a subquery in `FROM` of a query that
+  groups or is a `SELECT DISTINCT` (a group shows, and a `DISTINCT` keeps, a row by the
+  order the rows arrive in), or of a query that passes its rows' order on to one (reads
+  it alone, or sorts it); and as an arm of a plain `UNION` whose collations could make
+  two of its rows equal (`SELECT DISTINCT s FROM w UNION SELECT s COLLATE nocase FROM
+  e`: the `UNION` keeps the first of `b` and `B` met), or of a compound in such a
+  `FROM`.
 
 ```rust
 let mut tx = db.begin()?;
@@ -475,12 +503,45 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   condition is evaluated at its table where no read takes it, unless what is applied
   before it implies it ("The conditions are rewritten first"). A `LEFT` join's table
   comes after the tables written before it, a
-  `RIGHT` join's before them, and no table crosses an outer join. **`CROSS JOIN` fixes
-  an order**: its table is read after every table written before it, though one written
+  `RIGHT` join's before them. **A table joined by `JOIN` or a comma after a `LEFT` join**,
+  whose `ON` reads nothing of the `LEFT` join's table, may be read before that table,
+  where the estimate finds it cheaper (`(a LEFT JOIN b ON p) JOIN c ON q` gives the rows
+  of `(a JOIN c ON q) LEFT JOIN b ON p`); none crosses a `RIGHT` join, or where a `RIGHT`
+  join is written. **`CROSS JOIN` fixes an order**: its table is read after every table written before it, though one written
   after it is free (`FROM a CROSS JOIN b CROSS JOIN c` fixes all three). A plan of one
   table reads no length; a plan of a join reads the length of each table that has an index
   the handle can open, and makes a system table's rows to count them, but reads no row of a
   table of the partition.
+- **An outer join the `WHERE` refuses the NULLs of is an inner one.** Where a conjunct
+  of the `WHERE` (or of an inner join's `ON` outside every group) reads a table an outer
+  join fills and is never TRUE for that table's row of NULLs (`WHERE b.y > 100`, `WHERE
+  b.name = 'x'`, not `WHERE b.y IS NULL` or `coalesce(b.y, 0) = 0`), the join gives the
+  rows its inner join gives, and is planned as one: its table ordered with the run before
+  it, a conjunct on it its own filter, read through an index. A conjunct of the `WHERE`
+  that can fail (`10 / b.y > 0`) is still evaluated only on rows the `ON` matched, after
+  the `ON`'s conjuncts, and so is one of the `ON` that reads only the tables before it.
+  A conjunct of the `ON` on the table alone is the table's filter, as it was, evaluated
+  on the rows the table's read reaches, which may now be others (`WHERE b.z = 1` read
+  through an index on `z`, where the outer join looked `b` up by its key). So where the
+  loops keep the order the joins as written fix, the statement fails only where a scan
+  of every table fails; in another order (one the planner chooses, or a `RIGHT` join's
+  table no longer read first), which conjunct fails, and whether one does, follows the
+  plan, as in any join (section 5.6). The rows come in the order of the loops the
+  planner chooses.
+- **A `LEFT` join whose table gives nothing is dropped**: where nothing outside its own
+  `ON` reads its table (no select item, conjunct of the `WHERE` or of another `ON`, key,
+  aggregate, `HAVING` or sort key) and its `ON` holds every column of a unique key of the
+  table to a value (`LEFT JOIN profiles p ON p.user_id = u.id`, `user_id` its primary
+  key, or a subquery in `FROM` grouped by the column), each row around it has exactly one
+  joined row, so the join is not read, nor its `ON` evaluated, nor a subquery in `FROM`
+  there run. A unique index counts only where every column of it is NOT NULL. Not under
+  a `RIGHT` join, nor where the duplicates it makes would not show (a `SELECT
+  DISTINCT`): it is kept there.
+- **The `WHERE` reaches an outer join's `ON`**: a condition of constants of the `WHERE`
+  (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` of constants) on a table read before a
+  group, which is itself in none, is copied into the `ON` through its equalities, as an
+  inner join's are ("The conditions are rewritten first"): `u LEFT JOIN o ON o.user_id =
+  u.id WHERE u.id = 2` reads `orders` at `user_id = 2`. The fills are what they were.
 - **A later table is looked up or held.** **Looked up**: through an index that answers
   a conjunct comparing one of its columns with a column of a table read before it
   (`u.id = o.user_id`; "Reading through an index", below), its ranges made from each
@@ -605,9 +666,15 @@ value of an assignment to several columns. It runs in a query and in a write.
   them); write one side as a row. `EXISTS` takes any number, and evaluates neither its
   select items nor its sort keys, which are still bound: `EXISTS (SELECT 1 / 0 FROM t)`
   is TRUE over a row, and `EXISTS (SELECT nope FROM t)` `NoColumn`. Its `WHERE`,
-  grouping, `HAVING`, `DISTINCT` and window are as written: `EXISTS (SELECT 1 FROM t LIMIT
-  0)` is FALSE. Of a compound, the arms' select items are evaluated where it has a plain
-  `UNION`, whose rows they decide ("`UNION` and `UNION ALL`", below).
+  grouping, `HAVING` and window are as written: `EXISTS (SELECT 1 FROM t LIMIT 0)` is
+  FALSE. With no window, or an offset of 0, its `DISTINCT` and a compound's plain
+  `UNION`s are left out too, whether a row exists resting on neither: their items are then
+  not made either (`EXISTS (SELECT 1 / 0 FROM t UNION SELECT a FROM u)` is TRUE over a
+  row), and the run stops at its first row. With an offset its `DISTINCT` stays, the count
+  of its rows deciding. **An `IN`, `NOT IN`, `ANY` and `ALL`** with no window leave out the
+  subquery's sort keys, its `DISTINCT` and a compound's plain `UNION`s, of which a set, a
+  least and a greatest are the same; a scalar subquery with no window, its sort keys alone
+  (two rows are an error whatever their order). With a window, nothing.
 - **The comparison of an `IN`** is the one `x = c` would make: the types by the rule of
   `=` (else `Type`, `` `IN` takes values of one type ``, at the whole form), an INTEGER
   against REALs as numbers, TEXT by the collation rule, the item's collation the one a
@@ -654,7 +721,9 @@ value of an assignment to several columns. It runs in a query and in a write.
   (SELECT ...)` runs nothing; but an `IN`'s and a quantified comparison's is run even
   where `x` is NULL, since over no rows the answer is not NULL. **An uncorrelated
   subquery is run at most once a statement**, wherever it stands, inside a correlated one
-  too, and its value, its `EXISTS` or its `IN`'s values are kept in memory for the
+  too, **and two uncorrelated subqueries of one block that are the same** (of one form and
+  one comparison, their queries alike), once between them (`WHERE a > (SELECT min(x) FROM
+  u) AND b < (SELECT min(x) FROM u)`), and its value, its `EXISTS` or its `IN`'s values are kept in memory for the
   statement, outside the 64 MiB of held tables; a quantified comparison's every row is
   read, even where its first value would decide every row, and four things of its values
   kept: the least and the greatest in the comparison's order, whether a NULL was among
@@ -689,7 +758,17 @@ value of an assignment to several columns. It runs in a query and in a write.
   aggregate of the outer query). An outer aggregate cannot be written inside one, though
   an outer alias of one can be named where that alias is found.
 - **A subquery in `FROM`**, `(SELECT ...) [AS] alias`, the alias required, is a source:
-  its rows are its query's result, in its query's order, made at most once a statement,
+  its rows are its query's result, in its query's order where the query around reads it
+  alone, with no `ORDER BY` of its own, or groups or is a `SELECT DISTINCT`; where the
+  query around joins it or sorts its rows, the subquery's `ORDER BY` (with no window) is
+  left out, and its rows come in no order of theirs, as SQLite's do, but where the order
+  of the query around decides a value further out: where that query stands in `FROM` of
+  one that groups or is a `SELECT DISTINCT`, or of one that passes its order on to such a
+  query, or is an arm of a plain `UNION` that can hold two of its rows equal. There the
+  `ORDER BY` is kept, where SQLite leaves it out: in `SELECT g, name FROM (SELECT * FROM
+  (SELECT * FROM t ORDER BY code) s ORDER BY s.g) q GROUP BY g` the sort by `g` leaves
+  its ties in `code`'s order, and each group shows its row of least `code`. Made at most
+  once a statement,
   when the source is first read, and kept in memory outside the 64 MiB. Its columns are
   its result columns: named as they are (a column item by its stored name, an alias as
   written, an expression by its text, which needs quotes to be named: `t."x + 1"`), of
@@ -787,7 +866,14 @@ or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after the last:
   `a UNION b UNION ALL c` those of `a` and `b` once and then every row of `c`, those
   equal to one before too. A plain `UNION` drops the equal rows of one arm as well:
   `SELECT a FROM t UNION SELECT a FROM t WHERE FALSE` gives `SELECT DISTINCT a FROM t`'s
-  rows.
+  rows. **A `UNION` that can hold no row is a `UNION ALL`**, and holds nothing: where,
+  counting back from the last arm given once, an arm's own rows differ (its items hold a
+  key of its rows, compared as the compound compares them, or it gives one row) and in
+  some column it cannot meet any arm before it (two constants that differ, or a column
+  held by conditions of constants of its `WHERE` to values the other arm's cannot take,
+  in the column's collation): `SELECT 'u', id FROM users UNION SELECT 'o', id FROM
+  orders`, `... WHERE id < 2 UNION ... WHERE id >= 2`. The rows, and their order, are
+  the same.
 - **Equal rows** are `SELECT DISTINCT`'s: every column equal, NULL equal to NULL, TEXT
   by the column's collation (below), `-0.0` not `0.0` (SQLite gives one row for the two
   zeros). Of equal rows the first met is given: of `Ann` and `ANN` under `nocase`, the
@@ -1170,7 +1256,9 @@ conjuncts, and finds those an index can answer:
   unique column as the last key makes the order total, and every read gives the same
   rows in the same order. **An aggregate query and a `SELECT DISTINCT` give the same
   rows in the same order** through an index as by a scan, ties at a `LIMIT`'s edge
-  included, since both read the rows in row id order. A query that fails through a scan
+  included, since both read the rows in row id order; a `SELECT DISTINCT` whose
+  `DISTINCT` is left out, its rows differing already ("`SELECT DISTINCT`"), is a plain
+  query, and reads as one. A query that fails through a scan
   can give rows through an index, which evaluates fewer rows (section 5.6). All of this holds for the `WHERE` of
   an `UPDATE` and a `DELETE`: they write the same rows through an index as by a scan,
   wherever the scan runs.
@@ -1925,6 +2013,18 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   a row after that one is not evaluated. A run that fails fails the statement, at the error's own span,
   inside the subquery. An outer alias's value is evaluated when its subquery is run.
 - **A query that fails gives no rows**: the error is the result.
+- **Work that orders or keeps nothing is not done**, and an error it would raise is not
+  raised: a sort key that orders nothing ("Sorting and the window", and an aggregate
+  query's tail), an aggregate written twice, a `DISTINCT` whose rows differ already, a
+  subquery's sort keys or `DISTINCT` its holder does not read, a `LEFT` join dropped and
+  its `ON`. So a statement may run where the same statement written another way fails:
+  `SELECT a FROM t WHERE id = 1 ORDER BY 10 / b` evaluates no key. An outer join made
+  inner keeps a conjunct that can fail after its `ON`'s conjuncts where it reads the
+  join's table from the `WHERE`, or the tables before it from the `ON`, so that it meets
+  no row the outer join did not give it; one of the `ON` on the table alone is the
+  table's filter, evaluated on the rows a read of it reaches, and a new read may reach
+  others. With the loops in the order the joins as written fix, such a statement fails
+  only where a scan of every table fails.
 - **The select items are evaluated only for a row the `WHERE` kept**, and with an
   `ORDER BY` or a `LIMIT` only for a row returned: `SELECT 1 / a FROM t LIMIT 2` does
   not divide by the third row's `a`. **A sort key is evaluated for every row the
@@ -1941,7 +2041,9 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   | A `SELECT DISTINCT` aggregate query | Every row read | Every row kept | The `HAVING`: every group; the sort keys: the group kept of each result row | Every group kept |
 
   So a `LIMIT` stops no read of theirs, and `SELECT DISTINCT 10 / a FROM t LIMIT 1`
-  fails on a row past the window where `SELECT 10 / a FROM t LIMIT 1` runs. An error
+  fails on a row past the window where `SELECT 10 / a FROM t LIMIT 1` runs; but a
+  `SELECT DISTINCT` whose rows differ already is a plain query, whose items are made for
+  the window's rows alone (`SELECT DISTINCT id, 10 / a FROM t LIMIT 1`, `id` the key). An error
   comes from the first row read, and in a row the first expression in the order above:
   each row's keys and then its aggregates' arguments, then each group's aggregates (a
   `sum` outside `i64`), in the order of the keys, then the `HAVING` of every group,
@@ -2427,8 +2529,8 @@ rows 1, 2 and 3:
   into the arms, each arm read in an index's order and merged, so that no arm is read
   whole; a `WHERE` around a compound in `FROM` carried into its arms; `OR` read as a
   `UNION` of two index reads; a plain `UNION` that holds less (its rows hashed, not
-  copied, larger than memory, or proved a `UNION ALL` where the arms cannot share a row);
-  `EXISTS` over a plain `UNION` that does not make its items; an estimate of a compound's
+  copied, larger than memory, or proved a `UNION ALL` by a rule wider than its arms'
+  keys and constants); an estimate of a compound's
   rows; `VALUES` as an arm; `WITH`, and a recursive one.
 - More of subqueries: a subquery made a join, so that the planner orders tables across
   its edge; a correlated one's result kept by its captured values, and a held table kept
@@ -2452,18 +2554,20 @@ rows 1, 2 and 3:
 - More of joins: `FULL JOIN`, `USING`, `NATURAL`, a parenthesised join, `UPDATE ...
   FROM` and `DELETE ... USING`, and a test of equality that takes two NULLs as equal;
   statistics for the estimate; an index made for a statement, so that a join with no
-  index on its column tries every pair; a table moved across an outer join; an
+  index on its column tries every pair; a table moved across a `RIGHT` join; an
   expression over outer columns, or a `LIKE` pattern from an outer row, as a range's
   value; lookups kept by their values; a join's `ORDER BY` read in an index's order; an
-  outer join made an inner one where its `WHERE` refuses the NULLs; a held table of
-  only the columns named; a join through the order of two indexes; and a way to fix a
+  outer join made an inner one by a conjunct inside another group; a join dropped where
+  its duplicates do not show (under a `SELECT DISTINCT`, an `EXISTS`), or an inner one; a
+  held table of only the columns named; a join through the order of two indexes; and a way to fix a
   plan from SQL, but `CROSS JOIN`.
 - More of grouping: `count(*)` from an index's length and `min` and `max` from its ends;
   a `GROUP BY` read in an index's order, which a `LIMIT` could stop; a shown row held
   only as the columns asked for; SQLite's row for several `min` and `max`; a refusal of
-  a column that is not grouped; an aggregate written twice computed once; a `HAVING`
+  a column that is not grouped; a `HAVING`
   over keys moved by a rule of its forms beyond a column compared with constants, and
-  a join's; a `DISTINCT` proved away; more aggregates (`total`,
+  a join's; a grouping proved away (a `GROUP BY` of a key); a grouping's rows read
+  backwards for an `ORDER BY` of its keys descending; more aggregates (`total`,
   `group_concat`, a variance, `count(DISTINCT a, b)`, `FILTER`), ones an application
   adds, window functions, `ROLLUP`, `CUBE` and `GROUPING SETS`; a grouping larger than
   memory.

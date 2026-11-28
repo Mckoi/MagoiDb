@@ -265,11 +265,18 @@ fn cross_join_and_outer_joins_hold_their_places() {
             ("b".into(), "lookup")
         ]
     );
-    // No table crosses an outer join: `b` after `c`, however good a start.
+    // With stage 1's rewrites alone no table crosses an outer join: `b` after `c`, however
+    // good a start. With the proofs, `b`, whose `ON` reads nothing of `c`, may be read
+    // across `c`'s `LEFT` join (`docs/sql-proofs-plan.md`, section 15), and starts.
     let text = "SELECT * FROM a LEFT JOIN c ON c.b_id = a.id JOIN b ON b.a_id = a.id AND b.id = 1";
+    let stage_1 = Choices {
+        rewrites: Rewrites::Conditions,
+        ..chosen(&[100_000, 100_000, 1])
+    };
+    assert_eq!(names(&loops(&tx, text, &stage_1)), ["a", "c", "b"]);
     assert_eq!(
         names(&loops(&tx, text, &chosen(&[100_000, 100_000, 1]))),
-        ["a", "c", "b"]
+        ["b", "a", "c"]
     );
     let text = "SELECT * FROM a, b RIGHT JOIN c ON c.b_id = b.id";
     let got = names(&loops(&tx, text, &chosen(&[1, 1, 100_000]))).join(" ");

@@ -111,7 +111,8 @@ test cross-join-keeps-its-place {
 
 # Conditions inferred through an equality (docs/sql-conditions-plan.md, section 8): an
 # inner join's ON and the WHERE one scope, a copy read at the first table; a LEFT join's
-# ON its own scope, a copy read inside the group; the WHERE carried into no ON; and a
+# ON its own scope, a copy read inside the group; the WHERE's condition on the table
+# read before the group lent to its ON (docs/sql-proofs-plan.md, section 14); and a
 # copy no read takes, on a column with no index, a filter of the table read first (the
 # plan's "After the review").
 @setup tables
@@ -149,6 +150,7 @@ test inferred-conditions {
         '    ids: sorted'
         '  fill with NULLs'
         '    hold q'
+        '      index q_k: k = 1'
         '      joining: q.k = p.k'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -162,5 +164,38 @@ test inferred-conditions {
         '    filter: b.r = 1.0'
         '    joining: b.r = a.r'
         'output: id INTEGER = a.id, id INTEGER = b.id'
+    }
+}
+
+# The proofs' joins (docs/sql-proofs-plan.md, sections 12 to 15): a LEFT join dropped, one
+# made inner, its table then read as an inner join's, and a division that waits for the
+# ON.
+@setup tables
+test the-proofs {
+    EXPLAIN SELECT p.id FROM p LEFT JOIN q ON q.id = p.k;
+    @columns plan TEXT
+    @rows ordered {
+        'scan p'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT p.id, q.n FROM p LEFT JOIN q ON q.k = p.k WHERE q.n = 'a';
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  hold q'
+        '    filter: q.n COLLATE binary = ''a'''
+        '    joining: q.k = p.k'
+        'output: id INTEGER = p.id, n TEXT = q.n'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p LEFT JOIN q ON q.k = p.k AND q.id <> 2 WHERE 10 / (q.id - 2) > 0;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  hold q'
+        '    filter: q.id <> 2'
+        '    joining: q.k = p.k AND 10 / (q.id - 2) > 0'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
     }
 }

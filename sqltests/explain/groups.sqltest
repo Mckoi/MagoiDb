@@ -71,7 +71,7 @@ test a-having-on-a-key {
     @rows ordered {
         'having count(*) > 1'
         '  group by a'
-        '    aggregates: count(*), count(*)'
+        '    aggregates: count(*)'
         '    search t'
         '      index t_a: a = 1'
         '      ids: sorted'
@@ -85,5 +85,27 @@ test a-having-on-a-key {
         '    aggregates: count(*)'
         '    scan t'
         'output: b TEXT = b, "count(*)" INTEGER = count(*)'
+    }
+}
+
+# The proofs over a grouping (docs/sql-proofs-plan.md, sections 6 to 8): aggregates written
+# twice computed once; a sort by the keys not made; a DISTINCT of the keys left out.
+@setup t
+test the-proofs {
+    EXPLAIN SELECT a, count(*), count(*) FROM t GROUP BY a ORDER BY a;
+    @columns plan TEXT
+    @rows ordered {
+        'group by a'
+        '  aggregates: count(*)'
+        '  scan t'
+        'output: a INTEGER = a, "count(*)" INTEGER = count(*), "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT DISTINCT a, count(*) FROM t GROUP BY a;
+    @columns plan TEXT
+    @rows ordered {
+        'group by a'
+        '  aggregates: count(*)'
+        '  scan t'
+        'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
     }
 }

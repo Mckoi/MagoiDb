@@ -100,3 +100,21 @@ test the-types-and-the-columns {
     @columns id INTEGER
     @rows {}
 }
+
+# What IN does not read, and one subquery written twice run once (docs/sql-proofs-plan.md,
+# sections 9 and 10).
+@setup shop
+test what-in-does-not-read {
+    SELECT id FROM a WHERE id IN (SELECT DISTINCT a_id FROM b ORDER BY y);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM a WHERE id IN (SELECT a_id FROM b) AND id IN (SELECT a_id FROM b);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+}

@@ -86,3 +86,25 @@ test the-select-items-are-not-evaluated {
                           ^^^^
     @error Name NoColumn "nope"
 }
+
+# What EXISTS does not read (docs/sql-proofs-plan.md, section 9): its sort keys, its
+# DISTINCT and a plain UNION, whose items are then never made.
+@setup shop
+test what-exists-does-not-read {
+    SELECT id FROM a WHERE EXISTS (SELECT DISTINCT y FROM b WHERE b.a_id = a.id ORDER BY y);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM a WHERE EXISTS (SELECT 1 / 0 FROM b WHERE b.a_id = a.id UNION SELECT v FROM e);
+    @columns id INTEGER
+    @rows {
+        1
+        2
+    }
+    # Beside an offset the DISTINCT stays: of `1, 1` one row, and none after it.
+    SELECT id FROM a WHERE EXISTS (SELECT DISTINCT b.a_id FROM b WHERE b.a_id = 1 ORDER BY y LIMIT 1 OFFSET 1);
+    @columns id INTEGER
+    @rows {}
+}

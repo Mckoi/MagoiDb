@@ -161,6 +161,16 @@ fn the_chains_apply_from_left_to_right() {
 #[test]
 fn the_row_kept_and_the_order_by_an_index_and_by_a_scan() {
     let (_c, _magoi, db) = setup("sql_union_kept");
+    // `tk`, `ti` with `id` its key.
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE tk (id INTEGER PRIMARY KEY, a INTEGER, s TEXT COLLATE nocase, r REAL)",
+        "INSERT INTO tk SELECT * FROM ti",
+        "CREATE INDEX tk_s ON tk (s)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    tx.commit().unwrap();
     let mut tx = db.begin().unwrap();
     // `t`'s `s` in row id order: 'B', 'a', 'b', NULL, 'A'. Of equal rows the first met is
     // given, an arm's in row id order whatever its access: by a scan of `t`, and through
@@ -216,6 +226,27 @@ fn the_row_kept_and_the_order_by_an_index_and_by_a_scan() {
         ),
         col(&[txt("A"), txt("b"), txt("c")])
     );
+    // An arm whose `DISTINCT` the proofs leave out (`id` is `tk`'s key) is marked again to
+    // read in row id order (`docs/sql-proofs-plan.md`, section 3): its rows come as the
+    // scan's at each factor, through `tk_s`, and `u`'s `(3, 'B')` is dropped for its `(3,
+    // 'b')`.
+    let text =
+        "SELECT DISTINCT id, s FROM tk WHERE s >= 'a' UNION SELECT b, x COLLATE nocase FROM u";
+    for factor in [0, exec::WALK_FACTOR, u64::MAX] {
+        assert_eq!(
+            rows_at(&mut tx, text, factor),
+            [
+                [int(1), txt("B")],
+                [int(2), txt("a")],
+                [int(3), txt("b")],
+                [int(5), txt("A")],
+                [int(1), txt("A")],
+                [int(2), txt("b")],
+                [N, txt("c")],
+            ],
+            "{text} at {factor}"
+        );
+    }
 }
 
 #[test]

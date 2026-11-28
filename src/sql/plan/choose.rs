@@ -447,19 +447,24 @@ impl<'a> Problem<'a> {
     /// rows reaching it.
     fn step(&self, t: usize, before: &[bool], outer: f64) -> Costed {
         let first = !before.iter().any(|&b| b);
+        // A conjunct is weighed where it is placed, by what it reads and what it waits for
+        // (`docs/sql-proofs-plan.md`, section 13); one that waits is no table's own.
         let at: Vec<usize> = (0..self.conjuncts.len())
             .filter(|&i| {
-                let reads = &self.conjuncts[i].reads;
+                let c = &self.conjuncts[i];
                 self.at[i]
-                    && if reads.is_empty() {
+                    && if c.needs().next().is_none() {
                         first
                     } else {
-                        reads.contains(&t) && reads.iter().all(|&r| r == t || before[r])
+                        c.needs().any(|r| r == t) && c.needs().all(|r| r == t || before[r])
                     }
             })
             .collect();
         let own: Vec<usize> = (at.iter().copied())
-            .filter(|&i| self.conjuncts[i].reads.iter().all(|&r| r == t))
+            .filter(|&i| {
+                let c = &self.conjuncts[i];
+                c.waits.is_empty() && c.reads.iter().all(|&r| r == t)
+            })
             .collect();
         let share = |list: &[usize]| self.weighed(list, t, before);
         let length = self.lengths[t];

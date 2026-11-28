@@ -6,8 +6,9 @@
 //! name, checks every type and binds every expression, raising every refusal in the order
 //! it always has, and gives a [`Block`] for each `SELECT`: its sources, its conjuncts, its
 //! items, its grouping and its tail, with no read chosen. **The read half** ([`read`])
-//! chooses a block's reads: the pass ([`pass`], empty: the place the rewrites of later
-//! stages go), then [`finish`], the reads of every subquery the block holds, then the
+//! chooses a block's reads: the pass ([`pass`], the proofs of `docs/sql-proofs-plan.md`,
+//! `proofs.rs`), then [`finish`], the reads of every subquery the block holds, each first
+//! left without what its holder does not read, then the
 //! rewrite of its conditions and its own reads, an index for one source, the order of a
 //! join's loops and each table's read. It binds nothing and names no parameter, and fails
 //! only where a read of the transaction fails (a join's lengths).
@@ -28,13 +29,14 @@ use std::sync::Arc;
 
 use super::index::{Form, Operand, Template};
 use super::join::{self, Conjunct, Joined};
+use super::proofs::{self, Holder};
 use super::{
-    Access, Cx, Derived, Group, Key, Node, Output, Reading, Rows, Source, Union, Window,
+    Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Rows, Source, Union, Window,
     conditions, group, order,
 };
 use crate::magoi::Connector;
 use crate::sql::Error;
-use crate::sql::expr::{Bound, Capture, Held, HeldMut, RowColumn, Subquery};
+use crate::sql::expr::{Alike, Bound, Capture, Held, HeldMut, RowColumn, Subquery};
 
 /// One `SELECT` and its tail, bound: every name resolved, every expression a [`Bound`]
 /// over the block's row, and no read chosen. It owns everything it names: the binder, its
@@ -61,6 +63,14 @@ pub(in crate::sql) struct Block {
     /// An arm of a compound on one table that neither groups nor is a `SELECT DISTINCT`:
     /// its read gives its rows in row id order (`docs/sql-union-plan.md`, section 5).
     pub(in crate::sql) by_row_id: bool,
+    /// Whether the order its rows come in reaches a value of what holds it
+    /// (`docs/sql-proofs-plan.md`, Implementation notes, the review): it stands in `FROM`
+    /// of a block that groups, is a `SELECT DISTINCT` or is so itself
+    /// (`proofs::Holder::Ordered`), or is an arm given once of a compound that does not
+    /// prove its rows differ in the compound's collations (`proofs::ordered_arms`), or of
+    /// a compound so itself. Set before its pass, where the proofs are on: its `DISTINCT`
+    /// is then not proved away, and a subquery in its `FROM` keeps its sort keys.
+    pub(in crate::sql) ordered: bool,
 }
 
 /// A query bound: one block, or a compound's arms and what is over them.
@@ -78,6 +88,131 @@ impl Blocks {
             Blocks::Compound(compound) => &compound.output,
         }
     }
+
+    /// Whether it and `other` are alike (`docs/sql-proofs-plan.md`, section 4): what
+    /// [`alike_blocks`] compares, every expression by [`Bound::alike`].
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::sql) fn alike(&self, other: &Blocks) -> bool {
+        let mut work = Alike::default();
+        work.blocks.push((self, other));
+        work.run()
+    }
+}
+
+impl Block {
+    /// Whether it and `other` are alike, as [`Blocks::alike`] says.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::sql) fn alike(&self, other: &Block) -> bool {
+        let mut work = Alike::default();
+        alike_block(self, other, &mut work) && work.run()
+    }
+}
+
+/// Whether `a` and `b` are alike but for their expressions and the subqueries' blocks
+/// they hold, which it pushes to `work` (`docs/sql-proofs-plan.md`, section 4): of one
+/// block each, as [`alike_block`] says; of a compound each, their arms pairwise, `once`,
+/// `by`, the result's types, sort keys and window.
+pub(in crate::sql) fn alike_blocks<'a>(a: &'a Blocks, b: &'a Blocks, work: &mut Alike<'a>) -> bool {
+    match (a, b) {
+        (Blocks::One(a), Blocks::One(b)) => alike_block(a, b, work),
+        (Blocks::Compound(a), Blocks::Compound(b)) => {
+            a.arms.len() == b.arms.len()
+                && a.once == b.once
+                && a.by == b.by
+                && a.window == b.window
+                && alike_outputs(&a.output, &b.output, work)
+                && alike_keys(&a.order, &b.order, work)
+                && (a.arms.iter().zip(&b.arms)).all(|(x, y)| alike_block(x, y, work))
+        }
+        _ => false,
+    }
+}
+
+/// Whether two blocks are alike but for their expressions, which it pushes to `work`: the
+/// same sources (a table of the partition or a system table, with its alias; a subquery
+/// in `FROM` is alike nothing), `starts` and `joined`; conjuncts with the same `on`;
+/// items of the same types; the same `distinct`; a grouping's keys with their
+/// collations, its aggregates of one function, `DISTINCT` and collation, the same shown
+/// row and a `HAVING` or none; sort keys with their collations and directions; the same
+/// window, `by_row_id` and `ordered`.
+fn alike_block<'a>(a: &'a Block, b: &'a Block, work: &mut Alike<'a>) -> bool {
+    let sources = a.sources.len() == b.sources.len()
+        && (a.sources.iter().zip(&b.sources)).all(|pair| match pair {
+            (Source::Table(x, p), Source::Table(y, q)) => x == y && p == q,
+            (Source::System(x, p), Source::System(y, q)) => x == y && p == q,
+            _ => false,
+        });
+    if !sources
+        || a.starts != b.starts
+        || a.joined != b.joined
+        || a.distinct != b.distinct
+        || a.window != b.window
+        || a.by_row_id != b.by_row_id
+        || a.ordered != b.ordered
+        || a.conjuncts.len() != b.conjuncts.len()
+        || (a.conjuncts.iter().zip(&b.conjuncts)).any(|(x, y)| x.on != y.on)
+    {
+        return false;
+    }
+    work.bounds
+        .extend((a.conjuncts.iter().zip(&b.conjuncts)).map(|(x, y)| (&x.bound, &y.bound)));
+    if !alike_outputs(&a.output, &b.output, work) || !alike_keys(&a.order, &b.order, work) {
+        return false;
+    }
+    match (&a.group, &b.group) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let aggregates = x.aggregates.len() == y.aggregates.len()
+                && (x.aggregates.iter().zip(&y.aggregates)).all(|(p, q)| {
+                    p.function == q.function
+                        && p.distinct == q.distinct
+                        && p.collation == q.collation
+                        && match (&p.arg, &q.arg) {
+                            (None, None) => true,
+                            (Some(p), Some(q)) => {
+                                work.bounds.push((p, q));
+                                true
+                            }
+                            _ => false,
+                        }
+                });
+            let having = match (&x.having, &y.having) {
+                (None, None) => true,
+                (Some(p), Some(q)) => {
+                    work.bounds.push((p, q));
+                    true
+                }
+                _ => false,
+            };
+            aggregates && having && x.shown == y.shown && alike_keys(&x.keys, &y.keys, work)
+        }
+        _ => false,
+    }
+}
+
+/// Whether two lists of result columns are of one length and the same types, their
+/// values pushed to `work`.
+fn alike_outputs<'a>(a: &'a [Output], b: &'a [Output], work: &mut Alike<'a>) -> bool {
+    if a.len() != b.len() || (a.iter().zip(b)).any(|(x, y)| x.ty != y.ty) {
+        return false;
+    }
+    work.bounds
+        .extend((a.iter().zip(b)).map(|(x, y)| (&x.value, &y.value)));
+    true
+}
+
+/// Whether two lists of sort keys, or of a grouping's keys, are of one length, the same
+/// collations and directions, their values pushed to `work`.
+fn alike_keys<'a>(a: &'a [Key], b: &'a [Key], work: &mut Alike<'a>) -> bool {
+    if a.len() != b.len()
+        || (a.iter().zip(b))
+            .any(|(x, y)| x.collation != y.collation || x.descending != y.descending)
+    {
+        return false;
+    }
+    work.bounds
+        .extend((a.iter().zip(b)).map(|(x, y)| (&x.value, &y.value)));
+    true
 }
 
 /// A compound bound (`docs/sql-union-plan.md`, section 9): what [`Union`] holds, each
@@ -121,7 +256,7 @@ pub(super) fn read<C: Connector>(
     done: &mut Done,
 ) -> Result<Node, Error> {
     match blocks {
-        Blocks::One(block) => read_block(cx, *block, done),
+        Blocks::One(block) => read_block(cx, *block, done, false),
         Blocks::Compound(compound) => read_compound(cx, *compound, done),
     }
 }
@@ -141,6 +276,9 @@ fn read_compound<C: Connector>(
         choices: &choices,
         ..*cx
     };
+    let mut compound = compound;
+    proofs::compound(cx.choices, &mut compound, cx.tx.db().collations());
+    proofs::ordered_arms(cx.choices, &mut compound);
     let Compound {
         arms,
         once,
@@ -151,10 +289,10 @@ fn read_compound<C: Connector>(
     } = compound;
     let mut nodes = Vec::with_capacity(arms.len());
     for arm in arms {
-        nodes.push(read_block(&arm_cx, arm, done)?);
+        nodes.push(read_block(&arm_cx, arm, done, true)?);
     }
     let keys = order.iter_mut().map(|k| &mut k.value).collect();
-    finish_all(cx, keys, Vec::new(), done, &Seen::default())?;
+    finish_all(cx, keys, (Vec::new(), Holder::Kept), done, &Seen::default())?;
     Ok(Node::Union(Box::new(Union {
         arms: nodes,
         once,
@@ -166,10 +304,22 @@ fn read_compound<C: Connector>(
 }
 
 /// The reads of one block: the pass, then [`finish`], then its own reads, by the count of
-/// its sources. Not inlined, and holding little: it sits under every level of subqueries.
+/// its sources. An `arm` of a compound is marked again, after its pass, to read in row id
+/// order by `union::kept`'s rule (`docs/sql-proofs-plan.md`, section 3): one source, no
+/// grouping, no `DISTINCT`, which the pass may have made it. Not inlined, and holding
+/// little: it sits under every level of subqueries.
 #[inline(never)]
-fn read_block<C: Connector>(cx: &Cx<'_, C>, block: Block, done: &mut Done) -> Result<Node, Error> {
-    let mut block = pass(block);
+fn read_block<C: Connector>(
+    cx: &Cx<'_, C>,
+    mut block: Block,
+    done: &mut Done,
+    arm: bool,
+) -> Result<Node, Error> {
+    pass(cx.choices, &mut block);
+    if arm {
+        block.by_row_id =
+            block.sources.len() == 1 && block.group.is_none() && block.distinct.is_none();
+    }
     finish(cx, &mut block, done)?;
     if block.sources.len() > 1 {
         return join::read(cx, block);
@@ -178,27 +328,29 @@ fn read_block<C: Connector>(cx: &Cx<'_, C>, block: Block, done: &mut Done) -> Re
 }
 
 /// The pass (section 7): between a block's bind half and its [`finish`], the place where
-/// the rewrites of later stages go (`docs/remaining_work.md`, section 8: a subquery made a
-/// join, a subquery in `FROM` merged into the block around it, a sort or a join proved
-/// away). It sees the block's sources and conjuncts with no read chosen, and each subquery
-/// in its expressions and its `FROM` still bound, its correlating conjuncts conjuncts and
-/// its captures saying what each `Bound::Outer` of it is in this block; the outer block's
-/// pass runs before its subqueries', so that it decides first what becomes of them. It
-/// does nothing yet.
-fn pass(block: Block) -> Block {
-    block
+/// the rewrites go (`docs/remaining_work.md`, section 8: a subquery made a join, a
+/// subquery in `FROM` merged into the block around it, a sort or a join proved away). It
+/// sees the block's sources and conjuncts with no read chosen, and each subquery in its
+/// expressions and its `FROM` still bound, its correlating conjuncts conjuncts and its
+/// captures saying what each `Bound::Outer` of it is in this block; the outer block's pass
+/// runs before its subqueries', so that it decides first what becomes of them. Its rules
+/// are `proofs.rs`'s (`docs/sql-proofs-plan.md`, section 3), where `choices` says. Not
+/// inlined, and holding little: it sits under every level of subqueries.
+#[inline(never)]
+fn pass(choices: &Choices, block: &mut Block) {
+    proofs::pass(choices, block);
 }
 
 /// Where a subquery stands among the expressions [`finish_all`] walks.
 enum Slot<'a> {
     /// A subquery in `FROM`.
     Derived(&'a mut Derived),
-    /// A subquery of an expression, boxed: its plan and its blocks, and whether it is an
-    /// `EXISTS`'s.
+    /// A subquery of an expression, boxed: its plan and its blocks, and what it stands
+    /// in.
     Boxed {
         node: &'a mut Node,
         bound: &'a mut Option<Blocks>,
-        exists: bool,
+        holder: Holder,
     },
     /// A column of a row subquery, one `Arc` its columns share.
     Row(&'a mut RowColumn),
@@ -218,6 +370,16 @@ struct Seen<'a> {
 /// `node` and its blocks dropped. Not inlined: it sits under every level of subqueries.
 #[inline(never)]
 fn finish<C: Connector>(cx: &Cx<'_, C>, block: &mut Block, done: &mut Done) -> Result<(), Error> {
+    // A subquery in `FROM` whose order reaches a value of the block, or of what holds the
+    // block (the review); else one the block reads in no order of its own
+    // (`docs/sql-proofs-plan.md`, section 9 and assumption 4).
+    let from = if block.group.is_some() || block.distinct.is_some() || block.ordered {
+        Holder::Ordered
+    } else if block.sources.len() > 1 || !block.order.is_empty() {
+        Holder::From
+    } else {
+        Holder::Kept
+    };
     let Block {
         sources,
         conjuncts,
@@ -241,7 +403,7 @@ fn finish<C: Connector>(cx: &Cx<'_, C>, block: &mut Block, done: &mut Done) -> R
             _ => None,
         })
         .collect();
-    finish_all(cx, roots, derived, done, &Seen::default())
+    finish_all(cx, roots, (derived, from), done, &Seen::default())
 }
 
 /// [`finish`] of the expressions of a write, `roots`, in `cx`: an `UPDATE`'s assignments,
@@ -252,7 +414,13 @@ pub(super) fn finish_exprs<C: Connector>(
     roots: Vec<&mut Bound>,
     done: &mut Done,
 ) -> Result<(), Error> {
-    finish_all(cx, roots, Vec::new(), done, &Seen::default())
+    finish_all(
+        cx,
+        roots,
+        (Vec::new(), Holder::Kept),
+        done,
+        &Seen::default(),
+    )
 }
 
 /// The reads of the subqueries in `roots` and of `derived`, in `cx`. A walk with a list of
@@ -263,20 +431,24 @@ pub(super) fn finish_exprs<C: Connector>(
 /// cut (a subquery is numbered once bound, after those inside it): an expression's with
 /// the choices a subquery takes, one in `FROM` with `cx`'s; the first of a number read,
 /// and every other given its plan; an `EXISTS`'s with its items and sort keys left out
-/// once its read is chosen ([`existing`]). A plan `before` holds is taken, not read.
+/// once its read is chosen ([`existing`]). A plan `before` holds is taken, not read. Where
+/// the choices say, what each one's holder does not read is left out of its blocks
+/// before they are read (`docs/sql-proofs-plan.md`, section 9): `derived`'s holder is
+/// given beside them, as the block around them reads them.
 fn finish_all<'a, C: Connector>(
     cx: &Cx<'_, C>,
     roots: Vec<&'a mut Bound>,
-    derived: Vec<&'a mut Derived>,
+    (derived, from): (Vec<&'a mut Derived>, Holder),
     done: &mut Done,
     before: &Seen<'a>,
 ) -> Result<(), Error> {
+    let proofs = cx.choices.proofs();
     let mut slots: Vec<(usize, Slot<'a>)> = (derived.into_iter())
         .map(|d| (d.id, Slot::Derived(d)))
         .collect();
     let mut stack = roots;
     while let Some(bound) = stack.pop() {
-        let exists = matches!(bound, Bound::Exists(_));
+        let holder = proofs::holder_of(bound);
         match bound.parts_mut(&mut stack) {
             None => {}
             Some(HeldMut::Subquery(subquery)) => {
@@ -296,7 +468,7 @@ fn finish_all<'a, C: Connector>(
                     Slot::Boxed {
                         node,
                         bound,
-                        exists,
+                        holder,
                     },
                 ));
             }
@@ -321,22 +493,28 @@ fn finish_all<'a, C: Connector>(
         }
         match first {
             Slot::Derived(derived) => {
-                let blocks = derived.bound.take().expect("a subquery in FROM is bound");
+                let mut blocks = derived.bound.take().expect("a subquery in FROM is bound");
+                if proofs {
+                    proofs::unread(&mut blocks, from);
+                }
                 read_once(id, done);
                 derived.node = read(cx, blocks, done)?;
             }
             Slot::Boxed {
                 node,
                 bound,
-                exists,
+                holder,
             } => {
                 let finished = match seen.nodes.get(&id) {
                     Some(plan) => (*plan).clone(),
                     None => {
-                        let blocks = bound.take().expect("a subquery is bound");
+                        let mut blocks = bound.take().expect("a subquery is bound");
+                        if proofs {
+                            proofs::unread(&mut blocks, holder);
+                        }
                         read_once(id, done);
                         let mut plan = read(&inner, blocks, done)?;
-                        if exists {
+                        if holder == Holder::Exists {
                             existing(&mut plan);
                         }
                         plan
@@ -383,7 +561,7 @@ fn finish_all<'a, C: Connector>(
                                 _ => None,
                             })
                             .collect();
-                        finish_all(cx, captured, Vec::new(), done, &seen)?;
+                        finish_all(cx, captured, (Vec::new(), Holder::Kept), done, &seen)?;
                         read_once(id, done);
                         subquery.node = read(&inner, blocks, done)?;
                         first.subquery.clone()
@@ -409,8 +587,10 @@ fn read_once(id: usize, done: &mut Done) {
 /// `node`, the plan of a subquery under `EXISTS`, with what it never evaluates left out
 /// (`docs/sql-subqueries-plan.md`, assumption 11; `docs/sql-union-plan.md`, section 7):
 /// the select items, but a `SELECT DISTINCT`'s, whose rows they decide, and the sort keys,
-/// once the read is chosen, which they shape; of a compound its sort keys, and its arms'
-/// items by that rule where it has no plain `UNION`.
+/// once the read is chosen, which they shape under stage 1's rewrites alone (with the
+/// proofs they are gone before the read, and so is a `DISTINCT` or a plain `UNION` where
+/// no window is: `proofs::unread`); of a compound its sort keys, and its arms' items by
+/// that rule where it has no plain `UNION`.
 fn existing(node: &mut Node) {
     match node {
         Node::Query {

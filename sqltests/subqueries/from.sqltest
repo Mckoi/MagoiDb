@@ -109,3 +109,41 @@ test a-system-table-joined-to-a-grouped-one {
         'users', 3
     }
 }
+
+# A subquery in FROM's sort keys, left out where the query around reads its rows in no
+# order of theirs, kept where it reads them alone (docs/sql-proofs-plan.md, section 9).
+@setup shop
+test a-sorted-subquery-in-from {
+    SELECT t.user_id, u.name FROM (SELECT * FROM orders ORDER BY total) t JOIN users u ON u.id = t.user_id;
+    @columns user_id INTEGER, name TEXT
+    @rows {
+        1, 'Ann'
+        1, 'Ann'
+        2, 'bob'
+    }
+    SELECT t.total FROM (SELECT * FROM orders ORDER BY total DESC) t;
+    @columns total INTEGER
+    @rows ordered {
+        9
+        7
+        5
+        3
+        1
+    }
+}
+
+# Kept where the order of the query around decides a value further out (the proofs
+# plan's Implementation notes, the review): the middle query sorts by `user_id`, leaving
+# its ties in the order of `total`, and each group shows its first row, the one of
+# greatest `total`. SQLite leaves the inner sort out, and shows 5 for user 1.
+@setup shop
+test a-sort-whose-order-decides-a-value {
+    SELECT user_id, total FROM (SELECT * FROM (SELECT * FROM orders ORDER BY total DESC) s ORDER BY s.user_id) q GROUP BY user_id;
+    @columns user_id INTEGER, total INTEGER
+    @rows {
+        NULL, 9
+        1, 7
+        2, 3
+        4, 1
+    }
+}

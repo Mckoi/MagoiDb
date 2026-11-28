@@ -158,3 +158,32 @@ test a-having-on-a-key {
     @columns n TEXT, "count(*)" INTEGER
     @rows {}
 }
+
+# An aggregate written twice computed once (docs/sql-proofs-plan.md, section 6): the same
+# result in each place; two `min` written show each group's first row, one `max` the row
+# of the greatest.
+@setup t
+test an-aggregate-written-twice {
+    SELECT i, count(*), count(*) FROM t GROUP BY i HAVING count(*) > 0 ORDER BY i;
+    @columns i INTEGER, "count(*)" INTEGER, "count(*)" INTEGER
+    @rows ordered {
+        NULL, 1, 1
+        -1, 1, 1
+        3, 2, 2
+    }
+    # The group of 3: its first row's `s`, not the row of the least `r`'s.
+    SELECT min(r), min(r), s FROM t GROUP BY i ORDER BY i;
+    @columns "min(r)" REAL, "min(r)" REAL, s TEXT
+    @rows ordered {
+        0.5, 0.5, NULL
+        NULL, NULL, 'a'
+        -2.0, -2.0, 'b'
+    }
+    SELECT count(*), max(id), s, count(*) FROM t GROUP BY i ORDER BY i;
+    @columns "count(*)" INTEGER, "max(id)" INTEGER, s TEXT, "count(*)" INTEGER
+    @rows ordered {
+        1, 3, NULL, 1
+        1, 2, 'a', 1
+        2, 4, 'c', 2
+    }
+}

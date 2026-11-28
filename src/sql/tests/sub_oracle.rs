@@ -115,7 +115,8 @@ impl Form {
 
 /// A subquery: its number among the statement's, its alias, its form, its `WHERE`'s
 /// conjuncts, a second arm if it is a compound, how many queries out it reads beyond
-/// itself (0 for an uncorrelated one), and its span once written.
+/// itself (0 for an uncorrelated one), whether it is sorted by its `id`, descending (with
+/// no `LIMIT`, which no form's value rests on), and its span once written.
 #[derive(Debug, Clone)]
 struct Sub {
     id: usize,
@@ -124,6 +125,7 @@ struct Sub {
     filter: Vec<X>,
     union: Option<Box<Arm>>,
     reach: usize,
+    ordered: bool,
     span: (usize, usize),
 }
 
@@ -323,6 +325,12 @@ impl G<'_> {
         self.aliases.pop();
         let arms = filter.iter().chain(union.iter().flat_map(|a| &a.filter));
         let reach = arms.map(X::reach).max().unwrap_or(0);
+        // Sorted, drawn by `extra`, so that the statements drawn before are drawn as they
+        // were: the sort keys its holder does not read (`docs/sql-proofs-plan.md`,
+        // section 9).
+        let ordered = union.is_none()
+            && !matches!(form, Form::Scalar(Item::Column(_, true)))
+            && self.extra.one_in(3);
         Sub {
             id,
             alias,
@@ -330,6 +338,7 @@ impl G<'_> {
             filter,
             union,
             reach,
+            ordered,
             span: (0, 0),
         }
     }
@@ -514,6 +523,9 @@ impl Writer<'_> {
                 out.push_str(" WHERE ");
                 self.conjuncts(&mut arm.filter, out);
             }
+        }
+        if sub.ordered {
+            out.push_str(&format!(" ORDER BY {a}.id DESC"));
         }
         // The compound's `LIMIT`, after its last arm.
         if let Form::Scalar(Item::Column(_, true)) = sub.form {
@@ -1344,6 +1356,9 @@ fn random_statements_against_a_reference() {
     let (mut ran, mut failed, mut exceptions, mut checked_constants) = (0, 0, 0, 0);
     // The statements a condition was inferred in, planned on `ix` as chosen.
     let mut inferred = 0;
+    // The statements a subquery's holder left something of it unread in, its sort keys
+    // or a plain `UNION` (`docs/sql-proofs-plan.md`, section 9).
+    let mut unread = 0;
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
@@ -1373,6 +1388,7 @@ fn random_statements_against_a_reference() {
                     filter: Vec::new(),
                     union: None,
                     reach: 0,
+                    ordered: false,
                     span: (0, 0),
                 };
                 let never = e(K::Cmp(
@@ -1481,7 +1497,9 @@ fn random_statements_against_a_reference() {
         note::rules();
         let prepared = sql::prepare(&indexed).unwrap();
         sql::create_plan_with(&db.begin().unwrap(), &prepared, &Params::new(), &chosen).unwrap();
-        inferred += usize::from(note::rules()[Rule::Inferred as usize] > 0);
+        let fired = note::rules();
+        inferred += usize::from(fired[Rule::Inferred as usize] > 0);
+        unread += usize::from(fired[Rule::Holder as usize] > 0);
         // Two budgets for a join, whose held table they decide.
         let budgets: &[u64] = match &statement {
             Statement::Query { on: true, .. } => &[0, u64::MAX],
@@ -1554,11 +1572,11 @@ fn random_statements_against_a_reference() {
     eprintln!(
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
          {checked_constants} values checked with constants, kinds {kinds:?}, \
-         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}, {inferred} inferred"
+         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}, {inferred} inferred, {unread} unread"
     );
     assert!(
-        inferred > 20,
-        "{inferred} statements a condition was inferred in"
+        inferred > 20 && unread > 20,
+        "{inferred} statements a condition was inferred in, {unread} left something unread"
     );
     // Compounds, plain and not, correlated, and with both arms correlated, run many times.
     assert!(unions_met.iter().all(|&k| k > 10), "{unions_met:?}");
