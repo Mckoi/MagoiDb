@@ -37,6 +37,7 @@ use std::collections::HashMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, equality, twins};
+use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -1319,6 +1320,7 @@ fn range_spans(list: &[X], out: &mut Vec<(usize, usize)>) {
 
 #[test]
 fn random_statements_against_a_reference() {
+    let mut facts = Facts::default();
     let (_c, _magoi, db) = setup_tables("sql_sub_oracle");
     let seed = std::env::var("SUB_ORACLE_SEED")
         .ok()
@@ -1458,6 +1460,10 @@ fn random_statements_against_a_reference() {
             _ => want,
         };
         assert_eq!(first, want, "{scanned}");
+        if let (Ok(rows), Statement::Query { on, .. }) = (&first, &statement) {
+            // A join's rows are sorted here: their order is not checked.
+            check_known(&tx, &scanned, rows, !*on, &mut facts);
+        }
         drop(tx);
         match &first {
             Ok(_) => ran += 1,
@@ -1568,6 +1574,9 @@ fn random_statements_against_a_reference() {
     // Quantified comparisons evaluated over no rows, of a NULL operand, over a NULL
     // value that left them undecided and decided by a value, each many times.
     assert!(met.iter().all(|&k| k > 10), "{met:?}");
+    // Its tables have no NOT NULL column and no unique index of NOT NULL columns, and its
+    // items are subqueries: no fact is known of its statements, and each is checked.
+    facts.require("sub_oracle", &[]);
 }
 
 /// `rows` sorted by their text.

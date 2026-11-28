@@ -20,13 +20,17 @@
 //! **A write's tail** takes the rows a query with the same tail would: the window of
 //! the rows the `WHERE` keeps, sorted by the keys, or, with no `ORDER BY`, the rows of
 //! lowest id. A sort key names the target's columns: there is no select list.
+//!
+//! **Its two halves** (`docs/sql-planner-form-plan.md`, section 5, "Writes"): every
+//! expression is bound first, then the subqueries they hold are given their reads
+//! ([`block::finish_exprs`]), then the write's own read is picked.
 
 use sqlparse::Span;
 use sqlparse::ast::{
     Delete, Expr, ExprKind, Ident, Insert, InsertSource, Limit, OrderByItem, QualifiedName, Update,
 };
 
-use super::index::Picked;
+use super::block::{self, Done};
 use super::{
     Access, Choices, Cx, Key, Node, Planned, Rows, Target, Window, conditions, order, query,
 };
@@ -77,12 +81,13 @@ pub(super) fn insert<C: Connector>(
                 }
                 rows.push(bound);
             }
+            block::finish_exprs(cx, rows.iter_mut().flatten().collect(), &mut Done::new())?;
             Rows::Values(rows)
         }
         InsertSource::Query(source) => {
-            let Planned { node, spans, .. } =
-                query::checked_with_spans(cx, source, grouped, Around::Nothing(uses))?;
-            let output = node.output();
+            let Planned { blocks, spans, .. } =
+                query::bound(cx, source, grouped, Around::Nothing(uses))?;
+            let output = blocks.output();
             // A column of `*` or `t.*` is refused at the target's name.
             let star = insert.table.name.span;
             let spans: Vec<Span> = spans.into_iter().map(|s| s.unwrap_or(star)).collect();
@@ -98,7 +103,7 @@ pub(super) fn insert<C: Connector>(
                 taken[p] = Some(i);
             }
             Rows::Query {
-                query: Box::new(node),
+                query: Box::new(block::read(cx, blocks, &mut Done::new())?),
                 places: taken,
             }
         }
@@ -151,15 +156,15 @@ pub(super) fn update<C: Connector>(
             set.push((columns[p].name().to_string(), bound));
         }
     }
-    let picked = selection(
-        &table,
-        collations,
-        &mut binder,
-        update.selection.as_ref(),
-        cx.choices,
-    )?;
+    let filter = selection(&mut binder, update.selection.as_ref())?;
     let tail = (update.order_by.as_slice(), update.limit.as_ref());
-    let read = tail_of(&table, collations, binder, picked, tail)?;
+    let (mut order, window) = tail_of(collations, binder, tail)?;
+    let mut filter = filter;
+    let mut roots: Vec<&mut Bound> = set.iter_mut().map(|(_, b)| b).collect();
+    roots.extend(filter.as_mut());
+    roots.extend(order.iter_mut().map(|k| &mut k.value));
+    block::finish_exprs(cx, roots, &mut Done::new())?;
+    let read = read(&table, collations, filter, (order, window), cx.choices);
     Ok(Node::Update {
         table: Target(table.clone()),
         access: read.access,
@@ -185,15 +190,14 @@ pub(super) fn delete<C: Connector>(
     let columns = table.columns();
     let collations = tx.db().collations();
     let mut binder = Binder::new(collations, columns, table.name(), cx.params, uses, cx);
-    let picked = selection(
-        &table,
-        collations,
-        &mut binder,
-        delete.selection.as_ref(),
-        cx.choices,
-    )?;
+    let filter = selection(&mut binder, delete.selection.as_ref())?;
     let tail = (delete.order_by.as_slice(), delete.limit.as_ref());
-    let read = tail_of(&table, collations, binder, picked, tail)?;
+    let (mut order, window) = tail_of(collations, binder, tail)?;
+    let mut filter = filter;
+    let mut roots: Vec<&mut Bound> = filter.as_mut().into_iter().collect();
+    roots.extend(order.iter_mut().map(|k| &mut k.value));
+    block::finish_exprs(cx, roots, &mut Done::new())?;
+    let read = read(&table, collations, filter, (order, window), cx.choices);
     Ok(Node::Delete {
         table: Target(table.clone()),
         access: read.access,
@@ -261,26 +265,39 @@ struct Read {
     window: Option<Window>,
 }
 
-/// What a write's tail makes of its read: the sort keys bound by `binder`, the
-/// target's, then the `LIMIT` and the `OFFSET` bound against no columns with the same
-/// parameters, and the read `picked` as the tail asks it.
+/// A write's tail: the sort keys bound by `binder`, the target's, then the `LIMIT` and
+/// the `OFFSET` bound against no columns with the same parameters.
 fn tail_of(
-    table: &Table,
     collations: &Collations,
     mut binder: Binder<'_>,
-    picked: Picked,
     (order_by, limit): (&[OrderByItem], Option<&Limit>),
-) -> Result<Read, Error> {
+) -> Result<(Vec<Key>, Option<Window>), Error> {
     let keys = order::keys(&mut binder, collations, order_by)?;
     let mut binder = binder.without_columns();
     let window = order::window(&mut binder, collations, limit)?;
+    Ok((keys, window))
+}
+
+/// A write's read, once its expressions are bound and their subqueries read: through an
+/// index where the same `WHERE` in a query reads through one, else a scan, as it always is
+/// in the reference; its conditions rewritten as a query's are, where `choices` say
+/// (`docs/sql-conditions-plan.md`, section 11); then fitted to the tail, as a query's.
+fn read(
+    table: &Table,
+    collations: &Collations,
+    filter: Option<Bound>,
+    (keys, window): (Vec<Key>, Option<Window>),
+    choices: &Choices,
+) -> Read {
+    let picked = (!choices.scanned()).then_some(table);
+    let picked = conditions::picked(picked, collations, filter, choices.rewrites());
     let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);
-    Ok(Read {
+    Read {
         access,
         filter,
         order,
         window,
-    })
+    }
 }
 
 /// The table of the partition a write names: a qualifier is [`NameError::NoSchema`],
@@ -321,28 +338,12 @@ fn column_list(table: &Table, list: &[Ident]) -> Result<Vec<usize>, Error> {
     Ok(places)
 }
 
-/// A write's `WHERE`, bound as a query's is, and the read it gives: through an index
-/// where the same `WHERE` in a query reads through one, else a scan, as it always is in
-/// the reference; its conditions rewritten as a query's are, where `choices` say
-/// (`docs/sql-conditions-plan.md`, section 11).
-fn selection(
-    table: &Table,
-    collations: &Collations,
-    binder: &mut Binder<'_>,
-    selection: Option<&Expr>,
-    choices: &Choices,
-) -> Result<Picked, Error> {
-    let filter = match selection {
-        Some(selection) => Some(query::selection_of(binder, selection)?),
-        None => None,
-    };
-    let table = (!choices.scanned()).then_some(table);
-    Ok(conditions::picked(
-        table,
-        collations,
-        filter,
-        choices.rewrites(),
-    ))
+/// A write's `WHERE`, bound as a query's is.
+fn selection(binder: &mut Binder<'_>, selection: Option<&Expr>) -> Result<Option<Bound>, Error> {
+    match selection {
+        Some(selection) => Ok(Some(query::selection_of(binder, selection)?)),
+        None => Ok(None),
+    }
 }
 
 /// Refuses a value of type `ty` for `column`: a value is of its column's type, or an

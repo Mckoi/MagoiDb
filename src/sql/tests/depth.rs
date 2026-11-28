@@ -11,7 +11,10 @@
 //! and escape. Compounds (`docs/sql-union-plan.md`, section 8) as subqueries nested,
 //! with the tallest expressions in a second arm and a sort key, and a chain of 2,000
 //! arms. The text of each plan is written (`docs/sql-explain-plan.md`, section 10), and
-//! then, on the same thread, each statement run under `EXPLAIN` through `execute`.
+//! then, on the same thread, each statement run under `EXPLAIN` through `execute`. Then
+//! each query bound alone (`docs/sql-planner-form-plan.md`, section 12): what is known of
+//! its rows, through its subqueries in `FROM`, and each of its block's expressions moved,
+//! the grouping's too.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -845,6 +848,72 @@ fn explain_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// Binds each query of `statements` in `tx` alone, its reads not chosen
+/// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
+/// which recurses once a level of subqueries in `FROM`), and each expression of its block,
+/// or of each arm of a compound, cloned and moved (`Bound::moved`, a loop). A pass of its
+/// own after [`explain_all`], as that one is after [`run_all`].
+fn bound_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::plan::block::{Block, Blocks};
+    for (what, _, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        let prepared = sql::prepare(text).unwrap();
+        if !matches!(prepared.statement, sqlparse::ast::Statement::Query(_)) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE bound");
+        }
+        let planned = crate::sql::plan::bound_of(tx, &prepared)
+            .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        let known = crate::sql::plan::known::of(&planned.blocks);
+        assert_eq!(
+            known.not_null.len(),
+            planned.blocks.output().len(),
+            "{what}"
+        );
+        let blocks: Vec<&Block> = match &planned.blocks {
+            Blocks::One(block) => vec![block],
+            Blocks::Compound(compound) => compound.arms.iter().collect(),
+        };
+        for block in blocks {
+            let group = block.group.as_ref();
+            let values = (block.output.iter().map(|o| &o.value))
+                .chain(block.conjuncts.iter().map(|c| &c.bound))
+                .chain(
+                    group
+                        .into_iter()
+                        .flat_map(|g| g.keys.iter().map(|k| &k.value)),
+                )
+                .chain(
+                    group
+                        .into_iter()
+                        .flat_map(|g| g.aggregates.iter().filter_map(|a| a.arg.as_ref())),
+                )
+                .chain(group.and_then(|g| g.having.as_ref()))
+                .chain(block.order.iter().map(|k| &k.value));
+            for value in values {
+                moved(value);
+            }
+        }
+    }
+}
+
+/// `value`, cloned and every position it reads moved one place on, each position it reads
+/// then one more: a function of its own, so that the clone is not in [`bound_all`]'s frame.
+#[inline(never)]
+fn moved(value: &crate::sql::expr::Bound) {
+    let mut moved = value.clone();
+    moved.moved(&|p| p + 1, None);
+    let mut want: Vec<usize> = value.columns().into_iter().map(|p| p + 1).collect();
+    let mut got = moved.columns();
+    want.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, want);
+}
+
 /// Plans, formats, clones, compares, drops and runs each statement in `tx`.
 fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     let only = std::env::var("SQL_DEPTH_ONLY").ok();
@@ -1078,6 +1147,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             .spawn_scoped(scope, || {
                 run_all(&mut tx, &statements);
                 explain_all(&mut tx, &statements);
+                bound_all(&mut tx, &statements);
             })
             .unwrap()
             .join()

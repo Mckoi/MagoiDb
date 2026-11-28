@@ -46,6 +46,7 @@ use sqlparse::ast::LogicalOp;
 
 use crate::model::tables::{Type, Value};
 use crate::sql::Error;
+use crate::sql::plan::block::Blocks;
 use func::Function;
 use like::Pattern;
 
@@ -347,20 +348,156 @@ pub(super) struct Quantified {
 }
 
 /// A subquery of an expression (`docs/sql-subqueries-plan.md`, sections 6 and 15): its
-/// plan, and what it takes from the query around it.
-#[derive(Debug, Clone, PartialEq)]
+/// plan, and what it takes from the query around it. It is bound, its blocks held, until
+/// the read half of the block around it chooses its reads
+/// (`docs/sql-planner-form-plan.md`, section 6), and finished after: its plan in `node`.
+/// Its `Debug` form shows its number, its plan, its captures and its span.
+#[derive(Clone, PartialEq)]
 pub(super) struct Subquery {
     /// Its number among the statement's subqueries: what a result kept is kept by.
     pub(super) id: usize,
     /// A `Node::Query`, a `Node::Join` or a `Node::Union`, its expressions reading the
-    /// values captured as `Bound::Outer`.
+    /// values captured as `Bound::Outer`: `Node::Nothing` until its reads are chosen.
     pub(super) node: crate::sql::plan::Node,
+    /// Its blocks until then, `None` once `node` is its plan.
+    pub(super) bound: Option<Blocks>,
     /// Where each captured value comes from, in the order first named: none for an
     /// uncorrelated subquery.
     pub(super) captures: Vec<Capture>,
     /// The form's span: a scalar's and an `EXISTS`'s, or the whole `IN`'s or quantified
     /// comparison's.
     pub(super) span: Span,
+}
+
+impl std::fmt::Debug for Subquery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Subquery")
+            .field("id", &self.id)
+            .field("node", &self.node)
+            .field("captures", &self.captures)
+            .field("span", &self.span)
+            .finish()
+    }
+}
+
+/// The subquery a form holds, as a walk of a bound expression reaches it: one of its own,
+/// boxed, or a column of a row subquery, whose one `Arc` its columns share.
+pub(super) enum Held<'a> {
+    Subquery(&'a Subquery),
+    Row(&'a RowColumn),
+}
+
+impl<'a> Held<'a> {
+    /// Where the subquery's captured values come from.
+    pub(super) fn captures(&self) -> &'a [Capture] {
+        match self {
+            Held::Subquery(subquery) => &subquery.captures,
+            Held::Row(element) => &element.subquery.captures,
+        }
+    }
+}
+
+/// [`Held`], to be changed.
+pub(super) enum HeldMut<'a> {
+    Subquery(&'a mut Subquery),
+    Row(&'a mut RowColumn),
+}
+
+/// A form's operands, the expressions of its own row it evaluates (not a subquery's own
+/// expressions, nor its captures), pushed to `$stack`, and the subquery it holds: the one
+/// list [`Bound::parts`] and [`Bound::parts_mut`] are made of, so that a new form is added
+/// to the walks in one place. `$iter` is `iter` or `iter_mut`, and `$m` is `mut` for the
+/// second.
+macro_rules! parts {
+    ($bound:expr, $stack:expr, $held:ident, $iter:ident $(, $m:tt)?) => {
+        match $bound {
+            Bound::Const(_) | Bound::Column(_) | Bound::Outer(_) => None,
+            Bound::Scalar(subquery) | Bound::Exists(subquery) => Some($held::Subquery(subquery)),
+            Bound::Not(operand)
+            | Bound::Negate { operand, .. }
+            | Bound::IsNull { operand, .. }
+            | Bound::IsBoolean { operand, .. }
+            | Bound::Cast { operand, .. } => {
+                $stack.push(operand);
+                None
+            }
+            Bound::InSubquery {
+                operand, subquery, ..
+            } => {
+                $stack.push(operand);
+                Some($held::Subquery(subquery))
+            }
+            Bound::Quantified { operand, rest } => {
+                $stack.push(operand);
+                Some($held::Subquery(& $($m)? rest.subquery))
+            }
+            Bound::Logical { operands, .. } => {
+                $stack.extend(operands);
+                None
+            }
+            Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
+                $stack.push(left);
+                $stack.push(right);
+                None
+            }
+            Bound::Between {
+                operand, low, high, ..
+            } => {
+                $stack.push(operand);
+                $stack.push(low);
+                $stack.push(high);
+                None
+            }
+            Bound::In { operand, list, .. } => {
+                $stack.push(operand);
+                $stack.extend(list.$iter().map(|(e, _)| e));
+                None
+            }
+            Bound::Call { args, .. } => {
+                $stack.extend(args);
+                None
+            }
+            Bound::Row(form) => match & $($m)? **form {
+                RowForm::Compare { left, right, .. } => {
+                    $stack.extend(left);
+                    $stack.extend(right);
+                    None
+                }
+                RowForm::Between {
+                    operand, low, high, ..
+                } => {
+                    $stack.extend(operand);
+                    $stack.extend(low.$iter().chain(high).map(|(e, _)| e));
+                    None
+                }
+                RowForm::In { operand, list, .. } => {
+                    $stack.extend(operand);
+                    $stack.extend(list.$iter().flatten().map(|(e, _)| e));
+                    None
+                }
+                RowForm::InSubquery {
+                    operand, subquery, ..
+                }
+                | RowForm::Quantified {
+                    operand, subquery, ..
+                } => {
+                    $stack.extend(operand);
+                    Some($held::Subquery(subquery))
+                }
+                RowForm::Element(element) => Some($held::Row(element)),
+            },
+            Bound::Like { value, pattern, .. } => {
+                $stack.push(value);
+                if let Pattern::Operands { pattern, escape } = & $($m)? **pattern {
+                    $stack.push(pattern);
+                    if let Some(escape) = escape {
+                        $stack.push(escape);
+                    }
+                }
+                None
+            }
+        }
+    };
 }
 
 impl Subquery {
@@ -381,6 +518,27 @@ pub(super) enum Capture {
     /// An alias of its own: the item's bound value, evaluated for its row when the
     /// subquery is run.
     Alias(Bound),
+}
+
+/// `capture`, a column of the row around a subquery or a value captured further out,
+/// moved as [`Bound::moved`] moves the expression that holds the subquery: a column's
+/// position put through `column`, and, where `outer` is given, a captured value made what
+/// `outer`'s expression of its number is (a column, a value captured further out, or any
+/// other, an alias's value).
+fn moved_capture(capture: &mut Capture, column: &dyn Fn(usize) -> usize, outer: Option<&[Bound]>) {
+    match capture {
+        Capture::Column(p) => *p = column(*p),
+        Capture::Outer(k) => {
+            if let Some(outer) = outer {
+                *capture = match &outer[*k] {
+                    Bound::Column(p) => Capture::Column(*p),
+                    Bound::Outer(j) => Capture::Outer(*j),
+                    other => Capture::Alias(other.clone()),
+                };
+            }
+        }
+        Capture::Alias(_) => unreachable!("an alias's value is walked"),
+    }
 }
 
 /// How a comparison compares.
@@ -433,7 +591,10 @@ impl Bound {
             {
                 found.push(*c);
             }
-            for capture in bound.captures() {
+            let Some(held) = bound.parts(&mut stack) else {
+                continue;
+            };
+            for capture in held.captures() {
                 match capture {
                     Capture::Column(c) => {
                         if !found.contains(c) {
@@ -444,7 +605,6 @@ impl Bound {
                     Capture::Alias(value) => stack.push(value),
                 }
             }
-            bound.operands(&mut stack);
         }
         found
     }
@@ -457,16 +617,90 @@ impl Bound {
             if let Bound::Outer(_) = bound {
                 return true;
             }
-            for capture in bound.captures() {
+            let Some(held) = bound.parts(&mut stack) else {
+                continue;
+            };
+            for capture in held.captures() {
                 match capture {
                     Capture::Column(_) => {}
                     Capture::Outer(_) => return true,
                     Capture::Alias(value) => stack.push(value),
                 }
             }
-            bound.operands(&mut stack);
         }
         false
+    }
+
+    /// Every position it reads put through `column`, and, where `outer` is given, every
+    /// captured value of its own replaced by `outer`'s expression of that number
+    /// (`docs/sql-planner-form-plan.md`, section 9): what joining two blocks does to an
+    /// expression of one of them, its row made wider and a captured value put back where it
+    /// came from. It reaches what [`Self::columns`] reaches: a `Column` among its operands,
+    /// an `Outer` among them, and a subquery's captures, which are part of the expression
+    /// that holds the subquery (a column moved as a column is, an alias's value walked, and
+    /// with `outer` given a captured value of its own made what `outer` says: a column, a
+    /// value captured further out, or an alias's value). A subquery's own expressions are
+    /// not touched: their positions are its own block's, and their `Outer`s number its own
+    /// captures. A loop over a list of its own; it recurses only into the captures of a row
+    /// subquery, whose columns share one `Arc` and are moved once, and still share one
+    /// within this call (columns of one row subquery under two expressions moved apart each
+    /// get a plan of their own, which the read half shares again by its number); one that
+    /// captures nothing, with nothing to move, is left as it is.
+    /// It is for a bound expression: a finished plan holds positions it does not reach (a
+    /// made read's templates, a lookup's values, a step's `start`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn moved(&mut self, column: &dyn Fn(usize) -> usize, outer: Option<&[Bound]>) {
+        // A row subquery's plans by the address of the one its columns shared, once moved.
+        let mut rows: Vec<(*const Subquery, Arc<Subquery>)> = Vec::new();
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            match bound {
+                Bound::Column(p) => {
+                    *p = column(*p);
+                    continue;
+                }
+                Bound::Outer(k) => {
+                    let k = *k;
+                    if let Some(outer) = outer {
+                        *bound = outer[k].clone();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            match bound.parts_mut(&mut stack) {
+                None => {}
+                Some(HeldMut::Subquery(subquery)) => {
+                    for capture in &mut subquery.captures {
+                        if let Capture::Alias(value) = capture {
+                            stack.push(value);
+                        } else {
+                            moved_capture(capture, column, outer);
+                        }
+                    }
+                }
+                Some(HeldMut::Row(element)) => {
+                    if element.subquery.captures.is_empty() {
+                        continue;
+                    }
+                    let shared = Arc::as_ptr(&element.subquery);
+                    if let Some((_, done)) = rows.iter().find(|(p, _)| *p == shared) {
+                        element.subquery = done.clone();
+                        continue;
+                    }
+                    let mut subquery = (*element.subquery).clone();
+                    for capture in &mut subquery.captures {
+                        match capture {
+                            Capture::Alias(value) => value.moved(column, outer),
+                            other => moved_capture(other, column, outer),
+                        }
+                    }
+                    let done = Arc::new(subquery);
+                    rows.push((shared, done.clone()));
+                    element.subquery = done;
+                }
+            }
+        }
     }
 
     /// Whether evaluating it can raise an error (`docs/sql-conditions-plan.md`, section
@@ -721,82 +955,18 @@ impl Bound {
         }
     }
 
-    /// The captures of its subquery, if it is one: none for any other form.
-    fn captures(&self) -> &[Capture] {
-        match self {
-            Bound::Scalar(subquery)
-            | Bound::Exists(subquery)
-            | Bound::InSubquery { subquery, .. } => &subquery.captures,
-            Bound::Quantified { rest, .. } => &rest.subquery.captures,
-            Bound::Row(form) => match &**form {
-                RowForm::InSubquery { subquery, .. } | RowForm::Quantified { subquery, .. } => {
-                    &subquery.captures
-                }
-                RowForm::Element(element) => &element.subquery.captures,
-                RowForm::Compare { .. } | RowForm::Between { .. } | RowForm::In { .. } => &[],
-            },
-            _ => &[],
-        }
+    /// Pushes its operands to `stack`, the expressions of its own row it evaluates (not a
+    /// subquery's own expressions, nor its captures), and gives the subquery it holds, if
+    /// it holds one.
+    pub(super) fn parts<'a>(&'a self, stack: &mut Vec<&'a Bound>) -> Option<Held<'a>> {
+        parts!(self, stack, Held, iter)
     }
 
-    /// Pushes its operands, the expressions of its own row it evaluates: not a
-    /// subquery's own expressions, nor its captures.
-    fn operands<'a>(&'a self, stack: &mut Vec<&'a Bound>) {
-        match self {
-            Bound::Const(_)
-            | Bound::Column(_)
-            | Bound::Outer(_)
-            | Bound::Scalar(_)
-            | Bound::Exists(_) => {}
-            Bound::Not(operand)
-            | Bound::Negate { operand, .. }
-            | Bound::IsNull { operand, .. }
-            | Bound::IsBoolean { operand, .. }
-            | Bound::Cast { operand, .. }
-            | Bound::InSubquery { operand, .. }
-            | Bound::Quantified { operand, .. } => stack.push(operand),
-            Bound::Logical { operands, .. } => stack.extend(operands),
-            Bound::Compare { left, right, .. } | Bound::Arithmetic { left, right, .. } => {
-                stack.push(left);
-                stack.push(right);
-            }
-            Bound::Between {
-                operand, low, high, ..
-            } => stack.extend([&**operand, &**low, &**high]),
-            Bound::In { operand, list, .. } => {
-                stack.push(operand);
-                stack.extend(list.iter().map(|(e, _)| e));
-            }
-            Bound::Call { args, .. } => stack.extend(args),
-            Bound::Row(form) => match &**form {
-                RowForm::Compare { left, right, .. } => {
-                    stack.extend(left);
-                    stack.extend(right);
-                }
-                RowForm::Between {
-                    operand, low, high, ..
-                } => {
-                    stack.extend(operand);
-                    stack.extend(low.iter().chain(high).map(|(e, _)| e));
-                }
-                RowForm::In { operand, list, .. } => {
-                    stack.extend(operand);
-                    stack.extend(list.iter().flatten().map(|(e, _)| e));
-                }
-                RowForm::InSubquery { operand, .. } | RowForm::Quantified { operand, .. } => {
-                    stack.extend(operand)
-                }
-                RowForm::Element(_) => {}
-            },
-            Bound::Like { value, pattern, .. } => {
-                stack.push(value);
-                if let Pattern::Operands { pattern, escape } = &**pattern {
-                    stack.push(pattern);
-                    if let Some(escape) = escape {
-                        stack.push(escape);
-                    }
-                }
-            }
-        }
+    /// [`Self::parts`], to be changed.
+    pub(super) fn parts_mut<'a>(
+        &'a mut self,
+        stack: &mut Vec<&'a mut Bound>,
+    ) -> Option<HeldMut<'a>> {
+        parts!(self, stack, HeldMut, iter_mut, mut)
     }
 }

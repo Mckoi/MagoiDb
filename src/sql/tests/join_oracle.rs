@@ -34,6 +34,7 @@ use std::collections::BTreeMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, indexes, row_conjunct};
+use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -1191,6 +1192,7 @@ fn tables_of(tx: &mut Tx<Sim>, rng: &mut Rng) -> Vec<Vec<Vec<Value>>> {
 
 #[test]
 fn a_join_gives_what_its_reference_gives() {
+    let mut facts = Facts::default();
     let (_c, _magoi, db) = setup_tables("sql_join_oracle");
     let mut rng = Rng::new(707);
     let mut extra = Rng::new(707 ^ 0x5eed);
@@ -1301,6 +1303,9 @@ fn a_join_gives_what_its_reference_gives() {
             seen.fills += usize::from(!fills.is_empty());
         }
         let got = result(exec::run_held(&mut tx, plan, 0, u64::MAX), &text);
+        if let Ok(rows) = &got {
+            check_known(&tx, &text, rows, true, &mut facts);
+        }
         match (&failed, &j.tail) {
             (None, _) => assert_eq!(got, want_rows, "{text}\n{order:?}"),
             (Some(f), Tail::None) => {
@@ -1464,4 +1469,5 @@ fn a_join_gives_what_its_reference_gives() {
     assert!(seen.grouped > 50 && seen.tails > 50, "{seen:?}");
     assert!(seen.row_lookups > 40, "{seen:?}");
     assert!(seen.inferred > 100 && seen.inferred_outer > 50, "{seen:?}");
+    facts.require("join_oracle", &["not null", "unique", "one row", "order"]);
 }

@@ -14,9 +14,9 @@ functions and `LIKE` (`docs/sql-functions-plan.md`, every step) and aggregates, 
 step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step), row values
 (`docs/sql-row-values-plan.md`, every step), `UNION` and `UNION ALL`
 (`docs/sql-union-plan.md`, every step), `EXPLAIN` (`docs/sql-explain-plan.md`, every
-step) and the conditions rewritten (`docs/sql-conditions-plan.md`, every step), stage 1 of
-section 8's order. One plan is written and not built, stage 2 (section 1), its assumptions
-confirmed by the user (section 3); no plan's gate is open. Section 8
+step), the conditions rewritten (`docs/sql-conditions-plan.md`, every step) and the planner
+in two halves (`docs/sql-planner-form-plan.md`, every step), stages 1 and 2 of section 8's
+order. No plan is written and not built (section 1), and no plan's gate is open. Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
@@ -24,21 +24,23 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
-One plan, written on 27 November 2026 at the user's request, against `e4579f5`, and not
-built. It was not put to the user before it was written: every assumption in it is the
-writer's, with its other choice beside it, and the user confirmed them all the same day
-(section 3).
+Nothing. The last plan built, **the planner in two halves** (`docs/sql-planner-form-plan.md`,
+stage 2 of section 8's order, written and built on 27 November 2026, every step, its
+assumptions confirmed by the user before it was built: section 3): each planning function cut
+into a half that binds, which gives a `Block` (`src/sql/plan/block.rs`), and a half that
+chooses the reads; one `Block` for a query of one source and of several; a subquery and a
+subquery in `FROM` kept bound until the read half of the query around them runs, its copies
+read once by their number; a place for the pass, which does nothing; the walk that moves a
+bound expression's positions (`Bound::moved`); and what is known of a block's rows
+(`src/sql/plan/known.rs`: never NULL, unique, one row at most, a grouping's order). No
+statement and no plan changed, and no test's expectation was edited. The walk and the facts
+have no caller yet: each is held by the tests against something written apart, the walk
+against the evaluator and the facts against the rows of six oracles. One departure: a
+subquery under `EXISTS` has its items and sort keys left out once its read is chosen, not
+when it is bound, since its sort keys shape that read (the plan's Implementation notes, step
+4).
 
-- **The planner in two halves** (`docs/sql-planner-form-plan.md`), stage 2: each planning
-  function cut into a half that binds, which gives a `Block`, and a half that chooses the
-  reads; one `Block` for a query of one source and of several; a subquery and a subquery in
-  `FROM` kept bound until the read half of the query around them runs; a place for the pass,
-  which does nothing; the walk that moves a bound expression's positions; and what is known of
-  a block's rows (never NULL, unique, one row at most, a grouping's order). No statement and no
-  plan changes. Eight steps, no gate. Its first assumption, which of section 8's three ways
-  the planner gets its block by, is settled: the functions are cut in two.
-
-The last plan built, **conditions rewritten** (`docs/sql-conditions-plan.md`, stage 1 of
+Before it, **conditions rewritten** (`docs/sql-conditions-plan.md`, stage 1 of
 section 8's order, written and built on 27 November 2026, every step): a block's conjuncts
 rewritten between their binding and the choice of a read, in `src/sql/plan/conditions.rs`;
 `Bound::same` and `Bound::fails`; an `OR` of points of one column read as an `IN`, and an
@@ -441,6 +443,14 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
   190 MiB a second, the seals fell behind and about 1,020 open files piled up past the limit of
   1,024, and writes failed; a set written so is mostly unsealed until `load settle` (734 s for 40
   GiB). `docs/operations.md` section 9 tells an operator to raise `ulimit -n` for such loads.
+- An alias of an `AND` named in an `AND` is one conjunct, an `AND` itself: `Binder::logical`
+  takes into its `AND` the pairs of a row `=` alone, so with `a = 1 AND b = 2 AS m`, `WHERE m
+  AND c > 0` scans where `WHERE a = 1 AND b = 2 AND c > 0` reads `a`'s index, and no rule of
+  `docs/sql-conditions-plan.md` and no estimate sees inside it; the rows are the same. A factor
+  taken out of an `OR` whose arms hold such an alias is one too. The comments that said no
+  conjunct is an `AND` (`index::conjuncts`, `conditions.rs`, `Binder::logical`) were
+  corrected after the review of `docs/sql-planner-form-plan.md` (28 November 2026), which
+  found it; flattening it in the binder would change the plans of such statements.
 
 ### Durability and robustness
 
@@ -881,8 +891,10 @@ planned next; it is part of the query optimization work (sections 3 and 8). What
 come": binding finished before a read is chosen, a correlating conjunct kept a conjunct until
 then, the captures the one road into a subquery, the executor knowing a subquery in one place,
 the tests that hold a result apart from those that hold the way it was run, and a guide that
-promises the result and not the way. The first holds inside one query and not across a
-subquery's edge, where the subquery's reads are chosen first (section 8, "The planner's form").
+promises the result and not the way. The first holds across a subquery's edge too since
+`docs/sql-planner-form-plan.md`: a subquery stays bound, its correlating conjunct a conjunct,
+until the read half of the query around it runs, after that query's pass (section 8, "The
+planner's form").
 
 Row values are built (`docs/sql-row-values-plan.md`), and its section 16 lists what it leaves:
 `IS` and `IS NOT` between rows, and `(a, b) IS NULL`, with a general `x IS y`; `IN (VALUES (1,
@@ -1263,8 +1275,11 @@ them.
 2. **The planner in two halves.** "The planner's form", below: a block bound and not yet given
    its reads, the walk that moves a bound expression's positions, what is known of a block's
    rows, and a switch for the tests. No statement runs differently, so the stage is done when
-   every plan's text is what it was. Planned, not built: `docs/sql-planner-form-plan.md`
-   (the switch is stage 1's plan's, built: `Choices::rewrites`).
+   every plan's text is what it was. Built: `docs/sql-planner-form-plan.md` (27 November
+   2026, every step), every plan's text as it was (the switch is stage 1's plan's, built:
+   `Choices::rewrites`). It leaves the facts of its section 16: a column a `WHERE` refuses the
+   NULLs of, a join of one row for each outer row, a unique set of a join where a source has
+   none, and stage 1's classes read as sets of equal columns.
 3. **Sorts, rows and joins proved away.** Needs stage 2's knowledge of a block, and reads
    stage 1's classes where they are built. "A sort that sorts nothing is still made" and "A
    sort inside a subquery whose order nothing reads"; a `DISTINCT` proved away and an aggregate
@@ -1333,7 +1348,8 @@ them.
 **Open, for the plans to ask:**
 
 - **How stage 2 gets its block**: "The planner's form" gives three ways. Settled by the user
-  on 27 November 2026: each path cut in two (`docs/sql-planner-form-plan.md`, assumption 1).
+  on 27 November 2026: each path cut in two (`docs/sql-planner-form-plan.md`, assumption 1),
+  and built so.
 - **Whether stage 6 waits for stage 5.** Section 5 has a subquery made a join "where it can
   and where the estimate says it is cheaper". A rule could come first (a join wherever no
   index answers the correlating conjunct, the case measured at 13 times), the estimate after.
@@ -1347,9 +1363,13 @@ them.
 ### The planner's form
 
 What stage 2 builds and the stages after it stand on. Found by reading `plan/query.rs`,
-`plan/join.rs` and `expr/bind.rs`; none of it is designed.
+`plan/join.rs` and `expr/bind.rs`, before `docs/sql-planner-form-plan.md` designed and built
+it (27 November 2026): each point below says what the plan built of it.
 
-- **A block has no form between bound and planned.** `query::planned`, `join::planned` and the
+- **A block has no form between bound and planned.** Built: each path cut in two, one `Block`
+  for one source and several, a subquery and one in `FROM` held bound until the read half of
+  the block around it, after that block's pass (`plan/block.rs`, `pass`, which does nothing
+  yet); the second and the third ways were not taken. As it was: `query::planned`, `join::planned` and the
   grouping's path each bind a `SELECT` and choose its reads in one function, and a subquery is
   planned whole while the block around it is still being bound: `Binder::subquery` calls
   `Plans::subquery`, which gives a finished `Node`, and `Subquery` and `Derived` keep that
@@ -1363,19 +1383,24 @@ What stage 2 builds and the stages after it stand on. Found by reading `plan/que
   templates and ranges, as `explain.rs` writes them; or the subquery planned a second time
   from its tree once the pass has decided. A subquery in `FROM` merged into a query of one
   source makes it a join, so the two paths want one form to start from.
-- **Positions move when blocks are joined.** A column is its place in the block's row, and an
+- **Positions move when blocks are joined.** Built: `Bound::moved`, one loop over the list of
+  operands `Bound::columns` reads, with no caller yet, held against the evaluator and against
+  a subquery's runs (`tests/moved.rs`). As it was: a column is its place in the block's row, and an
   aggregate's is the count of the columns and then its place, so a row made wider moves the
   positions of the block around it too. The subqueries plan left this as one walk of a `Bound`
   that maps its positions and its captures, written once in `expr.rs` and not recursing. A
   subquery's output put where its column was named copies a tree, as an alias does: the
   copies that overflowed the depth test before (`.claude/rules/sql.md`, "The stack").
-- **Nothing is known of a block's rows.** No stage proves anything without it: which columns
-  are never NULL (the schema's, less those an outer join fills), which sets of columns are
-  unique (a unique index whose columns are NOT NULL, a grouping's keys, a `DISTINCT`'s items),
-  whether a block gives one row at most, which columns are equal or held to one value, and
-  the order its rows come in. `order::held` works the last out for one index of one table,
-  and nothing else is kept.
-- **The tests have no switch for a rewrite.** `Choices` gives a join's order and its reads,
+- **Nothing is known of a block's rows.** Built in part (`plan/known.rs`, no caller yet, held
+  against the rows of six oracles): which columns are never NULL (the schema's, less those an
+  outer join fills), which sets of columns are unique (a unique index whose columns are NOT
+  NULL, a grouping's keys, a `DISTINCT`'s items), whether a block gives one row at most, and
+  the order a grouping's rows come in. Left: which columns are equal or held to one value
+  beyond a unique set's (stage 1's classes), and the order a read gives, which `order::held`
+  works out for one index of one table (stage 7). As it was, no stage proved anything without
+  it.
+- **The tests have no switch for a rewrite.** Built with stage 1: `Choices::rewrites`. As it
+  was: `Choices` gives a join's order and its reads,
   and `Choices::scanned` the reference. A rewrite wants one more choice, off for the
   reference, so that every oracle holds a statement rewritten against the same one left
   alone. The counts by `exec::note` in `subqueries`, `correlated` and `sub_picking` hold

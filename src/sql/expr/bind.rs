@@ -41,6 +41,7 @@ use super::{
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Type, Value};
 use crate::sql::names;
 use crate::sql::params::Uses;
+use crate::sql::plan::block::Blocks;
 use crate::sql::plan::{Node, Planned};
 use crate::sql::{Error, NameError, Params};
 
@@ -620,10 +621,12 @@ pub(in crate::sql) trait Enclosing {
     fn capture(&mut self, table: Option<&Ident>, name: &Ident) -> Fails<Option<Typed>>;
 }
 
-/// What plans a subquery of an expression: the planner, which the binder is given as a
+/// What binds a subquery of an expression: the planner, which the binder is given as a
 /// trait object, so that it stays not generic.
 pub(in crate::sql) trait Plans {
-    /// Plans `query`, whose names not found in it are looked for through `around`.
+    /// Binds `query`, whose names not found in it are looked for through `around`: its
+    /// blocks, whose reads are chosen once the query around it is bound
+    /// (`docs/sql-planner-form-plan.md`, section 6).
     fn subquery(&self, query: &Query, around: &mut dyn Enclosing) -> Result<Planned, Error>;
 }
 
@@ -1161,14 +1164,14 @@ impl<'a> Binder<'a> {
         span: Span,
     ) -> Fails<Vec<Typed>> {
         let (planned, captures) = self.subquery(query)?;
-        let output = planned.node.output();
+        let output = planned.blocks.output();
         if output.len() != n {
             return Err(invalid(columns, form));
         }
         let columns: Vec<(Option<Type>, Option<Origin>)> = (output.iter().map(|o| o.ty))
             .zip(planned.origins.iter().cloned())
             .collect();
-        let subquery: Arc<Subquery> = Arc::from(self.numbered(planned.node, captures, span));
+        let subquery: Arc<Subquery> = Arc::from(self.numbered(planned.blocks, captures, span));
         let elements = (columns.into_iter().enumerate())
             .map(|(column, (ty, origin))| Typed {
                 bound: Box::new(Bound::Row(Box::new(RowForm::Element(RowColumn {
@@ -1279,7 +1282,7 @@ impl<'a> Binder<'a> {
         span: Span,
     ) -> Fails<(Box<Subquery>, Vec<By>)> {
         let (planned, captures) = self.subquery(query)?;
-        let output = planned.node.output();
+        let output = planned.blocks.output();
         if output.len() != x.len() {
             return Err(invalid(SUBQUERY_COLUMNS, span));
         }
@@ -1292,7 +1295,7 @@ impl<'a> Binder<'a> {
             };
             by.push(self.by(x, &c, what, span)?);
         }
-        let subquery = self.numbered(planned.node, captures, span);
+        let subquery = self.numbered(planned.blocks, captures, span);
         Ok((subquery, by))
     }
 
@@ -1473,7 +1476,10 @@ impl<'a> Binder<'a> {
     /// `AND` or `OR`, flat. A row `=`, or a row `BETWEEN` not negated, written as an operand
     /// of an `AND` is bound to an `AND` of its own, whose conjuncts are taken into this one
     /// in its place, as a row `<>` under an `OR` is (`docs/sql-row-values-plan.md`, section
-    /// 5), so that no conjunct of a bound `WHERE` is an `AND`, as none of a parsed one is.
+    /// 5), so that a row `=` written in an `AND` leaves no `AND` among its operands, as a
+    /// parsed one has none. An operand whose value is an `AND` of another kind, an alias
+    /// of `a AND b` named here, is kept whole: it is one conjunct of a bound `WHERE` that is
+    /// an `AND` (`docs/remaining_work.md`, section 4).
     fn logical(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Logical { op, operands } = &expr.kind else {
             unreachable!("logical() is given AND or OR");
@@ -1833,8 +1839,8 @@ impl<'a> Binder<'a> {
         Ok(self.fold(bound, Some(Type::Boolean)))
     }
 
-    /// Plans `query`, a subquery of an expression, with this binder as the query around
-    /// it: its plan, and where each value it captures comes from.
+    /// Binds `query`, a subquery of an expression, with this binder as the query around
+    /// it: its blocks, and where each value it captures comes from.
     fn subquery(&mut self, query: &Query) -> Fails<(Planned, Vec<Capture>)> {
         let planner = self.planner;
         let mut capturing = Capturing {
@@ -1846,12 +1852,14 @@ impl<'a> Binder<'a> {
         Ok((planned, capturing.captures))
     }
 
-    /// A subquery of this binder's statement, numbered among them.
-    fn numbered(&mut self, node: Node, captures: Vec<Capture>, span: Span) -> Box<Subquery> {
+    /// A subquery of this binder's statement, numbered among them, bound: its `blocks`
+    /// held, its plan `Node::Nothing` until the read half of the block around it reads it.
+    fn numbered(&mut self, blocks: Blocks, captures: Vec<Capture>, span: Span) -> Box<Subquery> {
         let id = self.around.uses().next_subquery();
         Box::new(Subquery {
             id,
-            node,
+            node: Node::Nothing,
+            bound: Some(blocks),
             captures,
             span,
         })
@@ -1865,7 +1873,7 @@ impl<'a> Binder<'a> {
             unreachable!("scalar() is given a subquery");
         };
         let (planned, captures) = self.subquery(query)?;
-        let output = planned.node.output();
+        let output = planned.blocks.output();
         if output.len() != 1 {
             return Err(invalid(
                 "a subquery of more than one column where a value stands",
@@ -1873,33 +1881,23 @@ impl<'a> Binder<'a> {
             ));
         }
         let ty = output[0].ty;
-        let subquery = self.numbered(planned.node, captures, expr.span);
+        let subquery = self.numbered(planned.blocks, captures, expr.span);
         Ok(Typed::new(Bound::Scalar(subquery), ty))
     }
 
     /// `EXISTS (subquery)`: BOOLEAN, its subquery of any number of columns, whose select
-    /// items and sort keys are bound and typed and then left out of its plan, never
-    /// evaluated (assumption 11): but for a `SELECT DISTINCT`, whose rows they decide. A
-    /// compound's sort keys are left out (`docs/sql-union-plan.md`, section 7), and its
-    /// arms' items by that rule where it has no plain `UNION`; where it has one, the items
-    /// decide which rows are equal, and stay.
+    /// items and sort keys are bound and typed and then left out of its plan once its
+    /// reads are chosen, which the sort keys shape, never evaluated (assumption 11): but
+    /// for a `SELECT DISTINCT`, whose rows they decide. A compound's sort keys are left out
+    /// (`docs/sql-union-plan.md`, section 7), and its arms' items by that rule where it has
+    /// no plain `UNION`; where it has one, the items decide which rows are equal, and stay.
+    /// The read half leaves them out (`plan/block.rs`, `existing`).
     fn exists(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Exists(query) = &expr.kind else {
             unreachable!("exists() is given EXISTS");
         };
         let (planned, captures) = self.subquery(query)?;
-        let mut node = planned.node;
-        match &mut node {
-            Node::Query { .. } | Node::Join { .. } => existing(&mut node),
-            Node::Union(union) => {
-                union.order.clear();
-                if union.once == 0 {
-                    union.arms.iter_mut().for_each(existing);
-                }
-            }
-            other => unreachable!("a subquery plans as a query: {other:?}"),
-        }
-        let subquery = self.numbered(node, captures, expr.span);
+        let subquery = self.numbered(planned.blocks, captures, expr.span);
         Ok(Typed::new(Bound::Exists(subquery), Some(Type::Boolean)))
     }
 
@@ -1977,7 +1975,7 @@ impl<'a> Binder<'a> {
         span: Span,
     ) -> Fails<(Box<Subquery>, By)> {
         let (planned, captures) = self.subquery(query)?;
-        let output = planned.node.output();
+        let output = planned.blocks.output();
         if output.len() != 1 {
             return Err(invalid(columns, span));
         }
@@ -1987,7 +1985,7 @@ impl<'a> Binder<'a> {
             collation: planned.origins[0].clone().map(Box::new),
         };
         let by = self.by(x, &c, what, span)?;
-        let subquery = self.numbered(planned.node, captures, span);
+        let subquery = self.numbered(planned.blocks, captures, span);
         Ok((subquery, by))
     }
 
@@ -2078,31 +2076,6 @@ impl<'a> Binder<'a> {
 
 fn invalid(what: &'static str, span: Span) -> Box<Error> {
     Box::new(Error::Invalid { what, span })
-}
-
-/// `node`, a [`Node::Query`] or a [`Node::Join`] under `EXISTS`, with its select items
-/// left out (but a `SELECT DISTINCT`'s, whose rows they decide) and its sort keys.
-fn existing(node: &mut Node) {
-    match node {
-        Node::Query {
-            output,
-            order,
-            distinct,
-            ..
-        }
-        | Node::Join {
-            output,
-            order,
-            distinct,
-            ..
-        } => {
-            if distinct.is_none() {
-                output.clear();
-            }
-            order.clear();
-        }
-        other => unreachable!("an arm plans as a query: {other:?}"),
-    }
 }
 
 /// The form `operand op ANY (subquery)` or, `all`, `ALL` is bound to: `InSubquery` for `=

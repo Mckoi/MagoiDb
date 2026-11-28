@@ -13,11 +13,13 @@
 //! **`EXPLAIN`** is seen through in [`plan_with`]: the statement inside is planned as it
 //! is alone, and the [`Plan`] marked, so that the executor gives its text.
 
+pub(super) mod block;
 pub(super) mod choose;
 pub(super) mod conditions;
 mod group;
 pub(super) mod index;
 pub(super) mod join;
+pub(super) mod known;
 mod order;
 pub(super) mod query;
 mod schema;
@@ -168,20 +170,20 @@ pub(super) struct Union {
     pub(super) window: Option<Window>,
 }
 
-/// A query planned, as a subquery or a statement's: its node, a [`Node::Query`], a
-/// [`Node::Join`] or a [`Node::Union`]; for each result column where its collation comes
-/// from, as a comparison of it takes it (`None` for no collation); and for each its
-/// select item's span, `None` for a column of `*` or `t.*` (for a compound, the item
-/// that gave the column its type: `docs/sql-union-plan.md`, section 5).
+/// A query bound (`docs/sql-planner-form-plan.md`, section 5), as a subquery or a
+/// statement's: its blocks, with no read chosen; for each result column where its
+/// collation comes from, as a comparison of it takes it (`None` for no collation); and
+/// for each its select item's span, `None` for a column of `*` or `t.*` (for a compound,
+/// the item that gave the column its type: `docs/sql-union-plan.md`, section 5).
 pub(in crate::sql) struct Planned {
-    pub(in crate::sql) node: Node,
+    pub(in crate::sql) blocks: block::Blocks,
     pub(in crate::sql) origins: Vec<Option<Origin>>,
     pub(in crate::sql) spans: Vec<Option<Span>>,
 }
 
 /// What planning a statement reads wherever in it (`docs/sql-subqueries-plan.md`,
 /// section 15): the transaction, the statement's text, the values of its parameters,
-/// and the choices a test gives; and, for the binder, what plans a subquery of an
+/// and the choices a test gives; and, for the binder, what binds a subquery of an
 /// expression.
 pub(super) struct Cx<'a, C: Connector> {
     pub(super) tx: &'a Tx<C>,
@@ -191,15 +193,13 @@ pub(super) struct Cx<'a, C: Connector> {
 }
 
 impl<C: Connector> Plans for Cx<'_, C> {
+    /// The bind half alone (`docs/sql-planner-form-plan.md`, section 6): its reads are
+    /// chosen when the read half of the block around it runs, with the choices a subquery
+    /// takes.
     fn subquery(&self, query: &Query, around: &mut dyn Enclosing) -> Result<Planned, Error> {
         // The walk let it through; this reads nothing, and says whether it groups.
         let grouped = query::check(query)?;
-        let choices = self.choices.for_subqueries();
-        let cx = Cx {
-            choices: &choices,
-            ..*self
-        };
-        query::checked_with_spans(&cx, query, grouped, Around::Query(around))
+        query::bound(self, query, grouped, Around::Query(around))
     }
 }
 
@@ -371,13 +371,29 @@ pub(super) enum Source {
 /// A subquery in `FROM`: the name it goes by, its alias; its columns, its query's result
 /// columns, each of its result column's type and, for TEXT, its item's collation, or
 /// none; its number among the statement's subqueries, by which its rows are kept; and its
-/// plan, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`].
-#[derive(Debug, Clone, PartialEq)]
+/// plan, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`], `Node::Nothing` while it
+/// is bound, its blocks held until the read half of the block it stands in reads them
+/// (`docs/sql-planner-form-plan.md`, section 6). Its `Debug` form is its name, its columns,
+/// its number and its plan.
+#[derive(Clone, PartialEq)]
 pub(super) struct Derived {
     pub(super) name: String,
     pub(super) columns: Vec<Column>,
     pub(super) id: usize,
     pub(super) node: Node,
+    /// Its blocks, `None` once `node` is its plan.
+    pub(super) bound: Option<block::Blocks>,
+}
+
+impl fmt::Debug for Derived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Derived")
+            .field("name", &self.name)
+            .field("columns", &self.columns)
+            .field("id", &self.id)
+            .field("node", &self.node)
+            .finish()
+    }
 }
 
 impl Source {
@@ -607,7 +623,49 @@ pub(super) fn plan_with<C: Connector>(
         Statement::Explain(_) => unsupported("EXPLAIN of an EXPLAIN"),
     }?;
     params.check_used(&uses)?;
+    debug_assert!(block::is_finished(&node), "a subquery left bound: {node:?}");
     Ok(Plan(node, explain))
+}
+
+/// The query `prepared`, a statement's, bound and given no read
+/// (`docs/sql-planner-form-plan.md`, section 13): its blocks, for the tests.
+#[cfg(test)]
+pub(in crate::sql) fn bound_of<C: Connector>(
+    tx: &Tx<C>,
+    prepared: &super::Prepared,
+) -> Result<Planned, Error> {
+    let Statement::Query(query) = &prepared.statement else {
+        panic!("a query: {}", prepared.sql);
+    };
+    let params = Params::new();
+    let mut uses = params.uses_of(&prepared.statement);
+    let choices = Choices::default();
+    let cx = Cx {
+        tx,
+        text: &prepared.sql,
+        params: &params,
+        choices: &choices,
+    };
+    let grouped = query::check(query)?;
+    query::bound(&cx, query, grouped, Around::Nothing(&mut uses))
+}
+
+/// The read half of `blocks`, [`bound_of`] `prepared`, for the tests.
+#[cfg(test)]
+pub(in crate::sql) fn read_of<C: Connector>(
+    tx: &Tx<C>,
+    prepared: &super::Prepared,
+    blocks: block::Blocks,
+) -> Result<Node, Error> {
+    let params = Params::new();
+    let choices = Choices::default();
+    let cx = Cx {
+        tx,
+        text: &prepared.sql,
+        params: &params,
+        choices: &choices,
+    };
+    block::read(&cx, blocks, &mut block::Done::new())
 }
 
 /// A statement the layer does not run.

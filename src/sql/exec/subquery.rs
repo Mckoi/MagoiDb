@@ -143,6 +143,7 @@ impl<'t, C: Connector> Runner<'t, C> {
         mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
     ) -> Fails<()> {
         note::run();
+        debug_assert!(subquery.bound.is_none(), "a subquery run while bound");
         let env = Env {
             collations: env.collations,
             outer: &outer,
@@ -299,6 +300,10 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             return Ok(rows);
         }
         note::run();
+        debug_assert!(
+            derived.bound.is_none(),
+            "a subquery in FROM run while bound"
+        );
         // It sees nothing outside itself: no captured values.
         let env = Env {
             collations: self.tx.db().collations(),

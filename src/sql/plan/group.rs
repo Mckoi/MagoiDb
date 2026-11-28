@@ -1,7 +1,7 @@
-//! Planning an aggregate query and a `SELECT DISTINCT` (`docs/sql-aggregates-plan.md`,
+//! Binding an aggregate query and a `SELECT DISTINCT` (`docs/sql-aggregates-plan.md`,
 //! sections 6 to 13), once [`query`](super::query) has bound their select items and
 //! their `WHERE`: the keys of the `GROUP BY`, the `HAVING`, the sort keys and the
-//! window, and the read.
+//! window. Their read is the read half's (`block.rs`).
 //!
 //! - **A key** is bound against the source's columns, a bare name that is no column
 //!   finding a select item's alias (of an item with no aggregate), and its TEXT values
@@ -16,70 +16,13 @@
 //!   same by any access. Nothing of the tail reaches the read: no index is picked for
 //!   an order, and the read never stops early.
 
-use super::query::Block;
-use super::{Access, Choices, Group, Ids, Key, Node, Output, Source, Window, conditions, order};
+use super::query::Tree;
+use super::{Access, Group, Ids, Key, Window, order};
 use crate::model::tables::{Collations, Type};
 use crate::sql::Error;
-use crate::sql::expr::Bound;
 use crate::sql::expr::aggregate::Aggregate;
 use crate::sql::expr::bind::{Binder, Part};
 use crate::sql::expr::func::AggregateFn;
-
-/// What [`query`](super::query) made of a query before the `GROUP BY`: whether it is
-/// an aggregate query, its select items, its `WHERE`, and for a `SELECT DISTINCT` the
-/// collation each result column is compared by.
-pub(super) struct Before {
-    pub(super) grouped: bool,
-    pub(super) output: Vec<Output>,
-    pub(super) filter: Option<Bound>,
-    pub(super) distinct: Option<Vec<Option<String>>>,
-}
-
-/// Plans the rest of `block`, an aggregate query or a `SELECT DISTINCT`, on `source`,
-/// with `binder`, which bound what `before` holds; by `choices`, its table scanned
-/// whatever its `WHERE` in the reference, and its conditions rewritten where they say
-/// (`docs/sql-conditions-plan.md`, section 3).
-pub(super) fn planned(
-    source: Source,
-    binder: Binder<'_>,
-    collations: &Collations,
-    block: Block<'_>,
-    before: Before,
-    choices: &Choices,
-) -> Result<Node, Error> {
-    let Before {
-        grouped,
-        output,
-        filter,
-        distinct,
-    } = before;
-    let Tail {
-        mut group,
-        order,
-        window,
-    } = tail(binder, collations, block, grouped)?;
-    let table = match &source {
-        Source::Table(table, _) if !choices.scanned() => Some(table),
-        _ => None,
-    };
-    let mut filter = filter;
-    if choices.rewrites()
-        && let Some(group) = &mut group
-    {
-        conditions::having(group, &mut filter, source.columns().len());
-    }
-    let picked = conditions::picked(table, collations, filter, choices.rewrites());
-    Ok(Node::Query {
-        access: in_row_id_order(picked.access),
-        filter: picked.filter,
-        source,
-        output,
-        order,
-        window,
-        group,
-        distinct,
-    })
-}
 
 /// What an aggregate query or a `SELECT DISTINCT` has after its `WHERE`: the grouping
 /// of an aggregate query, the sort keys and the window.
@@ -89,16 +32,41 @@ pub(super) struct Tail {
     pub(super) window: Option<Window>,
 }
 
-/// The keys of the `GROUP BY`, the `HAVING`, the sort keys and the window of `block`,
+/// What a block has after its `WHERE`, bound by `binder` after the select items, each
+/// `ON` and the `WHERE` of `tree`, over one source's row or a join's: for an aggregate
+/// query, `grouped`, or a `SELECT DISTINCT`, `distinct`, by [`tail`]; for any other, the
+/// sort keys, against the row, and the window.
+pub(super) fn rest(
+    mut binder: Binder<'_>,
+    collations: &Collations,
+    tree: Tree<'_>,
+    grouped: bool,
+    distinct: bool,
+) -> Result<Tail, Error> {
+    if grouped || distinct {
+        return tail(binder, collations, tree, grouped);
+    }
+    binder.part(Part::Having);
+    let order = order::keys(&mut binder, collations, tree.order_by)?;
+    let mut binder = binder.without_columns();
+    let window = order::window(&mut binder, collations, tree.limit)?;
+    Ok(Tail {
+        group: None,
+        order,
+        window,
+    })
+}
+
+/// The keys of the `GROUP BY`, the `HAVING`, the sort keys and the window of `tree`,
 /// bound by `binder` after the select items and the `WHERE`, over one source's row or a
 /// join's (`docs/sql-joins-plan.md`, section 13).
 pub(super) fn tail(
     mut binder: Binder<'_>,
     collations: &Collations,
-    block: Block<'_>,
+    tree: Tree<'_>,
     grouped: bool,
 ) -> Result<Tail, Error> {
-    let select = block.select;
+    let select = tree.select;
     binder.part(Part::Key);
     let mut keys = Vec::with_capacity(select.group_by.len());
     for expr in &select.group_by {
@@ -125,10 +93,10 @@ pub(super) fn tail(
         }
         None => None,
     };
-    let order = order::keys(&mut binder, collations, block.order_by)?;
+    let order = order::keys(&mut binder, collations, tree.order_by)?;
     let aggregates = binder.take_aggregates();
     let mut binder = binder.without_columns();
-    let window = order::window(&mut binder, collations, block.limit)?;
+    let window = order::window(&mut binder, collations, tree.limit)?;
     let group = grouped.then(|| Group {
         keys,
         shown: shown(&aggregates),

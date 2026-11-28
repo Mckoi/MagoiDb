@@ -4,6 +4,7 @@
 
 mod aggregates;
 mod atomic;
+mod block;
 mod cast;
 mod compare;
 mod concurrent;
@@ -30,9 +31,11 @@ mod join_oracle;
 mod join_order;
 mod join_picking;
 mod joins;
+mod known;
 mod like;
 mod limit;
 mod model;
+mod moved;
 mod names;
 mod oracle;
 mod order;

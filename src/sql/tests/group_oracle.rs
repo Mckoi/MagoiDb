@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, type_of, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
+use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
@@ -811,6 +812,7 @@ fn on_a_key(extra: &mut Rng, q: &mut Query) {
 
 #[test]
 fn a_grouping_through_an_index_gives_what_the_scan_gives() {
+    let mut facts = Facts::default();
     let (_c, _magoi, db) = setup_tables("sql_group_oracle");
     let mut rng = Rng::new(4242);
     let mut extra = Rng::new(4242 ^ 0x5eed);
@@ -845,6 +847,9 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
             other => panic!("{text}: {other:?}"),
         }
         seen.scan_failed += u64::from(scan.is_err());
+        if let Ok(rows) = &scan {
+            check_known(&tx, &text, rows, true, &mut facts);
+        }
         seen.overflow += u64::from(matches!(&scan, Err(("integer overflow", _))));
         if q.grouped && scan.as_ref().is_ok_and(|r| r.len() > 1) {
             seen.several_groups += 1;
@@ -905,4 +910,5 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.moved > 50, "{seen:?}");
+    facts.require("group_oracle", &["not null", "unique", "one row", "order"]);
 }

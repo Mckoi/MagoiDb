@@ -3,10 +3,13 @@
 //! `WHERE`'s, an `ON`'s and a `HAVING`'s that moves, changed by the rules of its section
 //! 3, in order, in one pass. Nothing else of the plan changes here.
 //!
-//! **Two things the list keeps**, which the code after it rests on: no conjunct is an
-//! `AND`, and a conjunct's place in the list is its name, the conjuncts written (as
-//! rewritten) first and the inferred ones after them, so that one number, how many were
-//! written, says which are which.
+//! **What the list keeps**, which the code after it rests on: a conjunct's place in the
+//! list is its name, the conjuncts written (as rewritten) first and the inferred ones after
+//! them, so that one number, how many were written, says which are which. A conjunct is an
+//! operand of its filter's top `AND`, and can be an `AND` itself (an alias of `a AND b`
+//! named in an `AND`, or such a one taken out of an `OR` as a factor): it is taken whole,
+//! so that no rule, read or estimate sees what is inside it, which costs reads and changes
+//! no result (`docs/remaining_work.md`, section 4).
 //!
 //! Every rule is a loop over lists of its own, and calls nothing that recurses over an
 //! expression (section 13).
@@ -179,7 +182,7 @@ pub(super) fn joined(
 
 /// The places of the sources whose columns `bound` reads, each once and in order, the
 /// sources' columns starting at `starts` in the joined row.
-fn reads_of(bound: &Bound, starts: &[usize]) -> Vec<usize> {
+pub(super) fn reads_of(bound: &Bound, starts: &[usize]) -> Vec<usize> {
     let source_of = |p: usize| {
         (starts.iter())
             .rposition(|&s| s <= p)

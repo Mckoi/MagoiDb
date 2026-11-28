@@ -27,13 +27,12 @@
 use sqlparse::Span;
 use sqlparse::ast::{Expr, LogicalOp};
 
+use super::block::{self, Block, Blocks};
 use super::choose::{self, Problem};
 use super::group;
 use super::index;
-use super::query::{Block, Made, Star, items, selection_of};
-use super::{
-    Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, conditions, order,
-};
+use super::query::{Made, Star, Tree, items, selection_of};
+use super::{Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, conditions};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Table, Type};
 use crate::sql::Error;
@@ -319,19 +318,20 @@ pub(in crate::sql) fn and(mut conjuncts: Vec<Bound>) -> Option<Bound> {
     }
 }
 
-/// Plans `block`, a `SELECT` and its tail, which [`check`](super::query::check) has let
-/// through and found `grouped` or not, on the sources `written`, two or more, with
+/// The bind half of `tree`, a `SELECT` and its tail, which [`check`](super::query::check)
+/// has let through and found `grouped` or not, on the sources `written`, two or more, with
 /// `around` it: the items, each `ON`, the `WHERE` and the tail bound against the joined
-/// row, then the loops. Gives what `query::planned` gives.
+/// row, and the conjuncts listed, each with the sources it reads. Gives what
+/// `query::planned` gives; [`read`] chooses the loops.
 pub(super) fn planned<C: Connector>(
     cx: &Cx<'_, C>,
-    block: Block<'_>,
+    tree: Tree<'_>,
     grouped: bool,
     written: Vec<Written<'_>>,
     around: Around<'_>,
 ) -> Result<Planned, Error> {
-    let (tx, text, choices) = (cx.tx, cx.text, cx.choices);
-    let select = block.select;
+    let (tx, text) = (cx.tx, cx.text);
+    let select = tree.select;
     let collations = tx.db().collations();
     let mut columns: Vec<Column> = Vec::new();
     let mut starts = Vec::with_capacity(written.len());
@@ -411,46 +411,65 @@ pub(super) fn planned<C: Connector>(
         Some(selection) => Some(selection_of(&mut binder, selection)?),
         None => None,
     };
-    let spans = std::mem::take(&mut made.spans);
-    let origins = std::mem::take(&mut made.origins);
-    let (group, order, window) = if grouped || made.distinct.is_some() {
-        let tail = group::tail(binder, collations, block, grouped)?;
-        (tail.group, tail.order, tail.window)
-    } else {
-        binder.part(Part::Having);
-        let keys = order::keys(&mut binder, collations, block.order_by)?;
-        let mut binder = binder.without_columns();
-        let window = order::window(&mut binder, collations, block.limit)?;
-        (None, keys, window)
-    };
+    let tail = group::rest(binder, collations, tree, grouped, made.distinct.is_some())?;
     // The conjuncts: each `ON`'s in the order written, then the `WHERE`'s.
-    let source_of = |p: usize| {
-        starts
-            .iter()
-            .rposition(|&s| s <= p)
-            .expect("a column's source")
-    };
     let mut conjuncts = Vec::new();
-    let mut push = |bound: Bound, on: Option<usize>| {
-        let mut reads: Vec<usize> = bound.columns().into_iter().map(source_of).collect();
-        reads.sort_unstable();
-        reads.dedup();
-        conjuncts.push(Conjunct::written(bound, on, reads));
-    };
     for (w, on) in ons.into_iter().enumerate() {
         if let Some(on) = on {
-            index::conjuncts(on)
-                .into_iter()
-                .for_each(|c| push(c, Some(w)));
+            block::push_conjuncts(&mut conjuncts, on, Some(w), &starts);
         }
     }
     if let Some(filter) = filter {
-        index::conjuncts(filter)
-            .into_iter()
-            .for_each(|c| push(c, None));
+        block::push_conjuncts(&mut conjuncts, filter, None, &starts);
     }
+    let Made {
+        output,
+        distinct,
+        origins,
+        spans,
+    } = made;
+    let block = Block {
+        sources: written.into_iter().map(|w| w.source).collect(),
+        starts,
+        joined,
+        conjuncts,
+        output,
+        distinct,
+        group: tail.group,
+        order: tail.order,
+        window: tail.window,
+        by_row_id: false,
+    };
+    Ok(Planned {
+        blocks: Blocks::One(Box::new(block)),
+        origins,
+        spans,
+    })
+}
+
+/// The reads of `block`, of two sources or more, in `cx` (sections 6 to 11): its
+/// conjuncts rewritten where the choices say (`docs/sql-conditions-plan.md`, section 3),
+/// the sources' lengths read where a choice needs them, then the order of the loops and
+/// each table's read, as the choices give them or the estimate chooses them. Not inlined:
+/// what it holds is not under a subquery's reads.
+#[inline(never)]
+pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, Error> {
+    let (tx, choices) = (cx.tx, cx.choices);
+    let collations = tx.db().collations();
+    let Block {
+        sources,
+        starts,
+        joined,
+        mut conjuncts,
+        output,
+        distinct,
+        group,
+        order,
+        window,
+        ..
+    } = block;
+    let layout = Layout::of(&joined);
     conditions::joined(&mut conjuncts, &layout, &starts, choices.rewrites());
-    let sources: Vec<Source> = written.iter().map(|w| w.source.clone()).collect();
     let needs_lengths = choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
     let lengths = match (&choices.lengths, needs_lengths) {
         (Some(given), _) => given.clone(),
@@ -502,19 +521,14 @@ pub(super) fn planned<C: Connector>(
         conditions::kept_out(&inferred, fill.before.as_ref());
         conditions::kept_out(&inferred, fill.after.as_ref());
     }
-    let node = Node::Join {
+    Ok(Node::Join {
         steps,
         fills,
-        output: made.output,
+        output,
         order,
         window,
         group,
-        distinct: made.distinct,
-    };
-    Ok(Planned {
-        node,
-        origins,
-        spans,
+        distinct,
     })
 }
 

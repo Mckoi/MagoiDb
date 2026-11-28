@@ -75,6 +75,8 @@ pub(super) fn assert_name<T: std::fmt::Debug>(
 /// indexes its `index` lines name are the indexes its `Debug` form names.
 #[track_caller]
 pub(super) fn check_text(plan: &crate::sql::Plan) -> String {
+    // Nothing is left bound (`docs/sql-planner-form-plan.md`, section 6).
+    assert!(crate::sql::plan::block::is_finished(&plan.0), "{plan:?}");
     let lines = crate::sql::explain::lines(&plan.0);
     assert!(!lines.is_empty(), "{plan:?}");
     for line in &lines {
@@ -188,4 +190,136 @@ pub(super) fn rows_with(
 ) -> Result<Vec<Vec<Value>>, Error> {
     let plan = plan_with(tx, text, choices);
     crate::sql::exec::run_held(tx, plan, factor, budget).map(|r| r.rows().to_vec())
+}
+
+/// The statements an oracle asserted each fact of `plan::known` of
+/// (`docs/sql-planner-form-plan.md`, section 10): its result columns never NULL, a set of
+/// them unique, one row at most, and the order of a grouping's rows; and the statements
+/// checked, a fact known of them or none.
+#[derive(Debug, Default)]
+pub(super) struct Facts {
+    pub(super) checked: usize,
+    pub(super) not_null: usize,
+    pub(super) unique: usize,
+    pub(super) one_row: usize,
+    pub(super) order: usize,
+}
+
+impl Facts {
+    /// Panics where no statement of `oracle`'s was checked, or one of `wanted`, of `"not
+    /// null"`, `"unique"`, `"one row"` and `"order"`, was asserted of none.
+    #[track_caller]
+    pub(super) fn require(&self, oracle: &str, wanted: &[&str]) {
+        eprintln!("{oracle}: facts asserted of {self:?}");
+        assert!(self.checked > 0, "{oracle}: no statement checked");
+        for fact in wanted {
+            let n = match *fact {
+                "not null" => self.not_null,
+                "unique" => self.unique,
+                "one row" => self.one_row,
+                "order" => self.order,
+                other => panic!("no fact {other}"),
+            };
+            assert!(n > 0, "{oracle}: {fact} asserted of no statement: {self:?}");
+        }
+    }
+}
+
+/// Asserts what `plan::known` says of `text`, a query that gives `rows` (a statement of
+/// any other kind is passed over; one that ran binds again, else this panics), noting in
+/// `facts` the statements checked and those each
+/// fact was asserted of: no NULL in a column never NULL; no two rows equal in a unique set,
+/// by its collations, NULL equal to NULL; one row at most where it says so; and, where the
+/// rows are in the order the statement gives them (`ordered`) and it has no `ORDER BY`,
+/// the rows in the order it gives.
+#[track_caller]
+pub(super) fn check_known(
+    tx: &Tx<Sim>,
+    text: &str,
+    rows: &[Vec<Value>],
+    ordered: bool,
+    facts: &mut Facts,
+) {
+    use crate::sql::expr::aggregate::Ordered;
+    let prepared = sql::prepare(text).unwrap();
+    let sqlparse::ast::Statement::Query(query) = &prepared.statement else {
+        return;
+    };
+    let planned = crate::sql::plan::bound_of(tx, &prepared)
+        .unwrap_or_else(|err| panic!("{text}: ran, and binds no more: {err:?}"));
+    let known = crate::sql::plan::known::of(&planned.blocks);
+    facts.checked += 1;
+    let collations = tx.db().collations();
+    if let Some(row) = rows.first() {
+        assert_eq!(row.len(), known.not_null.len(), "{text}: {known:?}");
+    }
+    if !rows.is_empty() && known.not_null.contains(&true) {
+        facts.not_null += 1;
+        for row in rows {
+            for (c, never) in known.not_null.iter().enumerate() {
+                assert!(
+                    !*never || row[c] != Value::Null,
+                    "{text}: column {c} NULL: {known:?}"
+                );
+            }
+        }
+    }
+    if rows.len() > 1 && !known.unique.is_empty() {
+        facts.unique += 1;
+        for set in &known.unique {
+            let by: Vec<Option<String>> = set.iter().map(|(_, c)| c.clone()).collect();
+            let mut keys: Vec<Ordered<'_>> = (rows.iter())
+                .map(|r| {
+                    Ordered::new(
+                        set.iter().map(|(c, _)| r[*c].clone()).collect(),
+                        &by,
+                        collations,
+                    )
+                })
+                .collect();
+            keys.sort();
+            for pair in keys.windows(2) {
+                assert!(
+                    pair[0] != pair[1],
+                    "{text}: two rows equal in {set:?}: {:?}",
+                    pair[0].values
+                );
+            }
+        }
+    }
+    if known.one_row {
+        facts.one_row += 1;
+        assert!(rows.len() <= 1, "{text}: {} rows: {known:?}", rows.len());
+    }
+    if ordered && query.order_by.is_empty() && rows.len() > 1 && !known.order.is_empty() {
+        facts.order += 1;
+        let by: Vec<Option<String>> = known.order.iter().map(|(_, c)| c.clone()).collect();
+        let keys: Vec<Ordered<'_>> = (rows.iter())
+            .map(|r| {
+                Ordered::new(
+                    known.order.iter().map(|(c, _)| r[*c].clone()).collect(),
+                    &by,
+                    collations,
+                )
+            })
+            .collect();
+        for pair in keys.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "{text}: out of order: {:?}, {:?}",
+                pair[0].values,
+                pair[1].values
+            );
+        }
+    }
+}
+
+/// The subquery `bound` is, or holds at its top: a scalar's, an `EXISTS`'s or an `IN`'s.
+#[track_caller]
+pub(super) fn subquery_of(bound: &crate::sql::expr::Bound) -> &crate::sql::expr::Subquery {
+    use crate::sql::expr::Bound;
+    match bound {
+        Bound::Scalar(s) | Bound::Exists(s) | Bound::InSubquery { subquery: s, .. } => s,
+        other => panic!("a subquery: {other:?}"),
+    }
 }

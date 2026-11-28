@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
+use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::{self, WALK_FACTOR};
 use crate::sql::{self, Error, Params};
@@ -218,6 +219,7 @@ struct Seen {
 
 #[test]
 fn a_tail_through_an_index_gives_what_the_scan_gives() {
+    let mut facts = Facts::default();
     let (_c, _magoi, db) = setup_tables("sql_order_oracle");
     let mut rng = Rng::new(811);
     let rows = model::rows(&mut rng, 60);
@@ -291,6 +293,9 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
             other => panic!("{text}: {:?}", other.0),
         }
         seen.scan_failed += u64::from(scan.is_err());
+        if let Ok(rows) = &scan {
+            check_known(&tx, &text, rows, true, &mut facts);
+        }
         // The indexed twin, three ways.
         let prepared = sql::prepare(&on_index).unwrap();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
@@ -387,4 +392,5 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.rows > 5_000, "{seen:?}");
+    facts.require("order_oracle", &["not null", "one row"]);
 }

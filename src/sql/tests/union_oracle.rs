@@ -26,6 +26,7 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, write};
 use super::oracle::{indexes, random_where, twins};
+use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec;
@@ -314,6 +315,7 @@ struct Seen {
 
 #[test]
 fn random_compounds_against_an_oracle() {
+    let mut facts = Facts::default();
     let (_c, _magoi, db) = setup_tables("sql_union_oracle");
     let seed = std::env::var("UNION_ORACLE_SEED")
         .ok()
@@ -380,6 +382,7 @@ fn random_compounds_against_an_oracle() {
             continue;
         };
         seen.ran += 1;
+        check_known(&tx, &scanned, &want, true, &mut facts);
         seen.rows += want.len();
         seen.plain += usize::from(c.once() > 0);
         seen.keyed += usize::from(!c.keys.is_empty());
@@ -441,4 +444,5 @@ fn random_compounds_against_an_oracle() {
         seen.by_index > count / 4 && seen.in_kept > count / 4,
         "{seen:?}"
     );
+    facts.require("union_oracle", &["unique"]);
 }

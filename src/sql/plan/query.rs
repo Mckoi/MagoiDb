@@ -16,9 +16,13 @@
 //! always was; one of several by [`join`](super::join), which takes the same items, the
 //! same `WHERE` and the same tail over the joined row.
 //!
-//! **A compound** (`docs/sql-union-plan.md`): each `SELECT` of a `UNION` is planned here
-//! as a [`Block`] with no tail, by [`union`](super::union), which settles the result's
-//! columns and plans the tail over them.
+//! **A compound** (`docs/sql-union-plan.md`): each `SELECT` of a `UNION` is bound here
+//! as a [`Tree`] with no tail, by [`union`](super::union), which settles the result's
+//! columns and binds the tail over them.
+//!
+//! **The two halves** (`docs/sql-planner-form-plan.md`, section 5): what is here is the
+//! bind half, which gives a [`Block`] with no read chosen; [`block::read`] chooses the
+//! reads.
 //!
 //! **The order of refusals.** What is not supported, by a walk that reads nothing:
 //! the parts of the query in the order written (in `FROM`, each source's table and kind
@@ -42,8 +46,9 @@ use sqlparse::ast::{
     TableRef,
 };
 
+use super::block::{self, Block, Blocks, Done};
 use super::join::{Joined, Written};
-use super::{Cx, Node, Output, Planned, Source, conditions, group, join, order, union};
+use super::{Cx, Node, Output, Planned, Source, group, join, order, union};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Tx, Type};
 use crate::sql::expr::Bound;
@@ -51,14 +56,16 @@ use crate::sql::expr::bind::{Alias, Around, Binder, Origin, Part, Place, check_s
 use crate::sql::params::Uses;
 use crate::sql::{Error, NameError, names};
 
-/// Plans `query`, a statement's, in `cx`, marking the values used in `uses`.
+/// Plans `query`, a statement's, in `cx`, marking the values used in `uses`: its bind
+/// half, and then its read half (`docs/sql-planner-form-plan.md`, section 5).
 pub(super) fn query<C: Connector>(
     cx: &Cx<'_, C>,
     query: &Query,
     uses: &mut Uses,
 ) -> Result<Node, Error> {
     let grouped = check(query)?;
-    checked(cx, query, grouped, Around::Nothing(uses))
+    let planned = bound(cx, query, grouped, Around::Nothing(uses))?;
+    block::read(cx, planned.blocks, &mut Done::new())
 }
 
 /// Refuses what the layer does not run in `query`, reading nothing: its parts in the
@@ -85,28 +92,17 @@ pub(in crate::sql) fn check(query: &Query) -> Result<bool, Error> {
     Ok(grouped)
 }
 
-/// Plans `query`, which [`check`] has let through and found `grouped` or not, with
-/// `around` it.
-pub(super) fn checked<C: Connector>(
-    cx: &Cx<'_, C>,
-    query: &Query,
-    grouped: bool,
-    around: Around<'_>,
-) -> Result<Node, Error> {
-    Ok(checked_with_spans(cx, query, grouped, around)?.node)
-}
-
-/// One `SELECT` and the tail it is planned with: a query's own, or none for an arm of a
-/// compound (`docs/sql-union-plan.md`, section 5).
+/// One `SELECT` and the tail it is planned with, as the tree holds them: a query's own
+/// tail, or none for an arm of a compound (`docs/sql-union-plan.md`, section 5).
 #[derive(Clone, Copy)]
-pub(super) struct Block<'q> {
+pub(super) struct Tree<'q> {
     pub(super) select: &'q Select,
     pub(super) order_by: &'q [OrderByItem],
     pub(super) limit: Option<&'q Limit>,
 }
 
-impl<'q> Block<'q> {
-    /// The block of a query of one `SELECT`: its `SELECT` and its own tail.
+impl<'q> Tree<'q> {
+    /// The tree of a query of one `SELECT`: its `SELECT` and its own tail.
     fn of(query: &'q Query) -> Self {
         Self {
             select: &query.select,
@@ -116,11 +112,13 @@ impl<'q> Block<'q> {
     }
 }
 
-/// [`checked`], and for each result column where its collation comes from and the span
-/// of its select item's expression, `None` for a column of `*` or `t.*`: what an
-/// `INSERT` refuses a type at. A compound is handed on whole to [`union::planned`], so
-/// that this frame, which sits under every level of a subquery, holds nothing of it.
-pub(super) fn checked_with_spans<C: Connector>(
+/// The bind half of `query`, which [`check`] has let through and found `grouped` or not,
+/// with `around` it (`docs/sql-planner-form-plan.md`, section 5): its blocks, with no read
+/// chosen, and for each result column where its collation comes from and the span of its
+/// select item's expression, `None` for a column of `*` or `t.*`: what an `INSERT` refuses
+/// a type at. A compound is handed on whole to [`union::planned`], so that this frame,
+/// which sits under every level of a subquery, holds nothing of it.
+pub(super) fn bound<C: Connector>(
     cx: &Cx<'_, C>,
     query: &Query,
     grouped: bool,
@@ -129,23 +127,24 @@ pub(super) fn checked_with_spans<C: Connector>(
     if !query.compounds.is_empty() {
         return union::planned(cx, query, around);
     }
-    planned(cx, Block::of(query), grouped, around)
+    planned(cx, Tree::of(query), grouped, around)
 }
 
-/// Plans `block`, one `SELECT` with its tail, found `grouped` or not, with `around` it:
-/// what [`checked_with_spans`] gives.
+/// The bind half of `tree`, one `SELECT` with its tail, found `grouped` or not, with
+/// `around` it: its block, every expression bound against its row; a block of several
+/// sources by [`join::planned`].
 pub(super) fn planned<C: Connector>(
     cx: &Cx<'_, C>,
-    block: Block<'_>,
+    tree: Tree<'_>,
     grouped: bool,
     around: Around<'_>,
 ) -> Result<Planned, Error> {
     let tx = cx.tx;
     let text = cx.text;
     let mut around = around;
-    let written = sources(cx, block.select, &mut around)?;
+    let written = sources(cx, tree.select, &mut around)?;
     if written.len() > 1 {
-        return join::planned(cx, block, grouped, written, around);
+        return join::planned(cx, tree, grouped, written, around);
     }
     let Written {
         source,
@@ -153,7 +152,7 @@ pub(super) fn planned<C: Connector>(
         name: star,
         ..
     } = written.into_iter().next().expect("FROM has a source");
-    let select = block.select;
+    let select = tree.select;
     let columns = source.columns();
     let collations = tx.db().collations();
     let mut binder = Binder::new(collations, &columns, &goes_by, cx.params, around, cx);
@@ -184,47 +183,31 @@ pub(super) fn planned<C: Connector>(
         Some(selection) => Some(selection_of(&mut binder, selection)?),
         None => None,
     };
-    let spans = std::mem::take(&mut made.spans);
-    let origins = std::mem::take(&mut made.origins);
-    let scanned = cx.choices.scanned();
-    if grouped || made.distinct.is_some() {
-        let before = group::Before {
-            grouped,
-            output: made.output,
-            filter,
-            distinct: made.distinct,
-        };
-        let node = group::planned(source, binder, collations, block, before, cx.choices)?;
-        return Ok(Planned {
-            node,
-            origins,
-            spans,
-        });
+    let tail = group::rest(binder, collations, tree, grouped, made.distinct.is_some())?;
+    let Made {
+        output,
+        distinct,
+        origins,
+        spans,
+    } = made;
+    let mut conjuncts = Vec::new();
+    if let Some(filter) = filter {
+        block::push_conjuncts(&mut conjuncts, filter, None, &[0]);
     }
-    binder.part(Part::Having);
-    let keys = order::keys(&mut binder, collations, block.order_by)?;
-    let mut binder = binder.without_columns();
-    let window = order::window(&mut binder, collations, block.limit)?;
-    // A system table has no index, and is always scanned; so is every table of the
-    // reference.
-    let table = match &source {
-        Source::Table(table, _) if !scanned => Some(table),
-        _ => None,
-    };
-    let picked = conditions::picked(table, collations, filter, cx.choices.rewrites());
-    let (access, filter, order) = order::access(table, collations, picked, keys, window);
-    let node = Node::Query {
-        source,
-        access,
-        filter,
-        output: made.output,
-        order,
-        window,
-        group: None,
-        distinct: None,
+    let block = Block {
+        sources: vec![source],
+        starts: vec![0],
+        joined: vec![Joined::First],
+        conjuncts,
+        output,
+        distinct,
+        group: tail.group,
+        order: tail.order,
+        window: tail.window,
+        by_row_id: false,
     };
     Ok(Planned {
-        node,
+        blocks: Blocks::One(Box::new(block)),
         origins,
         spans,
     })
@@ -371,10 +354,11 @@ fn sources<'q, C: Connector>(
 }
 
 /// A subquery in `FROM`, `query` by the name `alias` (`docs/sql-subqueries-plan.md`,
-/// section 10): planned whole in its place, with nothing around it, its parameters bound
-/// once; its columns its result columns, each of its result column's type, an untyped
-/// NULL refused at its select item, and for TEXT its item's collation, as a sort key of
-/// it would take it from a column or a written `COLLATE`, or none.
+/// section 10): bound whole in its place, with nothing around it, its parameters bound
+/// once, its reads chosen when the read half of the block it stands in runs; its columns
+/// its result columns, each of its result column's type, an untyped NULL refused at its
+/// select item, and for TEXT its item's collation, as a sort key of it would take it from
+/// a column or a written `COLLATE`, or none.
 fn derived<C: Connector>(
     cx: &Cx<'_, C>,
     query: &Query,
@@ -383,12 +367,12 @@ fn derived<C: Connector>(
 ) -> Result<Source, Error> {
     let grouped = check(query)?;
     let Planned {
-        node,
+        blocks,
         origins,
         spans,
-    } = checked_with_spans(cx, query, grouped, Around::Nothing(uses))?;
+    } = bound(cx, query, grouped, Around::Nothing(uses))?;
     let mut columns = Vec::with_capacity(origins.len());
-    for (i, output) in node.output().iter().enumerate() {
+    for (i, output) in blocks.output().iter().enumerate() {
         let Some(ty) = output.ty else {
             return Err(Error::Invalid {
                 what: "a column of no type in a subquery in FROM: write a CAST",
@@ -409,7 +393,8 @@ fn derived<C: Connector>(
         name: alias.name.to_string(),
         columns,
         id,
-        node,
+        node: Node::Nothing,
+        bound: Some(blocks),
     })))
 }
 

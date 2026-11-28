@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound as Edge;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
+use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -576,6 +577,7 @@ struct Seen {
 
 #[test]
 fn an_index_plan_gives_what_the_scan_gives() {
+    let mut facts = Facts::default();
     let (_c, _magoi, db) = setup_tables("sql_oracle");
     let mut rng = Rng::new(401);
     let rows = model::rows(&mut rng, 40);
@@ -616,6 +618,9 @@ fn an_index_plan_gives_what_the_scan_gives() {
         let prepared = sql::prepare(&text).unwrap();
         let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
         assert_eq!(scan, model::reference(&rows, &filter, &outputs), "{text}");
+        if let Ok(rows) = &scan {
+            check_known(&tx, &text, rows, true, &mut facts);
+        }
         // The index plan, against the scan.
         let prepared = sql::prepare(&on_index).unwrap();
         note::rules();
@@ -762,6 +767,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.fired[Rule::Inferred as usize] > 50, "{seen:?}");
+    facts.require("oracle", &["not null"]);
 }
 
 /// For a plan of `filter` through an index whose first range starts at a BOOLEAN value,

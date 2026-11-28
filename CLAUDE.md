@@ -59,7 +59,7 @@ Each area has a description in a file of its own under `.claude/rules/`, which C
 - `.claude/rules/magoi.md`: Client API, the tree transaction, shapes and the reshape (`src/magoi.rs`, `src/bin/admin.rs`, `docs/client-api-plan.md`, `docs/operations.md`)
 - `.claude/rules/model.md`: Data models (`src/model.rs`, `docs/data-model-plan.md`)
 - `.claude/rules/tables.md`: The table model (`src/model/tables.rs`, `docs/table-model-plan.md`)
-- `.claude/rules/sql.md`: The SQL layer (`src/sql.rs`, `src/bin/sql.rs`, `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`, `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`, `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`, `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`, `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`, `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`, `docs/sql-conditions-plan.md`)
+- `.claude/rules/sql.md`: The SQL layer (`src/sql.rs`, `src/bin/sql.rs`, `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`, `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`, `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`, `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`, `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`, `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`, `docs/sql-conditions-plan.md`, `docs/sql-planner-form-plan.md`)
 - `.claude/rules/collections.md`: Collections (`src/collections.rs`, `docs/collections-plan.md`)
 - `.claude/rules/load-tool.md`: Load tool (`src/bin/load/`)
 - `.claude/rules/sqltest.md`: The SQL test suite (`src/sqltest.rs`, `sqltests/`, `docs/sql-test-suite-plan.md`, `docs/sqltest.md`)
@@ -70,6 +70,6 @@ Five rules from those files hold everywhere: the block store has no update opera
 
 ### Plans not built yet
 
-One, of `db::sql`'s planner, written on 27 November 2026 and not built, its assumptions confirmed by the user the same day: `docs/sql-planner-form-plan.md` (the planner cut into a half that binds and a half that chooses the reads), stage 2 of the order in `docs/remaining_work.md`, section 8. Stage 1, `docs/sql-conditions-plan.md` (a query's conditions rewritten before its reads are chosen), is built (27 November 2026).
+None. The last two built (27 November 2026) are stages 1 and 2 of the order in `docs/remaining_work.md`, section 8, of `db::sql`'s planner: `docs/sql-conditions-plan.md` (a query's conditions rewritten before its reads are chosen) and `docs/sql-planner-form-plan.md` (the planner cut into a half that binds and a half that chooses the reads).
 
-The other plans in `docs/` (the `*-plan.md` files) are built, all their steps and tidy-ups included, except the block cache of `docs/service-throughput-plan.md` (its step 5 left it out). Each lists in its own sections what it leaves for later, and its Implementation notes give each step's report, the choices it left open, the user's decisions and the deliberate breaks.
+The plans in `docs/` (the `*-plan.md` files) are built, all their steps and tidy-ups included, except the block cache of `docs/service-throughput-plan.md` (its step 5 left it out). Each lists in its own sections what it leaves for later, and its Implementation notes give each step's report, the choices it left open, the user's decisions and the deliberate breaks.
