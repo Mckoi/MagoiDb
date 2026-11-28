@@ -1105,14 +1105,28 @@ fn subqueries() {
                 "    output: \"max(k)\" INTEGER = max(k)",
             ]),
         ),
-        // A subquery in `FROM`, alone.
+        // A subquery in `FROM`, alone: merged into the block around it
+        // (`docs/sql-from-merge-plan.md`), its table going by its alias.
         (
             "SELECT d.n FROM (SELECT n FROM u WHERE k = 1) AS d WHERE d.n > 'a'",
             s(&[
+                "search u AS d",
+                "  index u_k: k = 1",
+                "  filter: n COLLATE binary > 'a'",
+                "output: n TEXT = n",
+            ]),
+        ),
+        // One that stays, its `LIMIT` counting the rows before the condition around it,
+        // which is not carried in.
+        (
+            "SELECT d.n FROM (SELECT n FROM u WHERE k = 1 LIMIT 5) AS d WHERE d.n > 'a'",
+            s(&[
                 "scan (subquery 0) AS d",
                 "  subquery 0, in FROM, run once and held",
-                "    search u",
-                "      index u_k: k = 1",
+                "    limit 5",
+                "      search u",
+                "        index u_k: k = 1",
+                "        ids: sorted",
                 "    output: n TEXT = n",
                 "  filter: n COLLATE binary > 'a'",
                 "output: n TEXT = n",

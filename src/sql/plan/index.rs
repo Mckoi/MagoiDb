@@ -180,7 +180,8 @@ fn made_pick(
 /// The conjuncts of a bound `WHERE`: the operands of its top `AND`, or the whole of it.
 /// The parser merges nested `AND`s into one, and the binder a row `=`'s pairs, but a
 /// conjunct can still be an `AND`: an alias of `a AND b` named in an `AND` keeps its
-/// value whole. [`join::and`](super::join::and) of the list is the filter again.
+/// value whole, which the executor takes in turn as the filter's own (`exec::keeps`).
+/// [`join::and`](super::join::and) of the list is the filter again.
 pub(in crate::sql) fn conjuncts(filter: Bound) -> Vec<Bound> {
     match filter {
         Bound::Logical {

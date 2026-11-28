@@ -8,8 +8,11 @@
 //! them, so that one number, how many were written, says which are which. A conjunct is an
 //! operand of its filter's top `AND`, and can be an `AND` itself (an alias of `a AND b`
 //! named in an `AND`, or such a one taken out of an `OR` as a factor): it is taken whole,
-//! so that no rule, read or estimate sees what is inside it, which costs reads and changes
-//! no result (`docs/remaining_work.md`, section 4).
+//! so that no rule, read or estimate sees what is inside it and a join places it where all
+//! its tables are read, which costs reads and changes no rows. The executor takes its
+//! operands in turn, as the filter's own (`exec::keeps`), but a conjunct after it on one of
+//! its tables is evaluated before it, where SQLite places each operand at its own tables
+//! (`docs/remaining_work.md`, section 4).
 //!
 //! Every rule is a loop over lists of its own, and calls nothing that recurses over an
 //! expression (section 13).
@@ -130,16 +133,7 @@ pub(super) fn joined(
             conjuncts.push(conjunct);
         }
     }
-    // The scopes (section 8): the block's, the `WHERE` and every `ON` inside no group;
-    // then one for each set of groups an `ON` is inside, every `ON` inside exactly it.
-    let mut scopes: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
-    for (i, c) in conjuncts.iter().enumerate() {
-        let inside = layout.inside(c.on);
-        match scopes.iter_mut().find(|(set, _)| *set == inside) {
-            Some((_, members)) => members.push(i),
-            None => scopes.push((inside, vec![i])),
-        }
-    }
+    let scopes = scopes(conjuncts, layout);
     let mut classes = 0;
     let mut made = Vec::new();
     for (set, members) in &scopes {
@@ -199,6 +193,23 @@ pub(super) fn joined(
     conjuncts.extend(made);
 }
 
+/// A join's scopes (section 8), each a set of groups and the places among `conjuncts` of
+/// the conjuncts inside exactly it: the block's first, the `WHERE` and every `ON` inside
+/// no group; then one for each set of groups an `ON` is inside, in the order first met.
+/// The step of `from.rs` reads them too (`docs/sql-from-merge-plan.md`, section 9), over
+/// conjuncts not yet rewritten.
+pub(super) fn scopes(conjuncts: &[Conjunct], layout: &Layout) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let mut scopes: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new())];
+    for (i, c) in conjuncts.iter().enumerate() {
+        let inside = layout.inside(c.on);
+        match scopes.iter_mut().find(|(set, _)| *set == inside) {
+            Some((_, members)) => members.push(i),
+            None => scopes.push((inside, vec![i])),
+        }
+    }
+    scopes
+}
+
 /// The conditions of the block's scope, among `block` (the places of its conjuncts), lent
 /// to the scope of the one group `g` (`docs/sql-proofs-plan.md`, section 14): each
 /// condition of constants on a column of a source that is a member of no group and that
@@ -206,7 +217,7 @@ pub(super) fn joined(
 /// evaluated at its source, before the group is entered, so that every row that reaches
 /// the group makes it TRUE: a copy of it through an equality of the group's `ON` refuses
 /// no row the `ON` matched for a row that reached it, and the fills are what they were.
-fn lent(
+pub(super) fn lent(
     conjuncts: &[Conjunct],
     block: &[usize],
     layout: &Layout,
@@ -285,8 +296,10 @@ pub(super) fn having(group: &mut Group, filter: &mut Option<Bound>, width: usize
     *filter = and(conjuncts);
 }
 
-/// Whether the `HAVING`'s conjunct `c` is one that moves, as [`having`] says.
-fn on_a_key(c: &Bound, keys: &[Key], width: usize) -> bool {
+/// Whether the `HAVING`'s conjunct `c` is one that moves, as [`having`] says; and whether a
+/// condition carried into a grouping goes to its `WHERE` (`docs/sql-from-merge-plan.md`,
+/// section 9).
+pub(super) fn on_a_key(c: &Bound, keys: &[Key], width: usize) -> bool {
     let value = |b: &Bound| matches!(b, Bound::Const(_) | Bound::Outer(_));
     let (column, bys): (&Bound, Vec<&By>) = match c {
         Bound::Compare {
@@ -450,6 +463,17 @@ fn moved(bound: &Bound, from: usize, to: usize) -> Bound {
 /// each two members no written equality joins, compared as the class's are, at the span
 /// of its first; none the same as a conjunct of the scope or one inferred before it.
 pub(in crate::sql) fn inferred(scope: &[&Bound]) -> Inferences {
+    let inferences = inferred_quietly(scope);
+    if !inferences.inferred.is_empty() {
+        note::fired(Rule::Inferred);
+    }
+    inferences
+}
+
+/// [`inferred`], in a form that notes nothing: for the conditions the step of `from.rs`
+/// carries into a subquery in `FROM` (`docs/sql-from-merge-plan.md`, section 9), which the
+/// read half infers again for the block.
+pub(in crate::sql) fn inferred_quietly(scope: &[&Bound]) -> Inferences {
     let classes = classes_of(scope);
     let class_of =
         |by: &By, c: usize| (classes.iter()).position(|k| k.by == by && k.members.contains(&c));
@@ -510,9 +534,6 @@ pub(in crate::sql) fn inferred(scope: &[&Bound]) -> Inferences {
                 }
             }
         }
-    }
-    if !inferred.is_empty() {
-        note::fired(Rule::Inferred);
     }
     Inferences {
         inferred,

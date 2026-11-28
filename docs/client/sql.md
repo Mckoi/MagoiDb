@@ -267,7 +267,10 @@ expression`, `RIGHT [OUTER] JOIN source ON expression` or `CROSS JOIN source`
   is not its age: ids are leased to a handle 256 at a time, so two clients' rows
   interleave by run. An aggregate query and a `SELECT DISTINCT` have orders of their
   own, below; a `SELECT DISTINCT` whose rows are proved to differ already is a plain
-  query, and its rows come as one's.
+  query, and its rows come as one's; and so does a query whose subquery in `FROM` is
+  merged into it ("Subqueries", below): `SELECT * FROM (SELECT * FROM t WHERE c IN (1,
+  9)) s LIMIT 1` takes the row of lowest id, as the same query written without the
+  subquery does.
 
 **Sorting and the window.**
 
@@ -528,6 +531,13 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   table no longer read first), which conjunct fails, and whether one does, follows the
   plan, as in any join (section 5.6). The rows come in the order of the loops the
   planner chooses.
+- **A subquery in `FROM` across an outer join** is merged only where it is one table: its
+  `WHERE` then stands in its `ON` (`a LEFT JOIN (SELECT * FROM b WHERE y > 150) t ON
+  t.a_id = a.id` is planned as `a LEFT JOIN b t ON t.a_id = a.id AND t.y > 150`), or, for
+  one joined by `RIGHT JOIN` with none written after it, in the `WHERE`, since its rows are
+  the side kept. One that holds a join, a `RIGHT JOIN` inside it, one joined by `RIGHT
+  JOIN` with a `WHERE` and another `RIGHT JOIN` after it, and one whose items that are no
+  bare column are read past the fill stay ("Subqueries", above).
 - **A `LEFT` join whose table gives nothing is dropped**: where nothing outside its own
   `ON` reads its table (no select item, conjunct of the `WHERE` or of another `ON`, key,
   aggregate, `HAVING` or sort key) and its `ON` holds every column of a unique key of the
@@ -767,9 +777,11 @@ value of an assignment to several columns. It runs in a query and in a write.
   query, or is an arm of a plain `UNION` that can hold two of its rows equal. There the
   `ORDER BY` is kept, where SQLite leaves it out: in `SELECT g, name FROM (SELECT * FROM
   (SELECT * FROM t ORDER BY code) s ORDER BY s.g) q GROUP BY g` the sort by `g` leaves
-  its ties in `code`'s order, and each group shows its row of least `code`. Made at most
-  once a statement,
-  when the source is first read, and kept in memory outside the 64 MiB. Its columns are
+  its ties in `code`'s order, and each group shows its row of least `code`. Where its
+  order decides a value further out and it is one table with no `ORDER BY`, its rows
+  come in row id order, as a scan gives them, merged or not: `SELECT g, name FROM
+  (SELECT * FROM t WHERE c IN (1, 9)) s GROUP BY g` shows each group's row of least id,
+  though an index on `c` gives the rows in `c`'s order. Its columns are
   its result columns: named as they are (a column item by its stored name, an alias as
   written, an expression by its text, which needs quotes to be named: `t."x + 1"`), of
   their types, an untyped NULL `Invalid` (`a column of no type in a subquery in FROM:
@@ -777,14 +789,47 @@ value of an assignment to several columns. It runs in a query and in a write.
   written `COLLATE`, else its column's, else none, which takes the other operand's or
   `binary`), never NOT NULL. Two of one name are allowed and given by `*`; naming one is
   `Ambiguous`. It sees nothing outside itself, not the tables beside it and not the
-  query around a subquery it stands in. It has no index and is read whole: `SELECT *
-  FROM (SELECT * FROM big) t WHERE t.id = 5` reads all of `big`, the outer `WHERE` not
-  carried inside. In a join it is held, or the outer side with the table looked up; for
-  the planner's estimate it has 1,000 rows, its `LIMIT` if less, or one for one group.
+  query around a subquery it stands in.
+- **One that only picks rows and columns is merged** into the query around it: one
+  `SELECT` with no grouping, no `DISTINCT`, no `LIMIT`, not a compound, its `ORDER BY`
+  left out as above or, where the query around reads it alone and has none, that query's
+  order. Its tables stand among the sources of the query around, where the planner picks
+  their indexes and orders their loops with the rest, its `WHERE` beside the query's, and
+  each of its items is put where its column is named, a constant folded into the form
+  around it. So `SELECT * FROM (SELECT * FROM big) t WHERE t.id = 5` reads one row of
+  `big` through its key, as `SELECT * FROM big t WHERE t.id = 5` does, and nested ones
+  are merged one into the other. It is **not merged** where: the query around runs for
+  each row (a correlated subquery's, and each arm of its compound); it holds a `RIGHT
+  JOIN`, or a join where it is joined by `LEFT` or `RIGHT JOIN`; an outer join fills it and
+  an item that is no bare column is named anywhere but in its own `ON` (`1 AS one` read
+  past a `LEFT JOIN` is NULL in a filled row, which SQLite gives by merging it anyway); the
+  query around groups with no `GROUP BY` and names such an item in a select item, its
+  `HAVING` or a sort key (over no row its one group shows a row of NULLs: `SELECT count(*),
+  t.one FROM (SELECT 1 AS one FROM e) t` gives 0 and NULL over an empty `e`); an
+  item named holds a subquery; its `WHERE` has a conjunct that reads no column and is no
+  constant; or the copies of its items would come to more than 1,024 nodes, or make a
+  tree taller than 128 levels.
+- **One that stays** (a grouping, a `SELECT DISTINCT`, one with a `LIMIT`, a compound,
+  or one of the above) is made at most once a statement, when the source is first read,
+  and kept in memory outside the 64 MiB. A condition of the query around on its columns
+  alone, written or inferred through an equality (`t.user_id = u.id AND u.id = 2` gives
+  `t.user_id = 2`), that cannot fail, holds no subquery and reads no outer value, is
+  **carried inside**, with each item it names in its place: into its `WHERE`; for a
+  grouping, into its `WHERE` where it compares a key alone with constants in the key's
+  collation, else into its `HAVING`; into every arm of a compound, each arm's own item in
+  its place. Under a `DISTINCT` or a plain `UNION` it goes in only where it compares each
+  TEXT column in the collation they compare it by, so that it gives one answer for the
+  rows they hold equal. Nothing is carried beside a `LIMIT`, and where an
+  outer join fills the subquery only its own `ON`'s conditions go in, not the `WHERE`'s
+  (`u LEFT JOIN t ON .. WHERE t.x IS NULL` asks for the rows of `u` with no row of `t`).
+  The condition stays outside too. In a join one that stays is held, or the outer side
+  with the table looked up; for the planner's estimate it has 1,000 rows, its `LIMIT` if
+  less, or one for one group, whatever was carried in.
 - **What it costs**: a subquery is planned with the statement, and the plan of a join
   inside one reads its tables' lengths, as any join does. An uncorrelated one runs once;
   a correlated one, once for each row that reaches it, each run planned already and
-  reading its table through an index or by a scan; a subquery in `FROM` once, whole.
+  reading its table through an index or by a scan; a subquery in `FROM` that stays once,
+  whole, and one merged as the tables of the query around are read.
 - **Parameters** in a subquery are bound once, when it is planned, and numbered by where
   they stand in the text (section 5.7), a subquery in `FROM` among them though it is
   planned before the select items written before it.
@@ -794,8 +839,9 @@ value of an assignment to several columns. It runs in a query and in a write.
   } }`, its
   `node` a query's plan and `captures` where each captured value comes from (`Column(p)`
   of the row around it, `Outer(k)` a value it captured itself, `Alias(..)`); a captured
-  value in an expression is `Outer(k)`. A subquery in `FROM` is the source `Derived {
-  name, id, node }`. A row form is `Row(..)`: `Compare { op, left, right, .. }`,
+  value in an expression is `Outer(k)`. A subquery in `FROM` that stays is the source
+  `Derived { name, id, node }`; a merged one's tables are sources of the query around it,
+  `Table(..)`. A row form is `Row(..)`: `Compare { op, left, right, .. }`,
   `Between { operand, low, high, negated, .. }`, `In { operand, list, .. }`, `InSubquery
   { operand, subquery, .. }` or `Quantified { operand, op, all, subquery, .. }`, and a row
   subquery's column `Element(RowColumn { subquery, column })`, the subquery shown at its
@@ -952,7 +998,10 @@ or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after the last:
   FROM u)` is TRUE over a row of `t`; under a plain `UNION` they decide which rows are
   equal, are evaluated, and `division by zero` is raised. SQLite evaluates them there too:
   its `1 / 0` is NULL, but `abs(-9223372036854775808)` in the first arm is `integer
-  overflow` under a plain `UNION` and not under `UNION ALL`. A compound in
+  overflow` under a plain `UNION` and not under `UNION ALL`. A compound in `FROM` is never
+  merged; a condition of the query around on its columns is carried into every arm
+  ("Subqueries", above): `SELECT * FROM (SELECT id FROM t UNION ALL SELECT k FROM u) s
+  WHERE s.id = 2` reads each arm through its index. A compound in
   `FROM` is taken, for the planner's estimate, to have the sum of its arms' rows (each
   arm's as a subquery in `FROM`'s, above), or its `LIMIT` if that is less.
 - **The order of refusals**: each arm's parts and then its forms, from left to right,
@@ -1606,7 +1655,7 @@ above it.
 | `lookup <source>` | A later table looked up: `index <name>, for each outer row: <conditions>`, `filter:`, `joining:` |
 | `fill with NULLs` | The tables an outer join fills with NULLs, under it; `before: <expression>` and `after: <expression>`, nested as the groups are |
 | `union all`, `union, arms 1 to <n> given once by <column> COLLATE <c>, ...` | A compound; each arm under it as `arm <n>` and its block |
-| `subquery <n>, run at most once`, `..., run for each row` | A subquery, under the line that first names it, its block under it; named again it is `(subquery <n>)` alone. A subquery in `FROM` is `subquery <n>, in FROM, run once and held` under its `scan` |
+| `subquery <n>, run at most once`, `..., run for each row` | A subquery, under the line that first names it, its block under it; named again it is `(subquery <n>)` alone. A subquery in `FROM` that stays is `subquery <n>, in FROM, run once and held` under its `scan`; one merged has no line of its own, its tables read as the query's own, by the subquery's alias where it was of one table (`search orders AS t`), else each by its own name, or `<alias>_<name>` where the query has a source of that name |
 | `output: <name> <TYPE> = <expression>, ...` | The result columns, last, at the block's own indentation (`NULL` for a column of no type); a compound's gives names and types alone. None under `EXISTS` |
 | `update <table>`, `set: ...`; `delete from <table>` | A write, then its read as a query's, its `limit` and `sort` above it |
 | `insert into <table>`, `values: <n> rows`, `row: ...`; `columns: <column> = #<n>, ...` | The rows of `VALUES`, the first 8 shown; or, for a query, the result column each column takes, from 1, or `NULL`, and the query's block |
@@ -1969,7 +2018,23 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   operands are is not promised by the dialect. This build goes from left to right, and
   `AND`, `OR`, `BETWEEN`, `IN` and `coalesce` stop when their result is decided: `x <>
   0 AND 10 / x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row
-  where `x` is 0; `coalesce(a, 1 / 0)` fails only for a row whose `a` is NULL. Every
+  where `x` is 0; `coalesce(a, 1 / 0)` fails only for a row whose `a` is NULL. **A
+  filter** (a `WHERE`, an `ON`, a `HAVING`) takes its conjuncts in turn, and a row stops
+  at the first that is not TRUE, NULL as well as FALSE, as SQLite's does: over a row whose
+  `a` is NULL, `WHERE a <> 1 AND 10 / b = 2` does not divide, where the select item `a <>
+  1 AND 10 / b = 2` goes on past the NULL (`NULL AND FALSE` is FALSE) and divides by a
+  `b` of 0. A conjunct is an operand of the filter's top `AND`, nested `AND`s merged and a
+  row `=` split into its pairs; an index may answer one, a join places each where its
+  tables are read, and those at one place go in the order written. An alias of `a AND b`
+  named in a filter is one conjunct, and so is an item of a merged subquery that is an
+  `AND`: no index answers it and a join places it where all its tables are read, but its
+  operands are taken in turn there as the filter's own, so with `a <> 1 AND 10 / b = 2
+  AS m`, `WHERE m AND c > 0` does not divide over the row above. SQLite places each
+  operand where its own tables are read: with `m` an alias of `a.p > 0 AND b.q > 0`,
+  `FROM a CROSS JOIN b WHERE m AND abs(a.s) > 0` fails here over a row of `a` whose `p`
+  is NULL and `s` the least INTEGER (the `abs` is at `a`, before `m`), and runs in
+  SQLite, as both run it with `m` written out. An alias of the query around named in a
+  subquery is a value the subquery captures, evaluated whole when it runs. Every
   other call evaluates all its arguments, and a `LIKE` its value, pattern and escape.
   **Two rows compared** evaluate their pairs from the left, the left element and then
   the right, until the answer is decided: `(1, 1 / x) = (2, 1)` does not divide.
@@ -1999,7 +2064,8 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   rows or NULLs waits for them. So which of two failing conjuncts raises its error, and
   whether one is raised at all, follows the plan: `WHERE b.k = 1 AND 10 / a.x > 0` can
   divide by a row of `a` whose `x` is 0 before any row of `b` is tried. Within one place
-  the conjuncts go in the order written, each `ON`'s before the `WHERE`'s, as an `AND`.
+  the conjuncts go in the order written, each `ON`'s before the `WHERE`'s, a table's own
+  before those that join it, each a filter taken in turn (above).
   A held table's own conjuncts are evaluated once for each of its rows when it is first
   read; a joining one for each pair tried; one before an outer join's group once for each
   outer row that reaches it. A table no row reaches is never read, and a conjunct on it
@@ -2012,6 +2078,18 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   value would have stood; correlated, a run stops at the first value that decides it, so
   a row after that one is not evaluated. A run that fails fails the statement, at the error's own span,
   inside the subquery. An outer alias's value is evaluated when its subquery is run.
+- **A subquery in `FROM` merged into the query around it** (section 4, "Subqueries")
+  evaluates each of its items where its column is named, for the rows that reach the
+  naming, and one named nowhere not at all, so a statement may run where the subquery
+  made whole fails: `SELECT s.id FROM (SELECT id, 1 / x AS q FROM t) s` divides by
+  nothing. Its `WHERE` comes before the conditions around it, and a filter takes its
+  conjuncts in turn (above), so a condition around it that can fail is evaluated only on
+  the rows its `WHERE` keeps: `SELECT * FROM (SELECT * FROM t WHERE a <> 1) s WHERE 100 /
+  s.b > 1` does not divide on a row whose `a` is NULL. One that reads a subquery of
+  several tables waits for them all. With the loops in the order the joins as written
+  fix, a merge adds no failure: where a scan of every table, each subquery made whole,
+  runs, the merged statement runs, but where a `RIGHT` join made inner reads its table in
+  a new order (above).
 - **A query that fails gives no rows**: the error is the result.
 - **Work that orders or keeps nothing is not done**, and an error it would raise is not
   raised: a sort key that orders nothing ("Sorting and the window", and an aggregate
@@ -2527,15 +2605,24 @@ rows 1, 2 and 3:
   them; an INTEGER across from a REAL made a REAL (PostgreSQL's way, as far as is known: not
   run here); the tail carried
   into the arms, each arm read in an index's order and merged, so that no arm is read
-  whole; a `WHERE` around a compound in `FROM` carried into its arms; `OR` read as a
+  whole; a `UNION ALL` in `FROM` merged into the query around it, each arm a block of
+  it; `OR` read as a
   `UNION` of two index reads; a plain `UNION` that holds less (its rows hashed, not
   copied, larger than memory, or proved a `UNION ALL` by a rule wider than its arms'
   keys and constants); an estimate of a compound's
   rows; `VALUES` as an arm; `WITH`, and a recursive one.
 - More of subqueries: a subquery made a join, so that the planner orders tables across
   its edge; a correlated one's result kept by its captured values, and a held table kept
-  between its runs; a subquery in `FROM` merged into the query around it, or the `WHERE`
-  around it carried inside; a read made when it opens in an index's order; an estimate of
+  between its runs; a subquery in `FROM` merged into a query run for each row, and a
+  condition that reads an outer value carried inside one; a subquery in `FROM` merged
+  where its own rules would make it plain (a `DISTINCT` proved away), where an item that
+  is no bare column is read past an outer join (an item NULL where its row was filled),
+  where an item named holds a subquery, where it holds a join under an outer join or a
+  `RIGHT JOIN`, or where it has a `LIMIT` and the query around only passes its rows on;
+  the `LIMIT` of the query around carried into a subquery in `FROM`; a condition that can
+  fail carried inside one; the columns of one that stays that nothing names left
+  unmade; two alike made once; an estimate of one that stays from what was carried in;
+  a read made when it opens in an index's order; an estimate of
   the rows a query gives, for a subquery in `FROM` and a set; a subquery in `FROM` that
   names the query around a subquery it stands in, and `LATERAL`; an aggregate of the
   query around a subquery, as SQLite reads `(SELECT sum(a.x) FROM b)`; a correlated

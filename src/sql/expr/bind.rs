@@ -2174,8 +2174,9 @@ fn is_text(ty: Type) -> bool {
 }
 
 /// Whether every operand of `bound` is a constant, so that it can be folded. A
-/// subquery is never folded.
-fn foldable(bound: &Bound) -> bool {
+/// subquery is never folded. `Bound::folded` asks it too, of a form a merge left with
+/// constants alone (`docs/sql-from-merge-plan.md`, section 4).
+pub(super) fn foldable(bound: &Bound) -> bool {
     match bound {
         Bound::Const(_)
         | Bound::Column(_)

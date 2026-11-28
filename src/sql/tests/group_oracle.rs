@@ -29,7 +29,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, type_of, write};
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, type_of, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
 use super::support::{Facts, check_known};
@@ -524,10 +524,11 @@ fn reference(
     let kept = |row: &[Value]| -> Result<bool, Failure> {
         let written = match &q.filter {
             None => true,
-            Some(filter) => match model::eval(filter, row) {
+            // Its conjuncts in turn, as the layer tests a filter (`model::keeps`).
+            Some(filter) => match model::keeps(&model::filter_conjuncts(filter), row) {
                 Err(_) if skip_failing => false,
                 Err(f) => return Err(f),
-                Ok(v) => truth(&v) == Some(true),
+                Ok(kept) => kept,
             },
         };
         Ok(written && (!moved || having_holds(q, row, &[])))

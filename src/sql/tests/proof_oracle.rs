@@ -58,10 +58,19 @@ const BUILT: &[Rule] = &[
     Rule::Crossed,
 ];
 
-/// The rules after which `On`'s sequence may differ from `Conditions`'.
-const REORDER: &[Rule] = &[Rule::Distinct, Rule::Inner, Rule::Crossed, Rule::Dropped];
+/// The rules after which `On`'s sequence may differ from `Conditions`': this plan's, and
+/// a subquery in `FROM` merged or carried into (`docs/sql-from-merge-plan.md`, section 13).
+const REORDER: &[Rule] = &[
+    Rule::Distinct,
+    Rule::Inner,
+    Rule::Crossed,
+    Rule::Dropped,
+    Rule::FromMerged,
+    Rule::Carried,
+];
 
-fn tables(tx: &mut Tx<Sim>) {
+/// The oracle's tables, which `from_oracle` takes too.
+pub(super) fn tables(tx: &mut Tx<Sim>) {
     for text in [
         "CREATE TABLE k1 (id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE nocase, \
          u INTEGER, a INTEGER NOT NULL, b INTEGER NOT NULL, x INTEGER, t TEXT, \

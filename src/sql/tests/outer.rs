@@ -344,6 +344,59 @@ const CASES: &[(&str, &[&[Option<i64>]])] = &[
             &[Some(3), None, None],
         ],
     ),
+    // Subqueries in `FROM` across outer joins (`docs/sql-from-merge-plan.md`, section 7),
+    // run on 28 November 2026: a `WHERE` inside a `LEFT`-joined one, merged into its
+    // `ON`; a constant item and a `coalesce` past a `LEFT JOIN`, NULL in a filled row,
+    // which SQLite merges and this dialect leaves; a `RIGHT`-joined one; one merged
+    // beside a `LEFT JOIN`; and one of two tables under a `LEFT JOIN`, left.
+    (
+        "SELECT a.id, t.y FROM a LEFT JOIN (SELECT * FROM b WHERE y > 150) t ON t.a_id = a.id",
+        &[
+            &[Some(1), Some(200)],
+            &[Some(2), Some(300)],
+            &[Some(3), None],
+        ],
+    ),
+    (
+        "SELECT a.id, t.one FROM a LEFT JOIN (SELECT a_id, 1 AS one FROM b) t ON t.a_id = a.id",
+        &[
+            &[Some(1), Some(1)],
+            &[Some(1), Some(1)],
+            &[Some(2), Some(1)],
+            &[Some(3), None],
+        ],
+    ),
+    (
+        "SELECT a.id, t.k FROM a LEFT JOIN (SELECT a_id, coalesce(y, 0) AS k FROM b \
+         WHERE y > 150) t ON t.a_id = a.id",
+        &[
+            &[Some(1), Some(200)],
+            &[Some(2), Some(300)],
+            &[Some(3), None],
+        ],
+    ),
+    (
+        "SELECT a.id, t.y FROM a RIGHT JOIN (SELECT * FROM b WHERE y > 150) t ON t.a_id = a.id",
+        &[
+            &[Some(1), Some(200)],
+            &[Some(2), Some(300)],
+            &[None, Some(400)],
+        ],
+    ),
+    (
+        "SELECT a.id, t.y, c.id FROM a JOIN (SELECT * FROM b WHERE y < 350) t ON t.a_id = a.id \
+         LEFT JOIN c ON c.b_id = t.id",
+        &[
+            &[Some(1), Some(100), Some(1)],
+            &[Some(1), Some(200), None],
+            &[Some(2), Some(300), Some(2)],
+        ],
+    ),
+    (
+        "SELECT a.id, t.bid FROM a LEFT JOIN (SELECT b.id AS bid, b.a_id AS aid FROM b \
+         JOIN c ON c.b_id = b.id) t ON t.aid = a.id",
+        &[&[Some(1), Some(1)], &[Some(2), Some(3)], &[Some(3), None]],
+    ),
 ];
 
 /// Every order of the loops of `text` its layout allows.

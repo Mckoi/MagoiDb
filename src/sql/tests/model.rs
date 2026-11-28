@@ -1528,11 +1528,34 @@ fn layer(tx: &mut Tx<Sim>, text: &str) -> Rows {
     }
 }
 
+/// The conjuncts the layer takes a filter's rows through, in turn: the operands of its top
+/// `AND`, nested ones merged as the parser merges them, a row `=` its pairs, as the binder
+/// binds them ([`E::conjuncts`], [`E::bound_conjuncts`]).
+pub(super) fn filter_conjuncts(filter: &E) -> Vec<E> {
+    (filter.clone().conjuncts().iter())
+        .flat_map(E::bound_conjuncts)
+        .collect()
+}
+
+/// Whether a filter of `conjuncts` ([`filter_conjuncts`]) keeps `row`, as the layer
+/// tests a filter (`exec::keeps`, `docs/sql-from-merge-plan.md`, "After the
+/// measurement"): each in turn, the row stopping at the first that is not TRUE, NULL as
+/// well as FALSE, so that nothing after it is evaluated.
+pub(super) fn keeps(conjuncts: &[E], row: &[Value]) -> Result<bool, Failure> {
+    for c in conjuncts {
+        if truth(&eval(c, row)?) != Some(true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// What the reference gives for `SELECT id, outputs FROM m WHERE filter`.
 pub(super) fn reference(rows: &[Vec<Value>], filter: &E, outputs: &[E]) -> Rows {
+    let conjuncts = filter_conjuncts(filter);
     let mut out = Vec::new();
     for row in rows {
-        if truth(&eval(filter, row)?) != Some(true) {
+        if !keeps(&conjuncts, row)? {
             continue;
         }
         let mut made = vec![row[0].clone()];
@@ -1652,8 +1675,10 @@ fn where_e_and_not_e_and_e_is_null_partition_the_rows() {
         let mut filter = g.of(Type::Boolean, 4);
         let mut text = String::new();
         write(&mut filter, &mut text);
+        // `IS TRUE` makes the filter one conjunct, evaluated whole, as the two beside it
+        // are: a filter of several stops at the first that is not TRUE.
         let queries = [
-            format!("SELECT id FROM m WHERE {text}"),
+            format!("SELECT id FROM m WHERE ({text}) IS TRUE"),
             format!("SELECT id FROM m WHERE NOT {text}"),
             format!("SELECT id FROM m WHERE {text} IS NULL"),
         ];

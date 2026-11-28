@@ -16,6 +16,7 @@
 pub(super) mod block;
 pub(super) mod choose;
 pub(super) mod conditions;
+pub(super) mod from;
 mod group;
 pub(super) mod index;
 pub(super) mod join;
@@ -300,24 +301,39 @@ impl Choices {
     /// 14): where the rewrites are on, with the proofs or without, and the statement is not
     /// the reference, which is planned as written.
     pub(in crate::sql) fn rewrites(&self) -> bool {
-        matches!(self.rewrites, Rewrites::On | Rewrites::Conditions) && !self.scanned()
+        matches!(
+            self.rewrites,
+            Rewrites::On | Rewrites::Proofs | Rewrites::Conditions
+        ) && !self.scanned()
     }
 
     /// Whether the pass's rules prove work away (`docs/sql-proofs-plan.md`, section 3):
-    /// where the rewrites are on whole and the statement is not the reference.
+    /// where the rewrites are on, with the merges or without, and the statement is not the
+    /// reference.
     pub(in crate::sql) fn proofs(&self) -> bool {
+        matches!(self.rewrites, Rewrites::On | Rewrites::Proofs) && !self.scanned()
+    }
+
+    /// Whether a subquery in `FROM` is merged into the block around it, or has conditions
+    /// carried into it (`docs/sql-from-merge-plan.md`, section 3): where the rewrites are on
+    /// whole and the statement is not the reference.
+    pub(in crate::sql) fn merges(&self) -> bool {
         self.rewrites == Rewrites::On && !self.scanned()
     }
 }
 
 /// The rewrites of a block (`docs/sql-conditions-plan.md`, section 14;
-/// `docs/sql-proofs-plan.md`, section 3).
+/// `docs/sql-proofs-plan.md`, section 3; `docs/sql-from-merge-plan.md`, section 3).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::sql) enum Rewrites {
-    /// Its conditions rewritten and its work proved away, but in the reference.
+    /// Its conditions rewritten, its work proved away and its subqueries in `FROM` merged
+    /// or carried into, but in the reference.
     #[default]
     On,
+    /// Its conditions rewritten and its work proved away alone: a plan as it was before
+    /// the merges.
+    Proofs,
     /// Its conditions rewritten alone: a plan as it was before the proofs.
     Conditions,
     /// Planned as written, the reads chosen: a plan as it was before the rewrites.
@@ -684,7 +700,7 @@ pub(in crate::sql) fn read_of<C: Connector>(
         params: &params,
         choices,
     };
-    block::read(&cx, blocks, &mut block::Done::new())
+    block::read(&cx, blocks, &mut block::Done::new(), true)
 }
 
 /// A statement the layer does not run.

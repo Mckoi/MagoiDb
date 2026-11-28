@@ -15,7 +15,8 @@
 //! each query bound alone (`docs/sql-planner-form-plan.md`, section 12): what is known of
 //! its rows, through its subqueries in `FROM`, and each of its block's expressions moved,
 //! the grouping's too. The proofs' shapes (`docs/sql-proofs-plan.md`, section 18), on `k`,
-//! a table with a key, among them.
+//! a table with a key, among them; and the merges' (`docs/sql-from-merge-plan.md`, section
+//! 14).
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -97,6 +98,116 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(unions());
     out.extend(conditions());
     out.extend(proofs());
+    out.extend(merges());
+    out
+}
+
+/// The merges (`docs/sql-from-merge-plan.md`, section 14): subqueries in `FROM` nested,
+/// each with a `WHERE`, merged to one block a round at a time; the same, each item `+ 1`
+/// of the one below; the tallest item named once at the top of a `WHERE`, which merges,
+/// and named inside the tallest chain, which does not; an item naming the column below
+/// twice, nested, which the budget stops; a join of 16 subqueries of one table each; a
+/// condition carried through groupings nested, and into a compound of 2,000 arms; and a
+/// `LEFT`-joined subquery merged whose `WHERE` is the tallest chain. Each gives one row at
+/// most: `u` has one, and the compound's condition keeps none.
+fn merges() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{} w",
+            "(SELECT * FROM ".repeat(n),
+            " w WHERE w.i = 0)".repeat(n)
+        )
+    });
+    out.push((
+        "subqueries in FROM nested, each with a WHERE, merged",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{} w",
+            "(SELECT w.i + 1 AS i FROM ".repeat(n),
+            " w)".repeat(n)
+        )
+    });
+    out.push((
+        "subqueries in FROM nested, each item `+ 1` of the one below",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT w.v FROM (SELECT i{} AS v FROM u) w WHERE w.v = 0",
+            " + i".repeat(n)
+        )
+    });
+    out.push((
+        "the tallest item named at the top of a WHERE, merged",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT w.v FROM (SELECT i{} AS v FROM u) w WHERE w.v{} = 0",
+            " + i".repeat(n),
+            " + w.v".repeat(n)
+        )
+    });
+    out.push((
+        "the tallest item named inside the tallest chain, left",
+        n,
+        text,
+    ));
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{} w",
+            "(SELECT w.i + w.i AS i FROM ".repeat(n),
+            " w)".repeat(n)
+        )
+    });
+    out.push((
+        "subqueries in FROM nested, each naming the one below twice",
+        n,
+        text,
+    ));
+    let sources: Vec<String> = (0..16)
+        .map(|k| match k {
+            0 => "(SELECT * FROM u) w0".to_string(),
+            k => format!("JOIN (SELECT * FROM u) w{k} ON w{k}.i = w{}.i", k - 1),
+        })
+        .collect();
+    let text = format!("SELECT w0.i FROM {}", sources.join(" "));
+    out.push(("a join of 16 subqueries in FROM, merged", 16, text));
+    let (n, text) = tallest(20, |n| {
+        format!(
+            "SELECT * FROM {}u{} WHERE w.i = 0",
+            "(SELECT i FROM ".repeat(n),
+            " GROUP BY i) w".repeat(n)
+        )
+    });
+    out.push(("a condition carried through groupings nested", n, text));
+    let arms: Vec<String> = (0..2_000).map(|_| "SELECT i FROM u".to_string()).collect();
+    let text = format!(
+        "SELECT * FROM ({}) w WHERE w.i = 1",
+        arms.join(" UNION ALL ")
+    );
+    out.push((
+        "a condition carried into a compound of 2,000 arms",
+        2_000,
+        text,
+    ));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT k.id FROM k LEFT JOIN (SELECT * FROM u WHERE u.i{} = 0) w ON w.i = k.i",
+            " + u.i".repeat(n)
+        )
+    });
+    out.push((
+        "a LEFT-joined subquery merged, its WHERE the tallest chain",
+        n,
+        text,
+    ));
     out
 }
 
@@ -1225,6 +1336,24 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 16
             ),
             ("a UNION of 2,000 arms of constants", 2_000),
+            ("subqueries in FROM nested, each with a WHERE, merged", 16),
+            (
+                "subqueries in FROM nested, each item `+ 1` of the one below",
+                16
+            ),
+            ("the tallest item named at the top of a WHERE, merged", 126),
+            ("the tallest item named inside the tallest chain, left", 126),
+            (
+                "subqueries in FROM nested, each naming the one below twice",
+                16
+            ),
+            ("a join of 16 subqueries in FROM, merged", 16),
+            ("a condition carried through groupings nested", 16),
+            ("a condition carried into a compound of 2,000 arms", 2_000),
+            (
+                "a LEFT-joined subquery merged, its WHERE the tallest chain",
+                125
+            ),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

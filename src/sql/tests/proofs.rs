@@ -31,6 +31,15 @@ fn conditions() -> Choices {
     }
 }
 
+/// Stages 1 and 3 alone, a plan as it was before the merges
+/// (`docs/sql-from-merge-plan.md`): a subquery in `FROM` stays a source of its own.
+fn unmerged() -> Choices {
+    Choices {
+        rewrites: Rewrites::Proofs,
+        ..Choices::default()
+    }
+}
+
 fn make(db: &Db<Sim>, statements: &[&str]) {
     let mut tx = db.begin().unwrap();
     for text in statements {
@@ -993,11 +1002,12 @@ fn what_a_subquerys_holder_does_not_read() {
             ][..],
         ),
     ] {
-        let (got, fired) = planned(&tx, text, &Choices::default());
+        // Without the merges, which would take the subquery in `FROM` into its block.
+        let (got, fired) = planned(&tx, text, &unmerged());
         assert!(fired[Rule::Holder as usize] > 0, "{text}: {fired:?}");
         assert_eq!(got, lines.join("\n"), "\n{text}");
         for factor in [0, WALK_FACTOR, u64::MAX] {
-            let (mut a, _) = rows_at(&mut tx, text, &Choices::default(), factor);
+            let (mut a, _) = rows_at(&mut tx, text, &unmerged(), factor);
             let (mut b, _) = rows_at(&mut tx, text, &conditions(), factor);
             a.sort_by_key(|r| format!("{r:?}"));
             b.sort_by_key(|r| format!("{r:?}"));

@@ -16,9 +16,9 @@
 //! **The reference** runs every query over the rows in memory by plain loops, its
 //! expressions by `model`'s evaluator: a subquery when an expression's evaluation reaches
 //! it, an uncorrelated one once and its result kept, a scalar of more than one row an
-//! error at the subquery, the `AND` of a `WHERE` stopping at its first FALSE; a
-//! compound's rows its first arm's and then its second's, a plain `UNION`'s each once by
-//! the item's columns, the first met kept.
+//! error at the subquery, a `WHERE`'s conjuncts taken in turn, stopping at the first that
+//! is not TRUE (`model::keeps`); a compound's rows its first arm's and then its second's,
+//! a plain `UNION`'s each once by the item's columns, the first met kept.
 //!
 //! 1. **Every query scanned and held** (`Reads::Held`, on `sc`) gives exactly what the
 //!    reference gives: the rows in their order, or the error at its span.
@@ -829,18 +829,24 @@ impl Reference<'_> {
         Ok(rows)
     }
 
-    /// The `AND` of `list` for the rows `stack`, the current one last: FALSE at the
-    /// first FALSE, else NULL if one is NULL, else TRUE.
+    /// Whether a filter of `list` keeps the rows `stack`, the current one last, as the
+    /// layer tests a filter (`model::keeps`): its conjuncts in turn, a model expression's
+    /// as the binder splits it (`model::filter_conjuncts`), stopping at the first that is
+    /// not TRUE; TRUE where every one is.
     fn all(&mut self, list: &[X], stack: &[&[Value]]) -> Result<Option<bool>, Failure> {
-        let mut null = false;
         for x in list {
-            match truth(&self.x(x, stack)?) {
-                Some(false) => return Ok(Some(false)),
-                Some(true) => {}
-                None => null = true,
+            let kept = match x {
+                X::Model(expr) => {
+                    let row = *stack.last().unwrap();
+                    model::keeps(&model::filter_conjuncts(expr), row)?
+                }
+                x => truth(&self.x(x, stack)?) == Some(true),
+            };
+            if !kept {
+                return Ok(Some(false));
             }
         }
-        Ok(if null { None } else { Some(true) })
+        Ok(Some(true))
     }
 
     fn x(&mut self, x: &X, stack: &[&[Value]]) -> R {
@@ -1206,7 +1212,7 @@ fn reference_query(
     for row in rows {
         match from {
             Some(conjunct) => {
-                if truth(&model::eval(conjunct, row)?) == Some(true) {
+                if model::keeps(&model::filter_conjuncts(conjunct), row)? {
                     source.push(row);
                 }
             }
@@ -1359,6 +1365,8 @@ fn random_statements_against_a_reference() {
     // The statements a subquery's holder left something of it unread in, its sort keys
     // or a plain `UNION` (`docs/sql-proofs-plan.md`, section 9).
     let mut unread = 0;
+    // The statements a subquery in `FROM` was merged in, and carried into.
+    let (mut merged, mut carried) = (0, 0);
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
@@ -1500,6 +1508,8 @@ fn random_statements_against_a_reference() {
         let fired = note::rules();
         inferred += usize::from(fired[Rule::Inferred as usize] > 0);
         unread += usize::from(fired[Rule::Holder as usize] > 0);
+        merged += usize::from(fired[Rule::FromMerged as usize] > 0);
+        carried += usize::from(fired[Rule::Carried as usize] > 0);
         // Two budgets for a join, whose held table they decide.
         let budgets: &[u64] = match &statement {
             Statement::Query { on: true, .. } => &[0, u64::MAX],
@@ -1572,11 +1582,18 @@ fn random_statements_against_a_reference() {
     eprintln!(
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
          {checked_constants} values checked with constants, kinds {kinds:?}, \
-         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}, {inferred} inferred, {unread} unread"
+         quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}, {inferred} inferred, \
+         {unread} unread, {merged} merged, {carried} carried"
     );
     assert!(
         inferred > 20 && unread > 20,
         "{inferred} statements a condition was inferred in, {unread} left something unread"
+    );
+    // Its share in `FROM` (`docs/sql-from-merge-plan.md`, section 15), a plain subquery,
+    // merged; `from_oracle` holds what is carried into one that stays.
+    assert!(
+        merged > 0,
+        "{merged} statements a subquery in FROM was merged in, {carried} carried into"
     );
     // Compounds, plain and not, correlated, and with both arms correlated, run many times.
     assert!(unions_met.iter().all(|&k| k > 10), "{unions_met:?}");
@@ -1590,8 +1607,12 @@ fn random_statements_against_a_reference() {
     assert!(checked_constants > 50, "{checked_constants}");
     assert!(kinds.iter().all(|&k| k > 10), "{kinds:?}");
     // Quantified comparisons evaluated over no rows, of a NULL operand, over a NULL
-    // value that left them undecided and decided by a value, each many times.
-    assert!(met.iter().all(|&k| k > 10), "{met:?}");
+    // value that left them undecided and decided by a value, each many times: more than
+    // 5, since a filter stops at its first conjunct that is not TRUE and reaches fewer
+    // of them (`docs/sql-from-merge-plan.md`, "After the measurement"). The bar is the
+    // default seed's: at `SUB_ORACLE_SEED=2` one count is 4, with a filter taken in turn
+    // and without it, and fails it as it failed the bar of 10 before.
+    assert!(met.iter().all(|&k| k > 5), "{met:?}");
     // Its tables have no NOT NULL column and no unique index of NOT NULL columns, and its
     // items are subqueries: no fact is known of its statements, and each is checked.
     facts.require("sub_oracle", &[]);

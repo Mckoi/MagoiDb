@@ -776,3 +776,81 @@ fn the_proofs_as_sqlite_gave_them() {
         assert_eq!(sorted(before), want, "{text}: stage 1 alone");
     }
 }
+
+/// Subqueries in `FROM` merged and carried into (`docs/sql-from-merge-plan.md`, sections
+/// 5, 7 and 9), each with the rows SQLite 3.50.4 gave for it (through Python's `sqlite3`,
+/// 28 November 2026), as a set, and the same rows without the merges and in the
+/// reference: a `WHERE` inside a `LEFT`-joined one; a constant item and a `coalesce` past
+/// a `LEFT JOIN`; an expression item; a grouping and a `UNION` with a condition around
+/// them, and a grouping joined under a condition carried through the equality.
+#[test]
+fn the_merges_as_sqlite_gave_them() {
+    use crate::sql::plan::{Choices, Reads, Rewrites};
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_merges");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    let cases: Vec<(&str, Vec<Vec<Option<i64>>>)> = vec![
+        (
+            "SELECT a.id, t.y FROM a LEFT JOIN (SELECT * FROM b WHERE y > 150) t ON t.a_id = a.id",
+            vec![vec![s(1), s(200)], vec![s(2), s(300)], vec![s(3), N]],
+        ),
+        (
+            "SELECT a.id, t.one FROM a LEFT JOIN (SELECT a_id, 1 AS one FROM b) t \
+             ON t.a_id = a.id",
+            vec![
+                vec![s(1), s(1)],
+                vec![s(1), s(1)],
+                vec![s(2), s(1)],
+                vec![s(3), N],
+            ],
+        ),
+        (
+            "SELECT a.id, t.c FROM a LEFT JOIN (SELECT a_id, coalesce(y, 0) AS c FROM b \
+             WHERE y > 150) t ON t.a_id = a.id",
+            vec![vec![s(1), s(200)], vec![s(2), s(300)], vec![s(3), N]],
+        ),
+        (
+            "SELECT t.id, t.w FROM (SELECT id, y + 1 AS w FROM b) t WHERE t.w > 150",
+            vec![vec![s(2), s(201)], vec![s(3), s(301)], vec![s(4), s(401)]],
+        ),
+        (
+            "SELECT t.a_id, t.n FROM (SELECT a_id, count(*) AS n FROM b GROUP BY a_id) t \
+             WHERE t.a_id = 1",
+            vec![vec![s(1), s(2)]],
+        ),
+        (
+            "SELECT t.id FROM (SELECT id FROM a UNION SELECT a_id FROM b) t WHERE t.id > 1",
+            vec![vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT a.id, t.n FROM a JOIN (SELECT a_id, count(*) AS n FROM b GROUP BY a_id) t \
+             ON t.a_id = a.id WHERE a.id = 2",
+            vec![vec![s(2), s(1)]],
+        ),
+        (
+            "SELECT a.id, t.y FROM a RIGHT JOIN (SELECT * FROM b WHERE y > 150) t \
+             ON t.a_id = a.id",
+            vec![vec![s(1), s(200)], vec![s(2), s(300)], vec![N, s(400)]],
+        ),
+    ];
+    let sorted = |mut rows: Vec<Vec<Value>>| {
+        rows.sort_by_key(|r| format!("{r:?}"));
+        rows
+    };
+    let unmerged = Choices {
+        rewrites: Rewrites::Proofs,
+        ..Choices::default()
+    };
+    let reference = Choices {
+        reads: Reads::Held,
+        ..Choices::default()
+    };
+    for (text, want) in &cases {
+        let want: Vec<Vec<Value>> = sorted(want.iter().map(|r| row(r)).collect());
+        assert_eq!(sorted(query(&mut tx, text)), want, "{text}");
+        for choices in [&unmerged, &reference] {
+            let got = super::support::rows_with(&mut tx, text, choices, 0, u64::MAX).unwrap();
+            assert_eq!(sorted(got), want, "{text}: {choices:?}");
+        }
+    }
+}

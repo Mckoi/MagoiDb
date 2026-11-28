@@ -46,6 +46,8 @@ mod union;
 
 use std::ops::{self, ControlFlow};
 
+use sqlparse::ast::LogicalOp;
+
 use super::expr::Bound;
 use super::expr::eval::{Env, eval, is_true};
 use super::names;
@@ -317,12 +319,62 @@ fn taken<C: Connector>(
 }
 
 /// Whether `filter` keeps `row`: no filter keeps every row, and one keeps a row it
-/// makes TRUE.
+/// makes TRUE. A filter's top-level conjuncts (its `AND`'s operands) are taken in turn,
+/// and the row stops at the first that is not TRUE, NULL as well as FALSE, as SQLite
+/// evaluates a `WHERE` (`docs/sql-from-merge-plan.md`, Implementation notes, "After the
+/// measurement"): the row is not kept either way, and nothing after it is evaluated, so
+/// a conjunct that can fail is evaluated only on rows every conjunct before it makes
+/// TRUE. A conjunct that is itself an `AND` (an alias of `a AND b` named in the filter,
+/// an item a merge put there, a factor out of an `OR`) is taken in turn the same way, to
+/// any depth (the plan's "The second review"), so that it is evaluated alike alone and
+/// beside another conjunct. Under any other form an `AND` goes on past a NULL (`NULL AND
+/// FALSE` is FALSE); a filter asks only whether it is TRUE. Every filter of the executor
+/// is tested here: a `WHERE`, a step's `filter` and `joining`, a fill's `before` and
+/// `after`, a `HAVING`.
 fn keeps(filter: Option<&Bound>, row: &[Value], env: &Env<'_>) -> Result<bool, Error> {
     match filter {
+        Some(Bound::Logical {
+            op: LogicalOp::And,
+            operands,
+        }) => {
+            for operand in operands {
+                let kept = match operand {
+                    Bound::Logical {
+                        op: LogicalOp::And, ..
+                    } => keeps_nested(operand, row, env)?,
+                    operand => is_true(operand, row, env).map_err(|e| *e)?,
+                };
+                if !kept {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
         Some(filter) => is_true(filter, row, env).map_err(|e| *e),
         None => Ok(true),
     }
+}
+
+/// [`keeps`] of a conjunct that is an `AND`: its operands in turn, each `AND` among them
+/// the same, to any depth, by a list of its own, so that the common filter, of no such
+/// conjunct, takes no list and its frame stays as it was. Not inlined.
+#[inline(never)]
+fn keeps_nested(conjunct: &Bound, row: &[Value], env: &Env<'_>) -> Result<bool, Error> {
+    let mut left = vec![conjunct];
+    while let Some(next) = left.pop() {
+        match next {
+            Bound::Logical {
+                op: LogicalOp::And,
+                operands,
+            } => left.extend(operands.iter().rev()),
+            next => {
+                if !is_true(next, row, env).map_err(|e| *e)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// An `UPDATE`: for each row it takes, its id and each assignment's value, evaluated
@@ -810,11 +862,16 @@ pub(super) mod note {
         Lent,
         /// A table read across a `LEFT` join (section 15).
         Crossed,
+        /// A subquery in `FROM` merged into the block around it (the from-merge plan,
+        /// section 6).
+        FromMerged,
+        /// A condition carried into a subquery in `FROM` that stays (section 9).
+        Carried,
     }
 
     /// How many values [`Rule`] has.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::sql) const RULES: usize = Rule::Crossed as usize + 1;
+    pub(in crate::sql) const RULES: usize = Rule::Carried as usize + 1;
 
     #[cfg(test)]
     thread_local! {

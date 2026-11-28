@@ -147,3 +147,59 @@ test a-sort-whose-order-decides-a-value {
         4, 1
     }
 }
+
+# A subquery that only picks rows and columns is merged into the query around it
+# (docs/sql-from-merge-plan.md): its items stand where its columns are named, its WHERE
+# beside the one around it, nested ones a round at a time. The rows are SQLite 3.50.4's for
+# the same statements, as a set.
+@setup shop
+test merged {
+    SELECT t.id, t.w FROM (SELECT id, total * 2 AS w FROM orders WHERE total > 2) t WHERE t.w < 15;
+    @rows {
+        10, 10
+        11, 14
+        12, 6
+    }
+    SELECT c.id FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM orders WHERE total > 1) a WHERE a.user_id IS NOT NULL) b WHERE b.total < 9) c;
+    @rows {
+        10
+        11
+        12
+    }
+    SELECT u.name, t.total FROM users u JOIN (SELECT * FROM orders WHERE total > 4) t ON t.user_id = u.id;
+    @rows {
+        'Ann', 5
+        'Ann', 7
+    }
+    SELECT u.id, t.one FROM users u LEFT JOIN (SELECT user_id, 1 AS one FROM orders WHERE total > 4) t ON t.user_id = u.id;
+    @rows {
+        1, 1
+        1, 1
+        2, NULL
+        3, NULL
+    }
+}
+
+# One that stays, a grouping or a SELECT DISTINCT, has the conditions on its columns
+# carried in: on a key into its WHERE, else into its HAVING; under a DISTINCT in its
+# collation; and through an equality with the table beside it. The rows are SQLite
+# 3.50.4's, as a set.
+@setup shop
+test carried-in {
+    SELECT t.user_id, t.n FROM (SELECT user_id, count(*) AS n FROM orders GROUP BY user_id) t WHERE t.user_id = 1;
+    @rows {
+        1, 2
+    }
+    SELECT t.user_id, t.n FROM (SELECT user_id, count(*) AS n FROM orders GROUP BY user_id) t WHERE t.n > 1;
+    @rows {
+        1, 2
+    }
+    SELECT t.name FROM (SELECT DISTINCT name FROM users) t WHERE t.name = 'ANN';
+    @rows {
+        'Ann'
+    }
+    SELECT u.name, t.n FROM users u JOIN (SELECT user_id, sum(total) AS n FROM orders GROUP BY user_id) t ON t.user_id = u.id WHERE u.id = 1;
+    @rows {
+        'Ann', 12
+    }
+}

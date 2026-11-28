@@ -18,6 +18,8 @@ mod derived;
 mod distinct;
 mod explain;
 mod explain_round;
+mod from;
+mod from_oracle;
 mod functions;
 mod group;
 mod group_oracle;

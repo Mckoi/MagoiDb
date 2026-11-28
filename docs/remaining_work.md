@@ -16,10 +16,12 @@ step), `ANY`, `ALL` and `SOME` (`docs/sql-quantified-plan.md`, every step), row 
 (`docs/sql-union-plan.md`, every step), `EXPLAIN` (`docs/sql-explain-plan.md`, every
 step), the conditions rewritten (`docs/sql-conditions-plan.md`, every step), the planner
 in two halves (`docs/sql-planner-form-plan.md`, every step) and the pass's first proofs
-(`docs/sql-proofs-plan.md`, every step), stages 1 to 3 of section 8's order. No plan is
-written and not built. The proofs plan's two gates (steps 6 and 7: the join plans its rules
-moved) are listed in its Implementation notes, the rules built as written and kept by the
-user the same day. Section 8
+(`docs/sql-proofs-plan.md`, every step) and a subquery in `FROM` merged into the query
+around it (`docs/sql-from-merge-plan.md`, every step), stages 1 to 4 of section 8's order.
+No plan is written and not built. The proofs plan's two gates (steps 6 and 7: the join
+plans its rules moved) are listed in its Implementation notes, the rules built as written
+and kept by the user the same day; and so was the from-merge plan's gate (step 3), its
+rule kept as built. Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing here is
 scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
@@ -27,7 +29,38 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
-Nothing. The last plan built, **sorts, rows and joins proved away**
+The last plan built, **a subquery in `FROM` merged into the query around it**
+(`docs/sql-from-merge-plan.md`, stage 4 of section 8's order, written and built on 28
+November 2026, every step). A step of the
+pass, after the proofs: a subquery in `FROM` that is one plain block (no grouping, no
+`DISTINCT`, no window, no compound) is merged, its tables among the sources of the block
+around it, its conjuncts in that block's list and each of its columns replaced by its select
+item, under a budget of copies; across an outer join only where it is one table and its
+items named past the join are bare columns; never into a block run for each row, nor under
+a test's order or lengths. Into one that stays, a copy of each condition on its columns
+alone, written or inferred through an equality, is carried: into its `WHERE`, its `HAVING`
+or each arm of its compound, never beside a window, and below a `DISTINCT`, a `UNION` or a
+key only in their collation. `Node`, the executor, the evaluator and the binder do not
+change. Seven steps, a gate at step 3 (the join plans that moved: one, its Implementation
+notes list it; the rule kept by the user the same day). Section 8 took a filter to stop at its first conjunct that is
+not TRUE, where `AND` stopped at the first FALSE; after a measurement on the laptop
+server (a merge 1.6 to 18 times faster than the subquery left whole, the filter's cost
+the same), the user chose SQLite's way: the executor takes a filter's conjuncts in turn
+(`exec::keeps`), which closes the same hole in stage 3's outer joins made inner (its
+Implementation notes, "After the measurement"). Its twenty-two
+assumptions were put to the user the same day, each with its other choice, and confirmed as
+written, and a twenty-third was added at the user's word the same day: a block whose order
+reaches a value further out (marked `ordered`), of one table with no sort key, reads in row
+id order, where today it follows its index. SQLite 3.50.4 was run for the seven that it
+bears on. It leaves views, a merge into
+a block run for each row, an item past an outer join that is no bare column, a compound
+merged and the rows of a subquery that stays not held (its section 18). Views and the rows
+not held are entered below as work to do later, at the user's word on confirming its
+assumption 22 (28 November 2026): section 7, "Outside the order", and section 8, "Outside the
+order" and "A subquery in `FROM` is read whole"; the rest of its section 18 is in section 8,
+"Subqueries", "Left by the merges".
+
+Before it, **sorts, rows and joins proved away**
 (`docs/sql-proofs-plan.md`, stage 3 of section 8's order, written and built on 28 November
 2026, every step, its twenty assumptions confirmed by the user before it was built): more
 facts of a block's rows in `src/sql/plan/known.rs` (the NULLs its scope refuses, columns
@@ -474,7 +507,13 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
   taken out of an `OR` whose arms hold such an alias is one too. The comments that said no
   conjunct is an `AND` (`index::conjuncts`, `conditions.rs`, `Binder::logical`) were
   corrected after the review of `docs/sql-planner-form-plan.md` (28 November 2026), which
-  found it; flattening it in the binder would change the plans of such statements.
+  found it; flattening it in the binder would change the plans of such statements. The
+  executor takes its operands in turn wherever it is a filter's conjunct (the from-merge
+  plan's "The second review"), but a join places it where all its tables are read, where
+  SQLite places each operand at its own: with `m` an alias of `a.p > 0 AND b.q > 0`,
+  `FROM a CROSS JOIN b WHERE m AND abs(a.s) > 0` fails here over a row of `a` whose `p` is
+  NULL and `s` the least INTEGER, its `abs` at `a` evaluated before `m`, and runs in
+  SQLite 3.50.4, as both run it with `m` written out.
 
 ### Durability and robustness
 
@@ -1240,6 +1279,15 @@ scope is better built on it.
   need something in `tables` first (the layer's plan, section 15). Dropping a constraint has no
   statement in the dialect, and dropping a column a key names no way through (the user, 23
   November 2026: later work).
+- **Views, to be done later** (the user, 28 November 2026, on confirming assumption 22 of
+  `docs/sql-from-merge-plan.md`, which leaves them). `CREATE VIEW` and `DROP VIEW` parse and
+  are `Unsupported`. A view is a stored query named where a table stands, which the planner
+  reads as a subquery in `FROM`; that plan's rules then merge it into the query around it, or
+  carry conditions into it, so that a view costs what its query written out costs. It needs a
+  place in `tables` for the stored query and its name first, and a plan of its own: the two
+  statements, the stored form, a view's name against the tables' names, what its columns are
+  called, a view named in a view, and a table or a column dropped under one.
+  `docs/sql-from-merge-plan.md`, which it waited for, is built.
 - Not in the grammar: `SELECT` without `FROM`, `CASE`, `||`, `%`, `IS DISTINCT FROM`, `VALUES` as
   a query, `RETURNING` and `ON CONFLICT`, and type names other than the five. Each is a change to
   `sqlparse` and `docs/sqlparse.md` before the layer.
@@ -1325,6 +1373,11 @@ them.
    whole", and for one that cannot be merged the conjuncts carried in, "A `WHERE` around a
    compound in `FROM` carried into its arms" among them. Views (section 7, "Outside the
    order") wait for this stage, and make stage 3's join that gives nothing common.
+   Built: `docs/sql-from-merge-plan.md` (28 November 2026, every step), which merges a
+   subquery of one plain block and carries conditions into one that stays, and leaves
+   views, a merge into a block run for each row, an item past an outer join that is no
+   bare column, a compound merged and the rows not held (its section 18; "Left by the
+   merges", below).
 5. **Numbers for the planner.** Needs `tables` first: a count of a range, and the statistics
    of section 5 ("Statistics for the planner"). Nothing in stages 1 to 4 waits for it, so it
    can be taken beside them; it stands here because stages 6 to 8 cannot choose without it.
@@ -1365,7 +1418,10 @@ them.
 - What is held: "Everything held is held in memory", "A held table past `HOLD_BYTES` is read
   again", "Groups and `DISTINCT` rows are held in a `BTreeMap`", the rest of "A plain `UNION`
   that holds less", the shown row held whole ("Work a grouping does not need"), and "A result
-  is held whole in memory".
+  is held whole in memory". And, to be done later (the user, 28 November 2026, on confirming
+  assumption 22 of `docs/sql-from-merge-plan.md`): the rows of a subquery in `FROM` that
+  stays, not held where it is the first table of the loops ("A subquery in `FROM` is read
+  whole", below).
 - "A plan is made at every `execute`".
 - "`LIKE` exploits indexes when able" (section 5; "A `LIKE` stays in the filter" below), which
   stage 1's plan leaves and which needs a call in `tables::Collations` first.
@@ -1455,9 +1511,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   only its first `offset + count` rows by the keys, and an arm whose index holds the order could
   be read in it and the arms merged, so that no arm is read whole. Today every arm is read whole
   and its rows held by the sort (`exec/union.rs`, `sorted`).
-- **A `WHERE` around a compound in `FROM` carried into its arms**, with the subqueries plan's
-  merging of a subquery in `FROM` (its section 20), which views need: today the compound's rows
-  are made whole and the outer `WHERE` filters them.
+- **A `WHERE` around a compound in `FROM` carried into its arms**: built
+  (`docs/sql-from-merge-plan.md`, section 9), each arm's own item in place, under a plain
+  `UNION` in its collation alone. The compound itself is never merged (its section 18).
 - **`OR` read as a `UNION` of two index reads** (index picking, section 14): with a compound's
   node there is something to rewrite it to.
 - **A plain `UNION` that holds less**: its rows hashed, not compared in a `BTreeSet` of
@@ -1490,11 +1546,33 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   does not run the subquery again; and **a held table kept between runs** where its read names
   no captured value (each run holds its tables again, under a budget of its own). The
   subqueries plan's section 20 and assumption 22.
-- **A subquery in `FROM` is read whole**: run once into memory, outside the budget, and held
-  even where it is the first table of the loops. Nothing of the `WHERE` around it is carried
-  inside, so `SELECT * FROM (SELECT * FROM big) t WHERE t.id = 5` reads every row of `big`.
-  Merging it into the query around it, or carrying the conjuncts in, is what views will need.
-  Section 20 and assumption 15.
+- **A subquery in `FROM` is read whole**, where it stays: run once into memory, outside the
+  budget, and held even where it is the first table of the loops. Built,
+  `docs/sql-from-merge-plan.md` (28 November 2026): one that is a plain block is merged
+  into the block around it, so that `SELECT * FROM (SELECT * FROM big) t WHERE t.id = 5`
+  reads one row of `big`; into one that stays, the conditions on its columns are carried.
+  **Left by it, to be done
+  later** (the user, 28 November 2026): the rows not held where the subquery is the first
+  table of the loops, or the block's one source. Its rows would be read as they are made, so
+  that a `LIMIT` around it stops it and nothing is kept, where the block around runs once (in
+  a correlated subquery it is made once and kept for every run, and stays so). One that stays
+  is a grouping, a `DISTINCT`, a window or a compound: a `UNION ALL` and a `LIMIT` with no
+  sort need hold nothing, and the others hold their rows to make them.
+- **Left by the merges** (`docs/sql-from-merge-plan.md`, section 18, and its Implementation
+  notes): a merge into a block run for each row, and a condition with a captured value
+  carried in (the subquery's result kept by its captured values); a subquery its own pass
+  would make plain (a `DISTINCT` proved away) merged; an item past an outer join that is no
+  bare column (a form of `Bound` NULL where its row was filled, as SQLite has); an item that
+  holds a subquery put in place; an item that is no bare column merged under a grouping
+  with no `GROUP BY` that shows it (over no row its group shows a row of NULLs: the same
+  form of `Bound`); a subquery that holds a join merged under an outer join,
+  and one that holds a `RIGHT JOIN` (a layout that is not a flat list); a `UNION ALL` in
+  `FROM` merged, the block made a compound over each arm; a subquery with a window merged
+  where the block around only passes its rows on, and the block's `LIMIT` carried in; a
+  condition that can fail carried in; the columns nothing names of one that stays, not
+  made; two alike, made once; the estimate of one that stays from what was carried in
+  (stage 5); stage 1's rules seen by the step (an `OR`'s factor); ties of a sort read in an
+  index's order under a block whose order reaches a value.
 - **A made read is never in the index's order**: a read whose ranges are made when it opens
   gives its ids sorted, so "the latest order of each user" (`ORDER BY o.at DESC LIMIT 1` under
   a captured `user_id`) sorts the user's orders where an index on `(user_id, at)` could give one

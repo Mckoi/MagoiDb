@@ -23,7 +23,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, truth, write};
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
 use super::support::{Facts, check_known};
@@ -143,11 +143,12 @@ fn reference<'a>(
                 break;
             }
             if let Some(filter) = filter {
-                match model::eval(filter, row) {
+                // Its conjuncts in turn, as the layer tests a filter (`model::keeps`).
+                match model::keeps(&model::filter_conjuncts(filter), row) {
                     Err(_) if skip_failing => continue,
                     Err(f) => return Err(f),
-                    Ok(v) if truth(&v) != Some(true) => continue,
-                    Ok(_) => {}
+                    Ok(false) => continue,
+                    Ok(true) => {}
                 }
             }
             let values = keys

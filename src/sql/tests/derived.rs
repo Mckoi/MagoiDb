@@ -8,15 +8,25 @@
 use super::joins::{given, rows_of, sorted};
 use super::sub_names::setup;
 use super::support::{
-    Sim, assert_invalid, assert_name, at, first, query, query_with, rows_with, run, setup_tables,
+    Sim, assert_invalid, assert_name, at, first, plan_with, query, query_with, rows_with, run,
+    setup_tables,
 };
 use crate::model::tables::{Tx, Type, Value};
-use crate::sql::exec::note;
-use crate::sql::plan::{Access, Node, Reads, Source};
+use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR, note};
+use crate::sql::plan::{Access, Choices, Node, Reads, Rewrites, Source};
 use crate::sql::{self, NameError, Params, Span};
 
 fn int(i: i64) -> Value {
     Value::Integer(i)
+}
+
+/// Stages 1 and 3 alone: a subquery in `FROM` stays a source of its own, made once and
+/// scanned, as these tests are about (`docs/sql-from-merge-plan.md`, section 15).
+fn unmerged() -> Choices {
+    Choices {
+        rewrites: Rewrites::Proofs,
+        ..Choices::default()
+    }
 }
 
 #[test]
@@ -143,14 +153,17 @@ fn nothing_outside_it_is_seen() {
 
 #[test]
 fn run_once_and_not_when_no_row_reaches_it() {
-    // How often it is run is this plan's way: a merge into the query around it, which
-    // section 20 leaves for later, would change these counts.
+    // How often it is run is this plan's way: planned without the merges, which take such
+    // a subquery into the query around it (`docs/sql-from-merge-plan.md`) and run nothing.
     let (_c, _magoi, db) = setup_tables("sql_derived_runs");
     let mut tx = db.begin().unwrap();
     setup(&mut tx);
+    let unmerged_rows = |tx: &mut Tx<Sim>, text: &str| {
+        rows_with(tx, text, &unmerged(), WALK_FACTOR, HOLD_BYTES).unwrap()
+    };
     let runs = |tx: &mut Tx<Sim>, text: &str| {
         note::runs();
-        let rows = query(tx, text);
+        let rows = unmerged_rows(tx, text);
         (note::runs(), rows.len())
     };
     // Once, however often a join reads it, held or read again past the budget.
@@ -172,8 +185,14 @@ fn run_once_and_not_when_no_row_reaches_it() {
     // It reads all of its table, the `WHERE` around it not carried inside.
     let text = "SELECT * FROM (SELECT * FROM b) t WHERE t.id = 1";
     note::take();
-    assert_eq!(query(&mut tx, text).len(), 1);
+    assert_eq!(unmerged_rows(&mut tx, text).len(), 1);
     assert_eq!(note::take(), (0, 4));
+    // Merged, it is read through the index, one row, and runs nothing.
+    note::take();
+    note::runs();
+    assert_eq!(query(&mut tx, text).len(), 1);
+    let ((by_id, walked), runs) = (note::take(), note::runs());
+    assert_eq!((by_id + walked, runs), (1, 0));
 }
 
 #[test]
@@ -187,9 +206,9 @@ fn its_order_and_its_reads() {
         query(&mut tx, text),
         rows_of(&[&[400], &[300], &[200], &[100]])
     );
-    // It is scanned: no index is picked.
-    let prepared = sql::prepare("SELECT * FROM (SELECT * FROM b) t WHERE t.id = 1").unwrap();
-    let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+    // It is scanned: no index is picked (without the merges; merged, it is `b`).
+    let text = "SELECT * FROM (SELECT * FROM b) t WHERE t.id = 1";
+    let plan = plan_with(&tx, text, &unmerged());
     match plan.0 {
         Node::Query {
             source: Source::Derived(derived),

@@ -32,9 +32,10 @@ use super::join::{self, Conjunct, Joined};
 use super::proofs::{self, Holder};
 use super::{
     Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Rows, Source, Union, Window,
-    conditions, group, order,
+    conditions, from, group, order,
 };
 use crate::magoi::Connector;
+use crate::model::tables::Collations;
 use crate::sql::Error;
 use crate::sql::expr::{Alike, Bound, Capture, Held, HeldMut, RowColumn, Subquery};
 
@@ -249,27 +250,33 @@ pub(in crate::sql) type Done = BTreeSet<usize>;
 
 /// The reads of `blocks`, chosen in `cx` (section 5): a [`Node::Query`] or a
 /// [`Node::Join`] for one block, a [`Node::Union`] for a compound, value for value the plan
-/// the planner made before it was cut. `done` is the statement's.
+/// the planner made before it was cut. `done` is the statement's. `once` says whether the
+/// query runs once a statement (`docs/sql-from-merge-plan.md`, section 3): a statement's
+/// own, an uncorrelated subquery's and a subquery in `FROM`'s do; a correlated subquery's
+/// runs for each row.
 pub(super) fn read<C: Connector>(
     cx: &Cx<'_, C>,
     blocks: Blocks,
     done: &mut Done,
+    once: bool,
 ) -> Result<Node, Error> {
     match blocks {
-        Blocks::One(block) => read_block(cx, *block, done, false),
-        Blocks::Compound(compound) => read_compound(cx, *compound, done),
+        Blocks::One(block) => read_block(cx, *block, done, false, once),
+        Blocks::Compound(compound) => read_compound(cx, *compound, done, once),
     }
 }
 
 /// The reads of a compound's arms, each in turn with the choices a subquery takes (an
 /// order given and the lengths given are a statement's of one `SELECT`), then of the
-/// subqueries of its sort keys, and the [`Node::Union`] of them. Not inlined: it sits
-/// under every level of subqueries that are compounds.
+/// subqueries of its sort keys, and the [`Node::Union`] of them. Each arm runs as often as
+/// the compound does (`runs_once`). Not inlined: it sits under every level of subqueries
+/// that are compounds.
 #[inline(never)]
 fn read_compound<C: Connector>(
     cx: &Cx<'_, C>,
     compound: Compound,
     done: &mut Done,
+    runs_once: bool,
 ) -> Result<Node, Error> {
     let choices = cx.choices.for_subqueries();
     let arm_cx = Cx {
@@ -289,7 +296,7 @@ fn read_compound<C: Connector>(
     } = compound;
     let mut nodes = Vec::with_capacity(arms.len());
     for arm in arms {
-        nodes.push(read_block(&arm_cx, arm, done, true)?);
+        nodes.push(read_block(&arm_cx, arm, done, true, runs_once)?);
     }
     let keys = order.iter_mut().map(|k| &mut k.value).collect();
     finish_all(cx, keys, (Vec::new(), Holder::Kept), done, &Seen::default())?;
@@ -306,16 +313,18 @@ fn read_compound<C: Connector>(
 /// The reads of one block: the pass, then [`finish`], then its own reads, by the count of
 /// its sources. An `arm` of a compound is marked again, after its pass, to read in row id
 /// order by `union::kept`'s rule (`docs/sql-proofs-plan.md`, section 3): one source, no
-/// grouping, no `DISTINCT`, which the pass may have made it. Not inlined, and holding
-/// little: it sits under every level of subqueries.
+/// grouping, no `DISTINCT`, which the pass may have made it. Whether the block runs `once`
+/// a statement is the pass's to read. Not inlined, and holding little: it sits under every
+/// level of subqueries.
 #[inline(never)]
 fn read_block<C: Connector>(
     cx: &Cx<'_, C>,
     mut block: Block,
     done: &mut Done,
     arm: bool,
+    once: bool,
 ) -> Result<Node, Error> {
-    pass(cx.choices, &mut block);
+    pass(cx.choices, cx.tx.db().collations(), &mut block, arm, once);
     if arm {
         block.by_row_id =
             block.sources.len() == 1 && block.group.is_none() && block.distinct.is_none();
@@ -334,23 +343,52 @@ fn read_block<C: Connector>(
 /// expressions and its `FROM` still bound, its correlating conjuncts conjuncts and its
 /// captures saying what each `Bound::Outer` of it is in this block; the outer block's pass
 /// runs before its subqueries', so that it decides first what becomes of them. Its rules
-/// are `proofs.rs`'s (`docs/sql-proofs-plan.md`, section 3), where `choices` says. Not
-/// inlined, and holding little: it sits under every level of subqueries.
+/// are `proofs.rs`'s (`docs/sql-proofs-plan.md`, section 3), where `choices` says, and then
+/// `from.rs`'s step (`docs/sql-from-merge-plan.md`, section 3): each subquery in its `FROM`
+/// merged into it or carried into, told whether the block is an `arm` of a compound and
+/// whether it runs `once` a statement. Where the step merged one, the proofs run again on
+/// the block as it then is, and the step again, until it merges none: each merge takes a
+/// subquery out of the statement. Last, an `ordered` block of one table is marked to read
+/// in row id order (`from::mark`). Not inlined, and holding little: it sits under every
+/// level of subqueries.
 #[inline(never)]
-fn pass(choices: &Choices, block: &mut Block) {
-    proofs::pass(choices, block);
+fn pass(choices: &Choices, collations: &Collations, block: &mut Block, arm: bool, once: bool) {
+    loop {
+        proofs::pass(choices, block);
+        if !from::step(choices, collations, block, arm, once) {
+            break;
+        }
+    }
+    from::mark(choices, block);
+}
+
+/// What a subquery in `FROM` of `block` stands in (`docs/sql-proofs-plan.md`, section 9,
+/// assumption 4 and the review): `Ordered` where the order of its rows reaches a value of
+/// the block, or of what holds the block (it groups, is a `SELECT DISTINCT` or is
+/// `ordered`); else `From` where the block reads it in no order of its own (it has several
+/// sources or sort keys of its own); else `Kept`, a sequence alone. [`finish`] reads it of
+/// the block as it ends, and the step of `from.rs` of the block as the proofs leave it.
+pub(super) fn holder_in_from(block: &Block) -> Holder {
+    if block.group.is_some() || block.distinct.is_some() || block.ordered {
+        Holder::Ordered
+    } else if block.sources.len() > 1 || !block.order.is_empty() {
+        Holder::From
+    } else {
+        Holder::Kept
+    }
 }
 
 /// Where a subquery stands among the expressions [`finish_all`] walks.
 enum Slot<'a> {
     /// A subquery in `FROM`.
     Derived(&'a mut Derived),
-    /// A subquery of an expression, boxed: its plan and its blocks, and what it stands
-    /// in.
+    /// A subquery of an expression, boxed: its plan and its blocks, what it stands in,
+    /// and whether it runs once a statement (it captures nothing).
     Boxed {
         node: &'a mut Node,
         bound: &'a mut Option<Blocks>,
         holder: Holder,
+        once: bool,
     },
     /// A column of a row subquery, one `Arc` its columns share.
     Row(&'a mut RowColumn),
@@ -370,16 +408,7 @@ struct Seen<'a> {
 /// `node` and its blocks dropped. Not inlined: it sits under every level of subqueries.
 #[inline(never)]
 fn finish<C: Connector>(cx: &Cx<'_, C>, block: &mut Block, done: &mut Done) -> Result<(), Error> {
-    // A subquery in `FROM` whose order reaches a value of the block, or of what holds the
-    // block (the review); else one the block reads in no order of its own
-    // (`docs/sql-proofs-plan.md`, section 9 and assumption 4).
-    let from = if block.group.is_some() || block.distinct.is_some() || block.ordered {
-        Holder::Ordered
-    } else if block.sources.len() > 1 || !block.order.is_empty() {
-        Holder::From
-    } else {
-        Holder::Kept
-    };
+    let from = holder_in_from(block);
     let Block {
         sources,
         conjuncts,
@@ -459,6 +488,7 @@ fn finish_all<'a, C: Connector>(
                     captures,
                     ..
                 } = subquery;
+                let once = captures.is_empty();
                 stack.extend(captures.iter_mut().filter_map(|c| match c {
                     Capture::Alias(value) => Some(value),
                     _ => None,
@@ -469,6 +499,7 @@ fn finish_all<'a, C: Connector>(
                         node,
                         bound,
                         holder,
+                        once,
                     },
                 ));
             }
@@ -498,12 +529,14 @@ fn finish_all<'a, C: Connector>(
                     proofs::unread(&mut blocks, from);
                 }
                 read_once(id, done);
-                derived.node = read(cx, blocks, done)?;
+                // Made once a statement, wherever it stands.
+                derived.node = read(cx, blocks, done, true)?;
             }
             Slot::Boxed {
                 node,
                 bound,
                 holder,
+                once,
             } => {
                 let finished = match seen.nodes.get(&id) {
                     Some(plan) => (*plan).clone(),
@@ -513,7 +546,7 @@ fn finish_all<'a, C: Connector>(
                             proofs::unread(&mut blocks, holder);
                         }
                         read_once(id, done);
-                        let mut plan = read(&inner, blocks, done)?;
+                        let mut plan = read(&inner, blocks, done, once)?;
                         if holder == Holder::Exists {
                             existing(&mut plan);
                         }
@@ -554,6 +587,7 @@ fn finish_all<'a, C: Connector>(
                             other.subquery = aside.clone();
                         }
                         let subquery = Arc::make_mut(&mut first.subquery);
+                        let once = subquery.captures.is_empty();
                         let blocks = subquery.bound.take().expect("a subquery is bound");
                         let captured = (subquery.captures.iter_mut())
                             .filter_map(|c| match c {
@@ -563,7 +597,7 @@ fn finish_all<'a, C: Connector>(
                             .collect();
                         finish_all(cx, captured, (Vec::new(), Holder::Kept), done, &seen)?;
                         read_once(id, done);
-                        subquery.node = read(&inner, blocks, done)?;
+                        subquery.node = read(&inner, blocks, done, once)?;
                         first.subquery.clone()
                     }
                 };

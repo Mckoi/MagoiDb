@@ -615,6 +615,33 @@ fn moved_capture(capture: &mut Capture, column: &dyn Fn(usize) -> usize, outer: 
     }
 }
 
+/// What a column becomes where [`Bound::placed`] puts it in place: another position, or a
+/// value cloned there (`docs/sql-from-merge-plan.md`, section 4).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Placed<'a> {
+    Column(usize),
+    Value(&'a Bound),
+}
+
+/// `capture`, a column of the row around a subquery or a value captured further out, put
+/// in place as [`Bound::placed`] puts the expression that holds the subquery: a column's
+/// position put through `column`, a column given a value captured as an alias's value,
+/// unless the value is a bare column. A value captured further out is left: a merge puts
+/// in place no captured value.
+fn placed_capture<'v>(capture: &mut Capture, column: &dyn Fn(usize) -> Placed<'v>) {
+    match capture {
+        Capture::Column(p) => {
+            *capture = match column(*p) {
+                Placed::Column(q) => Capture::Column(q),
+                Placed::Value(Bound::Column(q)) => Capture::Column(*q),
+                Placed::Value(value) => Capture::Alias(value.clone()),
+            };
+        }
+        Capture::Outer(_) => {}
+        Capture::Alias(_) => unreachable!("an alias's value is walked"),
+    }
+}
+
 /// How a comparison compares.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum By {
@@ -789,6 +816,161 @@ impl Bound {
                 }
             }
         }
+    }
+
+    /// Every column it names put in place by `column` (`docs/sql-from-merge-plan.md`,
+    /// section 4): a position to another position, or to a value, which is cloned in its
+    /// place, as a merge puts a subquery's item where the block around names its column. It
+    /// reaches what [`Self::moved`] reaches: a `Column` among its operands, and a
+    /// subquery's captures, a column captured made the column given or, for a value that is
+    /// no bare column, the value as an alias's (`Capture::Alias`), an alias's value walked;
+    /// a row subquery's captures as `moved` does them, its columns sharing one `Arc` after.
+    /// A subquery's own expressions are not touched, and neither is a value it has put in:
+    /// the values given are over the row already. A loop over a list of its own, which
+    /// recurses only into the captures of a row subquery, as `moved` does. Whether it put
+    /// a constant in: then a form may be left with constants alone, which
+    /// [`Self::folded`] folds.
+    pub(super) fn placed<'v>(&mut self, column: &dyn Fn(usize) -> Placed<'v>) -> bool {
+        let mut constant = false;
+        let mut rows: Vec<(*const Subquery, Arc<Subquery>)> = Vec::new();
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            if let Bound::Column(p) = bound {
+                match column(*p) {
+                    Placed::Column(q) => *p = q,
+                    Placed::Value(value) => {
+                        constant |= value.is_const();
+                        *bound = value.clone();
+                    }
+                }
+                continue;
+            }
+            match bound.parts_mut(&mut stack) {
+                None => {}
+                Some(HeldMut::Subquery(subquery)) => {
+                    for capture in &mut subquery.captures {
+                        match capture {
+                            Capture::Alias(value) => stack.push(value),
+                            other => placed_capture(other, column),
+                        }
+                    }
+                }
+                Some(HeldMut::Row(element)) => {
+                    if element.subquery.captures.is_empty() {
+                        continue;
+                    }
+                    let shared = Arc::as_ptr(&element.subquery);
+                    if let Some((_, done)) = rows.iter().find(|(p, _)| *p == shared) {
+                        element.subquery = done.clone();
+                        continue;
+                    }
+                    let mut subquery = (*element.subquery).clone();
+                    for capture in &mut subquery.captures {
+                        match capture {
+                            Capture::Alias(value) => constant |= value.placed(column),
+                            other => placed_capture(other, column),
+                        }
+                    }
+                    let done = Arc::new(subquery);
+                    rows.push((shared, done.clone()));
+                    element.subquery = done;
+                }
+            }
+        }
+        constant
+    }
+
+    /// Each form whose operands are all constants folded to its value, from the
+    /// constants up, as the binder folds when it binds (`fold`): one that fails is left
+    /// as it is, to fail at a row where it fails (`docs/sql-from-merge-plan.md`, section
+    /// 4). For a tree a merge put constants in: the binder left no other such form. Rounds
+    /// of a loop over a list of its own, each folding one level more, until one folds
+    /// nothing: it does not recurse.
+    pub(super) fn folded(&mut self, collations: &crate::model::tables::Collations) {
+        let env = eval::Env::plain(collations);
+        loop {
+            let mut changed = false;
+            let mut stack = vec![&mut *self];
+            while let Some(bound) = stack.pop() {
+                if bind::foldable(bound) {
+                    let value = match eval::eval(bound, &[], &env) {
+                        Ok(value) => Some(value.into_owned()),
+                        Err(_) => None,
+                    };
+                    if let Some(value) = value {
+                        *bound = Bound::Const(value);
+                        changed = true;
+                    }
+                    continue;
+                }
+                let _ = bound.parts_mut(&mut stack);
+            }
+            if !changed {
+                return;
+            }
+        }
+    }
+
+    /// How many nodes it has (`docs/sql-from-merge-plan.md`, section 4), a subquery
+    /// counted as one with its operands: what a copy of it costs. A loop.
+    pub(super) fn nodes(&self) -> usize {
+        let mut count = 0;
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            count += 1;
+            let _ = bound.parts(&mut stack);
+        }
+        count
+    }
+
+    /// The levels of its tallest path (section 4): 1 for a constant or a column. A
+    /// loop, a subquery's captures not among them.
+    pub(super) fn height(&self) -> usize {
+        let mut tallest = 0;
+        let mut stack = vec![(self, 1)];
+        let mut operands = Vec::new();
+        while let Some((bound, level)) = stack.pop() {
+            tallest = tallest.max(level);
+            let _ = bound.parts(&mut operands);
+            stack.extend(operands.drain(..).map(|b| (b, level + 1)));
+        }
+        tallest
+    }
+
+    /// Each column it names pushed to `out` with the depth it stands at, the root at 0
+    /// (section 4): a `Column` among its operands, and a column a subquery captures, at 0,
+    /// or one an alias's value in a capture names, at its depth in that value, which is
+    /// evaluated as a tree of its own. A loop.
+    pub(super) fn named(&self, out: &mut Vec<(usize, usize)>) {
+        let mut stack = vec![(self, 0)];
+        let mut operands = Vec::new();
+        while let Some((bound, depth)) = stack.pop() {
+            if let Bound::Column(p) = bound {
+                out.push((*p, depth));
+                continue;
+            }
+            let held = bound.parts(&mut operands);
+            stack.extend(operands.drain(..).map(|b| (b, depth + 1)));
+            for capture in held.iter().flat_map(|h| h.captures()) {
+                match capture {
+                    Capture::Column(p) => out.push((*p, 0)),
+                    Capture::Outer(_) => {}
+                    Capture::Alias(value) => stack.push((value, 0)),
+                }
+            }
+        }
+    }
+
+    /// Whether it holds a subquery anywhere among its operands, or in an alias's value
+    /// a subquery of it captures. A loop.
+    pub(super) fn holds_subquery(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(bound) = stack.pop() {
+            if bound.parts(&mut stack).is_some() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether evaluating it can raise an error (`docs/sql-conditions-plan.md`, section

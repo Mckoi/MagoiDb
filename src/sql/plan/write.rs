@@ -103,7 +103,7 @@ pub(super) fn insert<C: Connector>(
                 taken[p] = Some(i);
             }
             Rows::Query {
-                query: Box::new(block::read(cx, blocks, &mut Done::new())?),
+                query: Box::new(block::read(cx, blocks, &mut Done::new(), true)?),
                 places: taken,
             }
         }

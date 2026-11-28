@@ -67,11 +67,14 @@ enum Kind {
     Right,
 }
 
-/// A source of a random join: its table, its kind of join, and its `ON`'s conjuncts.
+/// A source of a random join: its table, its kind of join, its `ON`'s conjuncts, and
+/// whether it is written as a subquery in `FROM` of every column of its table
+/// (`docs/sql-from-merge-plan.md`, section 15), which the merges take into the join.
 struct Source {
     table: usize,
     kind: Kind,
     on: Vec<E>,
+    derived: bool,
 }
 
 /// An aggregate of a grouped share: its name and its argument, `None` for `count(*)`.
@@ -346,6 +349,7 @@ fn random_join(g: &mut Gen) -> Join {
             table: g.rng.below(TABLES.len() as u64) as usize,
             kind,
             on,
+            derived: false,
         });
     }
     let filter = (0..g.rng.below(4))
@@ -494,7 +498,10 @@ fn write_pre(j: &mut Join, text: &mut String) {
 fn write_from(j: &mut Join, text: &mut String) {
     text.push_str(" FROM ");
     for (k, source) in j.sources.iter_mut().enumerate() {
-        let table = TABLES[source.table];
+        let table = match source.derived {
+            true => format!("(SELECT * FROM {})", TABLES[source.table]),
+            false => TABLES[source.table].to_string(),
+        };
         match source.kind {
             Kind::First => text.push_str(&format!("{table} s{k}")),
             Kind::Comma => text.push_str(&format!(", {table} s{k}")),
@@ -851,17 +858,15 @@ impl<'a> Reference<'a> {
         }
     }
 
-    /// Whether every conjunct of `list` is TRUE, as an `AND` of them evaluates.
+    /// Whether every conjunct of `list` is TRUE, as the layer tests a filter: each in
+    /// turn, stopping at the first that is not TRUE (`model::keeps`).
     fn all(&self, list: &[usize]) -> Result<bool, Failure> {
-        let mut unknown = false;
         for &i in list {
-            match truth(&model::eval(self.conjuncts[i], &self.row)?) {
-                Some(false) => return Ok(false),
-                None => unknown = true,
-                Some(true) => {}
+            if truth(&model::eval(self.conjuncts[i], &self.row)?) != Some(true) {
+                return Ok(false);
             }
         }
-        Ok(!unknown)
+        Ok(true)
     }
 
     fn place(&mut self, p: usize, row: &[Value]) {
@@ -977,20 +982,21 @@ fn loops(
     stop: Option<usize>,
 ) -> (Vec<Vec<Value>>, Option<Failure>) {
     let sources: Vec<usize> = j.sources.iter().map(|s| s.table).collect();
-    // Each conjunct as the layer binds it: a row `=` split into its pairs, each placed at
-    // its own tables.
+    // Each conjunct as the layer binds it: a nested `AND` merged as the parser merges it
+    // and a row `=` split into its pairs (`model::filter_conjuncts`), each placed at its
+    // own tables.
     let mut bound: Vec<(E, Option<usize>)> = Vec::new();
     for (w, s) in j.sources.iter().enumerate() {
         bound.extend(
             s.on.iter()
-                .flat_map(|x| x.bound_conjuncts())
+                .flat_map(model::filter_conjuncts)
                 .map(|x| (x, Some(w))),
         );
     }
     bound.extend(
         j.filter
             .iter()
-            .flat_map(|x| x.bound_conjuncts())
+            .flat_map(model::filter_conjuncts)
             .map(|x| (x, None)),
     );
     let conjuncts: Vec<(&E, Option<usize>)> = bound.iter().map(|(x, w)| (x, *w)).collect();
@@ -1007,15 +1013,12 @@ fn loops(
 fn fold(shape: &Shape, tables: &[Vec<Vec<Value>>], j: &Join) -> Result<Vec<Vec<Value>>, Failure> {
     let n = j.sources.len();
     let all = |row: &[Value], list: &[E]| -> Result<bool, Failure> {
-        let mut unknown = false;
         for x in list {
-            match truth(&model::eval(x, row)?) {
-                Some(false) => return Ok(false),
-                None => unknown = true,
-                Some(true) => {}
+            if !model::keeps(&model::filter_conjuncts(x), row)? {
+                return Ok(false);
             }
         }
-        Ok(!unknown)
+        Ok(true)
     };
     let with = |row: &[Value], k: usize, values: Option<&Vec<Value>>| {
         let mut row = row.to_vec();
@@ -1198,6 +1201,10 @@ struct Seen {
     reference_order_right: usize,
     /// Statements whose order of checks 1 and 2 only the second layout allows.
     crossed: usize,
+    /// Plans of the fifth check a subquery in `FROM` was merged in; and of the second, a
+    /// condition was carried into.
+    merged: usize,
+    carried: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1258,6 +1265,11 @@ fn a_join_gives_what_its_reference_gives() {
         let mut g = Gen { rng: &mut rng };
         let mut j = random_join(&mut g);
         with_equalities(&mut extra, &mut j);
+        // A share of sources written as subqueries in `FROM`, by the second generator, so
+        // that the statements drawn before are drawn as they were.
+        for source in &mut j.sources {
+            source.derived = extra.one_in(4);
+        }
         let n = j.sources.len();
         let kinds: Vec<Kind> = j.sources.iter().map(|s| s.kind).collect();
         for kind in &kinds[1..] {
@@ -1432,7 +1444,13 @@ fn a_join_gives_what_its_reference_gives() {
                 };
                 note::rules();
                 let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
-                if reads == Reads::Chosen && note::rules()[Rule::Inferred as usize] > 0 {
+                let fired = note::rules();
+                // A condition carried into a subquery in `FROM` changes the order its rows
+                // come in (`docs/sql-from-merge-plan.md`, section 13): then the rows as a
+                // set, for a statement whose rows do not rest on their order.
+                let carried = fired[Rule::Carried as usize] > 0;
+                seen.carried += usize::from(carried);
+                if reads == Reads::Chosen && fired[Rule::Inferred as usize] > 0 {
                     seen.inferred += 1;
                     seen.inferred_outer +=
                         usize::from(kinds.iter().any(|k| matches!(k, Kind::Left | Kind::Right)));
@@ -1450,7 +1468,15 @@ fn a_join_gives_what_its_reference_gives() {
                     for budget in BUDGETS {
                         let plan = sql::Plan(plan.0.clone(), false);
                         let other = result(exec::run_held(&mut tx, plan, factor, budget), &text);
-                        assert_eq!(other, got, "{text}\n{order:?} {reads:?} {factor} {budget}");
+                        let what = format!("{text}\n{order:?} {reads:?} {factor} {budget}");
+                        match (&other, &got) {
+                            (Ok(a), Ok(b)) if carried => {
+                                if order_free(&j.tail) {
+                                    assert_eq!(sorted(a.clone()), sorted(b.clone()), "{what}");
+                                }
+                            }
+                            _ => assert_eq!(other, got, "{what}"),
+                        }
                         seen.other_reads += 1;
                     }
                 }
@@ -1502,6 +1528,7 @@ fn a_join_gives_what_its_reference_gives() {
                 super::support::check_text(&plan);
                 let inner = fired[Rule::Inner as usize] > 0;
                 seen.made_inner += usize::from(inner);
+                seen.merged += usize::from(fired[Rule::FromMerged as usize] > 0);
                 let right = inner && kinds.iter().any(|k| matches!(k, Kind::Right));
                 let as_written = match &order {
                     LoopOrder::Written => !right,
@@ -1611,7 +1638,8 @@ fn a_join_gives_what_its_reference_gives() {
             && seen.as_written > 100
             && seen.reference_order > 200
             && seen.reference_order_right > 10
-            && seen.crossed > 10,
+            && seen.crossed > 10
+            && seen.merged > 100,
         "{seen:?}"
     );
     facts.require("join_oracle", &["not null", "unique", "one row", "order"]);

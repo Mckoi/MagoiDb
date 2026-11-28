@@ -24,7 +24,7 @@
 
 use std::cmp::Ordering;
 
-use super::model::{self, COLUMNS, E, Gen, truth, write};
+use super::model::{self, COLUMNS, E, Gen, write};
 use super::oracle::{indexes, random_where, twins, with_an_equality, with_an_or};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
@@ -190,11 +190,9 @@ fn reference(
     skip_failing: bool,
 ) -> Option<(u64, Rows)> {
     let values: Vec<&Vec<Value>> = rows.iter().map(|(_, row)| row).collect();
-    let keep = |row: &[Value]| {
-        model::eval(filter, row)
-            .ok()
-            .map(|v| truth(&v) == Some(true))
-    };
+    // Its conjuncts in turn, as the layer tests a filter (`model::keeps`).
+    let conjuncts = model::filter_conjuncts(filter);
+    let keep = |row: &[Value]| model::keeps(&conjuncts, row).ok();
     let taken = taken(&values, tail, keep, skip_failing)?;
     let n = taken.len() as u64;
     let Some(set) = set else {
@@ -399,9 +397,10 @@ fn an_insert_from_a_compound_of_random_wheres() {
         let mut fails = false;
         for w in &wheres {
             let mut of = Vec::new();
+            let conjuncts = model::filter_conjuncts(w);
             for row in &rows {
-                match model::eval(w, row) {
-                    Ok(v) => of.push(truth(&v) == Some(true)),
+                match model::keeps(&conjuncts, row) {
+                    Ok(kept) => of.push(kept),
                     Err(_) => fails = true,
                 }
             }

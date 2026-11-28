@@ -163,3 +163,24 @@ test nested {
         3
     }
 }
+
+# A condition around a compound in FROM is carried into each arm, each arm's own item in
+# its place (docs/sql-from-merge-plan.md, section 9); under a plain UNION, only in the
+# compound's collation, where it gives one answer for the rows the UNION holds equal.
+@setup shop
+test a-condition-around-one-in-from {
+    SELECT s.v FROM (SELECT a_id AS v FROM b UNION ALL SELECT id FROM c) s WHERE s.v = 1;
+    @rows {
+        1
+        1
+        1
+    }
+    SELECT s.name FROM (SELECT name FROM b UNION SELECT name FROM b WHERE id = 1) s WHERE s.name = 'ann';
+    @rows {
+        'ANN'
+    }
+    SELECT count(*) FROM (SELECT name FROM b UNION SELECT name COLLATE nocase FROM a) s WHERE s.name COLLATE binary = 'ann';
+    @rows {
+        0
+    }
+}

@@ -27,7 +27,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound as Edge;
 
-use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
+use super::model::{self, COLUMNS, E, Failure, Gen, K, e, write};
 use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
@@ -485,10 +485,11 @@ enum Outcome {
 }
 
 fn outcome(row: &[Value], filter: &E, outputs: &[E]) -> Outcome {
-    match model::eval(filter, row) {
+    // The filter's conjuncts in turn, as the layer tests a filter (`model::keeps`).
+    match model::keeps(&model::filter_conjuncts(filter), row) {
         Err(f) => Outcome::Fails(f),
-        Ok(v) if truth(&v) != Some(true) => Outcome::Skipped,
-        Ok(_) => {
+        Ok(false) => Outcome::Skipped,
+        Ok(true) => {
             let mut made = vec![row[0].clone()];
             for o in outputs {
                 match model::eval(o, row) {
@@ -685,7 +686,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
         // A row whose `WHERE` is TRUE and whose outputs fail.
         let outputs_fail = rows.iter().zip(&outcomes).any(|(row, o)| {
             matches!(o, Outcome::Fails(_))
-                && truth(&model::eval(&filter, row).unwrap_or(Value::Null)) == Some(true)
+                && model::keeps(&model::filter_conjuncts(&filter), row).unwrap_or(false)
         });
         // Section 9's rule, for rows given in the order `kept` is in.
         let fits = |got: &model::Rows, kept: &Vec<Vec<Value>>| match (&scan, got) {

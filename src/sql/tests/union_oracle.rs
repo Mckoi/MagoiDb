@@ -30,6 +30,7 @@ use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec;
+use crate::sql::exec::note::{self, Rule};
 use crate::sql::plan::{Choices, LoopOrder, Reads};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -311,6 +312,8 @@ struct Seen {
     rows: usize,
     by_index: usize,
     in_kept: usize,
+    /// Compounds in `FROM` a condition around them was carried into.
+    carried: usize,
 }
 
 #[test]
@@ -406,6 +409,18 @@ fn random_compounds_against_an_oracle() {
             Ok(want.clone()),
             "{from}"
         );
+        // A condition around it, carried into each arm (`docs/sql-from-merge-plan.md`,
+        // section 9): the rows it keeps, in their order.
+        let name = COLUMNS[c.columns[0]].0;
+        let around = format!("{inner}) s WHERE s.{name} IS NOT NULL");
+        let kept_rows: Vec<Vec<Value>> = (want.iter())
+            .filter(|row| !row[0].is_null())
+            .cloned()
+            .collect();
+        note::rules();
+        let got = layer(&mut tx, &around, &chosen, 16);
+        seen.carried += usize::from(note::rules()[Rule::Carried as usize] > 0);
+        assert_eq!(got, Ok(kept_rows), "{around}");
         let operand: Vec<&str> = c.columns.iter().map(|&k| COLUMNS[k].0).collect();
         let operand = match operand.as_slice() {
             [one] => one.to_string(),
@@ -441,7 +456,7 @@ fn random_compounds_against_an_oracle() {
         "{seen:?}"
     );
     assert!(
-        seen.by_index > count / 4 && seen.in_kept > count / 4,
+        seen.by_index > count / 4 && seen.in_kept > count / 4 && seen.carried > count / 10,
         "{seen:?}"
     );
     facts.require("union_oracle", &["unique"]);

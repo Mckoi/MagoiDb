@@ -19,7 +19,7 @@
 
 use std::cmp::Ordering;
 
-use super::model::{self, COLUMNS, E, Gen, K, e, truth, write};
+use super::model::{self, COLUMNS, E, Gen, K, e, write};
 use super::oracle::random_where;
 use super::support::{Sim, setup_tables};
 use super::write_oracle::{Tail, taken, write_set};
@@ -328,7 +328,8 @@ fn random_writes_against_a_model() {
                     let values: Vec<&Vec<Value>> = rows.iter().collect();
                     let keep = |row: &[Value]| match &filter {
                         None => Some(true),
-                        Some(f) => model::eval(f, row).ok().map(|v| truth(&v) == Some(true)),
+                        // Its conjuncts in turn, as the layer tests a filter.
+                        Some(f) => model::keeps(&model::filter_conjuncts(f), row).ok(),
                     };
                     let scanned = taken(&values, tail.as_ref(), keep, false);
                     let where_fails = scanned.is_none();

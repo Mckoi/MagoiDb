@@ -118,15 +118,28 @@ test made-reads {
     }
 }
 
+# A subquery in FROM that only picks rows and columns is merged into the query around it
+# (docs/sql-from-merge-plan.md): its table goes by its alias. One with a LIMIT stays, made
+# once and held.
 @setup t
 test a-subquery-in-from {
     EXPLAIN SELECT d.c FROM (SELECT a AS c FROM t WHERE id > 1) AS d WHERE d.c > 0;
     @columns plan TEXT
     @rows ordered {
+        'search t AS d'
+        '  index t_pkey: id > 1'
+        '  filter: a > 0'
+        'output: c INTEGER = a'
+    }
+    EXPLAIN SELECT d.c FROM (SELECT a AS c FROM t WHERE id > 1 LIMIT 3) AS d WHERE d.c > 0;
+    @columns plan TEXT
+    @rows ordered {
         'scan (subquery 0) AS d'
         '  subquery 0, in FROM, run once and held'
-        '    search t'
-        '      index t_pkey: id > 1'
+        '    limit 3'
+        '      search t'
+        '        index t_pkey: id > 1'
+        '        ids: sorted'
         '    output: c INTEGER = a'
         '  filter: c > 0'
         'output: c INTEGER = c'
@@ -171,5 +184,154 @@ test the-proofs {
         '      output: "min(k)" INTEGER = min(k)'
         '  filter: a > (subquery 0)'
         'output: id INTEGER = id'
+    }
+}
+
+# The merges (docs/sql-from-merge-plan.md, sections 5 to 8): a subquery in FROM merged into a
+# block of one source, its item where its column is named, and a condition around it that
+# can fail (`a + 1` can overflow) after its WHERE, which a filter takes first; into a join,
+# and across a LEFT JOIN, its WHERE in its ON; the names its tables go by, by the
+# subquery's alias for one and `<alias>_<name>` past a name the block has; its sort keys the
+# block's; and a block whose order reaches a value read in row id order (`ids: sorted`).
+@setup t
+test the-merges {
+    EXPLAIN SELECT d.w FROM (SELECT id, a + 1 AS w FROM t WHERE id > 1) d WHERE d.id < 5;
+    @columns plan TEXT
+    @rows ordered {
+        'search t AS d'
+        '  index t_pkey: id > 1 AND id < 5'
+        'output: w INTEGER = a + 1'
+    }
+    EXPLAIN SELECT d.w FROM (SELECT id, a + 1 AS w FROM t WHERE id > 1) d WHERE d.w > 2;
+    @columns plan TEXT
+    @rows ordered {
+        'search t AS d'
+        '  index t_pkey: id > 1'
+        '  filter: a + 1 > 2'
+        'output: w INTEGER = a + 1'
+    }
+    EXPLAIN SELECT t.b, d.v FROM t JOIN (SELECT * FROM u WHERE v > 1.0) d ON d.k = t.a;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan t'
+        '  hold u AS d'
+        '    filter: d.v > 1.0'
+        '    joining: d.k = t.a'
+        'output: b TEXT = t.b, v REAL = d.v'
+    }
+    EXPLAIN SELECT t.id, d.v FROM t LEFT JOIN (SELECT * FROM u WHERE v > 1.0) d ON d.k = t.a;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan t'
+        '  fill with NULLs'
+        '    hold u AS d'
+        '      filter: d.v > 1.0'
+        '      joining: d.k = t.a'
+        'output: id INTEGER = t.id, v REAL = d.v'
+    }
+    EXPLAIN SELECT u.id, d.b FROM u JOIN (SELECT u.id AS i, t.b FROM u JOIN t ON t.id = u.k) d ON d.i = u.id;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan u'
+        '  hold u AS d_u'
+        '    joining: d_u.id = u.id'
+        '  hold t'
+        '    joining: t.id = d_u.k'
+        'output: id INTEGER = u.id, b TEXT = t.b'
+    }
+    EXPLAIN SELECT d.id FROM (SELECT * FROM u ORDER BY v DESC) d;
+    @columns plan TEXT
+    @rows ordered {
+        'sort v DESC'
+        '  scan u AS d'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT d.k, d.v FROM (SELECT * FROM u WHERE k IN (1, 2)) d GROUP BY d.k;
+    @columns plan TEXT
+    @rows ordered {
+        'group by k'
+        '  search u AS d'
+        '    index u_k: k = 1 OR k = 2'
+        '    ids: sorted'
+        'output: k INTEGER = k, v REAL = v'
+    }
+}
+
+# Conditions carried into a subquery in FROM that stays (section 9): a grouping's WHERE on
+# a key and its HAVING; each arm of a compound; through an equality; and, past a LEFT JOIN
+# whose constant item keeps it apart, a grouping around it reading it in row id order.
+@setup t
+test carried-in {
+    EXPLAIN SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM u GROUP BY k) d WHERE d.k = 1 AND d.n > 0;
+    @columns plan TEXT
+    @rows ordered {
+        'scan (subquery 0) AS d'
+        '  subquery 0, in FROM, run once and held'
+        '    having count(*) > 0'
+        '      group by k'
+        '        aggregates: count(*)'
+        '        search u'
+        '          index u_k: k = 1'
+        '          ids: sorted'
+        '    output: k INTEGER = k, n INTEGER = count(*)'
+        '  filter: k = 1 AND n > 0'
+        'output: k INTEGER = k, n INTEGER = n'
+    }
+    EXPLAIN SELECT * FROM (SELECT id FROM t UNION ALL SELECT k FROM u) d WHERE d.id = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'scan (subquery 0) AS d'
+        '  subquery 0, in FROM, run once and held'
+        '    union all'
+        '      arm 1'
+        '        search t'
+        '          index t_pkey: id = 2'
+        '          ids: sorted'
+        '        output: id INTEGER = id'
+        '      arm 2'
+        '        search u'
+        '          index u_k: k = 2'
+        '          ids: sorted'
+        '        output: k INTEGER = k'
+        '    output: id INTEGER'
+        '  filter: id = 2'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT t.b, d.n FROM t JOIN (SELECT k, count(*) AS n FROM u GROUP BY k) d ON d.k = t.a WHERE t.a = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan (subquery 0) AS d'
+        '    subquery 0, in FROM, run once and held'
+        '      group by k'
+        '        aggregates: count(*)'
+        '        search u'
+        '          index u_k: k = 2'
+        '          ids: sorted'
+        '      output: k INTEGER = k, n INTEGER = count(*)'
+        '    filter: d.k = 2'
+        '  hold t'
+        '    filter: t.a = 2'
+        '    joining: d.k = t.a'
+        'output: b TEXT = t.b, n INTEGER = d.n'
+    }
+    EXPLAIN SELECT t.a, d.v, d.one FROM t LEFT JOIN (SELECT k, v, 1 AS one FROM u WHERE k IN (1, 2)) d ON d.k = t.a GROUP BY t.a;
+    @columns plan TEXT
+    @rows ordered {
+        'group by t.a'
+        '  join'
+        '    scan t'
+        '    fill with NULLs'
+        '      hold (subquery 0) AS d'
+        '        subquery 0, in FROM, run once and held'
+        '          search u'
+        '            index u_k: k = 1 OR k = 2'
+        '            ids: sorted'
+        '          output: k INTEGER = k, v REAL = v, one INTEGER = 1'
+        '        joining: d.k = t.a'
+        'output: a INTEGER = t.a, v REAL = d.v, one INTEGER = d.one'
     }
 }
