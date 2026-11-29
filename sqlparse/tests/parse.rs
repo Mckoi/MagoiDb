@@ -524,7 +524,14 @@ fn render_statement(statement: &Statement) -> String {
         ),
         Statement::Commit => "Commit".to_string(),
         Statement::Rollback => "Rollback".to_string(),
-        Statement::Explain(explained) => format!("Explain {}", render_statement(explained)),
+        Statement::Explain {
+            estimate,
+            statement,
+        } => format!(
+            "Explain{} {}",
+            if *estimate { "Estimate" } else { "" },
+            render_statement(statement)
+        ),
         Statement::CreateTable(create) => {
             let columns: Vec<_> = create.columns.iter().map(render_column).collect();
             let mut rendered = format!(
@@ -4595,8 +4602,8 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
     });
     // Every query again as the query of a view, where two more frames
     // (`parse_create`, `parse_create_view`) sit above it, as the query of an
-    // `INSERT`, where one more (`parse_insert`) does, and under `EXPLAIN`,
-    // whose flag `parse_statement` holds.
+    // `INSERT`, where one more (`parse_insert`) does, and under `EXPLAIN` and
+    // `EXPLAIN ESTIMATE`, whose flags `parse_statement` holds.
     let held: Vec<_> = cases
         .iter()
         .flat_map(|query| {
@@ -4604,6 +4611,7 @@ fn deepest_inputs_fit_on_a_1_mib_stack() {
                 format!("CREATE VIEW v AS {query}"),
                 format!("INSERT INTO t (a) {query}"),
                 format!("EXPLAIN {query}"),
+                format!("EXPLAIN ESTIMATE {query}"),
             ]
         })
         .collect();
@@ -6780,32 +6788,44 @@ fn explain_before_each_statement() {
     ];
     for text in statements {
         let inner = render_statement(&statement(text));
-        for prefix in [
-            "EXPLAIN ",
-            "explain ",
-            "ExPlAiN\n",
-            "  /* a plan */ EXPLAIN -- of\n",
+        for (prefix, form) in [
+            ("EXPLAIN ", "Explain"),
+            ("explain ", "Explain"),
+            ("ExPlAiN\n", "Explain"),
+            ("  /* a plan */ EXPLAIN -- of\n", "Explain"),
+            ("EXPLAIN ESTIMATE ", "ExplainEstimate"),
+            ("explain estimate ", "ExplainEstimate"),
+            ("EXPLAIN\n/* with numbers */ EsTiMaTe\n", "ExplainEstimate"),
         ] {
             for end in ["", ";", " ;"] {
                 let sql = format!("{prefix}{text}{end}");
                 assert_eq!(
                     render_statement(&statement(&sql)),
-                    format!("Explain {inner}"),
+                    format!("{form} {inner}"),
                     "for `{sql}`"
                 );
             }
         }
     }
     // The statement inside is the one parsed alone, its spans of the whole text.
-    let sql = "EXPLAIN SELECT a FROM t WHERE b = 1";
-    let Statement::Explain(explained) = statement(sql) else {
-        panic!("not an EXPLAIN");
-    };
-    let Statement::Query(query) = *explained else {
-        panic!("not a query");
-    };
-    let selection = query.select.selection.expect("a WHERE");
-    assert_eq!(&sql[selection.span.start..selection.span.end], "b = 1");
+    for (sql, flag) in [
+        ("EXPLAIN SELECT a FROM t WHERE b = 1", false),
+        ("EXPLAIN ESTIMATE SELECT a FROM t WHERE b = 1", true),
+    ] {
+        let Statement::Explain {
+            estimate,
+            statement: explained,
+        } = statement(sql)
+        else {
+            panic!("not an EXPLAIN");
+        };
+        assert_eq!(estimate, flag);
+        let Statement::Query(query) = *explained else {
+            panic!("not a query");
+        };
+        let selection = query.select.selection.expect("a WHERE");
+        assert_eq!(&sql[selection.span.start..selection.span.end], "b = 1");
+    }
     // `EXPLAIN` holds the statement boxed, so a statement is as large as it was.
     assert_eq!(std::mem::size_of::<Statement>(), 384);
 }
@@ -6846,6 +6866,79 @@ fn explain_errors() {
             "SELECT a FROM t u EXPLAIN",
             "expected end of input, found `EXPLAIN`",
             "EXPLAIN",
+        ),
+    ]);
+}
+
+/// What `EXPLAIN ESTIMATE` refuses: an `EXPLAIN` after it, the word twice, the word
+/// quoted, the word before `EXPLAIN` or alone, and no statement after it.
+#[test]
+fn explain_estimate_errors() {
+    assert_errors(&[
+        (
+            "EXPLAIN ESTIMATE EXPLAIN SELECT a FROM t",
+            "expected a statement, found `EXPLAIN`",
+            "EXPLAIN",
+        ),
+        (
+            "EXPLAIN ESTIMATE ESTIMATE SELECT a FROM t",
+            "expected a statement, found `ESTIMATE`",
+            "ESTIMATE",
+        ),
+        (
+            "EXPLAIN \"estimate\" SELECT a FROM t",
+            "expected a statement, found `\"estimate\"`",
+            "\"estimate\"",
+        ),
+        (
+            "ESTIMATE SELECT a FROM t",
+            "expected a statement, found `ESTIMATE`",
+            "ESTIMATE",
+        ),
+        (
+            "ESTIMATE EXPLAIN SELECT a FROM t",
+            "expected a statement, found `ESTIMATE`",
+            "ESTIMATE",
+        ),
+        (
+            "EXPLAIN ESTIMATE",
+            "expected a statement, found end of input",
+            "",
+        ),
+        ("EXPLAIN ESTIMATE ;", "expected a statement, found `;`", ";"),
+    ]);
+}
+
+/// `estimate` is a name everywhere but right after `EXPLAIN`: a column, a table, an alias
+/// and a function, and the first name of a statement under `EXPLAIN ESTIMATE`.
+#[test]
+fn estimate_is_a_name_elsewhere() {
+    let sql = "SELECT estimate, e.estimate AS estimate, estimate(1) FROM estimate AS e";
+    let select = select(sql);
+    let rendered: Vec<String> = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, alias } => match alias {
+                Some(alias) => format!("{} AS {}", render(expr), show(alias)),
+                None => render(expr),
+            },
+            other => panic!("not an expression: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        ["estimate", "e.estimate AS estimate", "estimate(1)"]
+    );
+    assert_statements(&[
+        ("EXPLAIN SELECT estimate FROM t", "Explain Query [t]"),
+        (
+            "EXPLAIN ESTIMATE SELECT estimate FROM estimate",
+            "ExplainEstimate Query [estimate]",
+        ),
+        (
+            "EXPLAIN ESTIMATE DELETE FROM estimate WHERE estimate = 1",
+            "ExplainEstimate Delete estimate Where (Eq estimate 1)",
         ),
     ]);
 }

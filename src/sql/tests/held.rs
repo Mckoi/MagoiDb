@@ -9,7 +9,7 @@
 use super::support::{Sim, model_err, query, run, run_committed, setup_tables};
 use crate::collections::AsciiCaseInsensitive;
 use crate::model::tables::{self, Collations, Column, Db, Tx, Type, Value};
-use crate::sql::exec::{self, note};
+use crate::sql::exec::{self, WALK_FACTOR, note};
 use crate::sql::{self, Params, ResultSet};
 
 /// The `Debug` form of the plan of `text`.
@@ -136,7 +136,7 @@ fn section_8s_table() {
                 offset > 0 || want.len() == count.min(sorted.len()),
                 "{text}"
             );
-            for factor in [0, 16, u64::MAX] {
+            for factor in [0, WALK_FACTOR, u64::MAX] {
                 assert_eq!(
                     run_with(&mut tx, &text, factor).rows(),
                     want,
@@ -226,7 +226,7 @@ fn an_index_for_the_order_alone() {
             &format!("SELECT {columns} FROM t {selection} ORDER BY {keys}"),
         );
         let text = format!("SELECT {columns} FROM t {selection} ORDER BY {keys} LIMIT 3");
-        for factor in [0, 16, u64::MAX] {
+        for factor in [0, WALK_FACTOR, u64::MAX] {
             assert_eq!(
                 run_with(&mut tx, &text, factor).rows(),
                 &sorted[..3],
@@ -408,7 +408,7 @@ fn several_ranges_nulls_and_backwards() {
                 (0, 1)
             };
             let want: Vec<Vec<Value>> = sorted.into_iter().skip(offset).take(count).collect();
-            for factor in [0, 16, u64::MAX] {
+            for factor in [0, WALK_FACTOR, u64::MAX] {
                 assert_eq!(
                     run_with(&mut tx, &text, factor).rows(),
                     want,
@@ -459,7 +459,7 @@ fn a_like_read_in_the_indexs_order() {
             // An `OR` of two is no usable conjunct: the index for the order alone.
             assert_eq!(ids, want, "{text}");
             let want: Vec<Vec<Value>> = sorted.iter().skip(offset).take(count).cloned().collect();
-            for factor in [0, 16, u64::MAX] {
+            for factor in [0, WALK_FACTOR, u64::MAX] {
                 assert_eq!(
                     run_with(&mut tx, &text, factor).rows(),
                     want,

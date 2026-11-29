@@ -16,11 +16,13 @@
 pub(super) mod block;
 pub(super) mod choose;
 pub(super) mod conditions;
+pub(super) mod estimate;
 pub(super) mod from;
 mod group;
 pub(super) mod index;
 pub(super) mod join;
 pub(super) mod known;
+pub(super) mod numbers;
 mod order;
 mod proofs;
 pub(super) mod query;
@@ -41,6 +43,7 @@ use super::system::SystemTable;
 use super::{Error, Params};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Index, Table, Tx, Type, Value};
+use estimate::{Estimate, Note, Stepped};
 use index::Template;
 
 /// What [`execute`](super::execute) runs for a statement in one transaction: every
@@ -50,9 +53,21 @@ use index::Template;
 /// part of the API.
 ///
 /// The plan of `EXPLAIN <statement>` is the plan of the statement, marked
-/// (`docs/sql-explain-plan.md`, section 9): the flag is true, and the executor gives its
-/// text and runs nothing.
-pub struct Plan(pub(super) Node, pub(super) bool);
+/// (`docs/sql-explain-plan.md`, section 9): the flag says so, and the executor gives its
+/// text and runs nothing; that of `EXPLAIN ESTIMATE <statement>` is the same with every
+/// block estimated, its text with the numbers (`docs/sql-estimate-plan.md`, section 8).
+pub struct Plan(pub(super) Node, pub(super) Explain);
+
+/// Whether a plan is an `EXPLAIN`'s, and which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Explain {
+    /// A statement's own plan, run when executed.
+    No,
+    /// `EXPLAIN`: its text.
+    Plan,
+    /// `EXPLAIN ESTIMATE`: its text, with an `estimate:` line under each read and block.
+    Estimate,
+}
 
 /// A plan's step.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,10 +102,14 @@ pub(super) enum Node {
         /// `order` and its own `having` are then bound against the group row, the
         /// source's columns and then the aggregates, and its rows are read in row id
         /// order.
-        group: Option<Group>,
+        group: Option<Box<Group>>,
         /// `SELECT DISTINCT`: the collation each result column is compared by. `order`
         /// is bound as without it, and evaluated for the row kept of equal result rows.
         distinct: Option<Vec<Option<String>>>,
+        /// What it is expected to give and to cost, and the rows its read is expected to
+        /// gather (`docs/sql-estimate-plan.md`, section 5), [`Note::NONE`] where its block
+        /// is not estimated: a note, equal to any other, and last.
+        estimate: Note,
     },
     /// A query on several sources (`docs/sql-joins-plan.md`): the joined rows its steps
     /// give, in the loops' order, then as a [`Node::Query`]'s: `output`, `order`, `group`
@@ -104,8 +123,10 @@ pub(super) enum Node {
         output: Vec<Output>,
         order: Vec<Key>,
         window: Option<Window>,
-        group: Option<Group>,
+        group: Option<Box<Group>>,
         distinct: Option<Vec<Option<String>>>,
+        /// As a [`Node::Query`]'s.
+        estimate: Note,
     },
     /// `INSERT`: the rows, each a value for each column of `table` in order.
     Insert { table: Target, rows: Rows },
@@ -120,6 +141,8 @@ pub(super) enum Node {
         /// As a query's: the rows of the window are the ones written.
         order: Vec<Key>,
         window: Option<Window>,
+        /// As a query's, under `EXPLAIN ESTIMATE` alone.
+        estimate: Note,
     },
     /// `DELETE`: the rows `access` reads and `filter` keeps.
     Delete {
@@ -130,6 +153,8 @@ pub(super) enum Node {
         /// As a query's: the rows of the window are the ones deleted.
         order: Vec<Key>,
         window: Option<Window>,
+        /// As a query's, under `EXPLAIN ESTIMATE` alone.
+        estimate: Note,
     },
     /// A compound query (`docs/sql-union-plan.md`): the rows of its arms in turn, those of
     /// the first `once` given once, then sorted by `order` and cut to `window`.
@@ -170,6 +195,8 @@ pub(super) struct Union {
     /// The sort keys, bound against the result row.
     pub(super) order: Vec<Key>,
     pub(super) window: Option<Window>,
+    /// As a [`Node::Query`]'s: a note, equal to any other, and last.
+    pub(super) estimate: Estimate,
 }
 
 /// A query bound (`docs/sql-planner-form-plan.md`, section 5), as a subquery or a
@@ -192,6 +219,24 @@ pub(super) struct Cx<'a, C: Connector> {
     pub(super) text: &'a str,
     pub(super) params: &'a Params,
     pub(super) choices: &'a Choices,
+    /// Whether the statement's own blocks are estimated: under `EXPLAIN ESTIMATE`
+    /// (`docs/sql-estimate-plan.md`, section 3). A subquery's always are.
+    pub(super) estimate: bool,
+    /// Whether the block is read inside a subquery in `FROM`, with the choices of the
+    /// block it stands in (`block::read_derived`), whose lengths, a test's, are not its
+    /// own ([`Cx::lengths`]).
+    pub(super) in_from: bool,
+}
+
+impl<C: Connector> Cx<'_, C> {
+    /// The lengths a test gives the block's sources: none inside a subquery in `FROM`,
+    /// where the choices' are the sources' of the block around.
+    pub(super) fn lengths(&self) -> Option<&[u64]> {
+        match self.in_from {
+            true => None,
+            false => self.choices.lengths.as_deref(),
+        }
+    }
 }
 
 impl<C: Connector> Plans for Cx<'_, C> {
@@ -221,6 +266,9 @@ pub(super) struct Step {
     pub(super) source: Source,
     pub(super) start: usize,
     pub(super) read: Reading,
+    /// What its read is expected to gather and give (`docs/sql-estimate-plan.md`, section
+    /// 5): a note, equal to any other, and last.
+    pub(super) estimate: Stepped,
 }
 
 /// How a step's rows are read. Every filter is over the joined row, the step's row
@@ -319,6 +367,14 @@ impl Choices {
     /// whole and the statement is not the reference.
     pub(in crate::sql) fn merges(&self) -> bool {
         self.rewrites == Rewrites::On && !self.scanned()
+    }
+
+    /// Whether a block planned by these choices may be estimated
+    /// (`docs/sql-estimate-plan.md`, section 3): never in the reference, and never under an
+    /// order and reads a test gives with no lengths, which reads no length.
+    pub(in crate::sql) fn estimates(&self) -> bool {
+        let given = self.order != LoopOrder::Chosen && self.reads != Reads::Chosen;
+        !self.scanned() && !(given && self.lengths.is_none())
     }
 }
 
@@ -582,21 +638,23 @@ pub(super) struct Output {
 
 impl fmt::Debug for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.1 {
-            f.debug_tuple("Explain").field(&self.0).finish()
-        } else {
-            self.0.fmt(f)
+        match self.1 {
+            Explain::No => self.0.fmt(f),
+            Explain::Plan => f.debug_tuple("Explain").field(&self.0).finish(),
+            Explain::Estimate => f.debug_tuple("ExplainEstimate").field(&self.0).finish(),
         }
     }
 }
 
 /// The text of the plan (`docs/sql-explain-plan.md`, sections 4 to 8): the lines an
 /// `EXPLAIN` of its statement gives, joined by a line feed, none after the last; the plan
-/// of an `EXPLAIN` is written as the plan of the statement inside. It is for reading, and
-/// is not promised from version to version.
+/// of an `EXPLAIN` is written as the plan of the statement inside, and that of an `EXPLAIN
+/// ESTIMATE` with its numbers. It is for reading, and is not promised from version to
+/// version.
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&super::explain::lines(&self.0).join(
+        let estimates = self.1 == Explain::Estimate;
+        f.write_str(&super::explain::lines(&self.0, estimates).join(
             "
 ",
         ))
@@ -626,8 +684,15 @@ pub(super) fn plan_with<C: Connector>(
     choices: &Choices,
 ) -> Result<Plan, Error> {
     let (explain, statement) = match statement {
-        Statement::Explain(inner) => (true, &**inner),
-        statement => (false, statement),
+        Statement::Explain {
+            estimate: false,
+            statement,
+        } => (Explain::Plan, &**statement),
+        Statement::Explain {
+            estimate: true,
+            statement,
+        } => (Explain::Estimate, &**statement),
+        statement => (Explain::No, statement),
     };
     let mut uses = params.uses_of(statement);
     let cx = Cx {
@@ -635,6 +700,8 @@ pub(super) fn plan_with<C: Connector>(
         text,
         params,
         choices,
+        estimate: explain == Explain::Estimate,
+        in_from: false,
     };
     let node = match statement {
         Statement::DropTable(drop) => schema::drop_table(tx, drop),
@@ -655,7 +722,7 @@ pub(super) fn plan_with<C: Connector>(
             unsupported("ROLLBACK: the transaction is the caller's, rolled back by dropping it")
         }
         // The parser takes the word once: an `EXPLAIN` holds no `EXPLAIN`.
-        Statement::Explain(_) => unsupported("EXPLAIN of an EXPLAIN"),
+        Statement::Explain { .. } => unsupported("EXPLAIN of an EXPLAIN"),
     }?;
     params.check_used(&uses)?;
     debug_assert!(block::is_finished(&node), "a subquery left bound: {node:?}");
@@ -680,6 +747,8 @@ pub(in crate::sql) fn bound_of<C: Connector>(
         text: &prepared.sql,
         params: &params,
         choices: &choices,
+        estimate: false,
+        in_from: false,
     };
     let grouped = query::check(query)?;
     query::bound(&cx, query, grouped, Around::Nothing(&mut uses))
@@ -699,8 +768,10 @@ pub(in crate::sql) fn read_of<C: Connector>(
         text: &prepared.sql,
         params: &params,
         choices,
+        estimate: false,
+        in_from: false,
     };
-    block::read(&cx, blocks, &mut block::Done::new(), true)
+    block::read(&cx, blocks, &mut block::Done::new(), true, false)
 }
 
 /// A statement the layer does not run.

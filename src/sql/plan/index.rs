@@ -46,6 +46,7 @@ use std::ops::Bound as Edge;
 use sqlparse::ast::LogicalOp;
 
 use super::choose::SEARCH;
+use super::estimate::Read;
 use super::{Access, Ids, Range};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, Type, Value};
 use crate::sql::Error;
@@ -62,6 +63,37 @@ pub(in crate::sql) struct Picked {
     pub(in crate::sql) access: Access,
     pub(in crate::sql) filter: Option<Bound>,
     pub(in crate::sql) fixed: Vec<usize>,
+    /// What the estimate reads of the pick.
+    pub(in crate::sql) reach: Reach,
+    /// The read as the estimate has it, where its block is estimated
+    /// ([`conditions::picked`](super::conditions::picked)); [`Read::NONE`] otherwise.
+    pub(in crate::sql) read: Read,
+}
+
+/// What the estimate reads of a pick (`docs/sql-estimate-plan.md`, section 4): the places
+/// among the conjuncts given of those its ranges answer, how many ranges it reads (a set's
+/// not counted), whether each holds one row at most (a unique index with a point on every
+/// column), and the table's column a made read's set is of with the values it is
+/// estimated to hold (`docs/sql-estimate-plan.md`, section 6).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::sql) struct Reach {
+    pub(in crate::sql) answered: Vec<usize>,
+    pub(in crate::sql) ranges: usize,
+    pub(in crate::sql) unique: bool,
+    pub(in crate::sql) set: Option<(usize, f64)>,
+}
+
+impl Picked {
+    /// A scan, with `filter` its filter.
+    pub(in crate::sql) fn scan(filter: Option<Bound>) -> Self {
+        Picked {
+            access: Access::Scan,
+            filter,
+            fixed: Vec::new(),
+            reach: Reach::default(),
+            read: Read::NONE,
+        }
+    }
 }
 
 /// How a query on `table`, whose columns start at `start` in the row the conjuncts read,
@@ -104,16 +136,12 @@ pub(in crate::sql) fn pick_at(
                 best = Some((rank, index, walk));
             }
         }
-        best.map(|(_, index, walk)| (index.name().to_string(), walk))
+        best.map(|(rank, index, walk)| (index.name().to_string(), walk, rank.unique_whole))
     };
-    let Some((index, walk)) = best else {
+    let Some((index, walk, unique)) = best else {
         let mut conjuncts = conjuncts;
         conjuncts.truncate(written);
-        return Picked {
-            access: Access::Scan,
-            filter: super::join::and(conjuncts),
-            fixed: Vec::new(),
-        };
+        return Picked::scan(super::join::and(conjuncts));
     };
     let fixed = (walk.points.iter().enumerate())
         .filter(|(_, points)| points.len() == 1)
@@ -128,10 +156,18 @@ pub(in crate::sql) fn pick_at(
     let filter = super::join::and(residual);
     // What a tail needs of the ids is settled after the pick, by `plan/order.rs`.
     let ids = Ids::Any;
+    let reach = Reach {
+        answered: walk.answered.clone(),
+        ranges: ranges.len(),
+        unique,
+        set: None,
+    };
     Picked {
         access: Access::Index { index, ranges, ids },
         filter,
         fixed,
+        reach,
+        read: Read::NONE,
     }
 }
 
@@ -166,6 +202,13 @@ fn made_pick(
         .filter(|(i, _)| !looked.answered.contains(i))
         .map(|(_, conjunct)| conjunct.clone())
         .collect();
+    let set = super::estimate::set_of(&looked.templates);
+    let reach = Reach {
+        answered: looked.answered.clone(),
+        ranges: looked.ranges,
+        unique: looked.unique,
+        set,
+    };
     Some(Picked {
         access: Access::Made {
             index: looked.index,
@@ -174,6 +217,8 @@ fn made_pick(
         },
         filter: super::join::and(residual),
         fixed: Vec::new(),
+        reach,
+        read: Read::NONE,
     })
 }
 

@@ -38,7 +38,7 @@ This is the doc test on `parse` in `sqlparse/src/lib.rs`. A name is an `Ident`, 
 ## Statements
 
 ```
-statement := [EXPLAIN] (query | insert | update | delete
+statement := [EXPLAIN [ESTIMATE]] (query | insert | update | delete
               | create_table | drop_table | alter_table
               | create_index | drop_index
               | create_view | drop_view
@@ -63,7 +63,7 @@ The clauses must appear in that order. Every subquery is a `query`, so it may be
 
 A statement starts with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `COMMIT` or `ROLLBACK`; anything else is `expected a statement, found ...`. The data statements and the schema statements are under the next two headings.
 
-**`EXPLAIN`** before any of them is `Statement::Explain`, which holds the statement it explains, boxed: the one statement that holds another. The statement inside is parsed as it is alone, its spans of the whole text. `EXPLAIN` is taken once: `EXPLAIN EXPLAIN SELECT ...` is ``expected a statement, found `EXPLAIN` ``, and SQLite's `EXPLAIN QUERY PLAN SELECT ...` is ``expected a statement, found `QUERY` ``. What the SQL layer makes of it is the client guide's (`docs/client/sql.md`).
+**`EXPLAIN`** before any of them is `Statement::Explain { estimate, statement }`, which holds the statement it explains, boxed: the one statement that holds another. The statement inside is parsed as it is alone, its spans of the whole text. `EXPLAIN` is taken once: `EXPLAIN EXPLAIN SELECT ...` is ``expected a statement, found `EXPLAIN` ``, and SQLite's `EXPLAIN QUERY PLAN SELECT ...` is ``expected a statement, found `QUERY` ``. **`EXPLAIN ESTIMATE`** sets `estimate`: `ESTIMATE` is a contextual word right after `EXPLAIN` alone, written bare (`EXPLAIN "estimate" SELECT ...` is ``expected a statement, found `"estimate"` ``), taken once (`EXPLAIN ESTIMATE ESTIMATE ...` and `EXPLAIN ESTIMATE EXPLAIN ...` are ``expected a statement``), and a name everywhere else. What the SQL layer makes of it is the client guide's (`docs/client/sql.md`).
 
 Comments are skipped like whitespace, as in SQLite. `-- ...` runs to the end of the line. `/* ... */` runs to the next `*/`, or to the end of the input if it is never closed, and does not nest. So `a--b` is `a` followed by a comment; `a - -b` subtracts a negation.
 
@@ -234,6 +234,7 @@ Some words are deliberately **not** reserved, because they are common names. The
 - `RENAME`, after the table of `ALTER TABLE`, and `COLUMN`, after its `ADD`, `DROP` and `RENAME`;
 - `NO`, `ACTION`, `CASCADE` and `RESTRICT`, after `ON DELETE` and `ON UPDATE`;
 - `EXPLAIN`, as a statement's first word. Anywhere else it is a name: `SELECT explain FROM explain` parses, as in SQLite, and `"explain" SELECT ...` is ``expected a statement, found `"explain"` ``;
+- `ESTIMATE`, right after `EXPLAIN`. Anywhere else it is a name: `SELECT estimate FROM estimate` parses, and so does `EXPLAIN ESTIMATE SELECT estimate FROM estimate`;
 - `ANY` and `SOME`, directly after one of the six comparisons and directly before `(`, where they are the quantifier of a quantified comparison (`ALL` is reserved). So `SELECT any FROM some WHERE any = 1`, `x = any`, `x = some.c` and `x = "any"(1)` take them as names, and so does a call `any(1)` anywhere but after a comparison; `x = any(1)` is an error, ``expected `SELECT`, found `1` ``.
 
 No name can stand after `CREATE` or `DROP`, so a bare `VIEW` there is always the word, and `CREATE "view" v ...` is an error. Where a name could stand too (`IF`, `COLUMN`, `ANY` and `SOME` before `(`), the bare word is always the word: `CREATE TABLE if (a INTEGER)`, `DROP TABLE if`, `CREATE VIEW if AS ...` and `DROP VIEW if` are errors, and `ALTER TABLE t ADD column INTEGER` adds a column called `INTEGER` with no type, an error. SQLite reads them the same way; it refuses the `if` ones too, and takes the `ALTER TABLE`, since it needs no type. After `IF NOT EXISTS` or `IF EXISTS` a name is looked for, so `DROP TABLE IF EXISTS if` drops a table called `if`.

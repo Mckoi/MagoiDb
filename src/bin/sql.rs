@@ -317,7 +317,7 @@ impl Reader {
 /// What a statement that succeeded prints.
 fn render(text: &str, result: &ResultSet) -> String {
     let statement = sqlparse::parse(text).ok();
-    if let Some(Statement::Explain(_)) = statement {
+    if let Some(Statement::Explain { .. }) = statement {
         return result
             .rows()
             .iter()

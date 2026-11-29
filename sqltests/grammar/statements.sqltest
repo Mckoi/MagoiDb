@@ -125,3 +125,47 @@ test explain-is-taken-once {
            ^
     @error Parse "expected a statement, found end of input"
 }
+
+# `EXPLAIN ESTIMATE` (docs/sql-estimate-plan.md, section 8): `ESTIMATE` a contextual word
+# right after `EXPLAIN` alone, before each kind of statement, and a name anywhere else.
+test explain-estimate-before-each-statement {
+    @parse
+    EXPLAIN ESTIMATE SELECT a FROM t WHERE b = 1;
+    @parse
+    explain estimate INSERT INTO t VALUES (1), (2);
+    @parse
+    Explain Estimate UPDATE t SET a = 1 WHERE b = 2;
+    @parse
+    EXPLAIN ESTIMATE DELETE FROM t ORDER BY a LIMIT 1;
+    @parse
+    EXPLAIN ESTIMATE CREATE TABLE t (a INTEGER PRIMARY KEY);
+    @parse
+    EXPLAIN ESTIMATE COMMIT;
+    @parse
+    SELECT estimate FROM estimate AS estimate WHERE estimate(1) = estimate.estimate;
+    @parse
+    EXPLAIN ESTIMATE SELECT estimate FROM estimate;
+}
+
+test explain-estimate-is-taken-once {
+    @parse
+    EXPLAIN ESTIMATE EXPLAIN SELECT a FROM t;
+                     ^^^^^^^
+    @error Parse "expected a statement, found `EXPLAIN`"
+    @parse
+    EXPLAIN ESTIMATE ESTIMATE SELECT a FROM t;
+                     ^^^^^^^^
+    @error Parse "expected a statement, found `ESTIMATE`"
+    @parse
+    ESTIMATE SELECT a FROM t;
+    ^^^^^^^^
+    @error Parse "expected a statement, found `ESTIMATE`"
+    @parse
+    EXPLAIN "estimate" SELECT a FROM t;
+            ^^^^^^^^^^
+    @error Parse "expected a statement, found `""estimate""`"
+    @parse
+    EXPLAIN ESTIMATE;
+                    ^
+    @error Parse "expected a statement, found end of input"
+}

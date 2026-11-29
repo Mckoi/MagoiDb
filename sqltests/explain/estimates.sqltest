@@ -1,0 +1,164 @@
+# `EXPLAIN ESTIMATE` (docs/sql-estimate-plan.md, section 8): `EXPLAIN`'s lines and an
+# `estimate:` line, the last under each read (its rows read, where the number came from,
+# its rows kept and its cost; a later step of a join its outer rows too), under each
+# `join` and each compound (its rows and its cost), as whole numbers rounded up. The
+# numbers are of these few rows, where the guesses are at their worst: a column of a
+# table of six rows is taken to have one value. Nothing is run.
+
+setup t {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, city TEXT);
+    CREATE INDEX users_age ON users (age);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, total INTEGER);
+    CREATE INDEX orders_user ON orders (user_id);
+    INSERT INTO users VALUES (1, 'a', 30, 'x'), (2, 'b', 31, 'y'), (3, 'c', 30, 'z'), (4, 'd', 40, 'x');
+    INSERT INTO orders VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, 3, 8), (5, 4, 9), (6, 4, 10);
+}
+
+@setup t
+test one-table {
+    EXPLAIN ESTIMATE SELECT name FROM users WHERE id = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'search users'
+        '  index users_pkey: id = 2'
+        '  estimate: 1 rows read (unique), 1 kept, cost 104'
+        'output: name TEXT = name'
+    }
+    EXPLAIN ESTIMATE SELECT name FROM users WHERE age = 30 AND city = 'x';
+    @columns plan TEXT
+    @rows ordered {
+        'search users'
+        '  index users_age: age = 30'
+        '  filter: city COLLATE binary = ''x'''
+        '  estimate: 4 rows read (guessed), 4 kept, cost 104'
+        'output: name TEXT = name'
+    }
+    EXPLAIN ESTIMATE SELECT city, count(*) FROM users GROUP BY city;
+    @columns plan TEXT
+    @rows ordered {
+        'group by city COLLATE binary'
+        '  aggregates: count(*)'
+        '  scan users'
+        '    estimate: 4 rows read (guessed), 1 kept, cost 4'
+        'output: city TEXT = city, "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN ESTIMATE SELECT name FROM users LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  scan users'
+        '    estimate: 4 rows read (guessed), 2 kept, cost 2'
+        'output: name TEXT = name'
+    }
+}
+
+@setup t
+test a-join {
+    EXPLAIN ESTIMATE SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id WHERE u.age = 30;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search users AS u'
+        '    index users_age: age = 30'
+        '    ids: sorted'
+        '    estimate: 4 rows read (guessed), 4 kept, cost 104'
+        '  hold orders AS o'
+        '    joining: o.user_id = u.id'
+        '    estimate: for 4 outer rows, 6 rows held (guessed), 2 kept, cost 14'
+        '  estimate: 6 rows, cost 118'
+        'output: name TEXT = u.name, total INTEGER = o.total'
+    }
+}
+
+@setup t
+test subqueries {
+    EXPLAIN ESTIMATE SELECT name FROM users u WHERE u.age = 30 AND EXISTS (SELECT 1 FROM orders o WHERE o.total = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'search users AS u'
+        '  index users_age: age = 30'
+        '  filter: EXISTS (subquery 0)'
+        '    subquery 0, run for each row'
+        '      scan orders AS o'
+        '        filter: total = outer(id)'
+        '        estimate: 6 rows read (guessed), 6 kept, cost 1'
+        '  estimate: 4 rows read (guessed), 2 kept, cost 108'
+        'output: name TEXT = name'
+    }
+    EXPLAIN ESTIMATE SELECT u.name, t.n FROM users u JOIN (SELECT user_id, count(*) AS n FROM orders GROUP BY user_id) t ON t.user_id = u.id;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan users AS u'
+        '    estimate: 4 rows read (guessed), 4 kept, cost 4'
+        '  hold (subquery 0) AS t'
+        '    subquery 0, in FROM, run once and held'
+        '      group by user_id'
+        '        aggregates: count(*)'
+        '        scan orders'
+        '          estimate: 6 rows read (guessed), 1 kept, cost 6'
+        '      output: user_id INTEGER = user_id, n INTEGER = count(*)'
+        '    joining: t.user_id = u.id'
+        '    estimate: for 4 outer rows, 1 rows held (guessed), 1 kept, cost 3'
+        '  estimate: 1 rows, cost 13'
+        'output: name TEXT = u.name, n INTEGER = t.n'
+    }
+}
+
+@setup t
+test a-compound {
+    EXPLAIN ESTIMATE SELECT id FROM users UNION SELECT user_id FROM orders ORDER BY id LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  sort id'
+        '    union, arms 1 to 2 given once'
+        '      arm 1'
+        '        scan users'
+        '          estimate: 4 rows read (guessed), 4 kept, cost 4'
+        '        output: id INTEGER = id'
+        '      arm 2'
+        '        scan orders'
+        '          estimate: 6 rows read (guessed), 6 kept, cost 6'
+        '        output: user_id INTEGER = user_id'
+        '      estimate: 3 rows, cost 10'
+        'output: id INTEGER'
+    }
+}
+
+@setup t
+test writes {
+    EXPLAIN ESTIMATE UPDATE users SET age = age + 1 WHERE id > 2;
+    @columns plan TEXT
+    @rows ordered {
+        'update users'
+        '  set: age = age + 1'
+        '  search users'
+        '    index users_pkey: id > 2'
+        '    estimate: 1 rows read (guessed), 1 kept, cost 104'
+    }
+    EXPLAIN ESTIMATE DELETE FROM orders WHERE user_id = 4;
+    @columns plan TEXT
+    @rows ordered {
+        'delete from orders'
+        '  search orders'
+        '    index orders_user: user_id = 4'
+        '    estimate: 6 rows read (guessed), 6 kept, cost 106'
+    }
+    EXPLAIN ESTIMATE INSERT INTO orders (id, user_id, total) SELECT id + 10, id, 0 FROM users;
+    @columns plan TEXT
+    @rows ordered {
+        'insert into orders'
+        '  columns: id = #1, user_id = #2, total = #3'
+        '  scan users'
+        '    estimate: 4 rows read (guessed), 4 kept, cost 4'
+        '  output: "id + 10" INTEGER = id + 10, id INTEGER = id, "0" INTEGER = 0'
+    }
+    EXPLAIN ESTIMATE CREATE TABLE r (id INTEGER PRIMARY KEY);
+    @columns plan TEXT
+    @rows ordered {
+        'create table r'
+        '  column: id INTEGER NOT NULL'
+        '  index: r_pkey PRIMARY KEY (id)'
+    }
+}

@@ -422,7 +422,8 @@ fn the_lengths_a_plan_reads() {
 /// for the statement not reaching it (assumption 20).
 #[test]
 fn a_compound_in_the_estimate() {
-    use crate::sql::plan::choose::{UNCOUNTED_ROWS, lengths};
+    use crate::sql::plan::choose::UNCOUNTED_ROWS;
+    use crate::sql::plan::numbers::gather;
     let (_c, _magoi, db) = setup_tables("sql_join_order_union");
     let mut tx = db.begin().unwrap();
     for text in [
@@ -452,7 +453,7 @@ fn a_compound_in_the_estimate() {
         let Node::Query { source, .. } = plan_with(&tx, &text, &Choices::default()).0 else {
             panic!("{text}");
         };
-        assert_eq!(lengths(&tx, &[source]).unwrap(), [length], "{text}");
+        assert_eq!(gather(&tx, &[source]).unwrap().lengths, [length], "{text}");
     }
     let text = "SELECT p.id FROM p JOIN (SELECT id FROM p UNION SELECT id FROM q) s ON s.id = p.id";
     let mut rows = super::support::query(&mut tx, text);

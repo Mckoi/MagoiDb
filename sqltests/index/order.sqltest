@@ -4,7 +4,7 @@
 # the first of the index's columns after the fixed ones; and an index picked for the
 # order alone when the WHERE names none. Each statement gives the rows a sort would,
 # its keys unique among the rows where a LIMIT cuts, since rows that tie come in no
-# promised order. A small table is always sorted (the budget, n / 16 rows read by id,
+# promised order. A small table is always sorted (the budget, n / 64 rows read by id,
 # is less than the rows wanted), so the last test grows one past it. A script cannot
 # see the plan, so these hold the rows alone; the plans are pinned by the Rust tests of
 # `src/sql/tests/held.rs`.
@@ -229,7 +229,7 @@ test a-limit-alone-through-an-index {
     }
 }
 
-# 128 rows, so that the index path reads up to 8 rows by id before it gives up: a
+# 512 rows, so that the index path reads up to 8 rows by id before it gives up: a
 # filter that keeps a row early stops the read; one that keeps none gives up and sorts.
 test a-table-large-enough-for-the-index-path {
     CREATE TABLE g (a INTEGER, b INTEGER, c INTEGER);
@@ -239,12 +239,14 @@ test a-table-large-enough-for-the-index-path {
     INSERT INTO g SELECT a, b + 16, c + 16 FROM g;
     INSERT INTO g SELECT a, b + 32, c + 32 FROM g;
     INSERT INTO g SELECT a, b + 64, c + 64 FROM g;
+    INSERT INTO g SELECT a, b + 128, c + 128 FROM g;
+    INSERT INTO g SELECT a, b + 256, c + 256 FROM g;
     SELECT b FROM g WHERE a = 1 ORDER BY b DESC LIMIT 3;
     @columns b INTEGER
     @rows ordered {
-        126
-        124
-        122
+        510
+        508
+        506
     }
     SELECT b FROM g WHERE a = 2 ORDER BY b LIMIT 2 OFFSET 1;
     @columns b INTEGER
@@ -263,8 +265,8 @@ test a-table-large-enough-for-the-index-path {
     SELECT a, b FROM g ORDER BY a DESC, b DESC LIMIT 2;
     @columns a INTEGER, b INTEGER
     @rows ordered {
-        2, 127
-        2, 125
+        2, 511
+        2, 509
     }
     SELECT a, b FROM g WHERE c IN (3, 100) ORDER BY a, b LIMIT 2;
     @columns a INTEGER, b INTEGER

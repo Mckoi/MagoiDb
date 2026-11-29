@@ -222,7 +222,7 @@ fn positions_and_constant_keys() {
         let debug = plan(&tx, text, p);
         assert_eq!(order(&debug), "[]", "{debug}");
         assert!(
-            debug.ends_with("window: None, group: None, distinct: None }"),
+            debug.ends_with("window: None, group: None, distinct: None, estimate: NONE }"),
             "{debug}"
         );
     }

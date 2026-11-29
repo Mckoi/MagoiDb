@@ -16,6 +16,7 @@ mod delete;
 mod depth;
 mod derived;
 mod distinct;
+mod estimates;
 mod explain;
 mod explain_round;
 mod from;

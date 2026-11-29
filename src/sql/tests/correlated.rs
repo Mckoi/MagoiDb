@@ -361,8 +361,10 @@ fn the_openings_select_item() {
         &format!("INSERT INTO users VALUES {}", users.join(", ")),
     )
     .unwrap();
-    let orders: Vec<String> = (1..=400)
-        .map(|i| format!("({i}, {}, {})", i % 20 + 1, i))
+    // 20 orders of each user, among 1,600: few enough to be read by id (`20 * 64 <
+    // 1,600`).
+    let orders: Vec<String> = (1..=1600)
+        .map(|i| format!("({i}, {}, {})", i % 80 + 1, i))
         .collect();
     run(
         &mut tx,

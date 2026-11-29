@@ -196,7 +196,7 @@ fn halves(tx: &Tx<Sim>, text: &str) -> (Blocks, Node, Node) {
         .unwrap()
         .0;
     assert_eq!(
-        crate::sql::explain::lines(&read).join(
+        crate::sql::explain::lines(&read, false).join(
             "
 "
         ),

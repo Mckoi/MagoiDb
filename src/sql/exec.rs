@@ -52,19 +52,23 @@ use super::expr::Bound;
 use super::expr::eval::{Env, eval, is_true};
 use super::names;
 use super::plan::index::{Made, Template, ranges_for};
-use super::plan::{Access, Fill, Ids, Key, Node, Output, Plan, Range, Rows, Source, Step, Window};
+use super::plan::{
+    Access, Explain, Fill, Ids, Key, Node, Output, Plan, Range, Rows, Source, Step, Window,
+};
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
 use crate::model::tables::{self, Table, TableDef, Tx, Value};
 use subquery::Runner;
 
 /// How many times fewer than the table's rows the ids gathered must be for each to be
-/// read by its id: set from the turns of one search of the rows record
-/// (`docs/index-picking-plan.md`, section 8 and assumption 3), and not decided. The
-/// plan's step 3 measured a row read by its id at about 40 rows walked on the
-/// development PC, so that at the edge reading by id costs up to about 2.5 times a walk
-/// of the whole table.
-pub(super) const WALK_FACTOR: u64 = 16;
+/// read by its id: measured by the load tool's `sql-costs` (`docs/sql-counts-plan.md`,
+/// section 9, step 2), where reading ids spread evenly one by one crossed one walk of the
+/// table at about 1 in 55 of its rows on the laptop server at 100,000 rows and 1 in 85
+/// to 90 at 1,000,000 (measured again after the review of 29 November 2026; the first
+/// runs gave 50 and 85, and 40 and 58 on the development PC), and set at 64 by the user's
+/// decision at that step's gate, 28 November 2026 (it was 16, not measured). The
+/// estimate's `BY_ID` is the same number.
+pub(super) const WALK_FACTOR: u64 = 64;
 
 /// The most bytes a statement's held tables take together (`docs/sql-joins-plan.md`,
 /// section 8 and assumption 24): a later table of a join whose rows would pass it is
@@ -94,9 +98,10 @@ pub(super) fn run_held<C: Connector>(
     factor: u64,
     budget: u64,
 ) -> Result<ResultSet, Error> {
-    if plan.1 {
-        // `EXPLAIN`: the text of the plan, and nothing run.
-        return Ok(super::explain::result(&plan.0));
+    if plan.1 != Explain::No {
+        // `EXPLAIN` or `EXPLAIN ESTIMATE`: the text of the plan, and nothing run.
+        let estimates = plan.1 == Explain::Estimate;
+        return Ok(super::explain::result(&plan.0, estimates));
     }
     let limits = Limits { factor, budget };
     match plan.0 {
@@ -136,6 +141,7 @@ pub(super) fn run_held<C: Connector>(
             set,
             order,
             window,
+            ..
         } => {
             let read = Read {
                 access: &access,
@@ -152,6 +158,7 @@ pub(super) fn run_held<C: Connector>(
             filter,
             order,
             window,
+            ..
         } => {
             let read = Read {
                 access: &access,
@@ -468,6 +475,7 @@ pub(super) fn query_each<C: Connector>(
         window,
         group,
         distinct,
+        ..
     } = node
     {
         let input = Input::Join { steps, fills };
@@ -496,6 +504,7 @@ pub(super) fn query_each<C: Connector>(
         window,
         group,
         distinct,
+        ..
     } = node
     else {
         unreachable!("a query plans as a query");

@@ -18,6 +18,11 @@
 //! - **What is decided when the statement runs is not here**, since the plan does not
 //!   hold it: whether rows are read by id or by a walk, an index read in order that gives
 //!   up and sorts, a held table read again, a set read as points or by a scan.
+//! - **The numbers are written under `EXPLAIN ESTIMATE` alone** (`docs/sql-estimate-plan.md`,
+//!   section 8): an `estimate:` line, the last under each read (its rows read, where the
+//!   number came from, its rows kept and its cost; a later step of a join its outer rows
+//!   too), under each `join` and each compound (its rows and its cost), as whole numbers
+//!   rounded up. `EXPLAIN` alone writes none.
 //!
 //! The text is for reading and is not promised: what is promised is the column and that
 //! each row is a line.
@@ -33,6 +38,7 @@ use super::expr::aggregate::Aggregate;
 use super::expr::func::{AggregateFn, FUNCTIONS, Function, Named};
 use super::expr::like::{Part, Pattern};
 use super::expr::{ArithmeticOp, Bound, By, Capture, CompareOp, RowForm, Subquery};
+use super::plan::estimate::{Estimate, Gathered, Note, Stepped};
 use super::plan::index::{Form, Gives, Limit, Operand, RowBound, Template};
 use super::plan::{
     Access, Derived, Fill, Group, Ids, Key, Node, Output, Range, Reading, Rows, Source, Step,
@@ -40,20 +46,22 @@ use super::plan::{
 };
 use crate::model::tables::{Column, Index, Table, Type, Value};
 
-/// The lines of `node`'s text, from the top.
-pub(super) fn lines(node: &Node) -> Vec<String> {
+/// The lines of `node`'s text, from the top, with its numbers where `estimates` says (an
+/// `EXPLAIN ESTIMATE`'s).
+pub(super) fn lines(node: &Node, estimates: bool) -> Vec<String> {
     let mut writer = Writer {
         lines: Vec::new(),
         written: BTreeSet::new(),
+        estimates,
     };
     writer.node(node, 0, &[], None);
     writer.lines
 }
 
-/// What an `EXPLAIN` of `node`'s statement gives: one column, `plan`, of type TEXT, and a
-/// row a line.
-pub(super) fn result(node: &Node) -> ResultSet {
-    let rows = lines(node)
+/// What an `EXPLAIN` of `node`'s statement gives, or an `EXPLAIN ESTIMATE`'s where
+/// `estimates` says: one column, `plan`, of type TEXT, and a row a line.
+pub(super) fn result(node: &Node, estimates: bool) -> ResultSet {
+    let rows = lines(node, estimates)
         .into_iter()
         .map(|line| vec![Value::Text(line)])
         .collect();
@@ -165,16 +173,19 @@ impl Text<'_> {
 
 /// How a read of one source is written.
 enum Read<'a> {
-    /// A source read by `access`, the rows `filter` keeps.
+    /// A source read by `access`, the rows `filter` keeps, and the estimate of the block.
     One {
         source: &'a Source,
         access: &'a Access,
         filter: Option<&'a Bound>,
+        estimate: &'a Note,
     },
-    /// A join's steps in the loops' order, and the groups its outer joins fill.
+    /// A join's steps in the loops' order, the groups its outer joins fill, and its
+    /// estimate.
     Join {
         steps: &'a [Step],
         fills: &'a [Fill],
+        estimate: &'a Note,
     },
 }
 
@@ -187,10 +198,12 @@ struct Parts<'a> {
     distinct: Option<&'a [Option<String>]>,
 }
 
-/// The lines written so far, and the subqueries written, by number.
+/// The lines written so far, the subqueries written, by number, and whether the numbers
+/// are written.
 struct Writer {
     lines: Vec<String>,
     written: BTreeSet<usize>,
+    estimates: bool,
 }
 
 impl Writer {
@@ -198,6 +211,59 @@ impl Writer {
     fn plain(&mut self, depth: usize, text: impl AsRef<str>) {
         self.lines
             .push(format!("{}{}", "  ".repeat(depth), text.as_ref()));
+    }
+
+    /// The `estimate:` line of a read of one source, where the numbers are written and the
+    /// block was estimated: the rows it gathers, where that number came from, the rows the
+    /// block gives and its cost.
+    fn read_estimate(&mut self, depth: usize, gathered: Gathered, estimate: Estimate) {
+        if self.estimates && !estimate.is_none() {
+            let line = format!(
+                "estimate: {} rows read ({}), {} kept, cost {}",
+                number(gathered.rows),
+                gathered.word.text(),
+                number(estimate.rows),
+                number(estimate.cost)
+            );
+            self.plain(depth, line);
+        }
+    }
+
+    /// The `estimate:` line of a join or a compound: its rows and its cost.
+    fn block_estimate(&mut self, depth: usize, estimate: Estimate) {
+        if self.estimates && !estimate.is_none() {
+            let line = format!(
+                "estimate: {} rows, cost {}",
+                number(estimate.rows),
+                number(estimate.cost)
+            );
+            self.plain(depth, line);
+        }
+    }
+
+    /// The `estimate:` line of a step of a join: the first's as a read's; a later one's
+    /// with the outer rows that reach it, the rows it reads (held once, or read for each
+    /// outer row), the rows it gives each outer row and its cost in all.
+    fn step_estimate(&mut self, depth: usize, first: bool, stepped: Stepped) {
+        if !self.estimates || stepped.is_none() {
+            return;
+        }
+        let (read, kept, cost) = (
+            number(stepped.read),
+            number(stepped.kept),
+            number(stepped.cost),
+        );
+        let word = stepped.word.text();
+        let line = if first {
+            format!("estimate: {read} rows read ({word}), {kept} kept, cost {cost}")
+        } else {
+            let how = if stepped.each { "read each" } else { "held" };
+            format!(
+                "estimate: for {} outer rows, {read} rows {how} ({word}), {kept} kept, cost {cost}",
+                number(stepped.outer)
+            )
+        };
+        self.plain(depth, line);
     }
 
     /// `text` at `depth`, then the block of each subquery it named first, under it.
@@ -264,19 +330,21 @@ impl Writer {
                 window,
                 group,
                 distinct,
+                estimate,
             } => {
                 let base = Scope::new(one_source(source), captures, around);
                 let parts = Parts {
                     output,
                     order,
                     window: *window,
-                    group: group.as_ref(),
+                    group: group.as_deref(),
                     distinct: distinct.as_deref(),
                 };
                 let read = Read::One {
                     source,
                     access,
                     filter: filter.as_ref(),
+                    estimate,
                 };
                 self.query(parts, read, depth, &base);
             }
@@ -288,16 +356,22 @@ impl Writer {
                 window,
                 group,
                 distinct,
+                estimate,
             } => {
                 let base = Scope::new(joined(steps), captures, around);
                 let parts = Parts {
                     output,
                     order,
                     window: *window,
-                    group: group.as_ref(),
+                    group: group.as_deref(),
                     distinct: distinct.as_deref(),
                 };
-                self.query(parts, Read::Join { steps, fills }, depth, &base);
+                let read = Read::Join {
+                    steps,
+                    fills,
+                    estimate,
+                };
+                self.query(parts, read, depth, &base);
             }
             Node::Union(union) => self.union(union, depth, captures, around),
             Node::Insert { table, rows } => self.insert(table, rows, depth),
@@ -308,6 +382,7 @@ impl Writer {
                 set,
                 order,
                 window,
+                estimate,
             } => {
                 self.plain(depth, format!("update {}", name(table.0.name())));
                 let source = Source::Table(table.0.clone(), None);
@@ -323,6 +398,7 @@ impl Writer {
                 self.line(depth + 1, text);
                 let d = self.tail(*window, order, depth + 1, &scope);
                 self.one(&source, access, filter.as_ref(), d, &scope, true);
+                self.read_estimate(d + 1, estimate.gathered(), estimate.estimate());
             }
             Node::Delete {
                 table,
@@ -330,12 +406,14 @@ impl Writer {
                 filter,
                 order,
                 window,
+                estimate,
             } => {
                 self.plain(depth, format!("delete from {}", name(table.0.name())));
                 let source = Source::Table(table.0.clone(), None);
                 let scope = Scope::new(one_source(&source), &[], None);
                 let d = self.tail(*window, order, depth + 1, &scope);
                 self.one(&source, access, filter.as_ref(), d, &scope, true);
+                self.read_estimate(d + 1, estimate.gathered(), estimate.estimate());
             }
             Node::CreateTable {
                 name: table,
@@ -441,8 +519,19 @@ impl Writer {
                 source,
                 access,
                 filter,
-            } => self.one(source, access, filter, d, base, true),
-            Read::Join { steps, fills } => self.join(steps, fills, d, base),
+                estimate,
+            } => {
+                self.one(source, access, filter, d, base, true);
+                self.read_estimate(d + 1, estimate.gathered(), estimate.estimate());
+            }
+            Read::Join {
+                steps,
+                fills,
+                estimate,
+            } => {
+                self.join(steps, fills, d, base);
+                self.block_estimate(d + 1, estimate.estimate());
+            }
         }
         if !parts.output.is_empty() {
             let mut text = Text::new("output: ");
@@ -627,6 +716,7 @@ impl Writer {
                     self.detail(depth + 1, "filter: ", filter.as_ref(), scope);
                 }
                 self.detail(depth + 1, "joining: ", joining.as_ref(), scope);
+                self.step_estimate(depth + 1, first, step.estimate);
             }
             Reading::Lookup {
                 index,
@@ -644,6 +734,7 @@ impl Writer {
                 self.line(depth + 1, text);
                 self.detail(depth + 1, "filter: ", filter.as_ref(), scope);
                 self.detail(depth + 1, "joining: ", joining.as_ref(), scope);
+                self.step_estimate(depth + 1, first, step.estimate);
             }
         }
     }
@@ -680,6 +771,7 @@ impl Writer {
             self.plain(d + 1, format!("arm {}", i + 1));
             self.node(arm, d + 2, captures, around);
         }
+        self.block_estimate(d + 1, union.estimate);
         // Under `EXISTS` a chain of `UNION ALL` makes no items: no output line, as a
         // query's under `EXISTS` has none (found by the review).
         let made = union.arms.iter().any(|arm| !arm.output().is_empty());
@@ -1773,6 +1865,19 @@ fn literal(value: &Value) -> String {
             text
         }
     }
+}
+
+/// A number of an `estimate:` line: a whole number, rounded up, with no separator, no
+/// more than `estimate::MOST`. A NaN or an infinity there is a fault of the estimate,
+/// which a debug build, and so every test that writes a plan's text, refuses (found by the
+/// review of the build: written as it was, a NaN came out `0`); every number is refused
+/// so where it is made (`estimate::sound`), and this is the last place.
+fn number(value: f64) -> String {
+    debug_assert!(
+        value.is_finite() && value >= 0.0,
+        "an estimate's number: {value}"
+    );
+    format!("{}", value.ceil() as u64)
 }
 
 /// A TEXT literal: in single quotes, a quote doubled, a control character written

@@ -23,7 +23,7 @@ fn written(tx: &Tx<Sim>, expression: &str) -> Result<String, Error> {
     let text = format!("SELECT {expression} AS x FROM m");
     let prepared = sql::prepare(&text)?;
     let plan = sql::create_plan(tx, &prepared, &Params::new())?;
-    let lines = sql::explain::lines(&plan.0);
+    let lines = sql::explain::lines(&plan.0, false);
     let output = (lines.iter())
         .find_map(|line| line.strip_prefix("output: x "))
         .unwrap_or_else(|| panic!("{text}: no output line in {lines:?}"));

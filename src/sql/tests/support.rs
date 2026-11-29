@@ -77,7 +77,7 @@ pub(super) fn assert_name<T: std::fmt::Debug>(
 pub(super) fn check_text(plan: &crate::sql::Plan) -> String {
     // Nothing is left bound (`docs/sql-planner-form-plan.md`, section 6).
     assert!(crate::sql::plan::block::is_finished(&plan.0), "{plan:?}");
-    let lines = crate::sql::explain::lines(&plan.0);
+    let lines = crate::sql::explain::lines(&plan.0, false);
     assert!(!lines.is_empty(), "{plan:?}");
     for line in &lines {
         assert!(!line.contains(['\n', '\r']), "{line:?}");
@@ -109,6 +109,23 @@ pub(super) fn check_text(plan: &crate::sql::Plan) -> String {
         rest = &rest[end..];
     }
     assert_eq!(written, named, "{}\n{debug}", lines.join("\n"));
+    // The text with its numbers (`docs/sql-estimate-plan.md`, section 11): the same lines
+    // and an `estimate:` line of whole numbers where a block was estimated, none empty
+    // and none holding a line break.
+    let estimated = crate::sql::explain::lines(&plan.0, true);
+    let others: Vec<&String> = (estimated.iter())
+        .filter(|l| !l.trim_start().starts_with("estimate: "))
+        .collect();
+    assert_eq!(others, lines.iter().collect::<Vec<_>>(), "{plan:?}");
+    for line in &estimated {
+        assert!(
+            !line.contains(['\n', '\r']) && !line.trim().is_empty(),
+            "{line:?}"
+        );
+        if let Some(numbers) = line.trim_start().strip_prefix("estimate: ") {
+            assert!(!numbers.contains(['-', '.']), "{line:?}");
+        }
+    }
     lines.join("\n")
 }
 

@@ -21,7 +21,9 @@ an `IN`, an `OR`'s common factor is taken out, a condition is inferred through a
 equality of two columns, and a `HAVING` on a key is a condition of the `WHERE` (section
 4, "Reading through an index").
 `EXPLAIN` before any statement it runs gives that statement's plan as text, a row a line,
-and runs nothing (section 4, "`EXPLAIN`"). Every other statement parses and is refused.
+and runs nothing; `EXPLAIN ESTIMATE` gives the same plan with the planner's estimate of
+each read and each block, its rows and its cost (section 4, "`EXPLAIN`"). Every other
+statement parses and is refused.
 The calls of `tables.md` work beside it, in the same transaction if you wish.
 
 The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
@@ -29,7 +31,8 @@ The rustdoc in `src/sql.rs` and `src/sql/` is the reference for each call.
 `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`,
 `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
 `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
-`docs/sql-subqueries-plan.md` and `docs/sql-conditions-plan.md` are the design. The dialect
+`docs/sql-subqueries-plan.md`, `docs/sql-conditions-plan.md` and
+`docs/sql-estimate-plan.md` are the design. The dialect
 the parser takes is in
 `docs/sqlparse.md`.
 
@@ -41,7 +44,9 @@ through an index", and the estimate's two rules in its part on joins) were not r
 snippets: the tests of `src/sql/tests/conditions.rs` and `join_order.rs` hold them. The
 rows of the two-client tables in section 8 are run by the tests in
 `src/sql/tests/concurrent.rs` and the script files of `sqltests/transactions/`, on a
-simulated cluster.
+simulated cluster. `EXPLAIN ESTIMATE` and the estimate's sizes and costs (section 4, 28
+November 2026) were not run as snippets: the tests of `src/sql/tests/estimates.rs` and
+the script file `sqltests/explain/estimates.sqltest` hold every line and number shown.
 
 ## 1. The model
 
@@ -139,8 +144,8 @@ through the unique key's index, `users_name_key`.
 | `sql::prepare(text)` | Parses one statement, optionally ended by `;`, and returns a `Prepared`. `Error::Parse` if it does not parse; nothing else. |
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
-| `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run (section 4, "`EXPLAIN`"). |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read, no index opened and nothing edited. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text. |
+| `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run; for `EXPLAIN ESTIMATE <statement>`, the same with the planner's numbers (section 4, "`EXPLAIN`"). |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, and under `EXPLAIN ESTIMATE` of every table; a statement of one table with no subquery reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
@@ -496,9 +501,14 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   inner-joined tables, and the planner orders each run's tables by an estimate of the
   rows each order reads, from each table's length, read when the plan is made (the
   length of its first index; 1,000 for a table with no index; a system table's rows,
-  counted) and a share of rows assumed for each form of conjunct: there are no
+  counted; a subquery in `FROM`'s rows as its own estimate gives them, "Subqueries") and
+  a share of rows assumed for each form of conjunct: there are no
   statistics, so a column whose rows are nearly all of one value is weighed as though
-  they were spread. **A condition and the conditions inferred from it count once**, at
+  they were spread. **A conjunct that runs a correlated subquery costs a run of it for
+  each row that reaches it** (the rows the read gives that the conjuncts before it in its
+  filter keep), what the subquery's own estimate says one run costs; so the loops are
+  ordered to bring it as few rows as they can. An uncorrelated one runs once, whatever the
+  order. Every other form costs nothing to evaluate in the estimate. **A condition and the conditions inferred from it count once**, at
   the first of their tables the loops reach, and **of the equalities of one chain that
   join a table to those before it one counts**, the one that keeps fewest rows: so `a.x
   = b.x AND b.x = c.x AND a.x = c.x` is weighed as the two of a chain, whether its third
@@ -512,7 +522,8 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   of `(a JOIN c ON q) LEFT JOIN b ON p`); none crosses a `RIGHT` join, or where a `RIGHT`
   join is written. **`CROSS JOIN` fixes an order**: its table is read after every table written before it, though one written
   after it is free (`FROM a CROSS JOIN b CROSS JOIN c` fixes all three). A plan of one
-  table reads no length; a plan of a join reads the length of each table that has an index
+  table reads no length, but a subquery's block of one table reads its table's length,
+  to be estimated; a plan of a join reads the length of each table that has an index
   the handle can open, and makes a system table's rows to count them, but reads no row of a
   table of the partition.
 - **An outer join the `WHERE` refuses the NULLs of is an inner one.** Where a conjunct
@@ -562,8 +573,9 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   **Held**: read once, when the first outer row reaches it (through an index where
   constants answer one), the rows its own conjuncts keep held in memory in row id order,
   and each tried against each outer row. The planner weighs the two by its estimate, in
-  rows walked: a lookup a search of the index, about 100, and each row it reads by its id;
-  a held row tried about 0.3 (both measured). So a table whose own conjuncts keep a few
+  rows walked: a lookup a search of the index, about 100, and each row it reads by its id,
+  64 (the executor's 64 of "Reading through an index"); a held row tried about 0.3 (each
+  measured). So a table whose own conjuncts keep a few
   hundred rows or fewer is held, and a larger one looked up.
   **Read again**: held tables take at most 64 MiB together (a value counted at its fixed
   size, and a TEXT or a BLOB at its bytes besides); a table past what is left is read
@@ -823,11 +835,17 @@ value of an assignment to several columns. It runs in a query and in a write.
   outer join fills the subquery only its own `ON`'s conditions go in, not the `WHERE`'s
   (`u LEFT JOIN t ON .. WHERE t.x IS NULL` asks for the rows of `u` with no row of `t`).
   The condition stays outside too. In a join one that stays is held, or the outer side
-  with the table looked up; for the planner's estimate it has 1,000 rows, its `LIMIT` if
-  less, or one for one group, whatever was carried in.
-- **What it costs**: a subquery is planned with the statement, and the plan of a join
-  inside one reads its tables' lengths, as any join does. An uncorrelated one runs once;
-  a correlated one, once for each row that reaches it, each run planned already and
+  with the table looked up; for the planner's estimate it has the rows its own plan is
+  estimated to give, rounded up: what its read keeps, after what was carried in; a
+  grouping no more than the product of its keys' values (a table's length for the one
+  column of a unique index, else a tenth of it), one for one group; a `DISTINCT` as a
+  grouping by its items; its `LIMIT` if less. So `(SELECT g, count(*) FROM big GROUP BY
+  g)` on 200 rows is 20, and with `WHERE g = 3` carried in, 10.
+- **What it costs**: a subquery is planned with the statement, and estimated: its block
+  of one table reads its table's length, and the plan of a join inside one its tables'
+  lengths, as any join does. An uncorrelated one runs once;
+  a correlated one, once for each row that reaches it, which the planner's estimate counts
+  ("Joins": a run for each row that reaches its conjunct), each run planned already and
   reading its table through an index or by a scan; a subquery in `FROM` that stays once,
   whole, and one merged as the tables of the query around are read.
 - **Parameters** in a subquery are bound once, when it is planned, and numbered by where
@@ -1002,8 +1020,9 @@ or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after the last:
   merged; a condition of the query around on its columns is carried into every arm
   ("Subqueries", above): `SELECT * FROM (SELECT id FROM t UNION ALL SELECT k FROM u) s
   WHERE s.id = 2` reads each arm through its index. A compound in
-  `FROM` is taken, for the planner's estimate, to have the sum of its arms' rows (each
-  arm's as a subquery in `FROM`'s, above), or its `LIMIT` if that is less.
+  `FROM` is taken, for the planner's estimate, to have the sum of its arms' estimated rows
+  (each arm's as a subquery in `FROM`'s, above; under a plain `UNION` too, whose shared
+  rows nothing estimates), or its `LIMIT` if that is less.
 - **The order of refusals**: each arm's parts and then its forms, from left to right,
   then the forms of the compound's `ORDER BY`, `LIMIT` and `OFFSET`, all before any name
   is looked up; then each arm planned whole, from left to right, with its own refusals in
@@ -1092,7 +1111,10 @@ conjuncts, and finds those an index can answer:
   scan). So `WHERE id IN (SELECT user_id FROM orders WHERE ...)` searches the key for
   each value of a small set and scans for a large one. The 64 does not count a set's
   values, and **the `IN` stays in the filter**, each row read tested against the set in
-  memory. A made read's ids are always gathered and read by id or by a walk, sorted
+  memory. **For the planner's estimate a set holds as many values as its subquery is
+  estimated to give**, no more than its column's values where that is a bare column (a
+  row set as many as its rows): an `IN` of that many values, and its made read that many
+  ranges. A made read's ids are always gathered and read by id or by a walk, sorted
   under a tail or a grouping: it is never read in the index's order.
 - **A quantified comparison's bound** (the last two rows of the table) comes from the
   four things kept of its subquery's values ("Subqueries"): the subquery is run when the
@@ -1252,8 +1274,10 @@ conjuncts, and finds those an index can answer:
   written: anything past the index's reach, and anything no index answers.
 - **How the rows are read.** The ids of the ranges are gathered and counted. A few
   are read each by its id, a search of the table's rows record each (some twenty
-  entries read to return one), and come in the index's order. Many, 1/16 of the
-  table's rows or more, are sorted and read by one walk of the rows record from the
+  entries read to return one), and come in the index's order. Many, 1/64 of the
+  table's rows or more (`WALK_FACTOR`, 64: where reading ids one by one was measured to
+  cross one walk of the table, about 1 in 55 to 1 in 90 on a laptop server), are sorted
+  and read by one walk of the rows record from the
   first id to the last, as a scan reads it, and come in row id order. So a wide range
   costs about what a scan of the stretch it covers costs, and a narrow one a search a
   row. The planner reads nothing for this: the executor counts the ids it gathered.
@@ -1282,13 +1306,13 @@ conjuncts, and finds those an index can answer:
   on a `binary` column are not, and sort. Without a `LIMIT` a statement always sorts:
   it reads every row either way, and the cheapest read and a sort win.
 - **The budget.** Each row read in the index's order is a search by its id, so the
-  read gives up past `n / 16` rows read, `n` the table's rows (the same 16 as the two
+  read gives up past `n / 64` rows read, `n` the table's rows (the same 64 as the two
   reads), and starts again on the sort path: the same ranges read the cheapest way,
   sorted. If the window alone is past the budget, it sorts at once. So `ORDER BY k
   LIMIT 10` reads ten rows when nothing else is left of the `WHERE` (on a table of more
-  than 160 rows; a smaller one is scanned and sorted); one whose filter
-  keeps a row in a thousand gives up and sorts, having spent about one and a half to
-  two and a half scans' worth of searches, the most it can waste.
+  than 640 rows; a smaller one is scanned and sorted); one whose filter
+  keeps a row in a thousand gives up and sorts, having spent about a scan's worth of
+  searches, the most it can waste.
 - **An index for the order alone.** With an `ORDER BY` and a `LIMIT`, and a `WHERE`
   that uses no index (or none), an index the handle can open whose first columns are
   the keys, as above with no column held to a point, is read whole in its order, the
@@ -1619,7 +1643,8 @@ dropped like any other. The Rust API drops them all.
 and SQLite's `EXPLAIN QUERY PLAN` is a parse error.
 
 - **It runs nothing.** The statement is planned as `execute` would plan it, which reads
-  the schemas and, for a join, the tables' lengths; no row is read, no subquery is run,
+  the schemas and the tables' lengths `create_plan` reads (section 3), and under `EXPLAIN
+  ESTIMATE` the length of every table besides; no row is read, no subquery is run,
   and a write or a schema statement changes nothing: `rows_changed()` is 0. So what only
   a run finds is not found: `EXPLAIN SELECT 1 / 0 FROM t` gives a plan, and so does an
   `INSERT` that would break a unique key.
@@ -1710,9 +1735,55 @@ hold it:
 | Whether an uncorrelated subquery runs at all | Whether an expression reaches it |
 | `LIMIT 0` reading nothing | The executor |
 
-Nor are the planner's own numbers there: the lengths it read, and the costs it weighed. A
-plan that holds a join depends on the tables' lengths, so the same `EXPLAIN` can give
-other lines once a table has grown.
+Nor are the planner's own numbers there, but under `EXPLAIN ESTIMATE`. A plan that holds
+a join depends on the tables' lengths, so the same `EXPLAIN` can give other lines once a
+table has grown.
+
+**`EXPLAIN ESTIMATE statement`** (`docs/sql-estimate-plan.md`, section 8): the plan
+`EXPLAIN` gives, every block of it estimated, with one more line, `estimate: ...`, the
+last under each read (a `scan`, a `search`, a `lookup`, a `hold`), and under each `join`
+and each compound. `ESTIMATE` is the word only right after `EXPLAIN`, so `estimate` is a
+name anywhere else. The numbers are whole, rounded up, in rows walked (a row of a scan is
+1); the text is not promised, as `EXPLAIN`'s is not.
+
+| Line | What it says |
+| --- | --- |
+| `estimate: <r> rows read (<from>), <k> kept, cost <c>` | Under a read of one table, of a statement or a subquery, or the first table of a join: the rows its read gathers, where that number came from, the rows the block is estimated to give (after its filter, grouping, `DISTINCT` and `LIMIT`; a first table's, after its filter) and what one run costs |
+| `estimate: for <o> outer rows, <r> rows read each (<from>), <k> kept, cost <c>` | A table looked up, or held past the budget and read again: the outer rows that reach it, the rows each read gathers, the rows it gives each outer row, and its cost in all |
+| `estimate: for <o> outer rows, <r> rows held (<from>), <k> kept, cost <c>` | A table held: the rows its one read gathers |
+| `estimate: <n> rows, cost <c>` | Under a `join` and a compound: the rows the block gives and what one run costs |
+
+`<from>` is `guessed`, a length or a share taken, or `unique`, one row for each range of a
+unique index with a point on every column. What a read costs: a scan its table's length;
+an index's ranges a search each, 100, and each row they gather 64, the table's length at
+most; a held table its read and 0.3 for each held row tried against each outer row. A
+block under `EXISTS`, or with a `LIMIT` and no sort key, grouping or `DISTINCT`, costs
+its read's share of the rows it needs (one, or the window's end); a correlated
+subquery's run is paid for each row that reaches it, a compound's sort key's for each row
+it sorts, and an uncorrelated one's once, wherever it stands, inside a correlated
+subquery too (it runs once a statement). A subquery in `FROM`, run once a statement and
+its rows held, is paid once, its run in the cost of the block that reads it, beside the
+scan of the rows held; the share a block under `EXISTS` or a `LIMIT` needs cuts neither
+it nor an uncorrelated subquery's run, made whole before the first row. No
+number is more than 10^18 (`1000000000000000000`): past that one plan is as bad as
+another, as in a join of a hundred tables of a thousand rows. On a table of a few rows the
+guesses are at their worst: a column of six rows is taken to have one value.
+
+```text
+EXPLAIN ESTIMATE SELECT * FROM users u JOIN orders o ON o.user_id = u.id WHERE u.age = 30
+    (100,000 users and 50,000 orders, by the tests' lengths)
+
+join
+  search users AS u
+    index users_age: age = 30
+    ids: sorted
+    estimate: 10 rows read (guessed), 10 kept, cost 740
+  lookup orders AS o
+    index orders_user, for each outer row: user_id = u.id
+    estimate: for 10 outer rows, 1 rows read each (guessed), 1 kept, cost 1320
+  estimate: 5 rows, cost 2060
+output: ...
+```
 
 A join explained before and after an index is made:
 
@@ -2609,8 +2680,8 @@ rows 1, 2 and 3:
   it; `OR` read as a
   `UNION` of two index reads; a plain `UNION` that holds less (its rows hashed, not
   copied, larger than memory, or proved a `UNION ALL` by a rule wider than its arms'
-  keys and constants); an estimate of a compound's
-  rows; `VALUES` as an arm; `WITH`, and a recursive one.
+  keys and constants); an estimate of the rows two arms of a plain `UNION` share;
+  `VALUES` as an arm; `WITH`, and a recursive one.
 - More of subqueries: a subquery made a join, so that the planner orders tables across
   its edge; a correlated one's result kept by its captured values, and a held table kept
   between its runs; a subquery in `FROM` merged into a query run for each row, and a
@@ -2621,9 +2692,10 @@ rows 1, 2 and 3:
   `RIGHT JOIN`, or where it has a `LIMIT` and the query around only passes its rows on;
   the `LIMIT` of the query around carried into a subquery in `FROM`; a condition that can
   fail carried inside one; the columns of one that stays that nothing names left
-  unmade; two alike made once; an estimate of one that stays from what was carried in;
-  a read made when it opens in an index's order; an estimate of
-  the rows a query gives, for a subquery in `FROM` and a set; a subquery in `FROM` that
+  unmade; two alike made once; a grouping's key held to one value by its `WHERE` estimated
+  as one group; a read made when it opens in an index's order; an uncorrelated `EXISTS`
+  weighed by its estimated rows; where a correlated quantified comparison stops, for its
+  cost; a subquery in `FROM` that
   names the query around a subquery it stands in, and `LATERAL`; an aggregate of the
   query around a subquery, as SQLite reads `(SELECT sum(a.x) FROM b)`; a correlated
   subquery as a range's value; `LIMIT (SELECT ...)`; a set, a subquery in `FROM` or a
@@ -2663,14 +2735,18 @@ rows 1, 2 and 3:
   `sqrt`, `least`, `greatest`, `hex`, `typeof`, `lower` and `upper` past ASCII, dates.
 - Reading only the columns a query names: a large value is read whether or not it is
   used.
+- More of the estimate: a cost for every form of expression, and a filter's cheapest
+  conjunct evaluated first (its conjuncts are evaluated as written); a sort's and a
+  grouping's cost.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
 - Dropping a constraint: nothing drops a primary key's or a unique key's index short of
   dropping the table, and so a column a key names cannot be dropped through SQL.
 - A plan made without values and kept across them: a parameter takes its value's
   type when the plan is made.
-- More of `EXPLAIN`: the planner's numbers in its text (the lengths it read, each step's
-  rows expected and its cost, the orders it weighed); `EXPLAIN ANALYZE`, the statement
-  run with what each read did; the plan as rows of columns for a tool to read, and
+- More of `EXPLAIN`: the lengths the planner read and the orders it weighed in its text
+  (`EXPLAIN ESTIMATE` writes each read's rows and cost); `EXPLAIN ANALYZE`, the statement
+  run with what each read did; the plan, and its numbers, as rows of columns for a tool
+  to read, and
   SQLite's `EXPLAIN QUERY PLAN`; a plan made without values, a parameter shown as `?`; a
   call that runs a plan `create_plan` made; a name written in quotes where it is a
   reserved word, so that every line of an expression parses.

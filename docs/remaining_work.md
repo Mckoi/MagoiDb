@@ -18,7 +18,12 @@ step), the conditions rewritten (`docs/sql-conditions-plan.md`, every step), the
 in two halves (`docs/sql-planner-form-plan.md`, every step) and the pass's first proofs
 (`docs/sql-proofs-plan.md`, every step) and a subquery in `FROM` merged into the query
 around it (`docs/sql-from-merge-plan.md`, every step), stages 1 to 4 of section 8's order.
-No plan is written and not built. The proofs plan's two gates (steps 6 and 7: the join
+Of stage 5's three plans, the counts plan's steps 1 and 2 (`tables::Tx::index_count`, the
+load tool's `sql-costs`, and `WALK_FACTOR` measured and set at 64 at their gate) and the
+estimate plan (`docs/sql-estimate-plan.md`, every step) are built, 28 November 2026; the
+counts plan's steps 3 to 8 and `docs/sql-statistics-plan.md` are not (section 1). The
+estimate plan's two gates (steps 2 and 3: the plans its rules moved, two and none) are in
+its Implementation notes, its rules kept as built by the user the same day. The proofs plan's two gates (steps 6 and 7: the join
 plans its rules moved) are listed in its Implementation notes, the rules built as written
 and kept by the user the same day; and so was the from-merge plan's gate (step 3), its
 rule kept as built. Section 8
@@ -28,6 +33,60 @@ scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for 
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
+
+**Numbers for the planner**, stage 5 of section 8's order: three plans, written on 28
+November 2026. The stage was first written as one plan; the user decided the same day
+that it is three, written and built in this order, each resting on those before it, but
+that the second's first two steps are built first of all (below). Built the same day: the
+counts plan's steps 1 and 2, and the estimate plan, every step (its Implementation
+notes). Left: the counts plan's steps 3 to 8, then the statistics plan.
+
+1. **An estimate of any query** (`docs/sql-estimate-plan.md`), **built**. Every subquery's plan
+   carries an estimate of its rows and its cost (`Estimate`, in `Node::Query`,
+   `Node::Join` and `Union`), made from the numbers the planner has today: the planner
+   gathers its lengths before it estimates (`plan/numbers.rs`), and the estimate still
+   reads nothing. What a read costs becomes one function. A subquery in `FROM` that
+   stays, a compound and a set are sized by their estimates (`SET_VALUES` and the 1,000
+   rows go), and a conjunct that runs a correlated subquery costs a run for each row that
+   reaches it. `EXPLAIN ESTIMATE` writes a plan with its numbers, `EXPLAIN` unchanged. No
+   index pick changes, and a statement of one table reads nothing when planned, as today.
+   Five steps, gates at steps 2 and 3 (the plans that moved). It leaves the cheapest
+   conjunct first, a sort's cost and `EXPLAIN ANALYZE` (its section 14).
+2. **A count of a range, and the index by cost** (`docs/sql-counts-plan.md`), **steps 1
+   and 2 built** (the count, and the measurement and its gate: `WALK_FACTOR` and `BY_ID`
+   64, `SEARCH` 100, `COUNTED_ROWS` 1,000 and `COUNTED_RANGES` 8, the user's decision).
+   `tables` gains `Tx::index_count` (the two searches `index_range` makes and no slot read).
+   Ranges of constants are counted when a plan is made, only on a table of at least
+   `COUNTED_ROWS` rows and at most `COUNTED_RANGES` of them, so a short table is planned
+   as today. An index is picked by cost where its table is counted, one pick used by the
+   estimate and the plan both; on one table with keys and a `LIMIT` the `WHERE`'s index
+   is weighed against one that holds the order; a join's estimate takes a count in place
+   of a share. The plan sets no constant: a load-tool scenario, `sql-costs`, measures
+   `WALK_FACTOR`, `SEARCH` and its own two on the laptop server. Eight steps, gates at
+   steps 2 (the constants) and 6 (the choices measured). It leaves a count's positions
+   handed to the read, a scan weighed against an index, and a lookup's index by cost
+   (its section 15).
+3. **Statistics** (`docs/sql-statistics-plan.md`). For a table its rows, and for each
+   index the values of its first column, its first two and so on: one record a table in
+   `tables`, written by `Tx::analyze` alone, never by a write of rows, merged without
+   ever refusing a commit. `ANALYZE [table]` gathers them and `system.statistics` shows
+   them; they age until it is run again. The planner reads them in place of
+   `ROWS_A_VALUE` for a column an index starts with, for a range of points whose values
+   it does not know, and for the length of a table with no index. `EXPLAIN ANALYZE` is a
+   parse error. Six steps, a gate at step 4 (the measurement). It leaves statistics kept
+   by each write or that say they are old, a sample or a histogram, and an analysis that
+   holds nothing in memory (its section 15).
+
+**The order they are built in** (the user, 28 November 2026): the counts plan's steps 1
+and 2 first (`Tx::index_count`, and `WALK_FACTOR`, `BY_ID`, `SEARCH` and a count
+measured on the laptop server, with their gate), which rest on nothing; then the
+estimate plan, every step, so that its two gates show plans moved under the constants
+as set and those plans are pinned once; then the counts plan's steps 3 to 8; then the
+statistics plan.
+
+Every assumption of the three was answered by the user on 28 November 2026 (section 3):
+one decided otherwise (three plans, not one), twelve put with their other choices and
+confirmed, and the rest approved together as written.
 
 The last plan built, **a subquery in `FROM` merged into the query around it**
 (`docs/sql-from-merge-plan.md`, stage 4 of section 8's order, written and built on 28
@@ -245,6 +304,41 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of stage 5's three plans** (`docs/sql-estimate-plan.md`,
+`docs/sql-counts-plan.md`, `docs/sql-statistics-plan.md`). The stage was written on 28
+November 2026 as one plan with no question asked first. The five assumptions that set
+its reach were put to the user the same day, each with its other choices. Decided
+otherwise, one: the stage is three plans, not one in three parts, written and built in
+the order the estimate, the count, the statistics (asked as a question of its own).
+Confirmed as written, four: statistics gathered by a statement and left to age, not
+kept by each write (the statistics plan's 1); kept in `tables`, a record a table (its
+2); the numbers written by `EXPLAIN ESTIMATE`, and `EXPLAIN` unchanged (the estimate
+plan's 1); and a count made each time a plan is made, bounded by the table's length and
+the number of ranges (the counts plan's 1). Put next, the same day, each with an
+example, and confirmed as written: `SET_VALUES` goes, a set sized by its subquery's
+estimate (the estimate plan's 2; the user had kept it at the subqueries plan's step 7
+gate to revisit with this work); that plan's two rules are timed on the laptop server
+with the counts plan's step 6, not by a step of its own (its 12); and an index is picked
+by cost only on a table that is counted, a shorter one keeping the rule (the counts
+plan's 2 and 3). And, after the user asked for each choice's gains and costs: every
+subquery's block is estimated, a statement's own top block only under `EXPLAIN
+ESTIMATE`, so that a plain statement of one table reads nothing when planned (the
+estimate plan's 3; the other choice was every block). Then four more, each with an
+example, all confirmed as written: on one table with keys and a `LIMIT` the `WHERE`'s
+index is weighed against one that holds the order in the counts plan, not left to stage
+7 (its 5); a table grown since its analysis keeps its rows a value, not its number of
+values (the statistics plan's 3); `EXPLAIN ANALYZE` is a parse error, where SQLite
+3.50.4 explains the statement (its 6); and `ANALYZE` holds every row's indexed columns
+in memory, exact and unmeasured (its 5). The smaller ones (the estimate plan's 4 to 11,
+the counts plan's 4 and 6 to 11, and the statistics plan's 4 and 7 to 12) the user
+approved together as written the same day, without their being put one by one. **No
+assumption of the three plans is open.** The counts plan's step 2 gate was decided on 28
+November 2026 (`WALK_FACTOR` 64, `BY_ID` the same number, the rest as built), and the
+estimate plan's two gates (its step 2, two plans of the suite moved by a subquery in
+`FROM` sized by its estimate, and its step 3, none) were kept as built by the user the
+same day. What still waits for the user is the rest of the plans' gates, in the order
+they are built (section 1): the counts plan's step 6, and the statistics plan's step 4.
 
 **The assumptions of `docs/sql-conditions-plan.md` (17) and of
 `docs/sql-planner-form-plan.md` (13)** were answered on 27 November 2026. Each plan was written
@@ -1093,7 +1187,12 @@ user said it is closer to the hardware the system will run on.
   alternating pairs of one client's commit in each shape, results in `results/step4-series/`;
   and `thread4.sh` and `thread4-3.sh`, `commits` with the sync thread off and on after step 4,
   in the single shape and the default, results in `results/step4-thread/` and
-  `results/step4-thread3/`.
+  `results/step4-thread3/`. The counts plan's step 2 (28 November 2026): `~/db_work/db-counts`,
+  the copy its `sql-costs` was built from, run twice with `--servers 1`, results in
+  `results/sql_costs_run1.txt` and `sql_costs_run2.txt`, and twice again after the review's
+  fixes to the scenario (29 November 2026), `sql_costs_run3.txt` and `sql_costs_run4.txt`,
+  and twice after the verification's, `sql_costs_run5.txt` and `sql_costs_run6.txt`
+  (`docs/sql-counts-plan.md`, Implementation notes).
 - **`tables` and `tables-writers` print no runner counters**, so their syncs a commit are not
   counted; `commits` and `all` print them.
 - **Its disk varies a lot**: probe before and after each run with
@@ -1386,6 +1485,13 @@ them.
    `SEARCH` and `SET_VALUES`, which the user left to this work), "An estimate of a compound's
    rows", and an estimate of the rows any query gives. The planner's numbers in the text of an
    `EXPLAIN` (above) belong with it: they are how a choice is checked.
+   Three plans in this order (28 November 2026, the user's decision):
+   `docs/sql-estimate-plan.md` ("What a subquery costs is not weighed", "An estimate of a
+   compound's rows", the rows any query gives, the numbers in an `EXPLAIN`), **built**;
+   `docs/sql-counts-plan.md` (the count of a range, "The index is picked by rule, not by
+   cost", "`WALK_FACTOR` (16) is not measured"), its steps 1 and 2 **built** first; and
+   `docs/sql-statistics-plan.md` (the statistics, "Estimates from the tables' lengths
+   alone"), not built. Each lists what it leaves.
 6. **Subqueries made joins.** Needs stage 2; stage 3 (a `NOT IN` needs both sides never NULL,
    and a join that keeps each outer row once is a plain join where the subquery's column is
    unique); and stage 5, for "where it is cheaper". "Correlated subqueries made joins"
@@ -1522,9 +1628,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   each, constants or disjoint conditions of constants) is built (`docs/sql-proofs-plan.md`,
   section 11), and so is `EXISTS` over a plain `UNION` not making its items (its section 9);
   a proof wider than one column's constants is left.
-- **An estimate of a compound's rows**, for a subquery in `FROM` and a set: today a compound in
-  `FROM` is the sum of its arms' lengths by the subquery rule, or its `LIMIT` if less, not
-  measured, and a compound after `IN` a set of `SET_VALUES`.
+- **An estimate of a compound's rows**: built by `docs/sql-estimate-plan.md` (the sum of its
+  arms' estimated rows, a plain `UNION`'s too, then its `LIMIT`). Left: the rows two arms of
+  a plain `UNION` share, which nothing estimates.
 
 ### Subqueries
 
@@ -1586,12 +1692,14 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   with "Aggregates answered from an index" (section 5). A correlated one stops when decided, and
   is run for each row as any correlated subquery is; a correlated one's least and greatest are
   never a range's value at a later table of a join. Its section 16.
-- **What a subquery costs is not weighed**: the order of the loops comes from the tables'
-  lengths and the conjuncts' shares, and a conjunct that runs a subquery for each row costs
-  what a comparison costs. `SET_VALUES` (10), the size a set is taken to have when the plan is
-  made, is a guess nothing measures; the rule of the set's `SEARCH` was measured at step 7.
-  At that step's gate the user kept both as built for now, to be revisited after or during this
-  work (26 November 2026).
+- **What a subquery costs is not weighed**: built by `docs/sql-estimate-plan.md`, 28 November
+  2026: a conjunct that runs a correlated subquery costs a run for each row that reaches it,
+  so the order of the loops is chosen with it in mind; a set is sized by its subquery's
+  estimate, and `SET_VALUES` is gone (10 is kept only where a set's subquery is not
+  estimated, the reference). Left (that plan's section 14): the cheapest conjunct first,
+  a cost for every form of expression, where a correlated quantified comparison stops, an
+  uncorrelated `EXISTS` weighed by its rows, and the counts plan's step 6, which times
+  these two rules on the laptop server.
 - **A correlated subquery written twice is run twice.** Two uncorrelated subqueries alike
   share one number and run once (`docs/sql-proofs-plan.md`, section 10); two correlated ones
   are each run for each row, which waits for "a correlated subquery's result kept by its
@@ -1665,9 +1773,15 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   plan's section 19, and section 5's count of a range.
 - **One index a query**: no `OR` read as several ranges of different columns, and no two indexes
   for one `AND` (section 5, "Index intersection").
-- **`WALK_FACTOR` (16) is not measured** on the laptop server; the development PC's first look
-  put a row read by its id at about 40 rows walked. It decides between reading rows by id and
-  a walk, and bounds the budget of a read in the index's order.
+- **`WALK_FACTOR` was not measured**: measured by the load tool's `sql-costs` and set at 64
+  by the user at `docs/sql-counts-plan.md`'s step 2 gate, 28 November 2026 (it was 16).
+  Reading ids spread evenly one by one crossed one walk at about 1 in 55 of a table's rows on
+  the laptop server at 100,000 rows and 1 in 85 to 90 at 1,000,000 (measured again after the
+  review of 29 November 2026; the first runs gave 50 and 85). Left: ids bunched in one run
+  were read 33 to 84 times slower by id than by a walk at every spacing measured, and the
+  executor's rule (`ids * 64 < rows`) does not see how the ids lie; and a search of a TEXT
+  index without a prefix, or of an index whose first column repeats, measured 15 to 30
+  times an INTEGER one, where `SEARCH` is one number for every index.
 - **Every column of a row is read**, its large values with it: `tables` has no read of chosen
   columns, and no read of an index alone where it holds every column a query names.
 - **An index read in order that gives up starts again** as a sort over the same ranges, in place

@@ -567,7 +567,7 @@ fn the_read() {
     let debug = plan(&tx, "SELECT DISTINCT city FROM users ORDER BY city LIMIT 1");
     assert!(debug.contains("access: Scan"), "{debug}");
     assert!(
-        debug.ends_with("group: None, distinct: Some([Some(\"binary\")]) }"),
+        debug.ends_with("group: None, distinct: Some([Some(\"binary\")]), estimate: NONE }"),
         "{debug}"
     );
     // The aggregates after the columns, the one `max` shown.

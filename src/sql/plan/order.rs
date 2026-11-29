@@ -242,6 +242,7 @@ pub(super) fn access(
         access,
         filter,
         fixed,
+        ..
     } = picked;
     if keys.is_empty() && window.is_none() {
         return (access, filter, keys);

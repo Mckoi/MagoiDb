@@ -19,6 +19,8 @@
 
 use sqlparse::ast::LogicalOp;
 
+use super::choose::{self, Guess};
+use super::estimate::{self, Gathered, Read, Word};
 use super::index::{self, Picked};
 use super::join::{Conjunct, Layout, Segment, and};
 use super::{Access, Group, Key};
@@ -32,45 +34,106 @@ use crate::sql::expr::{Bound, By, CompareOp};
 /// in `FROM`, or the reference), the inferred conditions then dropped. Not inlined, so
 /// that the frames of the planners that call it, which sit under every level of
 /// subqueries, do not hold the list.
+///
+/// Where its block is estimated, `guess` is of the one source, and the pick's `read` is
+/// the read as the estimate has it (`docs/sql-estimate-plan.md`, sections 4 and 5): the
+/// rows its ranges gather (the length for a scan), those its filter keeps, by the shares of
+/// the conjuncts the read answers and of those it leaves, a condition and its copies
+/// counted once, and its cost: the read's, and for each conjunct of the filter that holds a
+/// correlated subquery a run of it for each row that reaches it (section 7).
 #[inline(never)]
 pub(super) fn picked(
     table: Option<&Table>,
     collations: &Collations,
     filter: Option<Bound>,
     rewrites: bool,
+    guess: Option<&Guess<'_>>,
 ) -> Picked {
     let Some(filter) = filter else {
-        return Picked {
-            access: Access::Scan,
-            filter: None,
-            fixed: Vec::new(),
-        };
+        let mut picked = Picked::scan(None);
+        if let Some(guess) = guess {
+            picked.read = estimated(guess, (&[], &[], &[]), &picked, 0);
+        }
+        return picked;
     };
     let mut conjuncts = index::conjuncts(filter);
-    let written = rewritten(&mut conjuncts, rewrites);
+    let (written, families) = rewritten(&mut conjuncts, rewrites);
+    let (shares, costs): (Vec<f64>, Vec<f64>) = match guess {
+        Some(guess) => (conjuncts.iter())
+            .map(|c| (guess.share(c), estimate::conjunct_cost(c)))
+            .unzip(),
+        None => (Vec::new(), Vec::new()),
+    };
     #[cfg(test)]
     let inferred = conjuncts[written..].to_vec();
-    let picked = match table {
+    let mut picked = match table {
         Some(table) => index::pick_at(table, 0, collations, conjuncts, written),
         None => {
             conjuncts.truncate(written);
-            Picked {
-                access: Access::Scan,
-                filter: and(conjuncts),
-                fixed: Vec::new(),
-            }
+            Picked::scan(and(conjuncts))
         }
     };
     #[cfg(test)]
     kept_out(&inferred, picked.filter.as_ref());
+    if let Some(guess) = guess {
+        let numbers = (&shares[..], &costs[..], &families[..]);
+        picked.read = estimated(guess, numbers, &picked, written);
+    }
     picked
 }
 
+/// What `picked`, a read of one source whose conjuncts' shares, costs and families are
+/// `numbers`, the first `written` of them written, reads as the estimate has it
+/// (`docs/sql-estimate-plan.md`, sections 4, 5 and 7).
+fn estimated(
+    guess: &Guess<'_>,
+    (shares, costs, families): (&[f64], &[f64], &[Option<usize>]),
+    picked: &Picked,
+    written: usize,
+) -> Read {
+    let length = guess.length(0);
+    let reach = &picked.reach;
+    // The filter: the conjuncts written that the read leaves, in the order written.
+    let filter: Vec<usize> = (0..written)
+        .filter(|i| !reach.answered.contains(i))
+        .collect();
+    let all: Vec<usize> = (reach.answered.iter().copied())
+        .chain(filter.iter().copied())
+        .collect();
+    let kept = length * estimate::weighed(shares, families, &all);
+    let (rows, ranges, word) = match &picked.access {
+        Access::Scan => (length, None, Word::Guessed),
+        Access::Index { .. } | Access::Made { .. } => {
+            let mut answered = estimate::weighed(shares, families, &reach.answered);
+            let mut ranges = reach.ranges as f64;
+            if let Some((column, size)) = reach.set {
+                ranges *= size;
+                answered *= (size / guess.values(column)).min(1.0);
+            }
+            let word = if reach.unique {
+                Word::Unique
+            } else {
+                Word::Guessed
+            };
+            let rows = choose::gathered(length, answered, ranges, reach.unique);
+            (rows, Some(ranges), word)
+        }
+    };
+    // Each conjunct of the filter for the rows the conjuncts before it keep.
+    let filtering = estimate::evaluated(&filter, costs, rows, |before| {
+        estimate::weighed(shares, families, before)
+    });
+    let cost = choose::read_cost(length, ranges, rows) + filtering;
+    Read::sound(Gathered { rows, word }, kept.min(rows), cost)
+}
+
 /// The rules of section 3 over the conjuncts of one source's block, where `rewrites`
-/// says: how many of the list are written, the inferred ones after them, one scope's.
-fn rewritten(conjuncts: &mut Vec<Bound>, rewrites: bool) -> usize {
+/// says: how many of the list are written, the inferred ones after them, one scope's; and
+/// each conjunct's family, the place of the written condition of constants it is or
+/// copies, where a copy was made (section 9).
+fn rewritten(conjuncts: &mut Vec<Bound>, rewrites: bool) -> (usize, Vec<Option<usize>>) {
     if !rewrites {
-        return conjuncts.len();
+        return (conjuncts.len(), vec![None; conjuncts.len()]);
     }
     for conjunct in std::mem::take(conjuncts) {
         conjuncts.extend(factored(conjunct, true).into_iter().map(one_column));
@@ -78,8 +141,17 @@ fn rewritten(conjuncts: &mut Vec<Bound>, rewrites: bool) -> usize {
     let written = conjuncts.len();
     let scope: Vec<&Bound> = conjuncts.iter().collect();
     let inferred = inferred(&scope).inferred;
+    let mut families = vec![None; written];
+    for i in &inferred {
+        if let Kind::Copy { of, .. } = i.kind {
+            families[of] = Some(of);
+            families.push(Some(of));
+        } else {
+            families.push(None);
+        }
+    }
     conjuncts.extend(inferred.into_iter().map(|i| i.bound));
-    written
+    (written, families)
 }
 
 /// Panics where `filter` holds a conjunct the same as one of `inferred`: on one table,

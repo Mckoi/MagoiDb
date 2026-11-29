@@ -400,7 +400,8 @@ table. A join's later table is looked up through an index on the joined column f
 row before it, or held in memory and tried row by row. Expressions are typed strictly when the plan is made, NULL is three-valued, a
 comparison is the order an index of `tables` keeps, and seventeen scalar functions,
 `LIKE`, five aggregates and row values run. `EXPLAIN` before a statement gives its
-plan as text, a row a line, and runs nothing. Every other statement is refused.
+plan as text, a row a line, and runs nothing; `EXPLAIN ESTIMATE` gives it with the
+planner's estimate of each read's rows and cost. Every other statement is refused.
 
 | Call | What it does |
 | --- | --- |

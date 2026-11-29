@@ -1044,6 +1044,25 @@ fn explain_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// Runs each statement in `tx` under `EXPLAIN ESTIMATE`, through `execute`
+/// (`docs/sql-estimate-plan.md`, section 10): every block estimated, a length read for each
+/// block of one table, its text with the numbers the rows. A pass of its own after
+/// [`explain_all`], as that one is after [`run_all`].
+fn estimate_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE estimate run");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let result = sql::execute(tx, &explained, &Params::new())
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        assert!(!result.is_empty() && result.rows_changed() == 0, "{what}");
+    }
+}
+
 /// Binds each query of `statements` in `tx` alone, its reads not chosen
 /// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
 /// which recurses once a level of subqueries in `FROM`), and each expression of its block,
@@ -1110,6 +1129,13 @@ fn moved(value: &crate::sql::expr::Bound) {
     assert_eq!(got, want);
 }
 
+/// Prints a shape's name, under `SQL_DEPTH_TRACE`: a function of its own, not inlined, so
+/// that [`run_all`]'s frame, under every phase, does not hold the format's arguments.
+#[inline(never)]
+fn trace_shape(what: &str, n: usize) {
+    eprintln!("SHAPE {what} ({n})");
+}
+
 /// Plans, formats, clones, compares, drops and runs each statement in `tx`.
 fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     let only = std::env::var("SQL_DEPTH_ONLY").ok();
@@ -1133,6 +1159,9 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
                 eprintln!("PHASE {p}");
             }
         };
+        if trace {
+            trace_shape(what, n);
+        }
         phase("parse");
         let prepared = sql::prepare(text).unwrap();
         phase("plan");
@@ -1391,6 +1420,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             .spawn_scoped(scope, || {
                 run_all(&mut tx, &statements);
                 explain_all(&mut tx, &statements);
+                estimate_all(&mut tx, &statements);
                 bound_all(&mut tx, &statements);
             })
             .unwrap()

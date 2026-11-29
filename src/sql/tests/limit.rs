@@ -135,7 +135,8 @@ fn values_refused_when_the_plan_is_made() {
     );
     assert!(
         debug.ends_with(
-            "window: Some(Window { offset: 3, count: 2 }), group: None, distinct: None }"
+            "window: Some(Window { offset: 3, count: 2 }), group: None, distinct: None, \
+             estimate: NONE }"
         ),
         "{debug}"
     );

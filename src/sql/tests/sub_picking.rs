@@ -122,10 +122,14 @@ fn same_rows_as_the_twin(tx: &mut Tx<Sim>, text: &str) {
     let want = sorted(query(tx, &twin));
     for factor in [0, u64::MAX] {
         let plan = node(tx, text);
-        let got = crate::sql::exec::run_with(tx, crate::sql::Plan(plan, false), factor)
-            .unwrap()
-            .rows()
-            .to_vec();
+        let got = crate::sql::exec::run_with(
+            tx,
+            crate::sql::Plan(plan, crate::sql::plan::Explain::No),
+            factor,
+        )
+        .unwrap()
+        .rows()
+        .to_vec();
         assert_eq!(sorted(got), want, "{text} at {factor}");
     }
 }
@@ -258,10 +262,14 @@ fn the_rule_of_the_set_at_its_edge() {
     let reads = |tx: &mut Tx<Sim>, text: &str| {
         let plan = node(tx, text);
         note::take();
-        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan, false), 16)
-            .unwrap()
-            .rows()
-            .to_vec();
+        let rows = crate::sql::exec::run_with(
+            tx,
+            crate::sql::Plan(plan, crate::sql::plan::Explain::No),
+            16,
+        )
+        .unwrap()
+        .rows()
+        .to_vec();
         (note::take(), rows)
     };
     // One value: one row read by its id, and `v`'s four rows by the subquery's scan.
@@ -277,10 +285,14 @@ fn the_rule_of_the_set_at_its_edge() {
     let by_ids = |tx: &mut Tx<Sim>, text: &str| {
         let plan = node(tx, text);
         note::take();
-        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan, false), 0)
-            .unwrap()
-            .rows()
-            .to_vec();
+        let rows = crate::sql::exec::run_with(
+            tx,
+            crate::sql::Plan(plan, crate::sql::plan::Explain::No),
+            0,
+        )
+        .unwrap()
+        .rows()
+        .to_vec();
         (note::take(), rows)
     };
     let text = "SELECT id FROM t WHERE k = 2 AND b IN (SELECT x FROM v)";
@@ -494,10 +506,14 @@ fn quantified_comparisons_read_from_their_edges() {
     let by_ids = |tx: &mut Tx<Sim>, text: &str| {
         let plan = node(tx, text);
         note::take();
-        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan, false), 0)
-            .unwrap()
-            .rows()
-            .len() as u64;
+        let rows = crate::sql::exec::run_with(
+            tx,
+            crate::sql::Plan(plan, crate::sql::plan::Explain::No),
+            0,
+        )
+        .unwrap()
+        .rows()
+        .len() as u64;
         let (by_id, walked) = note::take();
         (by_id, walked, rows)
     };
@@ -787,10 +803,14 @@ fn the_openings_statement() {
     let reads = |tx: &mut Tx<Sim>| {
         let plan = node(tx, text);
         note::take();
-        let rows = crate::sql::exec::run_with(tx, crate::sql::Plan(plan, false), 0)
-            .unwrap()
-            .rows()
-            .len() as u64;
+        let rows = crate::sql::exec::run_with(
+            tx,
+            crate::sql::Plan(plan, crate::sql::plan::Explain::No),
+            0,
+        )
+        .unwrap()
+        .rows()
+        .len() as u64;
         let (by_id, walked) = note::take();
         (by_id, walked, rows)
     };

@@ -65,7 +65,7 @@ pub(super) fn query<C: Connector>(
 ) -> Result<Node, Error> {
     let grouped = check(query)?;
     let planned = bound(cx, query, grouped, Around::Nothing(uses))?;
-    block::read(cx, planned.blocks, &mut Done::new(), true)
+    block::read(cx, planned.blocks, &mut Done::new(), true, cx.estimate)
 }
 
 /// Refuses what the layer does not run in `query`, reading nothing: its parts in the

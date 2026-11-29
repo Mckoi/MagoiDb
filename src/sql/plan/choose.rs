@@ -1,20 +1,19 @@
 //! Choosing a join's order and reads (`docs/sql-joins-plan.md`, section 10): the order of
 //! each run's tables, and for each later table whether it is held or looked up, by an
 //! estimate of what each choice reads, in rows walked. No statistics are kept: the
-//! estimate is a function of the tables' lengths, read when the plan is made, and of the
-//! numbers below, each an assumption of the plan, and it reads nothing itself.
+//! estimate is a function of the tables' lengths, read when the plan is made by the
+//! gather (`numbers.rs`, `docs/sql-estimate-plan.md`, section 3), and of the numbers
+//! below, each an assumption of the plan, and it reads nothing itself.
 //!
-//! - **A table's length**: `Tx::index_len` of the first index the handle can open, since
-//!   every row of a table is in each of its indexes; [`UNCOUNTED_ROWS`] for a table with
-//!   none; the rows its module makes for a system table.
-//! - **The share of rows a conjunct keeps**, by its form, from how many values a column
+//! - **The share of rows a conjunct keeps** ([`Guess`]), by its form, from how many values a column
 //!   is taken to have: the table's length for the one column of a unique index, else a
 //!   [`ROWS_A_VALUE`]th of it, and at least 1. A condition and its copies count once, and
 //!   of the equalities of one class that join a table to those before it one counts
 //!   (`docs/sql-conditions-plan.md`, section 9): the others weigh 1.
-//! - **What a read costs**: a scan its length; an index's ranges [`SEARCH`] for each
-//!   range and, for the rows, [`BY_ID`] each or the table's length if that is less; a
-//!   held table its read once and [`TRY`] for each held row and outer row; a table
+//! - **What a read costs** ([`read_cost`], which a block of one source shares): a scan
+//!   its length; an index's ranges [`SEARCH`] for each range and, for the rows, [`BY_ID`]
+//!   each or the table's length if that is less; a held table its read once and [`TRY`]
+//!   for each held row and outer row; a table
 //!   predicted past the budget its read for each outer row; a lookup its ranges for
 //!   each outer row.
 //! - **The order of a run**: of up to [`EXACT_TABLES`] tables the least cost over every
@@ -23,14 +22,13 @@
 //!   the order of the loops, given the rows estimated to reach it.
 
 use super::Source;
+use super::estimate::{self, MOST};
 use super::index::{self, Looked};
 use super::join::{Conjunct, Layout, Place, Segment, places};
-use crate::magoi::Connector;
-use crate::model::tables::{Collations, Tx};
-use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR, note};
+use crate::model::tables::Collations;
+use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR};
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::expr::{Bound, CompareOp, RowForm};
-use crate::sql::{Error, names};
 
 /// What a search of an index costs, in rows walked: measured at about 110 on the laptop
 /// server and 74 on the development PC, on a table of 100,000 rows (the plan's step 8),
@@ -61,63 +59,24 @@ pub(in crate::sql) const UNCOUNTED_ROWS: u64 = 1_000;
 /// The longest run ordered exactly (assumption 25).
 pub(in crate::sql) const EXACT_TABLES: usize = 8;
 
-/// How many values an `IN` of a subquery is weighed as having, its set's size unknown
-/// when the plan is made (`docs/sql-subqueries-plan.md`, section 9 and assumption 17):
-/// not measured, and kept at that plan's step 7 gate for now, to revisit with the query
-/// optimization work (`docs/remaining_work.md`, section 8).
-pub(in crate::sql) const SET_VALUES: u64 = 10;
-
-/// Each source's length, in the order written, read in `tx`: no row is read.
-pub(in crate::sql) fn lengths<C: Connector>(
-    tx: &Tx<C>,
-    sources: &[Source],
-) -> Result<Vec<u64>, Error> {
-    let collations = tx.db().collations();
-    let mut lengths = Vec::with_capacity(sources.len());
-    for source in sources {
-        lengths.push(match source {
-            Source::Table(table, _) => {
-                let first =
-                    (table.indexes()).find(|ix| index::can_open(ix, table.columns(), collations));
-                match first {
-                    Some(ix) => {
-                        note::length();
-                        tx.index_len(table, ix.name())?
-                    }
-                    None => UNCOUNTED_ROWS,
-                }
-            }
-            Source::System(system, _) => {
-                let schemas = names::schemas(tx, system.reads_schemas())?;
-                system.rows(&schemas).len() as u64
-            }
-            Source::Derived(derived) => derived_length(&derived.node),
-        });
+/// What a read costs, in rows walked (`docs/sql-estimate-plan.md`, section 4), the one
+/// function a join's estimate and a block's share: a scan (`ranges` of `None`) the table's
+/// `length`; an index's ranges, read once, [`SEARCH`] for each range and, for the `rows`
+/// they gather, [`BY_ID`] each or the table's length if that is less. A made read's set
+/// is taken as that many ranges by the caller.
+pub(in crate::sql) fn read_cost(length: f64, ranges: Option<f64>, rows: f64) -> f64 {
+    match ranges {
+        None => length,
+        Some(ranges) => SEARCH * ranges + (BY_ID * rows).min(length),
     }
-    Ok(lengths)
 }
 
-/// The length of a subquery in `FROM`, for the estimate (`docs/sql-subqueries-plan.md`,
-/// section 10 and assumption 17): 1 for an aggregate query with no `GROUP BY`, else
-/// [`UNCOUNTED_ROWS`] or its `LIMIT`'s count if that is less; for a compound
-/// (`docs/sql-union-plan.md`, assumption 9), the sum of its arms' lengths, saturating,
-/// or its `LIMIT`'s count if that is less. Nothing is read.
-fn derived_length(node: &super::Node) -> u64 {
-    let (window, group) = match node {
-        super::Node::Query { window, group, .. } | super::Node::Join { window, group, .. } => {
-            (window, group)
-        }
-        super::Node::Union(union) => {
-            let arms = (union.arms.iter())
-                .fold(0, |sum: u64, arm| sum.saturating_add(derived_length(arm)));
-            return union.window.map_or(arms, |w| w.count.min(arms));
-        }
-        _ => unreachable!("a subquery plans as a query"),
-    };
-    if group.as_ref().is_some_and(|g| g.keys.is_empty()) {
-        return 1;
-    }
-    window.map_or(UNCOUNTED_ROWS, |w| w.count.min(UNCOUNTED_ROWS))
+/// The rows an index's ranges gather (`docs/sql-estimate-plan.md`, section 4): for a unique
+/// index with a point on every column one a range, and no more than `length` times
+/// `answered`, the weight of the conjuncts the ranges answer; else that product.
+pub(in crate::sql) fn gathered(length: f64, answered: f64, ranges: f64, unique: bool) -> f64 {
+    let given = length * answered;
+    if unique { given.min(ranges) } else { given }
 }
 
 /// The share of rows `conjunct` keeps, over `sources` of these `lengths` whose columns
@@ -130,64 +89,78 @@ pub(in crate::sql) fn share_of(
     collations: &Collations,
     conjunct: &Bound,
 ) -> f64 {
-    use super::join::Joined;
-    let mut joined = vec![Joined::Comma; sources.len()];
-    joined[0] = Joined::First;
-    let layout = Layout::of(&joined);
-    Problem::new(sources, starts, &layout, &[], lengths, collations).share(conjunct)
+    Guess::new(sources, starts, lengths, collations).share(conjunct)
+}
+
+/// What the estimate takes of a block's sources (section 10's table of shares): their
+/// lengths, where each one's columns start in the block's row, and the handle's
+/// collations; a join's [`Problem`] holds one, and a block of one source makes its own.
+pub(in crate::sql) struct Guess<'a> {
+    sources: &'a [Source],
+    starts: &'a [usize],
+    lengths: Vec<f64>,
+    collations: &'a Collations,
 }
 
 /// A join as the estimate sees it: its sources, where each one's columns start in the
 /// joined row, its layout, its conjuncts, the lengths, and the handle's collations.
 pub(in crate::sql) struct Problem<'a> {
-    sources: &'a [Source],
-    starts: &'a [usize],
+    guess: Guess<'a>,
     layout: &'a Layout,
     conjuncts: &'a [Conjunct],
-    lengths: Vec<f64>,
-    collations: &'a Collations,
     /// Whether each conjunct is evaluated at a table, and not before or after a group:
     /// the same for every order the layout allows.
     at: Vec<bool>,
     /// The share of rows each conjunct keeps.
     shares: Vec<f64>,
+    /// What evaluating each conjunct costs for one row (`docs/sql-estimate-plan.md`,
+    /// section 7): a run of each correlated subquery it holds.
+    costs: Vec<f64>,
+    /// Whether any conjunct costs anything.
+    costly: bool,
 }
 
 /// What one table's read costs at its place, the rows it gives for each outer row, and
-/// whether it is looked up.
+/// whether it is looked up; the rows its read gathers (once, or for each outer row where
+/// it is read for each), where that number came from, and whether it is read for each
+/// outer row.
 #[derive(Debug, Clone, Copy)]
-struct Costed {
-    cost: f64,
-    rows: f64,
-    lookup: bool,
+pub(in crate::sql) struct Costed {
+    pub(in crate::sql) cost: f64,
+    pub(in crate::sql) rows: f64,
+    pub(in crate::sql) lookup: bool,
+    pub(in crate::sql) gathered: f64,
+    pub(in crate::sql) unique: bool,
+    pub(in crate::sql) each: bool,
 }
 
-impl<'a> Problem<'a> {
+/// The loops of one order as the estimate costs them ([`Problem::costed_as`]): what they
+/// cost, the rows after the last table, and each table's read in the order of the loops,
+/// with the outer rows that reach it.
+pub(in crate::sql) struct Costing {
+    pub(in crate::sql) cost: f64,
+    pub(in crate::sql) rows: f64,
+    pub(in crate::sql) steps: Vec<(f64, Costed)>,
+}
+
+impl<'a> Guess<'a> {
     pub(in crate::sql) fn new(
         sources: &'a [Source],
         starts: &'a [usize],
-        layout: &'a Layout,
-        conjuncts: &'a [Conjunct],
         lengths: &[u64],
         collations: &'a Collations,
     ) -> Self {
-        let written = layout.written();
-        let at = places(layout, &written, conjuncts)
-            .into_iter()
-            .map(|p| matches!(p, Place::At(_)))
-            .collect();
-        let mut problem = Self {
+        Self {
             sources,
             starts,
-            layout,
-            conjuncts,
             lengths: lengths.iter().map(|&n| n as f64).collect(),
             collations,
-            at,
-            shares: Vec::new(),
-        };
-        problem.shares = conjuncts.iter().map(|c| problem.share(&c.bound)).collect();
-        problem
+        }
+    }
+
+    /// The length of the source at `s`.
+    pub(in crate::sql) fn length(&self, s: usize) -> f64 {
+        self.lengths[s]
     }
 
     /// The source whose columns hold the position `p` of the joined row.
@@ -200,7 +173,7 @@ impl<'a> Problem<'a> {
     /// How many values the column at position `p` of the joined row is taken to have:
     /// its table's length for the one column of a unique index, else a tenth of it, and
     /// at least 1.
-    fn values(&self, p: usize) -> f64 {
+    pub(in crate::sql) fn values(&self, p: usize) -> f64 {
         let s = self.source_of(p);
         let length = self.lengths[s];
         let unique = match &self.sources[s] {
@@ -225,12 +198,13 @@ impl<'a> Problem<'a> {
 
     /// The share of rows `conjunct` keeps, by its form (section 10's table, and
     /// `docs/sql-subqueries-plan.md`, section 9: a captured value and an uncorrelated
-    /// scalar subquery's weighed as a constant, an `IN` of a subquery as an `IN` of
-    /// [`SET_VALUES`] values, anything else that holds a subquery a half; and
+    /// scalar subquery's weighed as a constant, an `IN` of a subquery as an `IN` of as
+    /// many values as its set is estimated to hold (`docs/sql-estimate-plan.md`, section
+    /// 6), anything else that holds a subquery a half; and
     /// `docs/sql-quantified-plan.md`, section 8: a column's `<`, `<=`, `>` or `>=` of `ANY`
     /// or `ALL` of an uncorrelated subquery a quarter, as a comparison with a value; and
     /// `docs/sql-row-values-plan.md`, section 8, for the forms over rows).
-    fn share(&self, conjunct: &Bound) -> f64 {
+    pub(in crate::sql) fn share(&self, conjunct: &Bound) -> f64 {
         let column = |b: &Bound| match b {
             Bound::Column(p) => Some(*p),
             _ => None,
@@ -273,10 +247,11 @@ impl<'a> Problem<'a> {
             },
             Bound::InSubquery {
                 operand,
+                subquery,
                 negated: false,
                 ..
             } => match column(operand) {
-                Some(p) => (SET_VALUES as f64 / self.values(p)).min(1.0),
+                Some(p) => (estimate::set_size(subquery) / self.values(p)).min(1.0),
                 None => 0.5,
             },
             // A quantified comparison that gives a bound, as a comparison with a value
@@ -324,11 +299,14 @@ impl<'a> Problem<'a> {
                 if matches!(&**form, RowForm::InSubquery { operand, negated: false, .. }
                     if column(&operand[0]).is_some()) =>
             {
-                let RowForm::InSubquery { operand, .. } = &**form else {
+                let RowForm::InSubquery {
+                    operand, subquery, ..
+                } = &**form
+                else {
                     unreachable!("a row IN of a subquery");
                 };
                 let p = column(&operand[0]).expect("a column");
-                (SET_VALUES as f64 / self.values(p)).min(1.0)
+                (estimate::row_set_size(subquery) / self.values(p)).min(1.0)
             }
             Bound::IsNull { operand, negated } => match (column(operand), negated) {
                 (Some(_), true) => 1.0,
@@ -353,15 +331,65 @@ impl<'a> Problem<'a> {
             _ => 0.5,
         }
     }
+}
+
+impl<'a> Problem<'a> {
+    pub(in crate::sql) fn new(
+        sources: &'a [Source],
+        starts: &'a [usize],
+        layout: &'a Layout,
+        conjuncts: &'a [Conjunct],
+        lengths: &[u64],
+        collations: &'a Collations,
+    ) -> Self {
+        let written = layout.written();
+        let at = places(layout, &written, conjuncts)
+            .into_iter()
+            .map(|p| matches!(p, Place::At(_)))
+            .collect();
+        let guess = Guess::new(sources, starts, lengths, collations);
+        let shares = conjuncts.iter().map(|c| guess.share(&c.bound)).collect();
+        let costs: Vec<f64> = (conjuncts.iter())
+            .map(|c| estimate::conjunct_cost(&c.bound))
+            .collect();
+        let costly = costs.iter().any(|&c| c > 0.0);
+        Self {
+            guess,
+            layout,
+            conjuncts,
+            at,
+            shares,
+            costs,
+            costly,
+        }
+    }
+
+    /// What evaluating the conjuncts `list` of the table at `t`, in turn, costs on `rows`
+    /// rows, the tables `before` read before it (`docs/sql-estimate-plan.md`, section 7):
+    /// each one's runs of correlated subqueries for each row that the conjuncts before it
+    /// keep.
+    fn evaluated(&self, list: &[usize], t: usize, before: &[bool], rows: f64) -> f64 {
+        if !self.costly {
+            return 0.0;
+        }
+        estimate::evaluated(list, &self.costs, rows, |prefix| {
+            self.weighed(prefix, t, before)
+        })
+    }
+
+    /// What the estimate takes of the join's sources.
+    pub(in crate::sql) fn guess(&self) -> &Guess<'a> {
+        &self.guess
+    }
 
     /// The index a read of the table at `t` takes over the conjuncts `list`, if it is a
     /// table of the partition and one takes anything.
     fn looked(&self, t: usize, list: &[usize]) -> Option<Looked> {
-        let Source::Table(table, _) = &self.sources[t] else {
+        let Source::Table(table, _) = &self.guess.sources[t] else {
             return None;
         };
         let bounds: Vec<&Bound> = list.iter().map(|&i| &self.conjuncts[i].bound).collect();
-        index::look_up(table, self.starts[t], self.collations, &bounds)
+        index::look_up(table, self.guess.starts[t], self.guess.collations, &bounds)
     }
 
     /// What the conjunct at `i` weighs among `list`, the conjuncts of one place or one read
@@ -415,7 +443,8 @@ impl<'a> Problem<'a> {
 
     /// What one read of an index's ranges costs, and the rows it gives, for the table at
     /// `t` and the conjuncts `list` it was looked at over, the tables `before` read before
-    /// it: a set taken as [`SET_VALUES`] ranges, its share as an `IN`'s, though it stays in
+    /// it: a set taken as as many ranges as it is estimated to hold, its share as an
+    /// `IN`'s, though it stays in
     /// the filter.
     fn ranges_cost(
         &self,
@@ -424,28 +453,25 @@ impl<'a> Problem<'a> {
         looked: &Looked,
         before: &[bool],
     ) -> (f64, f64) {
-        let length = self.lengths[t];
+        let length = self.guess.lengths[t];
         let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
-        let answered = self.weighed(&answered, t, before);
-        let mut given = length * answered;
+        let mut answered = self.weighed(&answered, t, before);
         let mut ranges = looked.ranges as f64;
         if looked.set {
-            ranges *= SET_VALUES as f64;
-            let set = (looked.templates.iter())
-                .find(|t| matches!(t.form, index::Form::Set { .. } | index::Form::RowSet { .. }))
-                .expect("a set's template");
-            given *= (SET_VALUES as f64 / self.values(self.starts[t] + set.column)).min(1.0);
+            let (column, size) = estimate::set_of(&looked.templates).expect("a set's template");
+            ranges *= size;
+            let values = self.guess.values(self.guess.starts[t] + column);
+            answered *= (size / values).min(1.0);
         }
-        if looked.unique {
-            given = given.min(ranges);
-        }
-        let cost = SEARCH * ranges + (BY_ID * given).min(length);
-        (cost, given)
+        let given = gathered(length, answered, ranges, looked.unique);
+        (read_cost(length, Some(ranges), given), given)
     }
 
     /// What the table at `t` costs read in its place, after the tables `before`, `outer`
-    /// rows reaching it.
-    fn step(&self, t: usize, before: &[bool], outer: f64) -> Costed {
+    /// rows reaching it: by the cheaper of its reads, or, where `force` says, looked up
+    /// wherever an index answers a conjunct with an outer column (`Some(true)`) or held
+    /// (`Some(false)`), as a test's reads give them.
+    fn step(&self, t: usize, before: &[bool], outer: f64, force: Option<bool>) -> Costed {
         let first = !before.iter().any(|&b| b);
         // A conjunct is weighed where it is placed, by what it reads and what it waits for
         // (`docs/sql-proofs-plan.md`, section 13); one that waits is no table's own.
@@ -467,29 +493,59 @@ impl<'a> Problem<'a> {
             })
             .collect();
         let share = |list: &[usize]| self.weighed(list, t, before);
-        let length = self.lengths[t];
+        let length = self.guess.lengths[t];
         let rows = length * share(&at);
-        let read_once = match self.looked(t, &own) {
-            Some(looked) => self.ranges_cost(t, &own, &looked, before).0,
-            None => length,
+        let (read_once, once_gathered, once_unique, once_answered) = match self.looked(t, &own) {
+            Some(looked) => {
+                let (cost, given) = self.ranges_cost(t, &own, &looked, before);
+                let answered: Vec<usize> = looked.answered.iter().map(|&i| own[i]).collect();
+                (cost, given, looked.unique, answered)
+            }
+            None => (read_cost(length, None, length), length, false, Vec::new()),
         };
+        // What the conjuncts a read leaves cost (`docs/sql-estimate-plan.md`, section 7):
+        // the table's own, its filter, on the rows the read gathers; the rest, joining it to
+        // the tables before, on the rows the filter keeps for each outer row.
+        let left = |list: &[usize], answered: &[usize]| -> Vec<usize> {
+            (list.iter().copied())
+                .filter(|i| !answered.contains(i))
+                .collect()
+        };
+        let joining: Vec<usize> = (at.iter().copied()).filter(|i| !own.contains(i)).collect();
+        let own_filter = left(&own, &once_answered);
         if first {
+            // A first table's filter is every conjunct at it the read leaves.
+            let filter = left(&at, &once_answered);
+            let filtering = self.evaluated(&filter, t, before, once_gathered);
             return Costed {
-                cost: read_once,
+                cost: read_once + filtering,
                 rows,
                 lookup: false,
+                gathered: once_gathered,
+                unique: once_unique,
+                each: false,
             };
         }
         let held_rows = length * share(&own);
-        let held = if held_rows * ROW_BYTES as f64 > HOLD_BYTES as f64 {
-            outer * read_once
+        let again = held_rows * ROW_BYTES as f64 > HOLD_BYTES as f64;
+        let filtering = self.evaluated(&own_filter, t, before, once_gathered);
+        let joined = self.evaluated(&joining, t, before, held_rows * outer);
+        let held = if again {
+            outer * (read_once + filtering) + joined
         } else {
-            read_once + TRY * held_rows * outer
+            read_once + filtering + TRY * held_rows * outer + joined
         };
-        if let Some(looked) = self.looked(t, &at).filter(|l| l.outer) {
-            let (per, _) = self.ranges_cost(t, &at, &looked, before);
-            let cost = outer * per;
-            if cost <= held {
+        if force != Some(false)
+            && let Some(looked) = self.looked(t, &at).filter(|l| l.outer)
+        {
+            let (per, given) = self.ranges_cost(t, &at, &looked, before);
+            let answered: Vec<usize> = looked.answered.iter().map(|&i| at[i]).collect();
+            let filter = left(&own, &answered);
+            let filtered = given * self.weighed(&filter, t, before);
+            let evaluated = self.evaluated(&filter, t, before, given)
+                + self.evaluated(&left(&joining, &answered), t, before, filtered);
+            let cost = outer * (per + evaluated);
+            if cost <= held || force == Some(true) {
                 let rows = if looked.unique {
                     rows.min(looked.ranges as f64)
                 } else {
@@ -499,6 +555,9 @@ impl<'a> Problem<'a> {
                     cost,
                     rows,
                     lookup: true,
+                    gathered: given,
+                    unique: looked.unique,
+                    each: true,
                 };
             }
         }
@@ -506,6 +565,9 @@ impl<'a> Problem<'a> {
             cost: held,
             rows,
             lookup: false,
+            gathered: once_gathered,
+            unique: once_unique,
+            each: again,
         }
     }
 
@@ -526,30 +588,70 @@ impl<'a> Problem<'a> {
     /// The cost of the loops in `order`, each table's read as the estimate chooses it,
     /// and whether each source, in the order written, is looked up.
     pub(in crate::sql) fn costed(&self, order: &[usize]) -> (f64, Vec<bool>) {
+        let costing = self.costed_as(order, None);
+        let mut looked_up = vec![false; self.guess.sources.len()];
+        for (&t, (_, step)) in order.iter().zip(&costing.steps) {
+            looked_up[t] = step.lookup;
+        }
+        (costing.cost, looked_up)
+    }
+
+    /// The loops in `order` as the estimate costs them (`docs/sql-estimate-plan.md`,
+    /// section 5): each table's read as the estimate chooses it, or, where `reads` says, as
+    /// a test gives them (each source, in the order written, looked up wherever it can be,
+    /// or held); what they cost, the rows after the last table, and each step.
+    pub(in crate::sql) fn costed_as(&self, order: &[usize], reads: Option<&[bool]>) -> Costing {
         let spans = self.group_spans(order);
-        let mut before = vec![false; self.sources.len()];
-        let mut looked_up = vec![false; self.sources.len()];
+        let mut before = vec![false; self.guess.sources.len()];
         let (mut rows, mut cost) = (1.0, 0.0);
+        let mut steps = Vec::with_capacity(order.len());
         let mut entering = vec![0.0; spans.len()];
+        // A fill's conjuncts that cost anything (`docs/sql-estimate-plan.md`, section 7):
+        // its `before` for the rows that reach the group, its `after` for those that leave
+        // it.
+        let fills: Vec<(Vec<usize>, Vec<usize>)> = match self.costly {
+            false => Vec::new(),
+            true => {
+                let places = places(self.layout, order, self.conjuncts);
+                (0..spans.len())
+                    .map(|g| {
+                        let at = |want: Place| -> Vec<usize> {
+                            (0..places.len()).filter(|&i| places[i] == want).collect()
+                        };
+                        (at(Place::Before(g)), at(Place::Waits(g)))
+                    })
+                    .collect()
+            }
+        };
         for (p, &t) in order.iter().enumerate() {
             for (g, span) in spans.iter().enumerate() {
                 if span.0 == p {
                     entering[g] = rows;
+                    if let Some((before_list, _)) = fills.get(g) {
+                        let fill = self.evaluated(before_list, usize::MAX, &before, rows);
+                        cost = (cost + fill).min(MOST);
+                    }
                 }
             }
-            let step = self.step(t, &before, rows);
-            cost += step.cost;
-            rows *= step.rows;
-            looked_up[t] = step.lookup;
+            let step = self.step(t, &before, rows, reads.map(|r| r[t]));
+            steps.push((rows, step));
+            // Held to the most an estimate holds, so that a join of many tables gives
+            // no infinity (`estimate::MOST`).
+            cost = (cost + step.cost).min(MOST);
+            rows = (rows * step.rows).min(MOST);
             before[t] = true;
             for (g, span) in spans.iter().enumerate() {
                 if span.1 == p {
                     // After a group, never fewer rows than reached it.
                     rows = f64::max(rows, entering[g]);
+                    if let Some((_, after)) = fills.get(g) {
+                        let fill = self.evaluated(after, usize::MAX, &before, rows);
+                        cost = (cost + fill).min(MOST);
+                    }
                 }
             }
         }
-        (cost, looked_up)
+        Costing { cost, rows, steps }
     }
 
     /// Whether each source, in the order written, is looked up in the loops `order`.
@@ -560,7 +662,7 @@ impl<'a> Problem<'a> {
     /// The order of the loops the estimate chooses: each run ordered for its own cost,
     /// the runs in the order of the loops.
     pub(in crate::sql) fn order(&self) -> Vec<usize> {
-        let n = self.sources.len();
+        let n = self.guess.sources.len();
         let segment_of = |w: usize| {
             (self.layout.segments.iter())
                 .position(|s| match s {
@@ -587,7 +689,7 @@ impl<'a> Problem<'a> {
             }
             match segment {
                 Segment::Outer(t) => {
-                    rows *= self.step(*t, &before, rows).rows;
+                    rows = (rows * self.step(*t, &before, rows, None).rows).min(MOST);
                     before[*t] = true;
                     order.push(*t);
                 }
@@ -641,10 +743,14 @@ impl<'a> Problem<'a> {
                 if mask & (1 << i) != 0 || !self.may_place(run, i, |j| mask & (1 << j) != 0) {
                     continue;
                 }
-                let step = self.step(t, &placed, after);
+                let step = self.step(t, &placed, after, None);
                 let mut next = order.clone();
                 next.push(t);
-                let candidate = (cost + step.cost, after * step.rows, next);
+                let candidate = (
+                    (cost + step.cost).min(MOST),
+                    (after * step.rows).min(MOST),
+                    next,
+                );
                 let slot = &mut best[mask | (1 << i)];
                 let better = match slot {
                     None => true,
@@ -672,7 +778,7 @@ impl<'a> Problem<'a> {
                 if done[i] || !self.may_place(run, i, |j| done[j]) {
                     continue;
                 }
-                let step = self.step(t, &placed, after);
+                let step = self.step(t, &placed, after, None);
                 if best.is_none_or(|(_, b)| step.cost < b.cost) {
                     best = Some((i, step));
                 }
@@ -681,7 +787,7 @@ impl<'a> Problem<'a> {
             done[i] = true;
             placed[run[i]] = true;
             order.push(run[i]);
-            after *= step.rows;
+            after = (after * step.rows).min(MOST);
         }
         (order, after)
     }

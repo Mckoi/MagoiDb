@@ -32,11 +32,12 @@ fn the_plan_of_a_delete() {
         plan(&tx, "DELETE FROM t WHERE id = 5"),
         "Delete { table: Table(\"t\"), access: Index { index: \"t_pkey\", ranges: [Range { \
          from: Included([Integer(5)]), to: Included([Integer(5)]) }], ids: Any }, filter: \
-         None, order: [], window: None }"
+         None, order: [], window: None, estimate: NONE }"
     );
     assert_eq!(
         plan(&tx, "DELETE FROM t"),
-        "Delete { table: Table(\"t\"), access: Scan, filter: None, order: [], window: None }"
+        "Delete { table: Table(\"t\"), access: Scan, filter: None, order: [], window: None, \
+         estimate: NONE }"
     );
     let debug = plan(&tx, "DELETE FROM t WHERE id > 2 AND v = 'x'");
     assert!(
@@ -48,7 +49,7 @@ fn the_plan_of_a_delete() {
         plan(&tx, "DELETE FROM t WHERE v = 'x'"),
         "Delete { table: Table(\"t\"), access: Scan, filter: Some(Compare { op: Eq, left: \
          Column(1), right: Const(Text(\"x\")), by: Index(Some(\"binary\")), span: Span { \
-         start: 20, end: 27 } }), order: [], window: None }"
+         start: 20, end: 27 } }), order: [], window: None, estimate: NONE }"
     );
 }
 

@@ -372,6 +372,49 @@ fn check(reads: &impl Reads, table: &Table, rows: &Rows, rng: &mut Rng) {
             reversed,
             "index {name} backwards from {from:?} to {to:?}"
         );
+        assert_eq!(
+            reads.count(
+                table,
+                name,
+                from.as_ref().map(Vec::as_slice),
+                to.as_ref().map(Vec::as_slice)
+            ),
+            reversed.len() as u64,
+            "index {name} counted from {from:?} to {to:?}"
+        );
+        // The bounds crossed: nothing between them.
+        if let (Bound::Included(_) | Bound::Excluded(_), Bound::Included(_) | Bound::Excluded(_)) =
+            (&from, &to)
+        {
+            let crossed = reads.count(
+                table,
+                name,
+                to.as_ref().map(Vec::as_slice),
+                from.as_ref().map(Vec::as_slice),
+            );
+            let between = reads
+                .range(
+                    table,
+                    name,
+                    to.as_ref().map(Vec::as_slice),
+                    from.as_ref().map(Vec::as_slice),
+                )
+                .len() as u64;
+            assert_eq!(
+                crossed, between,
+                "index {name} counted from {to:?} to {from:?}"
+            );
+        }
+        // An empty key is equal to every row.
+        let empty: &[Value] = &[];
+        assert_eq!(
+            reads.count(table, name, Bound::Included(empty), Bound::Included(empty)),
+            order.len() as u64
+        );
+        assert_eq!(
+            reads.count(table, name, Bound::Excluded(empty), Bound::Unbounded),
+            0
+        );
         let from_key: Vec<u64> = order
             .iter()
             .copied()
@@ -402,6 +445,7 @@ trait Reads {
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
     ) -> Vec<u64>;
+    fn count(&self, table: &Table, index: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> u64;
     fn len(&self, table: &Table, index: &str) -> u64;
     fn at(&self, table: &Table, index: &str, position: u64) -> Option<u64>;
 }
@@ -421,6 +465,9 @@ impl Reads for crate::model::tables::Tx<Sim> {
         to: Bound<&[Value]>,
     ) -> Vec<u64> {
         ids(self.index_range_rev(t, i, from, to))
+    }
+    fn count(&self, t: &Table, i: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> u64 {
+        self.index_count(t, i, from, to).unwrap()
     }
     fn len(&self, table: &Table, index: &str) -> u64 {
         self.index_len(table, index).unwrap()
@@ -445,6 +492,9 @@ impl Reads for crate::model::tables::View<Sim> {
         to: Bound<&[Value]>,
     ) -> Vec<u64> {
         ids(self.index_range_rev(t, i, from, to))
+    }
+    fn count(&self, t: &Table, i: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> u64 {
+        self.index_count(t, i, from, to).unwrap()
     }
     fn len(&self, table: &Table, index: &str) -> u64 {
         self.index_len(table, index).unwrap()
@@ -778,7 +828,61 @@ fn nulls_sort_first_and_many_may_share_a_unique_index() {
         model_err(tx.insert(&t, &[Value::Integer(i64::MIN)])),
         Error::Duplicate { row, .. } if row == min
     ));
+    // A count of the NULLs, of what follows them, and of a range that crosses.
+    let null: &[Value] = &[Value::Null];
+    let one_key: &[Value] = &[Value::Integer(1)];
+    let count = |from, to| tx.index_count(&t, "v", from, to).unwrap();
+    assert_eq!(count(Bound::Included(null), Bound::Included(null)), 2);
+    assert_eq!(count(Bound::Excluded(null), Bound::Unbounded), 2);
+    assert_eq!(count(Bound::Unbounded, Bound::Excluded(one_key)), 3);
+    assert_eq!(count(Bound::Included(one_key), Bound::Included(null)), 0);
     tx.commit().unwrap();
+}
+
+/// A count refuses what a range refuses, on a transaction and on a view.
+#[test]
+fn a_count_is_refused_as_a_range_is() {
+    let (_c, _magoi, db) = setup_tables("tables_indexes_count_refused");
+    let mut tx = db.begin().unwrap();
+    let t = tx
+        .create_table(&TableDef {
+            name: "t",
+            columns: &[Column::new("k", Type::Text).not_null()],
+            indexes: &[Index::primary("pk", &["k"])],
+        })
+        .unwrap();
+    tx.insert(&t, &[Value::text("a")]).unwrap();
+    let wrong: &[Value] = &[Value::Integer(1)];
+    let long: &[Value] = &[Value::text("a"), Value::Null];
+    let head = tx.commit().unwrap();
+    let view = db.view_at(head.index).unwrap();
+    let tx = db.begin().unwrap();
+    for (from, to) in [
+        (Bound::Included(wrong), Bound::Unbounded),
+        (Bound::Unbounded, Bound::Excluded(long)),
+    ] {
+        assert_eq!(
+            format!("{:?}", model_err(tx.index_count(&t, "pk", from, to))),
+            format!("{:?}", model_err(tx.index_range(&t, "pk", from, to)))
+        );
+        assert_eq!(
+            format!("{:?}", model_err(view.index_count(&t, "pk", from, to))),
+            format!("{:?}", model_err(view.index_range(&t, "pk", from, to)))
+        );
+    }
+    assert!(matches!(
+        model_err(tx.index_count(&t, "nope", Bound::Unbounded, Bound::Unbounded)),
+        Error::NoIndex(name) if name == "nope"
+    ));
+    assert!(matches!(
+        model_err(view.index_count(&t, "nope", Bound::Unbounded, Bound::Unbounded)),
+        Error::NoIndex(name) if name == "nope"
+    ));
+    assert_eq!(
+        view.index_count(&t, "pk", Bound::Unbounded, Bound::Unbounded)
+            .unwrap(),
+        1
+    );
 }
 
 #[test]

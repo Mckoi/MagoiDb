@@ -27,12 +27,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::choose::Guess;
+use super::estimate::{self, Estimate, Note};
 use super::index::{Form, Operand, Template};
 use super::join::{self, Conjunct, Joined};
 use super::proofs::{self, Holder};
 use super::{
     Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Rows, Source, Union, Window,
-    conditions, from, group, order,
+    conditions, from, group, numbers, order,
 };
 use crate::magoi::Connector;
 use crate::model::tables::Collations;
@@ -253,30 +255,34 @@ pub(in crate::sql) type Done = BTreeSet<usize>;
 /// the planner made before it was cut. `done` is the statement's. `once` says whether the
 /// query runs once a statement (`docs/sql-from-merge-plan.md`, section 3): a statement's
 /// own, an uncorrelated subquery's and a subquery in `FROM`'s do; a correlated subquery's
-/// runs for each row.
+/// runs for each row. `estimated` says whether its blocks are estimated
+/// (`docs/sql-estimate-plan.md`, section 3): a subquery's always are, a statement's own
+/// under `EXPLAIN ESTIMATE` alone, and none where the choices say none may be.
 pub(super) fn read<C: Connector>(
     cx: &Cx<'_, C>,
     blocks: Blocks,
     done: &mut Done,
     once: bool,
+    estimated: bool,
 ) -> Result<Node, Error> {
     match blocks {
-        Blocks::One(block) => read_block(cx, *block, done, false, once),
-        Blocks::Compound(compound) => read_compound(cx, *compound, done, once),
+        Blocks::One(block) => read_block(cx, *block, done, false, once, estimated),
+        Blocks::Compound(compound) => read_compound(cx, *compound, done, once, estimated),
     }
 }
 
 /// The reads of a compound's arms, each in turn with the choices a subquery takes (an
 /// order given and the lengths given are a statement's of one `SELECT`), then of the
 /// subqueries of its sort keys, and the [`Node::Union`] of them. Each arm runs as often as
-/// the compound does (`runs_once`). Not inlined: it sits under every level of subqueries
-/// that are compounds.
+/// the compound does (`runs_once`), and is estimated where it is. Not inlined: it sits
+/// under every level of subqueries that are compounds.
 #[inline(never)]
 fn read_compound<C: Connector>(
     cx: &Cx<'_, C>,
     compound: Compound,
     done: &mut Done,
     runs_once: bool,
+    estimated: bool,
 ) -> Result<Node, Error> {
     let choices = cx.choices.for_subqueries();
     let arm_cx = Cx {
@@ -296,10 +302,14 @@ fn read_compound<C: Connector>(
     } = compound;
     let mut nodes = Vec::with_capacity(arms.len());
     for arm in arms {
-        nodes.push(read_block(&arm_cx, arm, done, true, runs_once)?);
+        nodes.push(read_block(&arm_cx, arm, done, true, runs_once, estimated)?);
     }
     let keys = order.iter_mut().map(|k| &mut k.value).collect();
     finish_all(cx, keys, (Vec::new(), Holder::Kept), done, &Seen::default())?;
+    let estimate = match estimated && cx.choices.estimates() {
+        true => estimate::compound(&nodes, &order, window, runs_once),
+        false => Estimate::NONE,
+    };
     Ok(Node::Union(Box::new(Union {
         arms: nodes,
         once,
@@ -307,6 +317,7 @@ fn read_compound<C: Connector>(
         output,
         order,
         window,
+        estimate,
     })))
 }
 
@@ -314,8 +325,8 @@ fn read_compound<C: Connector>(
 /// its sources. An `arm` of a compound is marked again, after its pass, to read in row id
 /// order by `union::kept`'s rule (`docs/sql-proofs-plan.md`, section 3): one source, no
 /// grouping, no `DISTINCT`, which the pass may have made it. Whether the block runs `once`
-/// a statement is the pass's to read. Not inlined, and holding little: it sits under every
-/// level of subqueries.
+/// a statement is the pass's to read, and whether it is `estimated` its reads'. Not
+/// inlined, and holding little: it sits under every level of subqueries.
 #[inline(never)]
 fn read_block<C: Connector>(
     cx: &Cx<'_, C>,
@@ -323,6 +334,7 @@ fn read_block<C: Connector>(
     done: &mut Done,
     arm: bool,
     once: bool,
+    estimated: bool,
 ) -> Result<Node, Error> {
     pass(cx.choices, cx.tx.db().collations(), &mut block, arm, once);
     if arm {
@@ -330,10 +342,11 @@ fn read_block<C: Connector>(
             block.sources.len() == 1 && block.group.is_none() && block.distinct.is_none();
     }
     finish(cx, &mut block, done)?;
+    let estimated = estimated && cx.choices.estimates();
     if block.sources.len() > 1 {
-        return join::read(cx, block);
+        return join::read(cx, block, estimated, once);
     }
-    Ok(one(cx, block))
+    one(cx, block, estimated, once)
 }
 
 /// The pass (section 7): between a block's bind half and its [`finish`], the place where
@@ -405,7 +418,8 @@ struct Seen<'a> {
 /// The reads of every subquery `block` holds (section 6): in its items, each conjunct, the
 /// keys of its grouping, each aggregate's argument, its `HAVING` and its sort keys, and in
 /// `FROM` among its sources; each read with the choices of section 5, its plan put in its
-/// `node` and its blocks dropped. Not inlined: it sits under every level of subqueries.
+/// `node` and its blocks dropped, each estimated. Not inlined: it sits under every level of
+/// subqueries.
 #[inline(never)]
 fn finish<C: Connector>(cx: &Cx<'_, C>, block: &mut Block, done: &mut Done) -> Result<(), Error> {
     let from = holder_in_from(block);
@@ -530,7 +544,7 @@ fn finish_all<'a, C: Connector>(
                 }
                 read_once(id, done);
                 // Made once a statement, wherever it stands.
-                derived.node = read(cx, blocks, done, true)?;
+                derived.node = read_derived(cx, blocks, done)?;
             }
             Slot::Boxed {
                 node,
@@ -546,8 +560,9 @@ fn finish_all<'a, C: Connector>(
                             proofs::unread(&mut blocks, holder);
                         }
                         read_once(id, done);
-                        let mut plan = read(&inner, blocks, done, once)?;
+                        let mut plan = read(&inner, blocks, done, once, true)?;
                         if holder == Holder::Exists {
+                            estimate::under_exists(&mut plan);
                             existing(&mut plan);
                         }
                         plan
@@ -597,7 +612,7 @@ fn finish_all<'a, C: Connector>(
                             .collect();
                         finish_all(cx, captured, (Vec::new(), Holder::Kept), done, &seen)?;
                         read_once(id, done);
-                        subquery.node = read(&inner, blocks, done, once)?;
+                        subquery.node = read(&inner, blocks, done, once, true)?;
                         first.subquery.clone()
                     }
                 };
@@ -610,6 +625,27 @@ fn finish_all<'a, C: Connector>(
         }
     }
     Ok(())
+}
+
+/// The reads of `blocks`, a subquery in `FROM`'s, with the choices of the block it stands
+/// in, `Cx::in_from` set: the lengths a test gives are that block's own sources', which no
+/// block inside reads (found by the review of the build: a block of one table took the
+/// first of them for its own), and the choices are otherwise the same, so that what they
+/// say of the blocks inside (whether one is estimated, merged or dropped) is as it was
+/// (the verification of the review's fixes: with the lengths taken out of the choices, it
+/// was not). Not inlined, so that `finish_all`'s frame, under every level of subqueries,
+/// holds nothing of it.
+#[inline(never)]
+fn read_derived<C: Connector>(
+    cx: &Cx<'_, C>,
+    blocks: Blocks,
+    done: &mut Done,
+) -> Result<Node, Error> {
+    let cx = Cx {
+        in_from: true,
+        ..*cx
+    };
+    read(&cx, blocks, done, true, true)
 }
 
 /// Notes that the subquery of number `id` is read, once in a statement.
@@ -677,7 +713,7 @@ pub(in crate::sql) fn is_finished(node: &Node) -> bool {
                 None => {}
             }
         } else if let Some(node) = nodes.pop() {
-            if !node_parts(node, &mut nodes, &mut bounds, &mut subqueries) {
+            if !node_parts(node, &mut nodes, &mut bounds, &mut subqueries, true) {
                 return false;
             }
         } else {
@@ -686,14 +722,16 @@ pub(in crate::sql) fn is_finished(node: &Node) -> bool {
     }
 }
 
-/// Pushes what `node` holds to the lists of [`is_finished`]: its plans, its expressions and
+/// Pushes what `node` holds to the lists of [`is_finished`]: its plans (a subquery in
+/// `FROM`'s where `into_from`; `estimate::subquery_costs` enters none), its expressions and
 /// the subqueries its made reads' templates hold; false for a subquery in `FROM` that
 /// holds its blocks still.
-fn node_parts<'a>(
+pub(super) fn node_parts<'a>(
     node: &'a Node,
     nodes: &mut Vec<&'a Node>,
     bounds: &mut Vec<&'a Bound>,
     subqueries: &mut Vec<&'a Subquery>,
+    into_from: bool,
 ) -> bool {
     match node {
         Node::Query {
@@ -707,8 +745,8 @@ fn node_parts<'a>(
         } => {
             access_parts(a, subqueries);
             bounds.extend(filter.as_ref());
-            tail_parts(output, order, group.as_ref(), bounds);
-            source_parts(s, nodes)
+            tail_parts(output, order, group.as_deref(), bounds);
+            source_parts(s, nodes, into_from)
         }
         Node::Join {
             steps,
@@ -720,7 +758,7 @@ fn node_parts<'a>(
         } => {
             let mut finished = true;
             for step in steps {
-                finished &= source_parts(&step.source, nodes);
+                finished &= source_parts(&step.source, nodes, into_from);
                 match &step.read {
                     Reading::Held {
                         access: a,
@@ -744,7 +782,7 @@ fn node_parts<'a>(
             for fill in fills {
                 bounds.extend(fill.before.as_ref().into_iter().chain(fill.after.as_ref()));
             }
-            tail_parts(output, order, group.as_ref(), bounds);
+            tail_parts(output, order, group.as_deref(), bounds);
             finished
         }
         Node::Union(union) => {
@@ -791,11 +829,11 @@ fn node_parts<'a>(
     }
 }
 
-/// A source's plan, for [`node_parts`]: false for a subquery in `FROM` that holds its
-/// blocks still.
-fn source_parts<'a>(source: &'a Source, nodes: &mut Vec<&'a Node>) -> bool {
+/// A source's plan, for [`node_parts`], where `into_from`: false for a subquery in `FROM`
+/// that holds its blocks still.
+fn source_parts<'a>(source: &'a Source, nodes: &mut Vec<&'a Node>, into_from: bool) -> bool {
     match source {
-        Source::Derived(derived) => {
+        Source::Derived(derived) if into_from => {
             nodes.push(&derived.node);
             derived.bound.is_none()
         }
@@ -856,9 +894,17 @@ fn tail_parts<'a>(
 /// to its keys and its window ([`order::access`]); the rows under a grouping or a `SELECT
 /// DISTINCT` are read in row id order, and nothing of the tail reaches the read
 /// (`docs/sql-aggregates-plan.md`), a `HAVING`'s conjuncts on a key first moved to the
-/// `WHERE`; and an arm `by_row_id` reads in row id order.
+/// `WHERE`; and an arm `by_row_id` reads in row id order. Where it is `estimated`, its
+/// source's length is gathered (one `Tx::index_len`, or the length a test gives) and its
+/// plan holds its estimate (`docs/sql-estimate-plan.md`, section 5): where it runs `once`
+/// a statement, what its uncorrelated subqueries cost, once each, with it (section 7).
 #[inline(never)]
-fn one<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Node {
+fn one<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: Block,
+    estimated: bool,
+    once: bool,
+) -> Result<Node, Error> {
     let Block {
         sources,
         conjuncts,
@@ -873,11 +919,32 @@ fn one<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Node {
     let source = sources.into_iter().next().expect("a block has a source");
     let collations = cx.tx.db().collations();
     let rewrites = cx.choices.rewrites();
+    let lengths = match (estimated, cx.lengths()) {
+        (false, _) => None,
+        (true, Some(given)) => Some(given.to_vec()),
+        (true, None) => Some(numbers::gather(cx.tx, std::slice::from_ref(&source))?.lengths),
+    };
+    let guess = (lengths.as_ref())
+        .map(|lengths| Guess::new(std::slice::from_ref(&source), &[0], lengths, collations));
+    let width = source.width();
+    let values = |p: usize| (p < width).then(|| guess.as_ref().map_or(1.0, |g| g.values(p)));
     // A system table has no index, and is always scanned; so is every table of the
     // reference.
     let table = match &source {
         Source::Table(table, _) if !cx.choices.scanned() => Some(table),
         _ => None,
+    };
+    // What the block's uncorrelated subqueries cost, once each, where it runs once.
+    let uncorrelated = match estimated && once {
+        true => {
+            let mut roots = (conjuncts.iter().map(|c| &c.bound))
+                .chain(output.iter().map(|o| &o.value))
+                .chain(order.iter().map(|k| &k.value))
+                .chain(group.iter().flat_map(group_roots));
+            estimate::subquery_costs(&mut roots, false)
+                + estimate::derived_costs(std::slice::from_ref(&source))
+        }
+        false => 0.0,
     };
     // The filter the binder made: the conjuncts are its top `AND` split.
     let mut filter = join::and(conjuncts.into_iter().map(|c| c.bound).collect());
@@ -886,25 +953,63 @@ fn one<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Node {
         if rewrites && let Some(group) = &mut group {
             conditions::having(group, &mut filter, source.columns().len());
         }
-        let picked = conditions::picked(table, collations, filter, rewrites);
-        return Node::Query {
+        let picked = conditions::picked(table, collations, filter, rewrites, guess.as_ref());
+        let read = picked.read;
+        let estimate = match read.is_none() {
+            true => Note::NONE,
+            false => {
+                let tail = estimate::Tail {
+                    group: group.as_ref(),
+                    distinct: distinct.is_some(),
+                    output: &output,
+                    order: &order,
+                    window,
+                };
+                let mut estimate = estimate::block(read.kept, read.cost, tail, values);
+                estimate.pay_once(uncorrelated);
+                Note::of(read.gathered, estimate)
+            }
+        };
+        return Ok(Node::Query {
             access: group::in_row_id_order(picked.access),
             filter: picked.filter,
             source,
             output,
             order,
             window,
-            group,
+            group: group.map(Box::new),
             distinct,
-        };
+            estimate,
+        });
     }
-    let picked = conditions::picked(table, collations, filter, rewrites);
+    let picked = conditions::picked(table, collations, filter, rewrites, guess.as_ref());
+    let mut read = picked.read;
+    let scanned = picked.access == Access::Scan;
     let (access, filter, order) = order::access(table, collations, picked, order, window);
+    // A scan the order's index took the place of is that index read whole.
+    if !read.is_none() && scanned && access != Access::Scan {
+        read.through_whole_index();
+    }
+    let estimate = match read.is_none() {
+        true => Note::NONE,
+        false => {
+            let tail = estimate::Tail {
+                group: None,
+                distinct: false,
+                output: &output,
+                order: &order,
+                window,
+            };
+            let mut estimate = estimate::block(read.kept, read.cost, tail, values);
+            estimate.pay_once(uncorrelated);
+            Note::of(read.gathered, estimate)
+        }
+    };
     let access = match by_row_id {
         true => group::in_row_id_order(access),
         false => access,
     };
-    Node::Query {
+    Ok(Node::Query {
         source,
         access,
         filter,
@@ -913,5 +1018,41 @@ fn one<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Node {
         window,
         group: None,
         distinct: None,
+        estimate,
+    })
+}
+
+/// The expressions of a grouping: its keys, its aggregates' arguments and its `HAVING`.
+fn group_roots(group: &Group) -> impl Iterator<Item = &Bound> {
+    (group.keys.iter().map(|k| &k.value))
+        .chain(group.aggregates.iter().filter_map(|a| a.arg.as_ref()))
+        .chain(group.having.as_ref())
+}
+
+/// The estimate of a read of one table, `read`, for an `UPDATE` or a `DELETE` under
+/// `EXPLAIN ESTIMATE` (`docs/sql-estimate-plan.md`, section 8): what it gathers, and its
+/// rows and cost as a block's of no tail but its sort keys and its window; what its
+/// `uncorrelated` subqueries cost, once each, and `per_row`, an `UPDATE`'s assignments'
+/// correlated subqueries, for each row it writes.
+pub(super) fn write_estimate(
+    read: estimate::Read,
+    order: &[Key],
+    window: Option<Window>,
+    uncorrelated: f64,
+    per_row: f64,
+) -> Note {
+    if read.is_none() {
+        return Note::NONE;
     }
+    let tail = estimate::Tail {
+        group: None,
+        distinct: false,
+        output: &[],
+        order,
+        window,
+    };
+    let mut estimate = estimate::block(read.kept, read.cost, tail, |_| None);
+    estimate.pay_once(uncorrelated);
+    estimate.cost += estimate.rows * per_row;
+    Note::of(read.gathered, estimate)
 }

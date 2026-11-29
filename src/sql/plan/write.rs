@@ -31,8 +31,10 @@ use sqlparse::ast::{
 };
 
 use super::block::{self, Done};
+use super::choose::Guess;
+use super::estimate::{self, Note};
 use super::{
-    Access, Choices, Cx, Key, Node, Planned, Rows, Target, Window, conditions, order, query,
+    Access, Cx, Key, Node, Planned, Rows, Source, Target, Window, conditions, numbers, order, query,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
@@ -103,7 +105,13 @@ pub(super) fn insert<C: Connector>(
                 taken[p] = Some(i);
             }
             Rows::Query {
-                query: Box::new(block::read(cx, blocks, &mut Done::new(), true)?),
+                query: Box::new(block::read(
+                    cx,
+                    blocks,
+                    &mut Done::new(),
+                    true,
+                    cx.estimate,
+                )?),
                 places: taken,
             }
         }
@@ -164,7 +172,8 @@ pub(super) fn update<C: Connector>(
     roots.extend(filter.as_mut());
     roots.extend(order.iter_mut().map(|k| &mut k.value));
     block::finish_exprs(cx, roots, &mut Done::new())?;
-    let read = read(&table, collations, filter, (order, window), cx.choices);
+    let values: Vec<&Bound> = set.iter().map(|(_, value)| value).collect();
+    let read = read(cx, &table, filter, (order, window), &values)?;
     Ok(Node::Update {
         table: Target(table.clone()),
         access: read.access,
@@ -172,6 +181,7 @@ pub(super) fn update<C: Connector>(
         set,
         order: read.order,
         window: read.window,
+        estimate: read.estimate,
     })
 }
 
@@ -197,13 +207,14 @@ pub(super) fn delete<C: Connector>(
     let mut roots: Vec<&mut Bound> = filter.as_mut().into_iter().collect();
     roots.extend(order.iter_mut().map(|k| &mut k.value));
     block::finish_exprs(cx, roots, &mut Done::new())?;
-    let read = read(&table, collations, filter, (order, window), cx.choices);
+    let read = read(cx, &table, filter, (order, window), &[])?;
     Ok(Node::Delete {
         table: Target(table.clone()),
         access: read.access,
         filter: read.filter,
         order: read.order,
         window: read.window,
+        estimate: read.estimate,
     })
 }
 
@@ -263,6 +274,7 @@ struct Read {
     filter: Option<Bound>,
     order: Vec<Key>,
     window: Option<Window>,
+    estimate: Note,
 }
 
 /// A write's tail: the sort keys bound by `binder`, the target's, then the `LIMIT` and
@@ -281,23 +293,60 @@ fn tail_of(
 /// A write's read, once its expressions are bound and their subqueries read: through an
 /// index where the same `WHERE` in a query reads through one, else a scan, as it always is
 /// in the reference; its conditions rewritten as a query's are, where `choices` say
-/// (`docs/sql-conditions-plan.md`, section 11); then fitted to the tail, as a query's.
-fn read(
+/// (`docs/sql-conditions-plan.md`, section 11); then fitted to the tail, as a query's. Under
+/// `EXPLAIN ESTIMATE` it is estimated, the table's length gathered
+/// (`docs/sql-estimate-plan.md`, section 8), and `values`, an `UPDATE`'s assignments,
+/// costed: an uncorrelated subquery once, a correlated one for each row written.
+fn read<C: Connector>(
+    cx: &Cx<'_, C>,
     table: &Table,
-    collations: &Collations,
     filter: Option<Bound>,
     (keys, window): (Vec<Key>, Option<Window>),
-    choices: &Choices,
-) -> Read {
+    values: &[&Bound],
+) -> Result<Read, Error> {
+    let (choices, collations) = (cx.choices, cx.tx.db().collations());
+    let source = [Source::Table(table.clone(), None)];
+    let lengths = match (cx.estimate && choices.estimates(), cx.lengths()) {
+        (false, _) => None,
+        (true, Some(given)) => Some(given.to_vec()),
+        (true, None) => Some(numbers::gather(cx.tx, &source)?.lengths),
+    };
+    let guess = (lengths.as_ref()).map(|lengths| Guess::new(&source, &[0], lengths, collations));
+    let (uncorrelated, per_row) = match guess.is_some() {
+        true => {
+            let mut roots = (filter.iter())
+                .chain(keys.iter().map(|k| &k.value))
+                .chain(values.iter().copied());
+            let once = estimate::subquery_costs(&mut roots, false);
+            (
+                once,
+                estimate::subquery_costs(&mut values.iter().copied(), true),
+            )
+        }
+        false => (0.0, 0.0),
+    };
     let picked = (!choices.scanned()).then_some(table);
-    let picked = conditions::picked(picked, collations, filter, choices.rewrites());
+    let picked = conditions::picked(
+        picked,
+        collations,
+        filter,
+        choices.rewrites(),
+        guess.as_ref(),
+    );
+    let mut estimated = picked.read;
+    let scanned = picked.access == Access::Scan;
     let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);
-    Read {
+    if !estimated.is_none() && scanned && access != Access::Scan {
+        estimated.through_whole_index();
+    }
+    let estimate = block::write_estimate(estimated, &order, window, uncorrelated, per_row);
+    Ok(Read {
         access,
         filter,
         order,
         window,
-    }
+        estimate,
+    })
 }
 
 /// The table of the partition a write names: a qualifier is [`NameError::NoSchema`],

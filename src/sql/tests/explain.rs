@@ -254,10 +254,10 @@ fn display_is_the_lines() {
     assert!(!text.ends_with('\n'));
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
-        sql::explain::lines(&plan.0)
+        sql::explain::lines(&plan.0, false)
     );
     // What an `EXPLAIN` gives: one TEXT column, `plan`, and a row a line.
-    let result = sql::explain::result(&plan.0);
+    let result = sql::explain::result(&plan.0, false);
     assert_eq!(result.columns(), ["plan"]);
     assert_eq!(result.types(), [Some(Type::Text)]);
     let rows: Vec<Vec<Value>> = text.lines().map(|l| vec![Value::text(l)]).collect();

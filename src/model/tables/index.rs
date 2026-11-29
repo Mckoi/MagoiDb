@@ -698,17 +698,33 @@ impl Ix {
         }
     }
 
-    fn range_as<'s, S: Snapshot, T: Form>(
+    /// How many row ids [`range`](Self::range) gives for the same bounds: its two
+    /// searches, and no slot read between them.
+    pub(crate) fn count<S: Snapshot>(
         &self,
-        s: &'s S,
+        s: &S,
         shape: &Shape,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-        backward: bool,
-    ) -> Result<IndexRows<'s>, magoi::Error>
-    where
-        S::Store: 's,
-    {
+    ) -> Result<u64, magoi::Error> {
+        let (start, end) = if self.prefixed {
+            self.positions_as::<_, Prefixed>(s, shape, from, to)?
+        } else {
+            self.positions_as::<_, u64>(s, shape, from, to)?
+        };
+        Ok(end.max(start) - start)
+    }
+
+    /// The positions where a range between `from` and `to` starts and ends: one search
+    /// for each bound, none for an `Unbounded` one. The end may lie before the start,
+    /// for bounds that cross.
+    fn positions_as<S: Snapshot, T: Form>(
+        &self,
+        s: &S,
+        shape: &Shape,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<(u64, u64), magoi::Error> {
         let bound = |key: &[Value], upper: bool| -> Result<u64, magoi::Error> {
             self.check_key(key)?;
             Ok(self
@@ -725,6 +741,21 @@ impl Ix {
             Bound::Excluded(key) => bound(key, false)?,
             Bound::Unbounded => self.list::<T>().len(s).map_err(stored)?,
         };
+        Ok((start, end))
+    }
+
+    fn range_as<'s, S: Snapshot, T: Form>(
+        &self,
+        s: &'s S,
+        shape: &Shape,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+        backward: bool,
+    ) -> Result<IndexRows<'s>, magoi::Error>
+    where
+        S::Store: 's,
+    {
+        let (start, end) = self.positions_as::<_, T>(s, shape, from, to)?;
         let list = self.list::<T>();
         let slots = if backward {
             list.range_rev(s, start..end.max(start))

@@ -28,11 +28,14 @@ use sqlparse::Span;
 use sqlparse::ast::{Expr, LogicalOp};
 
 use super::block::{self, Block, Blocks};
-use super::choose::{self, Problem};
+use super::choose::Problem;
+use super::estimate::{self, Note, Stepped, Word};
 use super::group;
 use super::index;
 use super::query::{Made, Star, Tree, items, selection_of};
-use super::{Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, conditions};
+use super::{
+    Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, conditions, numbers,
+};
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Table, Type};
 use crate::sql::Error;
@@ -510,10 +513,17 @@ pub(super) fn planned<C: Connector>(
 /// The reads of `block`, of two sources or more, in `cx` (sections 6 to 11): its
 /// conjuncts rewritten where the choices say (`docs/sql-conditions-plan.md`, section 3),
 /// the sources' lengths read where a choice needs them, then the order of the loops and
-/// each table's read, as the choices give them or the estimate chooses them. Not inlined:
-/// what it holds is not under a subquery's reads.
+/// each table's read, as the choices give them or the estimate chooses them. Where it is
+/// `estimated`, its plan holds the estimate of its loops as they are read, and each step
+/// its own (`docs/sql-estimate-plan.md`, section 5). Not inlined: what it holds is not
+/// under a subquery's reads.
 #[inline(never)]
-pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, Error> {
+pub(super) fn read<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: Block,
+    estimated: bool,
+    once: bool,
+) -> Result<Node, Error> {
     let (tx, choices) = (cx.tx, cx.choices);
     let collations = tx.db().collations();
     let Block {
@@ -543,10 +553,13 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         true => written.crossed(&conjuncts),
         false => None,
     };
-    let needs_lengths = choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
-    let lengths = match (&choices.lengths, needs_lengths) {
-        (Some(given), _) => given.clone(),
-        (None, true) => choose::lengths(tx, &sources)?,
+    // Inside a subquery in `FROM` the choices' lengths are not its own, and an estimate
+    // reads them under any order and reads given.
+    let needs_lengths =
+        estimated || choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
+    let lengths = match (cx.lengths(), needs_lengths) {
+        (Some(given), _) => given.to_vec(),
+        (None, true) => numbers::gather(tx, &sources)?.lengths,
         (None, false) => vec![0; sources.len()],
     };
     let problem = Problem::new(
@@ -588,6 +601,62 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         Reads::Held => vec![false; sources.len()],
         Reads::Lookups => vec![true; sources.len()],
     };
+    // The estimate of the loops as they are read: by the reads a test gives, where it
+    // gives them.
+    let costing = estimated.then(|| {
+        let given = (choices.reads != Reads::Chosen).then_some(looked_up.as_slice());
+        problem.costed_as(&loops, given)
+    });
+    let width: usize = sources.iter().map(Source::width).sum();
+    let estimate = match &costing {
+        Some(costing) => {
+            let tail = estimate::Tail {
+                group: group.as_ref(),
+                distinct: distinct.is_some(),
+                output: &output,
+                order: &order,
+                window,
+            };
+            let values = |p| (p < width).then(|| problem.guess().values(p));
+            let mut estimate = estimate::block(costing.rows, costing.cost, tail, values);
+            // What its uncorrelated subqueries and its subqueries in `FROM` cost, once
+            // each, where it runs once (`docs/sql-estimate-plan.md`, section 7).
+            if once {
+                let mut roots = (conjuncts.iter().map(|c| &c.bound))
+                    .chain(output.iter().map(|o| &o.value))
+                    .chain(order.iter().map(|k| &k.value))
+                    .chain(group.iter().flat_map(|g| {
+                        (g.keys.iter().map(|k| &k.value))
+                            .chain(g.aggregates.iter().filter_map(|a| a.arg.as_ref()))
+                            .chain(g.having.as_ref())
+                    }));
+                let runs = estimate::subquery_costs(&mut roots, false);
+                estimate.pay_once(runs + estimate::derived_costs(&sources));
+            }
+            Note::joined(estimate)
+        }
+        None => Note::NONE,
+    };
+    let stepped: Vec<Stepped> = match &costing {
+        Some(costing) => (costing.steps.iter())
+            .map(|(outer, c)| {
+                Stepped {
+                    outer: *outer,
+                    read: c.gathered,
+                    word: if c.unique {
+                        Word::Unique
+                    } else {
+                        Word::Guessed
+                    },
+                    kept: c.rows,
+                    cost: c.cost,
+                    each: c.each,
+                }
+                .sound()
+            })
+            .collect(),
+        None => vec![Stepped::NONE; loops.len()],
+    };
     // The inferred conditions no scope wrote: one may be the same as a conjunct another
     // scope wrote, which is in a fill where it stands.
     #[cfg(test)]
@@ -600,7 +669,7 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         })
         .map(|c| c.bound.clone())
         .collect();
-    let (steps, fills) = steps(
+    let (mut steps, fills) = steps(
         layout,
         &loops,
         conjuncts,
@@ -610,6 +679,9 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         choices.reads == Reads::Held,
         collations,
     );
+    for (step, stepped) in steps.iter_mut().zip(stepped) {
+        step.estimate = stepped;
+    }
     // No inferred condition is in a fill (`docs/sql-conditions-plan.md`, "After the
     // review"): at a table it is evaluated where no read takes it.
     #[cfg(test)]
@@ -623,8 +695,9 @@ pub(super) fn read<C: Connector>(cx: &Cx<'_, C>, block: Block) -> Result<Node, E
         output,
         order,
         window,
-        group,
+        group: group.map(Box::new),
         distinct,
+        estimate,
     })
 }
 
@@ -770,6 +843,7 @@ fn steps(
             source,
             start,
             read,
+            estimate: Stepped::NONE,
         });
     }
     let fills = (layout.groups.iter().enumerate())

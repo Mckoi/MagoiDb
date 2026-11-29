@@ -1239,6 +1239,23 @@ impl<C: Connector> Tx<C> {
         index_in(&self.db.shared.collations, &None, table, index)?.len(&self.tx)
     }
 
+    /// How many rows of the index named `index` lie between two bounds, as
+    /// [`index_range`](Self::index_range) reads them: the count of the ids it would
+    /// give, refused as it refuses. It makes the same two searches (none for an
+    /// `Unbounded` end) and reads no slot between them; a search reads the row of a
+    /// slot it compares with where the slot's prefix does not decide.
+    pub fn index_count(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<u64, magoi::Error> {
+        let shape = self.open(table)?;
+        let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
+        ix.count(&self.tx, &shape, from, to)
+    }
+
     /// The row id at `position` in the order of the index named `index`.
     pub fn index_at(
         &self,
@@ -1599,6 +1616,20 @@ impl<C: Connector> View<C> {
     pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, magoi::Error> {
         self.checked.check(&self.view, table)?;
         index_in(&self.shared.collations, &None, table, index)?.len(&self.view)
+    }
+
+    /// How many rows of the index named `index` lie between two bounds, as
+    /// [`Tx::index_count`] counts them.
+    pub fn index_count(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<u64, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
+        ix.count(&self.view, &table.shape(), from, to)
     }
 
     /// The row id at `position` in the order of the index named `index`.

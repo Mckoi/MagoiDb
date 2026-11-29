@@ -1466,7 +1466,7 @@ fn a_join_gives_what_its_reference_gives() {
                 }
                 for factor in FACTORS {
                     for budget in BUDGETS {
-                        let plan = sql::Plan(plan.0.clone(), false);
+                        let plan = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
                         let other = result(exec::run_held(&mut tx, plan, factor, budget), &text);
                         let what = format!("{text}\n{order:?} {reads:?} {factor} {budget}");
                         match (&other, &got) {

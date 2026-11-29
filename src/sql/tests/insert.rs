@@ -322,7 +322,7 @@ fn a_source_query_with_a_tail() {
     assert!(
         plan.contains(
             "descending: true }], window: Some(Window { offset: 0, count: 3 }), group: None, \
-             distinct: None }"
+             distinct: None, estimate: NONE }"
         ),
         "{plan}"
     );

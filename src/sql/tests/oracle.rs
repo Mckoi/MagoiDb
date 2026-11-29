@@ -707,7 +707,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
             (Ids::Any, WALK_FACTOR, &[index_order, scan_order]),
         ];
         for (ids, factor, orders) in reads {
-            let mut plan = Plan(plan.0.clone(), false);
+            let mut plan = Plan(plan.0.clone(), crate::sql::plan::Explain::No);
             match &mut plan.0 {
                 Node::Query {
                     access: Access::Index { ids: made, .. },

@@ -146,6 +146,7 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `index_from(&table, index, &key)` | Row ids in the index's order from the first row whose values are not below `key`. |
 | `index_range(&table, index, from, to)` | Row ids between two `Bound<&[Value]>`s (section 5). |
 | `index_range_rev(&table, index, from, to)` | The same row ids, last to first: the index's order reversed, read backward in pieces of up to 4,096 bytes, each the one that ends where the last began. |
+| `index_count(&table, index, from, to)` | How many row ids `index_range` gives for the same bounds, refused as it refuses: its two searches, and no slot read between them (section 5). |
 | `index_len(&table, index)`, `index_at(&table, index, i)` | How many rows; the row id at position `i`. |
 | `commit()` | Writes the log and commits. A transaction that changed nothing sends nothing. |
 | `base()`, `db()` | The entry the transaction began from, and its handle. |
@@ -172,8 +173,8 @@ leaves the transaction refusing to commit (`Interrupted`). Drop it and start aga
 ### A view: `tables::View`
 
 `table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `large`, `index_from`,
-`index_range`, `index_range_rev`, `index_len`, `index_at` and `head`, as on a
-transaction.
+`index_range`, `index_range_rev`, `index_count`, `index_len`, `index_at` and `head`, as
+on a transaction.
 
 ### Definitions and values
 
@@ -261,6 +262,16 @@ an empty key is every row. `index_range_rev` takes the same bounds with the same
 meaning and gives the same ids last to first, rows that tie in the index's columns in
 descending row id order: for the last rows of a range it reads one piece, where
 `index_range` would read every slot before them.
+
+**A count of a range.** `index_count(t, i, from, to)` takes the same bounds and answers
+how many ids `index_range` would give, without reading them: one search for each bounded
+end (none for `Unbounded`), and the difference of the two positions. Bounds that cross
+count 0. A search compares slots with the key, and reads a slot's row where its prefix
+does not decide: never for an index whose one column is INTEGER, REAL or BOOLEAN with a
+prefix and a key that is not NULL; otherwise the rows its last turns compare with (TEXT
+past 8 bytes, a key of several columns, a NULL). With the cache of probed rows on, a
+read of the same range then finds those rows there. A count is a read: it writes
+nothing and the commit carries nothing of it.
 
 **An index's name is unique in the partition**, not only in its table: `create_table`,
 `load_table` and `create_index` refuse a name any index has (`IndexExists`), before

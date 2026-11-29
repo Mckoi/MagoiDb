@@ -31,14 +31,14 @@ fn the_plan_of_an_update() {
         plan(&tx, "UPDATE t SET ID = id + 1"),
         "Update { table: Table(\"t\"), access: Scan, filter: None, set: [(\"id\", Arithmetic \
          { op: Add, left: Column(0), right: Const(Integer(1)), span: Span { start: 18, end: \
-         24 } })], order: [], window: None }"
+         24 } })], order: [], window: None, estimate: NONE }"
     );
     assert_eq!(
         plan(&tx, "UPDATE t SET id = id + 1 WHERE id > 0"),
         "Update { table: Table(\"t\"), access: Index { index: \"t_pkey\", ranges: [Range { \
          from: Excluded([Integer(0)]), to: Unbounded }], ids: Any }, filter: None, set: \
          [(\"id\", Arithmetic { op: Add, left: Column(0), right: Const(Integer(1)), span: \
-         Span { start: 18, end: 24 } })], order: [], window: None }"
+         Span { start: 18, end: 24 } })], order: [], window: None, estimate: NONE }"
     );
     assert_eq!(
         run(&mut tx, "UPDATE t SET id = id + 1")
@@ -253,7 +253,7 @@ fn an_update_with_a_tail() {
         debug.contains("ids: InReverseOrder")
             && debug.ends_with(
                 "order: [Key { value: Column(0), collation: None, descending: true }], \
-                 window: Some(Window { offset: 0, count: 2 }) }"
+                 window: Some(Window { offset: 0, count: 2 }), estimate: NONE }"
             ),
         "{debug}"
     );

@@ -12,6 +12,7 @@ use crate::build::build_scenario;
 use crate::catch_up::catch_up_scenario;
 use crate::probe::sync_probe;
 use crate::scenarios::{commits, flushes, read_data, reads, seals, settle, write_data, writes};
+use crate::sql_costs::sql_costs_scenario;
 use crate::tables::tables_scenario;
 use crate::writers::writers_scenario;
 
@@ -27,6 +28,7 @@ enum Command {
     TablesWriters,
     CatchUpReads,
     IndexBuild,
+    SqlCosts,
     WriteData(PathBuf),
     Settle(PathBuf),
     ReadData(PathBuf),
@@ -131,6 +133,7 @@ impl Options {
                 "tables-writers" => command = Some(Command::TablesWriters),
                 "catch-up-reads" => command = Some(Command::CatchUpReads),
                 "index-build" => command = Some(Command::IndexBuild),
+                "sql-costs" => command = Some(Command::SqlCosts),
                 "settle" => command = Some(Command::Settle(PathBuf::from(value("settle")?))),
                 "write-data" => {
                     command = Some(Command::WriteData(PathBuf::from(value("write-data")?)))
@@ -230,6 +233,7 @@ impl Options {
             Command::TablesWriters => writers_scenario(self),
             Command::CatchUpReads => catch_up_scenario(self),
             Command::IndexBuild => build_scenario(self),
+            Command::SqlCosts => sql_costs_scenario(self),
             Command::WriteData(dir) => write_data(self, dir),
             Command::Settle(dir) => settle(self, dir),
             Command::ReadData(dir) => read_data(self, dir),

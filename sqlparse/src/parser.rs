@@ -92,12 +92,16 @@ fn comparison(kind: &TokenKind) -> Option<(BinaryOp, u8)> {
     }
 }
 
-/// `statement` boxed in [`Statement::Explain`]: a function of its own, not
-/// inlined, so that `parse_statement`'s frame, which sits above the deepest
-/// recursion of a query, holds no more for `EXPLAIN` than a flag.
+/// `statement` boxed in [`Statement::Explain`], with `estimate`: a function
+/// of its own, not inlined, so that `parse_statement`'s frame, which sits
+/// above the deepest recursion of a query, holds no more for `EXPLAIN` than
+/// two flags.
 #[inline(never)]
-fn explained(statement: Statement) -> Statement {
-    Statement::Explain(Box::new(statement))
+fn explained(statement: Statement, estimate: bool) -> Statement {
+    Statement::Explain {
+        estimate,
+        statement: Box::new(statement),
+    }
 }
 
 /// Caps recursion inside the parser, so that nesting cannot overflow the
@@ -376,12 +380,14 @@ impl<'a> Parser<'a> {
     /// arm, and the deepest query has only a few to spare on 448 KiB.
     ///
     /// `EXPLAIN` before the statement is a contextual word, the word only
-    /// here, written bare: it is eaten before the `match`, a flag in this
-    /// frame, and the statement is boxed in [`Statement::Explain`] after it,
-    /// by [`explained`], which is not inlined. A second `EXPLAIN` is then a
-    /// name where a statement should start.
+    /// here, written bare, and `ESTIMATE` one only right after it: each is
+    /// eaten before the `match`, a flag in this frame, and the statement is
+    /// boxed in [`Statement::Explain`] after it, by [`explained`], which is
+    /// not inlined. A second `EXPLAIN` is then a name where a statement
+    /// should start.
     pub(crate) fn parse_statement(&mut self) -> Result<Statement, ParseError> {
         let explain = self.eat_word("EXPLAIN");
+        let estimate = explain && self.eat_word("ESTIMATE");
         let parsed = match self.peek().kind {
             TokenKind::Keyword(Keyword::Select) => {
                 self.parse_query().map(|(query, _)| Statement::Query(query))
@@ -399,7 +405,7 @@ impl<'a> Parser<'a> {
         self.eat(&TokenKind::Semicolon);
         self.expect(&TokenKind::Eof, "end of input")?;
         Ok(if explain {
-            explained(statement)
+            explained(statement, estimate)
         } else {
             statement
         })

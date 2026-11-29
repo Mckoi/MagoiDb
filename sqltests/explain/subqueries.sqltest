@@ -304,7 +304,9 @@ test carried-in {
     @columns plan TEXT
     @rows ordered {
         'join'
-        '  scan (subquery 0) AS d'
+        '  scan t'
+        '    filter: t.a = 2'
+        '  hold (subquery 0) AS d'
         '    subquery 0, in FROM, run once and held'
         '      group by k'
         '        aggregates: count(*)'
@@ -312,9 +314,6 @@ test carried-in {
         '          index u_k: k = 2'
         '          ids: sorted'
         '      output: k INTEGER = k, n INTEGER = count(*)'
-        '    filter: d.k = 2'
-        '  hold t'
-        '    filter: t.a = 2'
         '    joining: d.k = t.a'
         'output: b TEXT = t.b, n INTEGER = d.n'
     }

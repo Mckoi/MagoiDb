@@ -1220,11 +1220,24 @@ fn conditions_carried_in() {
         );
     }
     // The original stays: carried in, and the condition the block infers from it for the
-    // table beside the subquery read through that table's key.
+    // table beside the subquery read through that table's key, in the order written. The
+    // order chosen reads the subquery first, sized at one row by its estimate
+    // (`docs/sql-estimate-plan.md`, section 6), and looks `users` up by its key.
     let text = "SELECT u.name, t.n FROM users u JOIN (SELECT user_id, count(*) AS n FROM orders \
                 GROUP BY user_id) t ON t.user_id = u.id WHERE t.user_id = 2";
     let (got, fired) = check(&mut tx, text, 0);
     assert!(fired[Rule::Carried as usize] > 0, "{got}");
+    for line in [
+        "index orders_user: user_id = 2",
+        "index users_pkey, for each outer row: id = t.user_id",
+    ] {
+        assert!(got.contains(line), "{line}\n{got}");
+    }
+    let written = Choices {
+        order: LoopOrder::Written,
+        ..Choices::default()
+    };
+    let (got, _) = planned(&tx, text, &written);
     for line in ["index orders_user: user_id = 2", "index users_pkey: id = 2"] {
         assert!(got.contains(line), "{line}\n{got}");
     }

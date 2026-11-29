@@ -44,21 +44,21 @@ fn ints(rows: &[Vec<Value>]) -> Vec<i64> {
 /// `ids * factor` against the table's rows: below is by id, at or above a walk.
 #[test]
 fn the_choice_at_its_edge() {
-    assert!(by_id(1, 17, WALK_FACTOR));
-    assert!(!by_id(1, 16, WALK_FACTOR));
-    assert!(by_id(2, 33, WALK_FACTOR));
-    assert!(!by_id(2, 32, WALK_FACTOR));
+    assert!(by_id(1, 65, WALK_FACTOR));
+    assert!(!by_id(1, 64, WALK_FACTOR));
+    assert!(by_id(2, 129, WALK_FACTOR));
+    assert!(!by_id(2, 128, WALK_FACTOR));
     // A table of one row: its one id is walked.
     assert!(!by_id(1, 1, WALK_FACTOR));
     // The tests' two ends: always by id, always a walk.
     assert!(by_id(1_000_000, 1_000_001, 0));
     assert!(!by_id(1, u64::MAX, u64::MAX));
-    assert_eq!(WALK_FACTOR, 16);
+    assert_eq!(WALK_FACTOR, 64);
 }
 
 /// The choice seen in the order of the rows: by id, the index's; by a walk, row id
-/// order. In a table of 48 rows whose `a` falls as the row id rises, two rows are read
-/// by id (`2 * 16 < 48`) and three by a walk (`3 * 16 = 48`). One id, no id, and a
+/// order. In a table of 192 rows whose `a` falls as the row id rises, two rows are read
+/// by id (`2 * 64 < 192`) and three by a walk (`3 * 64 = 192`). One id, no id, and a
 /// table of one row.
 #[test]
 fn the_choice_in_the_order_of_the_rows() {
@@ -67,22 +67,25 @@ fn the_choice_in_the_order_of_the_rows() {
     run(&mut tx, "CREATE TABLE t (id INTEGER, a INTEGER)").unwrap();
     run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
     let table = tx.table("t").unwrap().unwrap();
-    for id in 0..48 {
-        tx.insert(&table, &[Value::Integer(id), Value::Integer(100 - id)])
+    for id in 0..192 {
+        tx.insert(&table, &[Value::Integer(id), Value::Integer(300 - id)])
             .unwrap();
     }
-    // `a < 55` holds of ids 47 and 46; `a < 56` of 47, 46 and 45.
+    // `a < 111` holds of ids 191 and 190; `a < 112` of 191, 190 and 189.
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 55")),
-        [47, 46]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 111")),
+        [191, 190]
     );
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 56")),
-        [45, 46, 47]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 112")),
+        [189, 190, 191]
     );
-    assert_eq!(ints(&query(&mut tx, "SELECT id FROM t WHERE a = 80")), [20]);
+    assert_eq!(
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a = 280")),
+        [20]
+    );
     assert!(query(&mut tx, "SELECT id FROM t WHERE a = 999").is_empty());
-    assert!(query(&mut tx, "SELECT id FROM t WHERE a > 100").is_empty());
+    assert!(query(&mut tx, "SELECT id FROM t WHERE a > 300").is_empty());
     // A table of one row.
     run(&mut tx, "CREATE TABLE one (id INTEGER, a INTEGER)").unwrap();
     run(&mut tx, "CREATE INDEX one_a ON one (a)").unwrap();

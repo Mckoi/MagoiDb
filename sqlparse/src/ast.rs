@@ -31,11 +31,15 @@ pub enum Statement {
     /// `ROLLBACK`, the bare word. No statement opens a transaction: when
     /// one starts is the SQL layer's.
     Rollback,
-    /// `EXPLAIN statement`: `EXPLAIN` is a contextual word, the word only as
-    /// a statement's first token, written bare. It holds any statement but
-    /// another `EXPLAIN`, which does not parse. Boxed, so that `Statement`
-    /// keeps its size.
-    Explain(Box<Statement>),
+    /// `EXPLAIN [ESTIMATE] statement`: `EXPLAIN` is a contextual word, the
+    /// word only as a statement's first token, written bare, and `ESTIMATE`
+    /// one only right after it; `estimate` is set where it was written. It
+    /// holds any statement but another `EXPLAIN`, which does not parse. The
+    /// statement is boxed, so that `Statement` keeps its size.
+    Explain {
+        estimate: bool,
+        statement: Box<Statement>,
+    },
 }
 
 /// `INSERT INTO table [(column, ...)] (VALUES row, ... | query)`
