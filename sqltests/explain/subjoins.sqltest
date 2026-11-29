@@ -1,0 +1,131 @@
+# `EXPLAIN` of correlated subqueries made joins by the rule
+# (docs/sql-subquery-joins-plan.md, section 9, as step 5's gate decided it): where no index
+# answers the correlation, each form a subquery in FROM, made once and joined, named
+# `s<number>`; and where the rule leaves one run for each row (an index answers it, a key
+# held to a constant, an EXISTS of outer values that are no key). Nothing is run.
+
+setup t {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, g INTEGER);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, body TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER);
+    CREATE INDEX orders_user ON orders (user_id);
+    INSERT INTO users VALUES (1, 'ann', 1), (2, 'bob', 1), (3, 'cy', 2);
+    INSERT INTO notes VALUES (1, 1, 'a'), (2, 3, 'b'), (3, NULL, 'c');
+    INSERT INTO orders VALUES (1, 1, 10), (2, 1, 20), (3, 3, 30);
+}
+
+@setup t
+test exists-and-in {
+    EXPLAIN SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan users AS u'
+        '  hold (subquery 0) AS s0'
+        '    subquery 0, in FROM, run once and held'
+        '      distinct'
+        '        scan notes AS n'
+        '      output: user_id INTEGER = user_id'
+        '    joining: s0.user_id = u.id'
+        'output: name TEXT = u.name'
+    }
+    EXPLAIN SELECT u.name FROM users u WHERE u.g IN (SELECT n.id FROM notes n WHERE n.user_id = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan users AS u'
+        '  hold (subquery 0) AS s0'
+        '    subquery 0, in FROM, run once and held'
+        '      scan notes AS n'
+        '      output: id INTEGER = id, user_id INTEGER = user_id'
+        '    joining: s0.user_id = u.id AND s0.id = u.g'
+        'output: name TEXT = u.name'
+    }
+}
+
+@setup t
+test not-exists-and-not-in {
+    EXPLAIN SELECT u.name FROM users u WHERE NOT EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan users AS u'
+        '  fill with NULLs'
+        '    hold (subquery 0) AS s0'
+        '      subquery 0, in FROM, run once and held'
+        '        distinct'
+        '          scan notes AS n'
+        '        output: user_id INTEGER = user_id'
+        '      joining: s0.user_id = u.id'
+        '    after: s0.user_id IS NULL'
+        'output: name TEXT = u.name'
+    }
+    EXPLAIN SELECT u.name FROM users u WHERE u.id NOT IN (SELECT n.id FROM notes n WHERE n.body = u.name);
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan users AS u'
+        '  fill with NULLs'
+        '    hold (subquery 0) AS s0'
+        '      subquery 0, in FROM, run once and held'
+        '        scan notes AS n'
+        '        output: id INTEGER = id, body TEXT = body'
+        '      joining: s0.body COLLATE binary = u.name AND s0.id = u.id'
+        '    after: s0.body IS NULL'
+        'output: name TEXT = u.name'
+    }
+}
+
+@setup t
+test an-aggregate {
+    EXPLAIN SELECT u.name, (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM users u;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan users AS u'
+        '  fill with NULLs'
+        '    hold (subquery 0) AS s0'
+        '      subquery 0, in FROM, run once and held'
+        '        group by user_id'
+        '          aggregates: count(*)'
+        '          scan notes AS n'
+        '        output: user_id INTEGER = user_id, count INTEGER = count(*)'
+        '      joining: s0.user_id = u.id'
+        'output: name TEXT = u.name, "(SELECT count(*) FROM notes n WHERE n.user_id = u.id)" INTEGER = coalesce(s0.count, 0)'
+    }
+}
+
+@setup t
+test left-as-it-is {
+    EXPLAIN SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'scan users AS u'
+        '  filter: EXISTS (subquery 0)'
+        '    subquery 0, run for each row'
+        '      search orders AS o'
+        '        index orders_user, made when the read opens: user_id = outer(id)'
+        'output: name TEXT = name'
+    }
+    EXPLAIN SELECT u.name FROM users u WHERE u.id = 3 AND EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'search users AS u'
+        '  index users_pkey: id = 3'
+        '  filter: EXISTS (subquery 0)'
+        '    subquery 0, run for each row'
+        '      scan notes AS n'
+        '        filter: user_id = outer(id)'
+        'output: name TEXT = name'
+    }
+    EXPLAIN SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.g);
+    @columns plan TEXT
+    @rows ordered {
+        'scan users AS u'
+        '  filter: EXISTS (subquery 0)'
+        '    subquery 0, run for each row'
+        '      scan notes AS n'
+        '        filter: user_id = outer(g)'
+        'output: name TEXT = name'
+    }
+}

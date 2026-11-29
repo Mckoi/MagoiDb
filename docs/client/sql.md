@@ -791,9 +791,16 @@ value of an assignment to several columns. It runs in a query and in a write.
   are read: uncorrelated, at most once a statement, its row kept; correlated, when the
   first of its columns is reached, its row kept with the captured values it was run for,
   so that another of its columns reached for the same values takes it from there (the
-  last row alone is kept). **A correlated one is run each time it is evaluated**, nothing kept: in
-  a `WHERE` for each row the conjuncts before it keep, in a select item for each row of
-  the result (with a tail, the window's rows alone), and each run reads its table. With
+  last row alone is kept). **A correlated scalar, `EXISTS`, `IN` or quantified comparison
+  is run once for each set of the values it captures**, and of its operand's value for an
+  `IN` or a quantified comparison: its answer is kept by them for the statement, up to
+  1,024 answers a subquery, each of no more than 1 KiB with its values, none dropped;
+  past them it is run each time it is evaluated. Two values are the same only where they
+  are the same value: `-0.0` and `0.0` are two, a NaN is one, NULL is one. A row
+  subquery keeps its last row alone, and a row `IN` or quantified comparison of rows
+  keeps nothing. Where it is reached: in a `WHERE` for each row the conjuncts before it
+  keep, in a select item for each row of the result (with a tail, the window's rows
+  alone), and each run reads its table. With
   an index on the column it compares with the outer one (`o.user_id = u.id`) a run is one
   search of that index ("Reading through an index"); with none it is a scan of the table
   for each outer row, as a join with no index tries every pair. A scalar run and a row
@@ -802,10 +809,38 @@ value of an assignment to several columns. It runs in a query and in a write.
   correlated quantified comparison at the first value that decides it (a TRUE comparison
   for `ANY`, a FALSE one for `ALL`) or, for a NULL `x`, at its first row; one that sorts
   or groups reads everything first.
-- **A subquery is not turned into a join.** `WHERE id IN (SELECT user_id FROM orders)`
-  runs the subquery once and looks its values up; `WHERE EXISTS (SELECT 1 FROM orders o
-  WHERE o.user_id = u.id)` runs for each row of `u`. The planner orders no table across
-  a subquery's edge: write the join where the order of the tables matters.
+- **A correlated subquery can be made a join** (`docs/sql-subquery-joins-plan.md`): a
+  correlated `EXISTS`, `NOT EXISTS`, `IN`, `NOT IN` (both sides never NULL) or scalar
+  aggregate whose correlation is equalities of its own bare columns and the outer values
+  (`o.user_id = u.id`), of one block whose conjuncts cannot fail and which has no `LIMIT`,
+  written once in the query, standing as a whole conjunct of the `WHERE` (or of an inner
+  join's `ON`) or anywhere in a select item, is
+  read once as a subquery in `FROM` named `s<number>`: the values its correlating columns
+  hold, each once (`SELECT DISTINCT`), or its aggregates grouped by them, joined to the
+  query on those columns: `JOIN` for `EXISTS` and `IN`, `LEFT JOIN` with `s0.c IS NULL`
+  for `NOT EXISTS` and `NOT IN`, and `LEFT JOIN` for an aggregate, its `count` read as
+  `coalesce(s0.count, 0)`. **The rule** makes the join where no index answers the
+  correlation (its plan, run for each row, would scan for each outer row), where the
+  query can keep more than one row (no key held to constants), and, for `EXISTS` and
+  `NOT EXISTS`, where the correlation's outer columns are a key of the query's rows (else
+  each set of outer values is answered once anyway, above) and an `EXISTS` is under no
+  `LIMIT` without an `ORDER BY` (whose runs stop early); else the subquery runs as above.
+  A set whose estimated rows, at 128 bytes a row, pass 64 MiB is not made; it is held in
+  memory outside that budget, and tried row by row, no index made for it. A condition of
+  constants on the outer column is carried into the set (`WHERE u.id > 2` gives the set
+  `user_id > 2`). Where the order of the query's rows decides a value (a grouping, a
+  `DISTINCT`, an arm of a compound) or which rows are given (a `LIMIT` with no `ORDER
+  BY`) the set is read after the query's tables; elsewhere
+  the planner may read it first and look the query's table up. A conjunct that can fail,
+  written after the subquery or at a later table, waits for the set, so that it is
+  evaluated on the rows the subquery would have kept. Not made a join: an uncorrelated
+  subquery (`WHERE id IN (SELECT user_id FROM orders)` runs it once and looks its values
+  up), a quantified comparison, a row `IN`, a scalar subquery with no aggregate or an
+  INTEGER `sum`, a scalar in an item of an aggregate query with no `GROUP BY` whose
+  correlation reads only values from further out (over no row that query's one row of
+  NULLs would read NULLs from the set), a subquery under `OR` or `NOT` or in a `HAVING`,
+  a sort key or an aggregate's argument, an `UPDATE`'s or a `DELETE`'s own `WHERE`, and
+  a correlation by a comparison (`o.at > u.joined`).
 - **An aggregate inside a subquery is the subquery's**: `(SELECT count(*) FROM b WHERE
   b.a_id = a.id)` counts `b`'s rows, and one does not make the query around it an
   aggregate query. Its argument can read the subquery's columns and outer ones together
@@ -878,8 +913,9 @@ value of an assignment to several columns. It runs in a query and in a write.
 - **What it costs**: a subquery is planned with the statement, and estimated: its block
   of one table reads its table's length, and the plan of a join inside one its tables'
   lengths, as any join does. An uncorrelated one runs once;
-  a correlated one, once for each row that reaches it, which the planner's estimate counts
-  ("Joins": a run for each row that reaches its conjunct), each run planned already and
+  a correlated one, once for each row that reaches it as the planner's estimate counts it
+  ("Joins": a run for each row that reaches its conjunct), though a run whose captured
+  values were met before takes its kept answer (above), each run planned already and
   reading its table through an index or by a scan; a subquery in `FROM` that stays once,
   whole, and one merged as the tables of the query around are read.
 - **Parameters** in a subquery are bound once, when it is planned, and numbered by where
@@ -2816,9 +2852,11 @@ rows 1, 2 and 3:
   copied, larger than memory, or proved a `UNION ALL` by a rule wider than its arms'
   keys and constants); an estimate of the rows two arms of a plain `UNION` share;
   `VALUES` as an arm; `WITH`, and a recursive one.
-- More of subqueries: a subquery made a join, so that the planner orders tables across
-  its edge; a correlated one's result kept by its captured values, and a held table kept
-  between its runs; a subquery in `FROM` merged into a query run for each row, and a
+- More of subqueries: a subquery made a join where an index answers its correlation, or by
+  a correlation that is no equality (a semi-join), a quantified comparison and a `NOT IN`
+  over NULLs made one, an index for a held set; a row subquery's results kept past its
+  last, and a held table kept between a correlated subquery's runs; a subquery in `FROM`
+  merged into a query run for each row, and a
   condition that reads an outer value carried inside one; a subquery in `FROM` merged
   where its own rules would make it plain (a `DISTINCT` proved away), where an item that
   is no bare column is read past an outer join (an item NULL where its row was filled),

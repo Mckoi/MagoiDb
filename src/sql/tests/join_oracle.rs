@@ -39,7 +39,9 @@ use std::collections::BTreeMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, indexes, row_conjunct};
-use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
+use super::support::{
+    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share,
+};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -1274,6 +1276,10 @@ fn a_join_gives_what_its_reference_gives() {
     let mut tx = db.begin().unwrap();
     let mut with_statistics = analysed(&db);
     let mut share = Rng::new(ANALYSED_SEED);
+    // A share planned with a subquery made a join, drawn apart
+    // (`docs/sql-subquery-joins-plan.md`, section 18), and those a rule fired on.
+    let mut joined_share = Rng::new(SUBJOINED_SEED);
+    let (mut subjoined_ran, mut subjoined_met) = (0, 0);
     let mut seen = Seen::default();
     for round in 0..700 {
         let mut g = Gen { rng: &mut rng };
@@ -1626,6 +1632,14 @@ fn a_join_gives_what_its_reference_gives() {
                     seen.analysed_against_written += 1;
                 }
             }
+            // A share with a correlated `EXISTS` on the first source's `i`, made a join: the
+            // reference's rows on the same text, as a set; none with a window, whose rows
+            // follow the loops.
+            if joined_share.one_in(3) && !text.contains(" LIMIT ") {
+                let exists = "EXISTS (SELECT 1 FROM ix x WHERE x.i = s0.i)";
+                subjoined_met += usize::from(subjoined_share(&mut tx, &text, exists, false, None));
+                subjoined_ran += 1;
+            }
             if let (Ok(a), Ok(b)) = (&chosen, &written) {
                 assert_eq!(
                     sorted(a.clone()),
@@ -1676,6 +1690,11 @@ fn a_join_gives_what_its_reference_gives() {
         assert!(shape.allows(&chosen), "{text}: {chosen:?}");
     }
     eprintln!("join_oracle: {seen:?}");
+    eprintln!("join_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
+    assert!(
+        subjoined_met > 50,
+        "{subjoined_ran} planned with joins, {subjoined_met} made one"
+    );
     assert!(
         seen.kinds.len() == 5 && seen.kinds.values().all(|&k| k > 50),
         "{seen:?}"

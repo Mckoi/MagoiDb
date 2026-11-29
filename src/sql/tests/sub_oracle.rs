@@ -41,7 +41,7 @@ use std::collections::HashMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, equality, twins};
-use super::support::{ANALYSED_SEED, Facts, check_known};
+use super::support::{ANALYSED_SEED, Facts, SUBJOINED_SEED, check_known, made_joins, subjoined};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -1378,6 +1378,10 @@ fn random_statements_against_a_reference() {
     // section 12), and those whose plan read a table's rows from its statistics.
     let mut share = Rng::new(ANALYSED_SEED);
     let (mut analysed_ran, mut analysed_met) = (0, 0);
+    // A share planned again with every candidate made a join, drawn apart
+    // (`docs/sql-subquery-joins-plan.md`, section 18), and those a rule fired on.
+    let mut joined_share = Rng::new(SUBJOINED_SEED);
+    let (mut subjoined_ran, mut subjoined_met) = (0, 0);
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
@@ -1573,6 +1577,20 @@ fn random_statements_against_a_reference() {
             analysed_ran += 1;
             analysed_met += usize::from(note::analysed_reads() > 0);
         }
+        // A share planned again with every candidate made a join, at three factors and the
+        // budgets.
+        if joined_share.one_in(2) {
+            let joins = subjoined(&chosen);
+            note::rules();
+            sql::create_plan_with(&db.begin().unwrap(), &prepared, &Params::new(), &joins).unwrap();
+            subjoined_met += usize::from(made_joins(&note::rules()));
+            for factor in [0, 16, u64::MAX] {
+                for &budget in budgets {
+                    against_first(&joins, factor, budget, false);
+                }
+            }
+            subjoined_ran += 1;
+        }
         // Check 4: every other statement under `Counts::Always`, by cost and as each of its
         // first four candidates, at one factor and the budgets.
         if n % 2 == 1 {
@@ -1651,6 +1669,11 @@ fn random_statements_against_a_reference() {
         "{counted} counted, {two_candidates} of two candidates"
     );
     eprintln!("sub_oracle: {analysed_ran} analysed, {analysed_met} reading statistics");
+    eprintln!("sub_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
+    assert!(
+        subjoined_ran > 50 && subjoined_met > 5,
+        "{subjoined_ran} planned with joins, {subjoined_met} made one"
+    );
     assert!(
         analysed_ran > 50 && analysed_met > 10,
         "{analysed_ran} analysed, {analysed_met} reading statistics"

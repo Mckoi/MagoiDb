@@ -1198,6 +1198,101 @@ fn analysed_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// The subquery-joins plan's shapes (`docs/sql-subquery-joins-plan.md`, section 17), on
+/// `c`: `EXISTS` nested 15 deep, each naming the one around it, every level made a set; 15
+/// scalar aggregates in one select list; a
+/// `NOT IN` beside the tallest `WHERE`; and a candidate whose equality sits in a chain of
+/// 200 `AND`.
+fn forced_statements() -> Vec<(&'static str, usize, String)> {
+    // 15 deep, every level a set: 16 overflow the run on 448 KiB, as 16 levels each
+    // reading an index do (`docs/sql-subquery-joins-plan.md`, step 7's gate);
+    // `SQL_DEPTH_NEST` gives another.
+    let n = std::env::var("SQL_DEPTH_NEST")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(15);
+    let mut out = Vec::new();
+    let mut inner = String::new();
+    for k in (1..n).rev() {
+        inner = format!(
+            " AND EXISTS (SELECT 1 FROM c c{k} WHERE c{k}.j = c{}.id{inner})",
+            k - 1
+        );
+    }
+    out.push((
+        "subquery joins: EXISTS nested, each naming the one around it",
+        n,
+        format!("SELECT c0.id FROM c c0 WHERE c0.i >= 0{inner}"),
+    ));
+    let items: Vec<String> = (0..n)
+        .map(|k| format!("(SELECT count(*) FROM c x{k} WHERE x{k}.j = c.id)"))
+        .collect();
+    out.push((
+        "subquery joins: scalar aggregates in one select list",
+        n,
+        format!("SELECT {} FROM c", items.join(", ")),
+    ));
+    let (tall, q) = tallest(127, |n| {
+        format!(
+            "SELECT c.id FROM c WHERE c.id NOT IN (SELECT x.id FROM c x WHERE x.j = c.i) \
+             AND {} >= 0",
+            vec!["c.i"; n].join(" + ")
+        )
+    });
+    out.push(("subquery joins: a NOT IN beside the tallest WHERE", tall, q));
+    let ands = vec!["x.i >= 0"; 200].join(" AND ");
+    out.push((
+        "subquery joins: a candidate's equality in a chain of 200 AND",
+        200,
+        format!("SELECT c.id FROM c WHERE EXISTS (SELECT 1 FROM c x WHERE {ands} AND x.j = c.id)"),
+    ));
+    out
+}
+
+/// Plans each of `statements` in `tx` with every candidate made a join
+/// (`docs/sql-subquery-joins-plan.md`, section 17, `Weigh::Always`), each asserted to make
+/// one, writes it, runs it, and plans it under `EXPLAIN ESTIMATE`. A pass of its own after
+/// [`analysed_all`].
+fn forced_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::exec::note::{self, Rule};
+    use crate::sql::plan::{Choices, Weigh};
+    let choices = Choices {
+        weigh: Some(Weigh::Always),
+        ..Choices::default()
+    };
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE forced");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        note::rules();
+        let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        let fired = note::rules();
+        let made = [Rule::SubSet, Rule::SubAnti, Rule::SubGrouped]
+            .iter()
+            .any(|r| fired[*r as usize] > 0);
+        assert!(made, "{what}: no subquery made a join");
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE forced run");
+        }
+        crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE forced estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan_with(tx, &explained, &Params::new(), &choices)
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Binds each query of `statements` in `tx` alone, its reads not chosen
 /// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
 /// which recurses once a level of subqueries in `FROM`), and each expression of its block,
@@ -1333,6 +1428,7 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
 fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let statements = statements();
     let counted = counted_statements();
+    let forced = forced_statements();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
     // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
@@ -1570,6 +1666,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 bound_all(&mut tx, &statements);
                 counted_all(&mut tx, &counted);
                 analysed_all(&mut tx, &counted);
+                forced_all(&mut tx, &forced);
             })
             .unwrap()
             .join()

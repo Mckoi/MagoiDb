@@ -41,7 +41,7 @@
 mod group;
 pub(super) mod join;
 mod order;
-mod subquery;
+pub(super) mod subquery;
 mod union;
 
 use std::ops::{self, ControlFlow};
@@ -883,6 +883,24 @@ pub(super) mod note {
         RUNS.replace(0)
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static SAVED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A run of a correlated subquery a kept answer saved
+    /// (`docs/sql-subquery-joins-plan.md`, section 14).
+    pub(super) fn saved() {
+        #[cfg(test)]
+        SAVED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The runs kept answers saved since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn saved_runs() -> u64 {
+        SAVED.replace(0)
+    }
+
     /// The rows read by id and walked since the last call, on this thread.
     #[cfg(test)]
     pub(in crate::sql) fn take() -> (u64, u64) {
@@ -931,11 +949,18 @@ pub(super) mod note {
         FromMerged,
         /// A condition carried into a subquery in `FROM` that stays (section 9).
         Carried,
+        /// A correlated `EXISTS` or `IN` made a join to a set (the subquery-joins plan,
+        /// section 5).
+        SubSet,
+        /// A correlated `NOT EXISTS` or `NOT IN` made a `LEFT` join to a set (section 6).
+        SubAnti,
+        /// A correlated scalar aggregate made a `LEFT` join to its grouping (section 7).
+        SubGrouped,
     }
 
     /// How many values [`Rule`] has.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::sql) const RULES: usize = Rule::Carried as usize + 1;
+    pub(in crate::sql) const RULES: usize = Rule::SubGrouped as usize + 1;
 
     #[cfg(test)]
     thread_local! {
@@ -958,6 +983,29 @@ pub(super) mod note {
     #[cfg(test)]
     pub(in crate::sql) fn rules() -> [u64; RULES] {
         FIRED.replace([0; RULES])
+    }
+
+    /// How often each rule has fired since the last [`rules`], left as it is, for
+    /// [`put_back`].
+    #[cfg(test)]
+    pub(in crate::sql) fn rules_now() -> [u64; RULES] {
+        FIRED.get()
+    }
+
+    /// The counts put back as [`rules_now`] gave them: what fired since is forgotten, as
+    /// for a set made and undone (`docs/sql-subquery-joins-plan.md`, section 8; the
+    /// review's).
+    #[cfg(test)]
+    pub(in crate::sql) fn put_back(counts: [u64; RULES]) {
+        FIRED.set(counts);
+    }
+
+    /// How often each rule fired while `f` ran, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn rules_after<T>(f: impl FnOnce() -> T) -> [u64; RULES] {
+        rules();
+        let _ = f();
+        rules()
     }
 
     #[cfg(test)]

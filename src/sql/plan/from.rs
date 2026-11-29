@@ -87,7 +87,11 @@ pub(in crate::sql) fn step(
         let Source::Derived(derived) = &mut block.sources[w] else {
             continue;
         };
-        let blocks = derived.bound.as_mut().expect("a subquery in FROM is bound");
+        // One read already, a set a subquery was made (`docs/sql-subquery-joins-plan.md`,
+        // section 12), is neither merged nor carried into.
+        let Some(blocks) = derived.bound.as_mut() else {
+            continue;
+        };
         proofs::unread(blocks, holder);
         if !choices.merges() {
             continue;
@@ -481,7 +485,7 @@ impl Copied {
 /// in its place, where [`into_block`] says, into its block or into every arm of its
 /// compound, within the budget for each. The original stays where it is. Not inlined.
 #[inline(never)]
-fn carry(collations: &Collations, block: &mut Block, w: usize) {
+pub(super) fn carry(collations: &Collations, block: &mut Block, w: usize) {
     let Block {
         sources,
         starts,
@@ -527,7 +531,10 @@ fn carry(collations: &Collations, block: &mut Block, w: usize) {
         unreachable!("a subquery in FROM");
     };
     let columns = &derived.columns;
-    let blocks = derived.bound.as_mut().expect("a subquery in FROM is bound");
+    // One read already is not carried into (`docs/sql-subquery-joins-plan.md`, section 12).
+    let Some(blocks) = derived.bound.as_mut() else {
+        return;
+    };
     let mut any = false;
     match blocks {
         Blocks::One(s) => {

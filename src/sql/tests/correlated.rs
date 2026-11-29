@@ -146,19 +146,22 @@ fn the_captures() {
     assert!(subqueries(first_output(&plan))[0].captures.is_empty());
     note::runs();
     assert_eq!(query(&mut tx, text), rows_of(&[&[8], &[8], &[8]]));
-    // Once, and four runs of the inner one for its four rows.
-    assert_eq!(note::runs(), 1 + 4);
+    // Once, and runs of the inner one for its four rows' three values of `a_id`, each
+    // kept (`docs/sql-subquery-joins-plan.md`, section 14).
+    assert_eq!(note::runs(), 1 + 3);
 }
 
 #[test]
 fn how_often_one_is_run() {
-    // One run for each row that reaches it: this plan's way, not a rule of the results.
+    // One run for each row that reaches it: this plan's way, not a rule of the results;
+    // planned under `Rewrites::Merges`, as a subquery is where none is made a join
+    // (`docs/sql-subquery-joins-plan.md`, section 18).
     let (_c, _magoi, db) = setup_tables("sql_correlated_runs");
     let mut tx = db.begin().unwrap();
     setup(&mut tx);
     let runs = |tx: &mut Tx<Sim>, text: &str| {
         note::runs();
-        let rows = query(tx, text);
+        let rows = super::support::query_runs(tx, text);
         (note::runs(), rows.len())
     };
     // Each row of the result, in a select item.
@@ -174,9 +177,10 @@ fn how_often_one_is_run() {
     // A sort key, for every row kept.
     let text = "SELECT id FROM a ORDER BY (SELECT count(*) FROM b WHERE b.a_id = a.id) LIMIT 1";
     assert_eq!(runs(&mut tx, text), (3, 1));
-    // Nothing kept between runs of one outer value.
+    // Kept by its captured values (`docs/sql-subquery-joins-plan.md`, section 14): `b`'s
+    // four rows hold three values of `a_id`.
     let text = "SELECT (SELECT count(*) FROM a WHERE a.id = b.a_id) FROM b";
-    assert_eq!(runs(&mut tx, text), (4, 4));
+    assert_eq!(runs(&mut tx, text), (3, 4));
 }
 
 #[test]

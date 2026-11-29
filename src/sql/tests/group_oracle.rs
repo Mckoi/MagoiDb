@@ -32,7 +32,9 @@ use std::collections::BTreeSet;
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, type_of, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
-use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
+use super::support::{
+    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share,
+};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
@@ -857,6 +859,10 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
     let mut tx = db.begin().unwrap();
     let mut with_statistics = analysed(&db);
     let mut share = Rng::new(ANALYSED_SEED);
+    // A share planned with its subqueries made joins, drawn apart
+    // (`docs/sql-subquery-joins-plan.md`, section 18), and those a rule fired on.
+    let mut joined_share = Rng::new(SUBJOINED_SEED);
+    let (mut subjoined_ran, mut subjoined_met) = (0, 0);
     let mut seen = Seen::default();
     for _ in 0..800 {
         let mut g = Gen { rng: &mut rng };
@@ -1039,8 +1045,26 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
             }
             seen.analysed_ran += 1;
         }
+        // A share with a correlated `EXISTS` on `i`, whose order is not the rows' (the
+        // statement's rows then those of `i` not NULL, the reference's on the same text),
+        // made a join: a grouping's and a `DISTINCT`'s rows in the reference's sequence, the
+        // set never read first.
+        if joined_share.one_in(3) && !(q.window.is_some() && q.order.is_empty()) {
+            // On the indexed twin, its length given long, so that the set read first and
+            // `ix` looked up by its key would cost less, where the set may be first.
+            let exists = "EXISTS (SELECT 1 FROM ix x WHERE x.i = ix.i)";
+            let sequence = q.grouped || q.distinct;
+            let long = Some(&[1_000_000][..]);
+            subjoined_met += u64::from(subjoined_share(&mut tx, &on_index, exists, sequence, long));
+            subjoined_ran += 1;
+        }
     }
     eprintln!("group_oracle: {seen:?}");
+    eprintln!("group_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
+    assert!(
+        subjoined_met > 50,
+        "{subjoined_ran} planned with joins, {subjoined_met} made one"
+    );
     assert!(
         seen.grouped > 500 && seen.distinct > 250 && seen.having > 250,
         "{seen:?}"

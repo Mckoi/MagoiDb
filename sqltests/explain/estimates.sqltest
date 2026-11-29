@@ -70,9 +70,11 @@ test a-join {
     }
 }
 
+# A correlated subquery run for each row: by a comparison, which no set takes
+# (docs/sql-subquery-joins-plan.md, section 4; the rule's sets are in subjoins.sqltest).
 @setup t
 test subqueries {
-    EXPLAIN ESTIMATE SELECT name FROM users u WHERE u.age = 30 AND EXISTS (SELECT 1 FROM orders o WHERE o.total = u.id);
+    EXPLAIN ESTIMATE SELECT name FROM users u WHERE u.age = 30 AND EXISTS (SELECT 1 FROM orders o WHERE o.total >= u.id);
     @columns plan TEXT
     @rows ordered {
         'search users AS u'
@@ -80,9 +82,9 @@ test subqueries {
         '  filter: EXISTS (subquery 0)'
         '    subquery 0, run for each row'
         '      scan orders AS o'
-        '        filter: total = outer(id)'
-        '        estimate: 6 rows read (guessed), 6 kept, cost 1'
-        '  estimate: 4 rows read (guessed), 2 kept, cost 108'
+        '        filter: total >= outer(id)'
+        '        estimate: 6 rows read (guessed), 2 kept, cost 4'
+        '  estimate: 4 rows read (guessed), 2 kept, cost 120'
         'output: name TEXT = name'
     }
     EXPLAIN ESTIMATE SELECT u.name, t.n FROM users u JOIN (SELECT user_id, count(*) AS n FROM orders GROUP BY user_id) t ON t.user_id = u.id;

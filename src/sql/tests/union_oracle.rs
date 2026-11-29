@@ -30,7 +30,9 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, write};
 use super::oracle::{indexes, random_where, twins};
-use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
+use super::support::{
+    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share,
+};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec;
@@ -355,6 +357,10 @@ fn random_compounds_against_an_oracle() {
     let mut seen = Seen::default();
     let mut with_statistics = analysed(&db);
     let mut share = Rng::new(ANALYSED_SEED);
+    // A share planned with its first arm's subquery made a join, drawn apart
+    // (`docs/sql-subquery-joins-plan.md`, section 18), and those a rule fired on.
+    let mut joined_share = Rng::new(SUBJOINED_SEED);
+    let (mut subjoined_ran, mut subjoined_met) = (0, 0);
     for _ in 0..count {
         let mut g = Gen { rng: &mut rng };
         let mut c = compound(&mut g, &indexes);
@@ -448,6 +454,13 @@ fn random_compounds_against_an_oracle() {
             assert_eq!(got, Ok(want.clone()), "{indexed}, analysed");
             seen.analysed_ran += 1;
         }
+        // A share with a correlated `EXISTS` on `i` in its first arm, made a join: the
+        // reference's sequence on the same text, each arm read in row id order.
+        if joined_share.one_in(2) {
+            let exists = "EXISTS (SELECT 1 FROM ix x WHERE x.i = ix.i)";
+            subjoined_met += usize::from(subjoined_share(&mut tx, &indexed, exists, true, None));
+            subjoined_ran += 1;
+        }
         // Check 3: as a subquery in `FROM`, and after `IN`.
         let prefix = "SELECT * FROM (";
         let (inner, _) = text_of(&mut c, "sc", prefix);
@@ -494,6 +507,11 @@ fn random_compounds_against_an_oracle() {
         assert_eq!(layer(&mut tx, &within, &chosen, 16), Ok(kept), "{within}");
     }
     eprintln!("union_oracle: {seen:?}");
+    eprintln!("union_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
+    assert!(
+        subjoined_met > 50,
+        "{subjoined_ran} planned with joins, {subjoined_met} made one"
+    );
     assert!(seen.ran > count / 2 && seen.rows > count, "{seen:?}");
     assert!(
         seen.plain > count / 4 && seen.keyed > count / 4 && seen.windowed > count / 4,

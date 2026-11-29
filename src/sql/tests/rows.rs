@@ -980,9 +980,11 @@ fn how_often_a_row_subquery_is_run() {
     let text = "SELECT (k, k) IN (SELECT x, y FROM s WHERE s.id <> w.id) FROM w";
     assert_eq!(runs(&mut tx, text), 6);
     // A row `BETWEEN` evaluates each element of its operand once, whichever bounds reach
-    // it: a correlated scalar subquery there runs once a row of `w`.
+    // it: a correlated scalar subquery there runs once a row of `w`, or once a value of
+    // `k`, its answer kept by it (`docs/sql-subquery-joins-plan.md`, section 14): `w`'s six
+    // rows hold three values, for each of the two subqueries.
     let text = "SELECT ((SELECT x FROM s WHERE s.id = w.k), k) BETWEEN (0, 0) AND (9, 9),                 ((SELECT x FROM s WHERE s.id = w.k), k) NOT BETWEEN (-9, 0) AND (0, 9) FROM w";
-    assert_eq!(runs(&mut tx, text), 12);
+    assert_eq!(runs(&mut tx, text), 6);
     // A quantified comparison: the same.
     let text = "SELECT (k, k) > ALL (SELECT x, y FROM s) FROM w";
     assert_eq!(runs(&mut tx, text), 1);

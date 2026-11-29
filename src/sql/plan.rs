@@ -27,6 +27,7 @@ mod order;
 mod proofs;
 pub(super) mod query;
 mod schema;
+pub(super) mod sub;
 pub(super) mod union;
 mod write;
 
@@ -344,6 +345,10 @@ pub(in crate::sql) struct Choices {
     /// for [`Analysed::Read`], or [`Analysed::Ignored`] in the reference and under an
     /// order, reads or lengths given.
     pub(in crate::sql) statistics: Option<Analysed>,
+    /// Which correlated subqueries are made joins (`docs/sql-subquery-joins-plan.md`,
+    /// section 3): `None` for the default, or [`Weigh::Never`] under an order, reads or
+    /// lengths given.
+    pub(in crate::sql) weigh: Option<Weigh>,
 }
 
 impl Choices {
@@ -370,6 +375,7 @@ impl Choices {
                 Analysed::Given(_) => Analysed::Ignored,
                 other => other,
             }),
+            weigh: Some(self.weighed()),
         }
     }
 
@@ -415,6 +421,19 @@ impl Choices {
         }
     }
 
+    /// Which correlated subqueries are made joins (`docs/sql-subquery-joins-plan.md`,
+    /// section 3): none where [`Self::subjoins`] is false; none under an order, reads or
+    /// lengths a test gives, unless it says which (the set is a source no such choice
+    /// names: assumption 18); else [`WEIGHED`]. The one place this is decided.
+    pub(in crate::sql) fn weighed(&self) -> Weigh {
+        match self.weigh {
+            _ if !self.subjoins() => Weigh::Never,
+            None if self.given() => Weigh::Never,
+            None => WEIGHED,
+            Some(weigh) => weigh,
+        }
+    }
+
     /// Whether every table is scanned, and every later one of a join held: the
     /// reference of a statement (`docs/sql-subqueries-plan.md`, section 13).
     pub(in crate::sql) fn scanned(&self) -> bool {
@@ -427,7 +446,7 @@ impl Choices {
     pub(in crate::sql) fn rewrites(&self) -> bool {
         matches!(
             self.rewrites,
-            Rewrites::On | Rewrites::Proofs | Rewrites::Conditions
+            Rewrites::On | Rewrites::Merges | Rewrites::Proofs | Rewrites::Conditions
         ) && !self.scanned()
     }
 
@@ -435,13 +454,22 @@ impl Choices {
     /// where the rewrites are on, with the merges or without, and the statement is not the
     /// reference.
     pub(in crate::sql) fn proofs(&self) -> bool {
-        matches!(self.rewrites, Rewrites::On | Rewrites::Proofs) && !self.scanned()
+        matches!(
+            self.rewrites,
+            Rewrites::On | Rewrites::Merges | Rewrites::Proofs
+        ) && !self.scanned()
     }
 
     /// Whether a subquery in `FROM` is merged into the block around it, or has conditions
-    /// carried into it (`docs/sql-from-merge-plan.md`, section 3): where the rewrites are on
-    /// whole and the statement is not the reference.
+    /// carried into it (`docs/sql-from-merge-plan.md`, section 3): where the rewrites are on,
+    /// with the subqueries made joins or without, and the statement is not the reference.
     pub(in crate::sql) fn merges(&self) -> bool {
+        matches!(self.rewrites, Rewrites::On | Rewrites::Merges) && !self.scanned()
+    }
+
+    /// Whether a correlated subquery may be made a join (`docs/sql-subquery-joins-plan.md`,
+    /// section 3): where the rewrites are on whole and the statement is not the reference.
+    pub(in crate::sql) fn subjoins(&self) -> bool {
         self.rewrites == Rewrites::On && !self.scanned()
     }
 
@@ -459,10 +487,15 @@ impl Choices {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::sql) enum Rewrites {
-    /// Its conditions rewritten, its work proved away and its subqueries in `FROM` merged
-    /// or carried into, but in the reference.
+    /// Its conditions rewritten, its work proved away, its subqueries in `FROM` merged or
+    /// carried into, and its correlated subqueries made joins where [`Choices::weighed`]
+    /// says, but in the reference.
     #[default]
     On,
+    /// Its conditions rewritten, its work proved away and its subqueries in `FROM` merged
+    /// or carried into alone: a plan as it was before the subqueries made joins
+    /// (`docs/sql-subquery-joins-plan.md`, section 3).
+    Merges,
     /// Its conditions rewritten and its work proved away alone: a plan as it was before
     /// the merges.
     Proofs,
@@ -471,6 +504,26 @@ pub(in crate::sql) enum Rewrites {
     /// Planned as written, the reads chosen: a plan as it was before the rewrites.
     Off,
 }
+
+/// Which correlated subqueries are made joins (`docs/sql-subquery-joins-plan.md`, section
+/// 3): a candidate of section 4 is kept as this says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum Weigh {
+    /// Where section 9's rule says, as step 5's gate decided it: the default.
+    Rule,
+    /// Where the estimate says the block costs less (section 10): a set alone.
+    Chosen,
+    /// Every candidate: for the tests.
+    Always,
+    /// None.
+    Never,
+}
+
+/// What [`Choices::weighed`] gives where nothing says otherwise
+/// (`docs/sql-subquery-joins-plan.md`, section 3): the rule, for all five forms, as its step
+/// 5's gate decided it (29 November 2026).
+pub(in crate::sql) const WEIGHED: Weigh = Weigh::Rule;
 
 /// Which tables' ranges of constants are counted (`docs/sql-counts-plan.md`, section 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

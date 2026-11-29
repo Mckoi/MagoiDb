@@ -7,9 +7,12 @@
 //! - **Lazily**: a subquery is run when the evaluation of an expression reaches it, and
 //!   not before; one that no row reaches is not run.
 //! - **How often**: an uncorrelated one at most once a statement, its result kept by
-//!   its number, wherever it stands, inside a correlated one too; a correlated one each
-//!   time it is evaluated, nothing kept. What is kept is in memory, outside the budget
-//!   of held tables. A run that fails keeps nothing, and fails the statement.
+//!   its number, wherever it stands, inside a correlated one too; a correlated scalar,
+//!   `EXISTS`, `IN` or quantified comparison once for each set of the values it captures
+//!   (and of an `IN`'s or a quantified comparison's operand), its answer kept by them, up to
+//!   [`KEPT_RUNS`] a subquery of [`KEPT_BYTES`] each (`docs/sql-subquery-joins-plan.md`,
+//!   section 14). What is kept is in memory, outside the budget of held tables. A run that
+//!   fails keeps nothing, and fails the statement.
 //! - **What a form asks for**: a scalar two rows at most, the second its error;
 //!   `EXISTS` one row; a correlated `IN` rows until one equals the operand; an
 //!   uncorrelated `IN` every row, kept as a set. A quantified comparison
@@ -64,6 +67,83 @@ enum Kept {
 /// A correlated row subquery's last row: the captured values it was run for, and its row.
 type LastRow = (Vec<Value>, Rc<Vec<Value>>);
 
+/// The answers a correlated subquery keeps, at most (`docs/sql-subquery-joins-plan.md`,
+/// section 14): past them nothing more is kept and nothing is dropped. Not measured
+/// (assumption 15).
+pub(in crate::sql) const KEPT_RUNS: usize = 1_024;
+
+/// The bytes of a key and an answer together past which an answer is not kept: not
+/// measured (assumption 15).
+pub(in crate::sql) const KEPT_BYTES: usize = 1_024;
+
+/// What a correlated run gave, kept by its captured values (section 14): a scalar's value,
+/// whether an `EXISTS` found a row, an `IN`'s or a quantified comparison's answer.
+#[derive(Clone)]
+enum Answer {
+    Scalar(Value),
+    Exists(bool),
+    Truth(Option<bool>),
+}
+
+/// The key of a run: each captured value, and an operand where one is given, as a type's
+/// tag and its bytes, a REAL's bits, so that two keys are equal only where every value is
+/// the same value: `-0.0` is not `0.0`, a NaN is itself. `None` for a key no answer could be
+/// kept beside ([`KEPT_BYTES`] less the least an answer holds), measured before a byte is
+/// copied, so that a long TEXT or BLOB captured is not copied for nothing (the review's).
+fn key_of(outer: &[Value], operand: Option<&Value>) -> Option<Vec<u8>> {
+    let mut bytes = 0;
+    for value in outer.iter().chain(operand) {
+        bytes += match value {
+            Value::Null => 1,
+            Value::Integer(_) | Value::Real(_) => 9,
+            Value::Boolean(_) => 2,
+            Value::Text(t) => 9 + t.len(),
+            Value::Blob(b) => 9 + b.len(),
+        };
+        if bytes > KEPT_BYTES - LEAST_ANSWER {
+            return None;
+        }
+    }
+    let mut key = Vec::with_capacity(bytes);
+    for value in outer.iter().chain(operand) {
+        match value {
+            Value::Null => key.push(0),
+            Value::Integer(i) => {
+                key.push(1);
+                key.extend(i.to_le_bytes());
+            }
+            Value::Real(r) => {
+                key.push(2);
+                key.extend(r.to_bits().to_le_bytes());
+            }
+            Value::Boolean(b) => key.extend([3, u8::from(*b)]),
+            Value::Text(t) => {
+                key.push(4);
+                key.extend((t.len() as u64).to_le_bytes());
+                key.extend(t.as_bytes());
+            }
+            Value::Blob(b) => {
+                key.push(5);
+                key.extend((b.len() as u64).to_le_bytes());
+                key.extend(b);
+            }
+        }
+    }
+    Some(key)
+}
+
+/// The bytes an answer holds at least, beside its key's.
+const LEAST_ANSWER: usize = 16;
+
+/// The bytes an answer holds, beside its key's.
+fn answer_bytes(answer: &Answer) -> usize {
+    match answer {
+        Answer::Scalar(Value::Text(t)) => LEAST_ANSWER + t.len(),
+        Answer::Scalar(Value::Blob(b)) => LEAST_ANSWER + b.len(),
+        _ => LEAST_ANSWER,
+    }
+}
+
 /// What runs a statement's subqueries: the transaction, the limits of a run, and what
 /// each uncorrelated subquery gave, by its number.
 pub(super) struct Runner<'t, C: Connector> {
@@ -73,6 +153,8 @@ pub(super) struct Runner<'t, C: Connector> {
     /// A correlated row subquery's last row, by its number, with the captured values it
     /// was run for.
     last: RefCell<HashMap<usize, LastRow>>,
+    /// A correlated subquery's answers, by its number, each by its run's key.
+    answers: RefCell<HashMap<usize, HashMap<Vec<u8>, Answer>>>,
 }
 
 impl<'t, C: Connector> Runner<'t, C> {
@@ -82,6 +164,29 @@ impl<'t, C: Connector> Runner<'t, C> {
             limits,
             kept: RefCell::new(HashMap::new()),
             last: RefCell::new(HashMap::new()),
+            answers: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// What the correlated subquery `id` answered for `key`, if it is kept: a run saved.
+    fn answered(&self, id: usize, key: &[u8]) -> Option<Answer> {
+        let answer = self.answers.borrow().get(&id)?.get(key).cloned();
+        if answer.is_some() {
+            note::saved();
+        }
+        answer
+    }
+
+    /// `answer` kept for `key` of the correlated subquery `id`, where it has fewer than
+    /// [`KEPT_RUNS`] and the two are no larger than [`KEPT_BYTES`].
+    fn keep_answer(&self, id: usize, key: Vec<u8>, answer: Answer) {
+        if key.len() + answer_bytes(&answer) > KEPT_BYTES {
+            return;
+        }
+        let mut answers = self.answers.borrow_mut();
+        let kept = answers.entry(id).or_default();
+        if kept.len() < KEPT_RUNS {
+            kept.insert(key, answer);
         }
     }
 
@@ -370,9 +475,17 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             let edges = self.edges(subquery, how.by, row, env)?;
             return edges.answer(x, how, span, env.collations);
         }
-        // Correlated: until a value decides it, or for a NULL `x` the first row.
+        // Correlated: kept by its captured values and `x`; else until a value decides
+        // it, or for a NULL `x` the first row.
+        let outer = self.captured(subquery, row, env)?;
+        let key = key_of(&outer, Some(x));
+        if let Some(key) = &key
+            && let Some(Answer::Truth(answer)) = self.answered(subquery.id, key)
+        {
+            return Ok(answer);
+        }
         let (mut any, mut null, mut decided) = (false, false, false);
-        self.run(subquery, row, env, |mut result| {
+        self.run_captured(subquery, outer, env, |mut result| {
             any = true;
             let value = result
                 .pop()
@@ -395,11 +508,15 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
                 }
             }
         })?;
-        Ok(match (any, decided) {
+        let answer = match (any, decided) {
             (false, _) => Some(how.all),
             (true, true) => Some(!how.all),
             (true, false) => how.undecided(x.is_null() || null),
-        })
+        };
+        if let Some(key) = key {
+            self.keep_answer(subquery.id, key, Answer::Truth(answer));
+        }
+        Ok(answer)
     }
 
     fn scalar(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Value> {
@@ -407,9 +524,16 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
         if keep && let Some(Kept::Scalar(value)) = self.kept(subquery.id) {
             return Ok(value);
         }
+        let outer = self.captured(subquery, row, env)?;
+        let key = (!keep).then(|| key_of(&outer, None));
+        if let Some(Some(key)) = &key
+            && let Some(Answer::Scalar(value)) = self.answered(subquery.id, key)
+        {
+            return Ok(value);
+        }
         let mut first = None;
         let mut rows = 0;
-        self.run(subquery, row, env, |mut result| {
+        self.run_captured(subquery, outer, env, |mut result| {
             rows += 1;
             if rows > 1 {
                 return Ok(ControlFlow::Break(()));
@@ -424,8 +548,10 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             }));
         }
         let value = first.unwrap_or(Value::Null);
-        if keep {
-            self.keep(subquery.id, Kept::Scalar(value.clone()));
+        match key {
+            Some(Some(key)) => self.keep_answer(subquery.id, key, Answer::Scalar(value.clone())),
+            Some(None) => {}
+            None => self.keep(subquery.id, Kept::Scalar(value.clone())),
         }
         Ok(value)
     }
@@ -435,13 +561,22 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
         if keep && let Some(Kept::Exists(found)) = self.kept(subquery.id) {
             return Ok(found);
         }
+        let outer = self.captured(subquery, row, env)?;
+        let key = (!keep).then(|| key_of(&outer, None));
+        if let Some(Some(key)) = &key
+            && let Some(Answer::Exists(found)) = self.answered(subquery.id, key)
+        {
+            return Ok(found);
+        }
         let mut found = false;
-        self.run(subquery, row, env, |_| {
+        self.run_captured(subquery, outer, env, |_| {
             found = true;
             Ok(ControlFlow::Break(()))
         })?;
-        if keep {
-            self.keep(subquery.id, Kept::Exists(found));
+        match key {
+            Some(Some(key)) => self.keep_answer(subquery.id, key, Answer::Exists(found)),
+            Some(None) => {}
+            None => self.keep(subquery.id, Kept::Exists(found)),
         }
         Ok(found)
     }
@@ -459,9 +594,17 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             let set = self.set(subquery, by, row, env)?;
             return set.contains(x, by, span, env.collations);
         }
-        // Correlated: until a value equals `x`, or for a NULL `x` the first row.
+        // Correlated: kept by its captured values and `x`; else until a value equals `x`,
+        // or for a NULL `x` the first row.
+        let outer = self.captured(subquery, row, env)?;
+        let key = key_of(&outer, Some(x));
+        if let Some(key) = &key
+            && let Some(Answer::Truth(answer)) = self.answered(subquery.id, key)
+        {
+            return Ok(answer);
+        }
         let (mut any, mut null, mut found) = (false, false, false);
-        self.run(subquery, row, env, |mut result| {
+        self.run_captured(subquery, outer, env, |mut result| {
             any = true;
             let value = result.pop().expect("an IN's subquery has one column");
             if x.is_null() {
@@ -479,11 +622,15 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
                 }
             }
         })?;
-        Ok(match (any, found) {
+        let answer = match (any, found) {
             (false, _) => Some(false),
             (true, true) => Some(true),
             (true, false) if x.is_null() || null => None,
             (true, false) => Some(false),
-        })
+        };
+        if let Some(key) = key {
+            self.keep_answer(subquery.id, key, Answer::Truth(answer));
+        }
+        Ok(answer)
     }
 }

@@ -190,6 +190,28 @@ pub(super) fn analysed(db: &Db<Sim>) -> Tx<Sim> {
 /// own seed.
 pub(super) const ANALYSED_SEED: u64 = 0x5747_4154;
 
+/// The seed of an oracle's generator of the share it plans with every candidate made a
+/// join (`docs/sql-subquery-joins-plan.md`, section 18): apart from its own seed, so that
+/// its statements are drawn as before.
+pub(super) const SUBJOINED_SEED: u64 = 0x5355_424a;
+
+/// `choices` with every candidate of a correlated subquery made a join
+/// (`docs/sql-subquery-joins-plan.md`, section 3, `Weigh::Always`).
+pub(super) fn subjoined(choices: &crate::sql::plan::Choices) -> crate::sql::plan::Choices {
+    crate::sql::plan::Choices {
+        weigh: Some(crate::sql::plan::Weigh::Always),
+        ..choices.clone()
+    }
+}
+
+/// Whether a rule of the subqueries made joins is among `fired`, `note::rules()`' counts.
+pub(super) fn made_joins(fired: &[u64; crate::sql::exec::note::RULES]) -> bool {
+    use crate::sql::exec::note::Rule;
+    [Rule::SubSet, Rule::SubAnti, Rule::SubGrouped]
+        .iter()
+        .any(|r| fired[*r as usize] > 0)
+}
+
 /// Every table's name, read in a new transaction.
 pub(super) fn table_names(db: &Db<Sim>) -> Vec<String> {
     db.begin().unwrap().tables().unwrap()
@@ -353,4 +375,115 @@ pub(super) fn subquery_of(bound: &crate::sql::expr::Bound) -> &crate::sql::expr:
         Bound::Scalar(s) | Bound::Exists(s) | Bound::InSubquery { subquery: s, .. } => s,
         other => panic!("a subquery: {other:?}"),
     }
+}
+
+/// `text`, a query of `SELECT`s that hold no subquery, with `conjunct` added to the
+/// `WHERE` of its first `SELECT`, or given as its `WHERE` where it has none: for an
+/// oracle's share planned with its subqueries made joins (`docs/sql-subquery-joins-plan.md`,
+/// section 18).
+pub(super) fn with_conjunct(text: &str, conjunct: &str) -> String {
+    let arm_end = text.find(" UNION").unwrap_or(text.len());
+    let arm = &text[..arm_end];
+    let tail = [" GROUP BY ", " HAVING ", " ORDER BY ", " LIMIT "];
+    let end_after = |from: usize| {
+        (tail.iter())
+            .filter_map(|e| arm[from..].find(e).map(|p| p + from))
+            .min()
+            .unwrap_or(arm.len())
+    };
+    match arm.find(" WHERE ") {
+        Some(w) => {
+            let end = end_after(w + 7);
+            format!("{} AND {conjunct}{}", &text[..end], &text[end..])
+        }
+        None => {
+            let from = arm.find(" FROM ").expect("a FROM") + 6;
+            let end = end_after(from);
+            format!("{} WHERE {conjunct}{}", &text[..end], &text[end..])
+        }
+    }
+}
+
+/// The share of an oracle's statements planned with their subqueries made joins
+/// (`docs/sql-subquery-joins-plan.md`, section 18): `text` with `conjunct`, a correlated
+/// subquery, added by [`with_conjunct`], planned as the reference
+/// (every table scanned and held, the loops as written) and with every candidate made a
+/// join, the loops as written and as chosen, at a factor of 0, of `WALK_FACTOR` and of
+/// `u64::MAX`, the statement's sources given `lengths` where given (so that a set read first
+/// costs less): the same rows, in the same sequence where `sequence`, wherever the
+/// reference runs, and as chosen wherever both run (section 16). Whether a rule of the
+/// subqueries made joins fired.
+#[track_caller]
+pub(super) fn subjoined_share(
+    tx: &mut Tx<Sim>,
+    text: &str,
+    conjunct: &str,
+    sequence: bool,
+    lengths: Option<&[u64]>,
+) -> bool {
+    use crate::sql::exec::{self, WALK_FACTOR, note};
+    use crate::sql::plan::{Choices, LoopOrder, Reads};
+    let text = with_conjunct(text, conjunct);
+    let Ok(prepared) = sql::prepare(&text) else {
+        return false;
+    };
+    let reference = Choices {
+        order: LoopOrder::Written,
+        reads: Reads::Held,
+        ..Choices::default()
+    };
+    let plan = |tx: &Tx<Sim>, choices: &Choices| {
+        sql::create_plan_with(tx, &prepared, &Params::new(), choices)
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"))
+    };
+    let want = exec::run(tx, plan(tx, &reference)).map(|r| r.rows().to_vec());
+    let joins = subjoined(&Choices {
+        lengths: lengths.map(<[u64]>::to_vec),
+        ..Choices::default()
+    });
+    let written = subjoined(&Choices {
+        order: LoopOrder::Written,
+        ..Choices::default()
+    });
+    let fired = made_joins(&note::rules_after(|| check_text(&plan(tx, &joins))));
+    for (choices, factor) in [&written, &joins]
+        .into_iter()
+        .flat_map(|c| [0, WALK_FACTOR, u64::MAX].map(|f| (c, f)))
+    {
+        let got = exec::run_with(tx, plan(tx, choices), factor).map(|r| r.rows().to_vec());
+        let chosen = choices.order == LoopOrder::Chosen;
+        match (&want, &got) {
+            (Ok(_), Err(_)) if chosen => {}
+            (Ok(want), Ok(got)) if sequence => assert_eq!(got, want, "{text} at {factor}"),
+            (Ok(want), Ok(got)) => {
+                let sorted = |rows: &[Vec<Value>]| {
+                    let mut all: Vec<String> = rows.iter().map(|r| format!("{r:?}")).collect();
+                    all.sort();
+                    all
+                };
+                assert_eq!(sorted(got), sorted(want), "{text} at {factor}");
+            }
+            (Ok(_), Err(err)) => {
+                panic!("{text} at {factor}: failed where the reference ran: {err:?}")
+            }
+            (Err(_), _) => {}
+        }
+    }
+    fired
+}
+
+/// The rows of `text` in `tx` planned under `Rewrites::Merges`, its subqueries run for each
+/// row as before the subquery-joins plan (`docs/sql-subquery-joins-plan.md`, section 18):
+/// for the tests that count a subquery's runs or read its plan as run.
+#[track_caller]
+pub(super) fn query_runs(tx: &mut Tx<Sim>, text: &str) -> Vec<Vec<Value>> {
+    let merges = crate::sql::plan::Choices {
+        rewrites: crate::sql::plan::Rewrites::Merges,
+        ..crate::sql::plan::Choices::default()
+    };
+    let plan = plan_with(tx, text, &merges);
+    crate::sql::exec::run(tx, plan)
+        .unwrap_or_else(|e| panic!("{text}: {e:?}"))
+        .rows()
+        .to_vec()
 }

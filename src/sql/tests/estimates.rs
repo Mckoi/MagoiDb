@@ -316,8 +316,16 @@ fn a_block_that_stops_early() {
 
 /// The plan of `text`, as `create_plan` makes it.
 fn create(tx: &Tx<Sim>, text: &str) -> Node {
+    // Under `Rewrites::Merges`: a correlated subquery estimated as run for each row
+    // (`docs/sql-subquery-joins-plan.md`, section 18).
     let prepared = sql::prepare(text).unwrap();
-    sql::create_plan(tx, &prepared, &Params::new()).unwrap().0
+    let merges = Choices {
+        rewrites: crate::sql::plan::Rewrites::Merges,
+        ..Choices::default()
+    };
+    sql::create_plan_with(tx, &prepared, &Params::new(), &merges)
+        .unwrap()
+        .0
 }
 
 /// Section 3: a statement's own block of one table reads nothing and is not estimated; its
@@ -1210,4 +1218,57 @@ fn a_subquery_in_from_costs_its_run_once() {
     let compound = estimate::of(&estimated(&tx, text, &chosen));
     assert_estimate(compound, 1.0, 6.0 + 10.0 / 7.0);
     assert_eq!(compound.once, 6.0);
+}
+
+/// What the weighing of `docs/sql-subquery-joins-plan.md` costs a block (`sub::cost`,
+/// section 10): the estimate `join::read` makes of it where no rule of stage 1 fires and
+/// nothing is counted, a block of one table's `one`'s, and a correlated `EXISTS` as it is a
+/// run for each row that reaches it.
+#[test]
+fn the_weighing_costs_a_block_as_the_planner_estimates_it() {
+    use crate::sql::plan::block::Blocks;
+    use crate::sql::plan::numbers::gather_tx;
+    use crate::sql::plan::sub::cost;
+    let (_c, _magoi, db) = setup_tables("sql_estimates_weighing");
+    let mut tx = db.begin().unwrap();
+    super::sub_joins::setup(&mut tx);
+    for text in [
+        "SELECT u.id, n.body FROM users u JOIN notes n ON n.user_id = u.id",
+        "SELECT u.id FROM users u, orders o, notes n WHERE o.id = n.id AND u.name = n.body",
+        "SELECT u.name FROM users u",
+        "SELECT n.body FROM notes n WHERE n.user_id = 3",
+    ] {
+        let prepared = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let planned = estimate::of(&plan.0).cost;
+        let bound = crate::sql::plan::bound_of(&tx, &sql::prepare(text).unwrap()).unwrap();
+        let Blocks::One(block) = bound.blocks else {
+            panic!("{text}");
+        };
+        let numbers = gather_tx(&tx, &block.sources).unwrap();
+        let weighed = cost(&block, &numbers, tx.db().collations());
+        assert!(
+            (weighed - planned).abs() < 1e-6,
+            "{text}: {weighed} against {planned}"
+        );
+    }
+    // A correlated `EXISTS` as it is: a run for each row that reaches it.
+    let text = "SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM notes n \
+                WHERE n.user_id = u.id)";
+    let prepared = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+    let merges = Choices {
+        rewrites: crate::sql::plan::Rewrites::Merges,
+        ..Choices::default()
+    };
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &merges).unwrap();
+    let Node::Query {
+        filter: Some(filter),
+        ..
+    } = &plan.0
+    else {
+        panic!("{plan:?}");
+    };
+    let run = estimate::conjunct_cost(filter);
+    assert!(run > 0.0);
+    assert!(estimate::of(&plan.0).cost >= 3.0 * run, "{plan:?}");
 }

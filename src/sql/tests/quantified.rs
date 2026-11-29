@@ -414,9 +414,15 @@ fn eq_any_is_in_and_not_eq_all_is_not_in() {
     let (_c, _magoi, db) = setup_tables("sql_quantified_in");
     let mut tx = db.begin().unwrap();
     setup(&mut tx);
+    // Under `Rewrites::Merges`: the forms bound, none made a join
+    // (`docs/sql-subquery-joins-plan.md`, section 18).
     let plan = |tx: &Tx<Sim>, text: &str| {
         let prepared = sql::prepare(text).unwrap();
-        without_spans(&sql::create_plan(tx, &prepared, &Params::new()).unwrap())
+        let merges = crate::sql::plan::Choices {
+            rewrites: crate::sql::plan::Rewrites::Merges,
+            ..crate::sql::plan::Choices::default()
+        };
+        without_spans(&sql::create_plan_with(tx, &prepared, &Params::new(), &merges).unwrap())
     };
     for (quantified, membership) in [
         (

@@ -1,5 +1,6 @@
-//! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9), and the
-//! statistics plan's, part three (`docs/sql-statistics-plan.md`, section 9), at the end. Part two: each
+//! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9), the
+//! statistics plan's, part three (`docs/sql-statistics-plan.md`, section 9), and the
+//! subquery-joins plan's, part four (`docs/sql-subquery-joins-plan.md`, section 20), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -854,5 +855,280 @@ fn sql_costs_part_three() {
         drop(partition);
         drop(magoi);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The subquery-joins plan's measurement, part four (`docs/sql-subquery-joins-plan.md`,
+/// section 20, step 5): the tables, `u` of `n` rows (`id`, `g` of 10 values), and `o` and
+/// `oi` of `n * ratio` rows (`uid` the `u.id` of `ratio` rows each, spread over the table,
+/// `f` of 10 values, `v` 0, 1 or 2), `oi` with an index on `uid` and one on `f`, `o` with
+/// none but its key.
+fn load_four(db: &Db<LocalConnector>, n: u64, ratio: u64) {
+    let mut tx = db.begin().unwrap();
+    let columns = [int("id"), int("g")];
+    let indexes = [Index::primary("u_pkey", &["id"])];
+    let rows = (1..=n).map(|i| [i, i % 10].map(|v| Value::Integer(v as i64)).to_vec());
+    let def = TableDef {
+        name: "u",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    for name in ["o", "oi"] {
+        let columns = [int("id"), int("uid"), int("f"), int("v")];
+        let mut indexes = vec![Index::primary(format!("{name}_pkey"), &["id"])];
+        if name == "oi" {
+            indexes.push(Index::new("oi_uid", &["uid"]));
+            indexes.push(Index::new("oi_f", &["f"]));
+        }
+        let rows = (1..=n * ratio).map(|i| {
+            [i, (i - 1) % n + 1, (i * 7) % 10, i % 3]
+                .map(|v| Value::Integer(v as i64))
+                .to_vec()
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// The statements of part four, each with its label: the five forms, correlated on a
+/// column of many values (`uid = u.id`) and of few (`f = u.g`), on `o` (no index on it) and
+/// `oi` (one), plain, under a `WHERE` that keeps one outer row, and under a `LIMIT` with no
+/// sort key.
+fn statements_four() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for table in ["o", "oi"] {
+        for (k, c, values) in [("uid", "id", "many"), ("f", "g", "few")] {
+            let correlated = format!("FROM {table} o WHERE o.{k} = u.{c}");
+            let forms = [
+                (
+                    "EXISTS",
+                    format!("SELECT u.id FROM u WHERE EXISTS (SELECT 1 {correlated} AND o.v = 1)"),
+                ),
+                (
+                    "NOT EXISTS",
+                    format!(
+                        "SELECT u.id FROM u WHERE NOT EXISTS (SELECT 1 {correlated} AND o.v = 1)"
+                    ),
+                ),
+                (
+                    "IN",
+                    format!("SELECT u.id FROM u WHERE u.g IN (SELECT o.v {correlated})"),
+                ),
+                (
+                    "NOT IN",
+                    format!("SELECT u.id FROM u WHERE u.g NOT IN (SELECT o.v {correlated})"),
+                ),
+                (
+                    "count",
+                    format!("SELECT u.id, (SELECT count(*) {correlated}) FROM u"),
+                ),
+            ];
+            for (form, text) in forms {
+                let label = format!("{form}, {values} values, {table}");
+                let one = match text.contains("FROM u WHERE") {
+                    true => text.replacen("FROM u WHERE", "FROM u WHERE u.id = 7 AND", 1),
+                    false => format!("{text} WHERE u.id = 7"),
+                };
+                out.push((label.clone(), text.clone()));
+                out.push((format!("{label}, one outer row"), one));
+                out.push((format!("{label}, LIMIT 10"), format!("{text} LIMIT 10")));
+            }
+        }
+    }
+    out
+}
+
+/// Part four (`docs/sql-subquery-joins-plan.md`, section 20, step 5): each statement of
+/// [`statements_four`], at each size of `u` (`SQL_COSTS_ROWS`, default `1000,100000`) and
+/// each ratio of the inner tables to it (`SQL_COSTS_RATIOS`, default `10,100`; none past
+/// 10,000,000 rows), timed as it is (`Weigh::Never`) and made a join (`Weigh::Always`),
+/// beside what the rule and the estimate take and the two costs the estimate weighed. A way
+/// whose estimate passes `SQL_COSTS_BUDGET` rows walked (default 3e9) is not run, and one
+/// whose first run passes `SQL_COSTS_CUTOFF` seconds (default 20) is run once.
+/// `SQL_COSTS_ONLY=<text>` runs the statements whose labels hold it.
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-subquery-joins-plan.md, section 20, step 5"]
+fn sql_costs_part_four() {
+    use crate::sql::exec::note::{self, Rule};
+    use crate::sql::plan::Weigh;
+    use crate::sql::plan::sub::WEIGHED;
+    let list = |name: &str, default: &str| -> Vec<u64> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .split(',')
+            .map(|s| s.trim().parse().unwrap())
+            .collect()
+    };
+    let sizes = list("SQL_COSTS_ROWS", "1000,100000");
+    let ratios = list("SQL_COSTS_RATIOS", "10,100");
+    let budget: f64 = std::env::var("SQL_COSTS_BUDGET")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3e9);
+    let only = std::env::var("SQL_COSTS_ONLY").ok();
+    let cutoff = Duration::from_secs(
+        std::env::var("SQL_COSTS_CUTOFF")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20),
+    );
+    let root = std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
+    let weighing = |weigh| Choices {
+        weigh: Some(weigh),
+        ..Choices::default()
+    };
+    for &n in &sizes {
+        for &ratio in &ratios {
+            if n * ratio > 10_000_000 {
+                continue;
+            }
+            let dir = root.join(format!("sql-costs-four-{}-{n}-{ratio}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let config = LocalConfig {
+                registry: crate::model::registry(),
+                ..LocalConfig::single()
+            };
+            let magoi = Magoi::local(&dir, config).unwrap();
+            magoi
+                .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
+                .unwrap();
+            let partition = magoi.partition("bench").unwrap();
+            let db = Db::new(&partition).unwrap();
+            let started = Instant::now();
+            load_four(&db, n, ratio);
+            println!();
+            println!(
+                "== u of {n} rows, o and oi of {} rows, loaded in {:?}",
+                n * ratio,
+                started.elapsed()
+            );
+            let tx = db.begin().unwrap();
+            let o = tx.table("o").unwrap().unwrap();
+            let unit = (0..3)
+                .map(|_| {
+                    let started = Instant::now();
+                    let walked = tx.rows(&o, 0).unwrap().count();
+                    assert_eq!(walked as u64, n * ratio);
+                    started.elapsed() / (n * ratio) as u32
+                })
+                .min()
+                .unwrap();
+            println!("   a row walked: {unit:?}");
+            drop(tx);
+            for (label, text) in statements_four() {
+                if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+                    continue;
+                }
+                let tx = db.begin().unwrap();
+                let made = |choices: &Choices| {
+                    let prepared = sql::prepare(&text).unwrap();
+                    note::rules();
+                    sql::create_plan_with(&tx, &prepared, &Params::new(), choices)
+                        .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+                    let rules = note::rules();
+                    [Rule::SubSet, Rule::SubAnti, Rule::SubGrouped]
+                        .iter()
+                        .any(|r| rules[*r as usize] > 0)
+                };
+                let rule = made(&weighing(Weigh::Rule));
+                let always = made(&weighing(Weigh::Always));
+                WEIGHED.take();
+                let chosen = made(&weighing(Weigh::Chosen));
+                let weighed = WEIGHED.take();
+                // Weighed against the budget without its `LIMIT`, which a statement of few
+                // rows does not reach.
+                let as_it_is = {
+                    let whole = text.replace(" LIMIT 10", "");
+                    let explain = sql::prepare(&format!("EXPLAIN ESTIMATE {whole}")).unwrap();
+                    let never = weighing(Weigh::Never);
+                    let plan =
+                        sql::create_plan_with(&tx, &explain, &Params::new(), &never).unwrap();
+                    crate::sql::plan::estimate::of(&plan.0).cost
+                };
+                drop(tx);
+                let take = |set: bool| if set { "the set" } else { "the runs" };
+                println!();
+                println!("-- {label}: {text}");
+                println!(
+                    "   the rule takes {}, the estimate {} (as it is, and with the set: \
+                     {weighed:?}); as it is estimated {as_it_is:.0}",
+                    take(rule),
+                    take(chosen),
+                );
+                // A set of `n` values held and tried for each of `n` rows, past 100,000 rows:
+                // `NOT EXISTS`'s, run once, took 1.3e9 rows walked; the others like it are not
+                // run again (`SQL_COSTS_HELD=run` runs them).
+                let held = n >= 100_000
+                    && label.contains("many values")
+                    && (label.starts_with("NOT EXISTS")
+                        || (!label.contains("LIMIT")
+                            && (label.starts_with("NOT IN") || label.starts_with("count"))))
+                    && !label.contains("one outer row");
+                // `SQL_COSTS_PLAN_ONLY=1`: what the rule and the estimate take, nothing run.
+                if std::env::var("SQL_COSTS_PLAN_ONLY").is_ok() {
+                    continue;
+                }
+                let mut ways = vec![Way::new("set (Always)", weighing(Weigh::Always))];
+                if held && std::env::var("SQL_COSTS_HELD").ok().as_deref() != Some("run") {
+                    println!(
+                        "   set: not run, a held set of {n} values tried for each of {n} rows"
+                    );
+                    ways.clear();
+                } else if !always {
+                    println!("   set: none made, its estimate past HOLD_BYTES (undone)");
+                    ways.clear();
+                }
+                // The runs a kept answer saves: with few values, ten keys, not a run a row.
+                let kept = match label.contains("few values") && !label.contains("one outer") {
+                    true => 10.0 / n as f64,
+                    false => 1.0,
+                };
+                if as_it_is * kept <= budget {
+                    ways.insert(0, Way::new("as it is (Never)", weighing(Weigh::Never)));
+                } else {
+                    println!("   as it is: not run, estimated past {budget:.0} rows walked");
+                }
+                let mut results = Vec::new();
+                for way in &ways {
+                    let mut times = Vec::new();
+                    let mut last = (0, String::new());
+                    for _ in 0..ROUNDS {
+                        let (took, rows, reads) = once(&db, &text, way);
+                        times.push(took);
+                        last = (rows, reads);
+                        // A run past the cutoff is run once.
+                        if took > cutoff {
+                            break;
+                        }
+                    }
+                    let least = *times.iter().min().unwrap();
+                    let most = *times.iter().max().unwrap();
+                    results.push((way.name.clone(), least, most, last.0, last.1));
+                }
+                let Some(fastest) = results.iter().map(|r| r.1).min() else {
+                    continue;
+                };
+                for (name, least, most, rows, reads) in &results {
+                    let walked = |d: &Duration| d.as_secs_f64() / unit.as_secs_f64();
+                    println!(
+                        "   {name:<18} {:>12.0} - {:>12.0} rows walked  x{:<6.2} {rows:>8} \
+                         rows  {reads}",
+                        walked(least),
+                        walked(most),
+                        least.as_secs_f64() / fastest.as_secs_f64(),
+                    );
+                }
+            }
+            drop(db);
+            drop(partition);
+            drop(magoi);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

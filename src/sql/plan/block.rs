@@ -32,6 +32,7 @@ use super::estimate::{self, Estimate, Note};
 use super::index::{Form, Operand, Template};
 use super::join::{self, Conjunct, Joined};
 use super::proofs::{self, Holder};
+use super::sub;
 use super::{
     Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Rows, Source, Union, Window,
     conditions, from, group, numbers, order,
@@ -266,9 +267,32 @@ pub(super) fn read<C: Connector>(
     estimated: bool,
 ) -> Result<Node, Error> {
     match blocks {
-        Blocks::One(block) => read_block(cx, *block, done, false, once, estimated),
+        Blocks::One(block) => read_block(cx, *block, done, false, once, estimated, None),
         Blocks::Compound(compound) => read_compound(cx, *compound, done, once, estimated),
     }
+}
+
+/// [`read`] of `blocks`, a marked subquery's (`docs/sql-subquery-joins-plan.md`, section
+/// 3), which runs for each row and is estimated: the copy of its block its read half hands
+/// back, where it gives one, put in `marked` by its number `id`. Not inlined: it sits
+/// under every level of subqueries.
+#[inline(never)]
+fn read_marked<C: Connector>(
+    cx: &Cx<'_, C>,
+    blocks: Blocks,
+    done: &mut Done,
+    marked: &mut sub::Marked,
+    id: usize,
+) -> Result<Node, Error> {
+    let Blocks::One(block) = blocks else {
+        return read(cx, blocks, done, false, true);
+    };
+    let mut copy = None;
+    let node = read_block(cx, *block, done, false, false, true, Some(&mut copy))?;
+    if let Some(copy) = copy {
+        marked.copies.push((id, copy));
+    }
+    Ok(node)
 }
 
 /// The reads of a compound's arms, each in turn with the choices a subquery takes (an
@@ -302,10 +326,19 @@ fn read_compound<C: Connector>(
     } = compound;
     let mut nodes = Vec::with_capacity(arms.len());
     for arm in arms {
-        nodes.push(read_block(&arm_cx, arm, done, true, runs_once, estimated)?);
+        nodes.push(read_block(
+            &arm_cx, arm, done, true, runs_once, estimated, None,
+        )?);
     }
     let keys = order.iter_mut().map(|k| &mut k.value).collect();
-    finish_all(cx, keys, (Vec::new(), Holder::Kept), done, &Seen::default())?;
+    finish_all(
+        cx,
+        keys,
+        (Vec::new(), Holder::Kept),
+        done,
+        &Seen::default(),
+        None,
+    )?;
     let estimate = match estimated && cx.choices.estimates() {
         true => estimate::compound(&nodes, &order, window, runs_once),
         false => Estimate::NONE,
@@ -321,11 +354,14 @@ fn read_compound<C: Connector>(
     })))
 }
 
-/// The reads of one block: the pass, then [`finish`], then its own reads, by the count of
-/// its sources. An `arm` of a compound is marked again, after its pass, to read in row id
-/// order by `union::kept`'s rule (`docs/sql-proofs-plan.md`, section 3): one source, no
-/// grouping, no `DISTINCT`, which the pass may have made it. Whether the block runs `once`
-/// a statement is the pass's to read, and whether it is `estimated` its reads'. Not
+/// The reads of one block: the pass, then the subqueries it may make joins marked
+/// (`docs/sql-subquery-joins-plan.md`, section 3), then [`finish`], then the marked ones
+/// decided, then its own reads, by the count of its sources. An `arm` of a compound is
+/// marked again, after its pass, to read in row id order by `union::kept`'s rule
+/// (`docs/sql-proofs-plan.md`, section 3): one source, no grouping, no `DISTINCT`, which
+/// the pass may have made it. Whether the block runs `once` a statement is the pass's to
+/// read, and whether it is `estimated` its reads'. Where `copy` is given, the block is a
+/// marked subquery's, and its copy as it then is goes there before its own reads. Not
 /// inlined, and holding little: it sits under every level of subqueries.
 #[inline(never)]
 fn read_block<C: Connector>(
@@ -335,13 +371,21 @@ fn read_block<C: Connector>(
     arm: bool,
     once: bool,
     estimated: bool,
+    copy: Option<&mut Option<Box<Block>>>,
 ) -> Result<Node, Error> {
     pass(cx.choices, cx.tx.db().collations(), &mut block, arm, once);
     if arm {
         block.by_row_id =
             block.sources.len() == 1 && block.group.is_none() && block.distinct.is_none();
     }
-    finish(cx, &mut block, done)?;
+    let mut marked = sub::marked(cx.choices, &block);
+    finish(cx, &mut block, done, &mut marked)?;
+    if !marked.marks.is_empty() {
+        sub::decided(cx, &mut block, marked, done)?;
+    }
+    if let Some(copy) = copy {
+        *copy = sub::copy_of(&block);
+    }
     let estimated = estimated && cx.choices.estimates();
     if block.sources.len() > 1 {
         return join::read(cx, block, estimated, once);
@@ -418,10 +462,16 @@ struct Seen<'a> {
 /// The reads of every subquery `block` holds (section 6): in its items, each conjunct, the
 /// keys of its grouping, each aggregate's argument, its `HAVING` and its sort keys, and in
 /// `FROM` among its sources; each read with the choices of section 5, its plan put in its
-/// `node` and its blocks dropped, each estimated. Not inlined: it sits under every level of
-/// subqueries.
+/// `node` and its blocks dropped, each estimated; a subquery `marked` read so that it hands
+/// back its copy (`docs/sql-subquery-joins-plan.md`, section 3). Not inlined: it sits under
+/// every level of subqueries.
 #[inline(never)]
-fn finish<C: Connector>(cx: &Cx<'_, C>, block: &mut Block, done: &mut Done) -> Result<(), Error> {
+fn finish<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: &mut Block,
+    done: &mut Done,
+    marked: &mut sub::Marked,
+) -> Result<(), Error> {
     let from = holder_in_from(block);
     let Block {
         sources,
@@ -440,13 +490,16 @@ fn finish<C: Connector>(cx: &Cx<'_, C>, block: &mut Block, done: &mut Done) -> R
         roots.extend(group.having.as_mut());
     }
     roots.extend(order.iter_mut().map(|k| &mut k.value));
+    // A subquery in `FROM` read already, a set a subquery was made, is passed over
+    // (`docs/sql-subquery-joins-plan.md`, section 12).
     let derived = (sources.iter_mut())
         .filter_map(|s| match s {
-            Source::Derived(derived) => Some(&mut **derived),
+            Source::Derived(derived) if derived.bound.is_some() => Some(&mut **derived),
             _ => None,
         })
         .collect();
-    finish_all(cx, roots, (derived, from), done, &Seen::default())
+    let marked = (!marked.marks.is_empty()).then_some(marked);
+    finish_all(cx, roots, (derived, from), done, &Seen::default(), marked)
 }
 
 /// [`finish`] of the expressions of a write, `roots`, in `cx`: an `UPDATE`'s assignments,
@@ -463,6 +516,7 @@ pub(super) fn finish_exprs<C: Connector>(
         (Vec::new(), Holder::Kept),
         done,
         &Seen::default(),
+        None,
     )
 }
 
@@ -477,13 +531,15 @@ pub(super) fn finish_exprs<C: Connector>(
 /// once its read is chosen ([`existing`]). A plan `before` holds is taken, not read. Where
 /// the choices say, what each one's holder does not read is left out of its blocks
 /// before they are read (`docs/sql-proofs-plan.md`, section 9): `derived`'s holder is
-/// given beside them, as the block around them reads them.
+/// given beside them, as the block around them reads them. A subquery `marked` is read so
+/// that it hands back its copy (`docs/sql-subquery-joins-plan.md`, section 3).
 fn finish_all<'a, C: Connector>(
     cx: &Cx<'_, C>,
     roots: Vec<&'a mut Bound>,
     (derived, from): (Vec<&'a mut Derived>, Holder),
     done: &mut Done,
     before: &Seen<'a>,
+    mut marked: Option<&mut sub::Marked>,
 ) -> Result<(), Error> {
     let proofs = cx.choices.proofs();
     let mut slots: Vec<(usize, Slot<'a>)> = (derived.into_iter())
@@ -560,7 +616,12 @@ fn finish_all<'a, C: Connector>(
                             proofs::unread(&mut blocks, holder);
                         }
                         read_once(id, done);
-                        let mut plan = read(&inner, blocks, done, once, true)?;
+                        let mut plan = match marked.as_deref_mut() {
+                            Some(marked) if marked.wants(id) => {
+                                read_marked(&inner, blocks, done, marked, id)?
+                            }
+                            _ => read(&inner, blocks, done, once, true)?,
+                        };
                         if holder == Holder::Exists {
                             estimate::under_exists(&mut plan);
                             existing(&mut plan);
@@ -610,7 +671,7 @@ fn finish_all<'a, C: Connector>(
                                 _ => None,
                             })
                             .collect();
-                        finish_all(cx, captured, (Vec::new(), Holder::Kept), done, &seen)?;
+                        finish_all(cx, captured, (Vec::new(), Holder::Kept), done, &seen, None)?;
                         read_once(id, done);
                         subquery.node = read(&inner, blocks, done, once, true)?;
                         first.subquery.clone()
@@ -636,7 +697,7 @@ fn finish_all<'a, C: Connector>(
 /// was not). Not inlined, so that `finish_all`'s frame, under every level of subqueries,
 /// holds nothing of it.
 #[inline(never)]
-fn read_derived<C: Connector>(
+pub(super) fn read_derived<C: Connector>(
     cx: &Cx<'_, C>,
     blocks: Blocks,
     done: &mut Done,

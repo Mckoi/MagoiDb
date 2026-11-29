@@ -1,0 +1,83 @@
+# Correlated subqueries the rule makes joins (docs/sql-subquery-joins-plan.md, sections 5
+# to 7 and 9): EXISTS, IN, NOT EXISTS, NOT IN and a scalar aggregate, no index answering
+# the correlation, each giving the rows it gives run for each row; NULLs on each side, a
+# NOT IN of a column that can be NULL (left as it is), an aggregate over no row, a
+# block that groups, and one that groups with no key over no row (left as it is).
+
+setup t {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER, body TEXT);
+    INSERT INTO users VALUES (1, 'ann', 30), (2, 'bob', NULL), (3, 'cy', 30), (4, 'dee', 40);
+    INSERT INTO notes VALUES (1, 1, 'a'), (2, 3, 'b'), (3, NULL, 'c'), (4, 1, 'd');
+}
+
+@setup t
+test the-five-forms {
+    SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'ann'
+        'cy'
+    }
+    SELECT u.name FROM users u WHERE NOT EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'bob'
+        'dee'
+    }
+    SELECT u.name FROM users u WHERE u.id IN (SELECT n.user_id FROM notes n WHERE n.body <> 'd' AND n.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'ann'
+        'cy'
+    }
+    SELECT u.name FROM users u WHERE u.id NOT IN (SELECT n.id FROM notes n WHERE n.user_id = u.id);
+    @columns name TEXT
+    @rows {
+        'bob'
+        'cy'
+        'dee'
+    }
+    SELECT u.name, (SELECT count(*) FROM notes n WHERE n.user_id = u.id), (SELECT max(n.body) FROM notes n WHERE n.user_id = u.id) FROM users u;
+    @columns name TEXT, "(SELECT count(*) FROM notes n WHERE n.user_id = u.id)" INTEGER, "(SELECT max(n.body) FROM notes n WHERE n.user_id = u.id)" TEXT
+    @rows {
+        'ann', 2, 'd'
+        'bob', 0, NULL
+        'cy', 1, 'b'
+        'dee', 0, NULL
+    }
+}
+
+@setup t
+test nulls-and-groups {
+    SELECT u.name FROM users u WHERE u.id NOT IN (SELECT n.user_id FROM notes n WHERE n.id >= u.id);
+    @columns name TEXT
+    @rows {
+        'dee'
+    }
+    SELECT u.age, count(*) FROM users u WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id) GROUP BY u.age;
+    @columns age INTEGER, "count(*)" INTEGER
+    @rows {
+        30, 2
+    }
+    SELECT u.age, (SELECT count(*) FROM notes n WHERE n.user_id = u.age) FROM users u GROUP BY u.age;
+    @columns age INTEGER, "(SELECT count(*) FROM notes n WHERE n.user_id = u.age)" INTEGER
+    @rows {
+        30, 0
+        40, 0
+        NULL, 0
+    }
+}
+
+@setup t
+test a-grouping-with-no-key-over-no-row {
+    CREATE TABLE empty_t (id INTEGER PRIMARY KEY, v INTEGER);
+    SELECT u.id, (SELECT count(*) + (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM empty_t) AS c FROM users u;
+    @columns id INTEGER, c INTEGER
+    @rows {
+        1, 2
+        2, 0
+        3, 1
+        4, 0
+    }
+}

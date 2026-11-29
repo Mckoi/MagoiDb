@@ -1084,8 +1084,10 @@ fn nested_and_inside_a_subquery() {
     let text = "SELECT u.id, (SELECT count(*) FROM (SELECT * FROM orders WHERE total > 5) t \
                 WHERE t.user_id = u.id) FROM users u";
     check(&mut tx, text, 0);
+    // Planned under `Rewrites::Merges`, its subquery run for each row
+    // (`docs/sql-subquery-joins-plan.md`, section 18).
     note::runs();
-    let rows = query(&mut tx, text);
+    let rows = super::support::query_runs(&mut tx, text);
     // Five runs of the scalar subquery, and the subquery in its `FROM` made once.
     assert_eq!((rows.len(), note::runs()), (5, 6));
 }

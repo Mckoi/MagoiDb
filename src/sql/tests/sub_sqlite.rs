@@ -854,3 +854,124 @@ fn the_merges_as_sqlite_gave_them() {
         }
     }
 }
+
+/// Correlated subqueries made joins (`docs/sql-subquery-joins-plan.md`, section 18,
+/// `sub_sqlite`): on its section 22's tables (`sub_joins::setup`), each form a set takes
+/// and the statements beside them, with the rows SQLite 3.50.4 gave (through Python's
+/// `sqlite3`, 29 November 2026), written in here; under the default choices, under
+/// `Rewrites::Merges`, as the reference, and with every candidate made a join, the loops as
+/// written and as chosen, at three factors. A select item `x IN (...)`, BOOLEAN here and 1
+/// or 0 in SQLite, is left out.
+#[test]
+fn subqueries_made_joins_as_sqlite_gave_them() {
+    use crate::sql::exec::WALK_FACTOR;
+    use crate::sql::plan::{Choices, LoopOrder, Reads, Rewrites, Weigh};
+    let (_c, _magoi, db) = setup_tables("sql_sub_sqlite_joins");
+    let mut tx = db.begin().unwrap();
+    super::sub_joins::setup(&mut tx);
+    let cases: Vec<(&str, Vec<Vec<Option<i64>>>)> = vec![
+        (
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM notes n \
+             WHERE n.user_id = u.id) ORDER BY u.id",
+            vec![vec![s(1)], vec![s(3)]],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM notes n \
+             WHERE n.user_id = u.id) ORDER BY u.id",
+            vec![vec![s(2)]],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE u.id IN (SELECT n.user_id FROM notes n \
+             WHERE n.id >= u.id) ORDER BY u.id",
+            vec![vec![s(1)]],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE u.id NOT IN (SELECT n.user_id FROM notes n \
+             WHERE n.user_id = u.id) ORDER BY u.id",
+            vec![vec![s(2)]],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE u.id NOT IN (SELECT n.user_id FROM notes n) \
+             ORDER BY u.id",
+            vec![],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE u.age NOT IN (SELECT o.at FROM orders o \
+             WHERE o.user_id = u.id) ORDER BY u.id",
+            vec![vec![s(1)], vec![s(2)], vec![s(3)]],
+        ),
+        (
+            "SELECT u.id, (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM users u \
+             ORDER BY u.id",
+            vec![vec![s(1), s(1)], vec![s(2), s(0)], vec![s(3), s(1)]],
+        ),
+        (
+            "SELECT u.id, (SELECT max(o.at) FROM orders o WHERE o.user_id = u.id) FROM users u \
+             ORDER BY u.id",
+            vec![vec![s(1), s(20)], vec![s(2), N], vec![s(3), s(30)]],
+        ),
+        (
+            "SELECT u.id, (SELECT count(*) + 1 FROM orders o WHERE o.user_id = u.id) \
+             FROM users u ORDER BY u.id",
+            vec![vec![s(1), s(3)], vec![s(2), s(1)], vec![s(3), s(2)]],
+        ),
+        (
+            "SELECT u.id, (SELECT min(o.at) FROM orders o WHERE o.user_id = u.id AND o.at > 10) \
+             FROM users u ORDER BY u.id",
+            vec![vec![s(1), s(20)], vec![s(2), N], vec![s(3), s(30)]],
+        ),
+        (
+            "SELECT u.id, (SELECT count(DISTINCT o.user_id) FROM orders o \
+             WHERE o.user_id = u.id) FROM users u ORDER BY u.id",
+            vec![vec![s(1), s(1)], vec![s(2), s(0)], vec![s(3), s(1)]],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM orders o \
+             WHERE o.user_id = u.id AND o.at > 15) ORDER BY u.id",
+            vec![vec![s(1)], vec![s(3)]],
+        ),
+        (
+            "SELECT u.age, count(*) FROM users u WHERE EXISTS (SELECT 1 FROM notes n \
+             WHERE n.user_id = u.id) GROUP BY u.age ORDER BY u.age",
+            vec![vec![s(30), s(1)], vec![s(40), s(1)]],
+        ),
+        (
+            "SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o \
+             WHERE o.user_id = u.id) AND u.id = 2 ORDER BY u.id",
+            vec![vec![s(2)]],
+        ),
+        (
+            "SELECT u.id, (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM users u \
+             WHERE u.id = 3",
+            vec![vec![s(3), s(1)]],
+        ),
+    ];
+    let merges = Choices {
+        rewrites: Rewrites::Merges,
+        ..Choices::default()
+    };
+    let reference = Choices {
+        reads: Reads::Held,
+        ..Choices::default()
+    };
+    let always = |order: LoopOrder| Choices {
+        order,
+        weigh: Some(Weigh::Always),
+        ..Choices::default()
+    };
+    for (text, want) in &cases {
+        let want: Vec<Vec<Value>> = want.iter().map(|r| row(r)).collect();
+        assert_eq!(query(&mut tx, text), want, "{text}");
+        for choices in [
+            merges.clone(),
+            reference.clone(),
+            always(LoopOrder::Written),
+            always(LoopOrder::Chosen),
+        ] {
+            for factor in [0, WALK_FACTOR, u64::MAX] {
+                let got = super::support::rows_with(&mut tx, text, &choices, factor, u64::MAX);
+                assert_eq!(got.unwrap(), want, "{text}: {choices:?} at {factor}");
+            }
+        }
+    }
+}

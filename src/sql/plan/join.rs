@@ -541,6 +541,19 @@ pub(super) fn read<C: Connector>(
         ..
     } = block;
     let written = Layout::of(&joined);
+    // A set made of a subquery is a source no order a test gives names
+    // (`docs/sql-subquery-joins-plan.md`, assumption 18): it goes after those it names, as it
+    // is written after them.
+    let given_order = match &choices.order {
+        LoopOrder::Given(order) if order.len() < sources.len() => {
+            let missing: Vec<usize> = (0..sources.len()).filter(|w| !order.contains(w)).collect();
+            Some(LoopOrder::Given(
+                order.iter().copied().chain(missing).collect(),
+            ))
+        }
+        _ => None,
+    };
+    let loop_order = given_order.as_ref().unwrap_or(&choices.order);
     conditions::joined(
         &mut conjuncts,
         &written,
@@ -550,7 +563,7 @@ pub(super) fn read<C: Connector>(
     );
     // The second layout (`docs/sql-proofs-plan.md`, section 15): with the proofs, and for an
     // order given that only it allows.
-    let given_needs = matches!(&choices.order, LoopOrder::Given(o) if !written.allows(o));
+    let given_needs = matches!(loop_order, LoopOrder::Given(o) if !written.allows(o));
     let second = match choices.proofs() || given_needs {
         true => written.crossed(&conjuncts),
         false => None,
@@ -609,7 +622,7 @@ pub(super) fn read<C: Connector>(
     // The layout and the loops: with the order chosen, each layout's best, the cheaper
     // taken, the written one of equal costs; with the order written, the written layout's;
     // with an order given, the first layout that allows it.
-    let (layout, problem, loops) = match (&choices.order, &other) {
+    let (layout, problem, loops) = match (loop_order, &other) {
         (LoopOrder::Chosen, Some(crossed)) => {
             let (a, b) = (problem.order(), crossed.order());
             if crossed.costed(&b).0 < problem.costed(&a).0 {

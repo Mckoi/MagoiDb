@@ -88,7 +88,9 @@ fn gather_with<C: Connector>(
             read
         }
     };
-    if let Some(given) = given {
+    if let Some(given) = given
+        && given.len() >= sources.len()
+    {
         return Ok(Numbers {
             lengths: given.to_vec(),
             statistics,
@@ -96,7 +98,13 @@ fn gather_with<C: Connector>(
     }
     let collations = tx.db().collations();
     let mut lengths = Vec::with_capacity(sources.len());
-    for (source, analysed) in sources.iter().zip(&statistics) {
+    for (s, (source, analysed)) in sources.iter().zip(&statistics).enumerate() {
+        // A set made of a subquery is a source no test names
+        // (`docs/sql-subquery-joins-plan.md`, assumption 18): its length is its own.
+        if let Some(&length) = given.and_then(|given| given.get(s)) {
+            lengths.push(length);
+            continue;
+        }
         lengths.push(match source {
             Source::Table(table, _) => {
                 let first =

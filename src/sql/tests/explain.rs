@@ -37,8 +37,15 @@ fn setup(tx: &mut Tx<Sim>) {
 /// The text of `text`'s plan in `tx`, checked as the oracles check every plan.
 #[track_caller]
 fn text_of(tx: &Tx<Sim>, text: &str) -> String {
+    // Under `Rewrites::Merges`, a subquery written as it is run for each row: the forms the
+    // rule makes joins are pinned in `sqltests/explain/subjoins.sqltest` and `sub_joins`
+    // (`docs/sql-subquery-joins-plan.md`, section 18).
     let prepared = sql::prepare(text).unwrap();
-    let plan = sql::create_plan(tx, &prepared, &Params::new())
+    let merges = crate::sql::plan::Choices {
+        rewrites: crate::sql::plan::Rewrites::Merges,
+        ..crate::sql::plan::Choices::default()
+    };
+    let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &merges)
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
     let checked = check_text(&plan);
     assert_eq!(plan.to_string(), checked, "{text}");

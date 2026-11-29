@@ -41,6 +41,21 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**Subqueries made joins**, stage 6 of section 8's order: `docs/sql-subquery-joins-plan.md`,
+written on 29 November 2026 and built the same day but its group (its steps 8 and 9), which
+its step 5 gate left out (its Implementation notes). A correlated `EXISTS`, `IN`, `NOT
+EXISTS`, `NOT IN` or scalar aggregate whose correlation is by equalities of a column and a
+captured value is made a subquery in `FROM`, read once, and joined (`plan/sub.rs`): a set of
+the values asked for (`SELECT DISTINCT`), an inner join for `EXISTS` and `IN` and a `LEFT`
+join with an `IS NULL` for the two negated; the aggregate grouped by them below a `LEFT`
+join. By default by the rule as the gate decided it, measured on the laptop server: where no
+index answers the correlation, the query can keep more than one row, and for `EXISTS` and
+`NOT EXISTS` the correlation's outer columns are a key of its rows and an `EXISTS` is under
+no `LIMIT` without a sort key (126 of 149 measured statements the faster way, none slower
+than before); the estimate's weighing (`Weigh::Chosen`) built beside it and a test's choice.
+Every level of a nest is rewritten, and a correlated subquery's answers are kept by its
+captured values. What it leaves is section 5's and section 8's.
+
 **Numbers for the planner**, stage 5 of section 8's order: three plans, written on 28
 November 2026. The stage was first written as one plan; the user decided the same day
 that it is three, written and built in this order, each resting on those before it, but
@@ -319,6 +334,45 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-subquery-joins-plan.md`** (stage 6). The plan was written on
+29 November 2026 with no question asked first, twenty-one assumptions, each with its other
+choice. The seven that decide most were put to the user the same day, in two rounds, each
+with its other choices and an example. Confirmed as written, four: the plan's reach, the
+rewrite with results kept by captured values (1); a statement runs wherever its reference
+runs, a subquery with a conjunct that can fail left as it is (6); an INTEGER `sum` not
+taken below a join (7); a set never read first where the order of a block's rows reaches a
+value (21). Decided otherwise, three: both forms in this plan, the set first and then the
+semi-join's group for what a set cannot take, where the plan had the set alone (2); a rule
+first (rewritten where no index answers the correlation), the estimate's weighing built
+too and switched on only if the measurement on the laptop server shows it picks the faster
+way, where the plan had the estimate (3); and every level of a nest rewritten, where the
+plan had the innermost alone (9). The plan was reworked for them the same day, and the
+nine assumptions the decisions brought (22 to 30) were put next, with the rest. All
+confirmed as written: the group stays in the plan after its measurement's gate, once the
+user was told it does not take a set too large to hold, as had been said when it was first
+asked (22); a group's table placed anywhere after the tables its `ON` reads (23); the rule
+read from the subquery's plan, not the schema (25); the rule the default only after the
+measurement, form by form (26); results kept for every correlated subquery, 1,024 a
+subquery, the estimate unchanged (15); a block of one table with sort keys and a `LIMIT`
+left as it is until stage 7 (11); only an equality of bare columns correlating a set (8);
+a set bounded by `HOLD_BYTES` at its estimate (13); uncorrelated subqueries left (14); an
+`UPDATE`'s and a `DELETE`'s own `WHERE` not reached (17); a set that would be a product
+refused (27); and a `NOT IN` over NULLs and the quantified comparisons left for later (10
+and 30), which the user asked to have noted here as work to do later (section 8,
+"Subqueries"). The last ten (4, 5, 12, 16, 18, 19, 20, 24, 28, 29) the user approved
+together as written. **No assumption of the plan is open.**
+
+**The gates of `docs/sql-subquery-joins-plan.md`** (stage 6). Its step 5 gate, decided by the
+user on 29 November 2026 after the measurement on the laptop server: the rule the default
+for all five forms, with two checks more than its section 9 (the query can keep more than
+one row; for `EXISTS` and `NOT EXISTS` the correlation's outer columns a key of its rows,
+and an `EXISTS` under no `LIMIT` without a sort key); the estimate's weighing not the
+default; the group (steps 8 and 9) left out, entered in section 5; step 7's stack kept,
+`depth`'s nest 15 deep. Its step 6 gate, every plan of the suite the rule moved (the tests
+that count runs or pin a run's text planned under `Rewrites::Merges`, and one script case
+made a comparison), kept by the user the same day, with the departures listed with it (its
+Implementation notes). Nothing of the plan is open.
 
 **The assumptions of stage 5's three plans** (`docs/sql-estimate-plan.md`,
 `docs/sql-counts-plan.md`, `docs/sql-statistics-plan.md`). The stage was written on 28
@@ -675,7 +729,11 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
 - `partition_tests::local::on_local_threads` failed once in 21 suite runs (a client thread's
   `tree.flush().unwrap()` panicked; the error text was not captured) and was not reproduced in
   about 90 further runs. A timeout under load is the likely cause (500 ms request timeouts on real
-  threads); not confirmed.
+  threads); not confirmed. Seen again on 29 November 2026, building
+  `docs/sql-subquery-joins-plan.md`: once in some eight full `cargo test` runs, at the same
+  place (`src/partition_tests/local.rs:125`, a client thread's `tree.flush().unwrap()`, then the
+  join of the clients at line 140), the error text again not captured; it passed 3 runs of 3
+  alone straight after. Nothing that build changed is below the SQL layer.
 - No test of a server silent through a window of several allocations (throughput step 4); one
   losing power part way through a linked window and starting again is tested
   (`a_server_losing_power_part_way_through_a_window_loses_no_link`). Nor of one put-back path of the B-tree's partial flush (unwritten pieces before a written piece of one
@@ -1028,8 +1086,12 @@ compares bytes; whether `binary` is one was not read. A `NOT LIKE` gives no rang
 **Correlated subqueries made joins** (`docs/sql-subqueries-plan.md`, sections 15 and 20 and
 assumption 24; the user, 26 November 2026: not in the subqueries plan, but correlated subqueries
 will probably go through an optimizer on the plan at some point, and the build is to keep that
-in mind). As planned, a correlated subquery is run once for each row that reaches it, and no
-subquery is made a join. With an index on the column compared with the outer one that costs what
+in mind). **Built** by `docs/sql-subquery-joins-plan.md` (29 November 2026) for a correlation
+by equalities, as a set made first and joined, by the rule its step 5 gate decided, and with
+answers kept by the captured values; not the semi-join's group below, which that gate left
+out, nor a correlation an index answers, nor the quantified comparisons. What follows is the
+section as it was written. As planned, a correlated subquery is run once for each row that
+reaches it, and no subquery is made a join. With an index on the column compared with the outer one that costs what
 a join's lookup costs. What it loses:
 
 - **With no index, each run scans the subquery's table**, where a join would read it once, hold
@@ -1544,6 +1606,13 @@ them.
    run a scalar subquery with an aggregate once it is a join. Two smaller points give part of
    it and need no stage before them: "A correlated subquery's result kept by its captured
    values", and the held table kept between runs beside it.
+   Built: `docs/sql-subquery-joins-plan.md` (29 November 2026; its group, steps 8 and 9,
+   left out at its step 5 gate), which takes
+   both: a set of the values made first, or the aggregate grouped below a `LEFT` join,
+   for a correlation by equalities; a group of the loops with a flag for one a set cannot
+   take; by a rule (no index answers the correlation), the estimate's weighing built
+   beside it; every level of a nest; and results kept by captured values. It leaves the
+   quantified comparisons and the held table kept between runs (its section 21).
 7. **An order read, not sorted.** Needs stage 1's classes, stage 2's order of a block's rows
    and stage 5's numbers. "A join's sort keys are always sorted"; "The tail carried into the
    arms"; "A made read is never in the index's order"; "An index read in order that gives up
@@ -1587,6 +1656,12 @@ them.
 - **Whether stage 6 waits for stage 5.** Section 5 has a subquery made a join "where it can
   and where the estimate says it is cheaper". A rule could come first (a join wherever no
   index answers the correlating conjunct, the case measured at 13 times), the estimate after.
+  Stage 5 is built, so nothing waits. Settled by the user on 29 November 2026
+  (`docs/sql-subquery-joins-plan.md`, assumption 3): the rule first, the estimate's
+  weighing built too and switched on only if the measurement supports it. Built: at its
+  step 5 gate the rule was made the default with two checks more (the query can keep more
+  than one row; an `EXISTS`'s outer values a key and no `LIMIT` without a sort key), and the
+  weighing left a test's choice, the slower way in 52 of 149 measured statements.
 - **Whether a filter's conjuncts may be evaluated in another order than written**, which
   changes what `docs/client/sql.md` section 5.6 says this build does.
 - **Whether a subquery in `FROM` keeps its `ORDER BY`** for a query around it that has none
@@ -1686,14 +1761,34 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   order, and the length read once into `State`. Small beside the searches each lookup makes
   (`n * SEARCH` rows walked), so left as built; it shows on a large set looked up for many outer
   rows.
-- **Correlated subqueries made joins** (section 5): a semi-join for `EXISTS` and `IN`, an
-  anti-join for `NOT EXISTS`, a `LEFT` join for a scalar subquery, so that the planner can start
-  from the subquery's table and read it once. With no index a correlated `count(*)` took 13
-  times the join on the laptop server (the subqueries plan's step 7).
-- **A correlated subquery's result kept by its captured values**, so that the same outer value
-  does not run the subquery again; and **a held table kept between runs** where its read names
-  no captured value (each run holds its tables again, under a budget of its own). The
-  subqueries plan's section 20 and assumption 22.
+- **Correlated subqueries made joins** (section 5): built for a correlation by equalities
+  where no index answers it (`docs/sql-subquery-joins-plan.md`). Left, from its step 5 gate
+  (29 November 2026): **the semi-join's and the anti-join's group of the loops** (its section
+  13, steps 8 and 9), for a correlation that is no equality, which holds the subquery's table
+  and tries it row by row; **a set where an index answers the correlation**, which the
+  measurement had win 2 to 16 times for `IN`, `NOT IN` and `count` of many values and lose
+  where it is held, `n` values tried for each of `n` rows (1e10 tries at 100,000); **an index
+  made for a held set** (section 21 of the plan; stage 8's "no index made for a statement"),
+  without which a large set beside a large table is tried row by row; **the estimate's size
+  of a set**, where an equality on a column no index starts with is taken to keep ten rows,
+  which made `Weigh::Chosen` keep sets that lose, and a set's rows guessed past `HOLD_BYTES`
+  undo it under the rule too (`IN` and `NOT IN` of few values at 100,000 rows, which the set
+  would win); and the rest of the plan's section 21.
+- **Left by the subquery joins plan, to be done later** (the user, 29 November 2026, on
+  assumptions 10 and 30 of `docs/sql-subquery-joins-plan.md`, its section 21): a `NOT IN`
+  where either side can be NULL, and the quantified comparisons (`x > ANY (S)`, `x > ALL
+  (S)`), made joins. The plan rewrites `EXISTS`, `NOT EXISTS`, `IN` and a `NOT IN` whose
+  sides are never NULL; these stay run for each row. Each is one conjunct more of the
+  plan's semi-join group: `x > ANY` a semi-join on `x > i`, `x > ALL` an anti-join on `(x >
+  i) IS NOT TRUE`, and `x NOT IN` an anti-join on `(i = x) IS NOT FALSE`, right for every
+  NULL, which no index reads. They wait for the group, which its step 5 gate left out (29
+  November 2026): a later plan.
+- **A correlated subquery's result kept by its captured values**: built by
+  `docs/sql-subquery-joins-plan.md`, section 14, for a scalar, `EXISTS`, `IN` and a quantified
+  comparison (1,024 answers a subquery, 1 KiB each); a row `IN` and a row quantified
+  comparison keep nothing, and a row subquery its last row. Left: **a held table kept between
+  runs** where its read names no captured value (each run holds its tables again, under a
+  budget of its own). The subqueries plan's section 20 and assumption 22.
 - **A subquery in `FROM` is read whole**, where it stays: run once into memory, outside the
   budget, and held even where it is the first table of the loops. Built,
   `docs/sql-from-merge-plan.md` (28 November 2026): one that is a plain block is merged
@@ -1744,8 +1839,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   these two rules on the laptop server.
 - **A correlated subquery written twice is run twice.** Two uncorrelated subqueries alike
   share one number and run once (`docs/sql-proofs-plan.md`, section 10); two correlated ones
-  are each run for each row, which waits for "a correlated subquery's result kept by its
-  captured values" (its section 22).
+  are each run for each row, their answers kept apart by their two numbers (the subquery
+  joins plan, section 14): two alike sharing one number, now that answers are kept, is left
+  (its section 21).
 - **A sort inside a subquery whose order nothing reads** is left out of its blocks before
   its read (`docs/sql-proofs-plan.md`, section 9): under `EXISTS`, `IN`, `ANY`, `ALL` and a
   scalar subquery with no window, and in `FROM` where the query around joins it or sorts
@@ -1814,7 +1910,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   are put back.
 - **No aggregate is taken below a join.** A grouping over a join joins every row and then
   groups. Where the keys and the aggregates' arguments allow, the side of many rows could be
-  grouped first and its groups joined.
+  grouped first and its groups joined. Built for one case: a correlated scalar aggregate
+  grouped by its correlating columns below a `LEFT` join (`docs/sql-subquery-joins-plan.md`,
+  section 7).
 
 ### One table: the index and the rows
 

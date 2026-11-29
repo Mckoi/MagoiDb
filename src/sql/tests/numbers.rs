@@ -461,9 +461,15 @@ fn one_table_picks_its_read_by_cost() {
     assert_eq!(index_of(tie, &always), "a_x");
     // A correlated `EXISTS` left in the filter, run for each row gathered: 5 runs through
     // `a_x`, 1 through `a_v`.
+    // Under `Rewrites::Merges`, where the `EXISTS` is run for each row, not made a join
+    // (`docs/sql-subquery-joins-plan.md`, section 18).
     let tipped =
         "SELECT * FROM a WHERE x = 1 AND v = 5 AND EXISTS (SELECT 1 FROM b WHERE b.v = a.id)";
-    assert_eq!(index_of(tipped, &always), "a_v");
+    let runs = Choices {
+        rewrites: crate::sql::plan::Rewrites::Merges,
+        ..always.clone()
+    };
+    assert_eq!(index_of(tipped, &runs), "a_v");
     // A made read: nothing counted, though two indexes take its constants, its index by
     // the rule.
     let made = "SELECT * FROM a WHERE x = (SELECT max(x) FROM b) AND v = 5 AND id > 0";
