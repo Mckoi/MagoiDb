@@ -11,7 +11,9 @@ use crate::collections::AsciiCaseInsensitive;
 use crate::model::tables::{self, Collations, Column, Db, Tx, Type, Value};
 use crate::sql::{self, Params};
 
-/// The plan's `Debug` form for `text` with `params`.
+/// The plan's `Debug` form for `text` with `params`: the rule's on these short tables,
+/// `index::candidates`' first, which every plan pinned here, as before the counts plan, holds
+/// to be the rule's pick of before it (`docs/sql-counts-plan.md`, section 12).
 #[track_caller]
 fn plan_with(tx: &Tx<Sim>, text: &str, params: &Params) -> String {
     let prepared = sql::prepare(text).unwrap();

@@ -42,6 +42,7 @@ fn estimate(tx: &Tx<Sim>, text: &str, order: &[usize], lengths: &[u64], on: bool
         reads: Reads::Chosen,
         lengths: Some(lengths.to_vec()),
         rewrites: if on { Rewrites::On } else { Rewrites::Off },
+        ..Choices::default()
     };
     note::estimates();
     plan_with(tx, text, &choices);
@@ -392,6 +393,25 @@ fn the_lengths_a_plan_reads() {
         &Choices::default(),
     );
     assert_eq!((note::lengths(), note::take()), (3, (0, 0)));
+    // Counted, whatever the lengths (`docs/sql-counts-plan.md`, section 5): the same lengths,
+    // a count of `a`'s one range of its key, and still no row read. Under the default
+    // choices these short tables are counted not at all.
+    note::counts();
+    let text = "SELECT * FROM a, b JOIN c ON c.b_id = b.id WHERE a.id > 1";
+    let counted = Choices {
+        counts: Some(crate::sql::plan::Counts::Always),
+        ..Choices::default()
+    };
+    plan_with(&tx, text, &counted);
+    assert_eq!(
+        (note::lengths(), note::counts(), note::take()),
+        (3, 1, (0, 0))
+    );
+    plan_with(&tx, text, &Choices::default());
+    assert_eq!(
+        (note::lengths(), note::counts(), note::take()),
+        (3, 0, (0, 0))
+    );
     // A table with no index, and a system table: no length read.
     plan_with(
         &tx,

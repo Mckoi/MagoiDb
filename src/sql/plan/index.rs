@@ -106,48 +106,42 @@ impl Picked {
 /// inferred ones it evaluates (`docs/sql-conditions-plan.md`, "After the review"); the
 /// rest, inferred (section 8), are taken by a read and never left in the filter. It
 /// reads the table's handle and the handle's collations, nothing else.
+///
+/// The index is the candidate `take` names (`docs/sql-counts-plan.md`, section 6), the
+/// pick by cost a gather made, its walk made again over these conjuncts; else, or where
+/// no candidate is of that name, the first, the rule's. A made read is picked by the rule
+/// whatever `take` says.
 pub(in crate::sql) fn pick_at(
     table: &Table,
     start: usize,
     collations: &Collations,
     conjuncts: Vec<Bound>,
     written: usize,
+    take: Option<&str>,
 ) -> Picked {
     if let Some(made) = made_pick(table, start, collations, &conjuncts, written) {
         return made;
     }
-    let columns = table.columns();
-    let best = {
-        let usable: Vec<Option<Usable>> = conjuncts
-            .iter()
-            .map(|c| usable_at(c, start, columns, collations))
-            .collect();
-        let mut best: Option<(Rank, &Index, Walk)> = None;
-        for index in table.indexes() {
-            if !can_open(index, columns, collations) {
-                continue;
-            }
-            let Some(walk) = walk(index, columns, &usable, collations) else {
-                continue;
-            };
-            let rank = Rank::of(index, &walk);
-            // The first of equal ones, in the order of `Table::indexes()`.
-            if best.as_ref().is_none_or(|(b, ..)| rank > *b) {
-                best = Some((rank, index, walk));
-            }
-        }
-        best.map(|(rank, index, walk)| (index.name().to_string(), walk, rank.unique_whole))
-    };
-    let Some((index, walk, unique)) = best else {
+    let refs: Vec<&Bound> = conjuncts.iter().collect();
+    let mut candidates = walks(table, start, collations, &refs);
+    if candidates.is_empty() {
         let mut conjuncts = conjuncts;
         conjuncts.truncate(written);
         return Picked::scan(super::join::and(conjuncts));
-    };
+    }
+    let at = take
+        .and_then(|name| candidates.iter().position(|c| c.index == name))
+        .unwrap_or(0);
+    let Candidate {
+        index,
+        walk,
+        ranges,
+        unique,
+    } = candidates.swap_remove(at);
     let fixed = (walk.points.iter().enumerate())
         .filter(|(_, points)| points.len() == 1)
         .map(|(i, _)| i)
         .collect();
-    let ranges = ranges(&walk);
     let residual: Vec<Bound> = (conjuncts.into_iter().enumerate())
         .take(written)
         .filter(|(i, _)| !walk.answered.contains(i))
@@ -185,18 +179,8 @@ fn made_pick(
     conjuncts: &[Bound],
     written: usize,
 ) -> Option<Picked> {
-    let columns = table.columns();
-    // A value of another source's column has no place in a read of this table alone.
-    let templates: Vec<Option<Template>> = (conjuncts.iter())
-        .map(|c| template(c, start, columns, collations).filter(|t| !t.has_outer()))
-        .collect();
-    if !templates.iter().flatten().any(Template::waits) {
-        return None;
-    }
-    let looked = best(table, columns, &templates, collations, false)?;
-    if !looked.templates.iter().any(Template::waits) {
-        return None;
-    }
+    let refs: Vec<&Bound> = conjuncts.iter().collect();
+    let looked = made_looked(table, start, collations, &refs)?;
     let residual: Vec<Bound> = (conjuncts.iter().enumerate())
         .take(written)
         .filter(|(i, _)| !looked.answered.contains(i))
@@ -220,6 +204,130 @@ fn made_pick(
         reach,
         read: Read::NONE,
     })
+}
+
+/// The index of a made read over `conjuncts`, as [`made_pick`] has it: `None` where no
+/// conjunct waits for the read, or the best index takes none that does.
+fn made_looked(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+) -> Option<Looked> {
+    let columns = table.columns();
+    // A value of another source's column has no place in a read of this table alone.
+    let templates: Vec<Option<Template>> = (conjuncts.iter())
+        .map(|c| template(c, start, columns, collations).filter(|t| !t.has_outer()))
+        .collect();
+    if !templates.iter().flatten().any(Template::waits) {
+        return None;
+    }
+    let looked = best(table, columns, &templates, collations, false)?;
+    looked
+        .templates
+        .iter()
+        .any(Template::waits)
+        .then_some(looked)
+}
+
+/// One index of a table and its walk over the conjuncts given: a candidate of the pick
+/// (`docs/sql-counts-plan.md`, section 6), with the ranges its walk reads.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Candidate {
+    /// The index's stored name.
+    pub(in crate::sql) index: String,
+    pub(in crate::sql) walk: Walk,
+    pub(in crate::sql) ranges: Vec<Range>,
+    /// A unique index with a point on every column: each range holds one row at most.
+    pub(in crate::sql) unique: bool,
+}
+
+impl Candidate {
+    /// The positions among its index's columns that every range holds to one point
+    /// (`docs/sql-order-limit-plan.md`, section 8), as [`Picked::fixed`] has them.
+    pub(in crate::sql) fn fixed(&self) -> Vec<usize> {
+        (self.walk.points.iter().enumerate())
+            .filter(|(_, points)| points.len() == 1)
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// The candidates of a read of `table` alone over `conjuncts`, its columns at `start` in
+/// the row they read (`docs/sql-counts-plan.md`, section 6): each index the handle can open
+/// whose walk takes something, best first by the rule, the first of equal ranks first in
+/// the order of `Table::indexes()`, so that the first is [`pick_at`]'s of the rule. None
+/// where the read is a made one ([`made_pick`]), whose index the rule picks.
+pub(in crate::sql) fn candidates(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+) -> Vec<Candidate> {
+    if made_looked(table, start, collations, conjuncts).is_some() {
+        return Vec::new();
+    }
+    walks(table, start, collations, conjuncts)
+}
+
+/// For each conjunct `candidate`'s ranges answer, of the `conjuncts` of `table` its walk
+/// was made over, the points it holds its column to, the column's points met; `None` for a
+/// bound and for row points (`docs/sql-counts-plan.md`, section 8).
+pub(in crate::sql) fn answered_points(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+    candidate: &Candidate,
+) -> Vec<Option<usize>> {
+    let columns = table.columns();
+    let at = (table.indexes().find(|ix| ix.name() == candidate.index))
+        .map_or_else(Vec::new, |index| positions(index, columns));
+    (candidate.walk.answered.iter())
+        .map(|&a| {
+            let usable = usable_at(conjuncts[a], start, columns, collations)?;
+            let Gives::Points(_) = usable.gives else {
+                return None;
+            };
+            let p = at.iter().position(|&c| c == Some(usable.column))?;
+            candidate.walk.points.get(p).map(Vec::len)
+        })
+        .collect()
+}
+
+/// The walk of each index the handle can open over `conjuncts`, as [`candidates`] gives
+/// them, a made read aside.
+fn walks(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+) -> Vec<Candidate> {
+    let columns = table.columns();
+    let usable: Vec<Option<Usable>> = conjuncts
+        .iter()
+        .map(|c| usable_at(c, start, columns, collations))
+        .collect();
+    let mut ranked: Vec<(Rank, Candidate)> = Vec::new();
+    for index in table.indexes() {
+        if !can_open(index, columns, collations) {
+            continue;
+        }
+        let Some(walk) = walk(index, columns, &usable, collations) else {
+            continue;
+        };
+        let rank = Rank::of(index, &walk);
+        let candidate = Candidate {
+            index: index.name().to_string(),
+            ranges: ranges(&walk),
+            unique: rank.unique_whole,
+            walk,
+        };
+        ranked.push((rank, candidate));
+    }
+    // Best first; the sort is stable, so the first of equal ranks stays first.
+    ranked.sort_by_key(|(rank, _)| Reverse(*rank));
+    ranked.into_iter().map(|(_, c)| c).collect()
 }
 
 /// The conjuncts of a bound `WHERE`: the operands of its top `AND`, or the whole of it.

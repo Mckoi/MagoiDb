@@ -30,11 +30,12 @@ search users                               search users
   and `BY_ID` at 16
 ```
 
-**Status:** written on 28 November 2026. Its steps 1 and 2 are **built** (28 November
-2026), first of the whole stage, before the estimate plan, and their gate decided by you
-the same day (`WALK_FACTOR` 64, the rest as built); steps 3 to 8 are not built, and come
-after the estimate plan, which is built too (your decision the same day: section 14; the
-Implementation notes, below). It was first written as one plan for the whole stage. You were asked that day about
+**Status:** written on 28 November 2026, and **built**, every step. Its steps 1 and 2
+were built first of the whole stage (28 November 2026), before the estimate plan, and
+their gate decided by you the same day (`WALK_FACTOR` 64, the rest as built); steps 3 to
+8 after the estimate plan, on 29 November 2026 (your decision: section 14; the
+Implementation notes, below). Step 6's gate you decided the same day: everything kept as
+built (the Implementation notes, step 6). It was first written as one plan for the whole stage. You were asked that day about
 the five assumptions that set its reach and **decided three plans**, built in the order
 the estimate, this one, the statistics; of this plan's, you confirmed assumption 1 (a
 count made each time a plan is made, bounded) as written, and then 2 and 3 (a short
@@ -873,3 +874,409 @@ conjuncts its ranges answer, its ranges, a unique whole key, a set), which is wh
 plan's step 4 hands the pick; `Problem::step` already takes `force`, the reads a test
 gives, and `costed_as` gives each step's numbers; the gather is `numbers::gather`, which
 `join::read`, `block::one` and `write.rs`'s `read` call.
+
+**Step 3: counts in a join** (29 November 2026).
+
+- **Found first, before anything was built on it**: `Problem::step` costed a table's own
+  read through `index::look_up` (its `shape`) while `join::steps` planned it through
+  `pick_at` (its `walk`), and the two disagree, which section 17 had not run. A check that
+  compared them over every join the suite plans failed in four oracles: a column's points
+  met with a bound (`ix_id IN (7, 7, 1) AND 1e300 >= ix_id`, `IS NULL AND < 1`), which the
+  walk answers whole and can read as no range at all, `shape` answering the points alone as
+  one range or more; and row points, which the walk takes and `shape` never does (`w_ab`
+  read where `shape` takes nothing, `jx_ix_n_i` where `shape` takes `jx_ix_i`). So the
+  estimate costed another read than the plan made. With `Problem` costing the walk's pick
+  everywhere, made reads aside, every test passed unchanged (1,301), so it was built so,
+  as section 6 has it, and the check removed.
+- `index::candidates(table, start, collations, conjuncts)`: each index the handle can open
+  whose walk takes something, as a `Candidate` (its name, walk, ranges and whether it is a
+  unique whole key), best first by `Rank`, a stable sort so that the first of equal ranks
+  stays first; none where the read is a made one (`made_looked`, cut out of `made_pick`).
+  `pick_at` takes `take`, the candidate the gather picked, its walk made again over the
+  conjuncts it is given, else the first; a made read by the rule whatever `take` says.
+  `answered_points` gives, for each conjunct a candidate answers, the column's points met,
+  `None` for a bound.
+- `plan/numbers.rs`: `OwnRead` (the index, the places of the conjuncts it answers and each
+  one's points, its ranges, whether unique, its count) and `picks`, not inlined: for each
+  table its own conjuncts' candidates, the table counted where `Choices::counted()` says
+  (`Counts::Chosen`, at least `COUNTED_ROWS`; `Always`; `Never`), each range of a
+  candidate that rules 3 and 4 let it counted (`count_of`, `note::counted`), and the pick:
+  where counted, `Choices::picking()` `Pick::Chosen` and two candidates or more, the least
+  of the read's cost and its filter's conjuncts' runs on the rows gathered, a count's rows
+  or the guess by `estimate::weighed`, the first of equal costs; else the first, or
+  `Pick::Nth(k)`'s. Only the candidates a choice needs are counted.
+- `plan/choose.rs`: `COUNTED_ROWS` (1,000) and `COUNTED_RANGES` (8); `own_conjuncts`
+  (placed at a table, waiting for nothing, reading that table and no other, so the same
+  wherever it is in the loops); `Problem::new` takes the picks and `own_read(t)` gives
+  them; `step` costs the own read by the pick (`reach_cost`, which `ranges_cost` now
+  calls), a counted one as `read_cost` of its ranges and count, the held rows its count by
+  `weighed_past`, and the rows passed on by `counted_rows`; a made read and no index as
+  before. `Costed.unique` became `Costed.word`, `Word::Counted` its third word, written
+  `counted` by `EXPLAIN ESTIMATE`.
+- **Section 8 as built**: `counted_rows` gives the count times what the conjuncts at the
+  place it does not answer weigh, a condition of a family the count holds weighing 1; for
+  each answered point whose family has another at a table read before, the equality of its
+  class that counts at this table (`counts_for_class`, cut out of `weight`, the classes of
+  each position from `Problem::new`'s `classes`) weighs `1 / n` of its `n` points met.
+  **A choice the plan left open**: a count of a walk that holds a bound of section 8's
+  third row is not used for the rows passed on at all, whatever else the walk holds (the
+  rows by today's weights), since the count holds the bound's cut, which the table read
+  before already made. **And one reading of it**: the rows passed on are the step's,
+  for a held read and a lookup alike, the lookup's own read and cost as before; "a lookup's
+  rows are as today" was taken to mean its read's.
+- `plan.rs`: `Choices` gains `counts: Option<Counts>` and `pick: Option<Pick>`,
+  `Counts::{Chosen, Never, Always}`, `Pick::{Chosen, Rule, Nth(usize)}`, passed on by
+  `for_subqueries`; `counted()` and `picking()`, the one place it is decided: nothing
+  counted in the reference, `None` under an order, reads or lengths a test gives being
+  `Never` and `Rule`. **A departure from section 12**: they are `Option`s, `None` the
+  default, so that a test giving an order can also give `Some(Pick::Chosen)`, which a field
+  defaulting to `Chosen` could not say.
+- `join::read`: its lengths read where anything is counted too; the picks made once over
+  the written layout's own conjuncts, again for the second layout only where its own
+  differ (none in the suite); `steps` given the picks of the layout taken; and, under
+  `cfg(test)`, each step read through an index over its own conjuncts asserted to read the
+  index `problem.own_read` costed. `note::counted` and `note::counts`.
+- Tests: `numbers` (`which_ranges_are_counted`: rule 2 at 999 and 1,000 rows, rule 3 at 8
+  and 9 ranges, rule 4, rule 5 under the reference, each choice given and with
+  `Counts::Always` given beside an order; `a_join_picks_its_tables_read_by_cost`: `a_v`
+  (1 row) over `a_x` (5) by cost, the rule's `a_x` uncounted and under `Pick::Rule`,
+  `Pick::Nth`; `a_joins_estimate_with_counts`: section 8's three rows, each in both
+  orders, every line of `EXPLAIN ESTIMATE` whole for the point, every number by hand and
+  checked as it first ran; `explain_is_as_it_was`); `join_order::the_lengths_a_plan_reads`
+  with a line counted and one not; `join_oracle`'s check 6, every other statement under
+  `Counts::Always` by cost and as each of its first four candidates against the order
+  written (514 plans counted, 43 statements whose second candidate's plan differed, 850
+  held). **Edited expectations**: none under the default choices. Mechanical: three
+  `Choices` literals given `..Choices::default()`.
+- **The stack** (advisor's advice, at this step rather than step 7): `depth` gains
+  `counted_all`, after `bound_all`, a function of its own, its shapes on `c`, of two
+  indexes that each answer `i = 0`, planned under `Counts::Always`, run, and planned under
+  `EXPLAIN ESTIMATE`. **Found beside it, and older than this plan**: 16 levels of `IN`
+  subqueries, each reading an indexed table, overflow the run on 448 KiB, counted or not,
+  and on the code at `5ccf9f4` too (a scratch worktree, through `execute`; 15 levels pass,
+  16 pass on 512 KiB): the existing shapes read tables with no index. The counted shape is
+  15 deep for it. Every shape but the known one passes 10 runs on 448 KiB.
+
+The checks passed: 1,305 tests of `db`, 128 of `sqlparse`; clippy and fmt clean.
+
+**Step 4: the index of one table by cost** (29 November 2026).
+
+- `conditions::picked(cx, table, source, filter, numbers)` now takes the planner's `Cx` and
+  is fallible; `numbers` are the block's guess and length where it is estimated. After the
+  rewrite it calls `by_cost`, which makes the candidates over the rewritten conjuncts and
+  gives `pick_at` the index to take and the count: none, reading nothing, for a made read,
+  no index, or, the block not estimated, where nothing can move the pick (one candidate,
+  `Counts::Never`, or the rule by the choices); `Pick::Nth`'s candidate with nothing read;
+  else the table's length (the one given, or one `index_len`) and `numbers::pick`, which
+  `numbers::picks` now calls for each table of a join too (`Among`, the table's list,
+  families and candidates). So section 5's table holds as written: one table of two
+  candidates or more reads its length and, where counted, a count of each candidate's
+  ranges; one candidate or none reads nothing unless estimated.
+- The estimate of the read (`estimated`, given the count): a counted read gathers its
+  count, `counted`; it keeps the count times the shares of the filter's conjuncts but those
+  of a family a conjunct it answers is of, which the count stands for.
+- `block::one` (both its paths) and `write.rs`'s `read` call it the same way; a grouping
+  and a `SELECT DISTINCT` read in row id order by whatever index is picked, as before.
+- Tests: `numbers::what_a_plan_of_one_table_reads` (one candidate nothing; two on a table
+  a row short of `COUNTED_ROWS` one length and no count; at it one length and two counts;
+  `EXPLAIN ESTIMATE` one length and the pick's count; a `DELETE` and an `UPDATE` as a
+  query) and `one_table_picks_its_read_by_cost` (`a_v` and `a_x` either side of each
+  other, the rule's under `Pick::Rule`, a tie to the rule where both reads cost the
+  table's length, a correlated `EXISTS` in the filter tipping that tie by its runs on the
+  rows gathered, a made read counting nothing, the `EXPLAIN ESTIMATE` text whole);
+  `picking`'s helper plans every statement it pins again under `Counts::Always` and
+  `Pick::Rule` and asserts the same plan; `oracle` (every other statement planned by cost
+  and as each of its first four candidates, in row id order, against the scan by section
+  9's rule: 2,275 plans, 305 statements whose second candidate's plan differed),
+  `group_oracle` and `write_oracle` the same at `WALK_FACTOR` (76 statements of two
+  candidates; 131 writes counted). The twins were not given a second index: `ix` has two
+  of `i` already (`ix_i`, `ix_i_r_n`) and two of `n` (`ix_n_i`, `ix_i_r_n` beyond its
+  first column), and one added would have changed what `join_oracle` and the others draw.
+  **Edited expectations**: none. No length expectation of the suite moved: none counts a
+  statement of one table with two candidates.
+- `depth`'s counted shape of one table is counted now (its assertion that something was
+  counted holds for every shape); 10 runs pass on 448 KiB, every shape but the known one.
+
+The checks passed: 1,307 tests of `db`, 128 of `sqlparse`; clippy and fmt clean.
+
+**Step 5: the index that holds the order** (29 November 2026).
+
+- `conditions::picked` takes `tail`, a plain query's sort keys and window (`block::one`
+  and `write.rs`'s `read` give it where both are; a grouping and a `DISTINCT` none), and
+  `by_cost` returns a `Take`: the rule's; a candidate, with its count and, where it is read
+  in its index's order as weighed, that read's estimate; or an index read whole in its
+  order (`whole_read`: one unbounded range, every written conjunct its filter, which
+  `order::access` reads `InIndexOrder` or `InReverseOrder` by `held` as before).
+- **The weighing**, where the table is counted, the choices pick by cost and there is a
+  read in an index's order (a candidate whose index holds the keys under the columns its
+  ranges fix, `Candidate::fixed`, by `order::holds`; or an index that holds them with none
+  fixed): each candidate costed as the executor reads it, in its order where it holds the
+  keys and within the budget (`order::expected`: `end / share` rows by id, `share` the
+  block's kept rows, the same by every read, over the rows the read holds; within where
+  `end` and those rows times `WALK_FACTOR` are less than the table's length, the
+  executor's two tests in `exec/order.rs`), past the budget sorted plus the table's length
+  wasted first, else sorted (its estimate, `estimate_of`, cut out of `estimated` to take a
+  candidate's reach); each whole read the same, past the budget a scan plus the length;
+  the least, the first of equal costs, the candidates before the whole reads. A read in
+  order costs `SEARCH` a range and `BY_ID` a row, and its filter's runs for its rows; its
+  estimate gathers those rows (`guessed`) and keeps their share. A table not counted, or
+  picked by the rule, keeps today's rule: the `WHERE`'s index, read in its order where it
+  holds the keys, and with no `WHERE` index `for_the_order`, unchanged.
+- **A choice the plan left open**: `Pick::Nth(k)` runs past the candidates into the whole
+  reads, so that a test can force a read in an index's order (section 12's "forced"); a
+  forced whole read past the budget is estimated as the scan the executor falls back to,
+  plus the length.
+- Tests: `numbers::the_index_that_holds_the_order` on `o` (1,000 rows, so counted by
+  default): `o_v` read whole in order for `x > 40 ORDER BY v LIMIT 2` (317 against the
+  sort's 1,100, the `EXPLAIN ESTIMATE` text whole); given 100,000 rows, `LIMIT 8` in order
+  and `LIMIT 9` sorted, both within the budget, either side of the sort's cost; eight
+  ranges of `x`, `LIMIT 1` in order and `LIMIT 2` sorted past the budget though cheaper;
+  `x = 5` read through `o_xv`, which holds `v` under its fixed `x`, over `o_x` sorted;
+  no `WHERE` index as before; the rule's when not counted. `order_oracle`: every statement
+  with keys and a window planned by cost (given 100,000 rows, so that an ordered read is
+  within the budget the planner sees) and as each of its first five reads at two factors,
+  against the scan by its rules: the ordered read chosen over the rule's sort 9 times, the
+  sort over the rule's ordered read once. **Edited expectations**: none.
+- `depth`: 10 runs pass on 448 KiB, every shape but the known one.
+
+The checks passed: 1,308 tests of `db`, 128 of `sqlparse`; clippy and fmt clean.
+
+**Step 6: the measurement, part two** (29 November 2026). **The route, assumption 7's other
+choice**: a choice is forced through `Choices`, which only the crate's tests can give
+(`sql::create_plan_with`), so part two is an ignored test that prints,
+`src/sql/tests/costs.rs` (`sql_costs_part_two`), not a scenario of the load tool; with it a
+thread's switch, `estimate::SETS_OF_TEN` (`cfg(test)`), every set weighed as ten values, so
+that the estimate plan's rule of a set can be timed against the one before it. It runs on a
+`Magoi::local` system of the single shape in a release build, syncing on, the tables loaded
+by `load_table` at 100,000 and 1,000,000 rows: `c` (`p` of 10 values, `q` of 1,000, `w` the
+id, `z` 1 in the last tenth), `e` and `f` a tenth as long, `e2` a thousandth, `h` (`v` the
+id, `g` of 100 values), `s999` and `s1000`, and, around `COUNTED_ROWS`, `ta<m>` (`p` and `q`,
+an index on each) and `tb<m>` (`p`, `q`, `s` of twelve letters; an index on `p`, on `s`, TEXT
+without a prefix, and on `(p, q)`, whose first column repeats) at 100, 300, 1,000 and 3,000
+rows. Each statement is run each way, three rounds, each from its plan to its last row (a
+count's cost in the time), the least kept: as chosen; by the rule; as each of its first
+reads forced (`Pick::Nth`, nothing counted); for the tables around `COUNTED_ROWS` counted
+whatever their length; for a join, each order with its reads chosen and with lookups; for
+a set, as chosen with every set ten values. Run on the laptop server three times
+(`~/db_work/db-counts`, `results/sql_costs_two_run1.txt` to `run3.txt`; the first before the
+tables around `COUNTED_ROWS` and statement 5d were added, and with one transaction a size
+where the later runs begin one for each run, untimed, as part one's review asked) and once
+on the development PC (`sql_costs_two_pc.txt`, beside them). A row walked: 460 ns and 666 ns
+on the server at the two sizes (326 and 449 on the PC).
+
+The chosen plan against the fastest way, in rows walked, its least of three rounds (the
+server's three runs, then the PC's):
+
+| Statement | 100,000 rows | 1,000,000 rows |
+| --- | --- | --- |
+| 1a, `p = 3 AND q = 7`: `q`'s 0.1% by cost, `p`'s 10% by the rule | x1.03-1.05; x1.04 | x1.00-1.29; x1.02 |
+| 1b, `p IN (1, 2, 3) AND q < 10`: `q`'s 1% | x1.00-1.01; x1.01 | **x2.22-2.71; x2.67** |
+| 1c, the same, `q < 100` (10%) | x1.01; x1.02 | x1.00-1.06; x1.01 |
+| 1d, the same, `q < 500` (50%) | x1.06; x1.04 | x1.02-1.13; x1.05 |
+| 2a, `p = 3 ORDER BY w LIMIT 10`, the kept rows spread: `w` read in order | x1.01-1.02; x1.03 | x1.02-1.07; x1.02 |
+| 2b, `z = 1 ORDER BY w LIMIT 10`, the kept rows at the far end | **x12.2-12.4; x11.8** | **x16.2-16.3; x10.0** |
+| 2c, the same, `DESC`: the kept rows at the near end | x1.13-1.16; x2.07 | x1.39-1.53; x1.16 |
+| 3a, 3b, a join of `c`'s range of 1,000 and of half | x1.00-1.01 | x1.00-1.03 |
+| 4, `s1000`'s `p = 3 AND q = 7`, counted | x1.55-1.65; x1.53 | x1.55-1.71; x1.67 |
+| 4, `s999`'s, not counted | **x5.3-7.1; x8.4** | **x5.4-8.3; x8.2** |
+| 4, each joined to `e` | x1.00-1.07 | x1.00-1.04 |
+| 5a to 5c, a set below, at and above its rule's edge | x1.00-1.02; x1.01-1.23 | x1.00-1.09; x1.00-1.01 |
+| 5d, a set beside a short table (`e2`) | x1.01; x1.03 | x1.19-1.21; x1.00 |
+| 6, a correlated `EXISTS` in a join | x1.00-1.01; x1.00 | x1.00-1.02; x1.00 |
+
+The tables around `COUNTED_ROWS` (server run 2; runs 3 and the PC within some 20%), in rows
+walked, the rule's read beside the chosen one, counted whatever the length, and the fastest
+read forced:
+
+| Rows | `ta`: rule; counted (`q`'s) | `tb`, `s`: rule (`p`'s); counted (`s`'s); `s` forced | `tb`, the rule right: rule; counted |
+| --- | --- | --- | --- |
+| 100 | 234; 193 | 260; 669; 390 | 303; 598 |
+| 300 | 346; 198 | 443; 878; 492 | 339; 752 |
+| 1,000 (counted by default) | 823; 227 | 1,046; 1,164; 628 | 439; 999 |
+| 3,000 | 2,190; 341 | 2,784; 1,527; 776 | 572; 1,286 |
+
+**Where the chosen plan was not the fastest**, with the numbers the planner had:
+
+- **2b, the kept rows at the far end of the order**: `w` read in order is expected to read
+  10 / 0.1, 100 rows by id (estimate 6,500 against the sort's 100,100 at 100,000 rows), and
+  meets the rows only past nine tenths of the index: it gives up at the budget (`n / 64` by
+  id), after about a scan's worth, and sorts. 12 times the sort at 100,000 rows, 16 at
+  1,000,000. This is section 7's assumption that the kept rows are spread, bounded as it
+  says: about a scan's worth, the most the budget lets it waste (190,000 rows walked at
+  100,000 rows; 1,750,000 at 1,000,000).
+- **1b at 1,000,000 rows**: `q < 10` holds 10,000 rows (counted), each read by its id
+  (`10,000 * 64 < 1,000,000`), estimated at 640,100 against `p`'s 300,000 rows, walked,
+  capped at the length, 1,000,300; it took 2.2 to 2.7 times `p`'s walk. A row by its id cost
+  about 250 rows walked here, in a transaction of its own with the 16 MiB block cache
+  holding a fraction of the table, where part one measured 61 to 102 in id order after an
+  untimed walk. Not the count: the estimate's `BY_ID` and the executor's `WALK_FACTOR`, both
+  64, are low for a table of 1,000,000 rows read cold. The count chose what the numbers
+  said; at 100,000 rows the same choice was right (x1.00).
+- **1d**, both sizes, 4 to 13%: two reads that both cost the table's length by the
+  estimate (each over a sixty-fourth of the rows), `q`'s one range beating `p`'s three by
+  200; the gathering of the index's ids, 50,000 against 30,000, is in no cost.
+- **What a count costs where it changes nothing or the statement is short**: `s1000`, 1.5 to
+  1.7 times the fastest read, the two INTEGER counts some 60 to 120 rows walked on a
+  statement of about 110; 2c at 1,000,000 rows, 1.4 to 1.5; and `tb`, below.
+- **`s999`, not counted**: the rule's `p` read 5 to 8 times the time of `q`'s.
+
+**`COUNTED_ROWS` again.** A count of one INTEGER column pays at every size measured, from
+100 rows (`ta`: 193 against the rule's 234 at 100 rows, 227 against 823 at 1,000). The dear
+counts that part one left for this step (a TEXT index without a prefix, and an index whose
+first column repeats) cost some 300 to 750 rows walked a statement in a transaction of its
+own, more than the statement itself up to about 1,000 rows: at 1,000 rows, where the rule is
+right, the plan by cost (the same read) took 999 to 1,016 against the rule's 439, and where
+the rule is wrong 1,164 to 1,238 against its 1,046 (the right read alone, 628); at 3,000 rows
+by cost won where the rule is wrong (1,468 to 1,527 against 2,784) and lost where it is
+right (1,286 to 1,302 against 572). At 1,000 rows, then, counting is a gain on INTEGER
+indexes and about even to a loss of 2.3 times on these.
+
+**The estimate plan's two rules**: **a set sized by its subquery's estimate**: 5a to 5c chose
+alike under either rule (their other order cost 4 to 10 times as much under both); 5d, where
+`e2` is short, the estimate's rule read `e2` first and looked `c` up, the fastest, and ten
+values made `c`'s read through the set first, 1.4 to 1.9 times slower at both sizes. **A
+correlated subquery's runs**: in 6 the order chosen ran it for each joined row, the fastest,
+and the other order, `e` first, 2.1 to 2.35 times slower, at both sizes.
+
+**The gate** (put to you, 29 November 2026): `COUNTED_ROWS`, at 1,000 or another number, or a
+threshold by the kind of index (a rule the plan does not have); whether the estimate plan's
+two rules stand as built; and, beside them, what the measurement left for later: the far end
+of 2b, which the plan accepted, and a row by its id at 1,000,000 rows (1b), which is
+`WALK_FACTOR`'s and `BY_ID`'s, set at part one's gate. **Your decisions, the same day**, each
+put with its other choices: **`COUNTED_ROWS` kept at 1,000** (the others: 100, or a
+threshold by the kind of index); **the estimate plan's two rules stand as built** (the
+other: revisit one); **the measurement kept**, `costs.rs` and `SETS_OF_TEN`, for the
+statistics plan to time its choices the same way (the other: both deleted); and **the
+estimate costing the plan's own pick on every table** (step 3's finding: the other was
+the old `look_up` path on a table that is not counted, its join estimates exactly as
+before). Nothing in the code or the tests changed with them.
+
+**Step 7: the stack and the deliberate breaks** (29 November 2026). Section 11's phase,
+`counted_all`, was built at step 3 (its notes) and measured after each step: every shape
+but the known one passes 10 runs on 448 KiB after this step's breaks too, and `depth` on
+the 1 MiB it runs on. The breaks, each made by a script (kept out of the repository), its
+named tests run, the file put back byte for byte and its time touched, the tree compared
+with a copy made before:
+
+| Break | Failed | The plan named |
+| --- | --- | --- |
+| `index_count` gives the end position | `indexes` (4 tests); `numbers` (4) | as named |
+| A count of an excluded bound taken as included (in `Ix::count` alone) | `indexes` (4); `numbers` (2) | as named |
+| A table one row short of `COUNTED_ROWS` counted | `numbers` (2) | as named |
+| A candidate of nine ranges counted | `numbers::which_ranges_are_counted` | as named |
+| The reference counted | `numbers::which_ranges_are_counted` | as named |
+| The candidates not in the rule's order | `numbers::the_index_that_holds_the_order`; `picking::the_rule`, `a_like_and_its_range` | as named |
+| `Problem` costing the rule's candidate while `steps` plans the pick | `numbers` (2), by the check in `join::read` | as named |
+| A counted point and its class's equality both dividing | `numbers::a_joins_estimate_with_counts`, both orders | `join_order` too, which passed: its tables are short and never counted |
+| A bound's copy counted into the rows passed on | `numbers::a_joins_estimate_with_counts` | as named |
+| The ordered read taken past the executor's budget | `numbers::the_index_that_holds_the_order` | `order_oracle`'s count too, which passed: it bounds the ordered reads chosen from below, and every plan's rows are right |
+| The pick's filter made from what the first candidate answers | `oracle` | as named |
+| A made read's index picked by a count of its template (`candidates` not refusing a made read) | `numbers::one_table_picks_its_read_by_cost` | `sub_oracle` too, which passed: its tables are short, and a made read is picked by the rule whatever is counted. The first run failed nothing: the test's made read had one candidate of constants, so nothing was counted either way; it was given two (`AND id > 0`) and the break made again |
+
+**After a review of steps 3 to 7** (29 November 2026, an advisor's reading of the session's
+work, before the gate):
+
+- **A whole read past the budget could win section 7's weighing**: `by_cost` weighed it
+  at its fallback, the scan the executor makes after about a scan's worth of reads by
+  id, where section 7 takes a read in order only within the budget and assumption 6
+  weighs no scan against an index. On `o`, `x IN` 25 values (not counted: 3,500 by the
+  guess) `ORDER BY v LIMIT 20` read `o_v` whole at 2,000, which the executor gives up at
+  once. Now a whole read past the budget is never weighed; a test's forced one is still
+  estimated as that scan. `numbers::the_index_that_holds_the_order` holds the case (it
+  failed with the old weighing put back, and passes); break 10 fails it still. The
+  measurement's statements were not affected: their candidates have one range.
+- **Two claims checked**: the second layout's own conjuncts never differ from the written
+  layout's in the suite (a panic put in that branch, the 490 tests of `sql::` and the 68
+  of `sqltest` run, none reached it, the panic taken out); and the stack's older overflow
+  (16 levels of `IN` over an indexed table) on `5ccf9f4`, already in step 3's notes.
+
+**Step 8: the guide, the rules files and the tidy-up** (29 November 2026), written before
+step 6's gate is decided, at today's constants: where the gate moves `COUNTED_ROWS`, its
+1,000 is quoted in `docs/client/sql.md` (the opening, section 3's `create_plan`, section
+4's joins and "Reading through an index": "By cost", the order's index, `EXPLAIN`'s
+`counted`, section 9), `.claude/rules/sql.md`, `CLAUDE.md` and `docs/remaining_work.md`.
+
+- `docs/client/sql.md`: the opening (two indexes weighed by a count on a table of 1,000
+  rows or more, the order's index beside them); section 3, what `create_plan` reads (a
+  length where two indexes could read a table, or one holds its `ORDER BY` beside one;
+  counts of ranges on a table of 1,000 rows or more, a search of the index that can read
+  rows inside `tables`; a statement of one table with at most one index it could read
+  through reads none); section 4, the joins' estimate with counts and what a plan of a
+  join reads, "Reading through an index" (the rule on a shorter table, a new paragraph
+  "By cost", the order's index weighed on a counted table with its example, the plan's
+  text that changes with the counts, the word `counted`); section 9 (a choice by the size
+  of a range comes off but for what section 15 leaves, which goes on with the estimate's
+  leftovers); and the note that these claims were not run as snippets, the tests of
+  `src/sql/tests/numbers.rs` holding each example and number. `docs/client/tables.md` and
+  `.claude/rules/tables.md` have had `index_count` since step 1; `introduction.md` names
+  nothing a plan reads.
+- `.claude/rules/sql.md`: the plan among its plans; the lines of `sql.rs`, `plan.rs`
+  (`Choices`), `plan/numbers.rs`, `plan/estimate.rs`, `plan/conditions.rs`,
+  `plan/index.rs`, `plan/join.rs`, `plan/choose.rs`, `plan/order.rs`, `exec.rs` (`note`);
+  the tests; the stack; "Adding a form of expression". `.claude/rules/load-tool.md` (part
+  two is a test, not the scenario) and `client-guide.md` (the counts in the rows for
+  `sql`). `CLAUDE.md`: the plan out of "Plans not built yet" and into its SQL layer line.
+  `docs/remaining_work.md`: its opening, section 1, section 3 (the step 6 gate open),
+  section 5's mentions of a count of a range, section 6 (the files on the laptop server),
+  section 8's stage 5 and its point "The index is picked by rule, not by cost".
+- Files touched were put back to CRLF after `cargo fmt`.
+
+**After a second review** (29 November 2026, after the gate: an Opus agent's reading of
+steps 3 to 8, at the user's word). No plan it ran gave wrong rows (some 700 statements on
+tables of a counted length, in an index's order and its reverse, and writes with `ORDER
+BY` and `LIMIT`, against the reference). What it found, each fixed at the user's word; the
+first five are in the code, each with a test that fails with the old code put back (the
+first four put back at once, then the fifth) and passes with the new:
+
+- **An ordered read's word**: a candidate read in its index's order took the candidate's
+  word, `counted`, for rows that are `order::expected`'s window over the share kept, where
+  step 5's note and the guide say `guessed`. Now a read that stops early says `guessed`,
+  and one that reads every row its ranges hold keeps their word.
+  `numbers::the_index_that_holds_the_order`: `x = 5 ORDER BY v LIMIT 2` through `o_xv`, 2
+  rows guessed; `x = 5 AND v > 0 ORDER BY v LIMIT 12`, its 10 rows counted.
+- **What a plan of one table reads**: step 5 let one candidate that holds the keys reach
+  the gather, so that a statement of one table with one index read a length and a count
+  that could move nothing (the executor's budget alone decides whether it reads in
+  order), against section 5's table and step 4's note. Now `by_cost` weighs only two reads
+  or more, the candidates and the indexes read whole that hold the keys; one index that is
+  a candidate and, read whole, holds the keys is two reads (`x > 5 ORDER BY x LIMIT 2`,
+  weighed: a candidate of several ranges against the same index read whole).
+  `numbers::what_a_plan_of_one_table_reads` holds both; the guide's sections 3 and 4 say
+  "two reads to weigh".
+- **A subquery under an order a test gives**: `for_subqueries` dropped the order and the
+  lengths before `counted()` and `picking()` read them, so that a subquery was counted and
+  picked by cost under a test's order or lengths (section 4, rule 5), unrecorded; it
+  changed nothing in the suite, whose tables are short. Now it passes them on settled.
+  `numbers::which_ranges_are_counted`: an uncorrelated `EXISTS` of `big` under each choice
+  given counts nothing.
+- **`order::expected`'s share**: the rows the block keeps, the pick's, could pass what a
+  holding candidate's count found its ranges hold, so that the share passed 1 and the read
+  was expected to read fewer rows than its window. The share is now no more than 1; an
+  inline test in `plan/order.rs`, its first.
+- **A holding candidate past the budget**: weighed as its read sorted and the table's
+  length the executor wastes first, it was estimated without the length. Now its estimate
+  is what it was weighed at: on `o`, `x IN` 25 values `AND v > 10 ORDER BY v LIMIT 20`
+  through `o_v`, cost 2,100 where it was 1,100. **Left**: on a table not counted, or picked
+  by the rule, a read that holds the keys is estimated sorted, within the budget or past
+  it, the estimate plan's rule.
+- **`picking`'s helper**: step 4's second plan of each pinned statement, under
+  `Counts::Always` and `Pick::Rule`, was the same plan by construction (`Pick::Rule`
+  returns before anything is counted, and `pick_at` takes the first candidate), as one
+  under `Pick::Nth(0)` would be; it is taken out. Section 12's line, the first candidate
+  the rule's pick of before, is held by `picking`'s plans, pinned before this plan and none
+  edited (step 3's note). The oracles' comments now say that `Pick::Nth` on one table
+  counts nothing.
+- **Three oracles section 12 named that step 3 did not extend**: `sub_oracle` (its check
+  4), `union_oracle` (its check 4) and `from_oracle` now plan every other statement under
+  `Counts::Always`, by cost and as each of their first four candidates, against their
+  references (`sub_oracle` with its check 2's exception; `from_oracle` the loops as written
+  with the merges, failing only where the same plan by the rule failed), and assert they
+  met counted reads and statements of two candidates (50 and 32; 89 and 93; 92 and 12, at
+  the default seeds). A subquery's block, always estimated, counts its candidates however
+  few, which no oracle held against a reference before.
+- `.claude/rules/sql.md` (`plan.rs`, `plan/conditions.rs`, `plan/order.rs`, the tests) and
+  `docs/client/sql.md` (sections 3 and 4, and the word of an ordered read) follow;
+  `docs/remaining_work.md` gains the leftover of the estimate.
+
+The checks passed: 1,309 tests of `db`, 128 of `sqlparse`; clippy and fmt clean; `depth`
+10 runs on 448 KiB, every shape but the known one.

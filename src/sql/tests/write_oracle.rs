@@ -30,6 +30,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{WALK_FACTOR, run_with};
+use crate::sql::plan::{Choices, Counts, Pick};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -54,9 +55,27 @@ fn changed(result: Result<sql::ResultSet, Error>, text: &str) -> Result<u64, ()>
 /// Runs `text` on a new transaction of `db`'s head with `factor`: what it gave, the
 /// twin `name` after it, and whether its plan read through an index.
 fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>, Rows, bool) {
+    run_picked(db, text, name, factor, None)
+}
+
+/// [`run_on`], planned under `Counts::Always` and the read picked by `pick` where it is
+/// given: by cost, every range counted; a candidate named, nothing counted
+/// (`docs/sql-counts-plan.md`, section 12).
+fn run_picked(
+    db: &Db<Sim>,
+    text: &str,
+    name: &str,
+    factor: u64,
+    pick: Option<Pick>,
+) -> (Result<u64, ()>, Rows, bool) {
     let mut tx = db.begin().unwrap();
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
-    let plan = sql::create_plan(&tx, &prepared, &Params::new())
+    let choices = Choices {
+        counts: pick.map(|_| Counts::Always),
+        pick,
+        ..Choices::default()
+    };
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices)
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
     super::support::check_text(&plan);
     let indexed = format!("{plan:?}").contains("access: Index");
@@ -214,6 +233,8 @@ fn reference(
 #[derive(Debug, Default)]
 struct Seen {
     statements: u64,
+    /// Writes planned under `Counts::Always` that counted a range.
+    counted: u64,
     /// Statements with an assignment to several columns.
     several: u64,
     through_an_index: u64,
@@ -322,12 +343,38 @@ fn an_index_write_does_what_the_scan_write_does() {
             other => panic!("{text}: {other:?}"),
         }
         let alternative = reference(&base, &filter, set, tail, true);
-        for factor in [0, WALK_FACTOR, u64::MAX] {
-            let (got, after, indexed) = run_on(&db, &on_index, "ix", factor);
-            if factor == 0 && plan_of(&db, &on_index).contains("Order }") {
+        // Three factors; and every other statement under `Counts::Always`, its read by cost
+        // (every range counted) and as each of its first four candidates (nothing counted;
+        // `docs/sql-counts-plan.md`, section 12): a write's rows are chosen in row id order,
+        // or by keys that end in `id`.
+        let mut runs: Vec<(Option<Pick>, u64)> =
+            [0, WALK_FACTOR, u64::MAX].map(|f| (None, f)).to_vec();
+        if seen.statements % 2 == 0 {
+            runs.extend(
+                [
+                    Pick::Chosen,
+                    Pick::Nth(0),
+                    Pick::Nth(1),
+                    Pick::Nth(2),
+                    Pick::Nth(3),
+                ]
+                .map(|p| (Some(p), WALK_FACTOR)),
+            );
+        }
+        for (pick, factor) in runs {
+            note::counts();
+            let (got, after, indexed) = run_picked(&db, &on_index, "ix", factor, pick);
+            seen.counted += u64::from(pick.is_some() && note::counts() > 0);
+            let factor = format!("{factor} {pick:?}");
+            let factor = factor.as_str();
+            if pick.is_none()
+                && factor.starts_with("0 ")
+                && plan_of(&db, &on_index).contains("Order }")
+            {
                 seen.in_index_order += 1;
             }
-            seen.through_an_index += u64::from(indexed && factor == 0);
+            let zero = pick.is_none() && factor.starts_with("0 ");
+            seen.through_an_index += u64::from(indexed && zero);
             match (&scan, &got) {
                 (Ok(n), Ok(m)) => {
                     assert_eq!((n, &after), (m, &scanned), "{on_index} with {factor}");
@@ -336,7 +383,7 @@ fn an_index_write_does_what_the_scan_write_does() {
                 (Ok(_), Err(())) => panic!("{on_index} with {factor}: failed where the scan ran"),
                 (Err(()), Err(())) => {
                     assert_eq!(after, base, "{on_index} with {factor}");
-                    seen.index_failed_too += u64::from(factor == 0);
+                    seen.index_failed_too += u64::from(zero);
                 }
                 (Err(()), Ok(m)) => {
                     assert!(indexed, "{on_index}: a scan that ran where the scan failed");
@@ -344,7 +391,7 @@ fn an_index_write_does_what_the_scan_write_does() {
                         panic!("{on_index} with {factor}: ran where a kept row fails");
                     };
                     assert_eq!((m, &after), (n, rows), "{on_index} with {factor}");
-                    seen.index_ran_where_scan_failed += u64::from(factor == 0);
+                    seen.index_ran_where_scan_failed += u64::from(zero);
                 }
             }
         }
@@ -369,6 +416,7 @@ fn an_index_write_does_what_the_scan_write_does() {
         "{seen:?}"
     );
     assert!(seen.fired[Rule::Inferred as usize] > 20, "{seen:?}");
+    assert!(seen.counted > 100, "{seen:?}");
 }
 
 /// An `INSERT` from a compound of two of `oracle`'s random `WHERE`s on the indexed twin,

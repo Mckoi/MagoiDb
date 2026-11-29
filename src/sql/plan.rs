@@ -320,13 +320,23 @@ pub(in crate::sql) struct Choices {
     /// Whether a block's conditions are rewritten before its reads are chosen
     /// (`docs/sql-conditions-plan.md`, section 14): on, but in the reference.
     pub(in crate::sql) rewrites: Rewrites,
+    /// Which tables' ranges are counted (`docs/sql-counts-plan.md`, section 4): `None` for
+    /// [`Counts::Chosen`], or [`Counts::Never`] under an order, reads or lengths given.
+    pub(in crate::sql) counts: Option<Counts>,
+    /// How a table's read over its own conjuncts is picked (`docs/sql-counts-plan.md`,
+    /// section 6): `None` for [`Pick::Chosen`], or [`Pick::Rule`] under an order, reads or
+    /// lengths given.
+    pub(in crate::sql) pick: Option<Pick>,
 }
 
 impl Choices {
     /// The choices a subquery is planned by (`docs/sql-subqueries-plan.md`, assumption
     /// 23): the reads, the rewrites, and the order chosen or as written, as the
     /// statement's query takes them; an order given, and the lengths given, are the
-    /// statement's query's alone.
+    /// statement's query's alone; what is counted and how a read is picked as the
+    /// statement's query has them, settled before its order and lengths are dropped, so that
+    /// under an order or lengths a test gives nothing is counted inside either, unless it
+    /// says so (`docs/sql-counts-plan.md`, section 4, rule 5).
     pub(in crate::sql) fn for_subqueries(&self) -> Choices {
         Choices {
             order: match self.order {
@@ -336,6 +346,38 @@ impl Choices {
             reads: self.reads,
             lengths: None,
             rewrites: self.rewrites,
+            counts: Some(self.counted()),
+            pick: Some(self.picking()),
+        }
+    }
+
+    /// Whether a test gives an order, the reads or the lengths, under which nothing is
+    /// counted and the rule picks, unless the test says otherwise
+    /// (`docs/sql-counts-plan.md`, section 12).
+    fn given(&self) -> bool {
+        self.order != LoopOrder::Chosen || self.reads != Reads::Chosen || self.lengths.is_some()
+    }
+
+    /// Which tables' ranges are counted (`docs/sql-counts-plan.md`, section 4, rule 5): none
+    /// in the reference; none under an order, reads or lengths a test gives, unless it
+    /// gives the counts too; else as the choices say. The one place this is decided.
+    pub(in crate::sql) fn counted(&self) -> Counts {
+        match self.counts {
+            _ if self.scanned() => Counts::Never,
+            None if self.given() => Counts::Never,
+            None => Counts::Chosen,
+            Some(counts) => counts,
+        }
+    }
+
+    /// How a table's read over its own conjuncts is picked (`docs/sql-counts-plan.md`,
+    /// section 12): by the rule under an order, reads or lengths a test gives, unless it
+    /// gives the pick too; else as the choices say. The one place this is decided.
+    pub(in crate::sql) fn picking(&self) -> Pick {
+        match self.pick {
+            None if self.given() => Pick::Rule,
+            None => Pick::Chosen,
+            Some(pick) => pick,
         }
     }
 
@@ -394,6 +436,33 @@ pub(in crate::sql) enum Rewrites {
     Conditions,
     /// Planned as written, the reads chosen: a plan as it was before the rewrites.
     Off,
+}
+
+/// Which tables' ranges of constants are counted (`docs/sql-counts-plan.md`, section 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum Counts {
+    /// A table of at least `COUNTED_ROWS` rows, by the rules of section 4.
+    Chosen,
+    /// None.
+    Never,
+    /// Every table, whatever its length, the rest of section 4's rules kept: for the
+    /// tests, whose tables are short.
+    Always,
+}
+
+/// How a table's read over its own conjuncts is picked among its candidates
+/// (`docs/sql-counts-plan.md`, section 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum Pick {
+    /// By cost where the table is counted, else the first, the rule's.
+    Chosen,
+    /// The first candidate, the rule's, counted or not.
+    Rule,
+    /// The `k`th candidate of every table, from 0, the last where there are fewer: so
+    /// that every candidate's plan can be run.
+    Nth(usize),
 }
 
 /// The order of the loops.

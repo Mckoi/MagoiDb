@@ -22,9 +22,10 @@
 //!   the order of the loops, given the rows estimated to reach it.
 
 use super::Source;
-use super::estimate::{self, MOST};
+use super::estimate::{self, MOST, Word};
 use super::index::{self, Looked};
 use super::join::{Conjunct, Layout, Place, Segment, places};
+use super::numbers::OwnRead;
 use crate::model::tables::Collations;
 use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR};
 use crate::sql::expr::like::{Pattern, stem};
@@ -58,6 +59,16 @@ pub(in crate::sql) const UNCOUNTED_ROWS: u64 = 1_000;
 
 /// The longest run ordered exactly (assumption 25).
 pub(in crate::sql) const EXACT_TABLES: usize = 8;
+
+/// The fewest rows a table has whose ranges of constants are counted
+/// (`docs/sql-counts-plan.md`, section 4, rule 2): built at 1,000 and kept at its step 2
+/// gate, the user's decision of 28 November 2026; a count costs about a search, which on a
+/// shorter table is most of what a statement reads.
+pub(in crate::sql) const COUNTED_ROWS: u64 = 1_000;
+
+/// The most ranges of one candidate that are counted (section 4, rule 3): built at 8 and
+/// kept at the step 2 gate.
+pub(in crate::sql) const COUNTED_RANGES: usize = 8;
 
 /// What a read costs, in rows walked (`docs/sql-estimate-plan.md`, section 4), the one
 /// function a join's estimate and a block's share: a scan (`ranges` of `None`) the table's
@@ -118,6 +129,13 @@ pub(in crate::sql) struct Problem<'a> {
     costs: Vec<f64>,
     /// Whether any conjunct costs anything.
     costly: bool,
+    /// Each source's read over its own conjuncts, in the order written, as the gather
+    /// picked it (`docs/sql-counts-plan.md`, section 6): `None` for a source that is no
+    /// table of the partition, a made read, or a table no index of which takes anything.
+    picks: Vec<Option<OwnRead>>,
+    /// The classes of the equalities that name each position of the joined row: how a
+    /// counted point meets the equality its copy came through (section 8).
+    classes: Vec<Vec<usize>>,
 }
 
 /// What one table's read costs at its place, the rows it gives for each outer row, and
@@ -130,7 +148,7 @@ pub(in crate::sql) struct Costed {
     pub(in crate::sql) rows: f64,
     pub(in crate::sql) lookup: bool,
     pub(in crate::sql) gathered: f64,
-    pub(in crate::sql) unique: bool,
+    pub(in crate::sql) word: Word,
     pub(in crate::sql) each: bool,
 }
 
@@ -333,7 +351,45 @@ impl<'a> Guess<'a> {
     }
 }
 
+/// Whether each of `conjuncts` is evaluated at a table of `layout`, and not before or
+/// after a group: the same for every order the layout allows.
+fn at_tables(layout: &Layout, conjuncts: &[Conjunct]) -> Vec<bool> {
+    let written = layout.written();
+    (places(layout, &written, conjuncts).into_iter())
+        .map(|p| matches!(p, Place::At(_)))
+        .collect()
+}
+
+/// The own conjuncts of each of `sources` sources of a join of `layout`
+/// (`docs/sql-counts-plan.md`, section 6), places among `conjuncts`, in their order: each
+/// placed at a table, waiting for nothing, reading that source and no other. They are the
+/// same wherever the table is in the loops, so that one pick of its read serves every
+/// order weighed.
+pub(in crate::sql) fn own_conjuncts(
+    layout: &Layout,
+    conjuncts: &[Conjunct],
+    sources: usize,
+) -> Vec<Vec<usize>> {
+    let at = at_tables(layout, conjuncts);
+    (0..sources)
+        .map(|t| {
+            (0..conjuncts.len())
+                .filter(|&i| {
+                    let c = &conjuncts[i];
+                    at[i]
+                        && c.waits.is_empty()
+                        && !c.reads.is_empty()
+                        && c.reads.iter().all(|&r| r == t)
+                })
+                .collect()
+        })
+        .collect()
+}
+
 impl<'a> Problem<'a> {
+    /// The join of `sources` as the estimate sees it, each table's read over its own
+    /// conjuncts as the gather picked it in `picks` (`docs/sql-counts-plan.md`, section 6).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::sql) fn new(
         sources: &'a [Source],
         starts: &'a [usize],
@@ -341,18 +397,29 @@ impl<'a> Problem<'a> {
         conjuncts: &'a [Conjunct],
         lengths: &[u64],
         collations: &'a Collations,
+        picks: Vec<Option<OwnRead>>,
     ) -> Self {
-        let written = layout.written();
-        let at = places(layout, &written, conjuncts)
-            .into_iter()
-            .map(|p| matches!(p, Place::At(_)))
-            .collect();
+        let at = at_tables(layout, conjuncts);
         let guess = Guess::new(sources, starts, lengths, collations);
         let shares = conjuncts.iter().map(|c| guess.share(&c.bound)).collect();
         let costs: Vec<f64> = (conjuncts.iter())
             .map(|c| estimate::conjunct_cost(&c.bound))
             .collect();
         let costly = costs.iter().any(|&c| c > 0.0);
+        let width = sources.iter().map(Source::width).sum();
+        let mut classes: Vec<Vec<usize>> = vec![Vec::new(); width];
+        for c in conjuncts {
+            if let (Some(k), Bound::Compare { left, right, .. }) = (c.class, &c.bound) {
+                for side in [left, right] {
+                    if let Bound::Column(p) = **side
+                        && p < width
+                        && !classes[p].contains(&k)
+                    {
+                        classes[p].push(k);
+                    }
+                }
+            }
+        }
         Self {
             guess,
             layout,
@@ -361,7 +428,16 @@ impl<'a> Problem<'a> {
             shares,
             costs,
             costly,
+            picks,
+            classes,
         }
+    }
+
+    /// The read of the table at `t` over its own conjuncts as the gather picked it, which
+    /// [`Problem::step`] costs: `None` where the rule's [`Problem::looked`] stands, a made
+    /// read or no index.
+    pub(in crate::sql) fn own_read(&self, t: usize) -> Option<&OwnRead> {
+        self.picks[t].as_ref()
     }
 
     /// What evaluating the conjuncts `list` of the table at `t`, in turn, costs on `rows`
@@ -402,14 +478,7 @@ impl<'a> Problem<'a> {
     fn weight(&self, i: usize, list: &[usize], t: usize, before: &[bool]) -> f64 {
         let c = &self.conjuncts[i];
         if let Some(f) = c.family {
-            let at_one_before = |j: usize, d: &Conjunct| {
-                j != i
-                    && d.family == Some(f)
-                    && self.at[j]
-                    && !d.reads.is_empty()
-                    && d.reads.iter().all(|&r| before[r])
-            };
-            let counted = (self.conjuncts.iter().enumerate()).any(|(j, d)| at_one_before(j, d))
+            let counted = self.family_before(i, before)
                 || list
                     .iter()
                     .any(|&j| j < i && self.conjuncts[j].family == Some(f));
@@ -417,21 +486,113 @@ impl<'a> Problem<'a> {
                 return 1.0;
             }
         }
-        if let Some(k) = c.class {
-            let joins = |j: usize| {
-                let reads = &self.conjuncts[j].reads;
-                reads.contains(&t) && reads.len() > 1 && reads.iter().all(|&r| r == t || before[r])
+        if self.counts_for_class(i, list, t, before) == Some(false) {
+            return 1.0;
+        }
+        self.shares[i]
+    }
+
+    /// Whether another of the family of the conjunct at `i` is at a table read `before`
+    /// (`docs/sql-conditions-plan.md`, section 9).
+    fn family_before(&self, i: usize, before: &[bool]) -> bool {
+        let Some(f) = self.conjuncts[i].family else {
+            return false;
+        };
+        (self.conjuncts.iter().enumerate()).any(|(j, d)| {
+            j != i
+                && d.family == Some(f)
+                && self.at[j]
+                && !d.reads.is_empty()
+                && d.reads.iter().all(|&r| before[r])
+        })
+    }
+
+    /// Whether the conjunct at `i`, an equality of a class in `list` that joins `t` to
+    /// tables read `before`, is the one of them that counts: of least share, the first of
+    /// equal ones (`docs/sql-conditions-plan.md`, section 9). `None` where it is no such
+    /// equality.
+    fn counts_for_class(
+        &self,
+        i: usize,
+        list: &[usize],
+        t: usize,
+        before: &[bool],
+    ) -> Option<bool> {
+        let k = self.conjuncts[i].class?;
+        let joins = |j: usize| {
+            let reads = &self.conjuncts[j].reads;
+            reads.contains(&t) && reads.len() > 1 && reads.iter().all(|&r| r == t || before[r])
+        };
+        if !joins(i) {
+            return None;
+        }
+        let counts = (list.iter().copied())
+            .filter(|&j| self.conjuncts[j].class == Some(k) && joins(j))
+            .min_by(|&a, &b| self.shares[a].total_cmp(&self.shares[b]).then(a.cmp(&b)));
+        Some(counts == Some(i))
+    }
+
+    /// What the conjuncts of `list` but those of `answered`, a counted read's, weigh among
+    /// `list` (`docs/sql-counts-plan.md`, section 8): a condition of a family the count holds
+    /// 1, since the count stands for it; the equality of a class that counts at `t`, where
+    /// `classes` gives the class a weight in place of its share, that weight; the rest as
+    /// [`Problem::weight`] has them.
+    fn weighed_past(
+        &self,
+        list: &[usize],
+        answered: &[usize],
+        classes: &[(usize, f64)],
+        t: usize,
+        before: &[bool],
+    ) -> f64 {
+        let held = |f: usize| (answered.iter()).any(|&a| self.conjuncts[a].family == Some(f));
+        let mut product = 1.0;
+        for &i in list {
+            let c = &self.conjuncts[i];
+            if answered.contains(&i) || c.family.is_some_and(held) {
+                continue;
+            }
+            let class = (c.class)
+                .filter(|_| self.counts_for_class(i, list, t, before) == Some(true))
+                .and_then(|k| classes.iter().find(|(class, _)| *class == k));
+            product *= match class {
+                Some(&(_, weight)) => weight,
+                None => self.weight(i, list, t, before),
             };
-            if joins(i) {
-                let counts = (list.iter().copied())
-                    .filter(|&j| self.conjuncts[j].class == Some(k) && joins(j))
-                    .min_by(|&a, &b| self.shares[a].total_cmp(&self.shares[b]).then(a.cmp(&b)));
-                if counts != Some(i) {
-                    return 1.0;
+        }
+        product
+    }
+
+    /// The rows the table at `t` gives for one outer row, its conjuncts `at` at its place,
+    /// where its read over its own conjuncts, `pick`, holds `count` rows
+    /// (`docs/sql-counts-plan.md`, section 8): the count, standing for every conjunct the
+    /// read answers, times what the others weigh; and where a point the count holds has
+    /// another of its family at a table read before, the equality of its class that counts
+    /// here weighs a point's share of the count, `1 / n` of its `n` points, in place of its
+    /// share, so that the rows are not divided twice. `None` where a bound the count holds
+    /// has another of its family at a table read before: the count is then not used for
+    /// the rows passed on.
+    fn counted_rows(
+        &self,
+        t: usize,
+        at: &[usize],
+        pick: &OwnRead,
+        count: f64,
+        before: &[bool],
+    ) -> Option<f64> {
+        let mut classes: Vec<(usize, f64)> = Vec::new();
+        for (k, &a) in pick.answered.iter().enumerate() {
+            if !self.family_before(a, before) {
+                continue;
+            }
+            let n = pick.points[k]?;
+            if let Some(column) = condition_column(&self.conjuncts[a].bound) {
+                for &class in &self.classes[column] {
+                    classes.push((class, 1.0 / n.max(1) as f64));
                 }
             }
         }
-        self.shares[i]
+        Some(count * self.weighed_past(at, &pick.answered, &classes, t, before))
     }
 
     /// The product of what each conjunct of `list` weighs among them.
@@ -453,17 +614,34 @@ impl<'a> Problem<'a> {
         looked: &Looked,
         before: &[bool],
     ) -> (f64, f64) {
-        let length = self.guess.lengths[t];
         let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
-        let mut answered = self.weighed(&answered, t, before);
-        let mut ranges = looked.ranges as f64;
-        if looked.set {
-            let (column, size) = estimate::set_of(&looked.templates).expect("a set's template");
+        let set = match looked.set {
+            true => Some(estimate::set_of(&looked.templates).expect("a set's template")),
+            false => None,
+        };
+        let reach = (&answered[..], looked.ranges, looked.unique, set);
+        self.reach_cost(t, reach, before)
+    }
+
+    /// What one read of ranges of the table at `t` costs, and the rows it gives: `answered`,
+    /// the places among the block's conjuncts of those the ranges answer, `ranges` of them,
+    /// each one row at most where `unique`, and a set's column and size, the tables `before`
+    /// read before it.
+    fn reach_cost(
+        &self,
+        t: usize,
+        (answered, ranges, unique, set): (&[usize], usize, bool, Option<(usize, f64)>),
+        before: &[bool],
+    ) -> (f64, f64) {
+        let length = self.guess.lengths[t];
+        let mut answered = self.weighed(answered, t, before);
+        let mut ranges = ranges as f64;
+        if let Some((column, size)) = set {
             ranges *= size;
             let values = self.guess.values(self.guess.starts[t] + column);
             answered *= (size / values).min(1.0);
         }
-        let given = gathered(length, answered, ranges, looked.unique);
+        let given = gathered(length, answered, ranges, unique);
         (read_cost(length, Some(ranges), given), given)
     }
 
@@ -494,14 +672,38 @@ impl<'a> Problem<'a> {
             .collect();
         let share = |list: &[usize]| self.weighed(list, t, before);
         let length = self.guess.lengths[t];
-        let rows = length * share(&at);
-        let (read_once, once_gathered, once_unique, once_answered) = match self.looked(t, &own) {
-            Some(looked) => {
-                let (cost, given) = self.ranges_cost(t, &own, &looked, before);
-                let answered: Vec<usize> = looked.answered.iter().map(|&i| own[i]).collect();
-                (cost, given, looked.unique, answered)
+        // The read over its own conjuncts the gather picked, and its count where it counted
+        // its ranges (`docs/sql-counts-plan.md`, sections 6 and 8).
+        let pick = self.own_read(t);
+        let counted = pick.and_then(|p| p.count.map(|n| (p, n.min(length))));
+        let rows = (counted.and_then(|(p, n)| self.counted_rows(t, &at, p, n, before)))
+            .unwrap_or_else(|| length * share(&at));
+        let word = |unique: bool| if unique { Word::Unique } else { Word::Guessed };
+        let (read_once, once_gathered, once_word, once_answered) = match (pick, counted) {
+            (Some(pick), Some((_, count))) => {
+                let ranges = Some(pick.ranges as f64);
+                let cost = read_cost(length, ranges, count);
+                (cost, count, Word::Counted, pick.answered.clone())
             }
-            None => (read_cost(length, None, length), length, false, Vec::new()),
+            (Some(pick), None) => {
+                let reach = (&pick.answered[..], pick.ranges, pick.unique, None);
+                let (cost, given) = self.reach_cost(t, reach, before);
+                (cost, given, word(pick.unique), pick.answered.clone())
+            }
+            (None, _) => match self.looked(t, &own) {
+                // A made read, whose index the rule picks.
+                Some(looked) => {
+                    let (cost, given) = self.ranges_cost(t, &own, &looked, before);
+                    let answered: Vec<usize> = looked.answered.iter().map(|&i| own[i]).collect();
+                    (cost, given, word(looked.unique), answered)
+                }
+                None => (
+                    read_cost(length, None, length),
+                    length,
+                    Word::Guessed,
+                    Vec::new(),
+                ),
+            },
         };
         // What the conjuncts a read leaves cost (`docs/sql-estimate-plan.md`, section 7):
         // the table's own, its filter, on the rows the read gathers; the rest, joining it to
@@ -522,11 +724,16 @@ impl<'a> Problem<'a> {
                 rows,
                 lookup: false,
                 gathered: once_gathered,
-                unique: once_unique,
+                word: once_word,
                 each: false,
             };
         }
-        let held_rows = length * share(&own);
+        // A counted read holds its count, times what its own conjuncts it does not answer
+        // weigh (section 8).
+        let held_rows = match counted {
+            Some((pick, count)) => count * self.weighed_past(&own, &pick.answered, &[], t, before),
+            None => length * share(&own),
+        };
         let again = held_rows * ROW_BYTES as f64 > HOLD_BYTES as f64;
         let filtering = self.evaluated(&own_filter, t, before, once_gathered);
         let joined = self.evaluated(&joining, t, before, held_rows * outer);
@@ -556,7 +763,7 @@ impl<'a> Problem<'a> {
                     rows,
                     lookup: true,
                     gathered: given,
-                    unique: looked.unique,
+                    word: word(looked.unique),
                     each: true,
                 };
             }
@@ -566,7 +773,7 @@ impl<'a> Problem<'a> {
             rows,
             lookup: false,
             gathered: once_gathered,
-            unique: once_unique,
+            word: once_word,
             each: again,
         }
     }
@@ -790,5 +997,25 @@ impl<'a> Problem<'a> {
             after = (after * step.rows).min(MOST);
         }
         (order, after)
+    }
+}
+
+/// The column a condition of constants holds (`docs/sql-conditions-plan.md`, section 8):
+/// the bare column of a comparison with a value, of a `BETWEEN` or of an `IN`.
+fn condition_column(bound: &Bound) -> Option<usize> {
+    match bound {
+        Bound::Compare { left, right, .. } => match (&**left, &**right) {
+            (Bound::Column(p), other) | (other, Bound::Column(p))
+                if !matches!(other, Bound::Column(_)) =>
+            {
+                Some(*p)
+            }
+            _ => None,
+        },
+        Bound::Between { operand, .. } | Bound::In { operand, .. } => match **operand {
+            Bound::Column(p) => Some(p),
+            _ => None,
+        },
+        _ => None,
     }
 }

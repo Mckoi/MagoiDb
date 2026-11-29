@@ -326,13 +326,9 @@ fn read<C: Connector>(
         false => (0.0, 0.0),
     };
     let picked = (!choices.scanned()).then_some(table);
-    let picked = conditions::picked(
-        picked,
-        collations,
-        filter,
-        choices.rewrites(),
-        guess.as_ref(),
-    );
+    let numbers = guess.as_ref().zip(lengths.as_deref());
+    let tail = window.filter(|_| !keys.is_empty()).map(|w| (&keys[..], w));
+    let picked = conditions::picked(cx, picked, &source[0], filter, numbers, tail)?;
     let mut estimated = picked.read;
     let scanned = picked.access == Access::Scan;
     let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);

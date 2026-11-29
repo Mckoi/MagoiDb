@@ -36,7 +36,7 @@ use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
-use crate::sql::plan::{Choices, Reads};
+use crate::sql::plan::{Choices, Counts, Pick, Reads};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -726,6 +726,10 @@ fn result(run: Result<sql::ResultSet, Error>, text: &str) -> Result<Vec<Vec<Valu
 
 #[derive(Debug, Default)]
 struct Seen {
+    /// Plans made under `Counts::Always` that counted a range, and statements whose second
+    /// candidate's plan differed from the first's (`docs/sql-counts-plan.md`, section 12).
+    counted: u64,
+    two_candidates: u64,
     statements: u64,
     grouped: u64,
     distinct: u64,
@@ -942,10 +946,45 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         let alternative = reference(&q, &rows, true, false);
         // Where the `HAVING` moved, the plan reads only the rows it keeps.
         let moved = [false, true].map(|skip| reference(&q, &rows, skip, true));
-        for factor in [0, WALK_FACTOR, u64::MAX] {
-            let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        // Three factors; and every other statement under `Counts::Always`, its read by cost
+        // (every range counted) and as each of its first four candidates (nothing counted;
+        // `docs/sql-counts-plan.md`, section 12), whose rows a grouping reads in row id order
+        // by any index.
+        let mut runs: Vec<(Option<Pick>, u64)> =
+            [0, WALK_FACTOR, u64::MAX].map(|f| (None, f)).to_vec();
+        if seen.through_an_index % 2 == 0 {
+            runs.extend(
+                [
+                    Pick::Chosen,
+                    Pick::Nth(0),
+                    Pick::Nth(1),
+                    Pick::Nth(2),
+                    Pick::Nth(3),
+                ]
+                .map(|p| (Some(p), WALK_FACTOR)),
+            );
+        }
+        let mut picked: Vec<String> = Vec::new();
+        for (pick, factor) in runs {
+            note::counts();
+            let plan = match pick {
+                None => sql::create_plan(&tx, &prepared, &Params::new()).unwrap(),
+                Some(pick) => {
+                    let choices = Choices {
+                        counts: Some(Counts::Always),
+                        pick: Some(pick),
+                        ..Choices::default()
+                    };
+                    let plan =
+                        sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                    super::support::check_text(&plan);
+                    picked.push(format!("{:?}", plan.0));
+                    seen.counted += u64::from(note::counts() > 0);
+                    plan
+                }
+            };
             let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
-            let context = format!("{on_index} with {factor}");
+            let context = format!("{on_index} with {factor}, {pick:?}");
             match (&scan, &got) {
                 (Ok(scanned), Ok(got)) => assert_eq!(got, scanned, "{context}"),
                 (Ok(_), Err(f)) => panic!("{context}: failed where the scan ran: {f:?}"),
@@ -967,6 +1006,7 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
                 seen.rows += got.len() as u64;
             }
         }
+        seen.two_candidates += u64::from(picked.len() > 2 && picked[1] != picked[2]);
     }
     eprintln!("group_oracle: {seen:?}");
     assert!(
@@ -987,5 +1027,6 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         seen.merged > 20 && seen.distinct_proved > 20 && seen.keys_dropped > 20,
         "{seen:?}"
     );
+    assert!(seen.counted > 40 && seen.two_candidates > 40, "{seen:?}");
     facts.require("group_oracle", &["not null", "unique", "one row", "order"]);
 }

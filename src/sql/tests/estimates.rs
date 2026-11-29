@@ -776,6 +776,7 @@ fn loops_cost(tx: &Tx<Sim>, text: &str, order: &[usize], lengths: &[u64]) -> f64
         reads: Reads::Chosen,
         lengths: Some(lengths.to_vec()),
         rewrites: crate::sql::plan::Rewrites::Conditions,
+        ..Choices::default()
     };
     note::estimates();
     plan_with(tx, text, &choices);

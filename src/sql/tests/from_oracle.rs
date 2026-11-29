@@ -29,6 +29,10 @@
 //!   probe that must not merge merged nothing, and each that must carry nothing carried
 //!   nothing.
 //! - **What is known**: `check_known` on every statement's reference rows.
+//! - **Counted** (`docs/sql-counts-plan.md`, section 12): every other statement, the loops
+//!   as written with the merges, under `Counts::Always`, each table's read by cost, every
+//!   range counted, and as each of its first four candidates, gives the reference's rows,
+//!   and fails only where the same plan by the rule failed.
 
 use std::cmp::Ordering;
 
@@ -37,7 +41,7 @@ use super::support::{Facts, Sim, check_known, check_text, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
-use crate::sql::plan::{Choices, LoopOrder, Reads, Rewrites};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Rewrites};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -706,6 +710,10 @@ struct Seen {
     probes: u64,
     /// The statements each rule fired on, in the order of `note::Rule`.
     fired: [u64; RULES],
+    /// The plans by cost under `Counts::Always` that counted a range, and the statements
+    /// whose plans as their first and their second candidates differed.
+    counted: u64,
+    two_candidates: u64,
 }
 
 #[test]
@@ -766,6 +774,8 @@ fn the_merges_give_the_references_rows() {
             }
         };
         let mut fired = [0; RULES];
+        // Whether the loops as written with the merges failed at `WALK_FACTOR`.
+        let mut on_failed = false;
         for factor in [0, WALK_FACTOR, u64::MAX] {
             let (proofs, proofs_text, p) = rows(
                 &mut tx,
@@ -795,6 +805,9 @@ fn the_merges_give_the_references_rows() {
             for reads in [Reads::Chosen, Reads::Lookups] {
                 let (on, on_text, f) = rows(&mut tx, text, &written(Rewrites::On, reads), factor);
                 let what = format!("{text}, with the merges at {factor}, {reads:?}");
+                if factor == WALK_FACTOR && reads == Reads::Chosen {
+                    on_failed = on.is_err();
+                }
                 match on {
                     Ok(on) => as_the_reference(&on, &format!("{what}\n{on_text}")),
                     // Only where stage 3 failed too, or where it made a `RIGHT` join inner,
@@ -835,6 +848,35 @@ fn the_merges_give_the_references_rows() {
         for (f, a) in fired.iter_mut().zip(also) {
             *f = (*f).max(a);
         }
+        // Counted: every other statement under `Counts::Always`, by cost and as each of its
+        // first four candidates.
+        if seen.statements % 2 == 0 {
+            let mut plans = Vec::new();
+            for pick in [
+                Pick::Chosen,
+                Pick::Nth(0),
+                Pick::Nth(1),
+                Pick::Nth(2),
+                Pick::Nth(3),
+            ] {
+                let picked = Choices {
+                    counts: Some(Counts::Always),
+                    pick: Some(pick),
+                    ..written(Rewrites::On, Reads::Chosen)
+                };
+                note::counts();
+                let (got, got_text, _) = rows(&mut tx, text, &picked, WALK_FACTOR);
+                seen.counted += u64::from(pick == Pick::Chosen && note::counts() > 0);
+                let what = format!("{text}, under Counts::Always, {pick:?}");
+                match got {
+                    Ok(got) => as_the_reference(&got, &format!("{what}\n{got_text}")),
+                    Err(_) if on_failed => {}
+                    Err(e) => panic!("{what}: failed where the rule's plan ran: {e:?}\n{got_text}"),
+                }
+                plans.push(got_text);
+            }
+            seen.two_candidates += u64::from(plans[1] != plans[2]);
+        }
         for (s, f) in seen.fired.iter_mut().zip(fired) {
             *s += u64::from(f > 0);
         }
@@ -861,6 +903,7 @@ fn the_merges_give_the_references_rows() {
         seen.statements as usize == count && seen.windows > 0 && seen.unchanged > 0,
         "{seen:?}"
     );
+    assert!(seen.counted > 40 && seen.two_candidates > 5, "{seen:?}");
     for rule in [
         Rule::FromMerged,
         Rule::Carried,

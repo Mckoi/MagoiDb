@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 28 November 2026. Every item of the original request (the throughput,
+What is left to do, as of 29 November 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -18,10 +18,13 @@ step), the conditions rewritten (`docs/sql-conditions-plan.md`, every step), the
 in two halves (`docs/sql-planner-form-plan.md`, every step) and the pass's first proofs
 (`docs/sql-proofs-plan.md`, every step) and a subquery in `FROM` merged into the query
 around it (`docs/sql-from-merge-plan.md`, every step), stages 1 to 4 of section 8's order.
-Of stage 5's three plans, the counts plan's steps 1 and 2 (`tables::Tx::index_count`, the
-load tool's `sql-costs`, and `WALK_FACTOR` measured and set at 64 at their gate) and the
-estimate plan (`docs/sql-estimate-plan.md`, every step) are built, 28 November 2026; the
-counts plan's steps 3 to 8 and `docs/sql-statistics-plan.md` are not (section 1). The
+Of stage 5's three plans, the estimate plan (`docs/sql-estimate-plan.md`, every step, 28
+November 2026) and the counts plan (`docs/sql-counts-plan.md`, every step: its steps 1 and 2
+on 28 November, `tables::Tx::index_count`, the load tool's `sql-costs`, and `WALK_FACTOR`
+measured and set at 64 at their gate; its steps 3 to 8 on 29 November, a count of a range
+read when a plan is made and the index by cost) are built; `docs/sql-statistics-plan.md`
+is not (section 1). The counts plan's step 6 gate was decided by the user the same day,
+everything kept as built (its Implementation notes). The
 estimate plan's two gates (steps 2 and 3: the plans its rules moved, two and none) are in
 its Implementation notes, its rules kept as built by the user the same day. The proofs plan's two gates (steps 6 and 7: the join
 plans its rules moved) are listed in its Implementation notes, the rules built as written
@@ -39,7 +42,8 @@ November 2026. The stage was first written as one plan; the user decided the sam
 that it is three, written and built in this order, each resting on those before it, but
 that the second's first two steps are built first of all (below). Built the same day: the
 counts plan's steps 1 and 2, and the estimate plan, every step (its Implementation
-notes). Left: the counts plan's steps 3 to 8, then the statistics plan.
+notes); and on 29 November the counts plan's steps 3 to 8, its step 6 gate decided by
+the user the same day, everything kept as built. Left: the statistics plan.
 
 1. **An estimate of any query** (`docs/sql-estimate-plan.md`), **built**. Every subquery's plan
    carries an estimate of its rows and its cost (`Estimate`, in `Node::Query`,
@@ -52,20 +56,25 @@ notes). Left: the counts plan's steps 3 to 8, then the statistics plan.
    index pick changes, and a statement of one table reads nothing when planned, as today.
    Five steps, gates at steps 2 and 3 (the plans that moved). It leaves the cheapest
    conjunct first, a sort's cost and `EXPLAIN ANALYZE` (its section 14).
-2. **A count of a range, and the index by cost** (`docs/sql-counts-plan.md`), **steps 1
-   and 2 built** (the count, and the measurement and its gate: `WALK_FACTOR` and `BY_ID`
-   64, `SEARCH` 100, `COUNTED_ROWS` 1,000 and `COUNTED_RANGES` 8, the user's decision).
+2. **A count of a range, and the index by cost** (`docs/sql-counts-plan.md`), **built**,
+   every step (steps 1 and 2 on 28 November 2026, the count and the measurement's part one
+   and its gate: `WALK_FACTOR` and `BY_ID` 64, `SEARCH` 100, `COUNTED_ROWS` 1,000 and
+   `COUNTED_RANGES` 8, the user's decision; steps 3 to 8 on 29 November, its step 6 gate
+   decided by the user the same day: `COUNTED_ROWS` kept at 1,000, the estimate plan's two
+   rules standing, the measurement kept).
    `tables` gains `Tx::index_count` (the two searches `index_range` makes and no slot read).
    Ranges of constants are counted when a plan is made, only on a table of at least
    `COUNTED_ROWS` rows and at most `COUNTED_RANGES` of them, so a short table is planned
    as today. An index is picked by cost where its table is counted, one pick used by the
    estimate and the plan both; on one table with keys and a `LIMIT` the `WHERE`'s index
    is weighed against one that holds the order; a join's estimate takes a count in place
-   of a share. The plan sets no constant: a load-tool scenario, `sql-costs`, measures
-   `WALK_FACTOR`, `SEARCH` and its own two on the laptop server. Eight steps, gates at
-   steps 2 (the constants) and 6 (the choices measured). It leaves a count's positions
-   handed to the read, a scan weighed against an index, and a lookup's index by cost
-   (its section 15).
+   of a share. The plan sets no constant: a load-tool scenario, `sql-costs`, measured
+   `WALK_FACTOR`, `SEARCH` and its own two on the laptop server (part one), and an ignored
+   test that prints, `src/sql/tests/costs.rs`, times the choices (part two). Eight steps,
+   gates at steps 2 (the constants) and 6 (the choices measured). It leaves a count's
+   positions handed to the read, a scan weighed against an index, a lookup's index by
+   cost, a count as a filter conjunct's share, past `COUNTED_RANGES`, and a `count(*)`
+   from the count (its section 15).
 3. **Statistics** (`docs/sql-statistics-plan.md`). For a table its rows, and for each
    index the values of its first column, its first two and so on: one record a table in
    `tables`, written by `Tx::analyze` alone, never by a write of rows, merged without
@@ -337,8 +346,12 @@ assumption of the three plans is open.** The counts plan's step 2 gate was decid
 November 2026 (`WALK_FACTOR` 64, `BY_ID` the same number, the rest as built), and the
 estimate plan's two gates (its step 2, two plans of the suite moved by a subquery in
 `FROM` sized by its estimate, and its step 3, none) were kept as built by the user the
-same day. What still waits for the user is the rest of the plans' gates, in the order
-they are built (section 1): the counts plan's step 6, and the statistics plan's step 4.
+same day. The counts plan's step 6 gate was decided on 29 November 2026, everything kept as
+built: `COUNTED_ROWS` 1,000, the estimate plan's two rules (a set sized by its subquery's
+estimate, a correlated subquery's runs), the measurement (`src/sql/tests/costs.rs`) kept,
+and the estimate costing the plan's own pick on every table (its Implementation notes,
+step 6). What still waits for the user is the statistics plan's step 4 gate, when it is
+built.
 
 **The assumptions of `docs/sql-conditions-plan.md` (17) and of
 `docs/sql-planner-form-plan.md` (13)** were answered on 27 November 2026. Each plan was written
@@ -853,7 +866,7 @@ Index picking (`docs/index-picking-plan.md`) is built on it: a query's `WHERE` c
 compare an indexed column with a constant read through one index picked by rule, the rest a
 filter, the executor reading a few rows each by its id and many by one walk of the rows record.
 Its section 14 lists what it leaves: a count of a range before it is read (so that two indexes
-could be weighed by cost); a walk that skips between far clusters of ids (a walk of each, or a
+could be weighed by cost; built by `docs/sql-counts-plan.md`, on a table of 1,000 rows or more); a walk that skips between far clusters of ids (a walk of each, or a
 search from where the last ended, which needs a call in `tables`); `ORDER BY` and `LIMIT`
 on `Ids::InIndexOrder` (built by the order plan, with a `LIMIT`); `OR` as several ranges, and two
 indexes for one `AND` (below), on `Ids::Sorted`;
@@ -947,7 +960,7 @@ What has to be designed: where they are stored (`tables`, so a stored format and
 whether they are kept current by each write or gathered by a statement such as `ANALYZE` and
 left to age, and what the planner does with none. **A count of a range** (above) is the other
 half: with it the planner can ask an index how many rows a constant's range holds in place of
-guessing.
+guessing (built by `docs/sql-counts-plan.md`; the statistics are `docs/sql-statistics-plan.md`).
 
 **`FULL JOIN`** (`docs/sql-joins-plan.md`, section 20 and assumption 6; the user, 25 November
 2026: `RIGHT` is in the joins plan, and `FULL` is wanted eventually). It parses, and is
@@ -1192,7 +1205,12 @@ user said it is closer to the hardware the system will run on.
   `results/sql_costs_run1.txt` and `sql_costs_run2.txt`, and twice again after the review's
   fixes to the scenario (29 November 2026), `sql_costs_run3.txt` and `sql_costs_run4.txt`,
   and twice after the verification's, `sql_costs_run5.txt` and `sql_costs_run6.txt`
-  (`docs/sql-counts-plan.md`, Implementation notes).
+  (`docs/sql-counts-plan.md`, Implementation notes). Its step 6 (29 November 2026), part
+  two, the choices timed: the same copy with the tree of that day, the ignored test
+  `sql_costs_part_two` (`src/sql/tests/costs.rs`) in a release build, results in
+  `results/sql_costs_two_run1.txt` (its first statements), `sql_costs_two_run2.txt` and
+  `sql_costs_two_run3.txt` (with the tables around `COUNTED_ROWS` and a set the two rules
+  weigh apart), and the development PC's beside them, `sql_costs_two_pc.txt`.
 - **`tables` and `tables-writers` print no runner counters**, so their syncs a commit are not
   counted; `commits` and `all` print them.
 - **Its disk varies a lot**: probe before and after each run with
@@ -1228,7 +1246,8 @@ the planner (`Unsupported`); a step that needs the grammar or `tables` first say
    index that holds the order read in it, forwards or backwards (`Tx::index_range_rev`, new in
    `tables`, on `FixedList::range_rev`), under a budget of `n / WALK_FACTOR` rows read by id past
    which it sorts. The user kept that budget at its step 4 gate, and its section 19 lists the rest
-   left for later: a count of a range to weigh one index against another, an index that holds
+   left for later: a count of a range to weigh one index against another (built by
+   `docs/sql-counts-plan.md`, on a table of 1,000 rows or more), an index that holds
    only the first keys, carrying on in place of starting again, and others.
 3. **Functions and `LIKE`.** Built (`docs/sql-functions-plan.md`, 25 November 2026): a table
    of seventeen scalar functions (`length`, `lower`, `upper`, `substr`, the three `trim`s,
@@ -1489,7 +1508,8 @@ them.
    `docs/sql-estimate-plan.md` ("What a subquery costs is not weighed", "An estimate of a
    compound's rows", the rows any query gives, the numbers in an `EXPLAIN`), **built**;
    `docs/sql-counts-plan.md` (the count of a range, "The index is picked by rule, not by
-   cost", "`WALK_FACTOR` (16) is not measured"), its steps 1 and 2 **built** first; and
+   cost", "`WALK_FACTOR` (16) is not measured"), **built**, its steps 1 and 2 first and the
+   rest after the estimate plan, its step 6 gate decided, everything kept as built; and
    `docs/sql-statistics-plan.md` (the statistics, "Estimates from the tables' lengths
    alone"), not built. Each lists what it leaves.
 6. **Subqueries made joins.** Needs stage 2; stage 3 (a `NOT IN` needs both sides never NULL,
@@ -1767,10 +1787,20 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
 
 ### One table: the index and the rows
 
-- **The index is picked by rule, not by cost** (`index::pick_at`'s `Rank`): with no count of a
-  range the planner cannot weigh two indexes against each other, or the `WHERE`'s index against
-  one that holds the `ORDER BY` (it keeps the `WHERE`'s). Index picking's section 14, the order
-  plan's section 19, and section 5's count of a range.
+- **The index is picked by rule, not by cost** (`index::pick_at`'s `Rank`): built by
+  `docs/sql-counts-plan.md` on a table of at least `COUNTED_ROWS` (1,000) rows, two indexes
+  weighed by the counts of their ranges and the `WHERE`'s index against a read in an index's
+  order. Left (its section 15): a shorter table, a candidate of more than `COUNTED_RANGES` (8)
+  ranges, a lookup's and a made read's index, a scan against an index, a count as the share
+  of a conjunct the read leaves, and a count's positions handed to the read, which today
+  searches the index again. Measured at its step 6: a count of a TEXT index without a prefix, or
+  of an index whose first column repeats, costs some 300 to 750 rows walked, about even
+  with what it saves at 1,000 rows, where a count of one INTEGER column pays from 100 rows:
+  a threshold by the kind of index was offered and not taken (`COUNTED_ROWS` kept); and a
+  read in an index's order whose kept rows lie at the far end of the order gives up at
+  the budget, 12 to 16 times the sort, as its section 7 accepted. Left after its second
+  review: on a table not counted, or picked by the rule, a read that holds the keys is
+  estimated sorted, within the executor's budget or past it (the estimate plan's rule).
 - **One index a query**: no `OR` read as several ranges of different columns, and no two indexes
   for one `AND` (section 5, "Index intersection").
 - **`WALK_FACTOR` was not measured**: measured by the load tool's `sql-costs` and set at 64
@@ -1782,6 +1812,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   executor's rule (`ids * 64 < rows`) does not see how the ids lie; and a search of a TEXT
   index without a prefix, or of an index whose first column repeats, measured 15 to 30
   times an INTEGER one, where `SEARCH` is one number for every index.
+  Measured again by the counts plan's step 6 (29 November 2026): at 1,000,000 rows, in a
+  transaction of its own, 10,000 ids spread 1 in 100 read one by one cost some 250 rows
+  walked each, the read 2.2 to 2.7 times a walk of 300,000, where `WALK_FACTOR` and
+  `BY_ID` (64) take them by id; part one, after an untimed walk, gave 61 to 102. A number
+  that depends on the table's length, or on how warm the cache is, is left.
 - **Every column of a row is read**, its large values with it: `tables` has no read of chosen
   columns, and no read of an index alone where it holds every column a query names.
 - **An index read in order that gives up starts again** as a sort over the same ranges, in place

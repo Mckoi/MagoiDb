@@ -29,6 +29,10 @@
 //! 3. **Each correlated subquery of a select item**, run again as a statement with its
 //!    captured values written in as constants for each row of a statement that ran,
 //!    gives the same value.
+//! 4. **Every other statement planned under `Counts::Always`** (`docs/sql-counts-plan.md`,
+//!    section 12), each table's read by cost, every range counted, and as each of its
+//!    first four candidates, gives what the second gives, with its exception: a
+//!    subquery's block, always estimated, counts its candidates whatever their number.
 //!
 //! The first and the third hold a statement's result, which a rewrite of subqueries into
 //! joins must leave as it is; the second's count of the exception holds this plan's way.
@@ -41,7 +45,7 @@ use super::support::{Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::plan::{Choices, LoopOrder, Reads};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1367,6 +1371,9 @@ fn random_statements_against_a_reference() {
     let mut unread = 0;
     // The statements a subquery in `FROM` was merged in, and carried into.
     let (mut merged, mut carried) = (0, 0);
+    // Check 4's plans that counted a range, the statements whose first and second
+    // candidates' plans differed, and the plans run.
+    let (mut counted, mut two_candidates, mut picks_ran) = (0, 0, 0);
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
@@ -1515,34 +1522,66 @@ fn random_statements_against_a_reference() {
             Statement::Query { on: true, .. } => &[0, u64::MAX],
             _ => &[u64::MAX],
         };
-        for factor in [0, 16, u64::MAX] {
-            for &budget in budgets {
-                let mut tx = db.begin().unwrap();
-                let got = match &statement {
-                    Statement::Query { .. } => {
-                        layer(&mut tx, &indexed, &chosen, factor, budget).map(sorted)
-                    }
-                    _ => layer(&mut tx, &indexed, &chosen, factor, budget)
-                        .map(|_| table_rows(&mut tx, "ix")),
-                };
-                let Ok(want) = &first else {
-                    continue;
-                };
-                let want = sorted(want.clone());
-                match got {
-                    Ok(got) => assert_eq!(sorted(got), want, "{indexed} at {factor}, {budget}"),
-                    Err((what, span)) => {
-                        // The one exception: a subquery that makes a range, run when the
-                        // read opens where no row reached it.
-                        let inside = spans.iter().any(|s| s.0 <= span.0 && span.1 <= s.1);
-                        assert!(
-                            inside,
-                            "{indexed} at {factor}: {what} at {span:?}, where the scan ran"
-                        );
-                        exceptions += 1;
-                    }
+        // The plan under `choices` at `factor` and `budget` against the first: the same
+        // rows, or a failure inside a subquery that makes a range, which it counts.
+        let mut against_first = |choices: &Choices, factor: u64, budget: u64| {
+            let mut tx = db.begin().unwrap();
+            let got = match &statement {
+                Statement::Query { .. } => {
+                    layer(&mut tx, &indexed, choices, factor, budget).map(sorted)
+                }
+                _ => layer(&mut tx, &indexed, choices, factor, budget)
+                    .map(|_| table_rows(&mut tx, "ix")),
+            };
+            let Ok(want) = &first else {
+                return;
+            };
+            let want = sorted(want.clone());
+            let context = format!("{indexed} at {factor}, {budget}, {choices:?}");
+            match got {
+                Ok(got) => assert_eq!(sorted(got), want, "{context}"),
+                Err((what, span)) => {
+                    // The one exception: a subquery that makes a range, run when the read
+                    // opens where no row reached it.
+                    let inside = spans.iter().any(|s| s.0 <= span.0 && span.1 <= s.1);
+                    assert!(inside, "{context}: {what} at {span:?}, where the scan ran");
+                    exceptions += 1;
                 }
             }
+        };
+        for factor in [0, 16, u64::MAX] {
+            for &budget in budgets {
+                against_first(&chosen, factor, budget);
+            }
+        }
+        // Check 4: every other statement under `Counts::Always`, by cost and as each of its
+        // first four candidates, at one factor and the budgets.
+        if n % 2 == 1 {
+            let mut plans = Vec::new();
+            for pick in [
+                Pick::Chosen,
+                Pick::Nth(0),
+                Pick::Nth(1),
+                Pick::Nth(2),
+                Pick::Nth(3),
+            ] {
+                let picked = Choices {
+                    counts: Some(Counts::Always),
+                    pick: Some(pick),
+                    ..chosen.clone()
+                };
+                note::counts();
+                let plan =
+                    sql::create_plan_with(&db.begin().unwrap(), &prepared, &Params::new(), &picked)
+                        .unwrap();
+                counted += usize::from(pick == Pick::Chosen && note::counts() > 0);
+                plans.push(format!("{:?}", plan.0));
+                for &budget in budgets {
+                    against_first(&picked, 16, budget);
+                    picks_ran += 1;
+                }
+            }
+            two_candidates += usize::from(plans[1] != plans[2]);
         }
         // Check 3: a correlated select item, run again with its values written in.
         if let (
@@ -1583,7 +1622,14 @@ fn random_statements_against_a_reference() {
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
          {checked_constants} values checked with constants, kinds {kinds:?}, \
          quantified {met:?}, rows {rows_met:?}, unions {unions_met:?}, {inferred} inferred, \
-         {unread} unread, {merged} merged, {carried} carried"
+         {unread} unread, {merged} merged, {carried} carried, {counted} counted, \
+         {two_candidates} of two candidates, {picks_ran} picks ran"
+    );
+    // Check 4 met counted reads and tables of two candidates (`docs/sql-counts-plan.md`,
+    // section 12).
+    assert!(
+        counted > 20 && two_candidates > 10,
+        "{counted} counted, {two_candidates} of two candidates"
     );
     assert!(
         inferred > 20 && unread > 20,

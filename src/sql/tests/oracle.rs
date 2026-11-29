@@ -36,7 +36,7 @@ use crate::sql::exec::{self, WALK_FACTOR};
 use crate::sql::expr::Bound;
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::plan::index::conjuncts;
-use crate::sql::plan::{Access, Ids, Node, Plan};
+use crate::sql::plan::{Access, Choices, Counts, Ids, Node, Pick, Plan};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -574,6 +574,33 @@ struct Seen {
     /// The index plans each rule of `docs/sql-conditions-plan.md` fired on, in the order
     /// of `exec::note::Rule`.
     fired: [usize; crate::sql::exec::note::RULES],
+    /// Statements planned under `Counts::Always` that counted a range; those whose second
+    /// candidate's plan differed from the first's; and their plans run against the scan
+    /// (`docs/sql-counts-plan.md`, section 12).
+    counted: usize,
+    two_candidates: usize,
+    picks_ran: usize,
+}
+
+/// The plan of `prepared` under `Counts::Always`, its read picked by `pick` (by cost, every
+/// range counted; a candidate named, nothing counted), its ids in row id order: whatever
+/// index it reads, its rows come as the scan's.
+fn picked_by(tx: &Tx<Sim>, prepared: &sql::Prepared, pick: Pick) -> Plan {
+    let choices = Choices {
+        counts: Some(Counts::Always),
+        pick: Some(pick),
+        ..Choices::default()
+    };
+    let mut plan = sql::create_plan_with(tx, prepared, &Params::new(), &choices).unwrap();
+    super::support::check_text(&plan);
+    if let Node::Query {
+        access: Access::Index { ids, .. },
+        ..
+    } = &mut plan.0
+    {
+        *ids = Ids::Sorted;
+    }
+    plan
 }
 
 #[test]
@@ -739,6 +766,28 @@ fn an_index_plan_gives_what_the_scan_gives() {
                 }
             }
         }
+        // Every other statement under `Counts::Always`, its read by cost (every range
+        // counted) and as each of its first four candidates (nothing counted), in row id
+        // order, against the scan by section 9's rule.
+        if seen.by_index.values().sum::<usize>() % 2 == 0 {
+            note::counts();
+            let mut plans = Vec::new();
+            for pick in [
+                Pick::Chosen,
+                Pick::Nth(0),
+                Pick::Nth(1),
+                Pick::Nth(2),
+                Pick::Nth(3),
+            ] {
+                let plan = picked_by(&tx, &prepared, pick);
+                plans.push(format!("{:?}", plan.0));
+                let got = result(exec::run_with(&mut tx, plan, 0), &on_index);
+                assert!(fits(&got, scan_order), "{on_index}, {pick:?}: {got:?}");
+                seen.picks_ran += 1;
+            }
+            seen.counted += usize::from(note::counts() > 0);
+            seen.two_candidates += usize::from(plans[1] != plans[2]);
+        }
     }
     eprintln!("oracle: {seen:?}");
     assert!(seen.by_index.len() == indexes.len(), "{seen:?}");
@@ -768,6 +817,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.fired[Rule::Inferred as usize] > 50, "{seen:?}");
+    assert!(
+        seen.counted > 200 && seen.two_candidates > 50 && seen.picks_ran > 1_000,
+        "{seen:?}"
+    );
     facts.require("oracle", &["not null"]);
 }
 

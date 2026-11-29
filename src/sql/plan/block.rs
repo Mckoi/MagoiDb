@@ -953,7 +953,8 @@ fn one<C: Connector>(
         if rewrites && let Some(group) = &mut group {
             conditions::having(group, &mut filter, source.columns().len());
         }
-        let picked = conditions::picked(table, collations, filter, rewrites, guess.as_ref());
+        let numbers = guess.as_ref().zip(lengths.as_deref());
+        let picked = conditions::picked(cx, table, &source, filter, numbers, None)?;
         let read = picked.read;
         let estimate = match read.is_none() {
             true => Note::NONE,
@@ -982,7 +983,13 @@ fn one<C: Connector>(
             estimate,
         });
     }
-    let picked = conditions::picked(table, collations, filter, rewrites, guess.as_ref());
+    let numbers = guess.as_ref().zip(lengths.as_deref());
+    // The tail of a plain query, its keys and its window, which an index's order can hold
+    // (`docs/sql-counts-plan.md`, section 7).
+    let tail = window
+        .filter(|_| !order.is_empty())
+        .map(|w| (&order[..], w));
+    let picked = conditions::picked(cx, table, &source, filter, numbers, tail)?;
     let mut read = picked.read;
     let scanned = picked.access == Access::Scan;
     let (access, filter, order) = order::access(table, collations, picked, order, window);

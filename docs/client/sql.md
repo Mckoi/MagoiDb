@@ -15,7 +15,10 @@ a value, under `EXISTS` and after `IN`, and in `FROM` where a table stands (sect
 `DELETE` whose `WHERE` compares an
 indexed column with a constant, or matches it with a pattern that starts with literal
 text, reads through that index, and one whose `ORDER BY` an index holds, with a
-`LIMIT`, can read in that index's order and stop; any other reads its whole table. Its
+`LIMIT`, can read in that index's order and stop; any other reads its whole table. Of
+two indexes that could, a rule picks one, and on a table of 1,000 rows or more a count of
+the rows each one's ranges hold picks the cheaper, weighing an index that holds the
+`ORDER BY` beside them (section 4, "Reading through an index"). Its
 conditions are rewritten before the read is chosen: an `OR` of points of one column is
 an `IN`, an `OR`'s common factor is taken out, a condition is inferred through an
 equality of two columns, and a `HAVING` on a key is a condition of the `WHERE` (section
@@ -47,6 +50,9 @@ rows of the two-client tables in section 8 are run by the tests in
 simulated cluster. `EXPLAIN ESTIMATE` and the estimate's sizes and costs (section 4, 28
 November 2026) were not run as snippets: the tests of `src/sql/tests/estimates.rs` and
 the script file `sqltests/explain/estimates.sqltest` hold every line and number shown.
+Nor were the counts and the picks by cost (section 4, "Reading through an index", and
+its part on joins, 29 November 2026): the tests of `src/sql/tests/numbers.rs` hold each
+example and number given.
 
 ## 1. The model
 
@@ -145,7 +151,7 @@ through the unique key's index, `users_name_key`.
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run; for `EXPLAIN ESTIMATE <statement>`, the same with the planner's numbers (section 4, "`EXPLAIN`"). |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, and under `EXPLAIN ESTIMATE` of every table; a statement of one table with no subquery reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another), and under `EXPLAIN ESTIMATE` of every table; and, of a table of 1,000 rows or more (`COUNTED_ROWS`), counts of the ranges an index would read (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
@@ -504,7 +510,14 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   counted; a subquery in `FROM`'s rows as its own estimate gives them, "Subqueries") and
   a share of rows assumed for each form of conjunct: there are no
   statistics, so a column whose rows are nearly all of one value is weighed as though
-  they were spread. **A conjunct that runs a correlated subquery costs a run of it for
+  they were spread. **On a table of 1,000 rows or more its own conditions of constants are
+  counted** ("Reading through an index"): the rows its read holds are then the count of its
+  ranges, which stands in place of the shares of the conjuncts the read answers, for what
+  the read costs, the rows a held table holds and the rows it gives each outer row. Where
+  the count holds a point whose condition was copied from a table read before (`a.x =
+  b.x AND a.x = 5`, `b.x = 5` inferred), the equality between them weighs one point's
+  share of the count (1 for one point): every row the second count holds joins every row
+  the first left. A count of a bound so copied (`a.x > 5`) is used for the read alone. **A conjunct that runs a correlated subquery costs a run of it for
   each row that reaches it** (the rows the read gives that the conjuncts before it in its
   filter keep), what the subquery's own estimate says one run costs; so the loops are
   ordered to bring it as few rows as they can. An uncorrelated one runs once, whatever the
@@ -522,10 +535,12 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   of `(a JOIN c ON q) LEFT JOIN b ON p`); none crosses a `RIGHT` join, or where a `RIGHT`
   join is written. **`CROSS JOIN` fixes an order**: its table is read after every table written before it, though one written
   after it is free (`FROM a CROSS JOIN b CROSS JOIN c` fixes all three). A plan of one
-  table reads no length, but a subquery's block of one table reads its table's length,
-  to be estimated; a plan of a join reads the length of each table that has an index
-  the handle can open, and makes a system table's rows to count them, but reads no row of a
-  table of the partition.
+  table reads no length but where it has two reads to weigh ("Reading through an
+  index"), but a subquery's block of one table reads its table's length, to be
+  estimated; a plan of a join reads the length of each table that has an index the
+  handle can open, and makes a system table's rows to count them, and on a table of
+  1,000 rows or more counts its own ranges, but reads no row of a table of the partition
+  through the SQL layer.
 - **An outer join the `WHERE` refuses the NULLs of is an inner one.** Where a conjunct
   of the `WHERE` (or of an inner join's `ON` outside every group) reads a table an outer
   join fills and is never TRUE for that table's row of NULLs (`WHERE b.y > 100`, `WHERE
@@ -1261,10 +1276,26 @@ conjuncts, and finds those an index can answer:
 - **The rule**: of the indexes whose ranges take anything, the first by: a unique index
   with a point on every column; then more columns with points; then the range on the
   next column, both bounds before one before none; then fewer columns; then the order
-  the indexes were defined. No row is read to pick, so the rule knows nothing of how
-  many rows a range holds: `a > 0` on an indexed `a` reads through the index even if
-  it holds every row. An index on a TEXT column whose collation the handle lacks is
-  passed over. No index of a system table, which is always scanned.
+  the indexes were defined. The rule reads no row, so it knows nothing of how many rows a
+  range holds: `a > 0` on an indexed `a` reads through the index even if it holds every
+  row. An index on a TEXT column whose collation the handle lacks is passed over. No
+  index of a system table, which is always scanned.
+- **By cost, on a table of 1,000 rows or more** (`docs/sql-counts-plan.md`): where two
+  indexes or more take the conditions of constants (each a **candidate**, best first by
+  the rule), and the table has at least `COUNTED_ROWS` rows (1,000), the planner asks
+  `tables` how many rows each candidate's ranges hold (`Tx::index_count`, two searches of
+  the index each, no slot read between them; through the cache of probed rows the read
+  then searches again) and reads through the cheapest: about 100 rows walked a range and
+  64 a row by its id (no more than the table's length, the two reads below), and what the
+  conjuncts it leaves cost to evaluate on its rows (a correlated subquery's runs). The
+  first by the rule of equal costs. So `WHERE x = 1 AND v = 5`, of 5 rows with `x` 1 and
+  one with `v` 5, reads through `v`'s index where the rule would take `x`'s. A
+  candidate of more than `COUNTED_RANGES` ranges (8) is not counted and is weighed by the
+  shares the joins' estimate takes, and a unique index with a point on every column
+  (`id = 5`) holds one row a range without a count. A shorter table, a made read
+  (a subquery's value, a set) and a lookup of a join keep the rule. A count is made each
+  time a plan is, and searches the index as the read then does again; on a table that
+  short its search would be most of what the statement reads.
 - **What leaves the `WHERE`**: each conjunct the ranges answer: every conjunct of
   points of each column that has points, and every bound there that cut them, a
   `LIKE`'s aside; every bound on the range's column but a `LIKE`'s, the looser ones too
@@ -1317,9 +1348,21 @@ conjuncts, and finds those an index can answer:
   that uses no index (or none), an index the handle can open whose first columns are
   the keys, as above with no column held to a point, is read whole in its order, the
   fewest columns first, the `WHERE` its filter. Past the budget that is a scan and a
-  sort. **The index a `WHERE` uses is kept** where another holds the order: `WHERE a >
-  5 ORDER BY b LIMIT 10`, with an index on each, reads `a`'s range and sorts; the
-  planner reads no row and cannot weigh one against the other.
+  sort. **The index a `WHERE` uses is kept** where another holds the order, on a table
+  shorter than 1,000 rows: `WHERE a > 5 ORDER BY b LIMIT 10`, with an index on each,
+  reads `a`'s range and sorts. **On a table of 1,000 rows or more the two are weighed**:
+  the `WHERE`'s read sorted, at its cost; and each read in an index's order, a candidate
+  that holds the keys under its points or an index that holds them read whole, expected
+  to read the window's offset and count over the share of the rows it holds that the
+  `WHERE` keeps, each by its id, 64 rows walked and 100 a range. One is taken where it
+  costs less and those rows are within the budget above. So with 590 rows of 1,000 kept,
+  `WHERE x > 40 ORDER BY v LIMIT 2` reads about 4 rows of `v`'s index in its order. It
+  takes the kept rows to be spread through the order: where they all lie at its far end,
+  the read gives up at the budget, after about a scan's worth, and sorts. A candidate
+  that holds the keys but whose read is past the budget is still read in its order, and
+  gives up: it is weighed, and estimated, as its read sorted and about a scan's worth of
+  searches more. An index read whole past the budget is a scan, never weighed against an
+  index.
 - **The same rows as a scan**, for every query a scan runs without an error, but which
   of the rows that tie at a `LIMIT`'s edge: there, any of the tied rows may be kept;
   **and but this**: a subquery whose value makes a range is run when the read opens,
@@ -1736,8 +1779,9 @@ hold it:
 | `LIMIT 0` reading nothing | The executor |
 
 Nor are the planner's own numbers there, but under `EXPLAIN ESTIMATE`. A plan that holds
-a join depends on the tables' lengths, so the same `EXPLAIN` can give other lines once a
-table has grown.
+a join depends on the tables' lengths, and one of a table of 1,000 rows or more on the
+counts of its ranges, so the same `EXPLAIN` can give other lines once a table has grown
+or its rows changed.
 
 **`EXPLAIN ESTIMATE statement`** (`docs/sql-estimate-plan.md`, section 8): the plan
 `EXPLAIN` gives, every block of it estimated, with one more line, `estimate: ...`, the
@@ -1753,8 +1797,11 @@ name anywhere else. The numbers are whole, rounded up, in rows walked (a row of 
 | `estimate: for <o> outer rows, <r> rows held (<from>), <k> kept, cost <c>` | A table held: the rows its one read gathers |
 | `estimate: <n> rows, cost <c>` | Under a `join` and a compound: the rows the block gives and what one run costs |
 
-`<from>` is `guessed`, a length or a share taken, or `unique`, one row for each range of a
-unique index with a point on every column. What a read costs: a scan its table's length;
+`<from>` is `guessed`, a length or a share taken, `unique`, one row for each range of a
+unique index with a point on every column, or `counted`, the rows its ranges hold by a
+count made when the plan was ("Reading through an index"; a read in an index's order
+that stops early says `guessed`, its rows the window over the share kept, and one that
+reads every row its ranges hold keeps their word). What a read costs: a scan its table's length;
 an index's ranges a search each, 100, and each row they gather 64, the table's length at
 most; a held table its read and 0.3 for each held row tried against each outer row. A
 block under `EXISTS`, or with a `LIMIT` and no sort key, grouping or `DISTINCT`, costs
@@ -2661,8 +2708,11 @@ rows 1, 2 and 3:
   and a `DELETE` reads every row it deletes, with its large values.
 - More than one index a query: an `OR` of bounds as several ranges (`c < 5 OR c > 10`),
   an `OR` of two columns or an `OR` nested in an arm, two indexes for one `AND`, a
-  read of an index alone, a choice by the size of a range (between the index a `WHERE`
-  uses and one that holds the order, too), and a way to turn picking off for one query.
+  read of an index alone, a choice by the size of a range on a table shorter than 1,000
+  rows, or of more than 8 ranges, or of a lookup's or a read made when it opens, a scan
+  weighed against an index, and a way to turn picking off for one query. A count's two
+  positions handed to the read, so that it does not search again, and a count kept
+  across the statements that plan it again.
   A `LIKE` that leaves the filter, one with no wildcard read as a point, and a stem from
   a pattern that is not a constant. An index on a function of a column. An index that
   holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
@@ -2737,7 +2787,8 @@ rows 1, 2 and 3:
   used.
 - More of the estimate: a cost for every form of expression, and a filter's cheapest
   conjunct evaluated first (its conjuncts are evaluated as written); a sort's and a
-  grouping's cost.
+  grouping's cost; a count as the share of a conjunct left in the filter; a read in an
+  index's order weighed for a join's first table.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
 - Dropping a constraint: nothing drops a primary key's or a unique key's index short of
   dropping the table, and so a column a key names cannot be dropped through SQL.

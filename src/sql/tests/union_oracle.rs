@@ -21,6 +21,10 @@
 //!    reference's rows in its order wherever the reference runs.
 //! 3. **The same compound as a subquery** in `FROM` gives its rows in its order, and
 //!    after `IN` (of a row for two columns or more) keeps the rows of `sc` equal to one.
+//! 4. **Every other compound that ran, planned under `Counts::Always`**
+//!    (`docs/sql-counts-plan.md`, section 12), each arm's read by cost, every range
+//!    counted, and as each of its first four candidates, gives the reference's rows in
+//!    its order: an arm on one table is read in row id order by any index.
 
 use std::cmp::Ordering;
 
@@ -31,7 +35,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec;
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::plan::{Choices, LoopOrder, Reads};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -314,6 +318,10 @@ struct Seen {
     in_kept: usize,
     /// Compounds in `FROM` a condition around them was carried into.
     carried: usize,
+    /// Check 4's plans by cost that counted a range, and the compounds whose plans as
+    /// their first and their second candidates differed.
+    counted: usize,
+    two_candidates: usize,
 }
 
 #[test]
@@ -400,6 +408,31 @@ fn random_compounds_against_an_oracle() {
             let got = layer(&mut tx, &indexed, &chosen, factor);
             assert_eq!(got, Ok(want.clone()), "{indexed} at {factor}");
         }
+        // Check 4: every other compound that ran, under `Counts::Always`.
+        if seen.ran % 2 == 0 {
+            let prepared = sql::prepare(&indexed).unwrap();
+            let mut plans = Vec::new();
+            for pick in [
+                Pick::Chosen,
+                Pick::Nth(0),
+                Pick::Nth(1),
+                Pick::Nth(2),
+                Pick::Nth(3),
+            ] {
+                let picked = Choices {
+                    counts: Some(Counts::Always),
+                    pick: Some(pick),
+                    ..Choices::default()
+                };
+                note::counts();
+                let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &picked).unwrap();
+                seen.counted += usize::from(pick == Pick::Chosen && note::counts() > 0);
+                plans.push(format!("{:?}", plan.0));
+                let got = layer(&mut tx, &indexed, &picked, exec::WALK_FACTOR);
+                assert_eq!(got, Ok(want.clone()), "{indexed}, {pick:?}");
+            }
+            seen.two_candidates += usize::from(plans[1] != plans[2]);
+        }
         // Check 3: as a subquery in `FROM`, and after `IN`.
         let prefix = "SELECT * FROM (";
         let (inner, _) = text_of(&mut c, "sc", prefix);
@@ -459,5 +492,6 @@ fn random_compounds_against_an_oracle() {
         seen.by_index > count / 4 && seen.in_kept > count / 4 && seen.carried > count / 10,
         "{seen:?}"
     );
+    assert!(seen.counted > 40 && seen.two_candidates > 40, "{seen:?}");
     facts.require("union_oracle", &["unique"]);
 }

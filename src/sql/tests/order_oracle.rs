@@ -30,6 +30,7 @@ use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::plan::{Choices, Counts, Pick};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -213,6 +214,10 @@ fn every_failure(
 #[derive(Debug, Default)]
 struct Seen {
     statements: u64,
+    /// Statements by cost read in an index's order where the rule sorts, and sorted where
+    /// the rule reads in an index's order (`docs/sql-counts-plan.md`, section 7).
+    ordered_over_sorted: u64,
+    sorted_over_ordered: u64,
     total: u64,
     windows: u64,
     scan_failed: u64,
@@ -319,10 +324,48 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         let failures = every_failure(&rows, filter.as_ref(), &keys, &outputs);
         let alternative = reference(&rows, filter.as_ref(), &keys, &outputs, window, alone, true);
         let keyed = reference(&rows, filter.as_ref(), &keys, &[], window, alone, true);
-        for factor in [0, WALK_FACTOR, u64::MAX] {
-            let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        // Three factors; and every statement with keys and a window planned under
+        // `Counts::Always` (`docs/sql-counts-plan.md`, section 12): by cost, every range
+        // counted, the table given as 100,000 rows so that a read in an index's order is
+        // within the budget; and as each of its first five reads, nothing counted, the
+        // reads in an index's order read whole after the candidates, at two factors.
+        let mut runs: Vec<(Choices, u64)> = [0, WALK_FACTOR, u64::MAX]
+            .map(|f| (Choices::default(), f))
+            .to_vec();
+        if window.is_some() && !keys.is_empty() {
+            let by_cost = Choices {
+                lengths: Some(vec![100_000]),
+                counts: Some(Counts::Always),
+                pick: Some(Pick::Chosen),
+                ..Choices::default()
+            };
+            let chosen = format!(
+                "{:?}",
+                sql::create_plan_with(&tx, &prepared, &Params::new(), &by_cost).unwrap()
+            );
+            let ordered =
+                |d: &str| d.contains("ids: InIndexOrder") || d.contains("ids: InReverseOrder");
+            seen.ordered_over_sorted += u64::from(ordered(&chosen) && !ordered(&debug));
+            seen.sorted_over_ordered += u64::from(!ordered(&chosen) && ordered(&debug));
+            runs.push((by_cost, WALK_FACTOR));
+            for k in 0..5 {
+                let nth = Choices {
+                    counts: Some(Counts::Always),
+                    pick: Some(Pick::Nth(k)),
+                    ..Choices::default()
+                };
+                runs.push((nth.clone(), 0));
+                runs.push((nth, WALK_FACTOR));
+            }
+        }
+        for (choices, factor) in runs {
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+            super::support::check_text(&plan);
             let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
-            let context = format!("{on_index} with {factor}");
+            let context = format!(
+                "{on_index} with {factor}, {:?} {:?}",
+                choices.pick, choices.lengths
+            );
             match (&scan, &got) {
                 (_, Err(f)) => {
                     assert!(
@@ -402,5 +445,9 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.rows > 5_000 && seen.keys_dropped > 20, "{seen:?}");
+    assert!(
+        seen.ordered_over_sorted > 5 && seen.sorted_over_ordered > 0,
+        "{seen:?}"
+    );
     facts.require("order_oracle", &["not null", "one row"]);
 }

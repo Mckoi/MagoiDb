@@ -44,7 +44,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
-use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads, Rewrites};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Node, Pick, Reading, Reads, Rewrites};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1205,6 +1205,11 @@ struct Seen {
     /// condition was carried into.
     merged: usize,
     carried: usize,
+    /// Plans of check 6 a range was counted in; statements of it whose second candidate's
+    /// plan differed from the first's; and its plans held against the order written.
+    counted: usize,
+    two_candidates: usize,
+    counted_against_written: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1563,6 +1568,42 @@ fn a_join_gives_what_its_reference_gives() {
                     _ => {}
                 }
             }
+            // Check 6 (`docs/sql-counts-plan.md`, section 12): every other statement planned
+            // with its tables' ranges counted whatever their length, each table's read
+            // picked by cost and then as each of its first four candidates, against the
+            // order written, wherever both run. `join::read` asserts of each plan that each
+            // table's read is the one the estimate costed.
+            if round % 2 == 0 {
+                let mut plans: Vec<String> = Vec::new();
+                for pick in [
+                    Pick::Chosen,
+                    Pick::Nth(0),
+                    Pick::Nth(1),
+                    Pick::Nth(2),
+                    Pick::Nth(3),
+                ] {
+                    let choices = Choices {
+                        counts: Some(Counts::Always),
+                        pick: Some(pick),
+                        ..Default::default()
+                    };
+                    note::counts();
+                    let plan =
+                        sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                    seen.counted += usize::from(note::counts() > 0);
+                    super::support::check_text(&plan);
+                    plans.push(format!("{:?}", plan.0));
+                    let got = result(
+                        exec::run_held(&mut tx, plan, WALK_FACTOR, HOLD_BYTES),
+                        &text,
+                    );
+                    if let (Ok(a), Ok(b)) = (&got, &written) {
+                        assert_eq!(sorted(a.clone()), sorted(b.clone()), "{text}: {pick:?}");
+                        seen.counted_against_written += 1;
+                    }
+                }
+                seen.two_candidates += usize::from(plans[1] != plans[2]);
+            }
             if let (Ok(a), Ok(b)) = (&chosen, &written) {
                 assert_eq!(
                     sorted(a.clone()),
@@ -1605,6 +1646,7 @@ fn a_join_gives_what_its_reference_gives() {
             reads: Reads::Chosen,
             lengths: Some(lengths),
             rewrites: Rewrites::Conditions,
+            ..Choices::default()
         };
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
         super::support::check_text(&plan);
@@ -1640,6 +1682,10 @@ fn a_join_gives_what_its_reference_gives() {
             && seen.reference_order_right > 10
             && seen.crossed > 10
             && seen.merged > 100,
+        "{seen:?}"
+    );
+    assert!(
+        seen.counted > 300 && seen.two_candidates > 25 && seen.counted_against_written > 500,
         "{seen:?}"
     );
     facts.require("join_oracle", &["not null", "unique", "one row", "order"]);

@@ -227,6 +227,39 @@ fn held(index: &Index, columns: &[Column], fixed: &[usize], keys: &[Key]) -> Opt
     })
 }
 
+/// Whether reading `index` of a table of `columns` in its order, or in its reverse, gives
+/// the rows in the order of `keys`, where every range holds the positions `fixed` to one
+/// point ([`held`]'s four rules), and not every row tied: an ordered read
+/// (`docs/sql-counts-plan.md`, section 7).
+pub(super) fn holds(index: &Index, columns: &[Column], fixed: &[usize], keys: &[Key]) -> bool {
+    matches!(
+        held(index, columns, fixed, keys),
+        Some(Held::Forward | Held::Backward)
+    )
+}
+
+/// What an ordered read is expected to read, and whether the executor reads it so
+/// (`docs/sql-counts-plan.md`, section 7): of the `holds` rows its ranges hold, of which the
+/// block keeps `kept`, the window's offset and count, `end`, over the share kept (no more
+/// than every row, where `kept` was guessed past what a count found the ranges hold), each
+/// row by its id, no more than it holds; read in order only where `end` and those rows
+/// are within the executor's budget, fewer than `length / WALK_FACTOR` by id
+/// (`exec/order.rs`), past which it gives up and sorts.
+pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64) -> (f64, bool) {
+    let share = if holds > 0.0 {
+        (kept / holds).min(1.0)
+    } else {
+        0.0
+    };
+    let rows = match share > 0.0 {
+        true => (end / share).min(holds),
+        false => holds,
+    };
+    let factor = crate::sql::exec::WALK_FACTOR as f64;
+    let within = end * factor < length && rows * factor < length;
+    (rows, within)
+}
+
 /// The read a statement with this tail makes, and its keys: `picked`, the access
 /// [`index::pick_at`](super::index::pick_at) chose (a scan for no `WHERE`), on `table`, `None`
 /// for a system table, with what the tail asks of its ids; and the keys, emptied where
@@ -310,4 +343,26 @@ fn for_the_order(table: &Table, collations: &Collations, keys: &[Key]) -> Option
             Ids::InIndexOrder
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// [`super::expected`]: the window over the share kept, no more than the rows held; a
+    /// share past every row, where the rows kept were guessed past a count, taken as every
+    /// row, so that the read is never expected to read fewer rows than its window (found
+    /// by the second review); and the budget, `length / WALK_FACTOR` by id, on both of its
+    /// tests.
+    #[test]
+    fn what_an_ordered_read_is_expected_to_read() {
+        use super::expected;
+        assert_eq!(expected(100.0, 10.0, 2.0, 100_000.0), (20.0, true));
+        assert_eq!(expected(100.0, 10.0, 20.0, 100_000.0), (100.0, true));
+        assert_eq!(expected(10.0, 40.0, 2.0, 100_000.0), (2.0, true));
+        assert_eq!(expected(0.0, 0.0, 2.0, 100_000.0), (0.0, true));
+        // A table of 4,096 rows: 63 by id within its budget; 64 by id at it, given up; a
+        // window of 64 at it, given up.
+        assert_eq!(expected(64.0, 64.0, 63.0, 4_096.0), (63.0, true));
+        assert_eq!(expected(128.0, 2.0, 1.0, 4_096.0), (64.0, false));
+        assert_eq!(expected(1_000.0, 1_000.0, 64.0, 4_096.0), (64.0, false));
+    }
 }

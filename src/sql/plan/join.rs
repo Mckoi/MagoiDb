@@ -29,12 +29,13 @@ use sqlparse::ast::{Expr, LogicalOp};
 
 use super::block::{self, Block, Blocks};
 use super::choose::Problem;
-use super::estimate::{self, Note, Stepped, Word};
+use super::estimate::{self, Note, Stepped};
 use super::group;
 use super::index;
 use super::query::{Made, Star, Tree, items, selection_of};
 use super::{
-    Access, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, conditions, numbers,
+    Access, Counts, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, choose,
+    conditions, numbers,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Table, Type};
@@ -555,18 +556,56 @@ pub(super) fn read<C: Connector>(
     };
     // Inside a subquery in `FROM` the choices' lengths are not its own, and an estimate
     // reads them under any order and reads given.
-    let needs_lengths =
-        estimated || choices.order == LoopOrder::Chosen || choices.reads == Reads::Chosen;
+    let needs_lengths = estimated
+        || choices.order == LoopOrder::Chosen
+        || choices.reads == Reads::Chosen
+        || choices.counted() != Counts::Never;
     let lengths = match (cx.lengths(), needs_lengths) {
         (Some(given), _) => given.to_vec(),
         (None, true) => numbers::gather(tx, &sources)?.lengths,
         (None, false) => vec![0; sources.len()],
     };
+    // Each table's read over its own conjuncts, picked once for every order weighed, its
+    // ranges counted where the choices say (`docs/sql-counts-plan.md`, sections 5 and 6);
+    // again for the second layout only where its own conjuncts differ.
+    let bounds: Vec<&Bound> = conjuncts.iter().map(|c| &c.bound).collect();
+    let families: Vec<Option<usize>> = conjuncts.iter().map(|c| c.family).collect();
+    let picks_of = |layout: &Layout| {
+        let own = choose::own_conjuncts(layout, &conjuncts, sources.len());
+        let own_lists = numbers::Own {
+            conjuncts: &bounds,
+            families: &families,
+            own: &own,
+        };
+        let picks = numbers::picks(
+            tx, choices, &sources, &starts, own_lists, &lengths, collations,
+        );
+        picks.map(|picks| (own, picks))
+    };
+    let (own, picks) = picks_of(&written)?;
+    let second_picks = match &second {
+        Some(second) if choose::own_conjuncts(second, &conjuncts, sources.len()) != own => {
+            Some(picks_of(second)?.1)
+        }
+        Some(_) => Some(picks.clone()),
+        None => None,
+    };
     let problem = Problem::new(
-        &sources, &starts, &written, &conjuncts, &lengths, collations,
+        &sources,
+        &starts,
+        &written,
+        &conjuncts,
+        &lengths,
+        collations,
+        picks.clone(),
     );
     let other = (second.as_ref())
-        .map(|second| Problem::new(&sources, &starts, second, &conjuncts, &lengths, collations));
+        .zip(second_picks.clone())
+        .map(|(second, picks)| {
+            Problem::new(
+                &sources, &starts, second, &conjuncts, &lengths, collations, picks,
+            )
+        });
     // The layout and the loops: with the order chosen, each layout's best, the cheaper
     // taken, the written one of equal costs; with the order written, the written layout's;
     // with an order given, the first layout that allows it.
@@ -643,11 +682,7 @@ pub(super) fn read<C: Connector>(
                 Stepped {
                     outer: *outer,
                     read: c.gathered,
-                    word: if c.unique {
-                        Word::Unique
-                    } else {
-                        Word::Guessed
-                    },
+                    word: c.word,
                     kept: c.rows,
                     cost: c.cost,
                     each: c.each,
@@ -669,6 +704,16 @@ pub(super) fn read<C: Connector>(
         })
         .map(|c| c.bound.clone())
         .collect();
+    // The picks of the layout taken, which `steps` plans through as the estimate costed
+    // them; and, for the tests, the index of each table's own read the estimate costed.
+    let picks = match std::ptr::eq(layout, &written) {
+        true => picks,
+        false => second_picks.expect("the second layout's picks"),
+    };
+    #[cfg(test)]
+    let costed: Vec<Option<String>> = (0..sources.len())
+        .map(|w| problem.own_read(w).map(|p| p.index.clone()))
+        .collect();
     let (mut steps, fills) = steps(
         layout,
         &loops,
@@ -678,7 +723,26 @@ pub(super) fn read<C: Connector>(
         &looked_up,
         choices.reads == Reads::Held,
         collations,
+        &picks,
     );
+    // One pick, used twice (`docs/sql-counts-plan.md`, section 12): each table read through
+    // an index over its own conjuncts reads the one the estimate costed.
+    #[cfg(test)]
+    for (step, &w) in steps.iter().zip(&loops) {
+        if let (
+            Reading::Held {
+                access: Access::Index { index, .. },
+                ..
+            },
+            Some(costed),
+        ) = (&step.read, &costed[w])
+        {
+            assert_eq!(
+                index, costed,
+                "a step's read is the one the estimate costed"
+            );
+        }
+    }
     for (step, stepped) in steps.iter_mut().zip(stepped) {
         step.estimate = stepped;
     }
@@ -704,7 +768,8 @@ pub(super) fn read<C: Connector>(
 /// The steps of the loops `loops`, and the groups' fills: each conjunct at its place, each
 /// later table looked up where `looked_up` says and an index answers a conjunct with an
 /// outer column, held otherwise; with `scanned`, every table read by a scan (the reference
-/// of the order).
+/// of the order). A table read over its own conjuncts reads through the index `picks`
+/// gives it, the gather's (`docs/sql-counts-plan.md`, section 6).
 #[allow(clippy::too_many_arguments)]
 fn steps(
     layout: &Layout,
@@ -715,6 +780,7 @@ fn steps(
     looked_up: &[bool],
     scanned: bool,
     collations: &crate::model::tables::Collations,
+    picks: &[Option<numbers::OwnRead>],
 ) -> (Vec<Step>, Vec<Fill>) {
     let places = places(layout, loops, &conjuncts);
     let mut position = vec![0; loops.len()];
@@ -777,7 +843,8 @@ fn steps(
             let list: Vec<Bound> = (stay.into_iter().chain(rest))
                 .map(|i| at[i].bound.clone())
                 .collect();
-            index::pick_at(table, start, collations, list, count)
+            let take = picks[w].as_ref().map(|p| p.index.as_str());
+            index::pick_at(table, start, collations, list, count, take)
         };
         let all = || (0..at.len()).collect::<Vec<usize>>();
         let read = if p == 0 {

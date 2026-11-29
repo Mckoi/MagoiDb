@@ -1,0 +1,537 @@
+//! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9): each
+//! statement whose plan the plan chooses, planned and run as chosen and with each other
+//! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
+//! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
+//! the laptop server in a release build:
+//!
+//! ```text
+//! SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_two -- --ignored --nocapture
+//! ```
+//!
+//! `SQL_COSTS_ROWS` gives the sizes (default `100000,1000000`). Section 9 left open whether
+//! part two is a scenario of the load tool or a test that prints: a choice is forced through
+//! `Choices`, which only the crate's tests can give (`sql::create_plan_with`), so it is a
+//! test that prints, as the joins plan's step 8 was measured.
+
+use std::time::{Duration, Instant};
+
+use crate::magoi::{LocalConfig, LocalConnector, Magoi, TreeCaps};
+use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
+use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::plan::estimate::SETS_OF_TEN;
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
+use crate::sql::{self, Params};
+
+/// The rounds each statement is run in.
+const ROUNDS: usize = 3;
+
+/// A column of INTEGERs.
+fn int(name: &str) -> Column {
+    Column::new(name, Type::Integer).not_null()
+}
+
+/// The tables, `n` rows the long ones: `c` (`p` of 10 values spread, `q` of 1,000, `w` the
+/// id, `z` 1 in the last tenth of the ids and 0 before), an index on each; `e` (a tenth as
+/// long, `k` every tenth id of `c`) and `f` (a tenth as long, `x` every thirtieth), an index
+/// on each; `h` (`v` the id, `g` of 100 values), an index on `v` and one on `g`; and `s999`
+/// and `s1000`, of 999 and 1,000 rows, as `c`'s `p` and `q`.
+fn load(db: &Db<LocalConnector>, n: u64) {
+    let mut tx = db.begin().unwrap();
+    let c = [int("id"), int("p"), int("q"), int("w"), int("z")];
+    let ci = [
+        Index::primary("c_pkey", &["id"]),
+        Index::new("c_p", &["p"]),
+        Index::new("c_q", &["q"]),
+        Index::new("c_w", &["w"]),
+        Index::new("c_z", &["z"]),
+    ];
+    let tenth = n - n / 10;
+    let rows = (1..=n).map(|i| {
+        [i, i % 10, i % 1_000, i, u64::from(i > tenth)]
+            .map(|v| Value::Integer(v as i64))
+            .to_vec()
+    });
+    let def = TableDef {
+        name: "c",
+        columns: &c,
+        indexes: &ci,
+    };
+    tx.load_table(&def, rows).unwrap();
+    for (name, step, index) in [("e", 10, "e_k"), ("f", 30, "f_x")] {
+        let columns = [int("id"), int("k")];
+        let indexes = [
+            Index::primary(format!("{name}_pkey"), &["id"]),
+            Index::new(index, &["k"]),
+        ];
+        let rows =
+            (1..=n / 10).map(|i| vec![Value::Integer(i as i64), Value::Integer((i * step) as i64)]);
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    let h = [int("id"), int("v"), int("g")];
+    let hi = [
+        Index::primary("h_pkey", &["id"]),
+        Index::new("h_v", &["v"]),
+        Index::new("h_g", &["g"]),
+    ];
+    let rows = (1..=n).map(|i| [i, i, i % 100].map(|v| Value::Integer(v as i64)).to_vec());
+    let def = TableDef {
+        name: "h",
+        columns: &h,
+        indexes: &hi,
+    };
+    tx.load_table(&def, rows).unwrap();
+    for (name, m) in [("s999", 999u64), ("s1000", 1_000)] {
+        let columns = [int("id"), int("p"), int("q")];
+        let indexes = [
+            Index::primary(format!("{name}_pkey"), &["id"]),
+            Index::new(format!("{name}_p"), &["p"]),
+            Index::new(format!("{name}_q"), &["q"]),
+        ];
+        let rows = (1..=m).map(|i| {
+            [i, i % 10, i % 1_000]
+                .map(|v| Value::Integer(v as i64))
+                .to_vec()
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    // `e2`, a thousandth as long, `k` the thousandth ids of `c` past 7, every one in `h`'s
+    // `g = 7`.
+    let columns = [int("id"), int("k")];
+    let indexes = [
+        Index::primary("e2_pkey", &["id"]),
+        Index::new("e2_k", &["k"]),
+    ];
+    let rows = (1..=n / 1_000).map(|i| {
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer((i * 1_000 + 7) as i64),
+        ]
+    });
+    let def = TableDef {
+        name: "e2",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    // Around `COUNTED_ROWS`: `ta<m>`, `p` and `q` as `c`'s, an index on each, whose counts
+    // are a search of one INTEGER column; and `tb<m>`, `p`, `q` and `s` (twelve letters),
+    // an index on `p`, one on `s` (TEXT, no prefix, as `CREATE INDEX` makes it) and one on
+    // `(p, q)`, whose first column repeats: the counts part one found dear.
+    for m in SMALL {
+        let columns = [int("id"), int("p"), int("q")];
+        let indexes = [
+            Index::primary(format!("ta{m}_pkey"), &["id"]),
+            Index::new(format!("ta{m}_p"), &["p"]),
+            Index::new(format!("ta{m}_q"), &["q"]),
+        ];
+        let rows = (1..=m).map(|i| {
+            [i, i % 10, i % 1_000]
+                .map(|v| Value::Integer(v as i64))
+                .to_vec()
+        });
+        let name = format!("ta{m}");
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+        let columns = [
+            int("id"),
+            int("p"),
+            int("q"),
+            Column::new("s", Type::Text).not_null(),
+        ];
+        let indexes = [
+            Index::primary(format!("tb{m}_pkey"), &["id"]),
+            Index::new(format!("tb{m}_p"), &["p"]),
+            Index::new(format!("tb{m}_s"), &["s"]),
+            Index::new(format!("tb{m}_pq"), &["p", "q"]),
+        ];
+        let rows = (1..=m).map(|i| {
+            let ints = [i, i % 10, i % 1_000].map(|v| Value::Integer(v as i64));
+            let mut row = ints.to_vec();
+            row.push(Value::text(letters(i)));
+            row
+        });
+        let name = format!("tb{m}");
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// The sizes of `ta` and `tb`, around `COUNTED_ROWS`.
+const SMALL: [u64; 4] = [100, 300, 1_000, 3_000];
+
+/// Twelve letters of `i`, distinct enough.
+fn letters(i: u64) -> String {
+    let mut z = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5555_5555;
+    (0..12)
+        .map(|_| {
+            z = z.rotate_left(5).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            (b'a' + (z % 26) as u8) as char
+        })
+        .collect()
+}
+
+/// One way of planning a statement: its name and its choices, and whether every set is
+/// weighed as ten values.
+struct Way {
+    name: String,
+    choices: Choices,
+    ten: bool,
+}
+
+impl Way {
+    fn new(name: &str, choices: Choices) -> Self {
+        Way {
+            name: name.to_string(),
+            choices,
+            ten: false,
+        }
+    }
+}
+
+/// The read of a plan, its `EXPLAIN` lines that name a read, on one line.
+fn reads_of(plan: &sql::Plan) -> String {
+    (plan.to_string().lines())
+        .map(str::trim)
+        .filter(|l| {
+            ["scan ", "search ", "hold ", "lookup ", "index ", "ids: "]
+                .iter()
+                .any(|w| l.starts_with(w))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `text` planned by `way` and run in a transaction of its own of `db`, begun untimed, so
+/// that no count finds the rows another run's searches read (as part one found, a warm
+/// transaction understates a count): timed from the plan to its last row, the time, the
+/// rows it gave, and its reads.
+fn once(db: &Db<LocalConnector>, text: &str, way: &Way) -> (Duration, usize, String) {
+    let mut tx = db.begin().unwrap();
+    SETS_OF_TEN.with(|t| t.set(way.ten));
+    let prepared = sql::prepare(text).unwrap();
+    let started = Instant::now();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
+        .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let reads = reads_of(&plan);
+    let result =
+        exec::run_with(&mut tx, plan, WALK_FACTOR).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let took = started.elapsed();
+    SETS_OF_TEN.with(|t| t.set(false));
+    (took, result.len(), reads)
+}
+
+/// The `estimate:` lines of `text`'s plan by `way`, the numbers the planner had.
+fn numbers_of(db: &Db<LocalConnector>, text: &str, way: &Way) -> Vec<String> {
+    let tx = db.begin().unwrap();
+    SETS_OF_TEN.with(|t| t.set(way.ten));
+    let prepared = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices).unwrap();
+    SETS_OF_TEN.with(|t| t.set(false));
+    (plan.to_string().lines())
+        .map(str::trim)
+        .filter(|l| l.starts_with("estimate:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Runs `text` each way, `ROUNDS` rounds, and prints each way's reads, its least time, its
+/// greatest, in rows walked of `unit` and over the fastest way's least; a way whose reads
+/// another earlier one already made is run all the same, named beside it.
+fn measure(db: &Db<LocalConnector>, label: &str, text: &str, ways: &[Way], unit: Duration) {
+    println!();
+    println!("-- {label}: {text}");
+    let mut results: Vec<(String, Duration, Duration, usize, String)> = Vec::new();
+    for way in ways {
+        let mut times = Vec::new();
+        let mut last = (0, String::new());
+        for _ in 0..ROUNDS {
+            let (took, rows, reads) = once(db, text, way);
+            times.push(took);
+            last = (rows, reads);
+        }
+        let least = *times.iter().min().unwrap();
+        let most = *times.iter().max().unwrap();
+        results.push((way.name.clone(), least, most, last.0, last.1));
+    }
+    let fastest = results.iter().map(|r| r.1).min().unwrap();
+    for (name, least, most, rows, reads) in &results {
+        let walked = |d: &Duration| d.as_secs_f64() / unit.as_secs_f64();
+        println!(
+            "   {name:<20} {:>10.0} - {:>10.0} rows walked  x{:<6.2} {rows:>8} rows  {reads}",
+            walked(least),
+            walked(most),
+            least.as_secs_f64() / fastest.as_secs_f64(),
+        );
+    }
+    println!("   numbers (chosen): {:?}", numbers_of(db, text, &ways[0]));
+}
+
+/// The ways of one table: as chosen, by the rule, and as each of its first four reads.
+fn one_table() -> Vec<Way> {
+    let mut ways = vec![
+        Way::new("chosen", Choices::default()),
+        Way::new(
+            "rule",
+            Choices {
+                pick: Some(Pick::Rule),
+                ..Choices::default()
+            },
+        ),
+    ];
+    for k in 0..4 {
+        ways.push(Way::new(
+            &format!("read {k}"),
+            Choices {
+                counts: Some(Counts::Never),
+                pick: Some(Pick::Nth(k)),
+                ..Choices::default()
+            },
+        ));
+    }
+    ways
+}
+
+/// The ways of one table with a way counted whatever the table's length.
+fn one_table_counted() -> Vec<Way> {
+    let mut ways = one_table();
+    ways.insert(
+        1,
+        Way::new(
+            "counted",
+            Choices {
+                counts: Some(Counts::Always),
+                pick: Some(Pick::Chosen),
+                ..Choices::default()
+            },
+        ),
+    );
+    ways
+}
+
+/// The ways of a join of two tables: as chosen, by the rule, and in each order with its
+/// reads chosen and with lookups.
+fn two_tables() -> Vec<Way> {
+    let mut ways = vec![
+        Way::new("chosen", Choices::default()),
+        Way::new(
+            "rule",
+            Choices {
+                counts: Some(Counts::Never),
+                pick: Some(Pick::Rule),
+                ..Choices::default()
+            },
+        ),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        for (reads, name) in [(Reads::Chosen, "chosen reads"), (Reads::Lookups, "lookups")] {
+            ways.push(Way::new(
+                &format!("{order:?} {name}"),
+                Choices {
+                    order: LoopOrder::Given(order.to_vec()),
+                    reads,
+                    counts: Some(Counts::Chosen),
+                    pick: Some(Pick::Chosen),
+                    ..Choices::default()
+                },
+            ));
+        }
+    }
+    ways
+}
+
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-counts-plan.md, section 9"]
+fn sql_costs_part_two() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "100000,1000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let root = std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
+    for n in sizes {
+        let dir = root.join(format!("sql-costs-two-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LocalConfig {
+            registry: crate::model::registry(),
+            ..LocalConfig::single()
+        };
+        let magoi = Magoi::local(&dir, config).unwrap();
+        magoi
+            .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
+            .unwrap();
+        let partition = magoi.partition("bench").unwrap();
+        let db = Db::new(&partition).unwrap();
+        let started = Instant::now();
+        load(&db, n);
+        println!();
+        println!("== {n} rows, loaded in {:?}", started.elapsed());
+        let tx = db.begin().unwrap();
+        let c = tx.table("c").unwrap().unwrap();
+        // The unit: a row walked, the best of three walks of `c`.
+        let unit = (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let walked = tx.rows(&c, 0).unwrap().count();
+                assert_eq!(walked as u64, n);
+                started.elapsed() / n as u32
+            })
+            .min()
+            .unwrap();
+        println!("   a row walked: {unit:?}");
+        let half = n / 2;
+        // Two indexes of one table at several selectivities: `p` a tenth, `q` from a
+        // thousandth to a half.
+        for (label, text) in [
+            (
+                "1a, p 10% and q 0.1%",
+                "SELECT id FROM c WHERE p = 3 AND q = 7".to_string(),
+            ),
+            (
+                "1b, p 30% and q 1%",
+                "SELECT id FROM c WHERE p IN (1, 2, 3) AND q < 10".to_string(),
+            ),
+            (
+                "1c, p 30% and q 10%",
+                "SELECT id FROM c WHERE p IN (1, 2, 3) AND q < 100".to_string(),
+            ),
+            (
+                "1d, p 30% and q 50%",
+                "SELECT id FROM c WHERE p IN (1, 2, 3) AND q < 500".to_string(),
+            ),
+        ] {
+            measure(&db, label, &text, &one_table(), unit);
+        }
+        // The `WHERE`'s index against the order's: the kept rows spread evenly, all at the
+        // far end, and at the near end of the order read backward.
+        for (label, text) in [
+            (
+                "2a, spread",
+                "SELECT id FROM c WHERE p = 3 ORDER BY w LIMIT 10",
+            ),
+            (
+                "2b, at the far end",
+                "SELECT id FROM c WHERE z = 1 ORDER BY w LIMIT 10",
+            ),
+            (
+                "2c, at the near end",
+                "SELECT id FROM c WHERE z = 1 ORDER BY w DESC LIMIT 10",
+            ),
+        ] {
+            measure(&db, label, text, &one_table(), unit);
+        }
+        // A join whose first table's range is narrow and wide.
+        for (label, text) in [
+            (
+                "3a, narrow",
+                "SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.w < 1000".to_string(),
+            ),
+            (
+                "3b, wide",
+                format!("SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.w < {half}"),
+            ),
+        ] {
+            measure(&db, label, &text, &two_tables(), unit);
+        }
+        // The same statements just under and just over `COUNTED_ROWS`.
+        for table in ["s999", "s1000"] {
+            let text = format!("SELECT id FROM {table} WHERE p = 3 AND q = 7");
+            measure(&db, &format!("4, {table}"), &text, &one_table(), unit);
+            let text = format!(
+                "SELECT count(*) FROM {table} JOIN e ON e.id = {table}.id WHERE {table}.p = 3 \
+                 AND {table}.q < 100"
+            );
+            measure(
+                &db,
+                &format!("4, {table} joined"),
+                &text,
+                &two_tables(),
+                unit,
+            );
+        }
+        // Around `COUNTED_ROWS`, every table counted and not: a count of one INTEGER column
+        // where the rule picks the read of 10% over the one of 0.1%; and, on `tb`, the rule
+        // picking `p`'s 10% over `s`'s one row, its counts of `s` and of `(p, q)` dear; and
+        // a statement whose rule is right, whose counts are all cost.
+        for m in SMALL {
+            let text = format!("SELECT id FROM ta{m} WHERE p = 3 AND q = 7");
+            measure(
+                &db,
+                &format!("4c, ta{m}"),
+                &text,
+                &one_table_counted(),
+                unit,
+            );
+            let text = format!("SELECT id FROM tb{m} WHERE p = 3 AND s = '{}'", letters(13));
+            measure(
+                &db,
+                &format!("4d, tb{m}, s"),
+                &text,
+                &one_table_counted(),
+                unit,
+            );
+            let text = format!("SELECT id FROM tb{m} WHERE p = 3 AND q < 5 AND s > 'm'");
+            measure(
+                &db,
+                &format!("4e, tb{m}, the rule right"),
+                &text,
+                &one_table_counted(),
+                unit,
+            );
+        }
+        // A set at the edge of its rule (`n * SEARCH < length`: 1,000 values a 100,000 rows),
+        // sized by its subquery's estimate and by ten values.
+        for (label, set) in [
+            ("5a, below the edge", format!("g = 7 AND v < {half}")),
+            ("5b, at the edge", "g = 7".to_string()),
+            ("5c, above the edge", "g IN (7, 8)".to_string()),
+        ] {
+            let text = format!(
+                "SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.w IN (SELECT v FROM h \
+                 WHERE {set})"
+            );
+            let mut ways = two_tables();
+            let mut ten = Way::new("chosen, ten", Choices::default());
+            ten.ten = true;
+            ways.insert(1, ten);
+            measure(&db, label, &text, &ways, unit);
+        }
+        // A set whose size the two rules weigh apart: sized by its estimate, `c`'s made read
+        // costs more than `e2` first and `c` looked up; as ten values, less.
+        let text = format!(
+            "SELECT count(*) FROM c JOIN e2 ON e2.k = c.w WHERE c.w IN (SELECT v FROM h WHERE              g = 7 AND v < {half})"
+        );
+        let mut ways = two_tables();
+        let mut ten = Way::new("chosen, ten", Choices::default());
+        ten.ten = true;
+        ways.insert(1, ten);
+        measure(&db, "5d, a short table beside the set", &text, &ways, unit);
+        // A correlated subquery in a join's conjunct, its table early and late in the loops.
+        let text = "SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.p = 3 AND EXISTS \
+                    (SELECT 1 FROM f WHERE f.k = e.k)";
+        measure(&db, "6, a correlated EXISTS", text, &two_tables(), unit);
+        drop(tx);
+        drop(db);
+        drop(partition);
+        drop(magoi);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

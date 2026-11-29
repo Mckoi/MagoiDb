@@ -1063,6 +1063,102 @@ fn estimate_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// The shapes planned with every range counted (`docs/sql-counts-plan.md`, section 11), on
+/// `c`, two indexes of which, `c_i` and `c_ij`, each answer `i = 0`: so that a count calls
+/// into `tables` at every level of subqueries, where `depth`'s other tables, short and of
+/// one index or none, would never be counted.
+fn counted_statements() -> Vec<(&'static str, usize, String)> {
+    let n = 16;
+    let mut out = Vec::new();
+    // 15 deep: 16 levels, each reading an index, overflow the run on 448 KiB, with no count
+    // and before this plan too (`docs/sql-counts-plan.md`, Implementation notes, step 3).
+    let (deep, q) = tallest(n - 1, |n| {
+        // `id + 0`, so that no index takes the subquery's set: each level reads through
+        // the index its `i = 0` picks.
+        let open = "SELECT id FROM c WHERE i = 0 AND id + 0 IN (".repeat(n - 1);
+        format!("{open}SELECT id FROM c WHERE i = 0{}", ")".repeat(n - 1))
+    });
+    out.push(("counted: subqueries nested, two candidates each", deep, q));
+    let mut q = "SELECT DISTINCT id, i FROM c WHERE i = 0".to_string();
+    for _ in 1..n {
+        q = format!("SELECT DISTINCT d.id, d.i FROM ({q}) d JOIN c ON c.id = d.id WHERE c.i = 0");
+    }
+    out.push((
+        "counted: subqueries in FROM nested, each a DISTINCT joined",
+        n,
+        q,
+    ));
+    let level = |k: usize, inner: &str| {
+        format!(
+            "SELECT 1 FROM c c{k} JOIN c d{k} ON d{k}.id = c{k}.id WHERE c{k}.i = 0              AND d{k}.i = 0 AND c{k}.id = c{}.id{inner}",
+            k - 1
+        )
+    };
+    let mut inner = String::new();
+    for k in (1..n).rev() {
+        inner = format!(" AND EXISTS ({})", level(k, &inner));
+    }
+    let q = format!(
+        "SELECT c0.id FROM c c0 JOIN c d0 ON d0.id = c0.id WHERE c0.i = 0 AND d0.i = 0{inner}"
+    );
+    out.push(("counted: EXISTS of joins nested, correlated", n, q));
+    let tables = 8;
+    let mut q = "SELECT c1.id FROM c c1".to_string();
+    for k in 2..=tables {
+        q.push_str(&format!(" JOIN c c{k} ON c{k}.id = c{}.id", k - 1));
+    }
+    let conditions: Vec<String> = (1..=tables).map(|k| format!("c{k}.i = 0")).collect();
+    q.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
+    out.push((
+        "counted: a join of 8 tables, two candidates each",
+        tables,
+        q,
+    ));
+    out
+}
+
+/// Plans each of `statements` in `tx` with every range counted and each table's read
+/// picked by cost (`docs/sql-counts-plan.md`, section 11), writes it, runs it, and plans it
+/// under `EXPLAIN ESTIMATE`, its text with the numbers written. A pass of its own after
+/// [`estimate_all`], as that one is after [`explain_all`].
+fn counted_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::plan::{Choices, Counts};
+    let choices = Choices {
+        counts: Some(Counts::Always),
+        ..Choices::default()
+    };
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE counted");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        crate::sql::exec::note::counts();
+        let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        assert!(
+            crate::sql::exec::note::counts() > 0,
+            "{what}: nothing counted"
+        );
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE counted run");
+        }
+        crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE counted estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan_with(tx, &explained, &Params::new(), &choices)
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Binds each query of `statements` in `tx` alone, its reads not chosen
 /// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
 /// which recurses once a level of subqueries in `FROM`), and each expression of its block,
@@ -1197,6 +1293,7 @@ fn run_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
 #[test]
 fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let statements = statements();
+    let counted = counted_statements();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
     // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
@@ -1414,6 +1511,16 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
         ],
     )
     .unwrap();
+    // `c`, of two indexes that each answer `i = 0`, for the shapes planned with counts.
+    for text in [
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, i INTEGER, j INTEGER)",
+        "CREATE INDEX c_i ON c (i)",
+        "CREATE INDEX c_ij ON c (i, j)",
+        "INSERT INTO c VALUES (0, 0, 0), (1, 0, 1), (2, 1, 0)",
+    ] {
+        let statement = sql::prepare(text).unwrap();
+        sql::execute(&mut tx, &statement, &Params::new()).unwrap();
+    }
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(stack())
@@ -1422,6 +1529,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 explain_all(&mut tx, &statements);
                 estimate_all(&mut tx, &statements);
                 bound_all(&mut tx, &statements);
+                counted_all(&mut tx, &counted);
             })
             .unwrap()
             .join()

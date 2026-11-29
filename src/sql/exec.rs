@@ -804,6 +804,23 @@ pub(super) mod note {
         LENGTHS.replace(0)
     }
 
+    #[cfg(test)]
+    thread_local! {
+        static COUNTED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A range counted by the planner's gather (`docs/sql-counts-plan.md`, section 5).
+    pub(in crate::sql) fn counted() {
+        #[cfg(test)]
+        COUNTED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The ranges the planner counted since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn counts() -> u64 {
+        COUNTED.replace(0)
+    }
+
     /// A row read by its id.
     pub(super) fn by_id() {
         #[cfg(test)]

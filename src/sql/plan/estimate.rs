@@ -184,13 +184,14 @@ impl fmt::Debug for Note {
     }
 }
 
-/// Where a read's number of rows came from (section 8): a share or a length taken, or one
-/// row a range of a unique index with a point on every column. The plans after this one
-/// add a count and statistics.
+/// Where a read's number of rows came from (section 8): a share or a length taken, one row
+/// a range of a unique index with a point on every column, or a count of its ranges
+/// (`docs/sql-counts-plan.md`, section 5). The plan after this one adds statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sql) enum Word {
     Guessed,
     Unique,
+    Counted,
 }
 
 impl Word {
@@ -198,6 +199,7 @@ impl Word {
         match self {
             Word::Guessed => "guessed",
             Word::Unique => "unique",
+            Word::Counted => "counted",
         }
     }
 }
@@ -662,7 +664,7 @@ pub(in crate::sql) fn compound(
 /// estimated.
 pub(in crate::sql) fn set_size(subquery: &Subquery) -> f64 {
     let estimate = of(&subquery.node);
-    if estimate.is_none() {
+    if estimate.is_none() || sets_of_ten() {
         UNESTIMATED_SET
     } else {
         estimate.values
@@ -673,11 +675,27 @@ pub(in crate::sql) fn set_size(subquery: &Subquery) -> f64 {
 /// estimated rows; [`UNESTIMATED_SET`] where it is not estimated.
 pub(in crate::sql) fn row_set_size(subquery: &Subquery) -> f64 {
     let estimate = of(&subquery.node);
-    if estimate.is_none() {
+    if estimate.is_none() || sets_of_ten() {
         UNESTIMATED_SET
     } else {
         estimate.rows
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the counts plan's measurement (`docs/sql-counts-plan.md`, section 9, part two):
+    /// every set weighed as [`UNESTIMATED_SET`] values on this thread, the rule before the
+    /// estimate plan, so that the two can be timed side by side.
+    pub(in crate::sql) static SETS_OF_TEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether every set is weighed as [`UNESTIMATED_SET`] values: for the measurement alone.
+fn sets_of_ten() -> bool {
+    #[cfg(test)]
+    return SETS_OF_TEN.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 /// The size of the set a made read's `templates` read, if one does: of a set, its values;
