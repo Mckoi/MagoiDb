@@ -6,7 +6,7 @@
 use sqlparse::Span;
 use sqlparse::ast::{
     ColumnConstraintKind, ColumnDef, CreateIndex, CreateTable, DataType, DropIndex, DropTable,
-    Ident, IndexedColumn, SortOrder, TableConstraintKind,
+    Ident, IndexedColumn, QualifiedName, SortOrder, TableConstraintKind,
 };
 
 use super::Node;
@@ -320,6 +320,34 @@ pub(super) fn drop_table<C: Connector>(tx: &Tx<C>, drop: &DropTable) -> Result<N
             name: table.name().to_string(),
         }),
         None if drop.if_exists => Ok(Node::Nothing),
+        None => Err(Error::name(NameError::NoTable, &ident.name, ident.span)),
+    }
+}
+
+/// `ANALYZE [name]` (`docs/sql-statistics-plan.md`, section 6): the table `name` finds by
+/// the rule of names ([`NameError::NoTable`]), or with none every table of the partition
+/// in the order of their names, none an error. A system table is `Invalid`, as a write
+/// to one is, after the qualifier and the name are found as a read finds them.
+pub(super) fn analyze<C: Connector>(
+    tx: &Tx<C>,
+    name: Option<&QualifiedName>,
+) -> Result<Node, Error> {
+    let Some(name) = name else {
+        let tables = names::every_table(tx)?;
+        return Ok(Node::Analyze { tables });
+    };
+    if let Some(schema) = &name.schema {
+        names::system_table(schema, &name.name)?;
+        return Err(Error::Invalid {
+            what: "ANALYZE of a system table",
+            span: Span::new(schema.span.start, name.name.span.end),
+        });
+    }
+    let ident = &name.name;
+    match names::table(tx, ident)? {
+        Some(table) => Ok(Node::Analyze {
+            tables: vec![table],
+        }),
         None => Err(Error::name(NameError::NoTable, &ident.name, ident.span)),
     }
 }

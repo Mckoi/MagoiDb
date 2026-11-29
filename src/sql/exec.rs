@@ -129,6 +129,12 @@ pub(super) fn run_held<C: Connector>(
             tx.drop_table(&name)?;
             Ok(ResultSet::empty())
         }
+        Node::Analyze { tables } => {
+            for table in &tables {
+                tx.analyze(table)?;
+            }
+            Ok(ResultSet::empty())
+        }
         node @ (Node::Query { .. } | Node::Join { .. } | Node::Union(_)) => {
             let runner = Runner::new(tx, limits);
             query(tx, &node, &runner.env(), limits)
@@ -568,7 +574,7 @@ fn read<C: Connector>(
     match (source, access) {
         (Source::Table(table, _), Access::Scan) => scan(tx, table, each)?,
         (Source::System(table, _), Access::Scan) => {
-            let schemas = names::schemas(tx, table.reads_schemas())?;
+            let schemas = names::schemas(tx, *table)?;
             for row in table.rows(&schemas) {
                 if each(None, row)?.is_break() {
                     break;
@@ -819,6 +825,38 @@ pub(super) mod note {
     #[cfg(test)]
     pub(in crate::sql) fn counts() -> u64 {
         COUNTED.replace(0)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static STATISTICS: Cell<u64> = const { Cell::new(0) };
+        static ANALYSED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A table's statistics read by the planner's gather (`docs/sql-statistics-plan.md`,
+    /// section 8).
+    pub(in crate::sql) fn statistic() {
+        #[cfg(test)]
+        STATISTICS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The statistics the planner read since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn statistics() -> u64 {
+        STATISTICS.replace(0)
+    }
+
+    /// A read the estimate took the rows of from statistics (section 8): its word
+    /// `statistics`.
+    pub(in crate::sql) fn analysed() {
+        #[cfg(test)]
+        ANALYSED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The reads estimated from statistics since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn analysed_reads() -> u64 {
+        ANALYSED.replace(0)
     }
 
     /// A row read by its id.

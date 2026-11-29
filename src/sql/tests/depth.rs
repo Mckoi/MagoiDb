@@ -16,7 +16,8 @@
 //! its rows, through its subqueries in `FROM`, and each of its block's expressions moved,
 //! the grouping's too. The proofs' shapes (`docs/sql-proofs-plan.md`, section 18), on `k`,
 //! a table with a key, among them; and the merges' (`docs/sql-from-merge-plan.md`, section
-//! 14).
+//! 14). Last, the counts plan's shapes, counted, and again with every table analysed
+//! (`docs/sql-statistics-plan.md`, section 11).
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -1159,6 +1160,44 @@ fn counted_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// Analyses every table of `tx`, then plans each of `statements` as chosen, its tables'
+/// statistics read (`docs/sql-statistics-plan.md`, section 11), writes it, runs it, and
+/// plans it under `EXPLAIN ESTIMATE`: the counts plan's shapes run again with every table
+/// analysed, each asserted to read rows from statistics. A pass of its own after
+/// [`counted_all`], the last, so that no phase before it reads statistics.
+fn analysed_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::exec::note;
+    let analyze = sql::prepare("ANALYZE").unwrap();
+    sql::execute(tx, &analyze, &Params::new()).unwrap();
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE analysed");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        note::analysed_reads();
+        let plan = sql::create_plan(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        assert!(note::analysed_reads() > 0, "{what}: no statistics read");
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE analysed run");
+        }
+        crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE analysed estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan(tx, &explained, &Params::new())
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Binds each query of `statements` in `tx` alone, its reads not chosen
 /// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
 /// which recurses once a level of subqueries in `FROM`), and each expression of its block,
@@ -1530,6 +1569,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 estimate_all(&mut tx, &statements);
                 bound_all(&mut tx, &statements);
                 counted_all(&mut tx, &counted);
+                analysed_all(&mut tx, &counted);
             })
             .unwrap()
             .join()

@@ -185,13 +185,16 @@ impl fmt::Debug for Note {
 }
 
 /// Where a read's number of rows came from (section 8): a share or a length taken, one row
-/// a range of a unique index with a point on every column, or a count of its ranges
-/// (`docs/sql-counts-plan.md`, section 5). The plan after this one adds statistics.
+/// a range of a unique index with a point on every column, a count of its ranges
+/// (`docs/sql-counts-plan.md`, section 5), or the table's statistics
+/// (`docs/sql-statistics-plan.md`, section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sql) enum Word {
     Guessed,
     Unique,
     Counted,
+    /// From the table's statistics (`docs/sql-statistics-plan.md`, section 8).
+    Statistics,
 }
 
 impl Word {
@@ -200,6 +203,7 @@ impl Word {
             Word::Guessed => "guessed",
             Word::Unique => "unique",
             Word::Counted => "counted",
+            Word::Statistics => "statistics",
         }
     }
 }

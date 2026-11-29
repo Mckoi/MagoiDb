@@ -253,7 +253,7 @@ pub(crate) fn unescape(bytes: &[u8]) -> Option<Vec<u8>> {
 /// alone. So every byte but the last is below `0x80`, and only a last byte whose seven
 /// bits are `0x7E` or `0x7F` needs the escape: never one of 10 bytes, which holds bit 63
 /// alone.
-fn put_varint(mut n: u64, out: &mut Vec<u8>) {
+pub(crate) fn put_varint(mut n: u64, out: &mut Vec<u8>) {
     while n >= 0x80 {
         out.push(n as u8 & 0x7F);
         n >>= 7;
@@ -263,7 +263,7 @@ fn put_varint(mut n: u64, out: &mut Vec<u8>) {
 
 /// The number at the start of `bytes`, which moves past it: `None` if it does not end
 /// within 10 bytes or holds more than 64 bits.
-fn get_varint(bytes: &mut &[u8]) -> Option<u64> {
+pub(crate) fn get_varint(bytes: &mut &[u8]) -> Option<u64> {
     let mut n = 0u64;
     for i in 0..10 {
         let b = *bytes.get(i)?;

@@ -1,0 +1,112 @@
+# ANALYZE (docs/sql-statistics-plan.md, sections 6 and 7): of one table, of every
+# table and of none; what it keeps, as `system.statistics` shows it; that it changes no
+# row and ages until the next; rolled back; and after a change of schema.
+
+setup users {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, city TEXT, age INTEGER);
+    CREATE INDEX users_city_age ON users (city, age);
+    CREATE INDEX users_name ON users (name);
+    INSERT INTO users VALUES (1, 'ann', 'oslo', 30), (2, 'Ann', 'oslo', 30), (3, 'bo', 'oslo', NULL), (4, 'cy', 'rome', NULL), (5, 'di', 'rome', NULL), (6, 'ed', 'lima', 41);
+    CREATE TABLE empty (k INTEGER);
+    CREATE INDEX empty_k ON empty (k);
+}
+
+test of-no-table {
+    ANALYZE;
+    SELECT * FROM system.statistics;
+    @columns schema, table_name, index_name, column_count, row_count, value_count
+    @rows {}
+}
+
+# The values of an index's first columns, by its order: two names one value under
+# `nocase`, a NULL equal to a NULL.
+@setup users
+test of-one-table {
+    SELECT * FROM system.statistics;
+    @rows {}
+    ANALYZE users;
+    SELECT * FROM system.statistics;
+    @columns schema, table_name, index_name, column_count, row_count, value_count
+    @rows ordered {
+        '', 'users', NULL, NULL, 6, NULL
+        '', 'users', 'users_pkey', 1, 6, 6
+        '', 'users', 'users_city_age', 1, 6, 3
+        '', 'users', 'users_city_age', 2, 6, 4
+        '', 'users', 'users_name', 1, 6, 5
+    }
+}
+
+@setup users
+test of-every-table {
+    analyze;
+    SELECT table_name, index_name, column_count, row_count, value_count FROM system.statistics;
+    @rows ordered {
+        'empty', NULL, NULL, 0, NULL
+        'empty', 'empty_k', 1, 0, 0
+        'users', NULL, NULL, 6, NULL
+        'users', 'users_pkey', 1, 6, 6
+        'users', 'users_city_age', 1, 6, 3
+        'users', 'users_city_age', 2, 6, 4
+        'users', 'users_name', 1, 6, 5
+    }
+}
+
+# Rows written after it leave the statistics as they were, until the next.
+@setup users
+test statistics-age {
+    ANALYZE Users;
+    @commit
+    INSERT INTO users VALUES (7, 'fy', 'oslo', 30), (8, 'gu', 'bern', 30);
+    @changed 2
+    DELETE FROM users WHERE id < 4;
+    @changed 3
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 'users_name';
+    @rows {
+        6, 5
+    }
+    ANALYZE users;
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 'users_name';
+    @rows {
+        5, 5
+    }
+}
+
+@setup users
+test rolled-back {
+    ANALYZE users;
+    SELECT count(*) FROM system.statistics;
+    @rows {
+        5
+    }
+    @rollback
+    SELECT count(*) FROM system.statistics;
+    @rows {
+        0
+    }
+}
+
+# A dropped index's rows go; a new one has none until the table is analysed again.
+@setup users
+test after-a-change-of-schema {
+    ANALYZE users;
+    @commit
+    DROP INDEX users_name;
+    CREATE INDEX users_age ON users (age);
+    SELECT index_name, value_count FROM system.statistics WHERE column_count = 1;
+    @rows {
+        'users_pkey', 6
+        'users_city_age', 3
+    }
+    ANALYZE users;
+    SELECT index_name, value_count FROM system.statistics WHERE column_count = 1;
+    @rows {
+        'users_pkey', 6
+        'users_city_age', 3
+        'users_age', 3
+    }
+    DROP TABLE users;
+    SELECT count(*) FROM system.statistics;
+    @rows {
+        0
+    }
+}

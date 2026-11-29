@@ -306,12 +306,13 @@ fn read<C: Connector>(
 ) -> Result<Read, Error> {
     let (choices, collations) = (cx.choices, cx.tx.db().collations());
     let source = [Source::Table(table.clone(), None)];
-    let lengths = match (cx.estimate && choices.estimates(), cx.lengths()) {
-        (false, _) => None,
-        (true, Some(given)) => Some(given.to_vec()),
-        (true, None) => Some(numbers::gather(cx.tx, &source)?.lengths),
+    let gathered = match cx.estimate && choices.estimates() {
+        false => None,
+        true => Some(numbers::gather(cx, &source)?),
     };
-    let guess = (lengths.as_ref()).map(|lengths| Guess::new(&source, &[0], lengths, collations));
+    let lengths = gathered.as_ref().map(|n| n.lengths.clone());
+    let guess = (gathered.as_ref())
+        .map(|n| Guess::new(&source, &[0], &n.lengths, &n.statistics, collations));
     let (uncorrelated, per_row) = match guess.is_some() {
         true => {
             let mut roots = (filter.iter())

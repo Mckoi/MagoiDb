@@ -22,6 +22,7 @@ test a-wrong-value {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
         '', 'u'
     }
@@ -34,6 +35,7 @@ test a-row-missing {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
         '', 't'
         '', 'u'
@@ -47,6 +49,7 @@ test a-row-not-expected {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }
@@ -99,6 +102,7 @@ test rows-in-another-order {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
         '', 't'
     }
@@ -179,8 +183,8 @@ fn rows_and_values() {
     );
     match problem(&run, "rows-in-another-order") {
         (line, Problem::Order { expected, got }) => {
-            assert_eq!(line, 85);
-            assert_eq!(expected[4], "'', 't'");
+            assert_eq!(line, 88);
+            assert_eq!(expected[5], "'', 't'");
             assert_eq!(got[0], "'', 't'");
         }
         other => panic!("{other:?}"),
@@ -189,7 +193,7 @@ fn rows_and_values() {
         problem(&run, "a-wrong-count").1,
         &Problem::Count {
             expected: 4,
-            got: 5
+            got: 6
         }
     );
     assert_eq!(

@@ -52,9 +52,10 @@ transaction of its own, committed when it succeeds.
                         Enter on Windows, Ctrl+D elsewhere)
 
 Statements: CREATE TABLE, DROP TABLE, CREATE INDEX, DROP INDEX, SELECT (joins,
-subqueries, UNION, GROUP BY, ORDER BY, LIMIT), INSERT, UPDATE, DELETE and EXPLAIN.
+subqueries, UNION, GROUP BY, ORDER BY, LIMIT), INSERT, UPDATE, DELETE, EXPLAIN and
+ANALYZE [table], which keeps statistics of a table (or of every table) for the planner.
 The schema `system` lists what there is: SELECT * FROM system.tables;
-(also system.columns, system.indexes and system.index_columns).";
+(also system.columns, system.indexes, system.index_columns and system.statistics).";
 
 /// The partition statements run on unless `--partition` names another.
 const DEFAULT_PARTITION: &str = "sql";

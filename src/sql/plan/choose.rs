@@ -23,10 +23,10 @@
 
 use super::Source;
 use super::estimate::{self, MOST, Word};
-use super::index::{self, Looked};
+use super::index::{self, Looked, Pointed};
 use super::join::{Conjunct, Layout, Place, Segment, places};
-use super::numbers::OwnRead;
-use crate::model::tables::Collations;
+use super::numbers::{Numbers, OwnRead};
+use crate::model::tables::{Collations, Statistics};
 use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR};
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::expr::{Bound, CompareOp, RowForm};
@@ -100,16 +100,19 @@ pub(in crate::sql) fn share_of(
     collations: &Collations,
     conjunct: &Bound,
 ) -> f64 {
-    Guess::new(sources, starts, lengths, collations).share(conjunct)
+    Guess::new(sources, starts, lengths, &[], collations).share(conjunct)
 }
 
 /// What the estimate takes of a block's sources (section 10's table of shares): their
-/// lengths, where each one's columns start in the block's row, and the handle's
-/// collations; a join's [`Problem`] holds one, and a block of one source makes its own.
+/// lengths, their statistics where they were read (`docs/sql-statistics-plan.md`, section
+/// 8; empty, or `None` for a source, where none were), where each one's columns start in
+/// the block's row, and the handle's collations; a join's [`Problem`] holds one, and a
+/// block of one source makes its own.
 pub(in crate::sql) struct Guess<'a> {
     sources: &'a [Source],
     starts: &'a [usize],
     lengths: Vec<f64>,
+    statistics: &'a [Option<Statistics>],
     collations: &'a Collations,
 }
 
@@ -166,12 +169,14 @@ impl<'a> Guess<'a> {
         sources: &'a [Source],
         starts: &'a [usize],
         lengths: &[u64],
+        statistics: &'a [Option<Statistics>],
         collations: &'a Collations,
     ) -> Self {
         Self {
             sources,
             starts,
             lengths: lengths.iter().map(|&n| n as f64).collect(),
+            statistics,
             collations,
         }
     }
@@ -189,29 +194,71 @@ impl<'a> Guess<'a> {
     }
 
     /// How many values the column at position `p` of the joined row is taken to have:
-    /// its table's length for the one column of a unique index, else a tenth of it, and
-    /// at least 1.
+    /// its table's length for the one column of a unique index; else, where its table is
+    /// analysed and an index starts with it, the length over that index's rows a value as
+    /// analysed (`docs/sql-statistics-plan.md`, section 8), the first such index in the
+    /// schema's order; else a tenth of the length; and at least 1.
     pub(in crate::sql) fn values(&self, p: usize) -> f64 {
         let s = self.source_of(p);
         let length = self.lengths[s];
-        let unique = match &self.sources[s] {
+        let (unique, analysed) = match &self.sources[s] {
             Source::Table(table, _) => {
                 let name = table.columns()[p - self.starts[s]].name();
-                table.indexes().any(|ix| {
+                let unique = table.indexes().any(|ix| {
                     ix.is_unique()
                         && ix.columns().len() == 1
                         && ix.columns()[0] == name
                         && index::can_open(ix, table.columns(), self.collations)
-                })
+                });
+                let analysed = match unique || !self.analysed(s) {
+                    true => None,
+                    false => (table.indexes())
+                        .filter(|ix| ix.columns()[0] == name)
+                        .filter(|ix| index::can_open(ix, table.columns(), self.collations))
+                        .find_map(|ix| self.rows_a_value(s, ix.name(), 1)),
+                };
+                (unique, analysed)
             }
-            Source::System(..) | Source::Derived(_) => false,
+            Source::System(..) | Source::Derived(_) => (false, None),
         };
-        let values = if unique {
-            length
-        } else {
-            length / ROWS_A_VALUE as f64
+        let values = match (unique, analysed) {
+            (true, _) => length,
+            (false, Some(per)) => length / per,
+            (false, None) => length / ROWS_A_VALUE as f64,
         };
         values.max(1.0)
+    }
+
+    /// Whether the source at `s` is analysed: its statistics were read, or given.
+    pub(in crate::sql) fn analysed(&self, s: usize) -> bool {
+        matches!(self.statistics.get(s), Some(Some(_)))
+    }
+
+    /// The rows a value of the first `k` columns of the index `index` of the source at
+    /// `s`, as analysed: its rows over those columns' values, `R / V(i, k)`
+    /// (`docs/sql-statistics-plan.md`, section 8). `None` where it is not analysed, the
+    /// analysis did not see the index, or found no row.
+    pub(in crate::sql) fn rows_a_value(&self, s: usize, index: &str, k: usize) -> Option<f64> {
+        let statistics = self.statistics.get(s)?.as_ref()?;
+        let values = *statistics.values(index)?.get(k.checked_sub(1)?)?;
+        (values > 0).then(|| statistics.rows() as f64 / values as f64)
+    }
+
+    /// The rows `ranges` ranges of the source at `s` give, each holding the first
+    /// `pointed.columns` columns of `pointed.index` to points, by its statistics: each the
+    /// rows a value of those columns, times `rest`, what the read's other answered
+    /// conjuncts weigh (a bound on the next column), and no more than the length
+    /// (`docs/sql-statistics-plan.md`, section 8). `None` where [`Guess::rows_a_value`]
+    /// gives none.
+    pub(in crate::sql) fn analysed_rows(
+        &self,
+        s: usize,
+        pointed: &Pointed,
+        ranges: f64,
+        rest: f64,
+    ) -> Option<f64> {
+        let per = self.rows_a_value(s, &pointed.index, pointed.columns)?;
+        Some((ranges * per * rest).min(self.lengths[s]))
     }
 
     /// The share of rows `conjunct` keeps, by its form (section 10's table, and
@@ -395,12 +442,18 @@ impl<'a> Problem<'a> {
         starts: &'a [usize],
         layout: &'a Layout,
         conjuncts: &'a [Conjunct],
-        lengths: &[u64],
+        numbers: &'a Numbers,
         collations: &'a Collations,
         picks: Vec<Option<OwnRead>>,
     ) -> Self {
         let at = at_tables(layout, conjuncts);
-        let guess = Guess::new(sources, starts, lengths, collations);
+        let guess = Guess::new(
+            sources,
+            starts,
+            &numbers.lengths,
+            &numbers.statistics,
+            collations,
+        );
         let shares = conjuncts.iter().map(|c| guess.share(&c.bound)).collect();
         let costs: Vec<f64> = (conjuncts.iter())
             .map(|c| estimate::conjunct_cost(&c.bound))
@@ -606,21 +659,60 @@ impl<'a> Problem<'a> {
     /// `t` and the conjuncts `list` it was looked at over, the tables `before` read before
     /// it: a set taken as as many ranges as it is estimated to hold, its share as an
     /// `IN`'s, though it stays in
-    /// the filter.
+    /// the filter. Where the table is analysed and the ranges hold the index's first
+    /// columns to points (`docs/sql-statistics-plan.md`, section 8), the rows a value of
+    /// those columns stand for them: in place of the weights where every value is known
+    /// when the read opens, and as a bound on them where one is an outer column; and,
+    /// third, whether they did.
     fn ranges_cost(
         &self,
         t: usize,
         list: &[usize],
         looked: &Looked,
         before: &[bool],
-    ) -> (f64, f64) {
+    ) -> (f64, f64, bool) {
         let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
         let set = match looked.set {
             true => Some(estimate::set_of(&looked.templates).expect("a set's template")),
             false => None,
         };
         let reach = (&answered[..], looked.ranges, looked.unique, set);
-        self.reach_cost(t, reach, before)
+        let (cost, given) = self.reach_cost(t, reach, before);
+        let analysed = (looked.pointed.as_ref())
+            .filter(|_| !looked.unique)
+            .and_then(|pointed| {
+                let points: Vec<usize> = pointed.answered.iter().map(|&i| list[i]).collect();
+                let rest: Vec<usize> = (answered.iter().copied())
+                    .filter(|a| !points.contains(a))
+                    .collect();
+                let rest = self.weighed(&rest, t, before);
+                (self.guess).analysed_rows(t, pointed, looked.ranges as f64, rest)
+            });
+        match analysed {
+            Some(rows) if !looked.outer || rows < given => {
+                crate::sql::exec::note::analysed();
+                let length = self.guess.lengths[t];
+                let cost = read_cost(length, Some(looked.ranges as f64), rows);
+                (cost, rows, true)
+            }
+            _ => (cost, given, false),
+        }
+    }
+
+    /// The rows the read of the table at `t` over its own conjuncts, `pick`, not counted,
+    /// gives by the table's statistics (`docs/sql-statistics-plan.md`, section 8), the
+    /// tables `before` read before it: the rows a value of the columns its ranges hold to
+    /// points, times what its other answered conjuncts weigh. `None` where they give none,
+    /// or its index is unique with a point on every column.
+    fn analysed_own(&self, t: usize, pick: &OwnRead, before: &[bool]) -> Option<f64> {
+        let pointed = pick.pointed.as_ref().filter(|_| !pick.unique)?;
+        let rest: Vec<usize> = (pick.answered.iter().copied())
+            .filter(|a| !pointed.answered.contains(a))
+            .collect();
+        let rest = self.weighed(&rest, t, before);
+        let rows = (self.guess).analysed_rows(t, pointed, pick.ranges as f64, rest)?;
+        crate::sql::exec::note::analysed();
+        Some(rows)
     }
 
     /// What one read of ranges of the table at `t` costs, and the rows it gives: `answered`,
@@ -673,17 +765,22 @@ impl<'a> Problem<'a> {
         let share = |list: &[usize]| self.weighed(list, t, before);
         let length = self.guess.lengths[t];
         // The read over its own conjuncts the gather picked, and its count where it counted
-        // its ranges (`docs/sql-counts-plan.md`, sections 6 and 8).
+        // its ranges (`docs/sql-counts-plan.md`, sections 6 and 8), or else the rows its
+        // statistics give (`docs/sql-statistics-plan.md`, section 8), which stand for the
+        // conjuncts it answers as a count does.
         let pick = self.own_read(t);
-        let counted = pick.and_then(|p| p.count.map(|n| (p, n.min(length))));
-        let rows = (counted.and_then(|(p, n)| self.counted_rows(t, &at, p, n, before)))
+        let counted = pick.and_then(|p| match p.count {
+            Some(n) => Some((p, n.min(length), Word::Counted)),
+            None => (self.analysed_own(t, p, before)).map(|n| (p, n, Word::Statistics)),
+        });
+        let mut rows = (counted.and_then(|(p, n, _)| self.counted_rows(t, &at, p, n, before)))
             .unwrap_or_else(|| length * share(&at));
         let word = |unique: bool| if unique { Word::Unique } else { Word::Guessed };
         let (read_once, once_gathered, once_word, once_answered) = match (pick, counted) {
-            (Some(pick), Some((_, count))) => {
+            (Some(pick), Some((_, count, word))) => {
                 let ranges = Some(pick.ranges as f64);
                 let cost = read_cost(length, ranges, count);
-                (cost, count, Word::Counted, pick.answered.clone())
+                (cost, count, word, pick.answered.clone())
             }
             (Some(pick), None) => {
                 let reach = (&pick.answered[..], pick.ranges, pick.unique, None);
@@ -693,9 +790,13 @@ impl<'a> Problem<'a> {
             (None, _) => match self.looked(t, &own) {
                 // A made read, whose index the rule picks.
                 Some(looked) => {
-                    let (cost, given) = self.ranges_cost(t, &own, &looked, before);
+                    let (cost, given, analysed) = self.ranges_cost(t, &own, &looked, before);
                     let answered: Vec<usize> = looked.answered.iter().map(|&i| own[i]).collect();
-                    (cost, given, word(looked.unique), answered)
+                    let word = match analysed {
+                        true => Word::Statistics,
+                        false => word(looked.unique),
+                    };
+                    (cost, given, word, answered)
                 }
                 None => (
                     read_cost(length, None, length),
@@ -715,6 +816,12 @@ impl<'a> Problem<'a> {
         };
         let joining: Vec<usize> = (at.iter().copied()).filter(|i| !own.contains(i)).collect();
         let own_filter = left(&own, &once_answered);
+        // A made read's rows from statistics stand for the conjuncts it answers, as a
+        // count's would.
+        let made_analysed = pick.is_none() && once_word == Word::Statistics;
+        if made_analysed {
+            rows = once_gathered * self.weighed_past(&at, &once_answered, &[], t, before);
+        }
         if first {
             // A first table's filter is every conjunct at it the read leaves.
             let filter = left(&at, &once_answered);
@@ -731,7 +838,12 @@ impl<'a> Problem<'a> {
         // A counted read holds its count, times what its own conjuncts it does not answer
         // weigh (section 8).
         let held_rows = match counted {
-            Some((pick, count)) => count * self.weighed_past(&own, &pick.answered, &[], t, before),
+            Some((pick, count, _)) => {
+                count * self.weighed_past(&own, &pick.answered, &[], t, before)
+            }
+            None if made_analysed => {
+                once_gathered * self.weighed_past(&own, &once_answered, &[], t, before)
+            }
             None => length * share(&own),
         };
         let again = held_rows * ROW_BYTES as f64 > HOLD_BYTES as f64;
@@ -745,7 +857,7 @@ impl<'a> Problem<'a> {
         if force != Some(false)
             && let Some(looked) = self.looked(t, &at).filter(|l| l.outer)
         {
-            let (per, given) = self.ranges_cost(t, &at, &looked, before);
+            let (per, given, analysed) = self.ranges_cost(t, &at, &looked, before);
             let answered: Vec<usize> = looked.answered.iter().map(|&i| at[i]).collect();
             let filter = left(&own, &answered);
             let filtered = given * self.weighed(&filter, t, before);
@@ -758,12 +870,17 @@ impl<'a> Problem<'a> {
                 } else {
                     rows
                 };
+                // Where statistics bound what a lookup gathers, they bound what it gives.
+                let (rows, word) = match analysed {
+                    true => (rows.min(given), Word::Statistics),
+                    false => (rows, word(looked.unique)),
+                };
                 return Costed {
                     cost,
                     rows,
                     lookup: true,
                     gathered: given,
-                    word: word(looked.unique),
+                    word,
                     each: true,
                 };
             }

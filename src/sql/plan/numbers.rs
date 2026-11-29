@@ -6,50 +6,112 @@
 //! The numbers are the sources' lengths, read by [`gather`], and the counts of ranges of
 //! constants of a table's candidates, read by [`picks`], which picks each table's read over
 //! its own conjuncts with them (`docs/sql-counts-plan.md`, sections 4 to 6). The plan after
-//! these puts statistics here (`docs/sql-statistics-plan.md`).
+//! these puts statistics here (`docs/sql-statistics-plan.md`, section 8): each table's,
+//! read beside its length where the choices say, and kept in the [`Numbers`].
 
 use super::choose::{self, COUNTED_RANGES, COUNTED_ROWS, Guess, UNCOUNTED_ROWS};
-use super::{Choices, Counts, Node, Pick, Range, Source, estimate, index};
+use super::{Analysed, Choices, Counts, Cx, Node, Pick, Range, Source, estimate, index};
 use crate::magoi::Connector;
-use crate::model::tables::{Collations, Table, Tx};
+use crate::model::tables::{Collations, Statistics, Table, Tx};
 use crate::sql::exec::note;
 use crate::sql::expr::Bound;
 use crate::sql::{Error, names};
 
-/// What a block's plan is made with: each source's length, in the order written.
+/// What a block's plan is made with: each source's length, and each one's statistics
+/// (`None` for a source not analysed, or none read), in the order written.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) struct Numbers {
     pub(in crate::sql) lengths: Vec<u64>,
+    pub(in crate::sql) statistics: Vec<Option<Statistics>>,
 }
 
-/// The numbers of `sources`, read in `tx`: each one's length, as `Tx::index_len` of the
-/// first index the handle can open, since every row of a table is in each of its indexes;
-/// [`UNCOUNTED_ROWS`] for a table with none; the rows its module makes for a system table;
-/// a subquery in `FROM`'s the rows its estimate gives, rounded up
-/// (`docs/sql-estimate-plan.md`, section 6). No row is read. A loop over the sources, not
-/// inlined: it sits under every level of subqueries.
-#[inline(never)]
+impl Numbers {
+    /// Lengths with no statistics: what a join that reads no length is planned with.
+    pub(in crate::sql) fn unread(sources: usize) -> Self {
+        Self {
+            lengths: vec![0; sources],
+            statistics: vec![None; sources],
+        }
+    }
+}
+
+/// The numbers of `sources` in `cx`: their statistics as [`Cx::analysed`] says (each
+/// table's `Tx::statistics`, `note::statistic()` a read, where they are read), then their
+/// lengths, a test's where it gives them, else each one's as `Tx::index_len` of the first
+/// index the handle can open, since every row of a table is in each of its indexes; for a
+/// table with none, the rows its statistics hold, else [`UNCOUNTED_ROWS`]; the rows its
+/// module makes for a system table; a subquery in `FROM`'s the rows its estimate gives,
+/// rounded up (`docs/sql-estimate-plan.md`, section 6). No row is read. A loop over the
+/// sources, not inlined: it sits under every level of subqueries.
 pub(in crate::sql) fn gather<C: Connector>(
+    cx: &Cx<'_, C>,
+    sources: &[Source],
+) -> Result<Numbers, Error> {
+    gather_with(cx.tx, sources, cx.analysed(), cx.lengths())
+}
+
+/// [`gather`] in `tx` with the choices of a statement no test planned: each table's
+/// statistics read, each length read. For the tests.
+#[cfg(test)]
+pub(in crate::sql) fn gather_tx<C: Connector>(
     tx: &Tx<C>,
     sources: &[Source],
 ) -> Result<Numbers, Error> {
+    gather_with(tx, sources, Analysed::Read, None)
+}
+
+/// [`gather`], the statistics as `analysed` says and the lengths `given` where a test
+/// gives them.
+#[inline(never)]
+fn gather_with<C: Connector>(
+    tx: &Tx<C>,
+    sources: &[Source],
+    analysed: Analysed,
+    given: Option<&[u64]>,
+) -> Result<Numbers, Error> {
+    let statistics = match analysed {
+        Analysed::Ignored => vec![None; sources.len()],
+        Analysed::Given(given) => (0..sources.len())
+            .map(|s| given.get(s).cloned().flatten())
+            .collect(),
+        Analysed::Read => {
+            let mut read = Vec::with_capacity(sources.len());
+            for source in sources {
+                read.push(match source {
+                    Source::Table(table, _) => {
+                        note::statistic();
+                        tx.statistics(table)?
+                    }
+                    Source::System(..) | Source::Derived(_) => None,
+                });
+            }
+            read
+        }
+    };
+    if let Some(given) = given {
+        return Ok(Numbers {
+            lengths: given.to_vec(),
+            statistics,
+        });
+    }
     let collations = tx.db().collations();
     let mut lengths = Vec::with_capacity(sources.len());
-    for source in sources {
+    for (source, analysed) in sources.iter().zip(&statistics) {
         lengths.push(match source {
             Source::Table(table, _) => {
                 let first =
                     (table.indexes()).find(|ix| index::can_open(ix, table.columns(), collations));
-                match first {
-                    Some(ix) => {
+                match (first, analysed) {
+                    (Some(ix), _) => {
                         note::length();
                         tx.index_len(table, ix.name())?
                     }
-                    None => UNCOUNTED_ROWS,
+                    (None, Some(analysed)) => analysed.rows(),
+                    (None, None) => UNCOUNTED_ROWS,
                 }
             }
             Source::System(system, _) => {
-                let schemas = names::schemas(tx, system.reads_schemas())?;
+                let schemas = names::schemas(tx, *system)?;
                 system.rows(&schemas).len() as u64
             }
             Source::Derived(derived) => match estimate::of(&derived.node) {
@@ -58,7 +120,10 @@ pub(in crate::sql) fn gather<C: Connector>(
             },
         });
     }
-    Ok(Numbers { lengths })
+    Ok(Numbers {
+        lengths,
+        statistics,
+    })
 }
 
 /// The length of a subquery in `FROM` whose plan holds no estimate, the reference's
@@ -97,6 +162,9 @@ pub(in crate::sql) struct OwnRead {
     pub(in crate::sql) ranges: usize,
     pub(in crate::sql) unique: bool,
     pub(in crate::sql) count: Option<f64>,
+    /// What its ranges hold to points, its places among the conjuncts given, where
+    /// statistics can give its rows (`docs/sql-statistics-plan.md`, section 8).
+    pub(in crate::sql) pointed: Option<index::Pointed>,
 }
 
 /// What the gather picks a block's reads over: its conjuncts, each one's family (the
@@ -124,10 +192,11 @@ pub(in crate::sql) fn picks<C: Connector>(
     sources: &[Source],
     starts: &[usize],
     own: Own<'_>,
-    lengths: &[u64],
+    numbers: &Numbers,
     collations: &Collations,
 ) -> Result<Vec<Option<OwnRead>>, Error> {
-    let guess = Guess::new(sources, starts, lengths, collations);
+    let lengths = &numbers.lengths;
+    let guess = Guess::new(sources, starts, lengths, &numbers.statistics, collations);
     let mut picks = Vec::with_capacity(sources.len());
     for (s, source) in sources.iter().enumerate() {
         let Source::Table(table, _) = source else {
@@ -150,6 +219,9 @@ pub(in crate::sql) fn picks<C: Connector>(
         };
         let (mut read, _) = pick(tx, choices, at, lengths[s], &guess, s, collations)?;
         read.answered = read.answered.iter().map(|&a| own.own[s][a]).collect();
+        if let Some(pointed) = &mut read.pointed {
+            pointed.answered = pointed.answered.iter().map(|&a| own.own[s][a]).collect();
+        }
         picks.push(Some(read));
     }
     Ok(picks)
@@ -169,11 +241,12 @@ pub(in crate::sql) struct Among<'a> {
 /// The read of one table picked among its candidates (`docs/sql-counts-plan.md`, sections 4
 /// and 6), it the source at `s` of `guess` and `length` rows long, in `tx`: each range of
 /// the candidates a choice needs counted where `choices` count the table and rules 3 and 4
-/// let them; of least cost where the table is counted, the choices pick by cost and there
-/// are two candidates or more (the read's cost and its filter's conjuncts' runs for the
-/// rows it gathers, a count's or the guess's), the first of equal costs; else the rule's,
-/// or the one the choices give. The places it answers are among `among.list`; beside it,
-/// each candidate's count, where it was counted.
+/// let them; of least cost where the table is counted or analysed
+/// (`docs/sql-statistics-plan.md`, assumption 8), the choices pick by cost and there are
+/// two candidates or more (the read's cost and its filter's conjuncts' runs for the rows it
+/// gathers, a count's, else its statistics' where they give them, else the guess's), the
+/// first of equal costs; else the rule's, or the one the choices give. The places it
+/// answers are among `among.list`; beside it, each candidate's count, where it was counted.
 pub(in crate::sql) fn pick<C: Connector>(
     tx: &Tx<C>,
     choices: &Choices,
@@ -195,7 +268,9 @@ pub(in crate::sql) fn pick<C: Connector>(
         Counts::Always => true,
         Counts::Chosen => length >= COUNTED_ROWS,
     };
-    let by_cost = counted && choices.picking() == Pick::Chosen && candidates.len() > 1;
+    let analysed = guess.analysed(s);
+    let by_cost =
+        (counted || analysed) && choices.picking() == Pick::Chosen && candidates.len() > 1;
     let wanted: Vec<usize> = match choices.picking() {
         Pick::Chosen if by_cost => (0..candidates.len()).collect(),
         Pick::Nth(k) => vec![k.min(candidates.len() - 1)],
@@ -220,11 +295,28 @@ pub(in crate::sql) fn pick<C: Connector>(
             break;
         }
         let answered = &candidate.walk.answered;
-        let rows = match count {
-            Some(count) => count.min(length),
-            None => {
+        let ranges = candidate.ranges.len() as f64;
+        // The rows a value of the columns its ranges hold to points, where the table is
+        // analysed (`docs/sql-statistics-plan.md`, section 8), after a count and a unique
+        // whole key's one row a range.
+        let analysed = match (&candidate.pointed, count) {
+            (Some(pointed), None) if analysed && !candidate.unique => {
+                let rest: Vec<usize> = (answered.iter().copied())
+                    .filter(|a| !pointed.answered.contains(a))
+                    .collect();
+                let rest = estimate::weighed(&shares, families, &rest);
+                guess.analysed_rows(s, pointed, ranges, rest)
+            }
+            _ => None,
+        };
+        if analysed.is_some() {
+            note::analysed();
+        }
+        let rows = match (count, analysed) {
+            (Some(count), _) => count.min(length),
+            (None, Some(rows)) => rows,
+            (None, None) => {
                 let weight = estimate::weighed(&shares, families, answered);
-                let ranges = candidate.ranges.len() as f64;
                 choose::gathered(length, weight, ranges, candidate.unique)
             }
         };
@@ -247,6 +339,7 @@ pub(in crate::sql) fn pick<C: Connector>(
         ranges: candidate.ranges.len(),
         unique: candidate.unique,
         count,
+        pointed: candidate.pointed.clone(),
     };
     Ok((read, counts))
 }

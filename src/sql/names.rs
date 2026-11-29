@@ -217,22 +217,47 @@ pub(super) fn system_table(schema: &Ident, name: &Ident) -> Result<SystemTable, 
         .ok_or_else(|| Error::name(NameError::NoTable, &name.name, name.span))
 }
 
-/// What a system table's rows are made from: every table's name, from the catalog
-/// alone, and if `read_schemas` every table's schema record, one each.
-pub(super) fn schemas<C: Connector>(tx: &Tx<C>, read_schemas: bool) -> Result<Schemas, Error> {
+/// What the rows of `system` are made from: every table's name, from the catalog alone;
+/// where its rows need them every table's schema record, one each; and where they need
+/// them each table's statistics record (`system.statistics`).
+pub(super) fn schemas<C: Connector>(tx: &Tx<C>, system: SystemTable) -> Result<Schemas, Error> {
     let names = tx.tables()?;
-    let mut tables = Vec::new();
-    if read_schemas {
-        for name in &names {
-            let Some(table) = tx.table(name)? else {
-                let err = tables::Error::Malformed {
-                    key: CATALOG,
-                    why: "a name the catalog lists and does not find",
-                };
-                return Err(crate::magoi::Error::from(err).into());
-            };
-            tables.push(table);
+    let tables = match system.reads_schemas() {
+        true => listed(tx, &names)?,
+        false => Vec::new(),
+    };
+    let mut statistics = Vec::new();
+    if system.reads_statistics() {
+        for table in &tables {
+            statistics.push(tx.statistics(table)?);
         }
     }
-    Ok(Schemas { names, tables })
+    Ok(Schemas {
+        names,
+        tables,
+        statistics,
+    })
+}
+
+/// Every table of the partition, in the order of their names, for `ANALYZE` with no name
+/// (`docs/sql-statistics-plan.md`, section 6).
+pub(super) fn every_table<C: Connector>(tx: &Tx<C>) -> Result<Vec<Table>, Error> {
+    listed(tx, &tx.tables()?)
+}
+
+/// The schema record of each of `names`, as the catalog lists them: one it does not find
+/// is `Malformed`.
+fn listed<C: Connector>(tx: &Tx<C>, names: &[String]) -> Result<Vec<Table>, Error> {
+    let mut tables = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(table) = tx.table(name)? else {
+            let err = tables::Error::Malformed {
+                key: CATALOG,
+                why: "a name the catalog lists and does not find",
+            };
+            return Err(crate::magoi::Error::from(err).into());
+        };
+        tables.push(table);
+    }
+    Ok(tables)
 }

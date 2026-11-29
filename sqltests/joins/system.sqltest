@@ -39,6 +39,7 @@ test columns-and-indexes {
         'index_columns', 0
         'indexes', 0
         'orders', 2
+        'statistics', 0
         'tables', 0
         'users', 1
     }

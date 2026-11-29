@@ -7,6 +7,7 @@ test an-empty-database {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
     SELECT * FROM system.indexes;
@@ -40,6 +41,12 @@ test the-columns-of-the-system-tables {
         'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
         'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
         'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'statistics', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'statistics', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'statistics', 3, 'index_name', 'TEXT', TRUE, 'binary'
+        'system', 'statistics', 4, 'column_count', 'INTEGER', TRUE, NULL
+        'system', 'statistics', 5, 'row_count', 'INTEGER', FALSE, NULL
+        'system', 'statistics', 6, 'value_count', 'INTEGER', TRUE, NULL
         'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
         'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
     }
@@ -59,6 +66,7 @@ test the-transactions-own-changes {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
     @rollback
@@ -70,15 +78,16 @@ test the-transactions-own-changes {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }
 
 test names-of-the-schema-and-its-tables {
     SELECT * FROM SYSTEM.TABLES;
-    @count 4
+    @count 5
     SELECT * FROM "system"."tables";
-    @count 4
+    @count 5
     SELECT * FROM "SYSTEM".tables;
                   ^^^^^^^^
     @error Name NoSchema "SYSTEM"
@@ -112,5 +121,31 @@ test a-union-of-system-tables {
         'a', 'column'
         'b', 'column'
         't', 'table'
+    }
+}
+
+# system.statistics (docs/sql-statistics-plan.md, section 7): a row for each number an
+# analysis kept, none for a table never analysed, as the transaction sees them.
+test statistics {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    CREATE INDEX t_ab ON t (a, b);
+    CREATE TABLE u (a INTEGER);
+    INSERT INTO t VALUES (1, 'x'), (1, 'y'), (2, 'x'), (NULL, NULL), (NULL, NULL);
+    @changed 5
+    SELECT * FROM system.statistics;
+    @columns schema TEXT, table_name TEXT, index_name TEXT, column_count INTEGER, row_count INTEGER, value_count INTEGER
+    @rows {}
+    ANALYZE t;
+    SELECT * FROM system.statistics;
+    @rows ordered {
+        '', 't', NULL, NULL, 5, NULL
+        '', 't', 't_ab', 1, 5, 3
+        '', 't', 't_ab', 2, 5, 4
+    }
+    ANALYZE u;
+    SELECT table_name, row_count FROM system.statistics WHERE index_name IS NULL;
+    @rows {
+        't', 5
+        'u', 0
     }
 }

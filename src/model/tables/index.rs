@@ -330,6 +330,12 @@ impl Ix {
         matches!(self.cols[0].ty, Type::Integer | Type::Real | Type::Boolean) && *p != [0; 8]
     }
 
+    /// Whether two values of the index's column `j` are one value in its order: TEXT
+    /// by the column's collation, a NULL equal to a NULL. For the analysis.
+    pub(crate) fn equal_in(&self, j: usize, a: &Value, b: &Value) -> bool {
+        compare_value(self.cols[j].order.as_deref(), a, b) == Ordering::Equal
+    }
+
     fn compare_values(&self, a: &[Value], b: &[Value]) -> Ordering {
         for ((col, a), b) in self.cols.iter().zip(a).zip(b) {
             let ord = compare_value(col.order.as_deref(), a, b);

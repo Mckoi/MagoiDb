@@ -9,7 +9,7 @@ use crate::magoi::{self, CommitRejection, Head, Magoi, Partition};
 use crate::model::tables::Collations;
 use crate::model::tables::merge::{Paths, Tables};
 use crate::model::tables::worth_another_attempt;
-use crate::model::tables::{self, Db, Tx, Type, Value};
+use crate::model::tables::{self, Column, Db, Index, Tx, Type, Value};
 use crate::model::{Backoff, named};
 use crate::partition::Registry;
 use crate::test_support::{
@@ -166,4 +166,107 @@ pub(super) fn setup_counting(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>, Ar
     let magoi = c.magoi(client_settings());
     let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
     (c, magoi, db, paths)
+}
+
+/// Values of `ty` that collide, tie and sit at the edges, NULL among them.
+pub(super) fn pick(rng: &mut Rng, ty: Type) -> Value {
+    if rng.one_in(6) {
+        return Value::Null;
+    }
+    match ty {
+        Type::Integer => Value::Integer(match rng.below(8) {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => -1,
+            3 => 0,
+            _ => rng.below(12) as i64 - 4,
+        }),
+        Type::Real => Value::Real(match rng.below(8) {
+            0 => f64::NAN,
+            1 => -f64::NAN,
+            2 => -0.0,
+            3 => 0.0,
+            4 => f64::NEG_INFINITY,
+            5 => f64::from_bits(u64::MAX),
+            _ => rng.below(6) as f64 - 2.5,
+        }),
+        Type::Boolean => Value::Boolean(rng.one_in(2)),
+        Type::Text => {
+            let words = [
+                "",
+                "a",
+                "A",
+                "ab",
+                "AB",
+                "aB\u{0}",
+                "abcdefgh",
+                "ABCDEFGHi",
+                "abcdefghj",
+                "U0000000001",
+                "U0000000002",
+                "u0000000002",
+                "é",
+                "É",
+            ];
+            if rng.one_in(10) {
+                // Large: read from its record at every comparison.
+                Value::text(format!("{}{}", "Q".repeat(300), rng.below(3)))
+            } else {
+                Value::text(words[rng.below(words.len() as u64) as usize])
+            }
+        }
+        Type::Blob => {
+            let blobs: [&[u8]; 8] = [
+                b"",
+                b"\0",
+                b"\0\0",
+                &[0xFF; 3],
+                &[0xFE, 0xFF],
+                b"abcdefgh",
+                b"abcdefgh\0",
+                b"abcdefghz",
+            ];
+            if rng.one_in(10) {
+                Value::blob(vec![0xFF; 300 + rng.below(2) as usize])
+            } else {
+                Value::blob(blobs[rng.below(blobs.len() as u64) as usize])
+            }
+        }
+    }
+}
+
+/// The columns of the model of fifteen indexes: every type, TEXT in both collations,
+/// and `u` for a unique index.
+pub(super) fn fifteen_columns() -> Vec<Column> {
+    vec![
+        Column::new("i", Type::Integer),
+        Column::new("r", Type::Real),
+        Column::new("b", Type::Boolean),
+        Column::new("t", Type::Text),
+        Column::new("n", Type::Text).collate("nocase"),
+        Column::new("x", Type::Blob),
+        Column::new("u", Type::Integer),
+    ]
+}
+
+/// The fifteen indexes: every type with both forms of slot, an index of two columns,
+/// and a unique one.
+pub(super) fn fifteen_indexes() -> Vec<Index> {
+    vec![
+        Index::new("i", &["i"]),
+        Index::new("i_np", &["i"]).without_prefix(),
+        Index::new("r", &["r"]),
+        Index::new("r_np", &["r"]).without_prefix(),
+        Index::new("b", &["b"]),
+        Index::new("b_np", &["b"]).without_prefix(),
+        Index::new("t", &["t"]),
+        Index::new("t_p", &["t"]).with_prefix(),
+        Index::new("n", &["n"]),
+        Index::new("n_p", &["n"]).with_prefix(),
+        Index::new("x", &["x"]),
+        Index::new("x_p", &["x"]).with_prefix(),
+        Index::new("n_i", &["n", "i"]).with_prefix(),
+        Index::new("i_n", &["i", "n"]),
+        Index::new("u", &["u"]).unique(),
+    ]
 }

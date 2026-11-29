@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use super::support::{Sim, model_err, reference_cmp, setup_tables, transact};
+use super::support::{
+    Sim, fifteen_columns, fifteen_indexes, model_err, pick, reference_cmp, setup_tables, transact,
+};
 use crate::magoi::RecordKey;
 use crate::model::tables::index::{compare_value, prefix};
 use crate::model::tables::schema::Schema;
@@ -17,73 +19,6 @@ use crate::model::tables::{
     rows_key, sequence_key,
 };
 use crate::test_support::Rng;
-
-/// Values of `ty` that collide, tie and sit at the edges, NULL among them.
-fn pick(rng: &mut Rng, ty: Type) -> Value {
-    if rng.one_in(6) {
-        return Value::Null;
-    }
-    match ty {
-        Type::Integer => Value::Integer(match rng.below(8) {
-            0 => i64::MIN,
-            1 => i64::MAX,
-            2 => -1,
-            3 => 0,
-            _ => rng.below(12) as i64 - 4,
-        }),
-        Type::Real => Value::Real(match rng.below(8) {
-            0 => f64::NAN,
-            1 => -f64::NAN,
-            2 => -0.0,
-            3 => 0.0,
-            4 => f64::NEG_INFINITY,
-            5 => f64::from_bits(u64::MAX),
-            _ => rng.below(6) as f64 - 2.5,
-        }),
-        Type::Boolean => Value::Boolean(rng.one_in(2)),
-        Type::Text => {
-            let words = [
-                "",
-                "a",
-                "A",
-                "ab",
-                "AB",
-                "aB\u{0}",
-                "abcdefgh",
-                "ABCDEFGHi",
-                "abcdefghj",
-                "U0000000001",
-                "U0000000002",
-                "u0000000002",
-                "é",
-                "É",
-            ];
-            if rng.one_in(10) {
-                // Large: read from its record at every comparison.
-                Value::text(format!("{}{}", "Q".repeat(300), rng.below(3)))
-            } else {
-                Value::text(words[rng.below(words.len() as u64) as usize])
-            }
-        }
-        Type::Blob => {
-            let blobs: [&[u8]; 8] = [
-                b"",
-                b"\0",
-                b"\0\0",
-                &[0xFF; 3],
-                &[0xFE, 0xFF],
-                b"abcdefgh",
-                b"abcdefgh\0",
-                b"abcdefghz",
-            ];
-            if rng.one_in(10) {
-                Value::blob(vec![0xFF; 300 + rng.below(2) as usize])
-            } else {
-                Value::blob(blobs[rng.below(blobs.len() as u64) as usize])
-            }
-        }
-    }
-}
 
 #[test]
 fn a_prefix_never_orders_two_values_against_the_index_order() {
@@ -210,39 +145,6 @@ fn the_public_comparison_is_the_index_order() {
         Some(Ordering::Less)
     );
     assert_eq!(collations.compare(None, &a, &b), Some(Ordering::Greater));
-}
-
-fn columns() -> Vec<Column> {
-    vec![
-        Column::new("i", Type::Integer),
-        Column::new("r", Type::Real),
-        Column::new("b", Type::Boolean),
-        Column::new("t", Type::Text),
-        Column::new("n", Type::Text).collate("nocase"),
-        Column::new("x", Type::Blob),
-        Column::new("u", Type::Integer),
-    ]
-}
-
-/// Every type with both forms of slot, an index of two columns, and a unique one.
-fn indexes() -> Vec<Index> {
-    vec![
-        Index::new("i", &["i"]),
-        Index::new("i_np", &["i"]).without_prefix(),
-        Index::new("r", &["r"]),
-        Index::new("r_np", &["r"]).without_prefix(),
-        Index::new("b", &["b"]),
-        Index::new("b_np", &["b"]).without_prefix(),
-        Index::new("t", &["t"]),
-        Index::new("t_p", &["t"]).with_prefix(),
-        Index::new("n", &["n"]),
-        Index::new("n_p", &["n"]).with_prefix(),
-        Index::new("x", &["x"]),
-        Index::new("x_p", &["x"]).with_prefix(),
-        Index::new("n_i", &["n", "i"]).with_prefix(),
-        Index::new("i_n", &["i", "n"]),
-        Index::new("u", &["u"]).unique(),
-    ]
 }
 
 type Rows = BTreeMap<u64, Vec<Value>>;
@@ -507,7 +409,10 @@ impl Reads for crate::model::tables::View<Sim> {
 /// A random row. The unique column `u` takes one of 100 values or NULL, so that a key
 /// the index holds comes up now and then, and the table still grows.
 fn random_row(rng: &mut Rng) -> Vec<Value> {
-    let mut row: Vec<Value> = columns().iter().map(|c| pick(rng, c.ty())).collect();
+    let mut row: Vec<Value> = fifteen_columns()
+        .iter()
+        .map(|c| pick(rng, c.ty()))
+        .collect();
     row[6] = if rng.one_in(4) {
         Value::Null
     } else {
@@ -676,8 +581,8 @@ fn index_model(name: &str, cache: bool) {
     let (_c, _magoi, db) = setup_tables(name);
     let db = db.with_probe_cache(cache);
     let mut hits = 0;
-    let cols = columns();
-    let idx = indexes();
+    let cols = fifteen_columns();
+    let idx = fifteen_indexes();
     let mut tx = db.begin().unwrap();
     let table = tx
         .create_table(&TableDef {
@@ -1182,8 +1087,8 @@ fn a_handle_without_a_collation_an_index_uses_cannot_read_it() {
 #[test]
 fn a_loaded_table_is_what_inserts_build() {
     let (_c, _magoi, db) = setup_tables("tables_indexes_load");
-    let cols = columns();
-    let idx = indexes();
+    let cols = fifteen_columns();
+    let idx = fifteen_indexes();
     let mut rng = Rng::new(47);
     let mut rows: Vec<Vec<Value>> = Vec::new();
     while rows.len() < 120 {

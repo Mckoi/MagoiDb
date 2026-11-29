@@ -24,6 +24,7 @@ test calls-on-a-system-table {
         'columns'
         'index_columns'
         'indexes'
+        'statistics'
         'tables'
     }
 }

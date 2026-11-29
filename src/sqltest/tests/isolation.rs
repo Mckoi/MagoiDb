@@ -15,12 +15,12 @@ test makes-a-table {
     CREATE TABLE u (a INTEGER);
     @commit
     SELECT * FROM system.tables;
-    @count 5
+    @count 6
 }
 
 test sees-no-table {
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
     CREATE TABLE u (a INTEGER);
 }
 
@@ -34,6 +34,7 @@ test with-the-setup {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }
@@ -46,6 +47,7 @@ test with-the-setup-again {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }

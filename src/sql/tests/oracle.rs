@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound as Edge;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, write};
-use super::support::{Facts, check_known};
+use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -580,6 +580,10 @@ struct Seen {
     counted: usize,
     two_candidates: usize,
     picks_ran: usize,
+    /// Statements planned again after `ANALYZE` (`docs/sql-statistics-plan.md`, section
+    /// 12), and those whose plan read a table's rows from its statistics.
+    analysed_ran: usize,
+    analysed_met: usize,
 }
 
 /// The plan of `prepared` under `Counts::Always`, its read picked by `pick` (by cost, every
@@ -611,6 +615,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
     let rows = model::rows(&mut rng, 40);
     let mut tx = db.begin().unwrap();
     twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut with_statistics = analysed(&db);
+    let mut share = Rng::new(ANALYSED_SEED);
     let by_id: BTreeMap<i64, Vec<Value>> = rows
         .iter()
         .map(|r| match r[0] {
@@ -788,6 +796,25 @@ fn an_index_plan_gives_what_the_scan_gives() {
             seen.counted += usize::from(note::counts() > 0);
             seen.two_candidates += usize::from(plans[1] != plans[2]);
         }
+        // A share planned again after `ANALYZE`, as chosen, in row id order, against the
+        // scan by section 9's rule.
+        if share.one_in(3) {
+            note::analysed_reads();
+            let atx = &mut with_statistics;
+            let mut plan = sql::create_plan(atx, &prepared, &Params::new()).unwrap();
+            super::support::check_text(&plan);
+            if let Node::Query {
+                access: Access::Index { ids, .. },
+                ..
+            } = &mut plan.0
+            {
+                *ids = Ids::Sorted;
+            }
+            let got = result(exec::run_with(atx, plan, 0), &on_index);
+            assert!(fits(&got, scan_order), "{on_index}, analysed: {got:?}");
+            seen.analysed_ran += 1;
+            seen.analysed_met += usize::from(note::analysed_reads() > 0);
+        }
     }
     eprintln!("oracle: {seen:?}");
     assert!(seen.by_index.len() == indexes.len(), "{seen:?}");
@@ -819,6 +846,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
     assert!(seen.fired[Rule::Inferred as usize] > 50, "{seen:?}");
     assert!(
         seen.counted > 200 && seen.two_candidates > 50 && seen.picks_ran > 1_000,
+        "{seen:?}"
+    );
+    assert!(
+        seen.analysed_ran > 100 && seen.analysed_met > 30,
         "{seen:?}"
     );
     facts.require("oracle", &["not null"]);

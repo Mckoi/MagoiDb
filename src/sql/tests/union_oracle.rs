@@ -30,7 +30,7 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, write};
 use super::oracle::{indexes, random_where, twins};
-use super::support::{Facts, check_known};
+use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec;
@@ -322,6 +322,10 @@ struct Seen {
     /// their first and their second candidates differed.
     counted: usize,
     two_candidates: usize,
+    /// Compounds planned again after `ANALYZE` (`docs/sql-statistics-plan.md`, section
+    /// 12), and those whose plan read a table's rows from its statistics.
+    analysed_ran: usize,
+    analysed_met: usize,
 }
 
 #[test]
@@ -349,6 +353,8 @@ fn random_compounds_against_an_oracle() {
     };
     let chosen = Choices::default();
     let mut seen = Seen::default();
+    let mut with_statistics = analysed(&db);
+    let mut share = Rng::new(ANALYSED_SEED);
     for _ in 0..count {
         let mut g = Gen { rng: &mut rng };
         let mut c = compound(&mut g, &indexes);
@@ -433,6 +439,15 @@ fn random_compounds_against_an_oracle() {
             }
             seen.two_candidates += usize::from(plans[1] != plans[2]);
         }
+        // A share planned again after `ANALYZE`, as chosen: the reference's rows in its
+        // order.
+        if share.one_in(2) {
+            note::analysed_reads();
+            let got = layer(&mut with_statistics, &indexed, &chosen, exec::WALK_FACTOR);
+            seen.analysed_met += usize::from(note::analysed_reads() > 0);
+            assert_eq!(got, Ok(want.clone()), "{indexed}, analysed");
+            seen.analysed_ran += 1;
+        }
         // Check 3: as a subquery in `FROM`, and after `IN`.
         let prefix = "SELECT * FROM (";
         let (inner, _) = text_of(&mut c, "sc", prefix);
@@ -493,5 +508,6 @@ fn random_compounds_against_an_oracle() {
         "{seen:?}"
     );
     assert!(seen.counted > 40 && seen.two_candidates > 40, "{seen:?}");
+    assert!(seen.analysed_ran > 50 && seen.analysed_met > 20, "{seen:?}");
     facts.require("union_oracle", &["unique"]);
 }

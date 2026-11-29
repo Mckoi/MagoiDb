@@ -825,6 +825,7 @@ pub(super) fn node_parts<'a>(
         | Node::DropTable { .. }
         | Node::CreateIndex { .. }
         | Node::DropIndex { .. }
+        | Node::Analyze { .. }
         | Node::Nothing => true,
     }
 }
@@ -919,13 +920,15 @@ fn one<C: Connector>(
     let source = sources.into_iter().next().expect("a block has a source");
     let collations = cx.tx.db().collations();
     let rewrites = cx.choices.rewrites();
-    let lengths = match (estimated, cx.lengths()) {
-        (false, _) => None,
-        (true, Some(given)) => Some(given.to_vec()),
-        (true, None) => Some(numbers::gather(cx.tx, std::slice::from_ref(&source))?.lengths),
+    let gathered = match estimated {
+        false => None,
+        true => Some(numbers::gather(cx, std::slice::from_ref(&source))?),
     };
-    let guess = (lengths.as_ref())
-        .map(|lengths| Guess::new(std::slice::from_ref(&source), &[0], lengths, collations));
+    let lengths = gathered.as_ref().map(|n| n.lengths.clone());
+    let guess = (gathered.as_ref()).map(|n| {
+        let one = std::slice::from_ref(&source);
+        Guess::new(one, &[0], &n.lengths, &n.statistics, collations)
+    });
     let width = source.width();
     let values = |p: usize| (p < width).then(|| guess.as_ref().map_or(1.0, |g| g.values(p)));
     // A system table has no index, and is always scanned; so is every table of the

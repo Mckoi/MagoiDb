@@ -162,3 +162,37 @@ test writes {
         '  index: r_pkey PRIMARY KEY (id)'
     }
 }
+
+# A plan before and after ANALYZE (docs/sql-statistics-plan.md, section 8): the rows a
+# value of `orders_user`'s column as analysed, 6 rows over 4 users, 1.5, in place of the
+# whole table (its values taken as a tenth of its length, at least one); the word
+# `statistics`; and 4 groups by that column, where not analysed there would be one.
+@setup t
+test before-and-after-analyze {
+    EXPLAIN ESTIMATE SELECT total FROM orders WHERE user_id = 4;
+    @columns plan TEXT
+    @rows ordered {
+        'search orders'
+        '  index orders_user: user_id = 4'
+        '  estimate: 6 rows read (guessed), 6 kept, cost 106'
+        'output: total INTEGER = total'
+    }
+    ANALYZE orders;
+    EXPLAIN ESTIMATE SELECT total FROM orders WHERE user_id = 4;
+    @columns plan TEXT
+    @rows ordered {
+        'search orders'
+        '  index orders_user: user_id = 4'
+        '  estimate: 2 rows read (statistics), 2 kept, cost 106'
+        'output: total INTEGER = total'
+    }
+    EXPLAIN ESTIMATE SELECT user_id, count(*) FROM orders GROUP BY user_id;
+    @columns plan TEXT
+    @rows ordered {
+        'group by user_id'
+        '  aggregates: count(*)'
+        '  scan orders'
+        '    estimate: 6 rows read (guessed), 4 kept, cost 6'
+        'output: user_id INTEGER = user_id, "count(*)" INTEGER = count(*)'
+    }
+}

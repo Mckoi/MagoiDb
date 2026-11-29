@@ -43,6 +43,7 @@ statement := [EXPLAIN [ESTIMATE]] (query | insert | update | delete
               | create_index | drop_index
               | create_view | drop_view
               | COMMIT | ROLLBACK) [";"]
+           | ANALYZE [qualified_name] [";"]
 query     := select (UNION [ALL] select)*
              [ORDER BY expr [ASC | DESC] ("," expr [ASC | DESC])*]
              [LIMIT expr [OFFSET expr]]
@@ -61,7 +62,9 @@ ident     := word | '"' (any character but '"' | '""')+ '"'
 
 The clauses must appear in that order. Every subquery is a `query`, so it may be a `UNION` and may have its own `ORDER BY` and `LIMIT`. `ORDER BY` and `LIMIT` come once, after the last `SELECT` of a `UNION`, and apply to the whole query. The `SELECT`s of a `UNION` cannot be parenthesised. `FROM` is required. A subquery in `FROM` or `JOIN` must have an alias. A table there takes a schema qualifier (`FROM s.t x`, see [Schema qualifiers](#schema-qualifiers)). `HAVING` is accepted without `GROUP BY`, as in standard SQL, where all the rows then form one group. `OFFSET` can only follow `LIMIT`; SQLite's `LIMIT offset, count` form is not accepted.
 
-A statement starts with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `COMMIT` or `ROLLBACK`; anything else is `expected a statement, found ...`. The data statements and the schema statements are under the next two headings.
+A statement starts with `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `COMMIT`, `ROLLBACK` or `ANALYZE`; anything else is `expected a statement, found ...`. The data statements and the schema statements are under the next two headings.
+
+**`ANALYZE`** (`docs/sql-statistics-plan.md`, section 6) is `Statement::Analyze(Option<QualifiedName>)`: the table named, quoted or qualified or neither, or with no name `None`. Nothing follows the name (`ANALYZE t u` is ``expected end of input, found `u` ``), and a name that is not one is ``expected a table name``. `ANALYZE` is a contextual word, the word only as a statement's first token and written bare (`"analyze" t` is ``expected a statement``); everywhere else it is a name, `ANALYZE analyze` among it. **`EXPLAIN ANALYZE`** and **`EXPLAIN ESTIMATE ANALYZE`** are ``EXPLAIN ANALYZE` is not supported``, at the word `ANALYZE`, whatever follows it (a name, nothing, or a whole statement): the spelling is kept for a statement run with its counts.
 
 **`EXPLAIN`** before any of them is `Statement::Explain { estimate, statement }`, which holds the statement it explains, boxed: the one statement that holds another. The statement inside is parsed as it is alone, its spans of the whole text. `EXPLAIN` is taken once: `EXPLAIN EXPLAIN SELECT ...` is ``expected a statement, found `EXPLAIN` ``, and SQLite's `EXPLAIN QUERY PLAN SELECT ...` is ``expected a statement, found `QUERY` ``. **`EXPLAIN ESTIMATE`** sets `estimate`: `ESTIMATE` is a contextual word right after `EXPLAIN` alone, written bare (`EXPLAIN "estimate" SELECT ...` is ``expected a statement, found `"estimate"` ``), taken once (`EXPLAIN ESTIMATE ESTIMATE ...` and `EXPLAIN ESTIMATE EXPLAIN ...` are ``expected a statement``), and a name everywhere else. What the SQL layer makes of it is the client guide's (`docs/client/sql.md`).
 
@@ -235,6 +238,7 @@ Some words are deliberately **not** reserved, because they are common names. The
 - `NO`, `ACTION`, `CASCADE` and `RESTRICT`, after `ON DELETE` and `ON UPDATE`;
 - `EXPLAIN`, as a statement's first word. Anywhere else it is a name: `SELECT explain FROM explain` parses, as in SQLite, and `"explain" SELECT ...` is ``expected a statement, found `"explain"` ``;
 - `ESTIMATE`, right after `EXPLAIN`. Anywhere else it is a name: `SELECT estimate FROM estimate` parses, and so does `EXPLAIN ESTIMATE SELECT estimate FROM estimate`;
+- `ANALYZE`, as a statement's first word. Anywhere else it is a name: `SELECT analyze FROM analyze` parses, and so does `ANALYZE analyze`;
 - `ANY` and `SOME`, directly after one of the six comparisons and directly before `(`, where they are the quantifier of a quantified comparison (`ALL` is reserved). So `SELECT any FROM some WHERE any = 1`, `x = any`, `x = some.c` and `x = "any"(1)` take them as names, and so does a call `any(1)` anywhere but after a comparison; `x = any(1)` is an error, ``expected `SELECT`, found `1` ``.
 
 No name can stand after `CREATE` or `DROP`, so a bare `VIEW` there is always the word, and `CREATE "view" v ...` is an error. Where a name could stand too (`IF`, `COLUMN`, `ANY` and `SOME` before `(`), the bare word is always the word: `CREATE TABLE if (a INTEGER)`, `DROP TABLE if`, `CREATE VIEW if AS ...` and `DROP VIEW if` are errors, and `ALTER TABLE t ADD column INTEGER` adds a column called `INTEGER` with no type, an error. SQLite reads them the same way; it refuses the `if` ones too, and takes the `ALTER TABLE`, since it needs no type. After `IF NOT EXISTS` or `IF EXISTS` a name is looked for, so `DROP TABLE IF EXISTS if` drops a table called `if`.
@@ -291,6 +295,7 @@ Chosen, not found by accident. The one-off checks against SQLite 3.50.4 recorded
 | `SET (a, a) = (1, 2)` assigns the last | Parsed; the SQL layer refuses it, `DuplicateColumn` |
 | An `IN` list of rows evaluates every element | Evaluated as far as it decides: each row until a pair is FALSE, and no row after the first that is equal |
 | `EXPLAIN` gives the statement's bytecode, in eight columns, and `EXPLAIN QUERY PLAN` its plan, in four (`id`, `parent`, `notused`, `detail`) | `EXPLAIN` alone, whose plan the SQL layer gives as one TEXT column, a row a line; `EXPLAIN QUERY PLAN` is an error |
+| `ANALYZE` takes a table's name, an index's or a schema's (`ANALYZE t_a`, `ANALYZE main`, `ANALYZE main.t`), or none; `EXPLAIN ANALYZE t` explains it, as bytecode | A table's name, qualified or not, or none: what the name is, the SQL layer finds; `EXPLAIN ANALYZE` is an error, whatever follows |
 | No quantified comparison: `x = ANY (SELECT ...)` and `x > ALL (SELECT ...)` are syntax errors, and `x = any(1)` is a call of a function named `any` (which SQLite has none of) | `ANY`, `SOME` and `ALL` after a comparison take a subquery (`x = any(1)` is an error); the SQL standard's meaning, as PostgreSQL has it |
 | `KEY`, `COLUMN`, `IF` and the like are names anywhere a name fits and reading them as the word fails | The same words, by position: each is the word wherever the grammar looks for it. The results agree wherever the check ran them, but where a departure above decides: `ALTER TABLE t ADD column INTEGER` (a column with no type) and `(a INTEGER, constraint INTEGER)` (`CONSTRAINT name` with nothing after it) |
 

@@ -41,7 +41,7 @@ use std::collections::HashMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, equality, twins};
-use super::support::{Facts, check_known};
+use super::support::{ANALYSED_SEED, Facts, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -1374,6 +1374,10 @@ fn random_statements_against_a_reference() {
     // Check 4's plans that counted a range, the statements whose first and second
     // candidates' plans differed, and the plans run.
     let (mut counted, mut two_candidates, mut picks_ran) = (0, 0, 0);
+    // A share planned again after `ANALYZE`, drawn apart (`docs/sql-statistics-plan.md`,
+    // section 12), and those whose plan read a table's rows from its statistics.
+    let mut share = Rng::new(ANALYSED_SEED);
+    let (mut analysed_ran, mut analysed_met) = (0, 0);
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
@@ -1523,9 +1527,15 @@ fn random_statements_against_a_reference() {
             _ => &[u64::MAX],
         };
         // The plan under `choices` at `factor` and `budget` against the first: the same
-        // rows, or a failure inside a subquery that makes a range, which it counts.
-        let mut against_first = |choices: &Choices, factor: u64, budget: u64| {
+        // rows, or a failure inside a subquery that makes a range, which it counts. Where
+        // `analysed`, every table is analysed first in the transaction it runs in
+        // (`docs/sql-statistics-plan.md`, section 12).
+        let mut against_first = |choices: &Choices, factor: u64, budget: u64, analysed: bool| {
             let mut tx = db.begin().unwrap();
+            if analysed {
+                let analyze = sql::prepare("ANALYZE").unwrap();
+                sql::execute(&mut tx, &analyze, &Params::new()).unwrap();
+            }
             let got = match &statement {
                 Statement::Query { .. } => {
                     layer(&mut tx, &indexed, choices, factor, budget).map(sorted)
@@ -1551,8 +1561,17 @@ fn random_statements_against_a_reference() {
         };
         for factor in [0, 16, u64::MAX] {
             for &budget in budgets {
-                against_first(&chosen, factor, budget);
+                against_first(&chosen, factor, budget, false);
             }
+        }
+        // A share planned again after `ANALYZE`, as chosen, at one factor and the budgets.
+        if share.one_in(3) {
+            note::analysed_reads();
+            for &budget in budgets {
+                against_first(&chosen, 16, budget, true);
+            }
+            analysed_ran += 1;
+            analysed_met += usize::from(note::analysed_reads() > 0);
         }
         // Check 4: every other statement under `Counts::Always`, by cost and as each of its
         // first four candidates, at one factor and the budgets.
@@ -1577,7 +1596,7 @@ fn random_statements_against_a_reference() {
                 counted += usize::from(pick == Pick::Chosen && note::counts() > 0);
                 plans.push(format!("{:?}", plan.0));
                 for &budget in budgets {
-                    against_first(&picked, 16, budget);
+                    against_first(&picked, 16, budget, false);
                     picks_ran += 1;
                 }
             }
@@ -1630,6 +1649,11 @@ fn random_statements_against_a_reference() {
     assert!(
         counted > 20 && two_candidates > 10,
         "{counted} counted, {two_candidates} of two candidates"
+    );
+    eprintln!("sub_oracle: {analysed_ran} analysed, {analysed_met} reading statistics");
+    assert!(
+        analysed_ran > 50 && analysed_met > 10,
+        "{analysed_ran} analysed, {analysed_met} reading statistics"
     );
     assert!(
         inferred > 20 && unread > 20,

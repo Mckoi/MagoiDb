@@ -86,6 +86,7 @@
 //! | 2 | The rows record | 0 | 0 |
 //! | 3 | An index | the index id | 0 |
 //! | 4 | A large value | the column id | the row id |
+//! | 5 | The statistics ([`Tx::analyze`]) | 0 | 0 |
 //!
 //! Table ids run from 1 to `u32::MAX - 1`. The model's own records are at the system
 //! keys, inside table `u32::MAX`, which is never issued: [`STAMP`], [`LOG`],
@@ -95,6 +96,12 @@
 //! [`Tx::create_table`], [`Tx::load_table`] and [`Tx::create_index`] refuse a name any
 //! table's index has ([`Error::IndexExists`]), and [`Tx::index_table`] finds the table
 //! that has an index of a name.
+//!
+//! **Statistics** (`docs/sql-statistics-plan.md`): [`Tx::analyze`] reads a table once and
+//! keeps its rows and, for each index, how many values its first column has, its first
+//! two together, and so on ([`Statistics`]), in a record of the table's own. No write
+//! of rows touches it, so it ages until the table is analysed again; the merge takes
+//! it unless the head changed it or dropped the table, and never refuses over it.
 
 mod catalog;
 mod handle;
@@ -102,6 +109,7 @@ mod index;
 mod lease;
 mod merge;
 mod schema;
+mod stats;
 mod store;
 mod value;
 
@@ -120,6 +128,7 @@ pub use merge::{
     worth_another_attempt,
 };
 pub use schema::{Collations, Column, DEFAULT_COLLATION, Index, MAX_NAME, TableDef};
+pub use stats::Statistics;
 pub use value::{Type, Value};
 
 use crate::block_store::BlockStore;
@@ -223,6 +232,7 @@ pub(crate) mod kind {
     pub(crate) const ROWS: u8 = 2;
     pub(crate) const INDEX: u8 = 3;
     pub(crate) const LARGE: u8 = 4;
+    pub(crate) const STATS: u8 = 5;
 }
 
 /// The key `[table u32][kind u8][part u24][low u64]`. `part` must be below `2^24`.
@@ -263,7 +273,12 @@ pub(crate) fn large_key(table: u32, column: u16, row: u64) -> RecordKey {
     key(table, kind::LARGE, u32::from(column), row)
 }
 
-/// Every key of a table, schema to large values.
+/// The key of a table's statistics, which [`Tx::analyze`] alone writes.
+pub(crate) fn stats_key(table: u32) -> RecordKey {
+    key(table, kind::STATS, 0, 0)
+}
+
+/// Every key of a table, schema to statistics.
 pub(crate) fn table_keys(table: u32) -> RangeInclusive<RecordKey> {
     let first = u128::from(table) << 96;
     RecordKey::from_u128(first)..=RecordKey::from_u128(first | ((1 << 96) - 1))

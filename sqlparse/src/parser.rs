@@ -399,6 +399,7 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword(Keyword::Drop) => self.parse_drop(),
             TokenKind::Keyword(Keyword::Alter) => self.parse_alter_table(),
             TokenKind::Keyword(Keyword::Commit | Keyword::Rollback) => self.parse_transaction_end(),
+            TokenKind::Ident { .. } if self.at_word("ANALYZE") => self.parse_analyze(explain),
             _ => Err(self.unexpected("a statement", self.peek())),
         };
         let statement = parsed?;
@@ -550,6 +551,27 @@ impl<'a> Parser<'a> {
             None
         };
         Ok((order_by, limit))
+    }
+
+    /// Parses `ANALYZE [table]` (`docs/sql-statistics-plan.md`, section 6).
+    /// `ANALYZE` is a contextual word, the word only as a statement's first
+    /// token, and the next token is it; nothing follows the name. After
+    /// `EXPLAIN` or `EXPLAIN ESTIMATE` it is refused, whatever follows, at
+    /// the word: the spelling is kept for a statement run with its counts.
+    fn parse_analyze(&mut self, explained: bool) -> Result<Statement, ParseError> {
+        let word = self.bump();
+        if explained {
+            return Err(ParseError::new(
+                "`EXPLAIN ANALYZE` is not supported",
+                word.span,
+            ));
+        }
+        if matches!(self.peek().kind, TokenKind::Eof | TokenKind::Semicolon) {
+            return Ok(Statement::Analyze(None));
+        }
+        Ok(Statement::Analyze(Some(
+            self.parse_qualified_name("a table name")?,
+        )))
     }
 
     /// Parses `COMMIT` or `ROLLBACK`, the bare word. The next token is one

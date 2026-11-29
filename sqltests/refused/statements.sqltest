@@ -67,5 +67,26 @@ test a-refused-statement-leaves-the-transaction-usable {
     @error Unsupported
     DROP TABLE t;
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
+}
+
+# What ANALYZE refuses (docs/sql-statistics-plan.md, section 6): a system table, as a
+# write to one is; a table that is not there; and a value, which no parameter uses.
+@setup t
+test analyze {
+    ANALYZE system.tables;
+            ^^^^^^^^^^^^^
+    @error Invalid "ANALYZE of a system table"
+    ANALYZE nope;
+            ^^^^
+    @error Name NoTable "nope"
+    ANALYZE "T";
+            ^^^
+    @error Name NoTable "T"
+    @params 1
+    ANALYZE t;
+    @error Parameter Unused ?1
+    @span none
+    SELECT * FROM system.statistics;
+    @rows {}
 }

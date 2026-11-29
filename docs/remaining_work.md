@@ -22,9 +22,13 @@ Of stage 5's three plans, the estimate plan (`docs/sql-estimate-plan.md`, every 
 November 2026) and the counts plan (`docs/sql-counts-plan.md`, every step: its steps 1 and 2
 on 28 November, `tables::Tx::index_count`, the load tool's `sql-costs`, and `WALK_FACTOR`
 measured and set at 64 at their gate; its steps 3 to 8 on 29 November, a count of a range
-read when a plan is made and the index by cost) are built; `docs/sql-statistics-plan.md`
-is not (section 1). The counts plan's step 6 gate was decided by the user the same day,
-everything kept as built (its Implementation notes). The
+read when a plan is made and the index by cost) are built, and so is the third,
+`docs/sql-statistics-plan.md` (every step, 29 November 2026: `ANALYZE`, `system.statistics`,
+and the planner reading a table's statistics in place of its guesses). The counts plan's
+step 6 gate was decided by the user the same day, everything kept as built (its
+Implementation notes), and so was the statistics plan's step 4 gate, its one plan made worse
+(a table read again) left for later (section 8, "A table read again is costed with no
+try"). The
 estimate plan's two gates (steps 2 and 3: the plans its rules moved, two and none) are in
 its Implementation notes, its rules kept as built by the user the same day. The proofs plan's two gates (steps 6 and 7: the join
 plans its rules moved) are listed in its Implementation notes, the rules built as written
@@ -43,7 +47,9 @@ that it is three, written and built in this order, each resting on those before 
 that the second's first two steps are built first of all (below). Built the same day: the
 counts plan's steps 1 and 2, and the estimate plan, every step (its Implementation
 notes); and on 29 November the counts plan's steps 3 to 8, its step 6 gate decided by
-the user the same day, everything kept as built. Left: the statistics plan.
+the user the same day, everything kept as built, and then the statistics plan, every
+step, its step 4 gate decided the same day, everything kept as built. Nothing of the stage
+is left; each plan lists what it leaves.
 
 1. **An estimate of any query** (`docs/sql-estimate-plan.md`), **built**. Every subquery's plan
    carries an estimate of its rows and its cost (`Estimate`, in `Node::Query`,
@@ -75,7 +81,7 @@ the user the same day, everything kept as built. Left: the statistics plan.
    positions handed to the read, a scan weighed against an index, a lookup's index by
    cost, a count as a filter conjunct's share, past `COUNTED_RANGES`, and a `count(*)`
    from the count (its section 15).
-3. **Statistics** (`docs/sql-statistics-plan.md`). For a table its rows, and for each
+3. **Statistics** (`docs/sql-statistics-plan.md`), **built**. For a table its rows, and for each
    index the values of its first column, its first two and so on: one record a table in
    `tables`, written by `Tx::analyze` alone, never by a write of rows, merged without
    ever refusing a commit. `ANALYZE [table]` gathers them and `system.statistics` shows
@@ -350,8 +356,12 @@ same day. The counts plan's step 6 gate was decided on 29 November 2026, everyth
 built: `COUNTED_ROWS` 1,000, the estimate plan's two rules (a set sized by its subquery's
 estimate, a correlated subquery's runs), the measurement (`src/sql/tests/costs.rs`) kept,
 and the estimate costing the plan's own pick on every table (its Implementation notes,
-step 6). What still waits for the user is the statistics plan's step 4 gate, when it is
-built.
+step 6). The statistics plan's step 4 gate was decided on 29 November 2026, everything kept
+as built: the one statement its statistics made slower (a join of one rate to a million
+orders, a table read again where a lookup was faster) left for later, `ROWS_A_VALUE` and the
+shares kept, the rows a value kept as a table grows (its assumption 3), and its two
+departures (`system.statistics`' `schema` column, and its measurement a test run by hand)
+kept (its Implementation notes, step 4).
 
 **The assumptions of `docs/sql-conditions-plan.md` (17) and of
 `docs/sql-planner-form-plan.md` (13)** were answered on 27 November 2026. Each plan was written
@@ -960,7 +970,13 @@ What has to be designed: where they are stored (`tables`, so a stored format and
 whether they are kept current by each write or gathered by a statement such as `ANALYZE` and
 left to age, and what the planner does with none. **A count of a range** (above) is the other
 half: with it the planner can ask an index how many rows a constant's range holds in place of
-guessing (built by `docs/sql-counts-plan.md`; the statistics are `docs/sql-statistics-plan.md`).
+guessing (built by `docs/sql-counts-plan.md`). **Built** by `docs/sql-statistics-plan.md` (29
+November 2026): `ANALYZE` keeps a table's rows and, for each index, the values of its first
+columns, in `tables`, left to age; the planner reads them for a column an index starts with,
+a range of points, a lookup's bound and a table with no index. It leaves statistics kept by
+each write or that say they are old, a sample or a histogram (a skewed column is weighed by
+its mean), an analysis that holds nothing in memory, a column no index starts with, a row's
+mean size, and a lookup's index chosen by statistics (its section 15).
 
 **`FULL JOIN`** (`docs/sql-joins-plan.md`, section 20 and assumption 6; the user, 25 November
 2026: `RIGHT` is in the joins plan, and `FULL` is wanted eventually). It parses, and is
@@ -1210,7 +1226,12 @@ user said it is closer to the hardware the system will run on.
   `sql_costs_part_two` (`src/sql/tests/costs.rs`) in a release build, results in
   `results/sql_costs_two_run1.txt` (its first statements), `sql_costs_two_run2.txt` and
   `sql_costs_two_run3.txt` (with the tables around `COUNTED_ROWS` and a set the two rules
-  weigh apart), and the development PC's beside them, `sql_costs_two_pc.txt`.
+  weigh apart), and the development PC's beside them, `sql_costs_two_pc.txt`. The
+  statistics plan's step 4 (29 November 2026): `~/db_work/db-statistics`, a copy of the tree
+  of that day, the ignored test `sql_costs_part_three` run twice by
+  `~/db_work/stats-run.sh`, results in `results/sql_costs_three_run1.txt` and
+  `sql_costs_three_run2.txt` (the second resets the process's peak memory before each
+  `ANALYZE`).
 - **`tables` and `tables-writers` print no runner counters**, so their syncs a commit are not
   counted; `commits` and `all` print them.
 - **Its disk varies a lot**: probe before and after each run with
@@ -1511,7 +1532,8 @@ them.
    cost", "`WALK_FACTOR` (16) is not measured"), **built**, its steps 1 and 2 first and the
    rest after the estimate plan, its step 6 gate decided, everything kept as built; and
    `docs/sql-statistics-plan.md` (the statistics, "Estimates from the tables' lengths
-   alone"), not built. Each lists what it leaves.
+   alone"), **built**, its step 4 gate decided, everything kept as built. Each lists what it
+   leaves.
 6. **Subqueries made joins.** Needs stage 2; stage 3 (a `NOT IN` needs both sides never NULL,
    and a join that keeps each outer row once is a plain join where the subquery's column is
    unique); and stage 5, for "where it is cheaper". "Correlated subqueries made joins"
@@ -1742,11 +1764,20 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   order, with a `LIMIT` that stops the loops and the order of the loops chosen with the `ORDER
   BY` in mind; a held table of only the columns the query names; a read of an index alone; and
   a join through the order of two indexes, merged, with no search for each row.
-- **Estimates from the tables' lengths alone**: no statistics, and no count of a range, so a
-  skewed column, a unique index of several columns and a narrow range are weighed by fixed
-  shares (section 5, "Statistics for the planner"). The shares of each form of conjunct,
+- **Estimates from the tables' lengths alone**: a table not analysed has no statistics, and
+  a range not counted is weighed by fixed shares (section 5, "Statistics for the planner"):
+  `ANALYZE` and the counts give a table numbers (`docs/sql-statistics-plan.md`,
+  `docs/sql-counts-plan.md`, built), but a skewed column is weighed by its mean, and a
+  column no index starts with by the guess. The shares of each form of conjunct,
   `ROWS_A_VALUE`, `ROW_BYTES`, `HOLD_BYTES` and `UNCOUNTED_ROWS` are not measured; the joins
-  plan's step 8 gate kept them.
+  plan's step 8 gate kept them, and the statistics plan's step 4 gate kept them again.
+- **A table read again is costed with no try** (`docs/sql-statistics-plan.md`, its step 4
+  gate, the user's decision of 29 November 2026 to leave it here): a later table held past
+  `HOLD_BYTES` is costed as its read for each outer row, with no `TRY` for each of its rows
+  tried against the outer row, which a held one pays. So a join of one rate to a million
+  orders of five statuses, analysed (200,000 rows a status), read `orders` again, a scan,
+  where the lookup was 1.57 to 1.59 times faster: the estimate gave the lookup 1,000,100 and
+  the scan 1,000,000. A fix moves the plans of statements not analysed too.
 - **No index made for a statement**: a join on a column with no index tries every held pair,
   10,000 rows against 10,000 some 10^8 conditions (section 5).
 - **A held table past `HOLD_BYTES` is read again** for every outer row; nothing goes to disk.

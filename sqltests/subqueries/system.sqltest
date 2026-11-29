@@ -28,6 +28,6 @@ test each-kind {
     SELECT count(*) FROM (SELECT * FROM system.tables WHERE schema = 'system') t;
     @columns "count(*)" INTEGER
     @rows {
-        4
+        5
     }
 }

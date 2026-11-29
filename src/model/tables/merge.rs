@@ -18,6 +18,12 @@
 //!      log does not read; it is taken. Each index it dropped loses its record; each it
 //!      added is taken from the proposal if the head left the table's rows record as in
 //!      the base, and is otherwise caught up (below).
+//!    - `Stats` (`docs/sql-statistics-plan.md`, section 5): where the merged tree has no
+//!      schema for the table, the entries before it replayed, the head dropped it, and
+//!      the entry is dropped from the stored log; where the head left the table's
+//!      statistics record as in the base, the proposal's is taken; where it changed it
+//!      (another analysis), the head's stays and the entry is dropped. It never
+//!      refuses, and it must come before the first `Table`, as `Alter` must.
 //!    - `Table`: the table's schema must be as in the base. A table an `Alter` of the
 //!      same log built an index on has none, or the log does not read: its rows must be
 //!      the base's for the index to be right.
@@ -94,7 +100,7 @@ use super::store::{Shape, Stored};
 use super::value::Cell;
 use super::{
     CATALOG, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog, index_key,
-    large_key, rows_key, schema_key, sequence_key, table_keys,
+    large_key, rows_key, schema_key, sequence_key, stats_key, table_keys,
 };
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
@@ -416,6 +422,13 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>, function: &Tables) -> Result<D
                     built.insert(table);
                 }
             }
+            LogEntry::Stats { table } => {
+                // The handle writes every `Stats` before the first `Table`.
+                if current.is_some() {
+                    return Err(unreadable());
+                }
+                return replay_stats(merge, table);
+            }
             LogEntry::Table { table } => {
                 if built.contains(&table) {
                     return Err(unreadable());
@@ -456,6 +469,24 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>, function: &Tables) -> Result<D
     }
     merge.take(STAMP)?;
     Ok(Decision::Merge)
+}
+
+/// Replays `Stats(table)`, as the module's documentation gives it. The table is looked
+/// for on the merged tree, not the head: one created and analysed in one transaction is
+/// in neither the base nor the head, and its `Create` was replayed before.
+fn replay_stats<S: BlockStore>(
+    merge: &mut Merge<'_, S>,
+    table: u32,
+) -> Result<Replayed<LogEntry>, Stop> {
+    if catalog::schema(&*merge, table)?.is_none() {
+        return Ok(Replayed::Drop);
+    }
+    let key = stats_key(table);
+    if !merge.unchanged(key)? {
+        return Ok(Replayed::Drop);
+    }
+    merge.take(key)?;
+    Ok(Replayed::Keep)
 }
 
 /// Takes the catalog, the table ids and the schema count from the proposal, if the

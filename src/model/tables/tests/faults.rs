@@ -17,6 +17,13 @@
 //! client whose table an alter changed since its base is a serialization failure of the
 //! table.
 //!
+//! A row client analyses a table too, now and then, by a generator of its own so that
+//! the rest is drawn as before (`docs/sql-statistics-plan.md`, section 5): its commit
+//! is answered as its rows are, never refused over the statistics, and after every
+//! commit the head's statistics of each table are the last accepted analysis', where
+//! none was accepted after its base, whatever row commits, builds and columns added
+//! merged beside it.
+//!
 //! The merge runs with the cache of probed rows in one seed and without it in the other.
 
 use std::cmp::Ordering;
@@ -28,7 +35,8 @@ use crate::magoi::{self, CommitRejection, Head};
 use crate::model::named;
 use crate::model::tables::merge::Tables;
 use crate::model::tables::{
-    self, Collations, Column, Db, Error, Index, Rejection, Table, TableDef, Tx, Type, Value,
+    self, Collations, Column, Db, Error, Index, Rejection, Statistics, Table, TableDef, Tx, Type,
+    Value,
 };
 use crate::partition::Registry;
 use crate::test_support::{Rng, client_cluster_with, client_partition, client_settings};
@@ -351,10 +359,45 @@ fn by(positions: &[usize], a: &Row, b: &Row) -> Ordering {
 
 /// Checks the head against the model: every row, its version, and every index in
 /// order.
-fn check(db: &Db<Sim>, head: Head, model: &Model, schemas: &[Schema], context: &str) {
+fn check(
+    db: &Db<Sim>,
+    head: Head,
+    model: &Model,
+    schemas: &[Schema],
+    stats: &[Option<Statistics>],
+    context: &str,
+) {
     let view = db.view_at(head.index).unwrap();
-    for ((name, rows), schema) in ["a", "b"].iter().zip(model).zip(schemas) {
+    for (((name, rows), schema), want) in ["a", "b"].iter().zip(model).zip(schemas).zip(stats) {
         let t = view.table(name).unwrap().unwrap();
+        // The last accepted analysis' statistics: the three first indexes, which no
+        // client drops, as it found them; the extra index's as it found them, or none
+        // where it was built or dropped since.
+        let got = view.statistics(&t).unwrap();
+        assert_eq!(
+            got.is_some(),
+            want.is_some(),
+            "{context}: {name}'s statistics"
+        );
+        if let (Some(got), Some(want)) = (got, want) {
+            assert_eq!(got.rows(), want.rows(), "{context}: {name}'s statistics");
+            for index in [
+                format!("{name}_k"),
+                format!("{name}_name"),
+                format!("{name}_name_k"),
+            ] {
+                assert_eq!(
+                    got.values(&index),
+                    want.values(&index),
+                    "{context}: {index}"
+                );
+            }
+            let extra = extra_name(name);
+            assert!(
+                got.values(&extra).is_none() || got.values(&extra) == want.values(&extra),
+                "{context}: {extra}"
+            );
+        }
         let got: BTreeMap<u64, Vec<Value>> =
             view.rows(&t, 0).unwrap().map(Result::unwrap).collect();
         let want: BTreeMap<u64, Vec<Value>> =
@@ -397,6 +440,10 @@ struct Counts {
     in_doubt: u64,
     alters: u64,
     builds_merged: u64,
+    /// Analyses accepted, taken off the head, and left for a newer one the head had.
+    analyses: u64,
+    analyses_merged: u64,
+    analyses_lost: u64,
 }
 
 /// Checks a row commit's answer against the model, and applies an accepted one.
@@ -576,6 +623,11 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
     tx.commit().unwrap();
     let mut counts = Counts::default();
     let mut down: Option<usize> = None;
+    // The analyses, drawn apart from the rest: the last accepted of each table, and the
+    // head it was committed at.
+    let mut analyses = Rng::new(seed.wrapping_mul(7919).wrapping_add(17));
+    let mut stats: Vec<Option<Statistics>> = vec![None, None];
+    let mut last_analysis = [0u64; 2];
     for round in 0..25 {
         // The tables as the head has them, and ids for the round, while every
         // partition server it needs is up.
@@ -591,7 +643,8 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
         let clients = 2 + rng.below(3) as usize;
         // One round in three has a client that alters.
         let altering = rng.one_in(3).then(|| rng.below(clients as u64) as usize);
-        let mut txs: Vec<(Tx<Sim>, Work)> = (0..clients)
+        type Analysed = Option<(usize, Statistics)>;
+        let mut txs: Vec<(Tx<Sim>, Work, Analysed)> = (0..clients)
             .map(|i| {
                 let mut tx = db.begin().unwrap();
                 let work = if altering == Some(i) {
@@ -599,12 +652,16 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
                 } else {
                     Work::Rows(client(&mut tx, &tables, &schemas, &mut rng))
                 };
-                (tx, work)
+                let analysed = (altering != Some(i) && analyses.one_in(3)).then(|| {
+                    let t = analyses.below(2) as usize;
+                    (t, tx.analyze(&tables[t]).unwrap())
+                });
+                (tx, work, analysed)
             })
             .collect();
         let mut altered = [false, false];
         while !txs.is_empty() {
-            let (tx, work) = txs.swap_remove(rng.below(txs.len() as u64) as usize);
+            let (tx, work, analysed) = txs.swap_remove(rng.below(txs.len() as u64) as usize);
             let context = format!("seed {seed} round {round}");
             // A fault before the commit: a partition server stops or starts again
             // (the primary, one time in three); or the majority is lost, so that the
@@ -638,6 +695,7 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
                 c.network.run_for(Duration::from_secs(1));
                 result = db.partition().resume(pending);
             }
+            let accepted = result.as_ref().ok().copied();
             let wrote = match &work {
                 Work::Rows(touched) => {
                     let wrote = !touched.is_empty();
@@ -667,9 +725,24 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
                     true
                 }
             };
-            if wrote {
+            let analysed = match (accepted, analysed) {
+                (Some(head), Some((t, found))) => {
+                    counts.analyses += 1;
+                    if last_analysis[t] > base.index {
+                        // The head analysed the table since: its record stays.
+                        counts.analyses_lost += 1;
+                    } else {
+                        counts.analyses_merged += u64::from(head.index > base.index + 1);
+                        stats[t] = Some(found);
+                        last_analysis[t] = head.index;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if wrote || analysed {
                 let head = db.view().unwrap().head();
-                check(&db, head, &model, &schemas, &context);
+                check(&db, head, &model, &schemas, &stats, &context);
             }
         }
     }
@@ -692,6 +765,9 @@ fn clients_on_tables_with_faults_against_a_model() {
         totals.in_doubt += counts.in_doubt;
         totals.alters += counts.alters;
         totals.builds_merged += counts.builds_merged;
+        totals.analyses += counts.analyses;
+        totals.analyses_merged += counts.analyses_merged;
+        totals.analyses_lost += counts.analyses_lost;
     }
     // The test is worth its time only if each answer came up.
     assert!(totals.merged > 10, "{totals:?}");
@@ -700,4 +776,6 @@ fn clients_on_tables_with_faults_against_a_model() {
     assert!(totals.in_doubt > 0, "{totals:?}");
     assert!(totals.alters > 5, "{totals:?}");
     assert!(totals.builds_merged > 0, "{totals:?}");
+    assert!(totals.analyses_merged > 3, "{totals:?}");
+    assert!(totals.analyses_lost > 0, "{totals:?}");
 }

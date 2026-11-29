@@ -81,6 +81,20 @@ pub(in crate::sql) struct Reach {
     pub(in crate::sql) ranges: usize,
     pub(in crate::sql) unique: bool,
     pub(in crate::sql) set: Option<(usize, f64)>,
+    /// What its ranges hold to points, where statistics can give its rows
+    /// (`docs/sql-statistics-plan.md`, section 8).
+    pub(in crate::sql) pointed: Option<Pointed>,
+}
+
+/// What a read's ranges hold to points (`docs/sql-statistics-plan.md`, section 8): its
+/// index, how many of the index's first columns have points, and the places among the
+/// conjuncts given of those that give them, which the rows a value of those columns, as
+/// analysed, stand for. None is made for row points or a set, which the shares weigh.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) struct Pointed {
+    pub(in crate::sql) index: String,
+    pub(in crate::sql) columns: usize,
+    pub(in crate::sql) answered: Vec<usize>,
 }
 
 impl Picked {
@@ -137,6 +151,7 @@ pub(in crate::sql) fn pick_at(
         walk,
         ranges,
         unique,
+        pointed,
     } = candidates.swap_remove(at);
     let fixed = (walk.points.iter().enumerate())
         .filter(|(_, points)| points.len() == 1)
@@ -155,6 +170,7 @@ pub(in crate::sql) fn pick_at(
         ranges: ranges.len(),
         unique,
         set: None,
+        pointed,
     };
     Picked {
         access: Access::Index { index, ranges, ids },
@@ -192,6 +208,7 @@ fn made_pick(
         ranges: looked.ranges,
         unique: looked.unique,
         set,
+        pointed: looked.pointed.clone(),
     };
     Some(Picked {
         access: Access::Made {
@@ -240,6 +257,8 @@ pub(in crate::sql) struct Candidate {
     pub(in crate::sql) ranges: Vec<Range>,
     /// A unique index with a point on every column: each range holds one row at most.
     pub(in crate::sql) unique: bool,
+    /// What its ranges hold to points, as [`Reach::pointed`] has it.
+    pub(in crate::sql) pointed: Option<Pointed>,
 }
 
 impl Candidate {
@@ -295,6 +314,39 @@ pub(in crate::sql) fn answered_points(
         .collect()
 }
 
+/// What `candidate`'s ranges hold to points (`docs/sql-statistics-plan.md`, section 8):
+/// its walk's columns with points and every conjunct it answers on them, those that give
+/// the points and each bound that cut them (`met_points`), which the rows a value of those
+/// columns stand for; a bound on the next column is weighed after. `None` where it has
+/// none, or row points.
+fn pointed_of(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+    candidate: &Candidate,
+) -> Option<Pointed> {
+    let walk = &candidate.walk;
+    if walk.points.is_empty() || !walk.joint.is_empty() {
+        return None;
+    }
+    let columns = table.columns();
+    let at = (table.indexes().find(|ix| ix.name() == candidate.index))
+        .map_or_else(Vec::new, |index| positions(index, columns));
+    let answered = (walk.answered.iter().copied())
+        .filter(|&a| {
+            usable_at(conjuncts[a], start, columns, collations)
+                .and_then(|u| at.iter().position(|&c| c == Some(u.column)))
+                .is_some_and(|p| p < walk.points.len())
+        })
+        .collect();
+    Some(Pointed {
+        index: candidate.index.clone(),
+        columns: walk.points.len(),
+        answered,
+    })
+}
+
 /// The walk of each index the handle can open over `conjuncts`, as [`candidates`] gives
 /// them, a made read aside.
 fn walks(
@@ -317,12 +369,14 @@ fn walks(
             continue;
         };
         let rank = Rank::of(index, &walk);
-        let candidate = Candidate {
+        let mut candidate = Candidate {
             index: index.name().to_string(),
             ranges: ranges(&walk),
             unique: rank.unique_whole,
             walk,
+            pointed: None,
         };
+        candidate.pointed = pointed_of(table, start, collations, conjuncts, &candidate);
         ranked.push((rank, candidate));
     }
     // Best first; the sort is stable, so the first of equal ranks stays first.
@@ -1989,6 +2043,9 @@ pub(in crate::sql) struct Looked {
     pub(in crate::sql) ranges: usize,
     /// Whether it reads a set's points.
     pub(in crate::sql) set: bool,
+    /// What its ranges hold to points, as [`Reach::pointed`] has it, the places among
+    /// the conjuncts it was looked at over: none with a set.
+    pub(in crate::sql) pointed: Option<Pointed>,
 }
 
 /// The index a lookup of `table`, whose columns start at `start` in the joined row,
@@ -2049,6 +2106,16 @@ fn best(
         .iter()
         .map(|&i| templates[i].clone().expect("a template taken"))
         .collect();
+    // The walk takes the points of each first column first, one template each.
+    let pointed = (shape.points > 0 && !shape.set).then(|| {
+        let mut answered = shape.taken[..shape.points].to_vec();
+        answered.sort_unstable();
+        Pointed {
+            index: index.name().to_string(),
+            columns: shape.points,
+            answered,
+        }
+    });
     Some(Looked {
         index: index.name().to_string(),
         outer: templates.iter().any(Template::has_outer),
@@ -2057,6 +2124,7 @@ fn best(
         unique: rank.unique_whole,
         ranges: shape.ranges,
         set: shape.set,
+        pointed,
     })
 }
 

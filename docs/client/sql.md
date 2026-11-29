@@ -2,7 +2,8 @@
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
 It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
-`DROP INDEX`; queries, `SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>]
+`DROP INDEX`; `ANALYZE`, which keeps statistics of a table for the planner (section 4);
+queries, `SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>]
 [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET
 <offset>]]`, on tables of the partition and system tables, which read the schema as
 rows, several joined by a comma, `CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`
@@ -18,7 +19,8 @@ text, reads through that index, and one whose `ORDER BY` an index holds, with a
 `LIMIT`, can read in that index's order and stop; any other reads its whole table. Of
 two indexes that could, a rule picks one, and on a table of 1,000 rows or more a count of
 the rows each one's ranges hold picks the cheaper, weighing an index that holds the
-`ORDER BY` beside them (section 4, "Reading through an index"). Its
+`ORDER BY` beside them, as do the statistics of a table analysed (section 4, "Reading
+through an index"). Its
 conditions are rewritten before the read is chosen: an `OR` of points of one column is
 an `IN`, an `OR`'s common factor is taken out, a condition is inferred through an
 equality of two columns, and a `HAVING` on a key is a condition of the `WHERE` (section
@@ -52,7 +54,10 @@ November 2026) were not run as snippets: the tests of `src/sql/tests/estimates.r
 the script file `sqltests/explain/estimates.sqltest` hold every line and number shown.
 Nor were the counts and the picks by cost (section 4, "Reading through an index", and
 its part on joins, 29 November 2026): the tests of `src/sql/tests/numbers.rs` hold each
-example and number given.
+example and number given. `ANALYZE`, `system.statistics` and what the planner takes of
+statistics (29 November 2026) were run as snippets for the statement and the system
+table, and the numbers by the tests of `src/sql/tests/statistics.rs` and the script files
+`sqltests/schema/analyze.sqltest` and `sqltests/explain/estimates.sqltest`.
 
 ## 1. The model
 
@@ -151,7 +156,7 @@ through the unique key's index, `users_name_key`.
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run; for `EXPLAIN ESTIMATE <statement>`, the same with the planner's numbers (section 4, "`EXPLAIN`"). |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another), and under `EXPLAIN ESTIMATE` of every table; and, of a table of 1,000 rows or more (`COUNTED_ROWS`), counts of the ranges an index would read (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another), and under `EXPLAIN ESTIMATE` of every table; beside each length, the table's statistics (`Tx::statistics`, one record read whole, `None` for a table never analysed; section 4, "`ANALYZE`"); and, of a table of 1,000 rows or more (`COUNTED_ROWS`), counts of the ranges an index would read (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
@@ -163,7 +168,7 @@ through the unique key's index, `users_name_key`.
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
 | `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own. |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `ANALYZE` of a system table, `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
 | `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
@@ -506,11 +511,25 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
   outermost table first. `FROM` is cut at each `LEFT` and `RIGHT` join into runs of
   inner-joined tables, and the planner orders each run's tables by an estimate of the
   rows each order reads, from each table's length, read when the plan is made (the
-  length of its first index; 1,000 for a table with no index; a system table's rows,
-  counted; a subquery in `FROM`'s rows as its own estimate gives them, "Subqueries") and
-  a share of rows assumed for each form of conjunct: there are no
-  statistics, so a column whose rows are nearly all of one value is weighed as though
-  they were spread. **On a table of 1,000 rows or more its own conditions of constants are
+  length of its first index; for a table with no index the rows its statistics hold, or
+  1,000 not analysed; a system table's rows, counted; a subquery in `FROM`'s rows as its
+  own estimate gives them, "Subqueries") and a share of rows assumed for each form of
+  conjunct, by how many values a column is taken to have: the table's length for the one
+  column of a unique index, else a tenth of it. **A table analysed** (`ANALYZE`) has
+  numbers in place of that tenth and of the shares a read of points takes
+  (`docs/sql-statistics-plan.md`, section 8): a column an index starts with has the
+  table's length over the rows a value of that index's first column as analysed (`R /
+  V`), the first such index in the order defined, so that a status of 5 values among
+  50,000 rows is 5 values, not 5,000; a read whose ranges hold an index's first columns to
+  points of values known when it opens (constants, a captured value, a subquery's) takes
+  for each range the rows a value of those columns as analysed, times what a bound on the
+  next column weighs; and a lookup whose values are another table's columns keeps the
+  shares, no more than those rows a value. **The rows a value are kept, not the number of
+  values**: a table grown since its analysis is taken to have as many rows a value as it
+  had, and so more values, which is right for a key of another table and wrong for a
+  status. Statistics hold no histogram: a column whose rows are nearly all of one value is
+  weighed by its mean, as though they were spread, and a table not analysed by the
+  guesses. **On a table of 1,000 rows or more its own conditions of constants are
   counted** ("Reading through an index"): the rows its read holds are then the count of its
   ranges, which stands in place of the shares of the conjuncts the read answers, for what
   the read costs, the rows a held table holds and the rows it gives each outer row. Where
@@ -1296,6 +1315,12 @@ conjuncts, and finds those an index can answer:
   (a subquery's value, a set) and a lookup of a join keep the rule. A count is made each
   time a plan is, and searches the index as the read then does again; on a table that
   short its search would be most of what the statement reads.
+- **By cost, on a table analysed** (`docs/sql-statistics-plan.md`, assumption 8): a table
+  `ANALYZE` has statistics of is picked by cost as a counted one is, whatever its length,
+  each candidate not counted weighed by the rows a value of the columns its ranges hold to
+  points (the part on joins). A count stands where one is made; a unique index with a
+  point on every column keeps its one row a range. A made read's and a lookup's index stay
+  the rule's, their rows estimated from the statistics.
 - **What leaves the `WHERE`**: each conjunct the ranges answer: every conjunct of
   points of each column that has points, and every bound there that cut them, a
   `LIKE`'s aside; every bound on the range's column but a `LIKE`'s, the looser ones too
@@ -1680,10 +1705,46 @@ name is unique in the database. **The index of a primary key, or of a `UNIQUE` o
 constraint, short of dropping its table. One that `CREATE UNIQUE INDEX` made is
 dropped like any other. The Rust API drops them all.
 
+**`ANALYZE [table]`** (`docs/sql-statistics-plan.md`): reads every row of the table, or
+with no name of every table of the partition in the order of their names, and keeps its
+**statistics** (`tables::Tx::analyze`, [`tables.md`](tables.md) section 5): its rows, and
+for each index how many values its first column has, its first two together, and so on,
+by the index's order (two names one value under `nocase`, a NULL equal to a NULL).
+`system.statistics` shows them (section 7), and the planner reads them when it makes a
+plan ("Reading through an index", and the part on joins).
+
+- **It gives no rows**, as a schema statement does, and changes no row: `rows_changed()`
+  is 0. It writes one record a table, in the statement's transaction, committed or
+  dropped with the rest: a transaction dropped leaves nothing.
+- **What it reads**: every row of the table, holding each row's values in the columns an
+  index names in memory, large values among them, for the length of the statement.
+- **Statistics age.** No insert, update or delete keeps them; they are as the last
+  `ANALYZE` of the table left them until the next. An index made since has none, and a
+  dropped one's are gone; `DROP TABLE` takes them with the table. Run `ANALYZE` again
+  when a table has changed much.
+- **Its refusals**: a table not there is `Name` (`NoTable`), found by the rule of names; a
+  system table is `Invalid`, `ANALYZE of a system table`, its span the qualified name; any
+  parameter is a value no parameter uses. `ANALYZE` is the word only as a statement's
+  first word (`analyze` is a name anywhere else), and nothing follows the name.
+  **`EXPLAIN ANALYZE` does not parse**, whatever follows it: `EXPLAIN ANALYZE` is kept
+  for a statement run with what each step read, which is not built.
+
+```rust
+let mut tx = db.begin()?;
+sql::execute(&mut tx, &sql::prepare("ANALYZE users")?, &params)?;
+let statistics = sql::execute(
+    &mut tx,
+    &sql::prepare("SELECT index_name, column_count, value_count FROM system.statistics")?,
+    &params,
+)?;
+tx.commit()?;
+```
+
 **`EXPLAIN statement`**: the plan of any statement the layer runs, as text
 (`docs/sql-explain-plan.md`). `EXPLAIN` is the word only as a statement's first word, so
 `explain` is a name anywhere else; it is taken once (`EXPLAIN EXPLAIN ...` does not parse)
-and SQLite's `EXPLAIN QUERY PLAN` is a parse error.
+and SQLite's `EXPLAIN QUERY PLAN` is a parse error, and so is `EXPLAIN ANALYZE`, whatever
+follows it ("`ANALYZE`", above).
 
 - **It runs nothing.** The statement is planned as `execute` would plan it, which reads
   the schemas and the tables' lengths `create_plan` reads (section 3), and under `EXPLAIN
@@ -1798,10 +1859,11 @@ name anywhere else. The numbers are whole, rounded up, in rows walked (a row of 
 | `estimate: <n> rows, cost <c>` | Under a `join` and a compound: the rows the block gives and what one run costs |
 
 `<from>` is `guessed`, a length or a share taken, `unique`, one row for each range of a
-unique index with a point on every column, or `counted`, the rows its ranges hold by a
+unique index with a point on every column, `counted`, the rows its ranges hold by a
 count made when the plan was ("Reading through an index"; a read in an index's order
 that stops early says `guessed`, its rows the window over the share kept, and one that
-reads every row its ranges hold keeps their word). What a read costs: a scan its table's length;
+reads every row its ranges hold keeps their word), or `statistics`, the rows a value of
+the columns its ranges hold to points, from the table's statistics (`ANALYZE`). What a read costs: a scan its table's length;
 an index's ranges a search each, 100, and each row they gather 64, the table's length at
 most; a held table its read and 0.3 for each held row tried against each outer row. A
 block under `EXISTS`, or with a `LIMIT` and no sort key, grouping or `DISTINCT`, costs
@@ -2549,8 +2611,9 @@ drop(tx);
 
 ## 7. The system tables
 
-`system.tables`, `system.columns`, `system.indexes` and `system.index_columns`, read
-by a query as a table of the partition is, with a column list, an alias and a `WHERE`:
+`system.tables`, `system.columns`, `system.indexes`, `system.index_columns` and
+`system.statistics`, read by a query as a table of the partition is, with a column list,
+an alias and a `WHERE`:
 `SELECT name FROM system.tables WHERE schema = ''` lists the partition's tables. Their
 TEXT columns have the collation `binary`.
 
@@ -2612,20 +2675,41 @@ drop(tx);
 | `position` | INTEGER NOT NULL | From 1, in the index's order |
 | `column_name` | TEXT NOT NULL | |
 
+**`system.statistics`** (`docs/sql-statistics-plan.md`, section 7), a row for each number
+an analysis kept (section 4, "`ANALYZE`"), none for a table never analysed: for each
+table analysed, by name, its own row, then for each index the analysis saw, in the order
+defined, a row for its first column, its first two together, and so on:
+
+| Column | Type | Holds |
+| --- | --- | --- |
+| `schema` | TEXT NOT NULL | Always the empty string |
+| `table_name` | TEXT NOT NULL | |
+| `index_name` | TEXT | The index, NULL for the table's own row |
+| `column_count` | INTEGER | How many of the index's first columns the row is about, NULL for the table's own row |
+| `row_count` | INTEGER NOT NULL | The table's rows when it was analysed |
+| `value_count` | INTEGER | How many values those columns had then, NULL for the table's own row |
+
+So a table `users` of 6 rows with an index on `(city, age)` of 3 cities and 4 pairs gives,
+beside its key's row, `('', 'users', NULL, NULL, 6, NULL)`, `('', 'users',
+'users_city_age', 1, 6, 3)` and `('', 'users', 'users_city_age', 2, 6, 4)`. It shows what the last analysis kept, which rows
+written since leave as they were; an index made since has no row until the table is
+analysed again.
+
 - **They show what the Rust API shows**: live columns only, no dropped column, no
   fill value, no id. A table made through the Rust API is there as one made through
   SQL is.
 - **They are the transaction's own view**: a table it created is there before the
   commit, and one it dropped is gone.
-- **They list themselves**: `system.tables` has a row for each of the four,
+- **They list themselves**: `system.tables` has a row for each of the five,
   `system.columns` one for each of their columns. A database with no tables still
   gives rows.
 - **A read is not guarded.** Its rows are not checked at the commit: a transaction that
   read `system.indexes` and then wrote rows commits beside a change of schema it did
   not see. A transaction that reads a system table and then changes a schema is
   covered, since every change of schema conflicts with every other.
-- **What a read costs**: `system.tables` reads the catalog; the other three read every
-  table's schema record, at each read. A `WHERE` is applied to rows already made.
+- **What a read costs**: `system.tables` reads the catalog; the other four read every
+  table's schema record, at each read, and `system.statistics` each table's statistics
+  record besides. A `WHERE` is applied to rows already made.
 - **The order of the rows** is this build's: schema, then name, then position. A
   query with no `ORDER BY` promises none, but a `LIMIT` alone takes them in that order,
   which is a system table's row id order.
@@ -2762,7 +2846,7 @@ rows 1, 2 and 3:
   value (a select item, a sort key, a key, an argument).
 - More of joins: `FULL JOIN`, `USING`, `NATURAL`, a parenthesised join, `UPDATE ...
   FROM` and `DELETE ... USING`, and a test of equality that takes two NULLs as equal;
-  statistics for the estimate; an index made for a statement, so that a join with no
+  an index made for a statement, so that a join with no
   index on its column tries every pair; a table moved across a `RIGHT` join; an
   expression over outer columns, or a `LIKE` pattern from an outer row, as a range's
   value; lookups kept by their values; a join's `ORDER BY` read in an index's order; an
@@ -2789,6 +2873,13 @@ rows 1, 2 and 3:
   conjunct evaluated first (its conjuncts are evaluated as written); a sort's and a
   grouping's cost; a count as the share of a conjunct left in the filter; a read in an
   index's order weighed for a join's first table.
+- More of statistics (`docs/sql-statistics-plan.md`, section 15): statistics kept by each
+  write, or that say they are old, or an analysis the layer starts itself; a sample or a
+  histogram of an index's values, for a skewed column whose value is not known when the
+  plan is made (half a table of one value is weighed by the mean); an analysis that does
+  not hold the indexed columns in memory; the values of a column no index starts with; a
+  row's mean size; a lookup's and a made read's index chosen by statistics; `ANALYZE` of
+  an index or a schema, as SQLite takes.
 - `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
 - Dropping a constraint: nothing drops a primary key's or a unique key's index short of
   dropping the table, and so a column a key names cannot be dropped through SQL.

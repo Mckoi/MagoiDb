@@ -443,7 +443,7 @@ fn the_lengths_a_plan_reads() {
 #[test]
 fn a_compound_in_the_estimate() {
     use crate::sql::plan::choose::UNCOUNTED_ROWS;
-    use crate::sql::plan::numbers::gather;
+    use crate::sql::plan::numbers::gather_tx as gather;
     let (_c, _magoi, db) = setup_tables("sql_join_order_union");
     let mut tx = db.begin().unwrap();
     for text in [
@@ -552,4 +552,42 @@ fn the_estimate_counts_a_condition_once() {
             assert_eq!(chain_off, ring_on, "{order:?}");
         }
     }
+}
+
+/// The statistics plan's opening (`docs/sql-statistics-plan.md`): `orders`, 50,000 rows of
+/// 5 statuses with an index on `status`, and `rates`, 5 rows, `status` unique. Not
+/// analysed, `orders` is taken to have a tenth of its length as values of `status`, 10
+/// rows a rate, and is looked up for each rate; analysed, 10,000 rows a rate, and it is
+/// read once and held.
+#[test]
+fn statistics_move_the_openings_join() {
+    use crate::model::tables::Statistics;
+    use crate::sql::plan::Analysed;
+    let (_c, _magoi, db) = setup_tables("sql_join_order_statistics");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE rates (status TEXT PRIMARY KEY, rate REAL)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT)",
+        "CREATE INDEX orders_status ON orders (status)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let text = "SELECT * FROM rates r JOIN orders o ON o.status = r.status";
+    let lengths = [5, 50_000];
+    let got = loops(&tx, text, &chosen(&lengths));
+    assert_eq!(got, [("rates".into(), "held"), ("orders".into(), "lookup")]);
+    let orders = Statistics::given(
+        50_000,
+        &[("orders_pkey", &[50_000]), ("orders_status", &[5])],
+    );
+    let analysed = Choices {
+        statistics: Some(Analysed::Given(vec![None, Some(orders)])),
+        ..chosen(&lengths)
+    };
+    let got = loops(&tx, text, &analysed);
+    assert!(
+        got.iter()
+            .all(|(name, read)| name != "orders" || *read == "held"),
+        "{got:?}"
+    );
 }

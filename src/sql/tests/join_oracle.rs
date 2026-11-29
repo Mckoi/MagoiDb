@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, indexes, row_conjunct};
-use super::support::{Facts, check_known};
+use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -1210,6 +1210,11 @@ struct Seen {
     counted: usize,
     two_candidates: usize,
     counted_against_written: usize,
+    /// Statements planned again after `ANALYZE` against the order written
+    /// (`docs/sql-statistics-plan.md`, section 12), and those whose plan read a table's
+    /// rows from its statistics.
+    analysed_against_written: usize,
+    analysed_met: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1265,6 +1270,10 @@ fn a_join_gives_what_its_reference_gives() {
     let mut extra = Rng::new(707 ^ 0x5eed);
     let mut tx = db.begin().unwrap();
     let tables = tables_of(&mut tx, &mut rng);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut with_statistics = analysed(&db);
+    let mut share = Rng::new(ANALYSED_SEED);
     let mut seen = Seen::default();
     for round in 0..700 {
         let mut g = Gen { rng: &mut rng };
@@ -1604,6 +1613,19 @@ fn a_join_gives_what_its_reference_gives() {
                 }
                 seen.two_candidates += usize::from(plans[1] != plans[2]);
             }
+            // A share planned again after `ANALYZE`, as chosen, against the order written.
+            if share.one_in(3) {
+                note::analysed_reads();
+                let atx = &mut with_statistics;
+                let plan = sql::create_plan(atx, &prepared, &Params::new()).unwrap();
+                seen.analysed_met += usize::from(note::analysed_reads() > 0);
+                super::support::check_text(&plan);
+                let got = result(exec::run_held(atx, plan, WALK_FACTOR, HOLD_BYTES), &text);
+                if let (Ok(a), Ok(b)) = (&got, &written) {
+                    assert_eq!(sorted(a.clone()), sorted(b.clone()), "{text}: analysed");
+                    seen.analysed_against_written += 1;
+                }
+            }
             if let (Ok(a), Ok(b)) = (&chosen, &written) {
                 assert_eq!(
                     sorted(a.clone()),
@@ -1686,6 +1708,10 @@ fn a_join_gives_what_its_reference_gives() {
     );
     assert!(
         seen.counted > 300 && seen.two_candidates > 25 && seen.counted_against_written > 500,
+        "{seen:?}"
+    );
+    assert!(
+        seen.analysed_against_written > 50 && seen.analysed_met > 30,
         "{seen:?}"
     );
     facts.require("join_oracle", &["not null", "unique", "one row", "order"]);

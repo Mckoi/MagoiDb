@@ -459,6 +459,12 @@ impl Writer {
                 let line = format!("drop index {} on {}", name(index), name(table.name()));
                 self.plain(depth, line);
             }
+            Node::Analyze { tables } => {
+                self.plain(depth, "analyze");
+                for table in tables {
+                    self.plain(depth + 1, format!("table: {}", name(table.name())));
+                }
+            }
             Node::Nothing => self.plain(depth, "nothing"),
         }
     }

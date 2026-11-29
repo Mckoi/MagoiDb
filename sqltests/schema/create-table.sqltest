@@ -31,6 +31,12 @@ test columns-of-each-type {
         'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
         'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
         'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'statistics', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'statistics', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'statistics', 3, 'index_name', 'TEXT', TRUE, 'binary'
+        'system', 'statistics', 4, 'column_count', 'INTEGER', TRUE, NULL
+        'system', 'statistics', 5, 'row_count', 'INTEGER', FALSE, NULL
+        'system', 'statistics', 6, 'value_count', 'INTEGER', TRUE, NULL
         'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
         'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
     }
@@ -100,6 +106,7 @@ test if-not-exists {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }
@@ -147,7 +154,7 @@ test refusals {
                  ^^^^^
     @error Name NoSchema "other"
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
 }
 
 test constraint-names-taken {
@@ -188,6 +195,12 @@ test what-a-constraint-name-and-a-key-collation-accept {
         'system', 'indexes', 5, 'is_primary', 'BOOLEAN', FALSE, NULL
         'system', 'indexes', 6, 'is_constraint', 'BOOLEAN', FALSE, NULL
         'system', 'indexes', 7, 'has_prefix', 'BOOLEAN', FALSE, NULL
+        'system', 'statistics', 1, 'schema', 'TEXT', FALSE, 'binary'
+        'system', 'statistics', 2, 'table_name', 'TEXT', FALSE, 'binary'
+        'system', 'statistics', 3, 'index_name', 'TEXT', TRUE, 'binary'
+        'system', 'statistics', 4, 'column_count', 'INTEGER', TRUE, NULL
+        'system', 'statistics', 5, 'row_count', 'INTEGER', FALSE, NULL
+        'system', 'statistics', 6, 'value_count', 'INTEGER', TRUE, NULL
         'system', 'tables', 1, 'schema', 'TEXT', FALSE, 'binary'
         'system', 'tables', 2, 'name', 'TEXT', FALSE, 'binary'
     }

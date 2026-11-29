@@ -28,8 +28,10 @@ orders' rows for one rate, as the estimate takes them
   planner looks orders up for each rate; at 10,000 it holds or scans it
 ```
 
-**Status:** written on 28 November 2026; nothing is built, and it waits for the two plans
-before it. It was first written as one plan for the whole stage. You were asked that day
+**Status:** written on 28 November 2026, and **built**, every step, on 29 November 2026,
+after the two plans before it; its step 4 gate you decided the same day, everything kept as
+built (the Implementation notes, below). It was first written as one plan for the whole
+stage. You were asked that day
 about the five assumptions that set its reach and **decided three plans**, built in the
 order the estimate, the count, this one; of this plan's, you confirmed assumptions 1
 (statistics gathered by a statement and left to age) and 2 (kept in `tables`, a record a
@@ -602,3 +604,391 @@ by one.
 11. **A changed schema leaves the record**: a new index has no entry until the next
     analysis. *Other choice:* `create_index` gathers its own entry as it builds.
 12. **What is left** is section 15's list. *Other choice:* any of it built here.
+
+## Implementation notes
+
+**Step 1: statistics in `tables`** (29 November 2026). `stats_key` (kind 5, inside
+`table_keys`) and `kind::STATS` in `tables.rs`; `src/model/tables/stats.rs`, new:
+`Statistics` (`rows`, `values`, as section 3 has them, and nothing more public), `Kept`
+(the record's numbers by index id, `encode` and `decode`), `read` and `analyze`.
+`Kept::decode` refuses as `Malformed`, beside the cut and the unreadable, ids not in
+ascending order, an entry of no columns, and numbers that fall or pass the rows (the rule
+of section 3 read as part of the format); `Statistics::of` skips an entry whose id the
+schema lacks and refuses one whose index has another number of columns. The analysis is
+as section 4 says: one `Shape::scan`, each row's values in the slots any opened index
+names (`Shape::load` for a large one) in a list in row id order, then each index walked
+by `Ix::range` from end to end with no search, a slot's row found by a binary search of
+that list (a slot whose row the list lacks is `Malformed`), and for each slot how many of
+the index's first columns it shares with the slot before by `Ix::equal_in` (new: the
+column's `compare_value` with its collation, NULL equal to NULL), every `k` past them a
+new value. Each index is opened alone (`Ix::of`) and one whose collation the handle
+lacks is skipped, where `Ix::all` would refuse the whole table. `value.rs`' `put_varint`
+and `get_varint` became `pub(crate)`.
+
+`Tx::analyze` checks the handle (`open`), analyses on the transaction's tree, writes the
+record in one `steps` and adds the table to `analysed`, a set that holds created tables
+too (a created table's `Create` covers its schema and sequence alone) and that
+`drop_table` removes the table from; `Tx::statistics` and `View::statistics` check the
+handle and read. `LogEntry::Stats { table }`, `[7][table u32]`, one for each table in
+`analysed`, in table id order, after the `Alter` entries; it covers `stats_key(table)`.
+The replay (`replay_stats`) refuses a `Stats` after any `Table` entry, as `Alter`'s does,
+then answers `Replayed::Drop` where the merged tree has no schema for the table or the
+head changed the record (`Merge::unchanged`), and otherwise takes the record. Of
+section 17's unchecked points, these were settled by tests: `Merge::unchanged` is true of a
+key neither the base nor the head has (the table created and analysed, merged off the
+head); `Replayed::Drop` of every entry leaves an empty stored log; the entry's place breaks
+no check of the replay (the merges off the head with an `Alter` and rows, and a log with
+`Stats` after `Table` refused); an analysis in a transaction that builds an index on a
+table of its base is no `BuildWithRows` and commits on the head and off it
+(`an_analysis_beside_a_build`, added after step 6); and `Shape::scan` with an index read
+whole serves the analysis (the model). The rest are steps 2 to 5's.
+
+Tests (`tables/tests/stats.rs`, eleven): the codec, pinned bytes and twelve malformed
+records; a record read against the schema (an entry of a missing id skipped, one of
+another width and bad bytes `Malformed`); the analysis against a model over the fifteen
+indexes in six rounds of random inserts, updates and deletes with NULLs, `nocase`
+collisions and large values (asserted to come up), an empty table first, and the record
+read back through `Tx::statistics` and a `View`; an index whose collation the handle
+lacks; the record after each kind of row write, a column added and dropped, an index
+built, one dropped and one of the same columns built (none read for it), the table
+analysed again, dropped, and made again under its name; stale handles; the log's
+entries and their place (an analysed table dropped has none, two analyses one entry)
+and `forget_stats` refused `Uncovered`; off the head beside rows, rows and an analysis in
+one commit beside rows (the passes), an alter, a create, a newer analysis (the head's
+kept, the entry dropped) and a drop (nothing refused, nothing kept); a table created and
+analysed in one transaction merged off the head; and a hand-written log with `Stats`
+after `Table` a violation with no detail. Each row of section 5's table runs on a
+cluster of its own; "two clusters" in section 5 is read so. The model of fifteen
+indexes' `pick`, `columns` and `indexes` moved from `tests/indexes.rs` to
+`tests/support.rs` (`pick`, `fifteen_columns`, `fifteen_indexes`), which both topics now
+use. `faults`: a row client analyses a random table one time in three, drawn by a
+generator of its own so that the rows, faults and orders are drawn as before; an accepted
+commit's analysis is the head's statistics from then on unless an analysis of the table
+was accepted after its base; after every commit the head's statistics are checked (rows,
+the three fixed indexes, the extra one as found or none). The two seeds accepted 34
+analyses, 21 of them merged off the head and 3 left for the head's newer one (asserted
+above 3 and above 0).
+
+Edited expectations: `tests/merge.rs`' list of log entries gained `Stats`, and its
+entry that does not decode moved from kind 7, now `Stats`, to kind 8. Nothing of `sql`
+changed. The checks passed.
+
+**Step 2: `ANALYZE` and `system.statistics`** (29 November 2026). `sqlparse`:
+`Statement::Analyze(Option<QualifiedName>)`; `parse_statement`'s arm for a bare `analyze`
+is one call, `parse_analyze(explain)`, which takes the word, refuses it after `EXPLAIN` or
+`EXPLAIN ESTIMATE` (``EXPLAIN ANALYZE` is not supported``, at the word, whatever follows),
+and then takes nothing or a qualified name; `parse_statement` wants the end of input after
+it as after any statement. `Statement` stays 384 bytes (`explain_before_each_statement`).
+Tests (`sqlparse/tests/parse.rs`): `analyze_with_a_name_or_none`,
+`analyze_is_a_name_elsewhere`, `analyze_errors` (twelve, the four `EXPLAIN` ones among
+them).
+
+The layer: `Node::Analyze { tables }`, planned by `schema::analyze` (the table by the rule
+of names, `NoTable`; with no name every table in the order of their names; a qualified
+name found as a read finds a system table, `names::system_table`, so that `system.nosuch`
+is `NoTable` and `other.t` `NoSchema`, then `Invalid`, `ANALYZE of a system table`, its
+span the qualified name), run by `exec::run`'s arm (`Tx::analyze` for each, no rows), and
+written by `explain.rs` as `analyze` with a line `table: <name>` under it for each table
+(seen only in a plan's text: `EXPLAIN ANALYZE` does not parse). `system.statistics`:
+`SystemTable::Statistics`, in `ALL` between `indexes` and `tables`, read through
+`names::schemas`, which now takes the system table and reads each table's statistics where
+`reads_statistics` (the three callers pass the table in place of `reads_schemas()`);
+`Schemas::statistics`. Rows: for each table analysed its own row, then each index the
+statistics have in the order defined, a row for its first column, its first two and so on.
+`src/bin/sql.rs`' `HELP` names `ANALYZE [table]` and `system.statistics`.
+
+**A departure:** section 7's columns were to be checked against the four tables', and each
+of the four begins with `schema`; `system.statistics` does too, so it has six columns,
+`schema` (always the empty string), `table_name`, `index_name`, `column_count`, `row_count`
+and `value_count`. None is a reserved word. `index_name`, `column_count` and `value_count`
+are nullable, as section 7 has them; `row_count` is not.
+
+Tests: `tests/statistics.rs` (new, five: of one table, every table and none, rows written
+after it leaving it, read by a query; the refusals and a parameter, `EXPLAIN ANALYZE` a
+parse error, nothing analysed by them; rolled back; an index dropped and one built, the
+table dropped and made again; the plan's text); `tests/system.rs`, the fifth table among
+the names, its columns and no rows on a database with no tables, in `count(*)` and among
+the tables whose columns are their results. Script files, in the folders there are:
+`schema/analyze.sqltest` (new, six tests), two tests added to `grammar/statements`, one to
+`refused/statements` and one to `system/tables`.
+
+Edited expectations, each for the fifth system table and nothing else: `tests/system.rs`'
+lists of the system tables and their columns; eleven script files that list
+`system.tables` or `system.columns` or count them (`joins/system`, `refused/statements`,
+`schema/create-table`, `schema/drop-table`, `schema/names`, `select/aggregates`,
+`select/functions`, `select/system`, `subqueries/system`, `system/schemas`,
+`system/tables`), blessed and then the bless's rewrite of their `@columns` lines put back,
+so that only rows and counts moved; and the suite's own tests that hold such a listing in
+a script (`sqltest/tests/isolation.rs`, `must_fail.rs`, `must_pass.rs`, `bless.rs`: a row
+`'system', 'statistics'`, a count one more, and in `must_fail` the line and row a failure
+is found at, three lines and a row later). No plan moved. The checks passed; `depth` passes
+10 runs of 10 on 448 KiB, every shape but the known one.
+
+**Step 3: the planner reads statistics** (29 November 2026). Read against the two plans as
+built (their Implementation notes and `numbers.rs`, `choose.rs`, `conditions.rs`,
+`index.rs` whole where this step touches them); section 8's names held but for where a
+candidate's rows are worked out, which the counts plan put in three places
+(`numbers::pick`, `conditions::estimate_of` and `Problem::step`), each given the rows a
+value below.
+
+- **The choices** (section 12): `Choices::statistics: Option<Analysed>`, `Analysed::Read`,
+  `Ignored` or `Given(Vec<Option<Statistics>>)` (each source of the statement's query in
+  the order written); `Choices::analysed()` the one place it is decided, as `counted()`
+  is: `Ignored` in the reference and under an order, reads or lengths a test gives, unless
+  it gives them; `for_subqueries` settles it (`Given` becomes `Ignored`: given statistics
+  are the statement's query's own, as given lengths are); `Cx::analysed` gives none of a
+  test's inside a subquery in `FROM`. `Statistics::given`, `cfg(test)` and
+  `pub(crate)`, is how a test makes some: no public call was added.
+- **The gather** (`numbers::gather`, which now takes the `Cx`; `gather_with` beneath it, and
+  `gather_tx`, `cfg(test)`, for the two tests that called it with a transaction, whose
+  import was renamed): each table's statistics where `Read` (`note::statistic()` a read),
+  then the lengths, a test's where it gives them, a table with no index the rows its
+  statistics hold (section 8's fourth row). `Numbers` gained `statistics`. The five places
+  that gathered keep their conditions: a block not estimated, a join that needs no length
+  and `by_cost`'s early return to the rule read nothing, as before.
+- **`Guess`** holds the statistics: `values` (section 8's first row: a column an index
+  starts with, its table analysed, has its live length over that index's rows a value,
+  `R / V(i, 1)`, the first such index in the schema's order whose statistics have it; the
+  unique rule first; else the tenth), `analysed`, `rows_a_value` and `analysed_rows`
+  (`ranges` times `R / V(i, k)` times what the read's other answered conjuncts weigh, a
+  bound on the next column; no more than the live length; `None` where the analysis found
+  no row, so an empty analysed table takes the guesses).
+- **`index::Pointed`** (the index, its first columns with points and the conjuncts that
+  give them), on `Candidate`, `Reach`, `OwnRead` and `Looked`: none for row points (a
+  joint) or a set, which the shares weigh: a set's share already reads `values`, section
+  8's first row, and a second path would count it twice. Section 8's second row in `numbers::pick` (the cost of a candidate not
+  counted), `conditions::estimate_of` (an index read or a made read not counted) and
+  `Problem::step` (a table's own read, through `analysed_own`, and a made read, through
+  `ranges_cost`); a unique whole key keeps its one row a range, and a count stands. **A
+  choice the plan left open:** the rows from statistics stand for the conjuncts the read
+  answers as a count does, the rest weighed past them (`kept` in `estimate_of`, the rows
+  passed on and held in `step`), so that `kept` and the rows gathered agree once two
+  columns have points. The third row in `ranges_cost`: a lookup whose values are outer
+  columns takes the lesser of its weights and the statistics' rows, and where the
+  statistics are the lesser the rows it passes on are cut to them too.
+- **The pick by cost** (assumption 8): `numbers::pick` and `conditions::by_cost` weigh by
+  cost where the table is counted or analysed. `by_cost`'s early return under
+  `Counts::Never` is left as it was, since only a test gives `Never` with statistics read.
+- **`Word::Statistics`**, written `statistics`, and `note::analysed()` wherever a read's
+  rows are taken from statistics (counted again for each order the join's search weighs:
+  the oracles ask only whether one was met).
+
+Unanalysed plans are the same to the bit: each new branch falls through to the expression
+there was. The whole suite passed after the wiring and again after the four rows with no
+expectation edited, `sqltests/explain/` untouched, before any test of statistics was
+written.
+
+Tests: `tests/statistics.rs` gains nine: an analysis giving the statistics the tests give;
+the second row (one point, two, a bound, two ranges and a filter, beside the guesses);
+the first and fourth (a grouping's 4 groups where the guess is 20; a table with no index
+30 rows where it is 1,000); a grown table (16 groups and 12.5 rows a value, from 50 rows
+analysed); a count standing beside statistics that disagree; the pick of an analysed short
+table by cost (`p_d` where the rule takes `p_c`); the third row (two points of outer
+columns, 1 row where the weights say 2.5 and, not analysed, a quarter; one point where the
+weights' 80 are less than the 100 rows a value); what a plan reads by `note` (a join reads
+two statistics and two lengths, the reference and an order given none, one table of one
+candidate neither, of two candidates one each); and `ANALYZE` read when the plan is made.
+`join_order::statistics_move_the_openings_join`: the opening's example, `orders` looked up
+not analysed and held analysed. Every number by hand from the rules and the constants.
+The seven oracles (`oracle`, `join_oracle`, `group_oracle`, `union_oracle`,
+`from_oracle`, `write_oracle`, `sub_oracle`) plan a share of their statements again in a
+transaction where `ANALYZE` ran (`support::analysed`; dropped, never committed), drawn by a
+generator of their own (`support::ANALYSED_SEED`), against the check each already makes,
+and assert they met reads from statistics: 312 and 156, 119 and 74, 280 and 25, 103 and
+56, 151 and 11, 170 and 56, 85 and 49 (statements and those that met one). `oracle`,
+`join_oracle`, `group_oracle` and `from_oracle` now commit their tables before their loops,
+so that the transaction they analyse sees them. `sqltests/explain/estimates.sqltest`
+gains `before-and-after-analyze`, blessed and then written `@rows ordered` line by line.
+
+Edited expectations: none. The checks passed; `depth` passed 10 runs of 10 on 448 KiB after
+the wiring and again after the step.
+
+**Step 4: the measurement** (29 November 2026). Section 9 named a part of the load tool's
+`sql-costs`, but the counts plan built its part two as an ignored test that prints, since a
+choice is forced through `Choices`, which only the crate's tests give; this part is the
+same, `tests/costs.rs`' `sql_costs_part_three` (a departure): `SQL_COSTS_DIR=<dir> cargo
+test --release -p db --lib sql_costs_part_three -- --ignored --nocapture`, at 100,000 and
+1,000,000 rows (`SQL_COSTS_ROWS`), on a `Magoi::local` system of the single shape. Its
+tables: part two's `c` (five indexes); `orders` (`status` of 5 values, `user_id` of 3
+orders a user, `skew` 0 in half its rows and of 1,000 values in the rest, an index on
+each); `rates` and `kinds` (5 and 10 rows, `k` their key, `v` the same with an index);
+`users` (a third as long, `g` of 100 values); and `orders_t` and `users_t`, a tenth as
+long, whose analysis, its index names put to the long tables', stands for the long tables
+analysed at a tenth of their rows (`grown`: `Analysed::Given`). Each join was run as
+chosen with statistics read (`analysed`), with none (`not analysed`), with the tenth's
+(`grown`), and in each order with its reads chosen and with lookups, statistics read; three
+rounds each, timed from the plan to its last row in a transaction of its own, the least
+and greatest given in rows walked of that size's row walked and over the fastest way's
+least. Run twice on the laptop server (`~/db_work/db-statistics`, results in
+`~/db_work/results/sql_costs_three_run1.txt` and `run2.txt`); the second resets the
+process's high-water mark before each `ANALYZE` (`/proc/self/clear_refs`).
+
+`ANALYZE c`, five INTEGER indexes: 113 to 160 ms at 100,000 rows (2.4 to 3.4 rows walked
+a row) and 2.0 to 2.1 s at 1,000,000 (3.0 to 3.3), its commit 5 ms; `orders`, four
+indexes, 150 ms and 1.6 s. The values it holds, by their sizes, 18 and 183 MiB (192
+bytes a row for five INTEGERs: a `Value` is 32 bytes); the process's resident memory and
+its peak, reset before it, did not grow with it (the heap the load had freed taking them,
+it is likely: not measured), so that number is by the sizes alone.
+
+The joins, as the fastest way's multiple, run one (run two within 0.02 of it at 100,000
+rows, and at 1,000,000 1.03 / 2.67 / 1.03 for 7a and 1.59 / 1.00 / 1.59 for 7b):
+
+| Join | 100,000: analysed / not / grown | 1,000,000: analysed / not / grown | The fastest |
+| --- | --- | --- | --- |
+| 7a, `rates` and `orders` by a status of 5 values | 1.22 / 2.09 / 1.22 | 1.02 / 2.56 / 1.00 | `orders` first, `rates` held |
+| 7b, the same, one rate (`r.v = 2`) | 1.01 / 1.01 / 1.00 | 1.57 / 1.00 / 1.56 | `rates` first, `orders` looked up |
+| 7c, `users` of one `g` and their orders, 3 a user | 1.01 / 1.00 / 1.00 | 1.04 / 1.01 / 1.00 | the same plan each way |
+| 7d, a range of `users` and their orders | 1.01 / 1.00 / 1.01 | 1.00 / 1.01 / 1.01 | the same plan each way |
+| 7e, `kinds` and `orders` by `skew`, half its rows 0 | 1.01 / 1.00 / 1.00 | 1.01 / 1.01 / 1.01 | the same plan each way |
+| 7f, the same, the common value | 1.01 / 1.00 / 1.00 | 1.07 / 1.05 / 1.00 | the same plan each way |
+| 7g, the same, a rare value | 1.12 / 1.02 / 1.04 | 1.13 / 1.00 / 1.02 | the same plan each way |
+
+Where the chosen plan was not the fastest, analysed:
+
+- **7a at 100,000 rows** (1.22 in both runs): `rates` first and `orders` held, where `orders`
+  first holding `rates`' 5 rows is the fastest. The estimate costs both 250,000 (each
+  reads `orders` once and tries 100,000 pairs of 5 rows, `TRY` a try), a tie the order
+  written breaks; holding 100,000 rows costs more than holding 5, it is likely, which `TRY`
+  does not see (not measured apart).
+  Not analysed it looked `orders` up, 2.09. At 1,000,000 rows holding `orders` passes the
+  budget, and analysed it chose the fastest order (1.02, where not analysed 2.56).
+- **7b at 1,000,000 rows** (1.57 and 1.59, grown 1.56 and 1.59): `orders` read again for its one rate, a
+  scan, where the lookup the guesses chose is the fastest. The statistics give `orders` its
+  200,000 rows a status; the lookup costs 1,000,100 in the estimate (a search and its
+  200,000 rows by id, no more than the table's length) and the read again 1,000,000 (the
+  table's read for its one outer row): the estimate of a table read again counts no try of
+  its rows against the outer row, which a held one pays `TRY` for, and the executor reads
+  the lookup's 200,000 ids at about a walk's cost. At 100,000 rows the read again is under
+  the budget, held, and the lookup won the estimate (1.01).
+- **7g** (1.12 to 1.13 in each run, the same plan as the fastest, some 40 rows walked on a
+  statement of 350): not explained. It is not the read of the statistics, since the two
+  ways of the order given read them too and run at 1.00 to 1.04.
+
+Everything else was chosen the same with statistics as without, within 1.08 of the
+fastest in run one (run two: 7c 1.10, and 7g, of 350 rows walked, 1.34, its noise). No statement turned on `ROWS_A_VALUE` or a share with statistics read. As built
+(the rows a value kept), the grown runs chose the fresh analysis's plan in all 14 cases;
+their numbers differ (7a's rows kept 2,000 where analysed 20,000, the status taken to have
+50 values) but no plan. Keeping the number of values instead was not run: it would give the
+fresh analysis's numbers for the statuses and the skewed column (7a, 7b, 7e to 7g) and
+differ from it on the key of `users` (7c, 7d), whose values grow with the table; to run it
+needs no code, a `Given` of the live rows and the tenth's numbers of values.
+`EXPLAIN ESTIMATE`'s word for a lookup bounded by statistics can turn on noise: 7c says
+`guessed` at 100,000 rows and `statistics` at 1,000,000 for one shape, `ranges_cost`
+comparing two numbers equal by their arithmetic (`rows < given`); left so.
+
+**The gate** (put to you on 29 November 2026, each with its other choice, and decided the
+same day): **7b kept as built**, the estimate of a table read again counting no `TRY` for
+its rows tried against the outer row listed in `docs/remaining_work.md` for a later plan,
+since a fix moves plans of statements not analysed (the other choice was to fix it here);
+**`ROWS_A_VALUE` and the shares kept** (the other was to measure more first); **the rows a
+value kept as a table grows** (assumption 3, as built; the other was the number of values);
+and the two departures kept: `system.statistics`' `schema` column, and the measurement a
+test run by hand rather than a part of the load tool (the other was to drop the column).
+No constant moved, so no expectation was edited.
+
+**Step 5: the stack and the deliberate breaks** (29 November 2026). `depth` gains
+`analysed_all`, after `counted_all`, a function of its own: `ANALYZE` of every table, then
+the counts plan's shapes planned as chosen, each asserted to read rows from statistics
+(`note::analysed_reads`), written, run, and planned under `EXPLAIN ESTIMATE`. It passes on
+the 1 MiB it runs on, and every shape but the known one passes 10 runs of 10 on 448 KiB,
+measured after step 2 (the baseline, with `ANALYZE`'s arm in the dispatch), after step 3's
+wiring, after step 3, and with this phase after the breaks below. The parser's own stack test
+(`deepest_inputs_fit_on_a_1_mib_stack`, its thread set to 448 KiB in a copy and put back)
+passes 10 runs of 10 too: `parse_statement` gained a guarded arm, and `.claude/rules/sqlparse.md`
+puts its margin at about 7 KB.
+
+Every break of section 12, each made in a copy of its file, the tests named run, the file
+put back from the copy, compared with it byte for byte (each the same) and touched:
+
+| Break | Failed |
+| --- | --- |
+| `analyze` counting NULLs as values that differ (`Ix::equal_in`) | `stats`: the model |
+| `analyze` comparing TEXT in `binary` under `nocase` | `stats`: the model, the collation the handle lacks |
+| `analyze` counting the first column's values for every `k` | `stats`: the same two |
+| The `Stats` entry not covering its key | `stats`: nine, `Uncovered` at each commit of an analysis |
+| The `Stats` entry written after a `Table` entry | `stats`: the log's place, and the two merges off the head with rows (the replay refuses it) |
+| The replay taking the proposal's record over a head's newer one | `stats`: the newer analysis |
+| The replay refusing where the head dropped the table | `stats`: the drop |
+| The replay checking the head, not the merged tree, for the table | `stats`: the table created and analysed |
+| An insert writing the statistics record | `stats`: five, the record after rows among them; `faults`, whose analysed tables' inserts were then `Uncovered` |
+| An entry of a dropped index read for another (entries matched by position) | `stats`: the record after a drop of an index, and off the head beside an alter |
+| The number of values kept, not the rows a value, on a grown table (`Guess::values`) | `statistics`: the grown table |
+| A statistic taken where a count was made | `statistics`: the count standing |
+| A lookup's rows from the first column's values where its walk has two points | `statistics`: the lookup |
+| The rows a value taken for a lookup whose point is an outer column, in place of the lesser | `statistics`: the lookup; not `join_order`, whose opening case has the weights and the rows a value equal (10,000 each), so `statistics` alone holds it |
+| `ANALYZE` of a system table run | `statistics`: the refusals |
+| `EXPLAIN ANALYZE t` parsed as the explanation of `ANALYZE t` | `sqlparse`'s `analyze_errors` |
+
+The section's table named `merge` beside `stats` for the insert's break: the merge's own
+tests analyse nothing, so the commit's coverage check is met in `stats` and `faults`. No
+other test failed under any break.
+
+**Step 6: the guide, the rules files and the tidy-up** (29 November 2026).
+`docs/client/sql.md`: the opening (`ANALYZE`, the pick by statistics); the run's note
+(what was run as a snippet and what the tests hold); section 3 (`create_plan` reads each
+table's statistics beside its length; `Invalid` for `ANALYZE` of a system table); section
+4, "`ANALYZE`" (new, with its snippet), the joins' order (what statistics replace, the rows
+a value kept as a table grows, no histogram), "Reading through an index" (by cost on a
+table analysed), "`EXPLAIN`" (`EXPLAIN ANALYZE` refused) and `EXPLAIN ESTIMATE`'s word
+`statistics`; section 7, `system.statistics`; section 9, statistics off the joins' list and
+section 15's list on. `docs/client/tables.md`: `analyze` and `statistics` among the calls,
+`Statistics`, a paragraph in section 5, the three rows of statistics in section 8's
+two-client table and the merge's rule, and the analysis's cost in section 9 (step 4's
+numbers). `docs/client/introduction.md`, section 4 (`ANALYZE`) and the list of what is not
+there; section 7, what the merge refuses: nothing new. `docs/sqlparse.md`: the grammar,
+`ANALYZE`, the contextual word, and the departure from SQLite. The guide's new snippet and
+the claims of section 7 and of `ANALYZE` were run as written on a local system, in a
+throwaway example deleted after, as `.claude/rules/client-guide.md` says; the numbers of
+section 4 are the tests'. The rules files: `tables.md` (`stats.rs`, the key, the entry, the
+replay, the tests), `sql.md` (this plan among its plans, the lines of `system.rs`,
+`plan.rs`, `plan/schema.rs`, `plan/numbers.rs`, `plan/choose.rs`, `plan/estimate.rs`,
+`plan/index.rs`, `exec.rs`, the tests, the stack, "Adding a system table"), `sqlparse.md`
+and `client-guide.md` (the rows of its table for `sql` and `tables`); `load-tool.md`
+unchanged, since the measurement is a test (step 4). `CLAUDE.md`: the plan out of "Plans not
+built yet", none left, and the Architecture list's line for the SQL layer.
+`docs/remaining_work.md`: its opening and section 1, section 3's gate, section 5's
+"Statistics for the planner" built, section 6's results on the laptop server, section 8's
+stage 5 and "Estimates from the tables' lengths alone", and the read-again item the gate
+left there.
+
+**After step 6** (29 November 2026). A review of the built steps found section 8's second
+row by hand for a constant and a lookup but not for a made read, whose code the oracles
+reach and check by rows alone; `tests/statistics.rs` gains `a_made_read_takes_the_rows_a_value`
+(an uncorrelated subquery's point, 50 rows by the statistics where the guess is 10, and a
+unique whole key still `unique`, each cost holding the subquery's one run) and
+`a_made_read_held_keeps_the_rows_it_gathers` (the same read as a join's held table: 50 rows
+held, 2.5 given each outer row, its cost 375, where not analysed 10, a half and 315), every
+number by hand; `tables/tests/stats.rs` gains `an_analysis_beside_a_build`. Section 12 put
+the word `statistics` in `tests/explain.rs`; `tests/statistics.rs` and
+`sqltests/explain/estimates.sqltest` hold it instead, every line whole. The `sql` binary
+prints `ok` for `ANALYZE` and the parse error for `EXPLAIN ANALYZE`, run once on a scratch
+directory. The checks passed again, and `depth` 10 runs of 10 on 448 KiB.
+
+Left as known: 7b, kept at the gate and listed in `docs/remaining_work.md`; 7g's 40 rows
+walked, unexplained; the analysis's memory, given by its values' sizes alone; `by_cost`
+under a `Counts::Never` a test gives keeping the rule's index, analysed or not; and the
+lookup's break caught by `statistics` alone.
+
+**The second review** (29 November 2026), of the whole change by another agent. Fixed:
+a bound on a column with points, which cuts the points met (`met_points`), was left out of
+`Pointed::answered` (`index::pointed_of` kept only the conjuncts that give points), so the
+estimate weighed it again on the rows a value: `c IN (1, 2, 3) AND c > 1` on 200 rows of
+four values of `c` was 25 rows by the statistics where `c IN (2, 3)`, the same two ranges,
+was 100, and 100 rows read. The pick, `estimate_of` and a join's own read took it;
+`ranges_cost` did not, since `shape` takes one template a column. `pointed_of` now keeps
+every conjunct the walk answers on a column with points, and a bound on the next column is
+weighed after, as section 8 says; `a_read_of_constants_takes_the_rows_a_value` gains both
+(100 rows, and 25 with `d > 5`). Unanalysed, the guess still weighs such a bound twice, as it
+did before this plan. `ANALYZE` with no name skipped a name the catalog lists and does not
+find, and read the catalog outside `names.rs`: `names::every_table` reads it, that name
+`Malformed` as `names::schemas` has it. `from_oracle` dropped a failed analysed run
+uncounted: it counts them (`analysed_failed`, none at the seed) and asserts over the runs
+that gave rows. `docs/sqltest.md`'s `system/` row said four system tables;
+`tests/statistics.rs` had a second `use` block and a header that named sections 6 and 7
+alone.
+
+Left for the user, unchanged: a table analysed with no numbers (analysed while empty, or
+every index built after) is picked by cost on the guesses, assumption 8 taking any record;
+the statistics bound a lookup's rows given each outer row but not a held read's, so a
+join's rows depend on the read chosen; and the oracles' "met statistics" counts a read the
+estimate weighed, the search's included, not a plan the statistics changed.

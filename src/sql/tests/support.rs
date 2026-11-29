@@ -176,6 +176,20 @@ pub(super) fn make_tables(db: &Db<Sim>, names: &[&str]) {
     tx.commit().unwrap();
 }
 
+/// A transaction of `db` in which every table is analysed (`docs/sql-statistics-plan.md`,
+/// section 12), for an oracle's share of statements planned with statistics: dropped,
+/// never committed, so that the tables committed stay unanalysed, and the generator that
+/// draws its share one of its own, so that the oracle's statements are drawn as before.
+pub(super) fn analysed(db: &Db<Sim>) -> Tx<Sim> {
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "ANALYZE").unwrap();
+    tx
+}
+
+/// The seed of an oracle's generator of the share it plans after `ANALYZE`: apart from its
+/// own seed.
+pub(super) const ANALYSED_SEED: u64 = 0x5747_4154;
+
 /// Every table's name, read in a new transaction.
 pub(super) fn table_names(db: &Db<Sim>) -> Vec<String> {
     db.begin().unwrap().tables().unwrap()

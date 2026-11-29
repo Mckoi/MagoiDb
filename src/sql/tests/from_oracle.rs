@@ -37,7 +37,7 @@
 use std::cmp::Ordering;
 
 use super::proof_oracle::tables;
-use super::support::{Facts, Sim, check_known, check_text, setup_tables};
+use super::support::{ANALYSED_SEED, Facts, Sim, analysed, check_known, check_text, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
@@ -714,6 +714,12 @@ struct Seen {
     /// whose plans as their first and their second candidates differed.
     counted: u64,
     two_candidates: u64,
+    /// Statements planned again after `ANALYZE`, the loops chosen
+    /// (`docs/sql-statistics-plan.md`, section 12), and those whose plan read a table's
+    /// rows from its statistics, and those that failed, as the loops chosen can.
+    analysed_ran: u64,
+    analysed_met: u64,
+    analysed_failed: u64,
 }
 
 #[test]
@@ -729,6 +735,10 @@ fn the_merges_give_the_references_rows() {
         .unwrap_or(500);
     let mut tx = db.begin().unwrap();
     tables(&mut tx);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut with_statistics = analysed(&db);
+    let mut share = Rng::new(ANALYSED_SEED);
     let mut facts = Facts::default();
     let mut seen = Seen::default();
     for _ in 0..count {
@@ -848,6 +858,18 @@ fn the_merges_give_the_references_rows() {
         for (f, a) in fired.iter_mut().zip(also) {
             *f = (*f).max(a);
         }
+        // A share planned again after `ANALYZE`, the loops chosen: the rows wherever it runs.
+        if share.one_in(3) {
+            note::analysed_reads();
+            let (got, got_text, _) =
+                rows(&mut with_statistics, text, &Choices::default(), WALK_FACTOR);
+            seen.analysed_met += u64::from(note::analysed_reads() > 0);
+            match got {
+                Ok(got) => as_the_reference(&got, &format!("{text}, analysed\n{got_text}")),
+                Err(_) => seen.analysed_failed += 1,
+            }
+            seen.analysed_ran += 1;
+        }
         // Counted: every other statement under `Counts::Always`, by cost and as each of its
         // first four candidates.
         if seen.statements % 2 == 0 {
@@ -904,6 +926,10 @@ fn the_merges_give_the_references_rows() {
         "{seen:?}"
     );
     assert!(seen.counted > 40 && seen.two_candidates > 5, "{seen:?}");
+    assert!(
+        seen.analysed_ran - seen.analysed_failed > 100 && seen.analysed_met > 5,
+        "{seen:?}"
+    );
     for rule in [
         Rule::FromMerged,
         Rule::Carried,

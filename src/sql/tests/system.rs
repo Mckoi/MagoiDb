@@ -36,12 +36,18 @@ fn names(columns: &[&str]) -> Vec<String> {
     columns.iter().map(|c| c.to_string()).collect()
 }
 
-/// The four system tables' rows of `system.tables`, written apart from the code.
+/// The five system tables' rows of `system.tables`, written apart from the code.
 fn system_table_rows() -> Vec<Vec<Value>> {
-    ["columns", "index_columns", "indexes", "tables"]
-        .iter()
-        .map(|name| vec![t("system"), t(name)])
-        .collect()
+    [
+        "columns",
+        "index_columns",
+        "indexes",
+        "statistics",
+        "tables",
+    ]
+    .iter()
+    .map(|name| vec![t("system"), t(name)])
+    .collect()
 }
 
 /// The system tables' columns as `system.columns` lists them, written apart from the
@@ -89,6 +95,36 @@ fn system_column_rows() -> Vec<Vec<Value>> {
         typed("indexes", 5, "is_primary", "BOOLEAN"),
         typed("indexes", 6, "is_constraint", "BOOLEAN"),
         typed("indexes", 7, "has_prefix", "BOOLEAN"),
+        text("statistics", 1, "schema"),
+        text("statistics", 2, "table_name"),
+        vec![
+            t("system"),
+            t("statistics"),
+            i(3),
+            t("index_name"),
+            t("TEXT"),
+            b(true),
+            t("binary"),
+        ],
+        vec![
+            t("system"),
+            t("statistics"),
+            i(4),
+            t("column_count"),
+            t("INTEGER"),
+            b(true),
+            NULL,
+        ],
+        typed("statistics", 5, "row_count", "INTEGER"),
+        vec![
+            t("system"),
+            t("statistics"),
+            i(6),
+            t("value_count"),
+            t("INTEGER"),
+            b(true),
+            NULL,
+        ],
         text("tables", 1, "schema"),
         text("tables", 2, "name"),
     ]
@@ -138,7 +174,7 @@ fn a_database_with_no_tables_shows_the_system_tables() {
     let tables = select(&mut tx, "tables");
     assert_eq!(tables.columns(), names(&["schema", "name"]));
     assert_eq!(tables.rows(), system_table_rows());
-    assert_eq!((tables.len(), tables.rows_changed()), (4, 0));
+    assert_eq!((tables.len(), tables.rows_changed()), (5, 0));
     let columns = select(&mut tx, "columns");
     assert_eq!(
         columns.columns(),
@@ -179,6 +215,19 @@ fn a_database_with_no_tables_shows_the_system_tables() {
         ])
     );
     assert!(index_columns.is_empty());
+    let statistics = select(&mut tx, "statistics");
+    assert_eq!(
+        statistics.columns(),
+        names(&[
+            "schema",
+            "table_name",
+            "index_name",
+            "column_count",
+            "row_count",
+            "value_count"
+        ])
+    );
+    assert!(statistics.is_empty());
     // A read changes nothing.
     let base = tx.base();
     assert_eq!(tx.commit().unwrap(), base);
@@ -191,7 +240,13 @@ fn a_system_tables_columns_are_its_results() {
     let (_c, _magoi, db) = setup_tables("sql_system_own_columns");
     let mut tx = db.begin().unwrap();
     let listed = select(&mut tx, "columns");
-    for name in ["tables", "columns", "indexes", "index_columns"] {
+    for name in [
+        "tables",
+        "columns",
+        "indexes",
+        "index_columns",
+        "statistics",
+    ] {
         let result = select(&mut tx, name);
         let from_columns: Vec<String> = listed
             .rows()
@@ -665,7 +720,13 @@ fn count_over_each_system_table() {
     let (_c, _magoi, db) = setup_tables("sql_system_count");
     make_tables(&db, &["t", "u"]);
     let mut tx = db.begin().unwrap();
-    for name in ["tables", "columns", "indexes", "index_columns"] {
+    for name in [
+        "tables",
+        "columns",
+        "indexes",
+        "index_columns",
+        "statistics",
+    ] {
         let all = query(&mut tx, &format!("SELECT * FROM system.{name}")).len();
         let counted = query(&mut tx, &format!("SELECT count(*) FROM system.{name}"));
         assert_eq!(counted, vec![vec![Value::Integer(all as i64)]], "{name}");

@@ -42,7 +42,7 @@ use super::expr::bind::{Around, Enclosing, Origin, Plans};
 use super::system::SystemTable;
 use super::{Error, Params};
 use crate::magoi::Connector;
-use crate::model::tables::{Column, Index, Table, Tx, Type, Value};
+use crate::model::tables::{Column, Index, Statistics, Table, Tx, Type, Value};
 use estimate::{Estimate, Note, Stepped};
 use index::Template;
 
@@ -84,6 +84,9 @@ pub(super) enum Node {
     CreateIndex { table: Table, index: Index },
     /// `DROP INDEX` of the index of this stored name, from its table.
     DropIndex { table: Table, index: String },
+    /// `ANALYZE` (`docs/sql-statistics-plan.md`, section 6): each table analysed in
+    /// turn, the one named or every table of the partition in the order of their names.
+    Analyze { tables: Vec<Table> },
     /// A query on one source: its rows read by `access`, those whose filter is TRUE
     /// kept, sorted by `order` and cut to `window`, and the outputs of each made a
     /// result row.
@@ -237,6 +240,16 @@ impl<C: Connector> Cx<'_, C> {
             false => self.choices.lengths.as_deref(),
         }
     }
+
+    /// Which statistics the block's sources are estimated with
+    /// (`docs/sql-statistics-plan.md`, section 12): as the choices say, but none of those a
+    /// test gives inside a subquery in `FROM`, whose sources are not the block's around.
+    pub(super) fn analysed(&self) -> Analysed {
+        match self.choices.analysed() {
+            Analysed::Given(_) if self.in_from => Analysed::Ignored,
+            other => other,
+        }
+    }
 }
 
 impl<C: Connector> Plans for Cx<'_, C> {
@@ -327,6 +340,10 @@ pub(in crate::sql) struct Choices {
     /// section 6): `None` for [`Pick::Chosen`], or [`Pick::Rule`] under an order, reads or
     /// lengths given.
     pub(in crate::sql) pick: Option<Pick>,
+    /// Which statistics a plan reads (`docs/sql-statistics-plan.md`, section 12): `None`
+    /// for [`Analysed::Read`], or [`Analysed::Ignored`] in the reference and under an
+    /// order, reads or lengths given.
+    pub(in crate::sql) statistics: Option<Analysed>,
 }
 
 impl Choices {
@@ -348,6 +365,11 @@ impl Choices {
             rewrites: self.rewrites,
             counts: Some(self.counted()),
             pick: Some(self.picking()),
+            // Statistics a test gives are the statement's query's sources' alone.
+            statistics: Some(match self.analysed() {
+                Analysed::Given(_) => Analysed::Ignored,
+                other => other,
+            }),
         }
     }
 
@@ -378,6 +400,18 @@ impl Choices {
             None if self.given() => Pick::Rule,
             None => Pick::Chosen,
             Some(pick) => pick,
+        }
+    }
+
+    /// Which statistics a plan reads (`docs/sql-statistics-plan.md`, section 12): none in
+    /// the reference; none under an order, reads or lengths a test gives, unless it gives
+    /// them; else each table's, read when the plan is made. The one place this is decided.
+    pub(in crate::sql) fn analysed(&self) -> Analysed {
+        match &self.statistics {
+            _ if self.scanned() => Analysed::Ignored,
+            None if self.given() => Analysed::Ignored,
+            None => Analysed::Read,
+            Some(analysed) => analysed.clone(),
         }
     }
 
@@ -449,6 +483,19 @@ pub(in crate::sql) enum Counts {
     /// Every table, whatever its length, the rest of section 4's rules kept: for the
     /// tests, whose tables are short.
     Always,
+}
+
+/// Which statistics a plan reads (`docs/sql-statistics-plan.md`, section 12).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum Analysed {
+    /// Each table's, as the last analysis left them.
+    Read,
+    /// None: every table is estimated as not analysed.
+    Ignored,
+    /// These, one for each source of the statement's query in the order written, in place
+    /// of those read: for the tests. Its subqueries read none.
+    Given(Vec<Option<Statistics>>),
 }
 
 /// How a table's read over its own conjuncts is picked among its candidates
@@ -777,6 +824,7 @@ pub(super) fn plan_with<C: Connector>(
         Statement::CreateTable(create) => schema::create_table(tx, create),
         Statement::CreateIndex(create) => schema::create_index(tx, create),
         Statement::DropIndex(drop) => schema::drop_index(tx, drop),
+        Statement::Analyze(name) => schema::analyze(tx, name.as_ref()),
         Statement::Query(query) => query::query(&cx, query, &mut uses),
         Statement::Insert(insert) => write::insert(&cx, insert, &mut uses),
         Statement::Update(update) => write::update(&cx, update, &mut uses),

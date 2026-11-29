@@ -1,4 +1,5 @@
-//! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9): each
+//! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9), and the
+//! statistics plan's, part three (`docs/sql-statistics-plan.md`, section 9), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -529,6 +530,326 @@ fn sql_costs_part_two() {
                     (SELECT 1 FROM f WHERE f.k = e.k)";
         measure(&db, "6, a correlated EXISTS", text, &two_tables(), unit);
         drop(tx);
+        drop(db);
+        drop(partition);
+        drop(magoi);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The statistics plan's measurement (`docs/sql-statistics-plan.md`, section 9), part three
+// of this file: run by hand on the laptop server as part two is,
+//
+//     SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_three -- --ignored --nocapture
+//
+// `SQL_COSTS_ROWS` gives the sizes, as for part two.
+
+/// The tables of part three, `n` the long ones' rows: `c` as part two's, its five indexes;
+/// `orders` (`status` of 5 values, `user_id` of 3 orders a user, `skew` 0 in half the rows
+/// and of 1,000 values in the rest), an index on each; `rates` (5 rows, `k` its key and `v`
+/// the same, an index on it); `users` (`n / 3` rows, `g` of 100 values); `kinds` (10 rows, as
+/// `rates`); and, of each of
+/// `orders` and `users`, a tenth as long, `orders_t` and `users_t`, whose analysis stands
+/// for the long tables' analysed at a tenth of their rows.
+fn load_three(db: &Db<LocalConnector>, n: u64) {
+    let mut tx = db.begin().unwrap();
+    let c = [int("id"), int("p"), int("q"), int("w"), int("z")];
+    let ci = [
+        Index::primary("c_pkey", &["id"]),
+        Index::new("c_p", &["p"]),
+        Index::new("c_q", &["q"]),
+        Index::new("c_w", &["w"]),
+        Index::new("c_z", &["z"]),
+    ];
+    let tenth = n - n / 10;
+    let rows = (1..=n).map(|i| {
+        [i, i % 10, i % 1_000, i, u64::from(i > tenth)]
+            .map(|v| Value::Integer(v as i64))
+            .to_vec()
+    });
+    let def = TableDef {
+        name: "c",
+        columns: &c,
+        indexes: &ci,
+    };
+    tx.load_table(&def, rows).unwrap();
+    for (name, m) in [("orders", n), ("orders_t", n / 10)] {
+        let columns = [int("id"), int("status"), int("user_id"), int("skew")];
+        let indexes = [
+            Index::primary(format!("{name}_pkey"), &["id"]),
+            Index::new(format!("{name}_status"), &["status"]),
+            Index::new(format!("{name}_user"), &["user_id"]),
+            Index::new(format!("{name}_skew"), &["skew"]),
+        ];
+        let users = (m / 3).max(1);
+        let rows = (1..=m).map(|i| {
+            let skew = if i % 2 == 0 { 0 } else { i % 1_000 + 1 };
+            [i, i % 5, i % users + 1, skew]
+                .map(|v| Value::Integer(v as i64))
+                .to_vec()
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    for (name, m) in [("users", n / 3), ("users_t", n / 30)] {
+        let columns = [int("id"), int("g")];
+        let indexes = [
+            Index::primary(format!("{name}_pkey"), &["id"]),
+            Index::new(format!("{name}_g"), &["g"]),
+        ];
+        let rows =
+            (1..=m).map(|i| vec![Value::Integer(i as i64), Value::Integer((i % 100) as i64)]);
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    for (name, m) in [("rates", 5u64), ("kinds", 10)] {
+        let columns = [int("k"), int("v")];
+        let indexes = [
+            Index::primary(format!("{name}_pkey"), &["k"]),
+            Index::new(format!("{name}_v"), &["v"]),
+        ];
+        let rows = (0..m).map(|i| vec![Value::Integer(i as i64), Value::Integer(i as i64)]);
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Sets the most the process has held back to what it holds now, where Linux can
+/// (`/proc/self/clear_refs`), so that [`memory`]'s second number is the peak since.
+fn reset_peak() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+/// What the process holds and has held at most, from `/proc/self/status` (`VmRSS` and
+/// `VmHWM`, in KiB), where there is one.
+fn memory() -> Option<(u64, u64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| -> Option<u64> {
+        let line = status.lines().find(|l| l.starts_with(name))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    };
+    Some((field("VmRSS:")?, field("VmHWM:")?))
+}
+
+/// The statistics of `short` (a table a tenth as long) given to the long table whose
+/// indexes are named `from` in place of `to`: the long table as analysed at a tenth of its
+/// rows.
+fn renamed(short: &tables::Statistics, indexes: &[(&str, &str)]) -> tables::Statistics {
+    let entries: Vec<(&str, Vec<u64>)> = (indexes.iter())
+        .filter_map(|(from, to)| short.values(from).map(|v| (*to, v.to_vec())))
+        .collect();
+    let refs: Vec<(&str, &[u64])> = entries.iter().map(|(n, v)| (*n, v.as_slice())).collect();
+    tables::Statistics::given(short.rows(), &refs)
+}
+
+/// The ways of a join of `table` (written first) and `orders`: as chosen, not analysed
+/// and analysed; analysed at a tenth of their rows (`grown`, each source's statistics in
+/// the order written); and in each order with its reads chosen and with lookups, analysed.
+fn analysed_ways(grown: Vec<Option<tables::Statistics>>) -> Vec<Way> {
+    use crate::sql::plan::Analysed;
+    let mut ways = vec![
+        Way::new("analysed", Choices::default()),
+        Way::new(
+            "not analysed",
+            Choices {
+                statistics: Some(Analysed::Ignored),
+                ..Choices::default()
+            },
+        ),
+        Way::new(
+            "grown",
+            Choices {
+                statistics: Some(Analysed::Given(grown)),
+                ..Choices::default()
+            },
+        ),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        for (reads, name) in [(Reads::Chosen, "chosen reads"), (Reads::Lookups, "lookups")] {
+            ways.push(Way::new(
+                &format!("{order:?} {name}"),
+                Choices {
+                    order: LoopOrder::Given(order.to_vec()),
+                    reads,
+                    counts: Some(Counts::Chosen),
+                    pick: Some(Pick::Chosen),
+                    statistics: Some(Analysed::Read),
+                    ..Choices::default()
+                },
+            ));
+        }
+    }
+    ways
+}
+
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-statistics-plan.md, section 9"]
+fn sql_costs_part_three() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "100000,1000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let root = std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
+    for n in sizes {
+        let dir = root.join(format!("sql-costs-three-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LocalConfig {
+            registry: crate::model::registry(),
+            ..LocalConfig::single()
+        };
+        let magoi = Magoi::local(&dir, config).unwrap();
+        magoi
+            .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
+            .unwrap();
+        let partition = magoi.partition("bench").unwrap();
+        let db = Db::new(&partition).unwrap();
+        let started = Instant::now();
+        load_three(&db, n);
+        println!();
+        println!("== {n} rows, loaded in {:?}", started.elapsed());
+        let tx = db.begin().unwrap();
+        let c = tx.table("c").unwrap().unwrap();
+        let unit = (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let walked = tx.rows(&c, 0).unwrap().count();
+                assert_eq!(walked as u64, n);
+                started.elapsed() / n as u32
+            })
+            .min()
+            .unwrap();
+        println!("   a row walked: {unit:?}");
+        drop(tx);
+        // `ANALYZE` itself: `c`, of five indexes, three times, each in a transaction of its
+        // own, timed with its write and its commit apart; and the memory the process holds
+        // and has held at most around one. What it holds is every row's values in the
+        // columns an index names: five INTEGERs a row here.
+        for round in 0..ROUNDS {
+            reset_peak();
+            let before = memory();
+            let mut tx = db.begin().unwrap();
+            let c = tx.table("c").unwrap().unwrap();
+            let started = Instant::now();
+            let found = tx.analyze(&c).unwrap();
+            let analysed = started.elapsed();
+            let started = Instant::now();
+            tx.commit().unwrap();
+            let committed = started.elapsed();
+            let after = memory();
+            let held = n as usize
+                * (5 * std::mem::size_of::<Value>() + std::mem::size_of::<(u64, Vec<Value>)>());
+            println!(
+                "   ANALYZE c, round {round}: {analysed:?} ({:.1} rows walked a row), commit \
+                 {committed:?}; values held {:.1} MiB by their sizes; memory before {before:?}, \
+                 after {after:?} KiB (RSS, high water); {:?}",
+                analysed.as_secs_f64() / unit.as_secs_f64() / n as f64,
+                held as f64 / (1 << 20) as f64,
+                ["c_p", "c_q", "c_w", "c_z"].map(|i| found.values(i).unwrap()[0]),
+            );
+        }
+        // Every other table analysed, committed, once: what the joins' plans read.
+        let mut tx = db.begin().unwrap();
+        for name in ["orders", "orders_t", "users", "users_t", "rates", "kinds"] {
+            let table = tx.table(name).unwrap().unwrap();
+            let started = Instant::now();
+            tx.analyze(&table).unwrap();
+            println!("   ANALYZE {name}: {:?}", started.elapsed());
+        }
+        tx.commit().unwrap();
+        // The long tables as analysed at a tenth of their rows.
+        let tx = db.begin().unwrap();
+        let statistics = |name: &str| {
+            let table = tx.table(name).unwrap().unwrap();
+            tx.statistics(&table).unwrap().unwrap()
+        };
+        let orders = renamed(
+            &statistics("orders_t"),
+            &[
+                ("orders_t_pkey", "orders_pkey"),
+                ("orders_t_status", "orders_status"),
+                ("orders_t_user", "orders_user"),
+                ("orders_t_skew", "orders_skew"),
+            ],
+        );
+        let users = renamed(
+            &statistics("users_t"),
+            &[("users_t_pkey", "users_pkey"), ("users_t_g", "users_g")],
+        );
+        let rates = statistics("rates");
+        let kinds = statistics("kinds");
+        drop(tx);
+        // A join through a column of many rows a value (a status), of few (a key of another
+        // table) and of a skewed one (half its rows of one value).
+        let joins = [
+            (
+                "7a, a status: 5 values",
+                "SELECT count(*) FROM rates r JOIN orders o ON o.status = r.k".to_string(),
+                rates.clone(),
+            ),
+            (
+                "7b, a status, one rate",
+                "SELECT count(*) FROM rates r JOIN orders o ON o.status = r.k WHERE r.v = 2"
+                    .to_string(),
+                rates.clone(),
+            ),
+            (
+                "7c, a key of users: 3 orders a user",
+                "SELECT count(*) FROM users u JOIN orders o ON o.user_id = u.id WHERE u.g = 7"
+                    .to_string(),
+                users.clone(),
+            ),
+            (
+                "7d, a key of users, a range of them",
+                format!(
+                    "SELECT count(*) FROM users u JOIN orders o ON o.user_id = u.id WHERE u.id < {}",
+                    n / 30
+                ),
+                users.clone(),
+            ),
+            (
+                "7e, skewed: half its rows 0",
+                "SELECT count(*) FROM kinds k JOIN orders o ON o.skew = k.k".to_string(),
+                kinds.clone(),
+            ),
+            (
+                "7f, skewed, the common value",
+                "SELECT count(*) FROM kinds k JOIN orders o ON o.skew = k.k WHERE k.v = 0"
+                    .to_string(),
+                kinds.clone(),
+            ),
+            (
+                "7g, skewed, a rare value",
+                "SELECT count(*) FROM kinds k JOIN orders o ON o.skew = k.k WHERE k.v = 3"
+                    .to_string(),
+                kinds.clone(),
+            ),
+        ];
+        for (label, text, first) in joins {
+            let grown = vec![Some(first), Some(orders.clone())];
+            measure(&db, label, &text, &analysed_ways(grown.clone()), unit);
+            for way in &analysed_ways(grown)[1..3] {
+                println!(
+                    "   numbers ({}): {:?}",
+                    way.name,
+                    numbers_of(&db, &text, way)
+                );
+            }
+        }
         drop(db);
         drop(partition);
         drop(magoi);

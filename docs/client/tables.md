@@ -148,6 +148,8 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `index_range_rev(&table, index, from, to)` | The same row ids, last to first: the index's order reversed, read backward in pieces of up to 4,096 bytes, each the one that ends where the last began. |
 | `index_count(&table, index, from, to)` | How many row ids `index_range` gives for the same bounds, refused as it refuses: its two searches, and no slot read between them (section 5). |
 | `index_len(&table, index)`, `index_at(&table, index, i)` | How many rows; the row id at position `i`. |
+| `analyze(&table)` | Reads every row once and keeps the table's statistics, which it returns (section 5): its rows, and for each index how many values its first column has, its first two, and so on. Writes no row and no index. Refused as a read is (`NoTable`, `TableChanged`). |
+| `statistics(&table)` | The table's `Statistics` as the last analysis left them, this transaction's among them; `None` for a table never analysed. |
 | `commit()` | Writes the log and commits. A transaction that changed nothing sends nothing. |
 | `base()`, `db()` | The entry the transaction began from, and its handle. |
 
@@ -173,8 +175,8 @@ leaves the transaction refusing to commit (`Interrupted`). Drop it and start aga
 ### A view: `tables::View`
 
 `table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `large`, `index_from`,
-`index_range`, `index_range_rev`, `index_count`, `index_len`, `index_at` and `head`, as
-on a transaction.
+`index_range`, `index_range_rev`, `index_count`, `index_len`, `index_at`, `statistics`
+and `head`, as on a transaction.
 
 ### Definitions and values
 
@@ -188,6 +190,7 @@ on a transaction.
 | `Type` | `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
 | `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. |
 | `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`. Cheap to clone. |
+| `Statistics` | What an analysis found of a table: `rows()`, and `values(index)`, how many values the index's first column had, its first two together, and so on, one number a column (`None` for an index the analysis did not see). |
 
 A `Table` is read from one version of the partition. Every call, read or write,
 checks that the table is in the transaction's or view's tree as the handle has it: a
@@ -272,6 +275,20 @@ prefix and a key that is not NULL; otherwise the rows its last turns compare wit
 past 8 bytes, a key of several columns, a NULL). With the cache of probed rows on, a
 read of the same range then finds those rows there. A count is a read: it writes
 nothing and the commit carries nothing of it.
+
+**Statistics.** `analyze(t)` reads every row of the table once, as the transaction sees
+it, and keeps in a record of the table's own its rows and, for each index the handle can
+open, how many values its first column has, its first two together, and so on: two
+keys are one value where the index's order makes them equal (TEXT by the column's
+collation, a NULL equal to a NULL). Each number is at least the one before it and at most
+the rows; all are 0 for an empty table. An index whose collation the handle lacks gets
+none. The analysis holds every row's values in the columns an index names in memory, large
+values among them, for the length of the call. **Statistics age**: no insert, update or
+delete writes them, and a change of schema leaves them (an index built since has none
+until the table is analysed again, and a dropped one's are left out when read), so they are
+as the last analysis left them; `drop_table` takes them with the table. The SQL layer's
+`ANALYZE` runs this, and its planner reads them ([`sql.md`](sql.md)). The commit carries an
+entry for the record, and the merge never refuses over it (section 8).
 
 **An index's name is unique in the partition**, not only in its table: `create_table`,
 `load_table` and `create_index` refuse a name any index has (`IndexExists`), before
@@ -460,6 +477,13 @@ Both begin from the same head; A commits first, then B:
 | Creates table `x` | Creates table `y` | Serialization failure; run again, it goes through |
 | Creates table `x` | Inserts into `t` | Merged |
 | Drops `t` | Inserts into `t` | Serialization failure |
+| Inserts into `t` | Analyses `t` | Merged: B's statistics taken, of the rows B saw |
+| Analyses `t` | Analyses `t` | Merged: A's statistics stay, and B's entry is dropped |
+| Drops `t` | Analyses `t` | Merged: nothing of B's analysis is kept |
+
+The merge never refuses over statistics: a statistic is a guess either way, and B's is
+taken where the head left the table's record as B's base had it, a table created and
+analysed in one transaction among them.
 
 A rejection is `Error::Rejected` with `CommitRejection::Conflict(detail)`;
 `tables::Rejection::of(&err)` reads it:
@@ -568,6 +592,14 @@ The commit beside a writer is the catch-up of the rows the writer changed meanwh
 on the partition's worker, where every other commit waits for it: at a million rows
 about 4 ms a changed row with a prefix and 28 ms without. The limits of section 6 keep
 it to a few seconds.
+
+**An analysis** (`analyze`), on the same machine, of a table of five INTEGER indexes: 113
+to 160 ms at 100,000 rows and 2.0 to 2.1 s at 1,000,000, about three rows walked a row; its
+commit 5 ms whatever the table's size, one record written. The values it holds while it
+runs come to about 190 bytes a row for five INTEGER columns, by their sizes (183 MiB at a
+million rows; a TEXT or BLOB value's bytes besides); the process's memory was not seen to
+grow by them (the heap a load had freed took them, it is likely), so give it that much
+room.
 
 ## 10. What it does not do
 

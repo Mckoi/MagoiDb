@@ -18,5 +18,6 @@ mod replay;
 mod rows;
 mod rows_merge;
 mod schema;
+mod stats;
 mod store;
 mod support;

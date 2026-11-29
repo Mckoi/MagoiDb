@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, type_of, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
-use super::support::{Facts, check_known};
+use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
@@ -730,6 +730,10 @@ struct Seen {
     /// candidate's plan differed from the first's (`docs/sql-counts-plan.md`, section 12).
     counted: u64,
     two_candidates: u64,
+    /// Statements planned again after `ANALYZE` (`docs/sql-statistics-plan.md`, section
+    /// 12), and those whose plan read a table's rows from its statistics.
+    analysed_ran: u64,
+    analysed_met: u64,
     statements: u64,
     grouped: u64,
     distinct: u64,
@@ -849,6 +853,10 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
     let rows = model::rows(&mut rng, 60);
     let mut tx = db.begin().unwrap();
     twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut with_statistics = analysed(&db);
+    let mut share = Rng::new(ANALYSED_SEED);
     let mut seen = Seen::default();
     for _ in 0..800 {
         let mut g = Gen { rng: &mut rng };
@@ -1007,6 +1015,30 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
             }
         }
         seen.two_candidates += u64::from(picked.len() > 2 && picked[1] != picked[2]);
+        // A share planned again after `ANALYZE`, as chosen: the same rows, or where the
+        // scan fails one of the failures or readings it may give.
+        if share.one_in(3) {
+            note::analysed_reads();
+            let atx = &mut with_statistics;
+            let plan = sql::create_plan(atx, &prepared, &Params::new()).unwrap();
+            seen.analysed_met += u64::from(note::analysed_reads() > 0);
+            super::support::check_text(&plan);
+            let got = result(exec::run_with(atx, plan, WALK_FACTOR), &on_index);
+            let context = format!("{on_index}, analysed");
+            match (&scan, &got) {
+                (Ok(scanned), Ok(got)) => assert_eq!(got, scanned, "{context}"),
+                (Ok(_), Err(f)) => panic!("{context}: failed where the scan ran: {f:?}"),
+                (Err(_), Err(f)) => assert!(failures.contains(f), "{context}: {f:?}"),
+                (Err(_), Ok(got)) => {
+                    let readings: Vec<&Vec<Vec<Value>>> = [&alternative, &moved[0], &moved[1]]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    assert!(readings.contains(&got), "{context}: {got:?}");
+                }
+            }
+            seen.analysed_ran += 1;
+        }
     }
     eprintln!("group_oracle: {seen:?}");
     assert!(
@@ -1028,5 +1060,9 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.counted > 40 && seen.two_candidates > 40, "{seen:?}");
+    assert!(
+        seen.analysed_ran > 100 && seen.analysed_met > 10,
+        "{seen:?}"
+    );
     facts.require("group_oracle", &["not null", "unique", "one row", "order"]);
 }

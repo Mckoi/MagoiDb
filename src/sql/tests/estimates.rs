@@ -642,7 +642,7 @@ fn explain_estimate_runs_nothing() {
 /// grouping with no key one row, and one with a condition carried in by what it then reads.
 #[test]
 fn a_subquery_in_from_sized_by_its_estimate() {
-    use crate::sql::plan::numbers::gather;
+    use crate::sql::plan::numbers::gather_tx as gather;
     let (_c, _magoi, mut tx) = tables("sql_estimates_from");
     run(
         &mut tx,
@@ -926,7 +926,7 @@ fn what_the_review_found() {
     assert_estimate(estimate.estimate(), 10.0, read + 200.0);
     // The statement's lengths are its join's: `w`'s 200 rows give the subquery 20 groups,
     // not the 5 given for `t`.
-    use crate::sql::plan::numbers::gather;
+    use crate::sql::plan::numbers::gather_tx as gather;
     let text = "SELECT * FROM (SELECT g, count(*) AS n FROM w GROUP BY g) t JOIN a ON a.v = t.n";
     let Node::Join { steps, .. } = plan_with(&tx, text, &lengths(&[5, 1_000])).0 else {
         panic!("not a join");

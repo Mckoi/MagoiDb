@@ -20,6 +20,7 @@ test rows-in-any-order {
         '', 't'
         'system', 'tables'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'index_columns'
         'system', 'columns'
     }
@@ -33,6 +34,7 @@ test rows-in-order {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }
@@ -53,7 +55,7 @@ test values-with-their-types {
 @setup t
 test counts {
     SELECT * FROM system.tables;
-    @count 5
+    @count 6
     SELECT * FROM system.indexes;
     @columns schema, name, table_name, is_unique, is_primary, is_constraint, has_prefix
     @count 1
@@ -145,7 +147,7 @@ test a-commit-read-back {
     CREATE TABLE u (a INTEGER);
     @commit
     SELECT * FROM system.tables;
-    @count 5
+    @count 6
     @commit
     @commit
 }
@@ -154,7 +156,7 @@ test a-rollback {
     CREATE TABLE u (a INTEGER);
     @rollback
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
 }
 
 test a-commit-and-a-rollback-with-no-transaction-open {
@@ -162,7 +164,7 @@ test a-commit-and-a-rollback-with-no-transaction-open {
     @commit
     @rollback
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
 }
 
 setup reads {
@@ -173,7 +175,7 @@ setup reads {
 @setup reads
 test a-query-in-a-setup-is-not-checked {
     SELECT * FROM system.tables;
-    @count 5
+    @count 6
 }
 
 test a-refused-statement-leaves-the-transaction-open {
@@ -181,7 +183,7 @@ test a-refused-statement-leaves-the-transaction-open {
     DROP TABLE nope;
     @error Name
     SELECT * FROM system.tables;
-    @count 5
+    @count 6
 }
 
 @skip "a reason"
@@ -213,10 +215,10 @@ test params-where-none-are-taken {
 test types-in-columns {
     SELECT * FROM system.tables;
     @columns schema TEXT, name TEXT
-    @count 4
+    @count 5
     SELECT * FROM system.tables;
     @columns schema, name
-    @count 4
+    @count 5
 }
 
 setup filled {
@@ -230,7 +232,7 @@ setup filled {
 @setup filled
 test inserted-in-a-setup {
     SELECT * FROM system.tables;
-    @count 5
+    @count 6
 }
 
 test inserted-in-a-test {

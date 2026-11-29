@@ -26,7 +26,7 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, write};
 use super::oracle::{indexes, random_where, twins, with_an_equality, with_an_or};
-use super::support::{Sim, setup_tables};
+use super::support::{ANALYSED_SEED, Sim, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{WALK_FACTOR, run_with};
@@ -55,20 +55,26 @@ fn changed(result: Result<sql::ResultSet, Error>, text: &str) -> Result<u64, ()>
 /// Runs `text` on a new transaction of `db`'s head with `factor`: what it gave, the
 /// twin `name` after it, and whether its plan read through an index.
 fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>, Rows, bool) {
-    run_picked(db, text, name, factor, None)
+    run_picked(db, text, name, factor, None, false)
 }
 
 /// [`run_on`], planned under `Counts::Always` and the read picked by `pick` where it is
 /// given: by cost, every range counted; a candidate named, nothing counted
-/// (`docs/sql-counts-plan.md`, section 12).
+/// (`docs/sql-counts-plan.md`, section 12). Where `analysed`, every table is analysed in
+/// the transaction first (`docs/sql-statistics-plan.md`, section 12).
 fn run_picked(
     db: &Db<Sim>,
     text: &str,
     name: &str,
     factor: u64,
     pick: Option<Pick>,
+    analysed: bool,
 ) -> (Result<u64, ()>, Rows, bool) {
     let mut tx = db.begin().unwrap();
+    if analysed {
+        let analyze = sql::prepare("ANALYZE").unwrap();
+        sql::execute(&mut tx, &analyze, &Params::new()).unwrap();
+    }
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
     let choices = Choices {
         counts: pick.map(|_| Counts::Always),
@@ -235,6 +241,10 @@ struct Seen {
     statements: u64,
     /// Writes planned under `Counts::Always` that counted a range.
     counted: u64,
+    /// Writes planned again after `ANALYZE` (`docs/sql-statistics-plan.md`, section 12),
+    /// and those whose plan read a table's rows from its statistics.
+    analysed_ran: u64,
+    analysed_met: u64,
     /// Statements with an assignment to several columns.
     several: u64,
     through_an_index: u64,
@@ -293,6 +303,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     assert_eq!(base, read(&db.begin().unwrap(), "ix"));
     let indexes = indexes();
     let mut seen = Seen::default();
+    let mut share = Rng::new(ANALYSED_SEED);
     for _ in 0..500 {
         let mut g = Gen { rng: &mut rng };
         let filter = random_where(&mut g, &indexes);
@@ -347,8 +358,9 @@ fn an_index_write_does_what_the_scan_write_does() {
         // (every range counted) and as each of its first four candidates (nothing counted;
         // `docs/sql-counts-plan.md`, section 12): a write's rows are chosen in row id order,
         // or by keys that end in `id`.
-        let mut runs: Vec<(Option<Pick>, u64)> =
-            [0, WALK_FACTOR, u64::MAX].map(|f| (None, f)).to_vec();
+        let mut runs: Vec<(Option<Pick>, u64, bool)> = [0, WALK_FACTOR, u64::MAX]
+            .map(|f| (None, f, false))
+            .to_vec();
         if seen.statements % 2 == 0 {
             runs.extend(
                 [
@@ -358,14 +370,26 @@ fn an_index_write_does_what_the_scan_write_does() {
                     Pick::Nth(2),
                     Pick::Nth(3),
                 ]
-                .map(|p| (Some(p), WALK_FACTOR)),
+                .map(|p| (Some(p), WALK_FACTOR, false)),
             );
         }
-        for (pick, factor) in runs {
+        // A share planned again after `ANALYZE`, as chosen.
+        if share.one_in(3) {
+            runs.push((None, WALK_FACTOR, true));
+        }
+        for (pick, factor, analysed) in runs {
             note::counts();
-            let (got, after, indexed) = run_picked(&db, &on_index, "ix", factor, pick);
+            note::analysed_reads();
+            let (got, after, indexed) = run_picked(&db, &on_index, "ix", factor, pick, analysed);
             seen.counted += u64::from(pick.is_some() && note::counts() > 0);
-            let factor = format!("{factor} {pick:?}");
+            if analysed {
+                seen.analysed_ran += 1;
+                seen.analysed_met += u64::from(note::analysed_reads() > 0);
+            }
+            let factor = format!(
+                "{factor} {pick:?}{}",
+                if analysed { " analysed" } else { "" }
+            );
             let factor = factor.as_str();
             if pick.is_none()
                 && factor.starts_with("0 ")
@@ -417,6 +441,10 @@ fn an_index_write_does_what_the_scan_write_does() {
     );
     assert!(seen.fired[Rule::Inferred as usize] > 20, "{seen:?}");
     assert!(seen.counted > 100, "{seen:?}");
+    assert!(
+        seen.analysed_ran > 100 && seen.analysed_met > 20,
+        "{seen:?}"
+    );
 }
 
 /// An `INSERT` from a compound of two of `oracle`'s random `WHERE`s on the indexed twin,

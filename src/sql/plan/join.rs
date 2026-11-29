@@ -32,6 +32,7 @@ use super::choose::Problem;
 use super::estimate::{self, Note, Stepped};
 use super::group;
 use super::index;
+use super::numbers::Numbers;
 use super::query::{Made, Star, Tree, items, selection_of};
 use super::{
     Access, Counts, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, choose,
@@ -560,10 +561,9 @@ pub(super) fn read<C: Connector>(
         || choices.order == LoopOrder::Chosen
         || choices.reads == Reads::Chosen
         || choices.counted() != Counts::Never;
-    let lengths = match (cx.lengths(), needs_lengths) {
-        (Some(given), _) => given.to_vec(),
-        (None, true) => numbers::gather(tx, &sources)?.lengths,
-        (None, false) => vec![0; sources.len()],
+    let numbers = match (cx.lengths(), needs_lengths) {
+        (Some(_), _) | (None, true) => numbers::gather(cx, &sources)?,
+        (None, false) => Numbers::unread(sources.len()),
     };
     // Each table's read over its own conjuncts, picked once for every order weighed, its
     // ranges counted where the choices say (`docs/sql-counts-plan.md`, sections 5 and 6);
@@ -578,7 +578,7 @@ pub(super) fn read<C: Connector>(
             own: &own,
         };
         let picks = numbers::picks(
-            tx, choices, &sources, &starts, own_lists, &lengths, collations,
+            tx, choices, &sources, &starts, own_lists, &numbers, collations,
         );
         picks.map(|picks| (own, picks))
     };
@@ -595,7 +595,7 @@ pub(super) fn read<C: Connector>(
         &starts,
         &written,
         &conjuncts,
-        &lengths,
+        &numbers,
         collations,
         picks.clone(),
     );
@@ -603,7 +603,7 @@ pub(super) fn read<C: Connector>(
         .zip(second_picks.clone())
         .map(|(second, picks)| {
             Problem::new(
-                &sources, &starts, second, &conjuncts, &lengths, collations, picks,
+                &sources, &starts, second, &conjuncts, &numbers, collations, picks,
             )
         });
     // The layout and the loops: with the order chosen, each layout's best, the cheaper

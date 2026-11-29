@@ -401,7 +401,9 @@ row before it, or held in memory and tried row by row. Expressions are typed str
 comparison is the order an index of `tables` keeps, and seventeen scalar functions,
 `LIKE`, five aggregates and row values run. `EXPLAIN` before a statement gives its
 plan as text, a row a line, and runs nothing; `EXPLAIN ESTIMATE` gives it with the
-planner's estimate of each read's rows and cost. Every other statement is refused.
+planner's estimate of each read's rows and cost. `ANALYZE [table]` keeps a table's
+statistics, which the planner reads in place of its guesses and which age until the
+next `ANALYZE`. Every other statement is refused.
 
 | Call | What it does |
 | --- | --- |
@@ -535,8 +537,8 @@ Do not look for these, and do not write code that assumes them:
   indexes, and calls on them, and `db::sql` runs its schema statements, writes on one
   table, and queries with a `WHERE`, joins (no `FULL JOIN`), subqueries, row values, aggregates,
   `GROUP BY`, `HAVING`, `DISTINCT`, an `ORDER BY`, a `LIMIT`, and `UNION` and `UNION ALL`
-  ([`sql.md`](sql.md)); there are no views, and no statistics for its planner
-  ([`tables.md`](tables.md), section 10).
+  ([`sql.md`](sql.md)); there are no views, and the statistics its planner reads are kept
+  by `ANALYZE` alone ([`tables.md`](tables.md), section 5).
 - Renaming a name. A name's key is its hash, so another name is another record.
 - Reclaiming space. Old versions are never deleted, and rejected commits leave their
   blocks behind.

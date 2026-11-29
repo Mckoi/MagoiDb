@@ -6,8 +6,8 @@
 use crate::Span;
 
 /// One statement: a query, a data statement (`INSERT`, `UPDATE`, `DELETE`),
-/// a statement that changes a schema, or the end of a transaction; or any of
-/// them after `EXPLAIN`.
+/// a statement that changes a schema, `ANALYZE`, or the end of a transaction;
+/// or any of them but `ANALYZE` after `EXPLAIN`.
 ///
 /// No statement holds another but `EXPLAIN`, which holds the statement it
 /// explains; two hold a query: an `INSERT` whose rows come from one, and
@@ -31,6 +31,11 @@ pub enum Statement {
     /// `ROLLBACK`, the bare word. No statement opens a transaction: when
     /// one starts is the SQL layer's.
     Rollback,
+    /// `ANALYZE [table]`: the table named, or with none every table.
+    /// `ANALYZE` is a contextual word, the word only as a statement's first
+    /// token, written bare. Nothing follows the name, and `EXPLAIN ANALYZE`
+    /// does not parse.
+    Analyze(Option<QualifiedName>),
     /// `EXPLAIN [ESTIMATE] statement`: `EXPLAIN` is a contextual word, the
     /// word only as a statement's first token, written bare, and `ESTIMATE`
     /// one only right after it; `estimate` is set where it was written. It

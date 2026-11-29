@@ -4,7 +4,8 @@
 //! **The log** is written at commit from what the transaction kept in memory, in this
 //! order: each `Create`, in the order made; each `Drop`; an `Alter` for each table of
 //! the base the transaction changed the schema of and did not drop, in table id order;
-//! then for each table with a row entry, in table id order, a `Table` assertion, its
+//! a `Stats` for each table it analysed and did not drop, in table id order; then for
+//! each table with a row entry, in table id order, a `Table` assertion, its
 //! `Row` entries in row id order and its `Large` entries. A lease commit's log holds one
 //! `Lease`. Entries:
 //!
@@ -17,6 +18,7 @@
 //! | `Row` | `[4][table u32][row u64][seen u32]`, `seen` 0 for a row the transaction inserted |
 //! | `Large` | `[5][table u32][column u16][row u64]` |
 //! | `Alter` | `[6][table u32]` |
+//! | `Stats` | `[7][table u32]` |
 //!
 //! The numbers are big-endian, and a name is its UTF-8 bytes to the entry's end.
 //!
@@ -37,6 +39,10 @@
 //! refuse a name it has, before any edit, and add theirs; `drop_index` removes one, and
 //! `drop_table` the table's, which it reads from the table's schema. Only a change of
 //! schema writes it, so `Create`, `Drop` and `Alter` cover it.
+//!
+//! **Statistics** (`docs/sql-statistics-plan.md`): [`Tx::analyze`] alone writes a
+//! table's statistics record, and the commit carries a `Stats` entry for it, which
+//! covers that key alone. No write of rows touches it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -46,12 +52,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::index::{IndexRows, Ix, Probes};
 use super::lease::{self, Cache, LEASE_IDS};
 use super::schema::{Collations, Column, Index, Schema, TableDef};
+use super::stats::{self, Statistics};
 use super::store::{self, Shape, Stored};
 use super::value::Cell;
 use super::{
     CATALOG, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value,
-    catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key, stored,
-    table_keys,
+    catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key, stats_key,
+    stored, table_keys,
 };
 
 /// The most bytes [`Tx::load_table`] writes in one edit.
@@ -83,6 +90,9 @@ pub(crate) enum LogEntry {
     Large { table: u32, column: u16, row: u64 },
     /// An action: the table's schema becomes what the proposal has, with its indexes.
     Alter { table: u32 },
+    /// An action: the table's statistics become what the proposal has, unless the head
+    /// changed them or dropped the table.
+    Stats { table: u32 },
 }
 
 impl Entry for LogEntry {
@@ -120,6 +130,10 @@ impl Entry for LogEntry {
             }
             LogEntry::Alter { table } => {
                 out.push(6);
+                out.extend_from_slice(&table.to_be_bytes());
+            }
+            LogEntry::Stats { table } => {
+                out.push(7);
                 out.extend_from_slice(&table.to_be_bytes());
             }
         }
@@ -161,6 +175,7 @@ impl Entry for LogEntry {
                 row: u64::from_be_bytes(rest[2..10].try_into().ok()?),
             },
             6 if exact(0) => LogEntry::Alter { table },
+            7 if exact(0) => LogEntry::Stats { table },
             _ => return None,
         })
     }
@@ -217,6 +232,9 @@ impl Covered {
                 }
                 LogEntry::Large { table, column, row } => {
                     covered.keys.insert(large_key(table, column, row));
+                }
+                LogEntry::Stats { table } => {
+                    covered.keys.insert(stats_key(table));
                 }
             }
         }
@@ -380,6 +398,7 @@ impl<C: Connector> Db<C> {
             altered: BTreeSet::new(),
             built: BTreeMap::new(),
             schema_changed: false,
+            analysed: BTreeSet::new(),
             opened: Checked::default(),
             touched: BTreeMap::new(),
             large: BTreeSet::new(),
@@ -391,6 +410,8 @@ impl<C: Connector> Db<C> {
             forget_large: false,
             #[cfg(test)]
             forget_alter: false,
+            #[cfg(test)]
+            forget_stats: false,
         })
     }
 
@@ -467,6 +488,8 @@ pub struct Tx<C: Connector = LocalConnector> {
     built: BTreeMap<u32, BTreeSet<u16>>,
     /// Whether this transaction has added 1 to the schema count.
     schema_changed: bool,
+    /// The tables this transaction analysed, created ones among them, and did not drop.
+    analysed: BTreeSet<u32>,
     /// The tables whose schema this transaction has checked against its tree, by id.
     opened: Checked,
     /// Each row touched, with the version the transaction read (`None` if it inserted
@@ -487,6 +510,9 @@ pub struct Tx<C: Connector = LocalConnector> {
     /// Whether the log leaves out every `Alter` entry, for the coverage test.
     #[cfg(test)]
     forget_alter: bool,
+    /// Whether the log leaves out every `Stats` entry, for the coverage test.
+    #[cfg(test)]
+    forget_stats: bool,
 }
 
 impl<C: Connector> Tx<C> {
@@ -627,6 +653,7 @@ impl<C: Connector> Tx<C> {
         self.schema_changed = true;
         self.dropped.push((id, name.to_string()));
         self.altered.remove(&id);
+        self.analysed.remove(&id);
         self.built.remove(&id);
         self.opened.remove(id);
         if let Some(probes) = &self.probes {
@@ -789,6 +816,39 @@ impl<C: Connector> Tx<C> {
             return Err(Error::BuildWithRows(table.name().to_string()).into());
         }
         Ok(())
+    }
+
+    /// Analyses the table, and returns what it found: reads every row once, with this
+    /// transaction's changes, and writes the table's statistics record, its rows and,
+    /// for each index, how many values its first column has, its first two columns
+    /// together, and so on, by the index's order (`docs/sql-statistics-plan.md`,
+    /// section 4). It writes no row and no index. An index whose collation the handle
+    /// lacks gets no entry.
+    ///
+    /// The analysis holds every row's values in the columns any index names in memory,
+    /// large values among them, for the length of the call. The record is as this call
+    /// leaves it until the table is analysed again: no insert, update or delete writes
+    /// it, and a change of schema leaves it (a new index has no entry until then).
+    ///
+    /// Refused as a read is ([`Error::NoTable`], [`Error::TableChanged`]). Off the head
+    /// the merge takes the record unless the head changed it or dropped the table, and
+    /// never refuses over it.
+    pub fn analyze(&mut self, table: &Table) -> Result<Statistics, magoi::Error> {
+        let shape = self.open(table)?;
+        let (kept, statistics) =
+            stats::analyze(&self.tx, table, &shape, &self.db.shared.collations)?;
+        let bytes = kept.encode();
+        let key = stats_key(table.id);
+        self.steps(|tx| tx.put(key, &bytes))?;
+        self.analysed.insert(table.id);
+        Ok(statistics)
+    }
+
+    /// The table's statistics as the last analysis left them, this transaction's
+    /// included; `None` for a table never analysed.
+    pub fn statistics(&self, table: &Table) -> Result<Option<Statistics>, magoi::Error> {
+        self.open(table)?;
+        stats::read(&self.tx, table)
     }
 
     /// The table named `name`.
@@ -1367,6 +1427,15 @@ impl<C: Connector> Tx<C> {
                 entries.push(LogEntry::Alter { table });
             }
         }
+        #[cfg(test)]
+        let forget_stats = self.forget_stats;
+        #[cfg(not(test))]
+        let forget_stats = false;
+        if !forget_stats {
+            for &table in &self.analysed {
+                entries.push(LogEntry::Stats { table });
+            }
+        }
         let mut current = None;
         let mut large = self.large.iter().peekable();
         for (&(table, row), &seen) in &self.touched {
@@ -1434,6 +1503,12 @@ impl<C: Connector> Tx<C> {
     #[cfg(test)]
     pub(crate) fn forget_alter(&mut self) {
         self.forget_alter = true;
+    }
+
+    /// Leaves every `Stats` entry out of the log, as a bug would, for the coverage test.
+    #[cfg(test)]
+    pub(crate) fn forget_stats(&mut self) {
+        self.forget_stats = true;
     }
 
     /// Leaves `row`'s entry out of the log, as a bug would, for the coverage test.
@@ -1630,6 +1705,13 @@ impl<C: Connector> View<C> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.count(&self.view, &table.shape(), from, to)
+    }
+
+    /// The table's statistics as the last analysis left them, `None` for a table
+    /// never analysed, as [`Tx::statistics`] gives them.
+    pub fn statistics(&self, table: &Table) -> Result<Option<Statistics>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        stats::read(&self.view, table)
     }
 
     /// The row id at `position` in the order of the index named `index`.

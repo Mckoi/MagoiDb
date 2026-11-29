@@ -524,6 +524,8 @@ fn render_statement(statement: &Statement) -> String {
         ),
         Statement::Commit => "Commit".to_string(),
         Statement::Rollback => "Rollback".to_string(),
+        Statement::Analyze(None) => "Analyze".to_string(),
+        Statement::Analyze(Some(name)) => format!("Analyze {}", show_qualified(name)),
         Statement::Explain {
             estimate,
             statement,
@@ -6906,6 +6908,114 @@ fn explain_estimate_errors() {
             "",
         ),
         ("EXPLAIN ESTIMATE ;", "expected a statement, found `;`", ";"),
+    ]);
+}
+
+/// `ANALYZE` bare and with a name, quoted and qualified, in any case and with a `;`
+/// (`docs/sql-statistics-plan.md`, section 6).
+#[test]
+fn analyze_with_a_name_or_none() {
+    for (sql, tree) in [
+        ("ANALYZE", "Analyze"),
+        ("analyze;", "Analyze"),
+        ("  AnAlYzE -- every table\n ;", "Analyze"),
+        ("ANALYZE users", "Analyze users"),
+        ("analyze users ;", "Analyze users"),
+        ("ANALYZE \"My Table\"", "Analyze \"My Table\""),
+        ("ANALYZE main.users", "Analyze main.users"),
+        ("ANALYZE \"main\".\"users\";", "Analyze \"main\".\"users\""),
+        ("ANALYZE analyze", "Analyze analyze"),
+        ("ANALYZE explain", "Analyze explain"),
+    ] {
+        assert_eq!(render_statement(&statement(sql)), tree, "for `{sql}`");
+    }
+    let Statement::Analyze(Some(name)) = statement("ANALYZE s.t") else {
+        panic!("not an ANALYZE of a table");
+    };
+    assert_eq!(&*name.schema.expect("a schema").name, "s");
+    assert_eq!(&*name.name.name, "t");
+    assert_eq!(statement("ANALYZE"), Statement::Analyze(None));
+}
+
+/// `analyze` is a name everywhere but as a statement's first token: a column, a table, an
+/// alias, a function and an index.
+#[test]
+fn analyze_is_a_name_elsewhere() {
+    let sql = "SELECT analyze, a.analyze AS analyze, analyze(1) FROM analyze AS a";
+    let select = select(sql);
+    let rendered: Vec<String> = select
+        .projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::Expr { expr, alias } => match alias {
+                Some(alias) => format!("{} AS {}", render(expr), show(alias)),
+                None => render(expr),
+            },
+            other => panic!("not an expression: {other:?}"),
+        })
+        .collect();
+    assert_eq!(rendered, ["analyze", "a.analyze AS analyze", "analyze(1)"]);
+    assert_statements(&[
+        ("SELECT analyze FROM analyze", "Query [analyze]"),
+        ("DROP TABLE analyze", "DropTable analyze"),
+        (
+            "EXPLAIN DELETE FROM analyze WHERE analyze = 1",
+            "Explain Delete analyze Where (Eq analyze 1)",
+        ),
+    ]);
+    statement("CREATE TABLE analyze (analyze INTEGER)");
+    statement("CREATE INDEX analyze ON analyze (analyze)");
+}
+
+/// What `ANALYZE` refuses: anything after the name, a name that is not one, the word
+/// quoted, and the word after `EXPLAIN` or `EXPLAIN ESTIMATE`, whatever follows.
+#[test]
+fn analyze_errors() {
+    assert_errors(&[
+        ("ANALYZE users u", "expected end of input, found `u`", "u"),
+        (
+            "ANALYZE users WHERE a = 1",
+            "expected end of input, found `WHERE`",
+            "WHERE",
+        ),
+        ("ANALYZE a.b.c", "expected end of input, found `.`", "."),
+        ("ANALYZE 1", "expected a table name, found `1`", "1"),
+        ("ANALYZE (users)", "expected a table name, found `(`", "("),
+        (
+            "\"analyze\" users",
+            "expected a statement, found `\"analyze\"`",
+            "\"analyze\"",
+        ),
+        (
+            "ANALYZE ANALYZE users",
+            "expected end of input, found `users`",
+            "users",
+        ),
+        (
+            "EXPLAIN ANALYZE users",
+            "`EXPLAIN ANALYZE` is not supported",
+            "ANALYZE",
+        ),
+        (
+            "EXPLAIN ANALYZE",
+            "`EXPLAIN ANALYZE` is not supported",
+            "ANALYZE",
+        ),
+        (
+            "explain analyze SELECT a FROM t",
+            "`EXPLAIN ANALYZE` is not supported",
+            "analyze",
+        ),
+        (
+            "EXPLAIN ESTIMATE ANALYZE users",
+            "`EXPLAIN ANALYZE` is not supported",
+            "ANALYZE",
+        ),
+        (
+            "EXPLAIN ESTIMATE analyze; garbage",
+            "`EXPLAIN ANALYZE` is not supported",
+            "analyze",
+        ),
     ]);
 }
 

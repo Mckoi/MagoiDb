@@ -30,6 +30,7 @@ test names-outside-ascii {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
     # The exact spelling first, then ASCII case alone: `Café` finds `café`, and not
@@ -42,6 +43,7 @@ test names-outside-ascii {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
 }
@@ -55,6 +57,7 @@ test a-table-called-tables {
         'system', 'columns'
         'system', 'index_columns'
         'system', 'indexes'
+        'system', 'statistics'
         'system', 'tables'
     }
     SELECT * FROM tables;

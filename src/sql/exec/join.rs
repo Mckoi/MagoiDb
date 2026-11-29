@@ -382,7 +382,7 @@ impl<'a, C: Connector> Loops<'a, C> {
                 Ok(Stream::Scan(Box::new(tx.rows(table, 0)?)))
             }
             (Source::System(system, _), Access::Scan) => {
-                let schemas = names::schemas(tx, system.reads_schemas())?;
+                let schemas = names::schemas(tx, *system)?;
                 Ok(Stream::Made(system.rows(&schemas).into_iter()))
             }
             // Its rows, made at most once a statement, read again from those kept.

@@ -169,3 +169,49 @@ test explain-estimate-is-taken-once {
                     ^
     @error Parse "expected a statement, found end of input"
 }
+
+# ANALYZE (docs/sql-statistics-plan.md, section 6): bare and with a name, quoted and
+# qualified; `analyze` a name anywhere but a statement's first token.
+test analyze {
+    @parse
+    ANALYZE;
+    @parse
+    analyze users;
+    @parse
+    ANALYZE "My Table";
+    @parse
+    ANALYZE main.users;
+    @parse
+    ANALYZE analyze;
+    @parse
+    SELECT analyze FROM analyze AS analyze WHERE analyze(1) = analyze.analyze;
+}
+
+# What follows the name, and `EXPLAIN ANALYZE`, whatever follows it: the spelling is
+# kept for a statement run with its counts.
+test analyze-refused {
+    @parse
+    ANALYZE users u;
+                  ^
+    @error Parse "expected end of input, found `u`"
+    @parse
+    ANALYZE 1;
+            ^
+    @error Parse "expected a table name, found `1`"
+    @parse
+    "analyze" users;
+    ^^^^^^^^^
+    @error Parse "expected a statement, found `""analyze""`"
+    @parse
+    EXPLAIN ANALYZE users;
+            ^^^^^^^
+    @error Parse "`EXPLAIN ANALYZE` is not supported"
+    @parse
+    EXPLAIN ANALYZE SELECT a FROM t;
+            ^^^^^^^
+    @error Parse "`EXPLAIN ANALYZE` is not supported"
+    @parse
+    EXPLAIN ESTIMATE analyze;
+                     ^^^^^^^
+    @error Parse "`EXPLAIN ANALYZE` is not supported"
+}

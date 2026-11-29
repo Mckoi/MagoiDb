@@ -124,7 +124,7 @@ test on-a-system-table {
     SELECT name, count(*), sum(length(name)) FROM system.tables;
     @columns name TEXT, "count(*)" INTEGER, "sum(length(name))" INTEGER
     @rows {
-        'columns', 4, 33
+        'columns', 5, 43
     }
 }
 

@@ -9,7 +9,7 @@ setup t {
 test drops-the-table-and-its-indexes {
     DROP TABLE t;
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
     SELECT * FROM system.indexes;
     @rows {}
     CREATE TABLE u (a INTEGER);
@@ -27,7 +27,7 @@ test drops-the-table-and-its-indexes {
 test by-its-name-without-regard-to-case {
     DROP TABLE T;
     SELECT * FROM system.tables;
-    @count 4
+    @count 5
 }
 
 test if-exists {

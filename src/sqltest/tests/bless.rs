@@ -110,7 +110,7 @@ test blessed {
 
     SELECT * FROM system.tables;
     @columns schema TEXT, name TEXT
-    @count 5
+    @count 6
 
     DROP INDEX t_pkey;
                ^^^^^^

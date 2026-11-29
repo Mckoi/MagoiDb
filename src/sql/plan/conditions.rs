@@ -196,6 +196,7 @@ fn by_cost<C: Connector>(
     // whole has nothing to weigh, the executor's budget deciding whether it reads in order
     // (section 5's table).
     let by_cost = choices.counted() != Counts::Never && picking == Pick::Chosen && reads > 1;
+    let mut gathered = None;
     let lengths = match (numbers, nth) {
         (Some((_, lengths)), _) => lengths.to_vec(),
         (None, Some(k)) => {
@@ -205,16 +206,20 @@ fn by_cost<C: Connector>(
             });
         }
         (None, None) if !by_cost => return Ok(Take::Rule),
-        (None, None) => match cx.lengths() {
-            Some(given) => given.to_vec(),
-            None => numbers::gather(tx, std::slice::from_ref(source))?.lengths,
-        },
+        (None, None) => {
+            let read = numbers::gather(cx, std::slice::from_ref(source))?;
+            let lengths = read.lengths.clone();
+            gathered = Some(read);
+            lengths
+        }
     };
     let made;
     let guess = match numbers {
         Some((guess, _)) => guess,
         None => {
-            made = Guess::new(std::slice::from_ref(source), &[0], &lengths, collations);
+            let read = gathered.as_ref().expect("gathered above");
+            let one = std::slice::from_ref(source);
+            made = Guess::new(one, &[0], &read.lengths, &read.statistics, collations);
             &made
         }
     };
@@ -231,7 +236,9 @@ fn by_cost<C: Connector>(
         Counts::Always => true,
         Counts::Chosen => lengths[0] >= COUNTED_ROWS,
     };
-    let weighed = counted && picking == Pick::Chosen;
+    // An analysed table is weighed by cost too (`docs/sql-statistics-plan.md`,
+    // assumption 8).
+    let weighed = (counted || guess.analysed(0)) && picking == Pick::Chosen;
     let forced_whole = nth.filter(|&k| k >= candidates.len());
     let Some((_, window)) = tail.filter(|_| ordered && (weighed || forced_whole.is_some())) else {
         return Ok(Take::Candidate(read.index, read.count, None));
@@ -250,6 +257,7 @@ fn by_cost<C: Connector>(
             ranges: c.ranges.len(),
             unique: c.unique,
             set: None,
+            pointed: c.pointed.clone(),
         };
         estimate_of(
             guess,
@@ -376,6 +384,7 @@ fn whole_read(index: String, filter: Option<Bound>) -> Picked {
             ranges: 1,
             unique: false,
             set: None,
+            pointed: None,
         },
         read: Read::NONE,
     }
@@ -426,10 +435,30 @@ fn estimate_of(
         .chain(filter.iter().copied())
         .collect();
     let count = count.filter(|_| reading == Reading::Index);
-    let (rows, ranges, word) = match (reading, count) {
-        (Reading::Scan, _) => (length, None, Word::Guessed),
-        (_, Some(count)) => (count.min(length), Some(reach.ranges as f64), Word::Counted),
-        (Reading::Index | Reading::Made, None) => {
+    // Where a read not counted holds an index's first columns to points of values known
+    // when it opens, and the table is analysed, the rows a value of those columns stand
+    // for the conjuncts that give the points, times what its other answered conjuncts
+    // weigh (`docs/sql-statistics-plan.md`, section 8); then the rows are taken as a
+    // count's are. A unique whole key keeps its one row a range.
+    let analysed = match (reading, count, &reach.pointed) {
+        (Reading::Index | Reading::Made, None, Some(pointed)) if !reach.unique => {
+            let rest: Vec<usize> = (reach.answered.iter().copied())
+                .filter(|a| !pointed.answered.contains(a))
+                .collect();
+            let rest = estimate::weighed(shares, families, &rest);
+            guess.analysed_rows(0, pointed, reach.ranges as f64, rest)
+        }
+        _ => None,
+    };
+    if analysed.is_some() {
+        crate::sql::exec::note::analysed();
+    }
+    let standing = count.or(analysed);
+    let (rows, ranges, word) = match (reading, count, analysed) {
+        (Reading::Scan, ..) => (length, None, Word::Guessed),
+        (_, Some(count), _) => (count.min(length), Some(reach.ranges as f64), Word::Counted),
+        (_, None, Some(rows)) => (rows, Some(reach.ranges as f64), Word::Statistics),
+        (Reading::Index | Reading::Made, None, None) => {
             let mut answered = estimate::weighed(shares, families, &reach.answered);
             let mut ranges = reach.ranges as f64;
             if let Some((column, size)) = reach.set {
@@ -446,8 +475,9 @@ fn estimate_of(
         }
     };
     // The rows kept: a count stands for every conjunct the read answers, and for each
-    // condition of a family one of them is of; the shares for the rest.
-    let kept = match count {
+    // condition of a family one of them is of; the shares for the rest. So do rows from
+    // statistics.
+    let kept = match standing {
         Some(_) => {
             let held = |i: &usize| {
                 families[*i]
