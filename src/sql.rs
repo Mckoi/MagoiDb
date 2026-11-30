@@ -3,8 +3,12 @@
 //! `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`,
 //! `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`,
 //! `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`,
-//! `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`): a
-//! statement is parsed by [`prepare`], planned against a transaction of a `tables`
+//! `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`,
+//! `docs/sql-conditions-plan.md`, `docs/sql-planner-form-plan.md`,
+//! `docs/sql-proofs-plan.md`, `docs/sql-from-merge-plan.md`, `docs/sql-estimate-plan.md`,
+//! `docs/sql-counts-plan.md`, `docs/sql-statistics-plan.md`,
+//! `docs/sql-subquery-joins-plan.md`, `docs/sql-heuristics-plan.md`): a statement is
+//! parsed by [`prepare`], planned against a transaction of a `tables`
 //! partition, and run on it by [`execute`].
 //!
 //! ```no_run
@@ -58,10 +62,11 @@
 //! case, the name spelled exactly as written first. A new name may not equal a stored
 //! one of its kind without regard to ASCII case, and is stored as written.
 //!
-//! **System tables.** The schema `system` holds four tables whose rows the layer makes
-//! from the transaction's schemas at each read: `system.tables`, `system.columns`,
-//! `system.indexes` and `system.index_columns`. They list themselves, and none can be
-//! written.
+//! **System tables.** The schema `system` holds five tables whose rows the layer makes
+//! from the transaction at each read: `system.tables`, `system.columns`,
+//! `system.indexes` and `system.index_columns` from its schemas, and `system.statistics`
+//! from the statistics `ANALYZE` kept (`docs/sql-statistics-plan.md`, section 7). They
+//! list themselves, and none can be written.
 //!
 //! **Queries.** `SELECT [DISTINCT] <items> FROM [system.]<table> [[AS] alias] [WHERE
 //! <expression>] [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count>
@@ -171,8 +176,9 @@
 //! a query's `ORDER BY` and `LIMIT`, and write the window's rows.
 //!
 //! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
-//! one table or a join, with subqueries, `INSERT`, `UPDATE` and `DELETE`, and `EXPLAIN` of
-//! any of them. Every other statement parses and is refused ([`Error::Unsupported`]).
+//! one table or a join, with subqueries, `INSERT`, `UPDATE`, `DELETE` and `ANALYZE`, and
+//! `EXPLAIN` and `EXPLAIN ESTIMATE` of any of them but `ANALYZE`. Every other statement
+//! parses and is refused ([`Error::Unsupported`]).
 
 mod error;
 mod exec;

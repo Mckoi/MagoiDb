@@ -1,9 +1,10 @@
 //! Choosing a join's order and reads (`docs/sql-joins-plan.md`, section 10): the order of
 //! each run's tables, and for each later table whether it is held or looked up, by an
-//! estimate of what each choice reads, in rows walked. No statistics are kept: the
-//! estimate is a function of the tables' lengths, read when the plan is made by the
-//! gather (`numbers.rs`, `docs/sql-estimate-plan.md`, section 3), and of the numbers
-//! below, each an assumption of the plan, and it reads nothing itself.
+//! estimate of what each choice reads, in rows walked. The estimate is a function of the
+//! tables' lengths, of the counts of their ranges and of the statistics of a table
+//! analysed (`docs/sql-statistics-plan.md`, section 8), each read when the plan is made by
+//! `numbers.rs` (`docs/sql-estimate-plan.md`, section 3), and of the numbers below, each
+//! an assumption of the plan; it reads nothing itself.
 //!
 //! - **The share of rows a conjunct keeps** ([`Guess`]), by its form, from how many values a column
 //!   is taken to have: the table's length for the one column of a unique index, else a
