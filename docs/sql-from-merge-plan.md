@@ -829,7 +829,7 @@ edit no rule accounts for stops the step.
   (its operands in `parts!` serve `placed` and the measures); the stack.
 - **`.claude/rules/client-guide.md`**: the rules of this plan among the changes that
   update `sql.md`.
-- **`CLAUDE.md`**: the plan out of "Plans not built yet".
+- **`AGENTS.md`**: the plan out of "Plans not built yet".
 - **`docs/remaining_work.md`**: its opening and section 1; section 8's stage 4 and the
   points it names ("A subquery in `FROM` is read whole", "A `WHERE` around a compound
   in `FROM` carried into its arms"), built or left; section 5's entries that name
@@ -927,7 +927,7 @@ And what this plan's own rules stop short of:
 
 ## 19. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening and section 8 whole;
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening and section 8 whole;
 `.claude/rules/sql.md`, whole, and `client-guide.md`; `docs/sql-proofs-plan.md` to its
 Implementation notes; `docs/sql-planner-form-plan.md`, sections 4 to 10, 16 and 17 and
 its assumptions; `docs/sql-subqueries-plan.md`, sections 10 and 20;
@@ -1357,7 +1357,7 @@ through an index on another column; `1 AS one` past a `LEFT JOIN` NULL in a fill
 the subquery beside `100 / s.b` not merged, and running on a row whose `a` is NULL and `b`
 0; an item named nowhere not evaluated; a compound's arms each through its index; a
 `LEFT`-joined subquery's `WHERE` in the fill; a condition carried through an equality
-into a grouping. `.claude/rules/sql.md`, `.claude/rules/client-guide.md`, `CLAUDE.md` and
+into a grouping. `.claude/rules/sql.md`, `.claude/rules/client-guide.md`, `AGENTS.md` and
 `docs/remaining_work.md` (its opening, section 1, section 8's stage 4, "A `WHERE` around a
 compound in `FROM` carried into its arms", "A subquery in `FROM` is read whole", "Left by
 the merges", and the views) as section 16 says. Script files: `subqueries/from.sqltest`

@@ -908,7 +908,7 @@ touched after):
 - **`.claude/rules/sqlparse.md`** and **`sqltest.md`**: their lines on what `db::sql`
   refuses and on the folders. **`.claude/rules/client-guide.md`**: aggregates and
   grouping among what updates `sql.md`.
-- **`CLAUDE.md`**: the `sql.md` line of "Three kinds of work", the lines on
+- **`AGENTS.md`**: the `sql.md` line of "Three kinds of work", the lines on
   `.claude/rules/sql.md` and `sqlparse.md` under "Architecture", and "Plans not
   built yet".
 - **`docs/remaining_work.md`**: sections 1, 3 and 5, and section 7's step 4.
@@ -1004,7 +1004,7 @@ gate is a test.
 
 ## 21. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
 `sqlparse.md`, `sqltest.md` and `client-guide.md`; `docs/sql-functions-plan.md`, its
 opening, sections 1 to 17 and its assumptions; `docs/sql-order-limit-plan.md`, its
 opening, sections 1 to 7, 12, 13 and 18 to 20 and its assumptions;
@@ -1210,7 +1210,7 @@ what you chose, each "as SQLite has it", which I ran on SQLite 3.50.4 (section 2
 ## Implementation notes
 
 Built on 25 November 2026, every step, on `5b3436a` with the plan's own working-tree
-changes to `CLAUDE.md` and `docs/remaining_work.md`. No step had a gate. Nothing was
+changes to `AGENTS.md` and `docs/remaining_work.md`. No step had a gate. Nothing was
 committed.
 
 **How it was built.** The code of steps 1 to 5 was written as one piece, since the five
@@ -1271,7 +1271,7 @@ through an index", "Making keys", sections 5.3, 5.6 and 5.9, a new section 5.10,
 sections 9 and 10; `introduction.md` and `tables.md` where they list what `db::sql`
 runs); every snippet of `sql.md` run as written through a throwaway example on
 25 November 2026, the two new ones among them. `docs/sqltest.md` section 10,
-`.claude/rules/sql.md`, `sqlparse.md`, `sqltest.md` and `client-guide.md`, `CLAUDE.md`,
+`.claude/rules/sql.md`, `sqlparse.md`, `sqltest.md` and `client-guide.md`, `AGENTS.md`,
 `docs/remaining_work.md`, and the module documentation of `src/sql.rs` and
 `src/sql/expr.rs`.
 

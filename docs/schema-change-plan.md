@@ -614,7 +614,7 @@ One step at a time, each ending with the three checks and a report.
    build at ten thousand, a hundred thousand and a million rows, and a build merged
    beside writers, each for an index with a prefix and one without. You confirm the
    limits from them.
-8. **Tidy-up.** `CLAUDE.md` ("Plans not built yet", the guide's table of what to
+8. **Tidy-up.** `AGENTS.md` ("Plans not built yet", the guide's table of what to
    keep current); the rules files for the table model, the partition service (the
    rule of section 9) and the data models; the client guide: `tables.md` (the calls
    and errors, rows, indexes, commits at the same time, costs, what it does not do,
@@ -680,7 +680,7 @@ Not checked:
 - How many places copy a `Proposal`.
 - `FixedList`'s removal by position, beyond its use in `take_out_as`.
 - The timeouts, the hour of `max_base_age` and the rule that a late job ends in
-  doubt, which are taken from `CLAUDE.md` and the table plan.
+  doubt, which are taken from `AGENTS.md` and the table plan.
 - `Sequence`, which the schema count is: what it gives for a record that is not
   there. `u128::MAX - 4` is free in `src/model/tables.rs`, which I did read.
 
@@ -1026,7 +1026,7 @@ and so does the 16 MiB bound on the logs read that the review added.
 
 ### Step 8: the tidy-up (22 November 2026)
 
-- `CLAUDE.md`: the plan moved to the built list; the guide's table of what to keep
+- `AGENTS.md`: the plan moved to the built list; the guide's table of what to keep
   current names `CATCH_UP_ROWS`, `CATCH_UP_ROWS_PLAIN`, the 4,024 slots,
   `max_between`, `read_log`, `Proposal::between`, `Merge::between` and the two new
   scenarios.

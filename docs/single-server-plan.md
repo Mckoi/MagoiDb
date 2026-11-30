@@ -135,7 +135,7 @@ step 2 measures the first and reports each run's slowest commit for the second.
 - **The hold rule.** Nothing is answered before the files it depends on are synced.
   With one copy this rule is all that stands between an acknowledged write and a
   power loss, so the tests of it get sharper (section 9).
-- **The five rules of `CLAUDE.md`.** No update operation in the block store, the tree
+- **The five rules of `AGENTS.md`.** No update operation in the block store, the tree
   never calls `free`, services never block or read a clock, a module names only
   modules below it, and the client guide is updated in the same piece of work.
 - **The default.** `LocalConfig::default()` stays three servers of each kind.
@@ -658,7 +658,7 @@ No default changes but the partition client's pause (section 7.1).
 | `src/bin/load/` | `--servers` |
 | new `docs/operations.md` | section 8's document |
 | `docs/client/introduction.md` | section 4: `single()`, the shape rule and its refusals; "Settings for speed" |
-| `CLAUDE.md`, `.claude/rules/` | below, in the last build step |
+| `AGENTS.md`, `.claude/rules/` | below, in the last build step |
 
 No wire message is added. One file is new (`magoi.shape`) and one format changes
 (the lookup journal gains two record kinds). A directory from before the plan is
@@ -693,7 +693,7 @@ with numbers from the second machine and waits for your answer.
    4. `admin`.
 7. **The document and the tidy-up.**
    - `docs/operations.md`, each procedure run as written.
-   - `CLAUDE.md`: the shapes under "Project" or "Tech stack", the second binary and
+   - `AGENTS.md`: the shapes under "Project" or "Tech stack", the second binary and
      `default-run` under "Commands", `docs/operations.md` under "Three kinds of
      work", and "Plans not built yet".
    - `.claude/rules/`: `magoi.md` (`single()`, the shape file, `reshape`),
@@ -1308,7 +1308,7 @@ Most of it went in with the step that built each piece:
 - `docs/operations.md`, written with step 6. Each procedure was run as written on the
   development PC, and the outputs shown are those runs'; section 9's limit comes from
   step 2's runs.
-- In `CLAUDE.md`: the shapes under "Project", `admin` and `default-run` under "Tech
+- In `AGENTS.md`: the shapes under "Project", `admin` and `default-run` under "Tech
   stack" and "Commands", and `docs/operations.md` under "Three kinds of work".
 - `.claude/rules/magoi.md`, `block-services.md` (the journal's two records, the
   single-shape tests), `partition.md` (the pause), `load-tool.md` (`--servers`,
@@ -1317,7 +1317,7 @@ Most of it went in with the step that built each piece:
 
 After gate 4.3:
 
-- `CLAUDE.md`'s "Plans not built yet": none.
+- `AGENTS.md`'s "Plans not built yet": none.
 - `block-store.md`: `write_linked` and its default.
 - `btree.md`: the flush as one linked call, and `TestStore`'s forward.
 - `block-services.md`: the cluster client's `write_linked`, `relinked`, and the new
@@ -1399,7 +1399,7 @@ minor findings. Three were fixed.
     partition given a primary is still refused when fewer than a majority of logs
     are found.
 - **The test layout.** `lookup/journal.rs`'s inline tests had grown past
-  `CLAUDE.md`'s 150 lines. They moved to `lookup/journal/tests.rs`.
+  `AGENTS.md`'s 150 lines. They moved to `lookup/journal/tests.rs`.
 
 Left as it was: with a `request_timeout` under 2 ns the partition client's `Backoff`
 pauses 0 and spins until `commit_timeout`. That was already true before step 3, and

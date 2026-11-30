@@ -808,7 +808,7 @@ edit no rule accounts for stops the step.
   and `refuses`); "Adding an aggregate" (whether two of it merge); the stack.
 - **`.claude/rules/client-guide.md`**: the rules of this plan among the changes that
   update `sql.md`.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans
   not built yet".
 - **`docs/remaining_work.md`**: its opening and section 1; section 8's stage 3 and each
   point it names, built or left; "The planner's form", the facts left by stage 2;
@@ -902,7 +902,7 @@ And what this plan's own rules stop short of:
 
 ## 23. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening, section 1's first entries
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening, section 1's first entries
 and section 8 whole; `.claude/rules/sql.md`, whole, and `client-guide.md`;
 `docs/sql-planner-form-plan.md`, whole; `docs/sql-conditions-plan.md`, to its section
 4, sections 8 to 13, 17 and 18 and its assumptions; `docs/client/sql.md`, the lines on
@@ -1492,7 +1492,7 @@ built, a line for `plan/proofs.rs`, the lines of `plan/known.rs`, `plan/block.rs
 "Adding a function" (one that does not give NULL for NULL out of `refuses`' calls),
 "Adding an aggregate" (whether two merge), and the stack. `.claude/rules/client-guide.md`:
 the proofs among the changes that update `sql.md`. `.claude/rules/sqltest.md`: the script
-tests added and edited, 548 tests. `CLAUDE.md`: no plan left to build. `docs/remaining_work.md`:
+tests added and edited, 548 tests. `AGENTS.md`: no plan left to build. `docs/remaining_work.md`:
 its opening and section 1, section 8's stage 3 built, "The planner's form" (the pass's rules,
 `Bound::moved`'s callers, the facts built), and the entries of section 5 this plan built or
 narrowed (a plain `UNION` that holds less, `EXISTS` over a plain `UNION`, a subquery written
@@ -1645,6 +1645,6 @@ Documentation:
 - `.claude/rules/sql.md`: the lines of `plan/block.rs` and `plan/proofs.rs`, the tests
   and the stack.
 - `.claude/rules/sqltest.md`: the two tests.
-- `CLAUDE.md` and `docs/remaining_work.md`: the departure above, beside the gates.
+- `AGENTS.md` and `docs/remaining_work.md`: the departure above, beside the gates.
 
 `cargo test`, clippy and `cargo fmt --check` pass; `depth` on 448 KiB, 10 runs of 10.

@@ -191,7 +191,7 @@ What the fix is depends on step C. What can be said now:
 | `src/partition_tests/model.rs` | bounds on its `recv` loops, if agreed |
 | the worker or service at fault | the fix |
 | `docs/append-plan.md` | correct the account of the hang |
-| `CLAUDE.md` | the stall detector and the switch, in the simulator's description |
+| `AGENTS.md` | the stall detector and the switch, in the simulator's description |
 
 ## 8. Build order
 
@@ -206,7 +206,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
    this plan's Implementation notes, and stop to report before fixing.
 4. **The fix**, with the miniature reproduction (step D) and the unit tests for it.
 5. **Bounds on the test's own waits**, if assumption 5 is accepted.
-6. **Tidy-up:** `CLAUDE.md` and this plan's notes.
+6. **Tidy-up:** `AGENTS.md` and this plan's notes.
 
 ## Assumptions to confirm
 
@@ -229,7 +229,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 ## Implementation notes
 
 - **Step 0** (19 November 2026): `docs/append-plan.md` (step 3's notes) now describe the hang as a stall in the
-  simulator and point here; `CLAUDE.md` lists this plan.
+  simulator and point here; `AGENTS.md` lists this plan.
 
 ### The findings (19 November 2026)
 
@@ -348,4 +348,4 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
   round: seed 0 round 2"). `Client::new` now returns `None` on a closed endpoint, and
   a hosted client then ends: no simulated time passes for a stopped thread, so the
   bound alone would not end that wait.
-- **Step 6:** `CLAUDE.md` and `docs/append-plan.md` (step 3's notes) say what was found and built.
+- **Step 6:** `AGENTS.md` and `docs/append-plan.md` (step 3's notes) say what was found and built.

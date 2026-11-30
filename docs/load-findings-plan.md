@@ -239,7 +239,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
    location (section 3) and spreading the primaries (section 2). The client API wraps
    `PartitionClient`, so it gets both. Run the load tool's commit scenario again
    afterwards, on the second machine.
-6. **Tidy-up.** Update the Architecture section of `CLAUDE.md`, and the notes in the
+6. **Tidy-up.** Update the Architecture section of `AGENTS.md`, and the notes in the
    block-services and partition plans that these steps change.
 
 ## Assumptions to confirm
@@ -271,7 +271,7 @@ Your answers, on 18 November 2026: you accepted all six as proposed.
   Section 4's "Version 1 files are still read" and decision 5 no longer hold: a file
   of any version but 2 is refused, and so set aside at startup. The cold-read data set
   on the second machine is version 1 and must be written again before it is read
-  (`CLAUDE.md`, "Project": no compatibility between versions).
+  (`AGENTS.md`, "Project": no compatibility between versions).
 - **Section 6 needed a change after all.** The runner as throughput section 4 describes
   it ticks at the end of the batch it took, so frames that arrive while a handler of
   that batch stalls still wait behind the tick. Built with throughput step 2: when a
@@ -426,7 +426,7 @@ Your answers, on 18 November 2026: you accepted all six as proposed.
     servers: p50 2.9 ms against 1.3 ms in run 2, and slowest 85 ms against 23 ms. I
     take it to be the disk's state, which has varied this much before; it was not
     shown.
-- **The tidy-up** (step 6): `CLAUDE.md`'s Architecture section now describes the code
+- **The tidy-up** (step 6): `AGENTS.md`'s Architecture section now describes the code
   as it is, including what throughput steps 1 to 4 changed, since this plan's changes
   sit on them. The passages of the block-services and partition plans that this plan
   changed point here: the recovery and sealed file format sections, the builder,

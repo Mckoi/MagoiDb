@@ -593,7 +593,7 @@ measured: making the text reads no row.
   `parse_statement`'s dispatch; the contextual words; the stack test's fourth holder.
 - **`.claude/rules/sqltest.md`**: the folder, its files and the count of tests.
 - **`.claude/rules/client-guide.md`**: "the lines of an `EXPLAIN`" in its row for `sql`.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans not
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans not
   built yet"; the `Commands` block needs nothing.
 - **`docs/remaining_work.md`**: its opening and section 1; section 8's first paragraph;
   what section 15 leaves, in sections 5 and 8.
@@ -660,7 +660,7 @@ No step makes a commit.
 
 ## 16. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, whole as `320eac1` has it (the working
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, whole as `320eac1` has it (the working
 tree's copy gained edits that are not this plan's while it was written, of which the
 headings were read: its sections keep their numbers); `.claude/rules/sql.md`,
 `sqlparse.md`, `sqltest.md` and `client-guide.md`; `docs/sql-union-plan.md` to its
@@ -1038,7 +1038,7 @@ Built as sections 7 to 9 have it.
   paragraph, the statement that holds another, `parse_statement`, the contextual words,
   the stack test's fourth holder, `Statement`'s size asserted), `sqltest.md` (the folder,
   its files, 521 tests), `client-guide.md` (the lines of an `EXPLAIN` in the row for
-  `sql`); `CLAUDE.md` (the plan in the line for the SQL layer; "Plans not built yet",
+  `sql`); `AGENTS.md` (the plan in the line for the SQL layer; "Plans not built yet",
   none); `docs/remaining_work.md` (its opening, section 1, section 3's finding of the
   typed NULL, sections 5 and 8). The code's own: `sql.rs`'s module documentation and
   `create_plan`'s, `plan.rs`'s "Adding a statement" and `expr.rs`'s "Adding a form of

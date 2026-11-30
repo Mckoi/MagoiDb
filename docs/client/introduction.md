@@ -5,7 +5,7 @@ An application reaches a partition through a *data model*, here the reference mo
 `db::model::named`, whose handle gives it transactions and views over the client API in
 `db::magoi`. The guide covers what a client needs: the model, the calls, and what each
 guarantees. It leaves out the layers below (block services, the B-tree's structure,
-replication), which `CLAUDE.md` and the plans in `docs/` describe.
+replication), which `AGENTS.md` and the plans in `docs/` describe.
 
 | File | What it covers |
 | --- | --- |

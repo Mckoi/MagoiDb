@@ -789,7 +789,7 @@ touched after):
 - **`.claude/rules/sqltest.md`** and **`docs/sqltest.md`**: what `select/`, `index/`,
   `compare/`, `params/`, `writes/` and `refused/` now hold (no folder is added), and
   the count of tests.
-- **`CLAUDE.md`**: the `sql.md` line of "Three kinds of work", the lines on
+- **`AGENTS.md`**: the `sql.md` line of "Three kinds of work", the lines on
   `.claude/rules/sql.md` and `sqlparse.md` under "Architecture", and "Plans not built
   yet".
 - **`docs/remaining_work.md`**: sections 1 and 5, and section 7's step 2.
@@ -878,7 +878,7 @@ fmt`. No step makes a commit.
 
 ## 20. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
 `tables.md`, `sqlparse.md`, `sqltest.md`, `client-guide.md`, `collections.md` and
 `model.md`; `docs/sql-writes-plan.md`, its opening, sections 1 to 4 and 10 to 20 and
 its assumptions; `docs/index-picking-plan.md`, its opening, sections 4 and 6 to 15
@@ -1040,7 +1040,7 @@ commit was made.
    extended, `depth`; the deliberate breaks, below.
 8. **The guide and the tidy-up.** `docs/client/sql.md`, `tables.md`, `collections.md`
    and `introduction.md`; `.claude/rules/sql.md`, `tables.md`, `collections.md`,
-   `sqlparse.md` and `sqltest.md`; `docs/sqltest.md`; `CLAUDE.md`;
+   `sqlparse.md` and `sqltest.md`; `docs/sqltest.md`; `AGENTS.md`;
    `docs/remaining_work.md`; `src/sql.rs`'s documentation.
 
 ### The step 4 gate: a first look, and your decision

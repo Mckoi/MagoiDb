@@ -620,8 +620,8 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 7. **Tidy-up.**
    - A new `docs/client/collections.md` in the client guide: the classes, the two
      layouts, the rules of section 12, and the composed index. Every snippet compiled
-     and run on a `Magoi::local` system, as `CLAUDE.md`'s "Checking it" says.
-   - `CLAUDE.md`: the library under "Two kinds of work" and the Architecture index, a
+     and run on a `Magoi::local` system, as `AGENTS.md`'s "Checking it" says.
+   - `AGENTS.md`: the library under "Two kinds of work" and the Architecture index, a
      row for it in "Keeping it current", and "Plans not built yet".
    - A new `.claude/rules/collections.md`, with `paths` for `src/collections.rs` and
      `src/collections/**`, and the `Snapshot` trait in `.claude/rules/magoi.md`.
@@ -872,7 +872,7 @@ reads, 952,521 bytes read), and the 500 opens alone 3.5 to 3.6 ms.
 `docs/client/collections.md` is new, and `introduction.md` lists it. Its four snippets
 and the `Snapshot` snippet of `introduction.md` were pasted as written into a throwaway
 example, run on a `Magoi::local` system, and the example and its data deleted.
-`CLAUDE.md` names the library under "Two kinds of work", the Architecture index, the
+`AGENTS.md` names the library under "Two kinds of work", the Architecture index, the
 client guide's list and "Keeping it current", and lists this plan as built.
 `.claude/rules/collections.md` is new; `.claude/rules/magoi.md` has `Snapshot` and the
 moved test setup, which `.claude/rules/block-services.md` lists under `test_support`.

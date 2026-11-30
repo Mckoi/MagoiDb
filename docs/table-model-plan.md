@@ -794,7 +794,7 @@ One step at a time, each ending with the three checks and a report.
 7. **The tests of the whole**, and numbers: section 10's table, the model test with
    faults, the deliberate breaks, and the load tool's scenario with several writers
    on one table.
-8. **Tidy-up.** `CLAUDE.md` (the index of rules files, the guide's table of what to
+8. **Tidy-up.** `AGENTS.md` (the index of rules files, the guide's table of what to
    keep current, "Plans not built yet"), a rules file for the model, the client guide
    (a `tables.md`, and `introduction.md` sections 4, 7 and 8).
 
@@ -995,7 +995,7 @@ Outside `src/model/`, nothing changed. Beside the code, lines that had become wr
 the registry's description in `src/model.rs`, `.claude/rules/model.md` and the client
 guide (`introduction.md` section 4 and `merge-functions.md` sections 2 and 4 now say
 the registry has `tables` too, still being built); the plan's Status line,
-`CLAUDE.md`'s "Plans not built yet" says steps 1 and 2
+`AGENTS.md`'s "Plans not built yet" says steps 1 and 2
 are built.
 
 Departures, and choices the plan left open:
@@ -1460,7 +1460,7 @@ What I read in them:
 - `docs/client/introduction.md`: the file table, section 4 (the registry has
   `tables`), section 7 (what a `tables` commit needs) and section 8 (no reads checked
   in `tables`, no query language).
-- `CLAUDE.md`: the rules index, the client guide's description and its table of what
+- `AGENTS.md`: the rules index, the client guide's description and its table of what
   to keep current, the client-work paragraph, and the plan moved from "Plans not built
   yet" to the built plans.
 Deliberate breaks (section 13), run by hand, each restored: the version check dropped

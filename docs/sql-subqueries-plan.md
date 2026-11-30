@@ -1225,7 +1225,7 @@ touched after):
 - **`.claude/rules/sqlparse.md`**, **`sqltest.md`** and **`client-guide.md`**: their
   lines on what `db::sql` refuses, on the folders, and on what updates `sql.md` (the
   rules of subqueries, `SET_VALUES`).
-- **`CLAUDE.md`**: the `sql.md` line of "Three kinds of work", the lines on
+- **`AGENTS.md`**: the `sql.md` line of "Three kinds of work", the lines on
   `.claude/rules/sql.md` and `sqlparse.md` under "Architecture", and "Plans not built
   yet".
 - **`docs/remaining_work.md`**: sections 1, 3 and 5, and section 7's step 6.
@@ -1342,7 +1342,7 @@ fmt`. No step makes a commit.
 
 ## 21. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, sections 1 to 3 and 7, and the
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, sections 1 to 3 and 7, and the
 entries of section 5 by their headings; `.claude/rules/sql.md`, `sqlparse.md`,
 `sqltest.md` and `client-guide.md`; `docs/sql-joins-plan.md`, its opening, sections 1
 to 3, 7 to 10 and 12 to 21, its assumptions and the first steps of its Implementation
@@ -1915,7 +1915,7 @@ Each file section 18 names: `docs/client/sql.md` (a part "Subqueries" after "Joi
 snippet; "Reading through an index", the writes, sections 5.2, 5.3, 5.6, 5.7, 5.10, 6, 7 (a
 snippet over the system tables), 9 and the rules), `docs/client/introduction.md` section 4,
 `docs/sqltest.md` section 10 (`subqueries/` and what `refused/` holds), `.claude/rules/sql.md`,
-`sqlparse.md`, `sqltest.md` and `client-guide.md`, `CLAUDE.md` and `docs/remaining_work.md`
+`sqlparse.md`, `sqltest.md` and `client-guide.md`, `AGENTS.md` and `docs/remaining_work.md`
 (sections 1, 3 and 5, and section 7's step 6); and the module documentation of `src/sql.rs` and
 `src/sql/exec.rs`. Both snippets of the guide were run as `.claude/rules/client-guide.md` says,
 each in a throwaway example deleted after, and gave what the guide shows.

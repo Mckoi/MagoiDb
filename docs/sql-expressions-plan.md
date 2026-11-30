@@ -626,7 +626,7 @@ table's name usable.
   `check_none`.
 - `.claude/rules/sqlparse.md` and `docs/sqlparse.md`: where they say no query planner
   is built, and where they leave a value's meaning to the layer.
-- `CLAUDE.md`: the Architecture index's line for the parser, the client guide's
+- `AGENTS.md`: the Architecture index's line for the parser, the client guide's
   description of `sql.md`, the "Keeping it current" row for `sql` (expressions and
   their rules), and this plan among the built ones.
 - `docs/sqltest.md` and `.claude/rules/sqltest.md`: the three variants and the
@@ -1014,7 +1014,7 @@ then deleted with its data. `docs/client/introduction.md` (its table of files, s
 4's calls, what is not there), `docs/client/tables.md` (`Collations::compare` with the
 order of values; what it does not do), `docs/sqltest.md` (the types in `@columns`, the
 three variants' details, the six folders), `docs/sqlparse.md`, `docs/remaining_work.md`,
-`CLAUDE.md` and the rules files `sql.md`, `sqltest.md`, `sqlparse.md` and `tables.md`.
+`AGENTS.md` and the rules files `sql.md`, `sqltest.md`, `sqlparse.md` and `tables.md`.
 
 **What `src/sql/` names of `tables`**, each checked against its declaration, every one
 `pub`: `Collations` (`compare`, `contains`, `names`), `Column` (`new`, `not_null`,

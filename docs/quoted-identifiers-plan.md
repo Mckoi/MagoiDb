@@ -650,7 +650,7 @@ the same piece of work, as the rules file asks. No step makes a commit.
      (`python`, 3.14). The step uses the newer and records which.
    - `.claude/rules/sqlparse.md`: the check's counts, beside the others under "SQLite
      precedence".
-   - `CLAUDE.md`: this plan among the built ones.   - The example, the script and the scratch copy are deleted. Implementation notes
+   - `AGENTS.md`: this plan among the built ones.   - The example, the script and the scratch copy are deleted. Implementation notes
      at the end of this file give each step's report, and where the code departs from
      the plan.
    - Done when: the results above hold, or each exception is reported; the counts and

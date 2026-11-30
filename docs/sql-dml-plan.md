@@ -602,8 +602,8 @@ changed. No step makes a commit.
      supported; `.claude/rules/sqlparse.md` has the conventions (a statement that
      holds a query, a write's tail, where a qualifier stands and why not on a
      column) and the check's numbers; the comments on `Statement` and
-     `QualifiedName` and the line in `CLAUDE.md`'s Architecture index no longer say
-     "five schema statements" or "queries take no qualifier"; `CLAUDE.md` moves this
+     `QualifiedName` and the line in `AGENTS.md`'s Architecture index no longer say
+     "five schema statements" or "queries take no qualifier"; `AGENTS.md` moves this
      plan to the built ones.
 
 ## 11. Later

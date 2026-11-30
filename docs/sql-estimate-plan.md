@@ -471,7 +471,7 @@ with the rule that moved it; an edit no rule accounts for stops the step.
   (`Estimate`, `Plan`'s flag), `explain.rs`; the tests; "Adding a form of expression"
   (its share, and its operands in `parts!` serving a conjunct's cost); the stack.
 - **`.claude/rules/sqlparse.md`**, **`client-guide.md`** (the row of its table for `sql`).
-- **`CLAUDE.md`**: the plan out of "Plans not built yet"; the Architecture list's line
+- **`AGENTS.md`**: the plan out of "Plans not built yet"; the Architecture list's line
   for the SQL layer.
 - **`docs/remaining_work.md`**: its opening and section 1; section 3, the gates; section
   8's stage 5, and of its points "What a subquery costs is not weighed", "An estimate of
@@ -560,7 +560,7 @@ And what this plan's own rules stop short of:
 
 ## 15. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening, sections 1 to 3, section 5's
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening, sections 1 to 3, section 5's
 SQL entries, section 6 and section 8 whole; `.claude/rules/sql.md`, `sqlparse.md`,
 `client-guide.md` and `load-tool.md`, whole; `docs/sql-from-merge-plan.md`, to its section
 2 and from its section 10 to its assumptions, for the form of a plan;
@@ -881,7 +881,7 @@ hold every line and number; `introduction.md` section 4. `docs/sqlparse.md`;
 `.claude/rules/sql.md` (this plan among its plans, `plan/numbers.rs` and
 `plan/estimate.rs`, the lines of `plan.rs`, `block.rs`, `choose.rs`, `conditions.rs`,
 `index.rs`, `join.rs`, `explain.rs` and `exec.rs`, the tests, adding a form of expression,
-`depth`'s trace), `sqlparse.md`, `client-guide.md`, `sqltest.md`; `CLAUDE.md`;
+`depth`'s trace), `sqlparse.md`, `client-guide.md`, `sqltest.md`; `AGENTS.md`;
 `docs/remaining_work.md` (its opening, sections 1 and 3, section 6's files on the laptop
 server, section 8's stage 5 and its points, built or left). The files touched were put
 back to CRLF after `cargo fmt`. `cargo test`, `cargo clippy --all-targets -- -D warnings`

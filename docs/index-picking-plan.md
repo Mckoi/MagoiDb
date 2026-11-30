@@ -534,7 +534,7 @@ fraction, at `-0.0` and past 2^53; an index the handle cannot open picked.
   and `Access`, `Tx::index_range`, `Tx::index_len` and `Tx::get` among what the layer
   names, `WALK_FACTOR` and `run_with`, the new
   tests, and "Adding a form of expression" (whether the form is usable).
-- `.claude/rules/sqlparse.md` and `CLAUDE.md`: where they say index picking is not
+- `.claude/rules/sqlparse.md` and `AGENTS.md`: where they say index picking is not
   built or not planned.
 - `docs/sqltest.md` and `.claude/rules/sqltest.md`: the folder `index/`.
 - `docs/remaining_work.md`: the item, and section 14's list.
@@ -967,7 +967,7 @@ section 5.6's example; the known limit, the query and an insert both
 `docs/client/introduction.md` (section 4's paragraph on `db::sql`, and what is not there),
 `docs/client/tables.md` (what it does not do), `docs/sqltest.md` (the folder
 `index/`), `docs/remaining_work.md` (the item, now among what is built, with section
-14's list), `src/sql.rs`'s documentation, `CLAUDE.md` (the plan out of "Plans not
+14's list), `src/sql.rs`'s documentation, `AGENTS.md` (the plan out of "Plans not
 built yet", the sqlparse line, the client line), and the rules files `sql.md`,
 `sqlparse.md` and `sqltest.md`.
 
@@ -1005,7 +1005,7 @@ each a change to the code that every test passed, and four smaller things; all f
   `reads` now asserts the key, `tables::rows_key` of the table, and the reason, through
   the walk and through `get` (now `pub(super)` for it).
 - **Smaller**: `bind_where` moved from `support.rs` to `ranges.rs`, its one user, as
-  `CLAUDE.md`'s test layout says; the guide's "What it costs" reads the index's length
+  `AGENTS.md`'s test layout says; the guide's "What it costs" reads the index's length
   only if the ranges gave an id; `.claude/rules/sqlparse.md` names this plan as how far
   the layer is built. Not in the notes before: section 10's `holds` stays private to
   the evaluator, since `gives` writes section 5's table itself.

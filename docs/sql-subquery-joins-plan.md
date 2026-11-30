@@ -1041,7 +1041,7 @@ Deliberate breaks, each made, seen to fail and put back:
   form of expression" (whether a form that holds a subquery is a candidate's form) and
   "Adding an aggregate" (whether it can fail when its group ends); the stack.
 - **`.claude/rules/client-guide.md`**: the row of its table for `sql`.
-- **`CLAUDE.md`**: the plan out of "Plans not built yet"; the Architecture list's line
+- **`AGENTS.md`**: the plan out of "Plans not built yet"; the Architecture list's line
   for the SQL layer.
 - **`docs/remaining_work.md`**: its opening and section 1; section 3, the gates;
   section 5, "Correlated subqueries made joins"; section 8's stage 6, its open question
@@ -1747,7 +1747,7 @@ join and a correlated one's result kept come off; what this plan leaves goes on)
 is one of `sub_joins`, `kept`, `sub_sqlite` or the script files' (no example was run apart).
 `.claude/rules/sql.md`: the plan among those built, a line for `plan/sub.rs`, `block.rs`'s
 calls, `plan.rs`'s `Rewrites::Merges` and `Weigh`, `exec/subquery.rs`'s answers, the tests
-and the stack. `CLAUDE.md`: the plan out of "Plans not built yet". `docs/remaining_work.md`:
+and the stack. `AGENTS.md`: the plan out of "Plans not built yet". `docs/remaining_work.md`:
 section 1, section 3's gates, section 5's "Correlated subqueries made joins" and what it
 leaves, section 8's stage 6, its open question, and the points of results kept, a
 subquery written twice and an aggregate below a join.

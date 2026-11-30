@@ -576,7 +576,7 @@ plans a rule changes are blessed again, each blessed line read before it is kept
   `same` and `fails`, and whether it is a condition of constants).
 - **`.claude/rules/client-guide.md`**: nothing new; its row for `sql` covers the forms
   an index answers and the estimate.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans
   not built yet".
 - **`docs/remaining_work.md`**: its opening and section 1; section 8's stage 1 and the
   points it names, each built or left; what section 17 leaves.
@@ -667,7 +667,7 @@ And what this plan's own rules stop short of:
 
 ## 18. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening, sections 1, 3 in part, 5's
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening, sections 1, 3 in part, 5's
 entries on SQL, 7's headings and 8 whole; `.claude/rules/sql.md` and `client-guide.md`;
 `docs/sql-explain-plan.md` to its section 2 and from its section 11 to its assumptions,
 for the form of a plan; `docs/client/sql.md`, section 5.6's first paragraph; in
@@ -1367,7 +1367,7 @@ Built as section 10 has it.
 - **`.claude/rules/sqltest.md`** and **`docs/sqltest.md`** section 10: the files and
   cases of this plan in `select/`, `explain/` and `joins/`, and the count of tests, 534.
 - **`.claude/rules/client-guide.md`**: nothing, as section 15 says.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`; "Plans not built
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`; "Plans not built
   yet" names only `docs/sql-planner-form-plan.md`, with stage 1 built.
 - **`docs/remaining_work.md`**: the opening; section 1 (one plan left); the last plan
   built; section 3 (the gate's answer); section 4's two findings (`sub_oracle`'s

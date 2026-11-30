@@ -687,7 +687,7 @@ after):
   variants it binds to, the form of a template and the third outcome; the new tests;
   "Adding a form of expression"; the stack's new measurement.
 - **`.claude/rules/client-guide.md`**: "the three forms" in its row for `sql`.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and "Plans not built
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and "Plans not built
   yet".
 - **`docs/remaining_work.md`**: its opening, sections 1 and 7's step 8, and section 8
   where it lists what a subquery costs.
@@ -762,7 +762,7 @@ made read from a scalar subquery's value, which the subqueries plan's step 7 tim
 
 ## 17. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, whole; `docs/sql-subqueries-plan.md`, its
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, whole; `docs/sql-subqueries-plan.md`, its
 opening and sections 1 to 21 and its first six assumptions; `.claude/rules/sql.md`,
 `sqlparse.md` and `client-guide.md`; `docs/sqlparse.md`, whole; in `sqlparse/src/`,
 `ast.rs`'s `ExprKind`, `parser.rs` to `Boxes` and from `parse_subexpr` to `parse_cast`
@@ -1125,7 +1125,7 @@ ALL` as a point and the edges from an index's ends in their place) and section 1
 example, deleted after, and gave what the guide shows. `docs/client/introduction.md`'s
 section 4 names no form, and is as it was. `docs/sqlparse.md` (step 1, and its opening on what
 `db::sql` runs, which was older than the joins); `docs/sqltest.md` section 10;
-`.claude/rules/sql.md`, `sqlparse.md`, `sqltest.md` and `client-guide.md`; `CLAUDE.md`;
+`.claude/rules/sql.md`, `sqlparse.md`, `sqltest.md` and `client-guide.md`; `AGENTS.md`;
 `docs/remaining_work.md` (its opening, sections 1 and 7's step 8, and a point in section 8);
 the module documentation of `src/sql.rs`, `expr/eval.rs` and `exec/subquery.rs`. The script
 files: 431 tests, 22 of them new.

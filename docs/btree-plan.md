@@ -889,7 +889,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
    `replace`, and exercises carrying up at the flush. Extend the model test.
 7. **Memory pressure.** The budget, the partial flush, large writes in pieces and
    `discard`. Add the memory test and the tiny-budget runs of the model test.
-8. **Failure test and tidy-up.** Update the Architecture section of `CLAUDE.md`.
+8. **Failure test and tidy-up.** Update the Architecture section of `AGENTS.md`.
 
 ## 13. Later: reclaiming space
 

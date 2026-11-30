@@ -14,7 +14,7 @@ The parser is hand-written with no dependencies, and names nothing in `db`: recu
 
 The dialect is its own (the user, 21 November 2026): SQLite is a reference, not the target. The parser keeps SQLite's precedence, and where it departs from SQLite the departure is a choice, listed in `docs/sqlparse.md` ("Departures from SQLite"), not a defect to fix. A new difference found by a check is either added there or fixed.
 
-It keeps its own test layout, not the one in `CLAUDE.md`'s "Test layout": the lexer's unit tests inline in `lexer.rs`, integration tests in `sqlparse/tests/parse.rs`.
+It keeps its own test layout, not the one in `AGENTS.md`'s "Test layout": the lexer's unit tests inline in `lexer.rs`, integration tests in `sqlparse/tests/parse.rs`.
 
 ## Layout
 

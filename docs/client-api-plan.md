@@ -546,7 +546,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 4. **Views and keys.**
 5. **Faster walks.** The combined bounds walk, then the read cursor, then hole-aware
    seeking.
-6. **Tidy-up.** Update the Architecture section of `CLAUDE.md`.
+6. **Tidy-up.** Update the Architecture section of `AGENTS.md`.
 
 All six steps are built (Implementation notes).
 
@@ -808,7 +808,7 @@ Step 4, views and keys, is built (`src/magoi/view.rs`):
   iterator ending after an error, on a set that has read nothing once the block
   servers stop; and views taking and giving back sets.
 
-Steps 1 to 4 end with 358 tests passing, and clippy and fmt clean. `CLAUDE.md` has a
+Steps 1 to 4 end with 358 tests passing, and clippy and fmt clean. `AGENTS.md` has a
 short section on the module now; the tidy-up after step 5 brings it up to date.
 
 After a review of steps 1 to 4 (by an agent, on 18 November 2026), these were fixed,
@@ -1020,7 +1020,7 @@ suite takes about 16 seconds on the development PC.
 
 ### Step 6, the tidy-up
 
-Done on 19 November 2026. `CLAUDE.md`'s Architecture section describes the module as
+Done on 19 November 2026. `AGENTS.md`'s Architecture section describes the module as
 it now is, the cursor (`btree/cursor.rs`), the one-walk bounds, the handles' searches
 for holes and the tests, and lists the throughput plan's step 5 as the one plan step
 left. Notes in the other plans: the B-tree plan's section 3 and its note 16 (the start

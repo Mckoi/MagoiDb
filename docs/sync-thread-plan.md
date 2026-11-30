@@ -782,7 +782,7 @@ with numbers from the second machine and waits for your answer.
    methods, their by-hand tests, the partition targeted test, and the partition model
    test's odd seeds. Measure `commits` and `all` again.
 6. **Tidy-up.**
-   - `CLAUDE.md`: the `service.rs` and `transport/sim.rs` paragraphs, the paragraph on
+   - `AGENTS.md`: the `service.rs` and `transport/sim.rs` paragraphs, the paragraph on
      append-only files, each service's sync, the load tool's options, the switches in
      `test_support.rs`, and "Plans not built yet".
    - The throughput plan: a note in section 5 that this plan takes it up, a note in
@@ -839,7 +839,7 @@ come first: one decision, then three agreed points.
    data nobody needs.
 5. **Something other than frames crosses between two threads**: the job and its
    results, between the runner and its sync thread, over standard channels, and a
-   wake through the new `Endpoint::waker` (section 8). `CLAUDE.md` says every message
+   wake through the new `Endpoint::waker` (section 8). `AGENTS.md` says every message
    crosses as bytes; these are not messages between services, but it is the first
    exception of any kind.
 6. **A second handle for each append-only file**, opened with the file and kept as
@@ -1367,13 +1367,13 @@ Done on 24 November 2026: the architecture files under `.claude/rules/`
 (`block-services.md`: the runner, the endpoint's waker, the simulator's syncs, each
 append-only file's `FileSync`, the block server's and the lookup service's syncs, the
 switches and the crash tests; `partition.md`: the partition server's syncs and its
-crash test; `load-tool.md`: `sync-probe` and `--sync-thread`); `CLAUDE.md`'s "Plans not
+crash test; `load-tool.md`: `sync-probe` and `--sync-thread`); `AGENTS.md`'s "Plans not
 built yet"; the throughput plan's Status line, a note in its section 4 on the hold
 rule's new wording and the bounds, and one in section 5 that this plan took it up;
 and `docs/remaining_work.md`: the plan's item gone from section 1, step 5's call in
 section 3, the performance issues on reads beside writes and the slower `fsync`, and
 the scripts kept on the second machine. Once you kept step 5, its call left section
-3 and `CLAUDE.md`'s line, and this plan's Status line says so.
+3 and `AGENTS.md`'s line, and this plan's Status line says so.
 
 ### After the review
 

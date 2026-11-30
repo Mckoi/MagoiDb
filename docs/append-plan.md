@@ -510,7 +510,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
    of kind, and no noting for edits of no bytes. The client API plan's steps 2 and 3,
    which this needs, are built.
 5. **Compaction.** `BTree::compact`, `Tx::compact` and its merge case.
-6. **Tidy-up.** Update the Architecture section of `CLAUDE.md`, the partition plan's
+6. **Tidy-up.** Update the Architecture section of `AGENTS.md`, the partition plan's
    description of the `records` write set, and the client API plan's description of
    writes at a record's end (its section 7 and Implementation notes).
    `record_end_keeping` should follow whatever the client API plan's step 5 does to
@@ -916,7 +916,7 @@ Step 5, compaction, is built (19 November 2026):
   fail (the third only after `a_dirty_leaf_over_the_cap_is_a_fragment` was added for
   it).
 
-Step 6, the tidy-up, is done (19 November 2026): `CLAUDE.md`'s Architecture section
+Step 6, the tidy-up, is done (19 November 2026): `AGENTS.md`'s Architecture section
 describes `append`, `compact`, the `appended` mark and the tidy exemptions, the
 `records` write set and merge rule, and the client API's appends and compaction; the
 partition plan's section 6 and a note at the end of its Implementation notes describe
@@ -978,7 +978,7 @@ What it found, and what was done:
   not to: one short leaf in a rare case costs one more block read and one more branch
   entry, and the next compaction packs it. So the start rule stays, and the promise is
   narrowed instead: once flushed, a second compaction finds nothing to do for a record
-  with no other pending edit (`BTree::compact`'s doc and `CLAUDE.md` say so). The B-tree
+  with no other pending edit (`BTree::compact`'s doc and `AGENTS.md` say so). The B-tree
   model test's after-flush check, added in this work, is narrowed to match: it now
   checks only records compacted with a change and no other edit since the last flush
   (327 checks over its runs, from 556), since it could otherwise meet this case at
@@ -989,7 +989,7 @@ What it found, and what was done:
   other readings of the build fill in cases the plan leaves open.
 - **The account of the hanging partition model test was wrong** (see step 3's notes,
   corrected); `docs/model-test-hang-plan.md` planned its investigation and fix, since
-  done, and `CLAUDE.md` lists it.
+  done, and `AGENTS.md` lists it.
 - **The tests of a write set in the old 16-byte format were renamed** (19 November
   2026): they check that a write set that does not decode is a conflict with no
   detail, and their names now say that. No code ever read the old format.

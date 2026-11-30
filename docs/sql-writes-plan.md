@@ -168,7 +168,7 @@ to deal with it:
   gives.
 - The unique check would be written a second time, above the model: a search of each
   unique index through `Tx::index_range`, plus the keys of the statement's other
-  rows. `CLAUDE.md` puts a model's rules in the model.
+  rows. `AGENTS.md` puts a model's rules in the model.
 - It does nothing for a lease or a read that fails between rows, nor for `SET id =
   id + 1`.
 
@@ -769,7 +769,7 @@ out given the fill value (`insert`).
   count of tests.
 - **`.claude/rules/client-guide.md`**: nothing, unless a new behaviour is found by a
   run.
-- **`CLAUDE.md`**: the line on `.claude/rules/sqlparse.md` ("the calls on `tables` for
+- **`AGENTS.md`**: the line on `.claude/rules/sqlparse.md` ("the calls on `tables` for
   the other statements are not built"), the `sql.md` line of "Three kinds of work",
   and "Plans not built yet".
 - **`docs/remaining_work.md`**: section 7, step 1, and "all of it is the layer's".
@@ -848,7 +848,7 @@ fmt`. No step makes a commit.
 
 ## 19. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, sections 1 to 3 and 7, and its
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, sections 1 to 3 and 7, and its
 uncommitted change; `.claude/rules/sql.md`, `tables.md`, `sqltest.md`,
 `client-guide.md`, `model.md` and `magoi.md`; of `.claude/rules/sqlparse.md`, the
 lines on what the layer runs and on the statements' frames, by a search; `docs/client/sql.md`, whole;
@@ -1236,7 +1236,7 @@ sections 9 and 10. Every snippet of `sql.md` was run as written (a throwaway exa
 deleted after): the new one ends by dropping its transaction, so that 5.7's rows are as
 before. `docs/client/tables.md` (its opening and section 10), `introduction.md` (section
 4, the table of files and section 8), `docs/sqltest.md` (sections 4, 7, 8 and 10),
-`.claude/rules/sql.md`, `sqltest.md` and `sqlparse.md`, `CLAUDE.md` and
+`.claude/rules/sql.md`, `sqltest.md` and `sqlparse.md`, `AGENTS.md` and
 `docs/remaining_work.md`; `src/sql.rs`'s module documentation.
 
 **Not done, and why**: the load tool has no scenario for writes through SQL (section

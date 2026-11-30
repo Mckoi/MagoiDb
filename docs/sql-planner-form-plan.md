@@ -586,7 +586,7 @@ signature.
   "Adding a statement" (its expressions through `finish`), "Adding a form of
   expression" (its operands in the one list `columns` and `moved` share; its subquery
   reached by `finish`); the stack's new measurements.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans
   not built yet".
 - **`docs/remaining_work.md`**: its opening and section 1; section 8's stage 2 and "The
   planner's form", each of its four points built or left; section 5's "Correlated
@@ -659,7 +659,7 @@ plan's four calls go to the read half's third act, and its switch is here alread
 
 ## 17. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening, sections 1, 3 in part, 5's
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening, sections 1, 3 in part, 5's
 entries on SQL and 8 whole; `.claude/rules/sql.md`, whole; `docs/sql-subqueries-plan.md`,
 section 15's "Built for a rewrite to come" and section 20; `docs/sql-explain-plan.md` to
 its section 2 and from its section 11 to its assumptions, for the form of a plan; in
@@ -981,7 +981,7 @@ compared with a copy made before them, byte for byte.
 and `plan/known.rs`; the lines of `plan.rs`, `plan/query.rs`, `plan/join.rs`,
 `plan/group.rs`, `plan/union.rs`, `plan/conditions.rs` and `expr.rs`; "The subqueries
 plan's code"; the new tests; "Adding a statement" and "Adding a form of expression"; the
-stack. `CLAUDE.md`: the plan in the line for `.claude/rules/sql.md`, and "Plans not built
+stack. `AGENTS.md`: the plan in the line for `.claude/rules/sql.md`, and "Plans not built
 yet" now none. `docs/remaining_work.md`: its opening, section 1 (the last plan built),
 section 5's "Correlated subqueries made joins", section 8's stage 2, the open question of
 how stage 2 gets its block, and each of the four points of "The planner's form", built or

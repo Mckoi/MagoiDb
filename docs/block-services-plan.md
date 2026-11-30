@@ -677,7 +677,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 7. **Repair.** Heartbeats, lost servers, returning servers, and the lookup service
    restarting mid-seal. The model test with faults starts here.
 8. **Compression.** A real codec and the dictionary, once assumption 5 is settled.
-9. **Tidy-up.** Update the Architecture section of `CLAUDE.md`.
+9. **Tidy-up.** Update the Architecture section of `AGENTS.md`.
 
 ## 15. Later
 

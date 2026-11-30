@@ -758,7 +758,7 @@ merge, and a dropped table's names left in the record.
   with their columns, transactions, what it does not do. Its snippets compiled and run on a `Magoi::local` system as
   the guide's rule says.
 - `docs/client/introduction.md`: a pointer to the page, and its table of calls.
-- `CLAUDE.md`: the third kind of work and the layering sentence (application → `sql`
+- `AGENTS.md`: the third kind of work and the layering sentence (application → `sql`
   → `model`); the tech stack line (`db` uses `sqlparse`); the Architecture index; the
   client guide's list, its "Keeping it current" table (a row for `sql`, a system
   table's columns included) and "the five files"; this plan among the built ones.
@@ -1305,7 +1305,7 @@ Written:
   `.claude/rules/sqlparse.md` and `docs/sqlparse.md` (the layer is built and `db`
   depends on the parser; an index's name unique in the partition);
   `.claude/rules/load-tool.md` (the `tables` scenario's index names).
-- `CLAUDE.md`: the third kind of work, the tech stack line, the Architecture index,
+- `AGENTS.md`: the third kind of work, the tech stack line, the Architecture index,
   the layering sentence (application → `sql` → `model`), the client guide's list, a row
   for `sql` in "Keeping it current" and "the six files", and this plan among the built
   ones.

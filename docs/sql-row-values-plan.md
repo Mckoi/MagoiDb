@@ -849,7 +849,7 @@ after):
   measurement.
 - **`.claude/rules/sqltest.md`**: the new files and the count of tests.
 - **`.claude/rules/client-guide.md`**: row values in its row for `sql`.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans not
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans not
   built yet".
 - **`docs/remaining_work.md`**: its opening, section 7's step 9, and what section 16
   leaves.
@@ -950,7 +950,7 @@ row set's a set's, which the subqueries plan's step 7 timed.
 
 ## 17. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening and section 7's steps 8 and
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening and section 7's steps 8 and
 9; `docs/sql-quantified-plan.md`, whole but its Implementation notes past step 1;
 `.claude/rules/sql.md`, `sqlparse.md`, `sqltest.md` and `client-guide.md`;
 `docs/sqlparse.md` from "Expressions" to its end, and the lines that name `SET (a, b)`; in
@@ -1560,7 +1560,7 @@ section 10: the three new files in `compare/`, `subqueries/` and `index/`.
 assignment, the sizes and step 1's measurement. `.claude/rules/sql.md`: the plan among its
 plans and paths, a paragraph of the plan's code, the tests, the stack, "Adding a form of
 expression". `.claude/rules/sqltest.md`: the new files and 468 tests (431 before).
-`.claude/rules/client-guide.md`: row values in its row for `sql`. `CLAUDE.md`: the plan in the
+`.claude/rules/client-guide.md`: row values in its row for `sql`. `AGENTS.md`: the plan in the
 line for `.claude/rules/sql.md`, and "Plans not built yet" back to none.
 `docs/remaining_work.md`: its opening, section 1's last plan, section 3's finding (the row
 `BETWEEN`), section 7's step 9 built, and section 5's line of what section 16 leaves. The

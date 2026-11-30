@@ -658,7 +658,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 5. **Disk reads on workers and the block cache**, only if the numbers from steps 2 to
    4 call for it.
 6. **Tidy-up.**
-   - Update the Architecture section of `CLAUDE.md`.
+   - Update the Architecture section of `AGENTS.md`.
    - Note in the block-services plan that its assumptions 11 and 12 are taken up here.
    - Add pipelined commits to section 18 of the partition plan (section 12 here).
 
@@ -695,7 +695,7 @@ Not part of this plan:
 Your answers:
 
 - **1, `write_many` on `BlockStore`, with a default implementation:** accepted. There
-  is no rule limiting the trait to three operations. `CLAUDE.md` said there was, and
+  is no rule limiting the trait to three operations. `AGENTS.md` said there was, and
   now no longer does.
 - **2, a failed sync stops the service** (section 4), rather than carrying on with
   memory ahead of its files: accepted.
@@ -1701,7 +1701,7 @@ the hold rule, `read_workers: 0`, the queues and the direct answers sound, and f
   chunk's checksum on the worker would cost every read with its neighbours.
 - **Docs:** a doc comment in the simulator moved onto the new function, the `Order`
   paragraph of section 4 (read jobs are immediate too), the doc of `read_workers`
-  (workers also read pieces) and a test's doc. `CLAUDE.md` waited for the tidy-up.
+  (workers also read pieces) and a test's doc. `AGENTS.md` waited for the tidy-up.
 
 Each fix has a test that fails without it (mutations run: the version check of a
 failed read, of a piece and of a shared piece dropped, the latest request kept, the
@@ -1709,7 +1709,7 @@ worker's memory dropped).
 
 ### Step 6: tidy-up
 
-Done on 19 November 2026: `CLAUDE.md`'s Architecture section covers step 5 (the read
+Done on 19 November 2026: `AGENTS.md`'s Architecture section covers step 5 (the read
 workers, `send_now`, the simulator's wakers, the tests, the load tool's
 `--read-workers`) and lists `docs/sync-thread-plan.md` as the plan not built yet; the
 block-services plan's assumptions 11 and 12 say where this plan took them up; the
@@ -1729,7 +1729,7 @@ these in this plan's steps. Each fix has a test that fails without it.
   refused, as if that were the old behaviour; it now asserts that both ways open it.
   (Since overtaken: on 19 November 2026 the user had the version 1 reader removed,
   since nothing is deployed. Where these notes say version 1 files are still read,
-  they no longer are: `CLAUDE.md`, "Project".)
+  they no longer are: `AGENTS.md`, "Project".)
 - **Step 2: a failed sync inside a freeze was swallowed.** `freeze` syncs the block's
   file, appends included, and the handlers ignored its error. The sync point then
   synced the file again, and on Linux a second `fsync` after a write-back error can

@@ -520,7 +520,7 @@ changed. No step makes a commit.
      reserved word the two lists differ on, or is fixed; `docs/sqlparse.md` has the
      grammar, the words, the departures and what is not supported;
      `.claude/rules/sqlparse.md` has the conventions (the contextual-word helper, the
-     constraint spans, adding a statement) and the check's numbers; `CLAUDE.md` moves
+     constraint spans, adding a statement) and the check's numbers; `AGENTS.md` moves
      this plan to the built ones.
 
 ## 14. What I checked

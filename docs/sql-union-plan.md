@@ -689,7 +689,7 @@ arms is the order written.
 - **`.claude/rules/sqlparse.md`**: the Project paragraph's list of what the layer refuses.
 - **`.claude/rules/sqltest.md`**: the new files and the count of tests.
 - **`.claude/rules/client-guide.md`**: "a rule of compounds" in its row for `sql`.
-- **`CLAUDE.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans not
+- **`AGENTS.md`**: the plan in the line for `.claude/rules/sql.md`, and out of "Plans not
   built yet".
 - **`docs/remaining_work.md`**: its opening and section 1, section 7's step 7, what
   section 16 leaves in section 5, and section 16's reads in section 8 under a heading of
@@ -770,7 +770,7 @@ No step measures a speed: the plan adds no number, and an arm's read is a query'
 
 ## 17. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
 `sqlparse.md`, `sqltest.md` and `client-guide.md`; `docs/sql-row-values-plan.md` to its
 section 3 and from its section 8 to its assumptions, for the form of a plan; in
 `sqlparse/src/`, `ast.rs`'s `Query`, `CompoundSelect`, `Select` and `TableRef`, and
@@ -1192,7 +1192,7 @@ No code changed: section 7 held as step 2 built it. Tests only.
   `plan.rs`, `plan/query.rs`, `plan/union.rs`, `choose.rs`, the binder's, `exec/union.rs`
   and the tests; "Adding a statement"; the stack's measurement and its new aids),
   `sqlparse.md`, `sqltest.md` (the files, 494 tests) and `client-guide.md` ("a rule of
-  compounds"); `CLAUDE.md` (the plan in the line for `.claude/rules/sql.md`, none left in
+  compounds"); `AGENTS.md` (the plan in the line for `.claude/rules/sql.md`, none left in
   "Plans not built yet"); `docs/remaining_work.md` (its opening, section 1, section 3, what
   section 16 leaves in section 5, section 7's step 7, and section 16's reads in section 8
   under "Compounds").

@@ -990,7 +990,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings` an
 6. **Replication.** `Append`, the majority rule and catching up a replica that returns.
 7. **Failover.** Epochs, `Promise`, `Appoint` and the no-op entry. The model test with
    faults starts here.
-8. **Tidy-up.** Update the Architecture section of `CLAUDE.md`.
+8. **Tidy-up.** Update the Architecture section of `AGENTS.md`.
 
 ## 18. Later
 

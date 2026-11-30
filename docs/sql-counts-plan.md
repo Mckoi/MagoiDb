@@ -514,7 +514,7 @@ that moved it; an edit no rule accounts for stops the step.
   gives it ranges of constants); the stack.
 - **`.claude/rules/tables.md`**, **`load-tool.md`**, **`client-guide.md`** (the rows of
   its table for `sql` and `tables`).
-- **`CLAUDE.md`**: the plan out of "Plans not built yet"; the Architecture list's line
+- **`AGENTS.md`**: the plan out of "Plans not built yet"; the Architecture list's line
   for the SQL layer.
 - **`docs/remaining_work.md`**: its opening and section 1; section 3, the gates; section
   5, the count of a range; section 6, the scripts and results kept on the laptop server;
@@ -1194,7 +1194,7 @@ work, before the gate):
 step 6's gate is decided, at today's constants: where the gate moves `COUNTED_ROWS`, its
 1,000 is quoted in `docs/client/sql.md` (the opening, section 3's `create_plan`, section
 4's joins and "Reading through an index": "By cost", the order's index, `EXPLAIN`'s
-`counted`, section 9), `.claude/rules/sql.md`, `CLAUDE.md` and `docs/remaining_work.md`.
+`counted`, section 9), `.claude/rules/sql.md`, `AGENTS.md` and `docs/remaining_work.md`.
 
 - `docs/client/sql.md`: the opening (two indexes weighed by a count on a table of 1,000
   rows or more, the order's index beside them); section 3, what `create_plan` reads (a
@@ -1215,7 +1215,7 @@ step 6's gate is decided, at today's constants: where the gate moves `COUNTED_RO
   `plan/index.rs`, `plan/join.rs`, `plan/choose.rs`, `plan/order.rs`, `exec.rs` (`note`);
   the tests; the stack; "Adding a form of expression". `.claude/rules/load-tool.md` (part
   two is a test, not the scenario) and `client-guide.md` (the counts in the rows for
-  `sql`). `CLAUDE.md`: the plan out of "Plans not built yet" and into its SQL layer line.
+  `sql`). `AGENTS.md`: the plan out of "Plans not built yet" and into its SQL layer line.
   `docs/remaining_work.md`: its opening, section 1, section 3 (the step 6 gate open),
   section 5's mentions of a count of a range, section 6 (the files on the laptop server),
   section 8's stage 5 and its point "The index is picked by rule, not by cost".

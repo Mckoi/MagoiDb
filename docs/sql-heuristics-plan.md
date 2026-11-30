@@ -724,7 +724,7 @@ settled by `for_subqueries`, as the plans before decided theirs. The executor's 
   `Access::Index`'s `Then`), `plan/choose.rs`, `plan/numbers.rs`, `plan/conditions.rs`,
   `plan/order.rs`, `plan/index.rs`, `plan/sub.rs`, `plan/from.rs`, `explain.rs`; the tests;
   the stack.
-- `.claude/rules/tables.md`: the call. `CLAUDE.md`: the plan out of "Plans not built yet".
+- `.claude/rules/tables.md`: the call. `AGENTS.md`: the plan out of "Plans not built yet".
   `docs/remaining_work.md`: section 1, section 6's files on the laptop server, and section
   8's points this plan takes.
 
@@ -1776,7 +1776,7 @@ budget is 1,562 rows: `s_zw` in its order under `z = 1` falls back onto `s_x`, w
 whatever its `z`; and the same through `s_tw`, a TEXT key, is turned away by its searches,
 where rows by id alone would take it.
 
-In the build of this step `.claude/rules/sql.md`, `.claude/rules/tables.md`, `CLAUDE.md`,
+In the build of this step `.claude/rules/sql.md`, `.claude/rules/tables.md`, `AGENTS.md`,
 `docs/client/sql.md`, `docs/client/tables.md` and `docs/remaining_work.md` were written at
 the build's numbers (step 11's documentation), `EXPECTED_TIMES` 4 and `MANY_VALUES` 4,096
 until gate 2, whose decisions (above) were written into them then: `MANY_VALUES` 1,024 and

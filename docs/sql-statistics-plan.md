@@ -430,7 +430,7 @@ edited; an edit no rule accounts for stops the step.
   tests; "Adding a system table" (one that reads the transaction). **`sqlparse.md`**,
   **`load-tool.md`**, **`client-guide.md`** (the rows of its table for `sql` and
   `tables`).
-- **`CLAUDE.md`**: the plan out of "Plans not built yet"; the Architecture list's line
+- **`AGENTS.md`**: the plan out of "Plans not built yet"; the Architecture list's line
   for the SQL layer.
 - **`docs/remaining_work.md`**: its opening and section 1; section 3, the gate; section
   5, "Statistics for the planner", built or left; section 6, the results kept on the
@@ -944,7 +944,7 @@ replay, the tests), `sql.md` (this plan among its plans, the lines of `system.rs
 `plan.rs`, `plan/schema.rs`, `plan/numbers.rs`, `plan/choose.rs`, `plan/estimate.rs`,
 `plan/index.rs`, `exec.rs`, the tests, the stack, "Adding a system table"), `sqlparse.md`
 and `client-guide.md` (the rows of its table for `sql` and `tables`); `load-tool.md`
-unchanged, since the measurement is a test (step 4). `CLAUDE.md`: the plan out of "Plans not
+unchanged, since the measurement is a test (step 4). `AGENTS.md`: the plan out of "Plans not
 built yet", none left, and the Architecture list's line for the SQL layer.
 `docs/remaining_work.md`: its opening and section 1, section 3's gate, section 5's
 "Statistics for the planner" built, section 6's results on the laptop server, section 8's

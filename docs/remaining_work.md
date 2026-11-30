@@ -36,7 +36,7 @@ and kept by the user the same day; and so was the from-merge plan's gate (step 3
 rule kept as built. Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing here is
-scheduled: each is for the user to take up or leave. Read `CLAUDE.md` first for the architecture
+scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started

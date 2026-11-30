@@ -1151,7 +1151,7 @@ touched after):
 - **`.claude/rules/sqlparse.md`**, **`sqltest.md`** and **`client-guide.md`**: their
   lines on what `db::sql` refuses, on the folders, and on what updates `sql.md` (the
   estimate's numbers and `HOLD_BYTES` among the limits and defaults).
-- **`CLAUDE.md`**: the `sql.md` line of "Three kinds of work", the lines on
+- **`AGENTS.md`**: the `sql.md` line of "Three kinds of work", the lines on
   `.claude/rules/sql.md` and `sqlparse.md` under "Architecture", and "Plans not built
   yet".
 - **`docs/remaining_work.md`**: sections 1, 3 and 5, and section 7's step 5.
@@ -1282,7 +1282,7 @@ your decisions of 25 November 2026.
 
 ## 21. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, its opening and sections 1 to 3 and
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, its opening and sections 1 to 3 and
 7; `.claude/rules/sql.md`, `tables.md` and `client-guide.md`;
 `docs/sql-aggregates-plan.md`, its opening, sections 1 to 4 and 12 to 21 and its
 assumptions; `docs/sqlparse.md`'s grammar and the lines a search for `JOIN` showed;
@@ -1513,7 +1513,7 @@ Each was mine, and was put to you with its other choices, which are kept here.
 ## Implementation notes
 
 Built on 25 November 2026 on `82cd48f`, with the plan's own working-tree changes to
-`CLAUDE.md`, `.claude/rules/sql.md` and `docs/remaining_work.md`. Nothing was committed.
+`AGENTS.md`, `.claude/rules/sql.md` and `docs/remaining_work.md`. Nothing was committed.
 
 **How it was built.** The code of steps 1 to 7 was written as one piece, since every
 step rests on the same three structures (the binder's sources, the conjuncts' places,
@@ -1743,7 +1743,7 @@ numbers, in place of the built 0 and 1. The rest of the gate's questions were no
 stay as built. With them the whole suite passes unchanged (`cargo test`, 1,049 tests); the
 step's joins of `M` = 10 and 100 are now held, as the times say they should be, and the rest
 looked up. `plan/choose.rs`'s two constants, `docs/client/sql.md` ("A later table is looked up or
-held"), `.claude/rules/sql.md`, `CLAUDE.md` and `docs/remaining_work.md` say so.
+held"), `.claude/rules/sql.md`, `AGENTS.md` and `docs/remaining_work.md` say so.
 
 **Step 9: the stack and the deliberate breaks.** `depth` gained seven shapes: as an `ON`, a
 chain of 127 `BETWEEN`, `NOT` nested 63 deep, a chain of 126 `+`, unary `-` nested 62 deep in a
@@ -1793,7 +1793,7 @@ rules 15 to 19 of section 10; both snippets were run as written in a throwaway e
 system, and deleted. `docs/client/introduction.md` (section 4 and section 8's line) and
 `tables.md` (section 10's line). `docs/sqltest.md` section 10 (`joins/`, and what `params/`,
 `writes/` and `refused/` hold). `.claude/rules/sql.md`, `sqlparse.md`, `sqltest.md` and
-`client-guide.md`; `CLAUDE.md`; `docs/remaining_work.md` (sections 1, 3, 5 and 7); `src/sql.rs`'s
+`client-guide.md`; `AGENTS.md`; `docs/remaining_work.md` (sections 1, 3, 5 and 7); `src/sql.rs`'s
 module documentation.
 
 **Choices the plan left to the build**, besides those above:
@@ -1824,7 +1824,7 @@ column), and breaking `can_open` in `look_up` and in `choose::lengths` each fail
 10 / a.x > 0`, in both orders (the division with `a` first, no rows and `a` never read with `b`
 first).
 
-**The review** (one agent, read-only, given the plan, `CLAUDE.md` and `.claude/rules/sql.md`).
+**The review** (one agent, read-only, given the plan, `AGENTS.md` and `.claude/rules/sql.md`).
 It found no wrong result, panic or wrong error; it ran 10,600 random joins against SQLite 3.50.4
 in a copy of the repository, by every order and read, with no difference. Its findings, and what
 was done:
@@ -1845,7 +1845,7 @@ was done:
   put to the gate above.
 - **The executor calls `index::ranges_for`, planner code, for each outer row, and
   `plan/choose.rs` names `exec`'s `HOLD_BYTES`, `WALK_FACTOR` and `note`**; and a lookup finds
-  its index by name for each outer row. Declined: both are inside `sql`, which `CLAUDE.md`'s
+  its index by name for each outer row. Declined: both are inside `sql`, which `AGENTS.md`'s
   rule of layers does not split, and the shared code is what makes a lookup's ranges those of
   one table; the search by name is among a table's few indexes, beside a read of the index for
   each outer row.

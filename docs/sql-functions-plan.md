@@ -710,7 +710,7 @@ touched after):
   **`.claude/rules/sqlparse.md`** and **`sqltest.md`**: their lines on what `db::sql`
   refuses and on the folders. **`.claude/rules/client-guide.md`**: `MAX_TEXT` among
   the limits its table names.
-- **`CLAUDE.md`**: the `sql.md` line of "Three kinds of work", the lines on
+- **`AGENTS.md`**: the `sql.md` line of "Three kinds of work", the lines on
   `.claude/rules/sql.md` and `sqlparse.md` under "Architecture", and "Plans not built
   yet".
 - **`docs/remaining_work.md`**: sections 1 and 5, and section 7's step 3.
@@ -795,7 +795,7 @@ gate and step 6's are tests.
 
 ## 17. What I checked
 
-**Read:** `CLAUDE.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
+**Read:** `AGENTS.md`; `docs/remaining_work.md`, whole; `.claude/rules/sql.md`,
 `sqlparse.md`, `tables.md`, `model.md` and `client-guide.md`; `src/sql/expr.rs`,
 `expr/bind.rs`, `expr/eval.rs` and `plan/index.rs`, whole; in `src/sql/names.rs`, its
 opening and `find`; in `plan/query.rs`, `check_forms`; `src/sql/error.rs`'s `NameError`;
@@ -1043,7 +1043,7 @@ of refusals, "Reading through an index" with the stem, section 5.1's table, 5.3,
 the new 5.8 and 5.9, 6, 9 and a rule 11), `tables.md` (`compare_text` and the end
 function), `introduction.md` (its table and section 4); `docs/sqltest.md` (`NoFunction`,
 the folders); `.claude/rules/sql.md`, `tables.md`, `sqlparse.md`, `sqltest.md` and
-`client-guide.md`; `CLAUDE.md`; `docs/remaining_work.md`; `src/sql.rs`'s documentation.
+`client-guide.md`; `AGENTS.md`; `docs/remaining_work.md`; `src/sql.rs`'s documentation.
 The guide's two new snippets were run on a local system through a throwaway example,
 deleted after.
 

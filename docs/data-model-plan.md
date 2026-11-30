@@ -545,7 +545,7 @@ and nothing is merged wrongly.
 `db::model::named`, the type `"named"`: records by key, as `records` has them today,
 and a catalog of names over them. It is the only model in the library, and `records`
 is retired **(decided)**: its type string, its registry entry and its name in the
-client API go, and nothing reads a partition of the old type (`CLAUDE.md`,
+client API go, and nothing reads a partition of the old type (`AGENTS.md`,
 "Project").
 
 Its shape, keyed records plus names, is **(agreed)** (assumption 10).
@@ -813,7 +813,7 @@ edit made through a `RecordMut`.
 | `src/magoi/local.rs` | the empty default registry |
 | `src/collections/` | edits through `Edit` |
 | `src/test_support.rs`, `src/partition_tests/`, `src/bin/load/` | `model::registry()`, the type string `named` (the load tool's `commits` scenario creates a `RECORDS` partition and writes a write set by hand), the write set's functions from `db::model`, and the switch's comment in `test_support` |
-| `docs/client/`, `.claude/rules/`, `CLAUDE.md` | build step 6 |
+| `docs/client/`, `.claude/rules/`, `AGENTS.md` | build step 6 |
 
 No wire message is added, and nothing a service stores changes format. What a
 partition's tree holds does change: the type string is `named`, and the log and the
@@ -854,14 +854,14 @@ answer.
    merge function, and their tests with the model test. Run section 16's checks of
    the tests.
 6. **Tidy-up.**
-   - The client guide, each changed snippet compiled and run as `CLAUDE.md` says:
+   - The client guide, each changed snippet compiled and run as `AGENTS.md` says:
      `introduction.md` on the reference model's handle; `transactions.md` with its
      section on `transact` replaced by how a client or a model writes a loop from the
      backoff parts; `merge-functions.md` rewritten around writing a model
      with the library, with `named` as its worked example (its `InsertOnly` example
      uses `put_system`); `collections.md` on `Edit`. Every mention of `records` as a
      type goes.
-   - `CLAUDE.md`: "Two kinds of work" gains writing a data model, and the guide's
+   - `AGENTS.md`: "Two kinds of work" gains writing a data model, and the guide's
      table of what to update, the defaults it quotes, and "Plans not built yet".
    - A new `.claude/rules/model.md`, and the `magoi`, `partition` and `collections`
      rules files.
@@ -1084,10 +1084,10 @@ first system key, on every side.
   borrow the `Merge` for the `At`'s whole lifetime rather than the `At` itself (see
   below). The trait's calls go through them.
 - The client guide's section 4 gained `Tx::overwrite`, `Snapshot`'s `len` and `keys`,
-  and `Edit`, as `CLAUDE.md` asks of a changed public call; its `Snapshot` snippet was
+  and `Edit`, as `AGENTS.md` asks of a changed public call; its `Snapshot` snippet was
   run again, unchanged, on a `Magoi::local` system. The `magoi` and `collections`
   rules files say what changed. The rest of the guide, `.claude/rules/model.md` and the
-  rest of `CLAUDE.md` wait for step 6.
+  rest of `AGENTS.md` wait for step 6.
 
 **The gate** (`src/model/tests/gate.rs`). `gate<E: Edit>` reads a record with the
 three calls of `Snapshot`, makes one edit of each of the six kinds (an overwrite past
@@ -1150,7 +1150,7 @@ nothing in `magoi`, `model` or `collections`.
 - The guide's `collections.md` (sections 1 and 5) says that edits take
   `&mut impl Edit`, which a `Tx` is, and gives the new costs; its snippets did not
   change, and the costs it states are the two tests above. The `collections` rules file
-  and the guide's line in `CLAUDE.md` say the same. The class docs that said edits take
+  and the guide's line in `AGENTS.md` say the same. The class docs that said edits take
   the transaction now say an `Edit`.
 - The batch test (`together::a_batch_of_edits_in_one_commit`), run three times on the
   development PC: 15.6 to 20.4 ms before the commit, where the collections plan
@@ -1463,8 +1463,8 @@ Done on 20 November 2026.
   and error tables, the two-client table against the rerun, the quoted values), and
   `transactions.md` section 4 now says what the write set holds. No `records`, `transact`, `put_system` or
   `Error::SystemKey` is left in the guide.
-- What the runs found, now in the guide and in `CLAUDE.md`: the three behaviours
-  `CLAUDE.md` listed still hold on `named`; an append through `lookup` (no assertion),
+- What the runs found, now in the guide and in `AGENTS.md`: the three behaviours
+  `AGENTS.md` listed still hold on `named`; an append through `lookup` (no assertion),
   after another client deleted the name of an empty record, merges and leaves a record
   with no name, whose name `create` then refuses until the record is removed by key,
   as the plan warned; a bare `magoi::Tx` on a `named` partition misbehaves off the
@@ -1476,7 +1476,7 @@ Done on 20 November 2026.
   second type argument, so `register` now takes the registry as
   `&mut Registry<impl BlockStore + 'static>`, and `register::<M>` works as the plan
   wrote it; and `At::keys`'s doc no longer says it leaves out system keys.
-- `CLAUDE.md`: "Three kinds of work", writing a data model among them; the
+- `AGENTS.md`: "Three kinds of work", writing a data model among them; the
   architecture index names `.claude/rules/model.md`; a third rule that holds
   everywhere (a module names only modules below it); the client guide's description,
   its table of what to update (with rows for `named` and for the model library) and
@@ -1512,7 +1512,7 @@ the counts (510 tests and 5 doc tests). Its findings, and what was done:
    set, the stamp, and no log); the two tests that commit a bare transaction on purpose
    write the stamp themselves. Tested by `names::a_bare_transaction_is_refused` (the
    reviewer's case off the head, refused with the records unchanged, and on the head),
-   which fails when the check is taken out. The guide, `CLAUDE.md` and the rules say
+   which fails when the check is taken out. The guide, `AGENTS.md` and the rules say
    so; they had first said such a commit merged as one that changed nothing.
 2. **`create`'s "its key holds a record" differed between the client and the replay.**
    The client checked its own tree; the replay, the head less the keys an earlier

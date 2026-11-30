@@ -487,7 +487,7 @@ The runner takes a script as text, so that its own tests give it one in a string
   with the commands and the rule for blessing.
 - `.claude/rules/sqltest.md`, new, with `src/sqltest.rs`, `src/sqltest/**`,
   `sqltests/**`, this plan and the page as its paths.
-- `CLAUDE.md`: the command; a line in "Test layout" for the suite and the module; the
+- `AGENTS.md`: the command; a line in "Test layout" for the suite and the module; the
   Architecture index; this plan among the built ones.
 - `.claude/rules/sql.md`: "Adding a statement" gains its files in `sqltests/`.
 - `docs/sql-expressions-plan.md`: its status and its section 15, which name this
@@ -900,7 +900,7 @@ stands with step 5 waiting:
 - `.claude/rules/sqltest.md`, new, with `src/sqltest.rs`, `src/sqltest/**`,
   `sqltests/**`, this plan and the page as its paths: the source file by file, adding a
   variant of `sql::Error`, the types of `@columns` and a folder, and the rules.
-- `CLAUDE.md`: the command; a line in "Test layout"; the Architecture index; and this
+- `AGENTS.md`: the command; a line in "Test layout"; the Architecture index; and this
   plan's paragraph. **The plan stays under "Plans not built yet"**, where section 11
   said "among the built ones", since step 5 waits; the paragraph says what is built
   and what is not, and the expressions plan's paragraph names the suite as built but
