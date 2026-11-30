@@ -591,3 +591,62 @@ fn statistics_move_the_openings_join() {
         "{got:?}"
     );
 }
+
+/// A held row's cost (`docs/sql-heuristics-plan.md`, section 7, the statistics plan's 7a and
+/// 7b), on `rates` (5 rows) and `orders` by a status of 5 values, analysed: holding
+/// `orders`' 100,000 rows costs `HOLD` each, so `orders` goes first and `rates`' 5 rows are
+/// held, where both orders cost the same before and the order written held `orders`; and
+/// with one rate, `orders` of 1,000,000 rows read again past `HOLD_BYTES` pays `TRY` for
+/// each row tried against the outer row, so the lookup is taken, where the read again cost
+/// 1,000,000 against its 1,000,130.
+#[test]
+fn a_held_rows_cost() {
+    use crate::model::tables::Statistics;
+    use crate::sql::plan::{Analysed, Tuning};
+    let (_c, _magoi, db) = setup_tables("sql_join_order_hold");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE rates (k INTEGER PRIMARY KEY, v INTEGER)",
+        "CREATE INDEX rates_v ON rates (v)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, status INTEGER)",
+        "CREATE INDEX orders_status ON orders (status)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let with = |lengths: &[u64], holds: bool| {
+        let rates = Statistics::given(5, &[("rates_pkey", &[5]), ("rates_v", &[5])]);
+        let orders = Statistics::given(
+            lengths[1],
+            &[("orders_pkey", &[lengths[1]]), ("orders_status", &[5])],
+        );
+        Choices {
+            statistics: Some(Analysed::Given(vec![Some(rates), Some(orders)])),
+            tuning: Some(Tuning {
+                holds,
+                ..Tuning::ALL
+            }),
+            ..chosen(lengths)
+        }
+    };
+    let held = |name: &str| (name.to_string(), "held");
+    let text = "SELECT count(*) FROM rates r JOIN orders o ON o.status = r.k";
+    let lengths = [5, 100_000];
+    assert_eq!(
+        loops(&tx, text, &with(&lengths, true)),
+        [held("orders"), held("rates")]
+    );
+    assert_eq!(
+        loops(&tx, text, &with(&lengths, false)),
+        [held("rates"), held("orders")]
+    );
+    let text = "SELECT count(*) FROM rates r JOIN orders o ON o.status = r.k WHERE r.v = 2";
+    let lengths = [5, 1_000_000];
+    assert_eq!(
+        loops(&tx, text, &with(&lengths, true)),
+        [held("rates"), ("orders".to_string(), "lookup")]
+    );
+    assert_eq!(
+        loops(&tx, text, &with(&lengths, false)),
+        [held("rates"), held("orders")]
+    );
+}

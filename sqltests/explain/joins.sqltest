@@ -19,10 +19,9 @@ test the-plan-after-a-table-grows {
     @columns plan TEXT
     @rows ordered {
         'join'
-        '  search p'
+        '  scan q'
+        '  hold p'
         '    index p_pkey: id = 1'
-        '    ids: sorted'
-        '  hold q'
         '    joining: q.id = p.k'
         'output: id INTEGER = p.id, n TEXT = q.n'
     }
@@ -48,9 +47,9 @@ test held {
     @columns plan TEXT
     @rows ordered {
         'join'
-        '  scan p'
-        '  hold q'
+        '  scan q'
         '    filter: q.n COLLATE binary > ''a'''
+        '  hold p'
         '    joining: q.k > p.k'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -182,9 +181,9 @@ test the-proofs {
     @columns plan TEXT
     @rows ordered {
         'join'
-        '  scan p'
-        '  hold q'
+        '  scan q'
         '    filter: q.n COLLATE binary = ''a'''
+        '  hold p'
         '    joining: q.k = p.k'
         'output: id INTEGER = p.id, n TEXT = q.n'
     }
@@ -192,9 +191,9 @@ test the-proofs {
     @columns plan TEXT
     @rows ordered {
         'join'
-        '  scan p'
-        '  hold q'
+        '  scan q'
         '    filter: q.id <> 2'
+        '  hold p'
         '    joining: q.k = p.k AND 10 / (q.id - 2) > 0'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }

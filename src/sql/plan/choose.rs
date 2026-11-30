@@ -44,6 +44,12 @@ pub(in crate::sql) const SEARCH: f64 = 100.0;
 /// gate, 26 November 2026.
 pub(in crate::sql) const TRY: f64 = 0.3;
 
+/// What holding a row costs, in rows walked, paid once for each row a held table holds
+/// (`docs/sql-heuristics-plan.md`, section 7): measured at 0.18 to 0.31 on the laptop
+/// server (its part five, a row of `orders`' width held against one outer row), and set at
+/// 0.25 by the user's decision at its gate 1, 30 November 2026.
+pub(in crate::sql) const HOLD: f64 = 0.25;
+
 /// What a row read by its id costs, in rows walked: the executor's [`WALK_FACTOR`], and
 /// [`BY_LENGTH`]'s price of a table up to 300,000 rows.
 pub(in crate::sql) const BY_ID: f64 = WALK_FACTOR as f64;
@@ -85,19 +91,6 @@ impl ByLength {
 pub(in crate::sql) const BY_LENGTH: ByLength =
     ByLength(&[(300_000.0, 64.0), (1_000_000.0, 90.0), (3_000_000.0, 107.0)]);
 
-/// What a row at random costs, in rows walked, by the table's length: a lookup's rows,
-/// each outer row's ids anywhere in the table (`docs/sql-heuristics-plan.md`, gate 1's
-/// decision 8). Measured by `Tx::get` of a random id on the laptop server, fresh and warm
-/// (its step 2): 58 to 99 at 100,000 rows, 70 to 147 at 300,000, 530 to 720 at 1,000,000,
-/// 1,100 to 1,400 at 3,000,000 warm; no less than [`BY_LENGTH`] up to 100,000 rows, as the
-/// rows by id of a short table were priced before.
-pub(in crate::sql) const AT_RANDOM: ByLength = ByLength(&[
-    (100_000.0, 64.0),
-    (300_000.0, 70.0),
-    (1_000_000.0, 600.0),
-    (3_000_000.0, 1_250.0),
-]);
-
 /// What a row read by its id costs among ids read in id order, in a table of `length`
 /// rows, with `tuning`: [`BY_LENGTH`]'s price, rounded as the executor's [`factor`] is, so
 /// that the estimate never takes a read the executor gives up on; or [`BY_ID`] where the
@@ -105,15 +98,6 @@ pub(in crate::sql) const AT_RANDOM: ByLength = ByLength(&[
 pub(in crate::sql) fn by_id(tuning: Tuning, length: f64) -> f64 {
     match tuning.lengths {
         true => BY_LENGTH.at(length).round(),
-        false => BY_ID,
-    }
-}
-
-/// What a row a lookup reads costs, in a table of `length` rows, with `tuning`: a row at
-/// random ([`AT_RANDOM`]), or [`BY_ID`] where the section is off.
-pub(in crate::sql) fn at_random(tuning: Tuning, length: f64) -> f64 {
-    match tuning.lengths {
-        true => AT_RANDOM.at(length),
         false => BY_ID,
     }
 }
@@ -265,19 +249,6 @@ pub(in crate::sql) fn read_cost(
         None => length,
         Some(ranges) => search * ranges + (by_id(tuning, length) * rows).min(length),
     }
-}
-
-/// What a lookup's read of its ranges for one outer row costs, in rows walked
-/// (`docs/sql-heuristics-plan.md`, gate 1's decision 8): [`read_cost`]'s, but each row
-/// read by id a row at random ([`at_random`]), since each outer row's ids lie anywhere.
-pub(in crate::sql) fn lookup_cost(
-    tuning: Tuning,
-    length: f64,
-    ranges: f64,
-    rows: f64,
-    search: f64,
-) -> f64 {
-    search * ranges + (at_random(tuning, length) * rows).min(length)
 }
 
 /// The rows an index's ranges gather (`docs/sql-estimate-plan.md`, section 4): for a unique
@@ -901,14 +872,15 @@ impl<'a> Problem<'a> {
     /// columns to points (`docs/sql-statistics-plan.md`, section 8), the rows a value of
     /// those columns stand for them: in place of the weights where every value is known
     /// when the read opens, and as a bound on them where one is an outer column; and,
-    /// third, whether they did.
+    /// third, whether they did. A lookup's for one outer row is priced as any read's, its
+    /// rows by id at [`by_id`] (`docs/sql-heuristics-plan.md`, gate 2: gate 1's decision 8,
+    /// rows at random, reversed).
     fn ranges_cost(
         &self,
         t: usize,
         list: &[usize],
         looked: &Looked,
         before: &[bool],
-        lookup: bool,
     ) -> (f64, f64, bool) {
         let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
         let set = match looked.set {
@@ -917,7 +889,7 @@ impl<'a> Problem<'a> {
         };
         let reach = (&answered[..], looked.ranges, looked.unique, set);
         let key = (&looked.index[..], looked.columns);
-        let (cost, given) = self.reach_cost(t, reach, key, before, lookup);
+        let (cost, given) = self.reach_cost(t, reach, key, before);
         let analysed = (looked.pointed.as_ref())
             .filter(|_| !looked.unique)
             .and_then(|pointed| {
@@ -934,10 +906,7 @@ impl<'a> Problem<'a> {
                 let length = self.guess.lengths[t];
                 let ranges = looked.ranges as f64;
                 let search = self.guess.search(t, &looked.index, looked.columns);
-                let cost = match lookup {
-                    true => lookup_cost(self.guess.tuning, length, ranges, rows, search),
-                    false => read_cost(self.guess.tuning, length, Some(ranges), rows, search),
-                };
+                let cost = read_cost(self.guess.tuning, length, Some(ranges), rows, search);
                 (cost, rows, true)
             }
             _ => (cost, given, false),
@@ -963,15 +932,13 @@ impl<'a> Problem<'a> {
     /// What one read of ranges of the table at `t` costs, and the rows it gives: `answered`,
     /// the places among the block's conjuncts of those the ranges answer, `ranges` of them,
     /// each one row at most where `unique`, and a set's column and size, the tables `before`
-    /// read before it; a lookup's for one outer row where `lookup`, its rows at random; each
-    /// range a search of `index` for a key of `columns` columns.
+    /// read before it; each range a search of `index` for a key of `columns` columns.
     fn reach_cost(
         &self,
         t: usize,
         (answered, ranges, unique, set): (&[usize], usize, bool, Option<(usize, f64)>),
         (index, columns): (&str, usize),
         before: &[bool],
-        lookup: bool,
     ) -> (f64, f64) {
         let length = self.guess.lengths[t];
         let mut answered = self.weighed(answered, t, before);
@@ -983,10 +950,7 @@ impl<'a> Problem<'a> {
         }
         let given = gathered(length, answered, ranges, unique);
         let search = self.guess.search(t, index, columns);
-        let cost = match lookup {
-            true => lookup_cost(self.guess.tuning, length, ranges, given, search),
-            false => read_cost(self.guess.tuning, length, Some(ranges), given, search),
-        };
+        let cost = read_cost(self.guess.tuning, length, Some(ranges), given, search);
         (cost, given)
     }
 
@@ -1039,13 +1003,13 @@ impl<'a> Problem<'a> {
             (Some(pick), None) => {
                 let reach = (&pick.answered[..], pick.ranges, pick.unique, None);
                 let key = (&pick.index[..], pick.columns);
-                let (cost, given) = self.reach_cost(t, reach, key, before, false);
+                let (cost, given) = self.reach_cost(t, reach, key, before);
                 (cost, given, word(pick.unique), pick.answered.clone())
             }
             (None, _) => match self.looked(t, &own) {
                 // A made read, whose index the rule picks.
                 Some(looked) => {
-                    let (cost, given, analysed) = self.ranges_cost(t, &own, &looked, before, false);
+                    let (cost, given, analysed) = self.ranges_cost(t, &own, &looked, before);
                     let answered: Vec<usize> = looked.answered.iter().map(|&i| own[i]).collect();
                     let word = match analysed {
                         true => Word::Statistics,
@@ -1104,15 +1068,22 @@ impl<'a> Problem<'a> {
         let again = held_rows * ROW_BYTES as f64 > HOLD_BYTES as f64;
         let filtering = self.evaluated(&own_filter, t, before, once_gathered);
         let joined = self.evaluated(&joining, t, before, held_rows * outer);
+        // Its rows tried against each outer row; with the heuristics plan's section 7,
+        // holding them, once, and a table read again trying its rows as a held one does.
+        let tries = TRY * held_rows * outer;
+        let (hold, tried_again) = match self.guess.tuning.holds {
+            true => (HOLD * held_rows, tries),
+            false => (0.0, 0.0),
+        };
         let held = if again {
-            outer * (read_once + filtering) + joined
+            outer * (read_once + filtering) + tried_again + joined
         } else {
-            read_once + filtering + TRY * held_rows * outer + joined
+            read_once + filtering + hold + tries + joined
         };
         if force != Some(false)
             && let Some(looked) = self.looked(t, &at).filter(|l| l.outer)
         {
-            let (per, given, analysed) = self.ranges_cost(t, &at, &looked, before, true);
+            let (per, given, analysed) = self.ranges_cost(t, &at, &looked, before);
             let answered: Vec<usize> = looked.answered.iter().map(|&i| at[i]).collect();
             let filter = left(&own, &answered);
             let filtered = given * self.weighed(&filter, t, before);

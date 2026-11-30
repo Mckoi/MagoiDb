@@ -1,15 +1,15 @@
 //! A row by id priced by the table's length (`docs/sql-heuristics-plan.md`, section 4,
-//! build step 3, at its gate 1's numbers): `BY_LENGTH` and `AT_RANDOM` at and between the
-//! lengths measured and flat outside; the executor's factor the estimate's at each; a read
-//! by id and a walk either side of the factor at 1,000,000 rows; a read's estimate and a
-//! lookup's rows (rows at random, gate 1's decision 8) by the length, under `Tuning::ALL`,
-//! and as before under `Tuning::NONE`. The ordered read's budget by the length is
-//! `plan/order.rs`' own test.
+//! build step 3, at its gate 1's numbers): `BY_LENGTH` at and between the lengths measured
+//! and flat outside; the executor's factor the estimate's at each; a read by id and a walk
+//! either side of the factor at 1,000,000 rows; a read's estimate and a lookup's rows (by
+//! `BY_LENGTH`, gate 2's reversal of gate 1's decision 8) by the length, under
+//! `Tuning::ALL`, and as before under `Tuning::NONE`. The ordered read's budget by the
+//! length is `plan/order.rs`' own test.
 
 use super::support::{Sim, plan_with, run, setup_tables};
 use crate::model::tables::Tx;
 use crate::sql::exec::{Factor, Span, WALK_FACTOR, by_id};
-use crate::sql::plan::choose::{self, AT_RANDOM, BY_ID, BY_LENGTH, SEARCH, SEARCH_BY_LENGTH};
+use crate::sql::plan::choose::{self, BY_ID, BY_LENGTH, SEARCH, SEARCH_BY_LENGTH};
 use crate::sql::plan::{Choices, LoopOrder, Reads, Tuning};
 
 /// `a` (20 rows, `x` = `id % 4`) and `big` (1,000 rows, `x` = `id % 100`, `w` = `id`), an
@@ -65,16 +65,7 @@ fn the_prices_by_length() {
     ] {
         assert_eq!(BY_LENGTH.at(length), want, "{length}");
     }
-    for (length, want) in [
-        (1_000.0, 64.0),
-        (100_000.0, 64.0),
-        (300_000.0, 70.0),
-        (1_000_000.0, 600.0),
-        (3_000_000.0, 1_250.0),
-        (10_000_000.0, 1_250.0),
-    ] {
-        assert_eq!(AT_RANDOM.at(length), want, "{length}");
-    }
+
     // Between: on the logarithm, so that 2,000,000 rows lie 0.63 of the way from
     // 1,000,000 to 3,000,000.
     let between = BY_LENGTH.at(2_000_000.0);
@@ -106,7 +97,6 @@ fn the_prices_by_length() {
         );
         // Off: the one number of before.
         assert_eq!(choose::by_id(Tuning::NONE, n as f64), BY_ID);
-        assert_eq!(choose::at_random(Tuning::NONE, n as f64), BY_ID);
     }
     assert_eq!(choose::factor(1_000), WALK_FACTOR);
 }
@@ -142,8 +132,8 @@ fn the_executor_reads_by_the_factor_of_the_length() {
 /// The estimate by the length: a read of `big_x` gathering 10 rows costs a search (by the
 /// length too, section 5's: 130 at 1,000,000 rows) and 10 rows by id at the length's price
 /// (90 at 1,000,000 rows, 101 at 2,000,000, 107 at 3,000,000), 100 and 64 each where the
-/// sections are off; and a lookup of `big` for each of `a`'s 20 rows reads 10 rows at
-/// random each (600 at 1,000,000 rows), 64 each where it is off.
+/// sections are off; and a lookup of `big` for each of `a`'s 20 rows reads 10 rows each at
+/// the same price as any read's by id (90 at 1,000,000 rows), 64 each where it is off.
 #[test]
 fn the_estimate_prices_by_the_length() {
     let (_c, _magoi, tx) = tables("sql_lengths_estimate");
@@ -186,8 +176,9 @@ fn the_estimate_prices_by_the_length() {
         estimates(&tx, point, &off),
         ["estimate: 10 rows read (guessed), 10 kept, cost 740"]
     );
-    // A lookup's rows are rows at random: 20 outer rows, each 10 rows of `big` by its
-    // index on `x`, a search and 10 rows at 600 at 1,000,000 rows; 64 where off.
+    // A lookup's rows are priced as any read's by id (gate 2): 20 outer rows, each 10 rows
+    // of `big` by its index on `x`, a search and 10 rows at 90 at 1,000,000 rows; 64 where
+    // off.
     let join = "SELECT * FROM a JOIN big ON big.x = a.x";
     let lookups = |tuning: Tuning| Choices {
         order: LoopOrder::Given(vec![0, 1]),
@@ -196,7 +187,7 @@ fn the_estimate_prices_by_the_length() {
         tuning: Some(tuning),
         ..Choices::default()
     };
-    for (tuning, search, per) in [(Tuning::ALL, 130.0, 600.0), (Tuning::NONE, SEARCH, 64.0)] {
+    for (tuning, search, per) in [(Tuning::ALL, 130.0, 90.0), (Tuning::NONE, SEARCH, 64.0)] {
         let lines = estimates(&tx, join, &lookups(tuning));
         let step = (lines.iter())
             .find(|l| l.starts_with("estimate: for 20 outer rows"))
@@ -208,8 +199,8 @@ fn the_estimate_prices_by_the_length() {
         );
     }
     // The lookup's price against holding: at 1,000,000 rows, 20 outer rows, a lookup each
-    // (122,600, and `a`'s scan, 20) is still cheaper than reading `big` once and trying
-    // every row (1,000,000 and 0.3 for each of 20,000,000 pairs).
+    // (20,600, and `a`'s scan, 20) is cheaper than reading `big` once and trying every row
+    // (1,000,000 and 0.3 for each of 20,000,000 pairs).
     let chosen = Choices {
         lengths: Some(vec![20, 1_000_000]),
         tuning: Some(Tuning::ALL),
@@ -220,8 +211,8 @@ fn the_estimate_prices_by_the_length() {
         lines,
         [
             "estimate: 20 rows read (guessed), 20 kept, cost 20",
-            "estimate: for 20 outer rows, 10 rows read each (guessed), 10 kept, cost 122600",
-            "estimate: 200 rows, cost 122620",
+            "estimate: for 20 outer rows, 10 rows read each (guessed), 10 kept, cost 20600",
+            "estimate: 200 rows, cost 20620",
         ]
     );
 }

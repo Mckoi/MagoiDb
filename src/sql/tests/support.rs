@@ -195,6 +195,12 @@ pub(super) const ANALYSED_SEED: u64 = 0x5747_4154;
 /// its statements are drawn as before.
 pub(super) const SUBJOINED_SEED: u64 = 0x5355_424a;
 
+/// The seed of an oracle's generator of the share it plans with no section of
+/// `docs/sql-heuristics-plan.md` on and runs as chosen at the factor of the table's length
+/// (its section 13), where every statement would make it half again as long: apart from its
+/// own seed, so that its statements are drawn as before.
+pub(super) const TUNED_SEED: u64 = 0x5455_4e45;
+
 /// `choices` with every candidate of a correlated subquery made a join
 /// (`docs/sql-subquery-joins-plan.md`, section 3, `Weigh::Always`).
 pub(super) fn subjoined(choices: &crate::sql::plan::Choices) -> crate::sql::plan::Choices {

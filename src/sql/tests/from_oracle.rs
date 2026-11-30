@@ -12,7 +12,9 @@
 //! statement is run three ways: the reference (every table scanned and held, the loops as
 //! written); `Rewrites::Proofs`, stages 1 and 3 alone; and `Rewrites::On`, at a factor of
 //! 0, of `WALK_FACTOR` and of `u64::MAX`, the loops as written, with lookups, and as
-//! the planner chooses them.
+//! the planner chooses them; as the planner chooses them also at the factor of the table's
+//! length, and planned with no section of `docs/sql-heuristics-plan.md` on (`Tuning::NONE`)
+//! at the three factors (its section 13).
 //!
 //! - **The rows of the three are one set**, each row as often. No statement drawn has
 //!   values that rest on the order of its rows: the block around shows no column that is
@@ -40,8 +42,8 @@ use super::proof_oracle::tables;
 use super::support::{ANALYSED_SEED, Facts, Sim, analysed, check_known, check_text, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
-use crate::sql::exec::{self, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Rewrites};
+use crate::sql::exec::{self, Factor, WALK_FACTOR};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Rewrites, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -665,7 +667,7 @@ fn rows(
     tx: &mut Tx<Sim>,
     text: &str,
     choices: &Choices,
-    factor: u64,
+    factor: impl Into<Factor>,
 ) -> (Result<Vec<Vec<Value>>, Error>, String, [u64; RULES]) {
     let prepared = sql::prepare(text).unwrap();
     note::rules();
@@ -720,6 +722,11 @@ struct Seen {
     analysed_ran: u64,
     analysed_met: u64,
     analysed_failed: u64,
+    /// Runs with the loops chosen that ran, planned with no section of
+    /// `docs/sql-heuristics-plan.md` on, and as chosen at the factor of the table's length
+    /// (its section 13).
+    untuned: u64,
+    measured: u64,
 }
 
 #[test]
@@ -741,6 +748,11 @@ fn the_merges_give_the_references_rows() {
     let mut share = Rng::new(ANALYSED_SEED);
     let mut facts = Facts::default();
     let mut seen = Seen::default();
+    let as_chosen = Choices::default();
+    let untuned = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
     for _ in 0..count {
         let q = draw(&mut rng);
         let text = &q.text;
@@ -835,7 +847,10 @@ fn the_merges_give_the_references_rows() {
                     ),
                 }
                 if reads == Reads::Chosen {
-                    if f[Rule::FromMerged as usize] == 0 && f[Rule::Carried as usize] == 0 {
+                    if f[Rule::FromMerged as usize] == 0
+                        && f[Rule::Carried as usize] == 0
+                        && f[Rule::FromMergedRun as usize] == 0
+                    {
                         assert_eq!(
                             unmarked(&on_text),
                             unmarked(&proofs_text),
@@ -857,6 +872,26 @@ fn the_merges_give_the_references_rows() {
         }
         for (f, a) in fired.iter_mut().zip(also) {
             *f = (*f).max(a);
+        }
+        // As chosen at the other two factors and at the factor of the table's length, and with
+        // no section of `docs/sql-heuristics-plan.md` on at three factors (its section 13): the
+        // rows wherever it runs, as the loops chosen.
+        for (choices, factor) in [
+            (&as_chosen, Factor::Fixed(0)),
+            (&as_chosen, Factor::Fixed(u64::MAX)),
+            (&as_chosen, Factor::Measured),
+            (&untuned, Factor::Fixed(0)),
+            (&untuned, Factor::Fixed(WALK_FACTOR)),
+            (&untuned, Factor::Fixed(u64::MAX)),
+        ] {
+            let (got, got_text, _) = rows(&mut tx, text, choices, factor);
+            if let Ok(got) = got {
+                let tuning = choices.tuning;
+                let what = format!("{text}, the loops chosen, {tuning:?} at {factor:?}");
+                as_the_reference(&got, &format!("{what}\n{got_text}"));
+                seen.untuned += u64::from(tuning.is_some());
+                seen.measured += u64::from(factor == Factor::Measured);
+            }
         }
         // A share planned again after `ANALYZE`, the loops chosen: the rows wherever it runs.
         if share.one_in(3) {
@@ -930,6 +965,7 @@ fn the_merges_give_the_references_rows() {
         seen.analysed_ran - seen.analysed_failed > 100 && seen.analysed_met > 5,
         "{seen:?}"
     );
+    assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
     for rule in [
         Rule::FromMerged,
         Rule::Carried,

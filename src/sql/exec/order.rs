@@ -22,7 +22,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::{Bound as Edge, ControlFlow};
 
-use super::{Input, Limits, Read, by_id, input_rows, keeps};
+use super::{Factor, Input, Limits, Read, by_id, input_rows, keeps};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Tx, Value};
 use crate::sql::Error;
@@ -50,17 +50,32 @@ pub(super) fn rows<C: Connector>(
             index,
             ranges,
             ids: Ids::InIndexOrder | Ids::InReverseOrder,
+            then,
         },
         Some(window),
     ) = (source, read.access, read.window)
     {
         let rows = tx.index_len(table, index)?;
-        if by_id(window.wanted(), rows, read.factor.at(rows))
-            && let Some(taken) = in_order(tx, source, read, env, window, rows)?
+        let factor = read.factor.at(rows);
+        // With a fallback, the factor of the table's length gives up after the fallback's
+        // budget too (`docs/sql-heuristics-plan.md`, section 6); a factor a test gives
+        // keeps its own budget alone.
+        let most = match (then, read.factor) {
+            (Some(then), Factor::Measured) => Some(then.budget),
+            _ => None,
+        };
+        #[cfg(test)]
+        let most = match budget::one_row() {
+            true => Some(1),
+            false => most,
+        };
+        if by_id(window.wanted(), rows, factor)
+            && let Some(taken) = in_order(tx, source, read, env, window, (rows, factor, most))?
         {
             return Ok(taken);
         }
-        // The sort path of the same ranges; of an index read whole, the scan.
+        // The fallback the plan gives; else the sort path of the same ranges, or of an
+        // index read whole, the scan.
         let whole = matches!(
             ranges.as_slice(),
             [Range {
@@ -68,17 +83,21 @@ pub(super) fn rows<C: Connector>(
                 to: Edge::Unbounded
             }]
         );
-        let access = if whole {
-            Access::Scan
-        } else {
-            Access::Index {
-                index: index.clone(),
-                ranges: ranges.clone(),
-                ids: Ids::Sorted,
+        let (access, filter) = match then {
+            Some(then) => {
+                let ranges = then.ranges.clone();
+                let access = Access::index(then.index.clone(), ranges, Ids::Sorted);
+                (access, then.filter.as_ref())
+            }
+            None if whole => (Access::Scan, read.filter),
+            None => {
+                let access = Access::index(index.clone(), ranges.clone(), Ids::Sorted);
+                (access, read.filter)
             }
         };
         let read = Read {
             access: &access,
+            filter,
             ..*read
         };
         return sorted(tx, source, &read, env);
@@ -91,17 +110,17 @@ pub(super) fn rows<C: Connector>(
 }
 
 /// The index path: the rows read in the access's order until the window is full, or
-/// `None` if the rows read by id reach the budget first, in a table of `rows` rows.
+/// `None` if the rows read by id reach the budget first: in a table of `rows` rows, fewer
+/// than `rows / factor`, and no more than `most` where given.
 fn in_order<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     read: &Read<'_>,
     env: &Env<'_>,
     window: Window,
-    rows: u64,
+    (rows, factor, most): (u64, u64, Option<u64>),
 ) -> Result<Option<Vec<Taken>>, Error> {
     let wanted = window.wanted();
-    let factor = read.factor.at(rows);
     let (mut kept, mut seen) = (0u64, 0u64);
     let mut taken = Vec::new();
     let mut gave_up = false;
@@ -116,7 +135,7 @@ fn in_order<C: Connector>(
                 return Ok(ControlFlow::Break(()));
             }
         }
-        if !by_id(seen + 1, rows, factor) {
+        if !by_id(seen + 1, rows, factor) || most.is_some_and(|most| seen >= most) {
             gave_up = true;
             return Ok(ControlFlow::Break(()));
         }
@@ -333,5 +352,27 @@ impl<'a, T> Held<'a, T> {
             .skip(skip)
             .map(|entry| entry.row)
             .collect()
+    }
+}
+
+/// A thread's switch for the tests (`docs/sql-heuristics-plan.md`, section 13): while set,
+/// every read in an index's order gives up after one row read by id, whatever the factor,
+/// so that every fallback a statement meets is read.
+#[cfg(test)]
+pub(in crate::sql) mod budget {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ONE_ROW: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether the switch is set on this thread.
+    pub(in crate::sql) fn one_row() -> bool {
+        ONE_ROW.with(Cell::get)
+    }
+
+    /// Sets the switch on this thread to `on`, giving what it was.
+    pub(in crate::sql) fn set(on: bool) -> bool {
+        ONE_ROW.with(|c| c.replace(on))
     }
 }

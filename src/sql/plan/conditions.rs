@@ -77,6 +77,7 @@ pub(super) fn picked<C: Connector>(
     };
     #[cfg(test)]
     let inferred = conjuncts[written..].to_vec();
+    let mut fallback = None;
     let take = match table {
         Some(table) => {
             let of = Of {
@@ -84,12 +85,39 @@ pub(super) fn picked<C: Connector>(
                 written,
                 families: &families,
             };
-            by_cost(cx, table, source, of, numbers, tail)?
+            let (take, then) = by_cost(cx, table, source, of, numbers, tail)?;
+            fallback = then;
+            take
         }
         None => Take::Rule,
     };
+    // The fallback's ranges and filter: its candidate's walk over the same conjuncts, made
+    // before they go to the pick.
+    let then = match (table, fallback) {
+        (Some(table), Some((budget, index))) => {
+            let back = index::pick_at(
+                table,
+                0,
+                collations,
+                conjuncts.clone(),
+                written,
+                Some(&index),
+            );
+            let Access::Index { index, ranges, .. } = back.access else {
+                unreachable!("a candidate is read through its index");
+            };
+            let then = super::Then {
+                budget,
+                index,
+                ranges,
+                filter: back.filter,
+            };
+            Some(Box::new(then))
+        }
+        _ => None,
+    };
     let mut picked = match (table, &take) {
-        (Some(_), Take::Whole(index, _)) => {
+        (Some(_), Take::Whole(index, ..)) => {
             conjuncts.truncate(written);
             whole_read(index.clone(), and(conjuncts))
         }
@@ -107,8 +135,19 @@ pub(super) fn picked<C: Connector>(
             Picked::scan(and(conjuncts))
         }
     };
+    picked.order = match (&take, then) {
+        (_, Some(then)) => index::Order::Then(then),
+        (Take::Candidate(.., Weighed::Sorted) | Take::Whole(.., Weighed::Sorted), None) => {
+            index::Order::Sorted
+        }
+        _ => index::Order::Held,
+    };
     #[cfg(test)]
     kept_out(&inferred, picked.filter.as_ref());
+    #[cfg(test)]
+    if let index::Order::Then(then) = &picked.order {
+        kept_out(&inferred, then.filter.as_ref());
+    }
     if let (Some(table), Access::Made { index, values, .. }) = (table, &mut picked.access)
         && cx.choices.tuned().searches
     {
@@ -119,8 +158,10 @@ pub(super) fn picked<C: Connector>(
     if let Some(guess) = guess {
         let numbers = (&shares[..], &costs[..], &families[..]);
         picked.read = match &take {
-            Take::Whole(_, read) | Take::Candidate(_, _, Some(read)) => *read,
-            Take::Candidate(_, count, None) => estimated(guess, numbers, &picked, written, *count),
+            Take::Whole(_, read, _) | Take::Candidate(_, _, Some(read), _) => *read,
+            Take::Candidate(_, count, None, _) => {
+                estimated(guess, numbers, &picked, written, *count)
+            }
             Take::Rule => estimated(guess, numbers, &picked, written, None),
         };
     }
@@ -133,12 +174,27 @@ enum Take {
     Rule,
     /// The candidate of this name, its ranges holding the rows given where they were
     /// counted, and, where section 7 weighed it as read in its index's order, the estimate
-    /// of that read: within the budget the rows it reads by id, past it the sorted read
-    /// after about a scan's worth.
-    Candidate(String, Option<f64>, Option<Read>),
+    /// of that read: within the budget the rows it reads by id; past it, with the heuristics
+    /// plan's section 6 off, the sorted read after about a scan's worth. Beside it, how an
+    /// index that holds the keys is read.
+    Candidate(String, Option<f64>, Option<Read>, Weighed),
     /// The index of this name read whole in its order, section 7's ordered read, and its
     /// estimate.
-    Whole(String, Read),
+    Whole(String, Read, Weighed),
+}
+
+/// What the weighing decided of a read in an index's order (`docs/sql-heuristics-plan.md`,
+/// section 6).
+#[derive(Clone, Copy)]
+enum Weighed {
+    /// Nothing: read in its order wherever its index holds the keys, as before the plan.
+    Held,
+    /// Sorted, though its index holds the keys: the margin turned it away, or it is past
+    /// the budget.
+    Sorted,
+    /// In its order, giving up after `budget` rows by id onto the candidate at `fallback`
+    /// read sorted.
+    InOrder { budget: u64, fallback: usize },
 }
 
 /// A block's conjuncts as its read is picked over them: the first `written` of them
@@ -159,6 +215,13 @@ struct Of<'a> {
 /// estimate's, do not give it, then weighed against each read in an index's order that
 /// holds the tail's keys where the table is counted. A test's `Pick::Nth` is the candidate
 /// it names, and past the candidates each index read whole that holds the keys.
+///
+/// With the heuristics plan's section 6 on, a read in an index's order is taken only with a
+/// margin: its cost at `EXPECTED_TIMES` times the rows it is expected to read, no more
+/// than its ranges hold, no more than the cheapest read sorted; a holding candidate it
+/// turns away, or one past the budget, is read sorted, its waste gone; and one taken gives
+/// up after `EXPECTED_TIMES` times its expected rows onto the cheapest read sorted, its
+/// own where no other is cheaper, named beside the take with the budget.
 fn by_cost<C: Connector>(
     cx: &Cx<'_, C>,
     table: &Table,
@@ -166,14 +229,14 @@ fn by_cost<C: Connector>(
     of: Of<'_>,
     numbers: Option<(&Guess<'_>, &[u64])>,
     tail: Option<(&[Key], Window)>,
-) -> Result<Take, Error> {
+) -> Result<(Take, Option<(u64, String)>), Error> {
     let (tx, choices) = (cx.tx, cx.choices);
     let collations = tx.db().collations();
     let columns = table.columns();
     let list: Vec<&Bound> = of.conjuncts.iter().collect();
     let candidates = index::candidates(table, 0, collations, &list);
     if candidates.is_empty() {
-        return Ok(Take::Rule);
+        return Ok((Take::Rule, None));
     }
     // Section 7's reads in an index's order: each candidate whose index holds the keys
     // under the columns its ranges fix, and each index that holds them read whole.
@@ -203,21 +266,29 @@ fn by_cost<C: Connector>(
     };
     // Two reads or more to weigh: one candidate that holds the keys and no index read
     // whole has nothing to weigh, the executor's budget deciding whether it reads in order
-    // (section 5's table). With nothing counted, statistics may still give every candidate
-    // a number of its own (`docs/sql-heuristics-plan.md`, section 5).
+    // (section 5's table), but where the heuristics plan's section 6 weighs it in its order
+    // against itself sorted. With nothing counted, statistics may still give every
+    // candidate a number of its own (`docs/sql-heuristics-plan.md`, section 5).
+    let margined = choices.tuned().ordered;
+    let holders = holding.iter().filter(|&&h| h).count();
+    let weighable = reads + if margined { holders } else { 0 };
     let numbers_read =
         choices.counted() != Counts::Never || choices.analysed() != Analysed::Ignored;
-    let by_cost = numbers_read && picking == Pick::Chosen && reads > 1;
+    let by_cost = numbers_read && picking == Pick::Chosen && weighable > 1;
     let mut gathered = None;
     let lengths = match (numbers, nth) {
         (Some((_, lengths)), _) => lengths.to_vec(),
         (None, Some(k)) => {
-            return Ok(match candidates.get(k) {
-                Some(c) => Take::Candidate(c.index.clone(), None, None),
-                None => Take::Whole(wholes[k - candidates.len()].clone(), Read::NONE),
-            });
+            let take = match candidates.get(k) {
+                Some(c) => Take::Candidate(c.index.clone(), None, None, Weighed::Held),
+                None => {
+                    let name = wholes[k - candidates.len()].clone();
+                    Take::Whole(name, Read::NONE, Weighed::Held)
+                }
+            };
+            return Ok((take, None));
         }
-        (None, None) if !by_cost => return Ok(Take::Rule),
+        (None, None) if !by_cost => return Ok((Take::Rule, None)),
         (None, None) => {
             let read = numbers::gather(cx, std::slice::from_ref(source))?;
             let lengths = read.lengths.clone();
@@ -257,7 +328,8 @@ fn by_cost<C: Connector>(
     let weighed = numbered && picking == Pick::Chosen;
     let forced_whole = nth.filter(|&k| k >= candidates.len());
     let Some((_, window)) = tail.filter(|_| ordered && (weighed || forced_whole.is_some())) else {
-        return Ok(Take::Candidate(read.index, read.count, None));
+        let take = Take::Candidate(read.index, read.count, None, Weighed::Held);
+        return Ok((take, None));
     };
     // Section 7: each read costed as the executor makes it, the block's rows kept the same
     // by every read.
@@ -285,15 +357,26 @@ fn by_cost<C: Connector>(
             counts[k],
         )
     };
+    // Each candidate read sorted: the reads weighed, the margin's bar and the fallback.
+    let sorted_reads: Vec<Read> = (0..candidates.len()).map(sorted).collect();
     let first = (candidates.iter())
         .position(|c| c.index == read.index)
         .expect("the pick is a candidate");
-    let kept = sorted(first).kept;
-    // A read in an index's order of ranges that hold `holds` rows, `ranges` of them,
-    // leaving `filter`: each row it is expected to read by its id, and its filter's runs
-    // for them; `None` past the executor's budget, where it gives up and sorts.
-    let in_order = |holds: f64, (ranges, search): (f64, f64), filter: &[usize], word: Word| {
-        let by_id = choose::by_id(guess.tuning(), length);
+    let kept = sorted_reads[first].kept;
+    let by_id = choose::by_id(guess.tuning(), length);
+    // What a read in an index's order of ranges, `ranges` of them each costing `search`,
+    // leaving `filter`, costs reading `rows` by id: its searches, those rows, and its
+    // filter's runs for them.
+    let reading = |rows: f64, (ranges, search): (f64, f64), filter: &[usize]| {
+        let filtering = estimate::evaluated(filter, &costs, rows, |before| {
+            estimate::weighed(&shares, of.families, before)
+        });
+        search * ranges + by_id * rows + filtering
+    };
+    // Such a read of ranges that hold `holds` rows as it is expected to read: each row by
+    // its id, and its filter's runs for them; `None` past the executor's budget, where it
+    // gives up and sorts.
+    let in_order = |holds: f64, searches: (f64, f64), filter: &[usize], word: Word| {
         let (rows, within) = order::expected(holds, kept, end, length, by_id);
         if !within {
             return None;
@@ -304,35 +387,50 @@ fn by_cost<C: Connector>(
             true => Word::Guessed,
             false => word,
         };
-        let filtering = estimate::evaluated(filter, &costs, rows, |before| {
-            estimate::weighed(&shares, of.families, before)
-        });
-        let cost = search * ranges + by_id * rows + filtering;
+        let cost = reading(rows, searches, filter);
         let gives = match holds > 0.0 {
             true => (rows * kept / holds).min(kept),
             false => 0.0,
         };
         Some(Read::sound(Gathered { rows, word }, gives, cost))
     };
+    // Section 6's margin: what the read costs at `EXPECTED_TIMES` times the rows it is
+    // expected to read, no more than its ranges hold, against the cheapest read sorted, the
+    // first of equal costs.
+    let cheapest = (0..candidates.len()).fold(0, |b, k| {
+        match sorted_reads[k].cost < sorted_reads[b].cost {
+            true => k,
+            false => b,
+        }
+    });
+    let bar = sorted_reads[cheapest].cost;
+    let within_margin = |holds: f64, searches: (f64, f64), filter: &[usize], rows: f64| {
+        reading(
+            (order::expected_times() * rows).min(holds),
+            searches,
+            filter,
+        ) <= bar
+    };
+    // Its budget: `EXPECTED_TIMES` times those rows, at least one; and its fallback, the
+    // ordered candidate's own ranges sorted where no other read sorted is cheaper, else the
+    // cheapest.
+    let budget = |rows: f64| (order::expected_times() * rows).ceil().max(1.0) as u64;
+    let fallback = |own: Option<usize>| match own {
+        Some(k) if sorted_reads[k].cost <= bar => k,
+        _ => cheapest,
+    };
     let written: Vec<usize> = (0..of.written).collect();
+    let whole_search = |name: &str| (1.0, guess.search(0, name, 0));
     // A whole read in order: the table's rows, its filter every conjunct written; past the
     // budget the executor gives up after about a scan's worth and scans.
-    let whole = |name: &str| {
-        let read = in_order(
-            length,
-            (1.0, guess.search(0, name, 0)),
-            &written,
-            Word::Guessed,
-        )?;
-        Some((read.cost, Take::Whole(name.to_string(), read)))
-    };
+    let whole = |name: &str| in_order(length, whole_search(name), &written, Word::Guessed);
     // A whole read a test forces past the budget: the scan the executor falls back to, after
     // about a scan's worth of reads by id. Never weighed: a scan is not weighed against an
     // index (assumption 6).
     if let Some(k) = forced_whole {
         let name = &wholes[k - candidates.len()];
-        return Ok(match whole(name) {
-            Some((_, take)) => take,
+        let read = match whole(name) {
+            Some(read) => read,
             None => {
                 let scan = estimate_of(
                     guess,
@@ -342,65 +440,99 @@ fn by_cost<C: Connector>(
                     of.written,
                     None,
                 );
-                let read = Read::sound(scan.gathered, scan.kept, scan.cost + length);
-                Take::Whole(name.clone(), read)
+                Read::sound(scan.gathered, scan.kept, scan.cost + length)
             }
-        });
+        };
+        return Ok((Take::Whole(name.clone(), read, Weighed::Held), None));
     }
-    // Each candidate as it is read: in its index's order where that holds the keys and is
-    // within the budget, else sorted, a holding one past the budget wasting about a scan's
-    // worth first; then each whole read. The least, the first of equal costs.
+    // Each candidate as it is read: in its index's order where that holds the keys, is
+    // within the budget and, with section 6, within the margin, else sorted (with section 6
+    // off, a holding one past the budget wasting about a scan's worth first); then each
+    // whole read. The least, the first of equal costs.
     let mut best: Option<(f64, Take)> = None;
     for (k, c) in candidates.iter().enumerate() {
-        let read = sorted(k);
-        let (cost, estimate) = match holding[k] {
+        let read = sorted_reads[k];
+        let (cost, estimate, weighing) = match holding[k] {
             true => {
                 let filter: Vec<usize> = (written.iter().copied())
                     .filter(|i| !c.walk.answered.contains(i))
                     .collect();
                 let search = guess.search(0, &c.index, index::key_columns(&c.ranges));
-                match in_order(
-                    read.gathered.rows,
-                    (c.ranges.len() as f64, search),
-                    &filter,
-                    read.gathered.word,
-                ) {
-                    Some(ordered) => (ordered.cost, Some(ordered)),
+                let searches = (c.ranges.len() as f64, search);
+                let holds = read.gathered.rows;
+                match in_order(holds, searches, &filter, read.gathered.word) {
+                    Some(ordered) if !margined => (ordered.cost, Some(ordered), Weighed::Held),
+                    Some(ordered)
+                        if within_margin(holds, searches, &filter, ordered.gathered.rows) =>
+                    {
+                        let weighing = Weighed::InOrder {
+                            budget: budget(ordered.gathered.rows),
+                            fallback: fallback(Some(k)),
+                        };
+                        (ordered.cost, Some(ordered), weighing)
+                    }
+                    // The margin turns it away, or it is past the budget: sorted, from the
+                    // start.
+                    Some(_) => (read.cost, None, Weighed::Sorted),
+                    None if margined => (read.cost, None, Weighed::Sorted),
                     // Past the budget `order::access` still reads it in its order: about a
                     // scan's worth by id, then the sort.
                     None => {
                         let wasted = Read::sound(read.gathered, read.kept, read.cost + length);
-                        (wasted.cost, Some(wasted))
+                        (wasted.cost, Some(wasted), Weighed::Held)
                     }
                 }
             }
-            false => (read.cost, None),
+            false => (read.cost, None, Weighed::Held),
         };
         if best.as_ref().is_none_or(|(b, _)| cost < *b) {
-            best = Some((cost, Take::Candidate(c.index.clone(), counts[k], estimate)));
-        }
-    }
-    // Each whole read within the budget; one past it is a scan, never taken here.
-    for (cost, take) in wholes.iter().filter_map(|name| whole(name)) {
-        if best.as_ref().is_none_or(|(b, _)| cost < *b) {
+            let take = Take::Candidate(c.index.clone(), counts[k], estimate, weighing);
             best = Some((cost, take));
         }
     }
-    Ok(best.expect("a candidate").1)
+    // Each whole read within the budget and, with section 6, the margin; one past either
+    // is never taken here (past the budget a scan, never weighed against an index).
+    for name in &wholes {
+        let Some(read) = whole(name) else {
+            continue;
+        };
+        let weighing = match margined {
+            false => Weighed::Held,
+            true if !within_margin(length, whole_search(name), &written, read.gathered.rows) => {
+                continue;
+            }
+            true => Weighed::InOrder {
+                budget: budget(read.gathered.rows),
+                fallback: fallback(None),
+            },
+        };
+        if best.as_ref().is_none_or(|(b, _)| read.cost < *b) {
+            best = Some((read.cost, Take::Whole(name.clone(), read, weighing)));
+        }
+    }
+    let take = best.expect("a candidate").1;
+    let then = match &take {
+        Take::Candidate(.., Weighed::InOrder { budget, fallback })
+        | Take::Whole(.., Weighed::InOrder { budget, fallback }) => {
+            Some((*budget, candidates[*fallback].index.clone()))
+        }
+        _ => None,
+    };
+    Ok((take, then))
 }
 
 /// An index read whole in its order, its filter `filter` (`docs/sql-counts-plan.md`,
 /// section 7), which `order::access` reads in the index's order.
 fn whole_read(index: String, filter: Option<Bound>) -> Picked {
     Picked {
-        access: Access::Index {
+        access: Access::index(
             index,
-            ranges: vec![Range {
+            vec![Range {
                 from: std::ops::Bound::Unbounded,
                 to: std::ops::Bound::Unbounded,
             }],
-            ids: Ids::Any,
-        },
+            Ids::Any,
+        ),
         filter,
         fixed: Vec::new(),
         reach: Reach {
@@ -412,6 +544,7 @@ fn whole_read(index: String, filter: Option<Bound>) -> Picked {
             pointed: None,
         },
         read: Read::NONE,
+        order: index::Order::Held,
     }
 }
 

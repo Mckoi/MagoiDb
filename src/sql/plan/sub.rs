@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use sqlparse::Span;
 
 use super::block::{self, Block, Blocks, Done};
-use super::choose::{Problem, ROW_BYTES};
+use super::choose::{Guess, Problem, ROW_BYTES};
 use super::from::{self, MERGE_HEIGHT, MERGE_NODES};
 use super::index::{self, Operand, Template};
 use super::join::{self, Conjunct, Joined, Layout, Place};
@@ -65,11 +65,13 @@ pub(super) struct Mark {
     pub(super) form: Form,
 }
 
-/// The marks of a block, and the copies their reads handed back, by number.
+/// The marks of a block, and the copies their reads handed back, by number, each with
+/// whether its plan answers its correlation through an index, passing over the tables a
+/// merge into it brought (`docs/sql-heuristics-plan.md`, section 9).
 #[derive(Debug, Default)]
 pub(super) struct Marked {
     pub(super) marks: Vec<Mark>,
-    pub(super) copies: Vec<(usize, Box<Block>)>,
+    pub(super) copies: Vec<(usize, Box<Block>, bool)>,
 }
 
 impl Marked {
@@ -89,7 +91,7 @@ fn width(block: &Block) -> usize {
 
 /// The expressions of `block`: its conjuncts, its items, its grouping's keys, arguments and
 /// `HAVING`, and its sort keys.
-fn roots(block: &Block) -> Vec<&Bound> {
+pub(super) fn roots(block: &Block) -> Vec<&Bound> {
     roots_of(block, true)
 }
 
@@ -439,6 +441,11 @@ struct Made {
     /// aggregates the set's column it is read from and whether it is a `count`, read
     /// through `coalesce(.., 0)`.
     item: Option<Item>,
+    /// The correlating equalities' keys, their positions in the subquery's row, and an
+    /// `IN`'s item's, each with the collation its equality compares in, for the rule
+    /// widened by statistics (`docs/sql-heuristics-plan.md`, section 8).
+    keys: Vec<(usize, Option<String>)>,
+    item_key: Option<(usize, Option<String>)>,
 }
 
 /// An aggregate's item (section 7): its value over the subquery's group row, the width of
@@ -624,6 +631,7 @@ fn set_of(
         }
         item = Some((*i, x.clone(), by.clone(), span));
     }
+    let item_key = item.as_ref().map(|(i, _, by, _)| (*i, collation_of(by)));
     let mut push = |key: usize, collation: Option<String>| -> Option<usize> {
         let column = column_at(&copy, key)?;
         let at = columns.len();
@@ -660,6 +668,9 @@ fn set_of(
         });
     }
     let taken: Vec<usize> = correlating.iter().map(|c| c.conjunct).collect();
+    let keys = (correlating.iter())
+        .map(|c| (c.key, collation_of(&c.by)))
+        .collect();
     let Block {
         sources,
         starts,
@@ -682,6 +693,7 @@ fn set_of(
         window: None,
         by_row_id: false,
         ordered: false,
+        merged_runs: Vec::new(),
     };
     let joined = match mark.form {
         Form::NotExists | Form::NotIn => Joined::Left,
@@ -695,6 +707,8 @@ fn set_of(
         joined,
         equalities,
         item: None,
+        keys,
+        item_key,
     })
 }
 
@@ -800,6 +814,9 @@ fn grouped_of(mark: Mark, copy: Box<Block>, correlating: Vec<Correlating>) -> Op
     }
     let item = item.clone();
     let taken: Vec<usize> = correlating.iter().map(|c| c.conjunct).collect();
+    let correlated = (correlating.iter())
+        .map(|c| (c.key, collation_of(&c.by)))
+        .collect();
     let Block {
         sources,
         starts,
@@ -831,6 +848,7 @@ fn grouped_of(mark: Mark, copy: Box<Block>, correlating: Vec<Correlating>) -> Op
         window: None,
         by_row_id: false,
         ordered: false,
+        merged_runs: Vec::new(),
     };
     Some(Made {
         id: mark.id,
@@ -840,6 +858,8 @@ fn grouped_of(mark: Mark, copy: Box<Block>, correlating: Vec<Correlating>) -> Op
         joined: Joined::Left,
         equalities,
         item: Some((item, rs, read)),
+        keys: correlated,
+        item_key: None,
     })
 }
 
@@ -901,6 +921,7 @@ fn apply(block: &mut Block, made: Made, at: Standing) -> Applied {
         joined,
         equalities,
         item,
+        ..
     } = made;
     let r = width(block);
     let d = columns.len();
@@ -1089,7 +1110,25 @@ fn undo(block: &mut Block, applied: Applied) {
 /// conjunct through an index (section 9): a read of it made from a captured value, at the
 /// read of a block of one source or at any step of its join. A read made from a set or a
 /// scalar subquery alone does not count.
+#[cfg(test)]
 pub(in crate::sql) fn answers_correlation(node: &Node) -> bool {
+    answers_where(node, &|_| false)
+}
+
+/// [`answers_correlation`] of the plan, `node`, of a block, `copy` as its read left it,
+/// passing over the reads of the tables a merge into it, run for each row, brought
+/// (`docs/sql-heuristics-plan.md`, section 9): so that stage 6 makes the sets it made
+/// before the merge. Worked out by `block::read_marked`, which holds both.
+pub(super) fn answers_past_merged(node: &Node, copy: &Block) -> bool {
+    let merged = |start: usize| {
+        (0..copy.sources.len()).any(|s| copy.starts[s] == start && copy.merged_run(s))
+    };
+    answers_where(node, &merged)
+}
+
+/// [`answers_correlation`], passing over the reads of the sources whose start in the row
+/// `passed` says.
+fn answers_where(node: &Node, passed: &dyn Fn(usize) -> bool) -> bool {
     let captured = |o: &Operand| matches!(o, Operand::Captured(_));
     let made = |values: &[Template]| {
         (values.iter()).any(|t| match &t.form {
@@ -1103,8 +1142,9 @@ pub(in crate::sql) fn answers_correlation(node: &Node) -> bool {
         Node::Query {
             access: Access::Made { values, .. },
             ..
-        } => made(values),
+        } => !passed(0) && made(values),
         Node::Join { steps, .. } => steps.iter().any(|step| match &step.read {
+            _ if passed(step.start) => false,
             Reading::Held {
                 access: Access::Made { values, .. },
                 ..
@@ -1123,15 +1163,25 @@ pub(in crate::sql) fn answers_correlation(node: &Node) -> bool {
 /// and (3) for `EXISTS` and `NOT EXISTS`, the outer columns its equalities read hold a
 /// unique set of the block's rows in their collations, so that no answer kept by them would
 /// be taken again (section 14), and an `EXISTS` is not under a `LIMIT` with no sort key,
-/// whose runs stop early. It reads no number.
-fn rule_takes(block: &Block, at: &Standing, made: &Made, facts: &known::Row) -> bool {
-    if answers_correlation(&subquery_at(block, at).0.node) || facts.single {
-        return false;
+/// whose runs stop early. It reads no number. Where only (1) turns away an aggregate, an
+/// `IN` or a `NOT IN`, or only (3)'s key an `EXISTS` or a `NOT EXISTS`, it says so, for
+/// the heuristics plan's section 8 to weigh by statistics. Whether the plan `answers` (1)
+/// `block::read_marked` worked out, passing over the reads of the tables a merge into the
+/// subquery's block brought (`docs/sql-heuristics-plan.md`, section 9).
+fn rule_takes(block: &Block, made: &Made, facts: &known::Row, answers: bool) -> Says {
+    if facts.single {
+        return Says::No;
+    }
+    if answers {
+        return match made.form {
+            Form::In | Form::NotIn | Form::Scalar => Says::Indexed,
+            Form::Exists | Form::NotExists => Says::No,
+        };
     }
     match made.form {
         Form::Exists | Form::NotExists => {
             if made.form == Form::Exists && block.window.is_some() && block.order.is_empty() {
-                return false;
+                return Says::No;
             }
             let outer: Vec<(usize, Option<String>)> = (made.equalities.iter())
                 .filter_map(|e| match e.outer {
@@ -1139,17 +1189,257 @@ fn rule_takes(block: &Block, at: &Standing, made: &Made, facts: &known::Row) -> 
                     _ => None,
                 })
                 .collect();
-            (facts.unique.iter()).any(|set| {
+            let key = (facts.unique.iter()).any(|set| {
                 !set.is_empty()
                     && (set.iter()).all(|(p, collation)| {
                         (outer.iter()).any(|(q, by)| q == p && by == collation)
                     })
-            })
+            });
+            match key {
+                true => Says::Yes,
+                false => Says::NoKey,
+            }
         }
-        Form::In | Form::NotIn | Form::Scalar => true,
+        Form::In | Form::NotIn | Form::Scalar => Says::Yes,
     }
 }
 
+/// What [`rule_takes`] says of a candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    Yes,
+    No,
+    /// Turned away by check (1) alone: an aggregate, an `IN` or a `NOT IN` an index of the
+    /// subquery answers the correlation of (`docs/sql-heuristics-plan.md`, section 8 (a)).
+    Indexed,
+    /// Turned away by check (3)'s key alone: an `EXISTS` or a `NOT EXISTS` (section 8 (b)).
+    NoKey,
+}
+
+/// How many values an `EXISTS`'s or a `NOT EXISTS`'s outer columns must have, by the
+/// statistics of an index of their table, for the rule to make a set where they are no key
+/// (`docs/sql-heuristics-plan.md`, section 8 (b)): the answers a correlated subquery keeps
+/// (`KEPT_RUNS`), past which nearly every outer row runs it; the user's decision at its gate
+/// 2 (30 November 2026), where it was built at four times that: at 2,000 values the runs
+/// were 8 times the set.
+pub(in crate::sql) const MANY_VALUES: f64 = crate::sql::exec::subquery::KEPT_RUNS as f64;
+
+/// How many times the rows it reads making a set costs, for section 8 (a) of the
+/// heuristics plan: its one read and its `DISTINCT` or grouping, measured at some twice the
+/// rows it reads under a `LIMIT` (`IN` and `NOT IN` at 1,000 x 100, where pricing its read
+/// once took a set the runs beat 1.6 and 3.3 times); the user's decision at its gate 2 (30
+/// November 2026).
+pub(in crate::sql) const SET_MAKING: f64 = 2.0;
+
+/// The outer rows a run of the subquery standing at `at` in `block` is made for
+/// (`docs/sql-heuristics-plan.md`, section 8), the block's sources' `numbers` given: in a
+/// conjunct, the block's estimate of the rows reaching it (its rows with every conjunct
+/// over the share of it and of those after it), under a window with no sort key, grouping
+/// or `SELECT DISTINCT` no more than the window's end over that share, and no more than the
+/// rows a step of its loops gives, its outer rows times the rows its read gathers (a read
+/// answers its conjuncts by statistics, a count or a unique key, not by their shares: the
+/// review's); in a select item, the rows the items are made for: the block's rows past its
+/// grouping and window, or under a `SELECT DISTINCT` past its grouping and `HAVING`, before
+/// its rows are made distinct and cut.
+fn runs_for(block: &Block, at: &Standing, numbers: &Numbers, collations: &Collations) -> f64 {
+    let layout = Layout::of(&block.joined);
+    let problem = Problem::new(
+        &block.sources,
+        &block.starts,
+        &layout,
+        &block.conjuncts,
+        numbers,
+        collations,
+        vec![None; block.sources.len()],
+    );
+    let loops = problem.order();
+    let costing = problem.costed_as(&loops, None);
+    match at {
+        Standing::Conjunct(i) => {
+            let after: f64 = (block.conjuncts[*i..].iter())
+                .map(|c| problem.guess().share(&c.bound))
+                .product();
+            let after = after.max(f64::MIN_POSITIVE);
+            let plain = block.order.is_empty() && block.group.is_none() && block.distinct.is_none();
+            let rows = match block.window {
+                Some(window) if plain => costing.rows.min(window.wanted() as f64),
+                _ => costing.rows,
+            };
+            let reached = (costing.steps.iter())
+                .map(|(outer, step)| outer * step.gathered)
+                .fold(1.0, f64::max);
+            (rows / after).min(reached)
+        }
+        Standing::Item(..) => {
+            let tail = estimate::Tail {
+                group: block.group.as_ref(),
+                distinct: false,
+                output: &block.output,
+                order: &block.order,
+                window: block.window.filter(|_| block.distinct.is_none()),
+            };
+            let r = width(block);
+            let values = |p| (p < r).then(|| problem.guess().values(p));
+            estimate::block(costing.rows, costing.cost, tail, values).rows
+        }
+    }
+}
+
+/// The index of a subquery's plan, `node`, whose read is made from a captured value: its
+/// made read's, for a block of one table.
+fn correlating_index(node: &Node) -> Option<&str> {
+    match node {
+        Node::Query {
+            access: Access::Made { index, .. },
+            ..
+        } => Some(index),
+        _ => None,
+    }
+}
+
+/// Section 8 (a) of the heuristics plan: whether the set of `made`, an aggregate, an `IN`
+/// or a `NOT IN` of one table whose plan `node` reads through an index for each run, `n`
+/// runs made, costs less than its runs, by the statistics of its table, read here where
+/// the choices read statistics: `S * TRY + 2 L / n` (`SET_MAKING`) no more than a run's
+/// search of the index's first `k` columns and its rows a value, `R / V`, each by id, no
+/// more than the table. The `k` columns each a key whose equality is in the column's
+/// collation, as a walk takes it; `V` their values as analysed, `L` the table's live rows,
+/// `R` the rows the analysis saw; `S` the set's rows, grouped or made distinct by every key
+/// (the review's): `V` times the values of each key not among the `k` columns, and for an
+/// `IN` and a `NOT IN` of its item, each by an index that starts with it, its equality in
+/// its column's collation; `L` where one has none. Each number of values grown with the
+/// table, `L / R` where it grew, and `S` no more than `L`. Not analysed, or of an index the
+/// analysis did not see, it takes nothing.
+fn indexed_takes<C: Connector>(
+    cx: &Cx<'_, C>,
+    made: &Made,
+    node: &Node,
+    n: f64,
+) -> Result<bool, Error> {
+    let ([Source::Table(table, _)], Some(index)) =
+        (made.set.sources.as_slice(), correlating_index(node))
+    else {
+        return Ok(false);
+    };
+    if cx.analysed() != super::Analysed::Read {
+        return Ok(false);
+    }
+    let columns = table.columns();
+    let position = |name: &String| columns.iter().position(|c| c.name() == name);
+    // An equality in the column's collation, which an index's walk answers.
+    let in_its_collation = |p: usize, by: &Option<String>| columns[p].collation() == by.as_deref();
+    let Some(ix) = table.indexes().find(|ix| ix.name() == index) else {
+        return Ok(false);
+    };
+    let k = (ix.columns().iter())
+        .take_while(|c| {
+            position(c).is_some_and(|p| {
+                (made.keys.iter()).any(|(q, by)| *q == p && in_its_collation(p, by))
+            })
+        })
+        .count();
+    if k == 0 {
+        return Ok(false);
+    }
+    let first: Vec<Option<usize>> = ix.columns()[..k].iter().map(position).collect();
+    let numbers = numbers::gather(cx, &made.set.sources)?;
+    let Some(statistics) = &numbers.statistics[0] else {
+        return Ok(false);
+    };
+    let (rows, length) = (statistics.rows() as f64, numbers.lengths[0] as f64);
+    let values = |index: &str, k: usize| {
+        (statistics.values(index))
+            .and_then(|v| v.get(k - 1))
+            .map(|&v| v as f64)
+            .filter(|&v| v > 0.0)
+    };
+    let Some(v) = values(index, k).filter(|_| rows > 0.0) else {
+        return Ok(false);
+    };
+    let grown = (length / rows).max(1.0);
+    // A column's own values, by an index that starts with it, its equality in its collation.
+    let own = |p: usize, by: &Option<String>| {
+        let values = (table.indexes())
+            .filter(|ix| ix.columns().first().and_then(position) == Some(p))
+            .find_map(|ix| values(ix.name(), 1));
+        values
+            .filter(|_| in_its_collation(p, by))
+            .map(|v| v * grown)
+    };
+    let mut factors: Vec<Option<f64>> = (made.keys.iter())
+        .filter(|(p, by)| !(first.contains(&Some(*p)) && in_its_collation(*p, by)))
+        .map(|(p, by)| own(*p, by))
+        .collect();
+    if made.form != Form::Scalar {
+        factors.push(made.item_key.as_ref().and_then(|(p, by)| own(*p, by)));
+    }
+    let set = (factors.into_iter())
+        .try_fold(v * grown, |set, values| Some(set * values?))
+        .map_or(length, |set| set.min(length));
+    let collations = cx.tx.db().collations();
+    let guess = Guess::new(
+        &made.set.sources,
+        &made.set.starts,
+        &numbers.lengths,
+        &numbers.statistics,
+        collations,
+        numbers.tuning,
+    );
+    let by_id = super::choose::by_id(numbers.tuning, length);
+    let run = guess.search(0, index, k) + (rows / v * by_id).min(length);
+    Ok(set * super::choose::TRY + SET_MAKING * length / n <= run)
+}
+
+/// Section 8 (b) of the heuristics plan: whether the outer columns of `made`, an `EXISTS`
+/// or a `NOT EXISTS` of `block`, are columns of one table with at least [`MANY_VALUES`]
+/// values, as analysed, by the statistics of an index of that table whose first columns
+/// are they, each once, in its equality's collation, the values no more than `n`, the rows
+/// reaching the conjunct. The block's sources' `numbers` given.
+fn many_values(block: &Block, made: &Made, numbers: &Numbers, n: f64) -> bool {
+    let mut outer = Vec::new();
+    for e in &made.equalities {
+        let Bound::Column(p) = e.outer else {
+            return false;
+        };
+        outer.push((p, collation_of(&e.by)));
+    }
+    let Some(&(first, _)) = outer.first() else {
+        return false;
+    };
+    let Some(s) = (0..block.sources.len())
+        .rev()
+        .find(|&s| block.starts[s] <= first)
+    else {
+        return false;
+    };
+    let (Source::Table(table, _), Some(statistics)) = (&block.sources[s], &numbers.statistics[s])
+    else {
+        return false;
+    };
+    let columns = table.columns();
+    let start = block.starts[s];
+    let mut wanted = Vec::new();
+    for (p, collation) in &outer {
+        let Some(column) = p.checked_sub(start).and_then(|c| columns.get(c)) else {
+            return false;
+        };
+        if column.collation() != collation.as_deref() {
+            return false;
+        }
+        // Two equalities on one outer column are one column of the index (the review's).
+        if !wanted.contains(&column.name()) {
+            wanted.push(column.name());
+        }
+    }
+    let m = wanted.len();
+    (table.indexes()).any(|ix| {
+        let first = ix.columns().get(..m);
+        first.is_some_and(|first| wanted.iter().all(|w| first.iter().any(|c| c == w)))
+            && (statistics.values(ix.name()))
+                .and_then(|v| v.get(m - 1))
+                .is_some_and(|&v| (v as f64).min(n) >= MANY_VALUES)
+    })
+}
 /// The bound on a set's estimated bytes (section 8, assumption 13): `HOLD_BYTES`, or what a
 /// test sets for this thread.
 fn held_bytes() -> f64 {
@@ -1240,11 +1530,14 @@ pub(super) fn decided<C: Connector>(
     let mut weighed: Option<(Numbers, f64)> = None;
     // What is known of the block's rows as `finish` left it, once the rule asks.
     let mut facts: Option<known::Row> = None;
+    // The block's numbers, once the rule widened by statistics asks
+    // (`docs/sql-heuristics-plan.md`, section 8), a set kept given its rows.
+    let mut ruled: Option<Numbers> = None;
     for mark in marks {
-        let Some(place) = copies.iter().position(|(id, _)| *id == mark.id) else {
+        let Some(place) = copies.iter().position(|(id, ..)| *id == mark.id) else {
             continue;
         };
-        let copy = copies.swap_remove(place).1;
+        let (_, copy, answers) = copies.swap_remove(place);
         let Some(at) = standing(block, mark.id) else {
             continue;
         };
@@ -1261,7 +1554,28 @@ pub(super) fn decided<C: Connector>(
         };
         if weigh == Weigh::Rule {
             let facts = facts.get_or_insert_with(|| known::row(block));
-            if !rule_takes(block, &at, &made, facts) {
+            let says = rule_takes(block, &made, facts, answers);
+            let takes = match says {
+                Says::Yes => true,
+                Says::No => false,
+                // The heuristics plan's section 8: weighed by statistics, the block's
+                // numbers gathered only here.
+                _ if !cx.choices.tuned().subjoins => false,
+                Says::Indexed | Says::NoKey => {
+                    if ruled.is_none() {
+                        ruled = Some(numbers::gather(cx, &block.sources)?);
+                    }
+                    let numbers = ruled.as_ref().expect("gathered above");
+                    let n = runs_for(block, &at, numbers, collations);
+                    match says {
+                        Says::Indexed => {
+                            indexed_takes(cx, &made, &subquery_at(block, &at).0.node, n)?
+                        }
+                        _ => many_values(block, &made, numbers, n),
+                    }
+                }
+            };
+            if !takes {
                 continue;
             }
         }
@@ -1278,6 +1592,7 @@ pub(super) fn decided<C: Connector>(
         let noted = note::rules_now();
         let form = made.form;
         let applied = apply(block, made, at);
+        let set_at = applied.n;
         from::carry(collations, block, applied.n);
         let Some(Source::Derived(derived)) = block.sources.get_mut(applied.n) else {
             unreachable!("the set pushed");
@@ -1316,6 +1631,10 @@ pub(super) fn decided<C: Connector>(
         }
         if with.is_some() {
             weighed = with;
+        }
+        if let Some(numbers) = &mut ruled {
+            numbers.lengths.insert(set_at, rows.ceil() as u64);
+            numbers.statistics.insert(set_at, None);
         }
         note::fired(match form {
             Form::Exists | Form::In => Rule::SubSet,

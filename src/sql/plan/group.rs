@@ -126,11 +126,7 @@ fn shown(aggregates: &[Aggregate]) -> Option<usize> {
 /// `access` with its ids read in row id order.
 pub(super) fn in_row_id_order(access: Access) -> Access {
     match access {
-        Access::Index { index, ranges, .. } => Access::Index {
-            index,
-            ranges,
-            ids: Ids::Sorted,
-        },
+        Access::Index { index, ranges, .. } => Access::index(index, ranges, Ids::Sorted),
         Access::Made { index, values, .. } => Access::Made {
             index,
             values,

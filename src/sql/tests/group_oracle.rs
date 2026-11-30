@@ -24,7 +24,10 @@
 //! - **The indexed twin gives the scan's rows, in the scan's order**, the proofs on in
 //!   both, at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`, ties at a `LIMIT`'s edge
 //!   included (section 13); where the scan fails, an error some row gives, or the rows of
-//!   the reference that passes over a row whose `WHERE` fails.
+//!   the reference that passes over a row whose `WHERE` fails. So does the indexed twin as
+//!   chosen at the factor of the table's length, and planned with no section of
+//!   `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section
+//!   13).
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -37,8 +40,8 @@ use super::support::{
 };
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::exec::{self, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, Pick, Reads};
+use crate::sql::exec::{self, Factor, WALK_FACTOR};
+use crate::sql::plan::{Choices, Counts, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -756,6 +759,10 @@ struct Seen {
     distinct_proved: u64,
     keys_dropped: u64,
     proved_ran_where_reference_failed: u64,
+    /// Runs of the indexed twin planned with no section of `docs/sql-heuristics-plan.md`
+    /// on, and as chosen at the factor of the table's length (its section 13).
+    untuned: u64,
+    measured: u64,
 }
 
 /// `rows` sorted, so that two lists of the same rows compare as sets.
@@ -960,12 +967,16 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         let alternative = reference(&q, &rows, true, false);
         // Where the `HAVING` moved, the plan reads only the rows it keeps.
         let moved = [false, true].map(|skip| reference(&q, &rows, skip, true));
-        // Three factors; and every other statement under `Counts::Always`, its read by cost
-        // (every range counted) and as each of its first four candidates (nothing counted;
-        // `docs/sql-counts-plan.md`, section 12), whose rows a grouping reads in row id order
-        // by any index.
-        let mut runs: Vec<(Option<Pick>, u64)> =
-            [0, WALK_FACTOR, u64::MAX].map(|f| (None, f)).to_vec();
+        // Three factors; as chosen at the factor of the table's length, and with no section
+        // of `docs/sql-heuristics-plan.md` on at three factors (its section 13); and every
+        // other statement under `Counts::Always`, its read by cost (every range counted) and
+        // as each of its first four candidates (nothing counted; `docs/sql-counts-plan.md`,
+        // section 12), whose rows a grouping reads in row id order by any index.
+        let fixed = [0, WALK_FACTOR, u64::MAX].map(Factor::Fixed);
+        let mut runs: Vec<(Option<Pick>, Option<Tuning>, Factor)> =
+            fixed.map(|f| (None, None, f)).to_vec();
+        runs.push((None, None, Factor::Measured));
+        runs.extend(fixed.map(|f| (None, Some(Tuning::NONE), f)));
         if seen.through_an_index % 2 == 0 {
             runs.extend(
                 [
@@ -975,14 +986,28 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
                     Pick::Nth(2),
                     Pick::Nth(3),
                 ]
-                .map(|p| (Some(p), WALK_FACTOR)),
+                .map(|p| (Some(p), None, Factor::Fixed(WALK_FACTOR))),
             );
         }
         let mut picked: Vec<String> = Vec::new();
-        for (pick, factor) in runs {
+        for (pick, tuning, factor) in runs {
+            // The runs as they were before section 13's, which the counts below are of.
+            let before = tuning.is_none() && factor != Factor::Measured;
             note::counts();
             let plan = match pick {
-                None => sql::create_plan(&tx, &prepared, &Params::new()).unwrap(),
+                None if tuning.is_none() => {
+                    sql::create_plan(&tx, &prepared, &Params::new()).unwrap()
+                }
+                None => {
+                    let choices = Choices {
+                        tuning,
+                        ..Choices::default()
+                    };
+                    let plan =
+                        sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                    super::support::check_text(&plan);
+                    plan
+                }
                 Some(pick) => {
                     let choices = Choices {
                         counts: Some(Counts::Always),
@@ -998,7 +1023,7 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
                 }
             };
             let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
-            let context = format!("{on_index} with {factor}, {pick:?}");
+            let context = format!("{on_index} with {factor:?}, {pick:?}, {tuning:?}");
             match (&scan, &got) {
                 (Ok(scanned), Ok(got)) => assert_eq!(got, scanned, "{context}"),
                 (Ok(_), Err(f)) => panic!("{context}: failed where the scan ran: {f:?}"),
@@ -1013,12 +1038,17 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
                         "{context}: ran where every reading fails: {got:?}"
                     );
                     assert!(readings.contains(&got), "{context}: {got:?}");
-                    seen.index_ran_where_scan_failed += u64::from(factor == 0);
+                    seen.index_ran_where_scan_failed +=
+                        u64::from(before && factor == Factor::Fixed(0));
                 }
             }
-            if let Ok(got) = &got {
+            if let Ok(got) = &got
+                && before
+            {
                 seen.rows += got.len() as u64;
             }
+            seen.untuned += u64::from(tuning.is_some());
+            seen.measured += u64::from(factor == Factor::Measured);
         }
         seen.two_candidates += u64::from(picked.len() > 2 && picked[1] != picked[2]);
         // A share planned again after `ANALYZE`, as chosen: the same rows, or where the
@@ -1088,5 +1118,6 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         seen.analysed_ran > 100 && seen.analysed_met > 10,
         "{seen:?}"
     );
+    assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
     facts.require("group_oracle", &["not null", "unique", "one row", "order"]);
 }

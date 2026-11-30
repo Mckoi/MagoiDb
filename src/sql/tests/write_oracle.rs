@@ -19,6 +19,12 @@
 //! of lowest id, the `WHERE` evaluated until the window is full. The index's plan is
 //! run at a factor of `WALK_FACTOR` too, where its budget can run out.
 //!
+//! Half the statements, drawn by a generator of their own (`support::TUNED_SEED`), since
+//! every one would make the test half again as long: the index's plan as chosen run at the
+//! factor of the table's length too, and the statement planned with no section of
+//! `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section 13),
+//! each held as the plan as chosen is.
+//!
 //! `sc` has no unique key, and no statement assigns `id`, so no key is refused here;
 //! `write_model` has those.
 
@@ -26,11 +32,11 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, write};
 use super::oracle::{indexes, random_where, twins, with_an_equality, with_an_or};
-use super::support::{ANALYSED_SEED, Sim, setup_tables};
+use super::support::{ANALYSED_SEED, Sim, TUNED_SEED, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::exec::{WALK_FACTOR, run_with};
-use crate::sql::plan::{Choices, Counts, Pick};
+use crate::sql::exec::{Factor, WALK_FACTOR, run_with};
+use crate::sql::plan::{Choices, Counts, Pick, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -55,19 +61,22 @@ fn changed(result: Result<sql::ResultSet, Error>, text: &str) -> Result<u64, ()>
 /// Runs `text` on a new transaction of `db`'s head with `factor`: what it gave, the
 /// twin `name` after it, and whether its plan read through an index.
 fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>, Rows, bool) {
-    run_picked(db, text, name, factor, None, false)
+    run_picked(db, text, name, factor.into(), None, None, false)
 }
 
 /// [`run_on`], planned under `Counts::Always` and the read picked by `pick` where it is
 /// given: by cost, every range counted; a candidate named, nothing counted
-/// (`docs/sql-counts-plan.md`, section 12). Where `analysed`, every table is analysed in
-/// the transaction first (`docs/sql-statistics-plan.md`, section 12).
+/// (`docs/sql-counts-plan.md`, section 12); with the sections of
+/// `docs/sql-heuristics-plan.md` `tuning` says, where it is given (its section 13). Where
+/// `analysed`, every table is analysed in the transaction first
+/// (`docs/sql-statistics-plan.md`, section 12).
 fn run_picked(
     db: &Db<Sim>,
     text: &str,
     name: &str,
-    factor: u64,
+    factor: Factor,
     pick: Option<Pick>,
+    tuning: Option<Tuning>,
     analysed: bool,
 ) -> (Result<u64, ()>, Rows, bool) {
     let mut tx = db.begin().unwrap();
@@ -79,6 +88,7 @@ fn run_picked(
     let choices = Choices {
         counts: pick.map(|_| Counts::Always),
         pick,
+        tuning,
         ..Choices::default()
     };
     let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices)
@@ -257,6 +267,10 @@ struct Seen {
     /// The statements each rule of `docs/sql-conditions-plan.md` fired on, in the order of
     /// `exec::note::Rule`.
     fired: [u64; crate::sql::exec::note::RULES],
+    /// Runs planned with no section of `docs/sql-heuristics-plan.md` on, and as chosen at
+    /// the factor of the table's length (its section 13).
+    untuned: u64,
+    measured: u64,
 }
 
 /// Writes `set`'s assignments after `SET`: each `c = x`, or now and then two side by side
@@ -304,6 +318,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     let indexes = indexes();
     let mut seen = Seen::default();
     let mut share = Rng::new(ANALYSED_SEED);
+    let mut tuned_share = Rng::new(TUNED_SEED);
     for _ in 0..500 {
         let mut g = Gen { rng: &mut rng };
         let filter = random_where(&mut g, &indexes);
@@ -354,13 +369,19 @@ fn an_index_write_does_what_the_scan_write_does() {
             other => panic!("{text}: {other:?}"),
         }
         let alternative = reference(&base, &filter, set, tail, true);
-        // Three factors; and every other statement under `Counts::Always`, its read by cost
-        // (every range counted) and as each of its first four candidates (nothing counted;
-        // `docs/sql-counts-plan.md`, section 12): a write's rows are chosen in row id order,
-        // or by keys that end in `id`.
-        let mut runs: Vec<(Option<Pick>, u64, bool)> = [0, WALK_FACTOR, u64::MAX]
-            .map(|f| (None, f, false))
-            .to_vec();
+        // Three factors; for half the statements, drawn apart, as chosen at the factor of the
+        // table's length, and with no section of `docs/sql-heuristics-plan.md` on at three
+        // factors (its section 13); and every other statement under `Counts::Always`, its
+        // read by cost (every range counted) and as each of its first four candidates
+        // (nothing counted; `docs/sql-counts-plan.md`, section 12): a write's rows are chosen
+        // in row id order, or by keys that end in `id`.
+        let fixed = [0, WALK_FACTOR, u64::MAX].map(Factor::Fixed);
+        let mut runs: Vec<(Option<Pick>, Option<Tuning>, Factor, bool)> =
+            fixed.map(|f| (None, None, f, false)).to_vec();
+        if tuned_share.one_in(2) {
+            runs.push((None, None, Factor::Measured, false));
+            runs.extend(fixed.map(|f| (None, Some(Tuning::NONE), f, false)));
+        }
         if seen.statements % 2 == 0 {
             runs.extend(
                 [
@@ -370,39 +391,44 @@ fn an_index_write_does_what_the_scan_write_does() {
                     Pick::Nth(2),
                     Pick::Nth(3),
                 ]
-                .map(|p| (Some(p), WALK_FACTOR, false)),
+                .map(|p| (Some(p), None, Factor::Fixed(WALK_FACTOR), false)),
             );
         }
         // A share planned again after `ANALYZE`, as chosen.
         if share.one_in(3) {
-            runs.push((None, WALK_FACTOR, true));
+            runs.push((None, None, Factor::Fixed(WALK_FACTOR), true));
         }
-        for (pick, factor, analysed) in runs {
+        for (pick, tuning, factor, analysed) in runs {
             note::counts();
             note::analysed_reads();
-            let (got, after, indexed) = run_picked(&db, &on_index, "ix", factor, pick, analysed);
+            let (got, after, indexed) =
+                run_picked(&db, &on_index, "ix", factor, pick, tuning, analysed);
             seen.counted += u64::from(pick.is_some() && note::counts() > 0);
             if analysed {
                 seen.analysed_ran += 1;
                 seen.analysed_met += u64::from(note::analysed_reads() > 0);
             }
+            seen.untuned += u64::from(tuning.is_some());
+            seen.measured += u64::from(factor == Factor::Measured);
+            // The runs as they were before section 13's, which the counts below are of, and of
+            // those the plan as chosen at a factor of 0.
+            let before = tuning.is_none() && factor != Factor::Measured;
+            let zero = before && pick.is_none() && factor == Factor::Fixed(0);
             let factor = format!(
-                "{factor} {pick:?}{}",
+                "{factor:?} {pick:?} {tuning:?}{}",
                 if analysed { " analysed" } else { "" }
             );
             let factor = factor.as_str();
-            if pick.is_none()
-                && factor.starts_with("0 ")
-                && plan_of(&db, &on_index).contains("Order }")
-            {
+            if zero && plan_of(&db, &on_index).contains("Order }") {
                 seen.in_index_order += 1;
             }
-            let zero = pick.is_none() && factor.starts_with("0 ");
             seen.through_an_index += u64::from(indexed && zero);
             match (&scan, &got) {
                 (Ok(n), Ok(m)) => {
                     assert_eq!((n, &after), (m, &scanned), "{on_index} with {factor}");
-                    seen.rows_changed += *m;
+                    if before {
+                        seen.rows_changed += *m;
+                    }
                 }
                 (Ok(_), Err(())) => panic!("{on_index} with {factor}: failed where the scan ran"),
                 (Err(()), Err(())) => {
@@ -445,13 +471,18 @@ fn an_index_write_does_what_the_scan_write_does() {
         seen.analysed_ran > 100 && seen.analysed_met > 20,
         "{seen:?}"
     );
+    assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
 }
 
 /// An `INSERT` from a compound of two of `oracle`'s random `WHERE`s on the indexed twin,
 /// into the twin with none (`docs/sql-union-plan.md`, sections 3 and 10): the rows the
 /// reference gives, the first `WHERE`'s in id order and then the second's, a plain
-/// `UNION`'s each once, by each plan at the factors 0, `WALK_FACTOR` and `u64::MAX`;
-/// where the reference finds an evaluation error the statement is passed over.
+/// `UNION`'s each once, by each plan at the factors 0, `WALK_FACTOR` and `u64::MAX`, and for
+/// a third of the statements, drawn by a generator of their own (`support::TUNED_SEED`),
+/// since every one would make the test twice as long, as chosen at the factor of the
+/// table's length and with no section of `docs/sql-heuristics-plan.md` on (`Tuning::NONE`)
+/// at the three factors (its section 13); where the reference finds an evaluation error
+/// the statement is passed over.
 #[test]
 fn an_insert_from_a_compound_of_random_wheres() {
     let (_c, _magoi, db) = setup_tables("sql_write_oracle_union");
@@ -461,7 +492,14 @@ fn an_insert_from_a_compound_of_random_wheres() {
     twins(&mut tx, &rows);
     tx.commit().unwrap();
     let indexes = indexes();
-    let (mut ran, mut plain) = (0, 0);
+    let as_chosen = Choices::default();
+    let untuned = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
+    let mut tuned_share = Rng::new(TUNED_SEED);
+    // The statements of that share.
+    let (mut ran, mut plain, mut tuned) = (0, 0, 0);
     for _ in 0..200 {
         let mut g = Gen { rng: &mut rng };
         let mut wheres = [
@@ -501,20 +539,40 @@ fn an_insert_from_a_compound_of_random_wheres() {
         if !all {
             plain += 1;
         }
-        for factor in [0, WALK_FACTOR, u64::MAX] {
+        let mut runs = vec![
+            (&as_chosen, Factor::Fixed(0)),
+            (&as_chosen, Factor::Fixed(WALK_FACTOR)),
+            (&as_chosen, Factor::Fixed(u64::MAX)),
+        ];
+        if tuned_share.one_in(3) {
+            runs.extend([
+                (&as_chosen, Factor::Measured),
+                (&untuned, Factor::Fixed(0)),
+                (&untuned, Factor::Fixed(WALK_FACTOR)),
+                (&untuned, Factor::Fixed(u64::MAX)),
+            ]);
+            tuned += 1;
+        }
+        for (choices, factor) in runs {
             let mut tx = db.begin().unwrap();
             let prepared = sql::prepare(&text).unwrap();
-            let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), choices).unwrap();
             super::support::check_text(&plan);
             let changed = run_with(&mut tx, plan, factor)
                 .unwrap_or_else(|err| panic!("{text}: {err:?}"))
                 .rows_changed();
             let after: Vec<Vec<Value>> = read(&tx, "sc").into_iter().map(|(_, r)| r).collect();
-            assert_eq!(changed, want.len() as u64, "{text} at {factor}");
-            assert_eq!(&after[rows.len()..], want.as_slice(), "{text} at {factor}");
+            let what = format!("{text} at {factor:?}, {:?}", choices.tuning);
+            assert_eq!(changed, want.len() as u64, "{what}");
+            assert_eq!(&after[rows.len()..], want.as_slice(), "{what}");
         }
         ran += 1;
     }
     eprintln!("write_oracle union: {ran} ran, {plain} plain");
+    eprintln!("write_oracle union: {tuned} at the table's length and with no section on");
     assert!(ran > 100 && plain > 40, "{ran} ran, {plain} plain");
+    assert!(
+        tuned > 0,
+        "{tuned} at the table's length and with no section on"
+    );
 }

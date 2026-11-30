@@ -1072,7 +1072,9 @@ fn the_budget_at_its_edge() {
 }
 
 /// Three subqueries nested, merged to one block in three rounds; one in `FROM` of a
-/// correlated subquery, made once still.
+/// correlated subquery merged into each of its runs where an index then answers its
+/// equality to a captured value (`docs/sql-heuristics-plan.md`, section 9: `orders_user`),
+/// and with that section off made once still.
 #[test]
 fn nested_and_inside_a_subquery() {
     let (_c, _magoi, db) = shop("sql_from_nested");
@@ -1085,10 +1087,30 @@ fn nested_and_inside_a_subquery() {
                 WHERE t.user_id = u.id) FROM users u";
     check(&mut tx, text, 0);
     // Planned under `Rewrites::Merges`, its subquery run for each row
-    // (`docs/sql-subquery-joins-plan.md`, section 18).
+    // (`docs/sql-subquery-joins-plan.md`, section 18): five runs of the scalar subquery, the
+    // subquery in its `FROM` merged into each; with the heuristics plan's section 9 off,
+    // the subquery in its `FROM` made once besides.
+    let (_, fired) = planned(&tx, text, &Choices::default());
+    assert_eq!(fired[Rule::FromMergedRun as usize], 1);
     note::runs();
     let rows = super::support::query_runs(&mut tx, text);
-    // Five runs of the scalar subquery, and the subquery in its `FROM` made once.
+    assert_eq!((rows.len(), note::runs()), (5, 5));
+    let once = Choices {
+        rewrites: Rewrites::Merges,
+        tuning: Some(crate::sql::plan::Tuning {
+            runs: false,
+            ..crate::sql::plan::Tuning::ALL
+        }),
+        ..Choices::default()
+    };
+    let (_, fired) = planned(&tx, text, &once);
+    assert_eq!(fired[Rule::FromMergedRun as usize], 0);
+    let plan = super::support::plan_with(&tx, text, &once);
+    note::runs();
+    let rows = crate::sql::exec::run(&mut tx, plan)
+        .unwrap()
+        .rows()
+        .to_vec();
     assert_eq!((rows.len(), note::runs()), (5, 6));
 }
 

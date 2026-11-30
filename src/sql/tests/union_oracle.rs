@@ -17,8 +17,10 @@
 //!    window. Where an arm fails, the reference fails with its error, or with a sort
 //!    key's, or with a window gives rows, the window filled first (with no key, or keys
 //!    that fold to constants and order nothing).
-//! 2. **Each plan** chosen on `ix`, at the factors 0, 16 and `u64::MAX`, gives the
-//!    reference's rows in its order wherever the reference runs.
+//! 2. **Each plan** chosen on `ix`, at the factors 0, `WALK_FACTOR` and `u64::MAX` and at
+//!    the factor of the table's length, and planned with no section of
+//!    `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section
+//!    13), gives the reference's rows in its order wherever the reference runs.
 //! 3. **The same compound as a subquery** in `FROM` gives its rows in its order, and
 //!    after `IN` (of a row for two columns or more) keeps the rows of `sc` equal to one.
 //! 4. **Every other compound that ran, planned under `Counts::Always`**
@@ -35,9 +37,9 @@ use super::support::{
 };
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
-use crate::sql::exec;
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
+use crate::sql::exec::{self, Factor};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -294,7 +296,12 @@ fn oracle(c: &Compound, rows: &[Vec<Value>]) -> Expected {
 
 /// The layer's rows of `text` in `tx` under `choices`, at `factor`, or its evaluation
 /// error. Any other error fails the test.
-fn layer(tx: &mut Tx<Sim>, text: &str, choices: &Choices, factor: u64) -> model::Rows {
+fn layer(
+    tx: &mut Tx<Sim>,
+    text: &str,
+    choices: &Choices,
+    factor: impl Into<Factor>,
+) -> model::Rows {
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
     let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices)
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
@@ -328,6 +335,10 @@ struct Seen {
     /// 12), and those whose plan read a table's rows from its statistics.
     analysed_ran: usize,
     analysed_met: usize,
+    /// Check 2's runs planned with no section of `docs/sql-heuristics-plan.md` on, and those
+    /// run at the factor of the table's length (its section 13).
+    untuned: usize,
+    measured: usize,
 }
 
 #[test]
@@ -354,6 +365,10 @@ fn random_compounds_against_an_oracle() {
         ..Default::default()
     };
     let chosen = Choices::default();
+    let untuned = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
     let mut seen = Seen::default();
     let mut with_statistics = analysed(&db);
     let mut share = Rng::new(ANALYSED_SEED);
@@ -416,9 +431,22 @@ fn random_compounds_against_an_oracle() {
         super::support::check_text(&plan);
         let plan = format!("{plan:?}");
         seen.by_index += usize::from(plan.contains("Index {") || plan.contains("Made {"));
-        for factor in [0, exec::WALK_FACTOR, u64::MAX] {
-            let got = layer(&mut tx, &indexed, &chosen, factor);
-            assert_eq!(got, Ok(want.clone()), "{indexed} at {factor}");
+        // As chosen at three factors and at the factor of the table's length, and with no
+        // section of `docs/sql-heuristics-plan.md` on at three factors (its section 13).
+        for (choices, factor) in [
+            (&chosen, Factor::Fixed(0)),
+            (&chosen, Factor::Fixed(exec::WALK_FACTOR)),
+            (&chosen, Factor::Fixed(u64::MAX)),
+            (&chosen, Factor::Measured),
+            (&untuned, Factor::Fixed(0)),
+            (&untuned, Factor::Fixed(exec::WALK_FACTOR)),
+            (&untuned, Factor::Fixed(u64::MAX)),
+        ] {
+            let got = layer(&mut tx, &indexed, choices, factor);
+            let tuning = choices.tuning;
+            assert_eq!(got, Ok(want.clone()), "{indexed} at {factor:?}, {tuning:?}");
+            seen.untuned += usize::from(tuning.is_some());
+            seen.measured += usize::from(factor == Factor::Measured);
         }
         // Check 4: every other compound that ran, under `Counts::Always`.
         if seen.ran % 2 == 0 {
@@ -527,5 +555,6 @@ fn random_compounds_against_an_oracle() {
     );
     assert!(seen.counted > 40 && seen.two_candidates > 40, "{seen:?}");
     assert!(seen.analysed_ran > 50 && seen.analysed_met > 20, "{seen:?}");
+    assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
     facts.require("union_oracle", &["unique"]);
 }

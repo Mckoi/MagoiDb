@@ -68,6 +68,23 @@ pub(in crate::sql) struct Picked {
     /// The read as the estimate has it, where its block is estimated
     /// ([`conditions::picked`](super::conditions::picked)); [`Read::NONE`] otherwise.
     pub(in crate::sql) read: Read,
+    /// How an index that holds a tail's keys is read (`docs/sql-heuristics-plan.md`,
+    /// section 6): [`Order::Held`] in its order wherever it holds them, as before the plan;
+    /// [`Order::Sorted`] where the weighing picked it sorted; [`Order::Then`] in its order
+    /// with the budget and the fallback the weighing gave.
+    pub(in crate::sql) order: Order,
+}
+
+/// How a pick's index is read under a tail's keys and window (`docs/sql-heuristics-plan.md`,
+/// section 6), which [`order::access`](super::order::access) reads.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) enum Order {
+    /// In its order where it holds the keys: no weighing ran.
+    Held,
+    /// Sorted, though it holds the keys: the weighing took it so.
+    Sorted,
+    /// In its order where it holds the keys, giving up and falling back as this says.
+    Then(Box<super::Then>),
 }
 
 /// What the estimate reads of a pick (`docs/sql-estimate-plan.md`, section 4): the places
@@ -109,6 +126,7 @@ impl Picked {
             fixed: Vec::new(),
             reach: Reach::default(),
             read: Read::NONE,
+            order: Order::Held,
         }
     }
 }
@@ -177,11 +195,12 @@ pub(in crate::sql) fn pick_at(
         pointed,
     };
     Picked {
-        access: Access::Index { index, ranges, ids },
+        access: Access::index(index, ranges, ids),
         filter,
         fixed,
         reach,
         read: Read::NONE,
+        order: Order::Held,
     }
 }
 
@@ -225,12 +244,13 @@ fn made_pick(
         fixed: Vec::new(),
         reach,
         read: Read::NONE,
+        order: Order::Held,
     })
 }
 
 /// The index of a made read over `conjuncts`, as [`made_pick`] has it: `None` where no
 /// conjunct waits for the read, or the best index takes none that does.
-fn made_looked(
+pub(in crate::sql) fn made_looked(
     table: &Table,
     start: usize,
     collations: &Collations,

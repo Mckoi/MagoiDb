@@ -20,7 +20,7 @@ use std::ops::Bound as Edge;
 
 use sqlparse::ast::{Expr, ExprKind, Limit, OrderByItem, SortOrder};
 
-use super::index::{Picked, can_open, own_collation};
+use super::index::{Order, Picked, can_open, own_collation};
 use super::{Access, Ids, Key, Range, Window};
 use crate::model::tables::{Collations, Column, Index, Table, Type, Value};
 use crate::sql::Error;
@@ -238,6 +238,29 @@ pub(super) fn holds(index: &Index, columns: &[Column], fixed: &[usize], keys: &[
     )
 }
 
+/// How many times the rows an ordered read is expected to read it may read by id before it
+/// gives up, and how many it is weighed at for its margin (`docs/sql-heuristics-plan.md`,
+/// section 6): 4, the user's decision at the plan's gate 1 (30 November 2026), kept at its
+/// gate 2 the same day. With the kept rows spread, ten rows of a tenth pass four times
+/// where they are expected less than once in a million, one row once in 55.
+pub(in crate::sql) const EXPECTED_TIMES: f64 = 4.0;
+
+/// [`EXPECTED_TIMES`], or the number a test sets for this thread in its place (part six of
+/// `tests/costs.rs`, which runs the ordered reads at 2, 4 and 8).
+pub(in crate::sql) fn expected_times() -> f64 {
+    #[cfg(test)]
+    if let Some(times) = EXPECTED_AT.get() {
+        return times;
+    }
+    EXPECTED_TIMES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A number in place of [`EXPECTED_TIMES`] for the plans made on this thread.
+    pub(in crate::sql) static EXPECTED_AT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
 /// What an ordered read is expected to read, and whether the executor reads it so
 /// (`docs/sql-counts-plan.md`, section 7): of the `holds` rows its ranges hold, of which the
 /// block keeps `kept`, the window's offset and count, `end`, over the share kept (no more
@@ -263,7 +286,9 @@ pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64, factor: f64
 /// The read a statement with this tail makes, and its keys: `picked`, the access
 /// [`index::pick_at`](super::index::pick_at) chose (a scan for no `WHERE`), on `table`, `None`
 /// for a system table, with what the tail asks of its ids; and the keys, emptied where
-/// the index holds every row tied.
+/// the index holds every row tied. An index that holds the keys is read in its order unless
+/// the weighing picked it sorted (`docs/sql-heuristics-plan.md`, section 6), and then with
+/// the budget and the fallback the weighing gave, where it gave them.
 pub(super) fn access(
     table: Option<&Table>,
     collations: &Collations,
@@ -275,6 +300,7 @@ pub(super) fn access(
         access,
         filter,
         fixed,
+        order,
         ..
     } = picked;
     if keys.is_empty() && window.is_none() {
@@ -290,6 +316,7 @@ pub(super) fn access(
                         keys.clear();
                         Ids::Sorted
                     }
+                    Some(_) if order == Order::Sorted => Ids::Sorted,
                     Some(Held::Forward) => Ids::InIndexOrder,
                     Some(Held::Backward) => Ids::InReverseOrder,
                     None => Ids::Sorted,
@@ -297,7 +324,17 @@ pub(super) fn access(
             } else {
                 Ids::Sorted
             };
-            Access::Index { index, ranges, ids }
+            // A fallback goes only with a read in the index's order.
+            let then = match (ids, order) {
+                (Ids::InIndexOrder | Ids::InReverseOrder, Order::Then(then)) => Some(then),
+                _ => None,
+            };
+            Access::Index {
+                index,
+                ranges,
+                ids,
+                then,
+            }
         }
         // A made read is never read in the index's order (assumption 18).
         (Access::Made { index, values, .. }, _) => Access::Made {
@@ -331,18 +368,18 @@ fn for_the_order(table: &Table, collations: &Collations, keys: &[Key]) -> Option
         }
     }
     let (index, held) = best?;
-    Some(Access::Index {
-        index: index.name().to_string(),
-        ranges: vec![Range {
+    Some(Access::index(
+        index.name().to_string(),
+        vec![Range {
             from: Edge::Unbounded,
             to: Edge::Unbounded,
         }],
-        ids: if held == Held::Backward {
+        if held == Held::Backward {
             Ids::InReverseOrder
         } else {
             Ids::InIndexOrder
         },
-    })
+    ))
 }
 
 #[cfg(test)]

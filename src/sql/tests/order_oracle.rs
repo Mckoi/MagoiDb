@@ -19,6 +19,12 @@
 //! - **The proofs** (`docs/sql-proofs-plan.md`, section 19) plan both twins: a sort key on
 //!   a column the `WHERE` fixes, or named again, is dropped, and the scan still gives the
 //!   reference's rows in its order (counted, `keys_dropped`).
+//! - **The heuristics plan's section 6** (`docs/sql-heuristics-plan.md`, section 13): every
+//!   statement with keys and a window planned by cost with every section on, and run at a
+//!   fixed factor, at the factor of the table's length, and at a factor of 0 with the
+//!   one-row budget (`exec::order::budget`), so that every fallback it meets is read
+//!   (counted, `fallbacks`, and those read, `fallbacks_read`); and the default plans at the
+//!   factor of the table's length.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,8 +35,8 @@ use super::support::setup_tables;
 use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::exec::{self, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, Pick};
+use crate::sql::exec::{self, Factor, WALK_FACTOR};
+use crate::sql::plan::{Choices, Counts, Pick, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -228,6 +234,10 @@ struct Seen {
     /// The scans whose sort keys the proofs dropped some of (`docs/sql-proofs-plan.md`,
     /// section 8).
     keys_dropped: u64,
+    /// The plans by cost whose ordered read has a fallback, and the runs that read one
+    /// under the one-row budget (`docs/sql-heuristics-plan.md`, section 6).
+    fallbacks: u64,
+    fallbacks_read: u64,
 }
 
 #[test]
@@ -329,9 +339,10 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         // counted, the table given as 100,000 rows so that a read in an index's order is
         // within the budget; and as each of its first five reads, nothing counted, the
         // reads in an index's order read whole after the candidates, at two factors.
-        let mut runs: Vec<(Choices, u64)> = [0, WALK_FACTOR, u64::MAX]
-            .map(|f| (Choices::default(), f))
+        let mut runs: Vec<(Choices, Factor, bool)> = [0, WALK_FACTOR, u64::MAX]
+            .map(|f| (Choices::default(), Factor::Fixed(f), false))
             .to_vec();
+        runs.push((Choices::default(), Factor::Measured, false));
         if window.is_some() && !keys.is_empty() {
             let by_cost = Choices {
                 lengths: Some(vec![100_000]),
@@ -347,24 +358,44 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
                 |d: &str| d.contains("ids: InIndexOrder") || d.contains("ids: InReverseOrder");
             seen.ordered_over_sorted += u64::from(ordered(&chosen) && !ordered(&debug));
             seen.sorted_over_ordered += u64::from(!ordered(&chosen) && ordered(&debug));
-            runs.push((by_cost, WALK_FACTOR));
+            runs.push((by_cost.clone(), Factor::Fixed(WALK_FACTOR), false));
             for k in 0..5 {
                 let nth = Choices {
                     counts: Some(Counts::Always),
                     pick: Some(Pick::Nth(k)),
                     ..Choices::default()
                 };
-                runs.push((nth.clone(), 0));
-                runs.push((nth, WALK_FACTOR));
+                runs.push((nth.clone(), Factor::Fixed(0), false));
+                runs.push((nth, Factor::Fixed(WALK_FACTOR), false));
             }
+            // With every section on, given 100,000 rows: the 60 rows read give up at once at
+            // the factor of the table's length, and after one row under the budget of one.
+            let tuned = Choices {
+                tuning: Some(Tuning::ALL),
+                ..by_cost
+            };
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &tuned).unwrap();
+            seen.fallbacks += u64::from(format!("{plan:?}").contains("then: Then"));
+            runs.push((tuned.clone(), Factor::Fixed(WALK_FACTOR), false));
+            runs.push((tuned.clone(), Factor::Measured, false));
+            runs.push((tuned, Factor::Fixed(0), true));
         }
-        for (choices, factor) in runs {
+        for (choices, factor, one_row) in runs {
             let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
             super::support::check_text(&plan);
+            if one_row && format!("{plan:?}").contains("then: Then") {
+                seen.fallbacks_read += 1;
+            }
+            let was = exec::order::budget::set(one_row);
             let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+            exec::order::budget::set(was);
+            let factor = match factor {
+                Factor::Fixed(f) => f,
+                Factor::Measured => 1,
+            };
             let context = format!(
-                "{on_index} with {factor}, {:?} {:?}",
-                choices.pick, choices.lengths
+                "{on_index} with {factor}, {:?} {:?} {:?} {one_row}",
+                choices.pick, choices.lengths, choices.tuning
             );
             match (&scan, &got) {
                 (_, Err(f)) => {
@@ -449,5 +480,6 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         seen.ordered_over_sorted > 5 && seen.sorted_over_ordered > 0,
         "{seen:?}"
     );
+    assert!(seen.fallbacks > 5 && seen.fallbacks_read > 5, "{seen:?}");
     facts.require("order_oracle", &["not null", "one row"]);
 }

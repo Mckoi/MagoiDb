@@ -625,6 +625,7 @@ impl Writer {
         }
         self.access(source, access, depth + 1, scope, ids);
         self.detail(depth + 1, "filter: ", filter, scope);
+        self.fallback(source, access, depth + 1, scope);
     }
 
     /// The lines of how `source` is read through an index, if it is: the index and its
@@ -647,6 +648,7 @@ impl Writer {
                 index,
                 ranges: rs,
                 ids,
+                ..
             } => {
                 let columns = index_columns(table, index);
                 let line = format!("index {}: {}", name(index), ranges(&columns, rs));
@@ -663,13 +665,49 @@ impl Writer {
         };
         if ids {
             let line = match read_ids {
-                Ids::Any => return,
-                Ids::Sorted => "ids: sorted",
-                Ids::InIndexOrder => "ids: index order",
-                Ids::InReverseOrder => "ids: reverse index order",
+                Ids::Any => None,
+                Ids::Sorted => Some("ids: sorted"),
+                Ids::InIndexOrder => Some("ids: index order"),
+                Ids::InReverseOrder => Some("ids: reverse index order"),
             };
-            self.plain(depth, line);
+            if let Some(line) = line {
+                self.plain(depth, line);
+            }
         }
+    }
+
+    /// The lines of an ordered read's fallback (`docs/sql-heuristics-plan.md`, section 6),
+    /// if `access` has one, after the read's own filter: its budget, then the read it gives
+    /// up onto, as any read's index line, its ids sorted, and its filter.
+    fn fallback<'a>(
+        &mut self,
+        source: &'a Source,
+        access: &'a Access,
+        depth: usize,
+        scope: &'a Scope<'a>,
+    ) {
+        let (
+            Source::Table(table, _),
+            Access::Index {
+                then: Some(then), ..
+            },
+        ) = (source, access)
+        else {
+            return;
+        };
+        self.plain(
+            depth,
+            format!("gives up after: {} rows, then:", then.budget),
+        );
+        let columns = index_columns(Some(table), &then.index);
+        let line = format!(
+            "index {}: {}",
+            name(&then.index),
+            ranges(&columns, &then.ranges)
+        );
+        self.plain(depth + 1, line);
+        self.plain(depth + 1, "ids: sorted");
+        self.detail(depth + 1, "filter: ", then.filter.as_ref(), scope);
     }
 
     /// A join (section 4): `join`, and under it its steps in the loops' order, each group

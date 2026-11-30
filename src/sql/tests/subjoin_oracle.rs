@@ -10,7 +10,11 @@
 //! the reference (every table scanned and held, the loops as written), under
 //! `Rewrites::Merges` as written, and under `Weigh::Always` at a factor of 0, of `WALK_FACTOR` and of
 //! `u64::MAX`, with the loops as written and as chosen, weighed by the estimate
-//! (`Weigh::Chosen`) as chosen, and under the default (the rule) as chosen.
+//! (`Weigh::Chosen`) as chosen, and under the default (the rule) as chosen; and half the
+//! statements, drawn by a generator of their own (`support::TUNED_SEED`), since every one
+//! would make the test half again as long, under the default at the other two factors and
+//! at the factor of the table's length, and with no section of
+//! `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section 13).
 //!
 //! - **The rows are one set**, each row as often; with a window, whose sort keys are
 //!   every result column, one sequence.
@@ -21,13 +25,25 @@
 //!   rules it must not.
 //! - **What is known**: `check_known` on every statement's reference rows; `check_text`
 //!   on every plan.
+//! - **Statistics** (`docs/sql-heuristics-plan.md`, section 13): a third of the statements,
+//!   drawn by a generator of their own, planned under the default in a transaction where
+//!   `ANALYZE` ran, so that the rule widened by statistics weighs them (section 8), their
+//!   rows the reference's wherever both run; the statements the rule made a join of there
+//!   and not without statistics, above zero.
+//! - **A subquery in `FROM` merged into a run** (`docs/sql-heuristics-plan.md`, section 9):
+//!   a third of the statements, drawn by a generator of their own, written again with each
+//!   inner table a subquery in `FROM` (`(SELECT * FROM k2) s`), under the default and with
+//!   the section off, their rows the reference's of the same text wherever both run; the
+//!   statements merged into a run, above zero.
 
 use super::proof_oracle;
-use super::support::{Facts, Sim, check_known, check_text, made_joins, setup_tables};
+use super::support::{
+    ANALYSED_SEED, Facts, Sim, TUNED_SEED, check_known, check_text, made_joins, run, setup_tables,
+};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
-use crate::sql::exec::{self, WALK_FACTOR};
-use crate::sql::plan::{Choices, LoopOrder, Reads, Rewrites, Weigh};
+use crate::sql::exec::{self, Factor, WALK_FACTOR};
+use crate::sql::plan::{Choices, LoopOrder, Reads, Rewrites, Tuning, Weigh};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -349,7 +365,7 @@ fn rows(
     tx: &mut Tx<Sim>,
     text: &str,
     choices: &Choices,
-    factor: u64,
+    factor: impl Into<Factor>,
 ) -> (Result<Vec<Vec<Value>>, Error>, [u64; RULES]) {
     let prepared = sql::prepare(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
     note::rules();
@@ -386,6 +402,14 @@ fn subqueries_made_joins_give_the_references_rows() {
     let (_c, _magoi, db) = setup_tables("sql_subjoin_oracle");
     let mut tx = db.begin().unwrap();
     proof_oracle::tables(&mut tx);
+    // The same tables in a transaction of their own, analysed.
+    let mut analysed = db.begin().unwrap();
+    proof_oracle::tables(&mut analysed);
+    run(&mut analysed, "ANALYZE").unwrap();
+    let mut share = Rng::new(ANALYSED_SEED);
+    let mut widened = 0u64;
+    let mut wraps = Rng::new(ANALYSED_SEED ^ 0x7275_6e73);
+    let mut merged_runs = 0u64;
     let mut rng = Rng::new(seed);
     let reference = Choices {
         order: LoopOrder::Written,
@@ -402,6 +426,16 @@ fn subqueries_made_joins_give_the_references_rows() {
         weigh: Some(Weigh::Always),
         ..Choices::default()
     };
+    let as_chosen = Choices::default();
+    let untuned = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
+    // The share planned with no section of `docs/sql-heuristics-plan.md` on and run as chosen
+    // at the factor of the table's length (its section 13), and its runs held against the
+    // reference.
+    let mut tuned_share = Rng::new(TUNED_SEED);
+    let (mut untuned_ran, mut measured_ran) = (0u64, 0u64);
     let mut fired_on = [0u64; RULES];
     let mut facts = Facts::default();
     let (mut probes, mut failed, mut chosen_failed, mut ruled) = (0, 0, 0, 0u64);
@@ -457,6 +491,71 @@ fn subqueries_made_joins_give_the_references_rows() {
             _ => same(&got, "the default"),
         }
         ruled += made_joins(&fired) as u64;
+        // For half the statements, drawn apart, the default at the other two factors and at
+        // the factor of the table's length, and with no section of
+        // `docs/sql-heuristics-plan.md` on at three factors (its section 13): the rows wherever
+        // both run.
+        if tuned_share.one_in(2) {
+            for (choices, factor) in [
+                (&as_chosen, Factor::Fixed(0)),
+                (&as_chosen, Factor::Fixed(u64::MAX)),
+                (&as_chosen, Factor::Measured),
+                (&untuned, Factor::Fixed(0)),
+                (&untuned, Factor::Fixed(WALK_FACTOR)),
+                (&untuned, Factor::Fixed(u64::MAX)),
+            ] {
+                let (got, _) = rows(&mut tx, text, choices, factor);
+                if let (Ok(_), Ok(_)) = (&want, &got) {
+                    let tuning = choices.tuning;
+                    same(&got, &format!("the default, {tuning:?} at {factor:?}"));
+                    untuned_ran += u64::from(tuning.is_some());
+                    measured_ran += u64::from(factor == Factor::Measured);
+                }
+            }
+        }
+        // With statistics, the rule widened by them (`docs/sql-heuristics-plan.md`, section
+        // 8): the rows wherever both run.
+        if share.one_in(3) {
+            let (got, with) = rows(&mut analysed, text, &Choices::default(), WALK_FACTOR);
+            match (&want, &got) {
+                (Ok(_), Err(_)) => chosen_failed += 1,
+                _ if got.is_err() => {}
+                _ => same(&got, "the default, analysed"),
+            }
+            widened += (made_joins(&with) && !made_joins(&fired)) as u64;
+        }
+        // Each inner table a subquery in `FROM`, merged into its runs where an index then
+        // answers its correlation (`docs/sql-heuristics-plan.md`, section 9).
+        if wraps.one_in(3) {
+            let mut wrapped = text.clone();
+            for table in ["k1", "k2", "k3"] {
+                wrapped = wrapped.replace(
+                    &format!("FROM {table} s "),
+                    &format!("FROM (SELECT * FROM {table}) s "),
+                );
+            }
+            let (want, _) = rows(&mut tx, &wrapped, &reference, 0);
+            let off = Choices {
+                tuning: Some(Tuning {
+                    runs: false,
+                    ..Tuning::ALL
+                }),
+                ..Choices::default()
+            };
+            for (choices, how) in [(Choices::default(), "wrapped"), (off, "wrapped, off")] {
+                let (got, fired) = rows(&mut tx, &wrapped, &choices, WALK_FACTOR);
+                if how == "wrapped" {
+                    merged_runs += (fired[Rule::FromMergedRun as usize] > 0) as u64;
+                }
+                match (&want, &got) {
+                    (Ok(want), Ok(got)) => {
+                        assert_eq!(sorted(got), sorted(want), "{wrapped}: {how}")
+                    }
+                    (Ok(_), Err(_)) => chosen_failed += 1,
+                    _ => {}
+                }
+            }
+        }
         for rule in drawn.must_not {
             assert_eq!(any[*rule as usize], 0, "{text}: {rule:?} fired");
         }
@@ -469,7 +568,8 @@ fn subqueries_made_joins_give_the_references_rows() {
     }
     eprintln!(
         "subjoin_oracle: {n} statements, {probes} probes, {failed} failed in the reference, \
-         {chosen_failed} failed as chosen where it ran, {ruled} made joins by the default; \
+         {chosen_failed} failed as chosen where it ran, {ruled} made joins by the default, \
+         {widened} more analysed, {merged_runs} merged into a run; \
          fired on {:?}",
         BUILT
             .iter()
@@ -483,5 +583,15 @@ fn subqueries_made_joins_give_the_references_rows() {
         );
     }
     assert!(ruled > 0, "the default made a join of no statement");
+    assert!(widened > 0, "statistics made a join of no statement more");
+    assert!(merged_runs > 0, "no subquery in FROM was merged into a run");
+    eprintln!(
+        "subjoin_oracle: {untuned_ran} runs with no section on, {measured_ran} at the \
+         table's length"
+    );
+    assert!(
+        untuned_ran > 0 && measured_ran > 0,
+        "{untuned_ran} runs with no section on, {measured_ran} at the table's length"
+    );
     facts.require("subjoin_oracle", &[]);
 }

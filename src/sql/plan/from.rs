@@ -38,7 +38,7 @@ use super::proofs::{self, Holder};
 use super::{Choices, Derived, LoopOrder, Source, index};
 use crate::model::tables::{Collations, Column, Type};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::expr::{Bound, By, Placed};
+use crate::sql::expr::{Bound, By, CompareOp, Placed};
 use crate::sql::names;
 
 /// The nodes a merge copies, at most, over every naming of an item that is neither a bare
@@ -96,9 +96,35 @@ pub(in crate::sql) fn step(
         if !choices.merges() {
             continue;
         }
-        if !given && once && mergeable(block, w, holder, arm) {
+        // A block that runs for each row merges one where an index then answers an
+        // equality to a captured value (`docs/sql-heuristics-plan.md`, section 9).
+        let run = !once && choices.tuned().runs;
+        if !given
+            && (once || run)
+            && mergeable(block, w, holder, arm)
+            && (once || answered_in_runs(collations, block, w))
+        {
+            let k = match &block.sources[w] {
+                Source::Derived(derived) => match &derived.bound {
+                    Some(Blocks::One(s)) => s.sources.len(),
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            let marked = !once || !block.merged_runs.is_empty();
             merge(collations, block, w);
-            note::fired(Rule::FromMerged);
+            // Its tables marked where a merge into a block run for each row brought them,
+            // the marks of the others kept in step.
+            if marked {
+                let mut runs = std::mem::take(&mut block.merged_runs);
+                runs.resize(block.sources.len() + 1 - k, false);
+                runs.splice(w..w + 1, std::iter::repeat_n(!once, k));
+                block.merged_runs = runs;
+            }
+            note::fired(match once {
+                true => Rule::FromMerged,
+                false => Rule::FromMergedRun,
+            });
             return true;
         }
         carry(collations, block, w);
@@ -227,6 +253,108 @@ fn names_within(block: &Block, w: usize, s: &Block) -> bool {
         }
     }
     true
+}
+
+/// Whether the subquery in `FROM` at `w` of `block`, a block that runs for each row, is
+/// merged into it (`docs/sql-heuristics-plan.md`, section 9): where, merged, the read of
+/// one of its tables takes an index for a captured value, by the rule a made read is picked
+/// by (`index::made_looked`, which reads nothing) over that table's conjuncts of the
+/// block's scope, the subquery's own and the block's that read it alone with its items put
+/// in, an equality to a captured value among what the index's walk takes; none of the
+/// subquery's own conjuncts can fail, nor would a conjunct of the block once its items are
+/// put in; and the merged block within `MERGE_NODES` as `sub::copy_of` measures it, every
+/// root of the block with the items it names put in, and the subquery's conjuncts (the
+/// review's). Its section 5 rules are `mergeable`'s, asked apart.
+fn answered_in_runs(collations: &Collations, block: &Block, w: usize) -> bool {
+    let Source::Derived(derived) = &block.sources[w] else {
+        return false;
+    };
+    let Some(Blocks::One(s)) = &derived.bound else {
+        return false;
+    };
+    if (s.conjuncts.iter()).any(|c| c.bound.fails()) {
+        return false;
+    }
+    let (start, n) = (block.starts[w], block.sources[w].width());
+    let item = |p: usize| (p.checked_sub(start).filter(|&c| c < n)).map(|c| &s.output[c].value);
+    let mut nodes: usize = s.conjuncts.iter().map(|c| c.bound.nodes()).sum();
+    let mut named = Vec::new();
+    for root in super::sub::roots(block) {
+        nodes += root.nodes();
+        named.clear();
+        root.named(&mut named);
+        for &(p, _) in &named {
+            nodes += item(p).map_or(0, |value| value.nodes() - 1);
+        }
+        if nodes > MERGE_NODES {
+            return false;
+        }
+    }
+    for c in &block.conjuncts {
+        named.clear();
+        c.bound.named(&mut named);
+        if (named.iter()).any(|&(p, _)| item(p).is_some_and(Bound::fails)) {
+            return false;
+        }
+    }
+    let layout = Layout::of(&block.joined);
+    // The block's conjuncts of its scope that read the subquery alone, its items put in:
+    // over the subquery's row.
+    let place = |p: usize| match p.checked_sub(start).filter(|&c| c < n) {
+        Some(c) => match &s.output[c].value {
+            Bound::Column(q) => Placed::Column(*q),
+            value => Placed::Value(value),
+        },
+        None => Placed::Column(p),
+    };
+    let mut placed = Vec::new();
+    for c in &block.conjuncts {
+        if c.reads.as_slice() != [w] || !layout.inside(c.on).is_empty() {
+            continue;
+        }
+        let mut bound = c.bound.clone();
+        if bound.placed(&place) {
+            bound.folded(collations);
+        }
+        placed.push(bound);
+    }
+    if placed.is_empty() {
+        return false;
+    }
+    let s_layout = Layout::of(&s.joined);
+    for (j, source) in s.sources.iter().enumerate() {
+        let Source::Table(table, _) = source else {
+            continue;
+        };
+        let (from, width) = (s.starts[j], source.width());
+        let alone = |b: &Bound| {
+            let columns = b.columns();
+            !columns.is_empty() && columns.iter().all(|&p| p >= from && p < from + width)
+        };
+        let list: Vec<&Bound> = (s.conjuncts.iter())
+            .filter(|c| s_layout.inside(c.on).is_empty())
+            .map(|c| &c.bound)
+            .chain(placed.iter())
+            .filter(|b| alone(b))
+            .collect();
+        let Some(looked) = index::made_looked(table, from, collations, &list) else {
+            continue;
+        };
+        let captured = (looked.templates.iter()).any(|t| {
+            matches!(
+                &t.form,
+                index::Form::Value {
+                    op: CompareOp::Eq,
+                    value: index::Operand::Captured(_),
+                    ..
+                }
+            )
+        });
+        if captured {
+            return true;
+        }
+    }
+    false
 }
 
 // What a merge does (sections 6 to 8).

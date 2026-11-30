@@ -23,7 +23,7 @@ use crate::magoi::{LocalConfig, LocalConnector, Magoi, TreeCaps};
 use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Tuning};
 use crate::sql::{self, Params};
 
 /// The rounds each statement is run in.
@@ -1886,5 +1886,893 @@ fn sql_costs_part_five() {
         drop(db);
         drop(magoi);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The heuristics plan's measurement, part six (`docs/sql-heuristics-plan.md`, section 10,
+// step 9): the choices, each statement run as chosen, as before the plan (every section
+// off, at the factor of before, `WALK_FACTOR`), and each other way forced, at the factor of
+// the table's length (`Factor::Measured`) but before's. Run by hand on the laptop server as
+// the parts before are:
+//
+//     SQL_COSTS_DIR=<dir> cargo test --release -p db --lib sql_costs_part_six -- --ignored --nocapture
+//
+// `SQL_COSTS_ROWS` gives the sizes of parts two and three, the ordered reads and the outer
+// table (default `100000,1000000`); `SQL_COSTS_USERS` the users of part four and of the
+// merges (default `1000,100000`); `SQL_COSTS_ONLY` a list of the groups run (`two`,
+// `three`, `four`, `ordered`, `outer`, `runs`), every one by default; `SQL_COSTS_CUTOFF` the
+// seconds past which a way's first run is its only one (default 20).
+
+/// One way of planning and running a statement in part six: its name, its choices, the
+/// factor it runs at, and `EXPECTED_TIMES` in place of the plan's where given.
+struct WaySix {
+    name: String,
+    choices: Choices,
+    factor: exec::Factor,
+    expected: Option<f64>,
+}
+
+impl WaySix {
+    /// A way at the factor of the table's length.
+    fn new(name: &str, choices: Choices) -> Self {
+        WaySix {
+            name: name.to_string(),
+            choices,
+            factor: exec::Factor::Measured,
+            expected: None,
+        }
+    }
+
+    /// As chosen.
+    fn chosen() -> Self {
+        WaySix::new("chosen", Choices::default())
+    }
+
+    /// As before the plan: every section off, at `WALK_FACTOR`.
+    fn before() -> Self {
+        WaySix {
+            factor: exec::Factor::Fixed(WALK_FACTOR),
+            ..WaySix::new(
+                "before",
+                Choices {
+                    tuning: Some(Tuning::NONE),
+                    ..Choices::default()
+                },
+            )
+        }
+    }
+
+    /// As chosen, `section` taken out.
+    fn without(name: &str, tuning: Tuning) -> Self {
+        WaySix::new(
+            name,
+            Choices {
+                tuning: Some(tuning),
+                ..Choices::default()
+            },
+        )
+    }
+}
+
+/// [`once`] of a way of part six: planned, timed from the plan to its last row, at its
+/// factor and `EXPECTED_TIMES`.
+fn once_six(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> (Duration, usize, String) {
+    let mut tx = db.begin().unwrap();
+    let was = crate::sql::plan::order::EXPECTED_AT.with(|e| e.replace(way.expected));
+    let prepared = sql::prepare(text).unwrap();
+    let started = Instant::now();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
+        .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let reads = reads_of(&plan);
+    let result =
+        exec::run_with(&mut tx, plan, way.factor).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let took = started.elapsed();
+    crate::sql::plan::order::EXPECTED_AT.with(|e| e.set(was));
+    (took, result.len(), reads)
+}
+
+/// The cutoff of part six: a way whose first run passes it is run once.
+fn cutoff_six() -> Duration {
+    Duration::from_secs(
+        std::env::var("SQL_COSTS_CUTOFF")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20),
+    )
+}
+
+/// Runs `text` each way of part six, `ROUNDS` rounds (one past the cutoff), and prints each
+/// way's least and greatest time in rows walked of `unit` and over the fastest way's least,
+/// its rows and its reads; then the numbers the chosen plan had, and whether the chosen
+/// plan was the fastest.
+fn measure_six(db: &Db<LocalConnector>, label: &str, text: &str, ways: &[WaySix], unit: Duration) {
+    measure_six_within(db, label, text, ways, unit, 1.0);
+}
+
+/// [`measure_six`], a way not run whose plan's estimate, times `kept` (the share of its
+/// correlated runs that answers kept by their values leave, as part four took it), passes
+/// `SQL_COSTS_BUDGET` rows walked (default 3e9).
+fn measure_six_within(
+    db: &Db<LocalConnector>,
+    label: &str,
+    text: &str,
+    ways: &[WaySix],
+    unit: Duration,
+    kept: f64,
+) {
+    println!();
+    println!("-- {label}: {text}");
+    let cutoff = cutoff_six();
+    let budget: f64 = std::env::var("SQL_COSTS_BUDGET")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3e9);
+    let mut results: Vec<(String, Duration, Duration, usize, String)> = Vec::new();
+    let mut estimates: Vec<(String, f64)> = Vec::new();
+    for way in ways {
+        let estimated = {
+            let tx = db.begin().unwrap();
+            let explain = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+            let plan = sql::create_plan_with(&tx, &explain, &Params::new(), &way.choices).unwrap();
+            crate::sql::plan::estimate::of(&plan.0).cost
+        };
+        estimates.push((way.name.clone(), estimated));
+        if estimated * kept > budget {
+            println!(
+                "   {:<22} not run: estimated {estimated:.0} rows walked, past {budget:.0}",
+                way.name
+            );
+            continue;
+        }
+        let mut times = Vec::new();
+        let mut last = (0, String::new());
+        for _ in 0..ROUNDS {
+            let (took, rows, reads) = once_six(db, text, way);
+            times.push(took);
+            last = (rows, reads);
+            if took > cutoff {
+                break;
+            }
+        }
+        let least = *times.iter().min().unwrap();
+        let most = *times.iter().max().unwrap();
+        results.push((way.name.clone(), least, most, last.0, last.1));
+    }
+    let Some(fastest) = results.iter().map(|r| r.1).min() else {
+        return;
+    };
+    for (name, least, most, rows, reads) in &results {
+        let walked = |d: &Duration| d.as_secs_f64() / unit.as_secs_f64();
+        let estimate = (estimates.iter())
+            .find(|(n, _)| n == name)
+            .map_or(f64::NAN, |(_, e)| *e);
+        println!(
+            "   {name:<22} {:>12.0} - {:>12.0} rows walked  x{:<6.2} {rows:>8} rows  est \
+             {estimate:>12.0}  {reads}",
+            walked(least),
+            walked(most),
+            least.as_secs_f64() / fastest.as_secs_f64(),
+        );
+    }
+    let tx = db.begin().unwrap();
+    let prepared = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &ways[0].choices).unwrap();
+    let numbers: Vec<String> = (plan.to_string().lines())
+        .map(str::trim)
+        .filter(|l| l.starts_with("estimate:") || l.starts_with("gives up after"))
+        .map(str::to_string)
+        .collect();
+    println!("   numbers (chosen): {numbers:?}");
+    if let Some(first) = results.iter().find(|r| r.0 == ways[0].name) {
+        let chosen = first.1.as_secs_f64() / fastest.as_secs_f64();
+        if chosen > 1.1 {
+            println!("   NOT THE FASTEST: chosen x{chosen:.2}");
+        }
+    }
+}
+
+/// A system of the single shape in `SQL_COSTS_DIR`, named by `name`, and its partition's
+/// `Db`.
+fn system_six(name: &str) -> (std::path::PathBuf, Magoi, tables::Db<LocalConnector>) {
+    let root = std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
+    let dir = root.join(format!("sql-costs-six-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = LocalConfig {
+        registry: crate::model::registry(),
+        ..LocalConfig::single()
+    };
+    let magoi = Magoi::local(&dir, config).unwrap();
+    magoi
+        .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
+        .unwrap();
+    let partition = magoi.partition("bench").unwrap();
+    let db = Db::new(&partition).unwrap();
+    (dir, magoi, db)
+}
+
+/// A row walked of `table` in `db`, `n` rows: the best of three walks.
+fn unit_six(db: &Db<LocalConnector>, table: &str, n: u64) -> Duration {
+    let tx = db.begin().unwrap();
+    let t = tx.table(table).unwrap().unwrap();
+    let unit = (0..3)
+        .map(|_| {
+            let started = Instant::now();
+            let walked = tx.rows(&t, 0).unwrap().count();
+            assert_eq!(walked as u64, n);
+            started.elapsed() / n as u32
+        })
+        .min()
+        .unwrap();
+    println!("   a row walked: {unit:?}");
+    unit
+}
+
+/// `ANALYZE` of every table of `db`.
+fn analyze_six(db: &Db<LocalConnector>) {
+    let mut tx = db.begin().unwrap();
+    sql::execute(&mut tx, &sql::prepare("ANALYZE").unwrap(), &Params::new()).unwrap();
+    tx.commit().unwrap();
+}
+
+/// The ways of one table in part six: as chosen, before, by the rule, and as each of its
+/// first four reads.
+fn one_table_six() -> Vec<WaySix> {
+    let mut ways = vec![
+        WaySix::chosen(),
+        WaySix::before(),
+        WaySix::new(
+            "rule",
+            Choices {
+                pick: Some(Pick::Rule),
+                ..Choices::default()
+            },
+        ),
+    ];
+    for k in 0..4 {
+        ways.push(WaySix::new(
+            &format!("read {k}"),
+            Choices {
+                counts: Some(Counts::Never),
+                pick: Some(Pick::Nth(k)),
+                tuning: Some(Tuning::ALL),
+                ..Choices::default()
+            },
+        ));
+    }
+    ways
+}
+
+/// The ways of a join of two tables in part six: as chosen, before, section 4 off (a row by
+/// id and a lookup's row priced at 64 at every length), and in each order with its reads
+/// chosen and with lookups.
+fn two_tables_six() -> Vec<WaySix> {
+    let mut ways = vec![
+        WaySix::chosen(),
+        WaySix::before(),
+        WaySix::without(
+            "section 4 off",
+            Tuning {
+                lengths: false,
+                ..Tuning::ALL
+            },
+        ),
+    ];
+    for order in [[0, 1], [1, 0]] {
+        for (reads, name) in [(Reads::Chosen, "chosen reads"), (Reads::Lookups, "lookups")] {
+            ways.push(WaySix::new(
+                &format!("{order:?} {name}"),
+                Choices {
+                    order: LoopOrder::Given(order.to_vec()),
+                    reads,
+                    counts: Some(Counts::Chosen),
+                    pick: Some(Pick::Chosen),
+                    tuning: Some(Tuning::ALL),
+                    statistics: Some(crate::sql::plan::Analysed::Read),
+                    ..Choices::default()
+                },
+            ));
+        }
+    }
+    ways
+}
+
+/// The ways of a correlated subquery in part six: as chosen, before, made a join, and run
+/// for each row.
+fn subquery_six() -> Vec<WaySix> {
+    use crate::sql::plan::Weigh;
+    vec![
+        WaySix::chosen(),
+        WaySix::before(),
+        WaySix::without(
+            "section 8 off",
+            Tuning {
+                subjoins: false,
+                ..Tuning::ALL
+            },
+        ),
+        WaySix::new(
+            "set (Always)",
+            Choices {
+                weigh: Some(Weigh::Always),
+                ..Choices::default()
+            },
+        ),
+        WaySix::new(
+            "runs (Never)",
+            Choices {
+                weigh: Some(Weigh::Never),
+                ..Choices::default()
+            },
+        ),
+    ]
+}
+
+/// Part two's statements in part six: one table, its order, joins, around the counted
+/// lengths, the sets and a correlated `EXISTS`, on `load`'s tables of `n` rows.
+fn two_six(n: u64) {
+    let (dir, magoi, db) = system_six(&format!("two-{n}"));
+    let started = Instant::now();
+    load(&db, n);
+    println!();
+    println!(
+        "== part two's tables, {n} rows, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "c", n);
+    let half = n / 2;
+    let one: Vec<(String, String)> = vec![
+        ("1a".into(), "SELECT id FROM c WHERE p = 3 AND q = 7".into()),
+        (
+            "1b".into(),
+            "SELECT id FROM c WHERE p IN (1, 2, 3) AND q < 10".into(),
+        ),
+        (
+            "1c".into(),
+            "SELECT id FROM c WHERE p IN (1, 2, 3) AND q < 100".into(),
+        ),
+        (
+            "1d".into(),
+            "SELECT id FROM c WHERE p IN (1, 2, 3) AND q < 500".into(),
+        ),
+        (
+            "2a, spread".into(),
+            "SELECT id FROM c WHERE p = 3 ORDER BY w LIMIT 10".into(),
+        ),
+        (
+            "2b, the far end".into(),
+            "SELECT id FROM c WHERE z = 1 ORDER BY w LIMIT 10".into(),
+        ),
+        (
+            "2c, the near end".into(),
+            "SELECT id FROM c WHERE z = 1 ORDER BY w DESC LIMIT 10".into(),
+        ),
+    ];
+    for (label, text) in one {
+        measure_six(&db, &label, &text, &one_table_six(), unit);
+    }
+    for (label, text) in [
+        (
+            "3a, narrow",
+            "SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.w < 1000".to_string(),
+        ),
+        (
+            "3b, wide",
+            format!("SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.w < {half}"),
+        ),
+    ] {
+        measure_six(&db, label, &text, &two_tables_six(), unit);
+    }
+    for table in ["s999", "s1000"] {
+        let text = format!("SELECT id FROM {table} WHERE p = 3 AND q = 7");
+        measure_six(&db, &format!("4, {table}"), &text, &one_table_six(), unit);
+    }
+    for m in SMALL {
+        let text = format!("SELECT id FROM ta{m} WHERE p = 3 AND q = 7");
+        measure_six(&db, &format!("4c, ta{m}"), &text, &one_table_six(), unit);
+        let text = format!("SELECT id FROM tb{m} WHERE p = 3 AND s = '{}'", letters(13));
+        measure_six(&db, &format!("4d, tb{m}, s"), &text, &one_table_six(), unit);
+        let text = format!("SELECT id FROM tb{m} WHERE p = 3 AND q < 5 AND s > 'm'");
+        measure_six(
+            &db,
+            &format!("4e, tb{m}, the rule right"),
+            &text,
+            &one_table_six(),
+            unit,
+        );
+    }
+    for (label, set) in [
+        ("5a, below the edge", format!("g = 7 AND v < {half}")),
+        ("5b, at the edge", "g = 7".to_string()),
+        ("5c, above the edge", "g IN (7, 8)".to_string()),
+    ] {
+        let text = format!(
+            "SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.w IN (SELECT v FROM h WHERE {set})"
+        );
+        measure_six(&db, label, &text, &two_tables_six(), unit);
+    }
+    let text = "SELECT count(*) FROM c JOIN e ON e.k = c.w WHERE c.p = 3 AND EXISTS \
+                (SELECT 1 FROM f WHERE f.k = e.k)";
+    measure_six(&db, "6, a correlated EXISTS", text, &two_tables_six(), unit);
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part three's joins in part six, every table analysed: as chosen, before, and each order
+/// and read.
+fn three_six(n: u64) {
+    let (dir, magoi, db) = system_six(&format!("three-{n}"));
+    let started = Instant::now();
+    load_three(&db, n);
+    println!();
+    println!(
+        "== part three's tables, {n} rows, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "c", n);
+    analyze_six(&db);
+    let joins = [
+        (
+            "7a",
+            "SELECT count(*) FROM rates r JOIN orders o ON o.status = r.k".to_string(),
+        ),
+        (
+            "7b",
+            "SELECT count(*) FROM rates r JOIN orders o ON o.status = r.k WHERE r.v = 2"
+                .to_string(),
+        ),
+        (
+            "7c",
+            "SELECT count(*) FROM users u JOIN orders o ON o.user_id = u.id WHERE u.g = 7"
+                .to_string(),
+        ),
+        (
+            "7d",
+            format!(
+                "SELECT count(*) FROM users u JOIN orders o ON o.user_id = u.id WHERE u.id < {}",
+                n / 30
+            ),
+        ),
+        (
+            "7e",
+            "SELECT count(*) FROM kinds k JOIN orders o ON o.skew = k.k".to_string(),
+        ),
+        (
+            "7f",
+            "SELECT count(*) FROM kinds k JOIN orders o ON o.skew = k.k WHERE k.v = 0".to_string(),
+        ),
+        (
+            "7g",
+            "SELECT count(*) FROM kinds k JOIN orders o ON o.skew = k.k WHERE k.v = 3".to_string(),
+        ),
+    ];
+    for (label, text) in joins {
+        let mut ways = two_tables_six();
+        ways.insert(
+            2,
+            WaySix::without(
+                "section 7 off",
+                Tuning {
+                    holds: false,
+                    ..Tuning::ALL
+                },
+            ),
+        );
+        measure_six(&db, label, &text, &ways, unit);
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part four's statements in part six, every table analysed, `oi` with an index on `v`
+/// besides: as chosen, before, section 8 off, made a join and run for each row; a way whose
+/// first run passes the cutoff run once, and the runs of a statement that held a set of `n`
+/// values tried for each of `n` rows past 100,000 rows not run.
+fn four_six(n: u64, ratio: u64) {
+    let (dir, magoi, db) = system_six(&format!("four-{n}-{ratio}"));
+    let started = Instant::now();
+    load_four(&db, n, ratio);
+    let mut tx = db.begin().unwrap();
+    let oi = tx.table("oi").unwrap().unwrap();
+    tx.create_index(&oi, &Index::new("oi_v", &["v"])).unwrap();
+    tx.commit().unwrap();
+    analyze_six(&db);
+    println!();
+    println!(
+        "== part four's tables, u of {n} rows, o and oi of {} rows, loaded and analysed in {:?}",
+        n * ratio,
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "o", n * ratio);
+    let only = std::env::var("SQL_COSTS_FORMS").ok();
+    for (label, text) in statements_four() {
+        if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+            continue;
+        }
+        let held = n >= 100_000
+            && label.contains("many values")
+            && !label.contains("one outer row")
+            && (label.starts_with("NOT EXISTS")
+                || (!label.contains("LIMIT")
+                    && (label.starts_with("NOT IN") || label.starts_with("count"))));
+        let mut ways = subquery_six();
+        if held {
+            ways.retain(|w| w.name == "chosen" || w.name.starts_with("runs"));
+        }
+        // The runs a kept answer saves: with few values, ten keys, not a run a row.
+        let kept = match label.contains("few values") && !label.contains("one outer") {
+            true => 10.0 / n as f64,
+            false => 1.0,
+        };
+        measure_six_within(&db, &label, &text, &ways, unit, kept);
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ordered reads (section 6): `m` of `n` rows, `w` the id, `far` 1 in the last tenth
+/// of the ids, `mid` 1 in the middle tenth, `spread` 1 in every tenth row, an index on each;
+/// each read in `w`'s order with its kept rows at the far end, in the middle and spread, as
+/// chosen at `EXPECTED_TIMES` 2, 4 and 8, before, with section 6 off, and each read forced;
+/// and an ordered read near the break-even, its alternative within 1.5 times its expected
+/// cost, its kept rows spread, which the margin turns away.
+fn ordered_six(n: u64) {
+    let (dir, magoi, db) = system_six(&format!("ordered-{n}"));
+    let started = Instant::now();
+    let mut tx = db.begin().unwrap();
+    let columns = [
+        int("id"),
+        int("w"),
+        int("far"),
+        int("mid"),
+        int("spread"),
+        int("r"),
+        int("rfar"),
+    ];
+    let indexes = [
+        Index::primary("m_pkey", &["id"]),
+        Index::new("m_w", &["w"]),
+        Index::new("m_far", &["far"]),
+        Index::new("m_mid", &["mid"]),
+        Index::new("m_spread", &["spread"]),
+        Index::new("m_r", &["r"]),
+        Index::new("m_rfar", &["rfar"]),
+    ];
+    // `r` a shuffle of the ids (7,919 is prime, so `i * 7919 % n` takes each value once),
+    // so that a read in `r`'s order reads its rows at random; `rfar` 1 in the last tenth
+    // of `r`'s order.
+    let shuffled = |i: u64| i * 7_919 % n;
+    let rows = (1..=n).map(|i| {
+        [
+            i,
+            i,
+            u64::from(i > n - n / 10),
+            u64::from(i > n * 9 / 20 && i <= n * 11 / 20),
+            u64::from(i % 10 == 0),
+            shuffled(i),
+            u64::from(shuffled(i) >= n - n / 10),
+        ]
+        .map(|v| Value::Integer(v as i64))
+        .to_vec()
+    });
+    let def = TableDef {
+        name: "m",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+    println!();
+    println!("== m of {n} rows, loaded in {:?}", started.elapsed());
+    let unit = unit_six(&db, "m", n);
+    let ways = || {
+        let mut ways = Vec::new();
+        for times in [4.0, 2.0, 8.0] {
+            let mut way = WaySix::chosen();
+            way.name = format!("chosen at {times}");
+            way.expected = Some(times);
+            ways.push(way);
+        }
+        ways.push(WaySix::before());
+        ways.push(WaySix::without(
+            "section 6 off",
+            Tuning {
+                ordered: false,
+                ..Tuning::ALL
+            },
+        ));
+        for k in 0..2 {
+            ways.push(WaySix::new(
+                &format!("read {k}"),
+                Choices {
+                    counts: Some(Counts::Never),
+                    pick: Some(Pick::Nth(k)),
+                    tuning: Some(Tuning::ALL),
+                    ..Choices::default()
+                },
+            ));
+        }
+        ways
+    };
+    for (label, column) in [
+        ("the far end", "far"),
+        ("the middle", "mid"),
+        ("spread", "spread"),
+    ] {
+        let text = format!("SELECT id FROM m WHERE {column} = 1 ORDER BY w LIMIT 10");
+        measure_six(&db, &format!("2b's shape, {label}"), &text, &ways(), unit);
+    }
+    // Near the break-even: the read in order expected to read `k / 0.1` rows by id, within
+    // 1.5 times the sort's cost of about a walk of the table.
+    let k = n / 800;
+    let text = format!("SELECT id FROM m WHERE spread = 1 ORDER BY w LIMIT {k}");
+    measure_six(&db, "near the break-even, spread", &text, &ways(), unit);
+    // The same read in `r`'s order, whose rows lie at random in the table, not in id order.
+    for (label, text) in [
+        (
+            "2b's shape in a shuffled order, the far end",
+            "SELECT id FROM m WHERE rfar = 1 ORDER BY r LIMIT 10".to_string(),
+        ),
+        (
+            "2b's shape in a shuffled order, spread",
+            "SELECT id FROM m WHERE spread = 1 ORDER BY r LIMIT 10".to_string(),
+        ),
+        (
+            "near the break-even in a shuffled order, spread",
+            format!("SELECT id FROM m WHERE spread = 1 ORDER BY r LIMIT {k}"),
+        ),
+    ] {
+        measure_six(&db, label, &text, &ways(), unit);
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Section 8 (b)'s outer table: `b` of `n` rows, `c500`, `c2000`, `c5000` and `c50000` of 500,
+/// 2,000 (more than the answers kept, fewer than `MANY_VALUES`), 5,000 and 50,000 values, an
+/// index on each; `t` of 2,000 rows, `k` of 50,000 values, `v` of 3, no index on `k`. Each
+/// `EXISTS` and `NOT EXISTS` of `t` correlated on one of `b`'s columns, analysed: as chosen,
+/// made a join, and run for each row (before the plan and with section 8 off the same plan).
+fn outer_six(n: u64) {
+    let (dir, magoi, db) = system_six(&format!("outer-{n}"));
+    let started = Instant::now();
+    let mut tx = db.begin().unwrap();
+    let columns = [
+        int("id"),
+        int("c500"),
+        int("c2000"),
+        int("c5000"),
+        int("c50000"),
+    ];
+    let indexes = [
+        Index::primary("b_pkey", &["id"]),
+        Index::new("b_c500", &["c500"]),
+        Index::new("b_c2000", &["c2000"]),
+        Index::new("b_c5000", &["c5000"]),
+        Index::new("b_c50000", &["c50000"]),
+    ];
+    let rows = (1..=n).map(|i| {
+        [
+            i,
+            mix(i) % 500,
+            mix(i) % 2_000,
+            mix(i) % 5_000,
+            mix(i) % 50_000,
+        ]
+        .map(|v| Value::Integer(v as i64))
+        .to_vec()
+    });
+    let def = TableDef {
+        name: "b",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    // `t` of 2,000 rows, so that the runs of a column of more values than are kept, one a
+    // row of `b`, can be timed.
+    let columns = [int("id"), int("k"), int("v")];
+    let indexes = [Index::primary("t_pkey", &["id"])];
+    let rows = (1..=2_000).map(|i| {
+        [i, mix(i + 7) % 50_000, i % 3]
+            .map(|v| Value::Integer(v as i64))
+            .to_vec()
+    });
+    let def = TableDef {
+        name: "t",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+    analyze_six(&db);
+    println!();
+    println!(
+        "== b and t of {n} rows, loaded and analysed in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "b", n);
+    // Before the plan, with section 8 off and run for each row are one plan here: the runs.
+    let ways = || {
+        let mut ways = subquery_six();
+        ways.retain(|w| {
+            w.name == "chosen" || w.name.starts_with("set") || w.name.starts_with("runs")
+        });
+        ways
+    };
+    for column in ["c500", "c2000", "c5000", "c50000"] {
+        for form in ["EXISTS", "NOT EXISTS"] {
+            let text = format!(
+                "SELECT count(*) FROM b WHERE {form} (SELECT 1 FROM t WHERE t.k = b.{column} \
+                 AND t.v = 1)"
+            );
+            // The runs a kept answer saves: 500 keys, within the answers kept; past them
+            // a run a row.
+            let kept = match column {
+                "c500" => 500.0 / n as f64,
+                _ => 1.0,
+            };
+            measure_six_within(
+                &db,
+                &format!("8b, {form}, {column}"),
+                &text,
+                &ways(),
+                unit,
+                kept,
+            );
+        }
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Section 9's shapes: `users` of `n` rows (`g` of `n / 10` values), and `orders` and
+/// `orders_s` of `3 n` rows (`user_id` 3 orders a user, `status` of 5 values), `orders` an
+/// index on `user_id` then one on `status`, `orders_s` the two the other way, so that a made
+/// read's pick takes `status` first. The plain case (a key's `EXISTS`), one outer row, a
+/// `LIMIT` with no sort key, and outer columns no key, each through a subquery in `FROM` of
+/// the open orders: as chosen, before, and with section 9 off.
+fn runs_six(n: u64) {
+    let (dir, magoi, db) = system_six(&format!("runs-{n}"));
+    let started = Instant::now();
+    let mut tx = db.begin().unwrap();
+    let columns = [int("id"), int("g")];
+    let indexes = [Index::primary("users_pkey", &["id"])];
+    let rows = (1..=n).map(|i| {
+        [i, i % (n / 10).max(1)]
+            .map(|v| Value::Integer(v as i64))
+            .to_vec()
+    });
+    let def = TableDef {
+        name: "users",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    for (name, first, second) in [
+        ("orders", "user_id", "status"),
+        ("orders_s", "status", "user_id"),
+    ] {
+        let columns = [int("id"), int("user_id"), int("status")];
+        let indexes = [
+            Index::primary(format!("{name}_pkey"), &["id"]),
+            Index::new(format!("{name}_{first}"), &[first]),
+            Index::new(format!("{name}_{second}"), &[second]),
+        ];
+        let rows = (1..=3 * n).map(|i| {
+            [i, mix(i) % n + 1, i % 5]
+                .map(|v| Value::Integer(v as i64))
+                .to_vec()
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+    println!();
+    println!(
+        "== users of {n} rows, orders of {}, loaded in {:?}",
+        3 * n,
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "orders", 3 * n);
+    let ways = || {
+        vec![
+            WaySix::chosen(),
+            WaySix::before(),
+            WaySix::without(
+                "section 9 off",
+                Tuning {
+                    runs: false,
+                    ..Tuning::ALL
+                },
+            ),
+        ]
+    };
+    for table in ["orders", "orders_s"] {
+        let open = format!("(SELECT * FROM {table} WHERE status = 1) o");
+        for (label, text) in [
+            (
+                "the plain case",
+                format!(
+                    "SELECT count(*) FROM users u WHERE EXISTS (SELECT 1 FROM {open} WHERE o.user_id = u.id)"
+                ),
+            ),
+            (
+                "one outer row",
+                format!(
+                    "SELECT count(*) FROM users u WHERE u.id = 7 AND EXISTS (SELECT 1 FROM {open} WHERE o.user_id = u.id)"
+                ),
+            ),
+            (
+                "a LIMIT with no sort key",
+                format!(
+                    "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM {open} WHERE o.user_id = u.id) LIMIT 10"
+                ),
+            ),
+            (
+                "outer columns no key",
+                format!(
+                    "SELECT count(*) FROM users u WHERE EXISTS (SELECT 1 FROM {open} WHERE o.user_id = u.g)"
+                ),
+            ),
+        ] {
+            measure_six(&db, &format!("9, {label}, {table}"), &text, &ways(), unit);
+        }
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-heuristics-plan.md, section 10, step 9"]
+fn sql_costs_part_six() {
+    let list = |name: &str, default: &str| -> Vec<u64> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .split(',')
+            .map(|s| s.trim().parse().unwrap())
+            .collect()
+    };
+    let sizes = list("SQL_COSTS_ROWS", "100000,1000000");
+    let users = list("SQL_COSTS_USERS", "1000,100000");
+    let only = std::env::var("SQL_COSTS_ONLY").ok();
+    let runs = |group: &str| {
+        only.as_ref()
+            .is_none_or(|o| o.split(',').any(|g| g == group))
+    };
+    for &n in &sizes {
+        if runs("ordered") {
+            ordered_six(n);
+        }
+        if runs("two") {
+            two_six(n);
+        }
+        if runs("three") {
+            three_six(n);
+        }
+        if runs("outer") {
+            outer_six(n);
+        }
+    }
+    for &n in &users {
+        if runs("runs") {
+            runs_six(n);
+        }
+        if runs("four") {
+            for ratio in [10, 100] {
+                if n * ratio <= 10_000_000 {
+                    four_six(n, ratio);
+                }
+            }
+        }
     }
 }

@@ -1293,6 +1293,98 @@ fn forced_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// The heuristics plan's shapes (`docs/sql-heuristics-plan.md`, section 12), on `ct`, 2,048
+/// rows of which `i = 0` holds most, an index on `i`, on `(i, j)` and on `t` (TEXT, no
+/// prefix, so that a search is priced by its probes): subqueries nested 15 deep, each of
+/// one table of three candidates, `t` among them; an ordered read nested 14 deep, each level
+/// read in `(i, j)`'s order with its fallback, run with a budget that forces every fallback;
+/// and `EXISTS` nested 15 deep, each through a subquery in `FROM` merged into its runs.
+fn tuned_statements() -> Vec<(&'static str, usize, String)> {
+    let n = 15;
+    let mut out = Vec::new();
+    let open = "SELECT id FROM ct WHERE i = 0 AND t > 'a' AND id + 0 IN (".repeat(n - 1);
+    out.push((
+        "tuned: subqueries nested, three candidates each, one TEXT",
+        n,
+        format!(
+            "{open}SELECT id FROM ct WHERE i = 0 AND t > 'a'{}",
+            ")".repeat(n - 1)
+        ),
+    ));
+    // 14 deep: 15 levels of an ordered read giving up overflow the run on 448 KiB, and
+    // planned with section 6 off in this build they overflow too (3 runs of 3; with it on,
+    // 1 of 3): the depth of the read that gives up and sorts, not of the fallback.
+    let deep = n - 1;
+    let mut q = "SELECT id FROM ct WHERE i = 0 ORDER BY j LIMIT 3".to_string();
+    for _ in 1..deep {
+        q = format!("SELECT id FROM ct WHERE i = 0 AND id + 0 IN ({q}) ORDER BY j LIMIT 3");
+    }
+    out.push(("tuned: an ordered read nested, each falling back", deep, q));
+    let mut inner = String::new();
+    for k in (1..n).rev() {
+        inner = format!(
+            " AND EXISTS (SELECT 1 FROM (SELECT * FROM ct) c{k} WHERE c{k}.id = c{}.j{inner})",
+            k - 1
+        );
+    }
+    out.push((
+        "tuned: EXISTS nested, each through a subquery in FROM merged into its runs",
+        n,
+        format!("SELECT c0.id FROM ct c0 WHERE c0.i >= 0{inner}"),
+    ));
+    out
+}
+
+/// Plans each of `statements` in `tx` as chosen, every section of the heuristics plan on
+/// (`docs/sql-heuristics-plan.md`, section 12), writes it, runs it under the one-row budget
+/// that reads every fallback, and plans it under `EXPLAIN ESTIMATE`: the ordered read's
+/// shape asserted to fall back, the merges' to merge into a run. A pass of its own after
+/// [`forced_all`].
+fn tuned_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::exec::note::{self, Rule};
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE tuned");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        note::rules();
+        let plan = sql::create_plan(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        let fired = note::rules();
+        if what.contains("falling back") {
+            assert!(
+                format!("{plan:?}").contains("then: Then"),
+                "{what}: no fallback"
+            );
+        }
+        if what.contains("merged into its runs") {
+            assert!(
+                fired[Rule::FromMergedRun as usize] > 0,
+                "{what}: not merged"
+            );
+        }
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE tuned run");
+        }
+        let was = crate::sql::exec::order::budget::set(true);
+        let ran = crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX);
+        crate::sql::exec::order::budget::set(was);
+        ran.unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE tuned estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan(tx, &explained, &Params::new())
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Binds each query of `statements` in `tx` alone, its reads not chosen
 /// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
 /// which recurses once a level of subqueries in `FROM`), and each expression of its block,
@@ -1429,6 +1521,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let statements = statements();
     let counted = counted_statements();
     let forced = forced_statements();
+    let tuned = tuned_statements();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
     // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
@@ -1652,6 +1745,24 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
         "CREATE INDEX c_i ON c (i)",
         "CREATE INDEX c_ij ON c (i, j)",
         "INSERT INTO c VALUES (0, 0, 0), (1, 0, 1), (2, 1, 0)",
+        // `ct`, for the heuristics plan's shapes: 2,048 rows, `i = 0` in all but the last
+        // eighth, `j` the id backwards, `t` one of two TEXT values.
+        "CREATE TABLE ct (id INTEGER PRIMARY KEY, i INTEGER, j INTEGER, t TEXT)",
+        "CREATE INDEX ct_i ON ct (i)",
+        "CREATE INDEX ct_ij ON ct (i, j)",
+        "CREATE INDEX ct_t ON ct (t)",
+        "INSERT INTO ct VALUES (1, 0, 2048, 'b1'), (2, 0, 2047, 'c2')",
+        "INSERT INTO ct SELECT id + 2, i, j - 2, t FROM ct",
+        "INSERT INTO ct SELECT id + 4, i, j - 4, t FROM ct",
+        "INSERT INTO ct SELECT id + 8, i, j - 8, t FROM ct",
+        "INSERT INTO ct SELECT id + 16, i, j - 16, t FROM ct",
+        "INSERT INTO ct SELECT id + 32, i, j - 32, t FROM ct",
+        "INSERT INTO ct SELECT id + 64, i, j - 64, t FROM ct",
+        "INSERT INTO ct SELECT id + 128, i, j - 128, t FROM ct",
+        "INSERT INTO ct SELECT id + 256, i, j - 256, t FROM ct",
+        "INSERT INTO ct SELECT id + 512, i, j - 512, t FROM ct",
+        "INSERT INTO ct SELECT id + 1024, i, j - 1024, t FROM ct",
+        "UPDATE ct SET i = 1 WHERE id > 1792",
     ] {
         let statement = sql::prepare(text).unwrap();
         sql::execute(&mut tx, &statement, &Params::new()).unwrap();
@@ -1667,6 +1778,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 counted_all(&mut tx, &counted);
                 analysed_all(&mut tx, &counted);
                 forced_all(&mut tx, &forced);
+                tuned_all(&mut tx, &tuned);
             })
             .unwrap()
             .join()

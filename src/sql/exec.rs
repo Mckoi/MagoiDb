@@ -42,7 +42,7 @@
 
 mod group;
 pub(super) mod join;
-mod order;
+pub(super) mod order;
 pub(super) mod subquery;
 mod union;
 
@@ -623,9 +623,12 @@ fn read<C: Connector>(
                 }
             }
         }
-        (Source::Table(table, _), Access::Index { index, ranges, ids }) => {
-            read_index(tx, table, index, ranges, *ids, factor, each)?
-        }
+        (
+            Source::Table(table, _),
+            Access::Index {
+                index, ranges, ids, ..
+            },
+        ) => read_index(tx, table, index, ranges, *ids, factor, each)?,
         (Source::Table(table, _), Access::Made { index, values, ids }) => {
             match made(tx, table, index, values, &[], env)? {
                 Made::Nothing => {}
@@ -1021,6 +1024,9 @@ pub(super) mod note {
         /// A subquery in `FROM` merged into the block around it (the from-merge plan,
         /// section 6).
         FromMerged,
+        /// A subquery in `FROM` merged into a block run for each row
+        /// (`docs/sql-heuristics-plan.md`, section 9).
+        FromMergedRun,
         /// A condition carried into a subquery in `FROM` that stays (section 9).
         Carried,
         /// A correlated `EXISTS` or `IN` made a join to a set (the subquery-joins plan,

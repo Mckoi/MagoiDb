@@ -614,6 +614,19 @@ million rows; a TEXT or BLOB value's bytes besides); the process's memory was no
 grow by them (the heap a load had freed took them, it is likely), so give it that much
 room.
 
+**Reads against a walk** (`docs/sql-heuristics-plan.md`, its part five), on the same
+machine, each in rows walked of the table measured (a row walked 0.42 to 0.73 µs), fresh
+(a transaction's first reads of the table): a row by id, ids spread in id order, 56 to 61
+at 100,000 rows, 64 to 72 at 300,000, 50 to 225 at 1,000,000 and 62 to 225 at 3,000,000,
+dearer as the ids thin, so that spread ids cross one walk at about 1 in 58 to 1 in 107; a
+row at random 14 to 22 at 1,000 rows, 58 to 99 at 100,000, 530 to 720 at 1,000,000 and
+1,100 to 4,100 at 3,000,000, past the block client's 16 MiB cache; a search of an INTEGER
+index with its prefix 11 at 1,000 rows, 68 to 84 at 100,000 and 99 to 164 at 1,000,000, its
+`index_count` 0.45 to 0.85 of it; a search of a TEXT index without a prefix 289 at 1,000
+rows, about 2,000 at 100,000 and 15,000 at 1,000,000, one row read at each of its
+`ceil(log2 n)` steps, and its count about one search; and holding a row in memory 0.18
+to 0.31, trying one held row against another 0.19 to 0.29.
+
 ## 10. What it does not do
 
 - Joins, aggregates or sorting beyond an index's order, in the model's own calls.

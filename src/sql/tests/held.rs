@@ -5,19 +5,37 @@
 //! count of the rows read by id and walked: exactly `w` with no filter left, the edge
 //! one row either side, `w` past it going straight to the sort, a statement that gives
 //! up returning the sort's rows; several ranges, NULLs, and backwards.
+//!
+//! Each statement is planned with the heuristics plan's section 6 off
+//! (`docs/sql-heuristics-plan.md`), so that an index that holds the order is read in it as
+//! the order-and-limit plan has it: with the section, the weighing of a counted table reads
+//! a short table's ordered read past the budget sorted from the start
+//! (`numbers::the_index_that_holds_the_order` and `ordered` hold that).
 
 use super::support::{Sim, model_err, query, run, run_committed, setup_tables};
 use crate::collections::AsciiCaseInsensitive;
 use crate::model::tables::{self, Collations, Column, Db, Tx, Type, Value};
 use crate::sql::exec::{self, WALK_FACTOR, note};
+use crate::sql::plan::{Choices, Tuning};
 use crate::sql::{self, Params, ResultSet};
+
+/// The choices every statement here is planned by: section 6 of the heuristics plan off.
+fn held() -> Choices {
+    Choices {
+        tuning: Some(Tuning {
+            ordered: false,
+            ..Tuning::ALL
+        }),
+        ..Choices::default()
+    }
+}
 
 /// The `Debug` form of the plan of `text`.
 fn plan(tx: &Tx<Sim>, text: &str) -> String {
     let prepared = sql::prepare(text).unwrap();
     format!(
         "{:?}",
-        sql::create_plan(tx, &prepared, &Params::new()).unwrap()
+        sql::create_plan_with(tx, &prepared, &Params::new(), &held()).unwrap()
     )
 }
 
@@ -46,7 +64,7 @@ fn ids_of(tx: &Tx<Sim>, text: &str) -> String {
 
 fn run_with(tx: &mut Tx<Sim>, text: &str, factor: u64) -> ResultSet {
     let prepared = sql::prepare(text).unwrap();
-    let plan = sql::create_plan(tx, &prepared, &Params::new()).unwrap();
+    let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &held()).unwrap();
     exec::run_with(tx, plan, factor).unwrap()
 }
 

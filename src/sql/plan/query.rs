@@ -206,6 +206,7 @@ pub(super) fn planned<C: Connector>(
         window: tail.window,
         by_row_id: false,
         ordered: false,
+        merged_runs: Vec::new(),
     };
     Ok(Planned {
         blocks: Blocks::One(Box::new(block)),

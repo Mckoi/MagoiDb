@@ -25,7 +25,10 @@
 //! 2. **The plan chosen** (on `ix`), at three factors and two budgets, gives the same
 //!    rows wherever the first runs; but where it fails inside a subquery that makes a
 //!    range and the first never ran it, which is counted and must happen
-//!    (assumption 6).
+//!    (assumption 6). So does the plan chosen at the factor of the table's length, and
+//!    the statement planned with the other sections of `docs/sql-heuristics-plan.md` at
+//!    the three factors (its section 13): with none (`Tuning::NONE`), or for a join, whose
+//!    loops as written are planned with none, with every one (`Tuning::ALL`).
 //! 3. **Each correlated subquery of a select item**, run again as a statement with its
 //!    captured values written in as constants for each row of a statement that ran,
 //!    gives the same value.
@@ -44,8 +47,9 @@ use super::oracle::{conjunct, equality, twins};
 use super::support::{ANALYSED_SEED, Facts, SUBJOINED_SEED, check_known, made_joins, subjoined};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
+use crate::sql::exec::Factor;
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1296,7 +1300,7 @@ fn layer(
     tx: &mut Tx<Sim>,
     text: &str,
     choices: &Choices,
-    factor: u64,
+    factor: impl Into<Factor>,
     budget: u64,
 ) -> Result<Vec<Vec<Value>>, Failure> {
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
@@ -1370,7 +1374,7 @@ fn random_statements_against_a_reference() {
     // or a plain `UNION` (`docs/sql-proofs-plan.md`, section 9).
     let mut unread = 0;
     // The statements a subquery in `FROM` was merged in, and carried into.
-    let (mut merged, mut carried) = (0, 0);
+    let (mut merged, mut carried, mut merged_runs) = (0, 0, 0);
     // Check 4's plans that counted a range, the statements whose first and second
     // candidates' plans differed, and the plans run.
     let (mut counted, mut two_candidates, mut picks_ran) = (0, 0, 0);
@@ -1383,6 +1387,10 @@ fn random_statements_against_a_reference() {
     let mut joined_share = Rng::new(SUBJOINED_SEED);
     let (mut subjoined_ran, mut subjoined_met) = (0, 0);
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
+    // Check 2's runs held against the first with the other sections of
+    // `docs/sql-heuristics-plan.md`, and as chosen at the factor of the table's length (its
+    // section 13).
+    let (mut other_tuning, mut measured) = (0, 0);
     let mut kinds = [0usize; 4];
     let count: usize = std::env::var("SUB_ORACLE_N")
         .ok()
@@ -1524,6 +1532,7 @@ fn random_statements_against_a_reference() {
         inferred += usize::from(fired[Rule::Inferred as usize] > 0);
         unread += usize::from(fired[Rule::Holder as usize] > 0);
         merged += usize::from(fired[Rule::FromMerged as usize] > 0);
+        merged_runs += usize::from(fired[Rule::FromMergedRun as usize] > 0);
         carried += usize::from(fired[Rule::Carried as usize] > 0);
         // Two budgets for a join, whose held table they decide.
         let budgets: &[u64] = match &statement {
@@ -1533,8 +1542,9 @@ fn random_statements_against_a_reference() {
         // The plan under `choices` at `factor` and `budget` against the first: the same
         // rows, or a failure inside a subquery that makes a range, which it counts. Where
         // `analysed`, every table is analysed first in the transaction it runs in
-        // (`docs/sql-statistics-plan.md`, section 12).
-        let mut against_first = |choices: &Choices, factor: u64, budget: u64, analysed: bool| {
+        // (`docs/sql-statistics-plan.md`, section 12). Gives whether it was held against the
+        // first, which ran.
+        let mut against_first = |choices: &Choices, factor: Factor, budget: u64, analysed: bool| {
             let mut tx = db.begin().unwrap();
             if analysed {
                 let analyze = sql::prepare("ANALYZE").unwrap();
@@ -1548,10 +1558,10 @@ fn random_statements_against_a_reference() {
                     .map(|_| table_rows(&mut tx, "ix")),
             };
             let Ok(want) = &first else {
-                return;
+                return false;
             };
             let want = sorted(want.clone());
-            let context = format!("{indexed} at {factor}, {budget}, {choices:?}");
+            let context = format!("{indexed} at {factor:?}, {budget}, {choices:?}");
             match got {
                 Ok(got) => assert_eq!(sorted(got), want, "{context}"),
                 Err((what, span)) => {
@@ -1562,17 +1572,35 @@ fn random_statements_against_a_reference() {
                     exceptions += 1;
                 }
             }
+            true
         };
-        for factor in [0, 16, u64::MAX] {
+        let fixed = [0, 16, u64::MAX].map(Factor::Fixed);
+        for factor in fixed {
             for &budget in budgets {
                 against_first(&chosen, factor, budget, false);
+            }
+        }
+        // As chosen at the factor of the table's length, and with the sections of
+        // `docs/sql-heuristics-plan.md` the choices leave out at three factors (its section
+        // 13): none for one source, every one for a join, whose loops as written are planned
+        // with none.
+        let other = Choices {
+            tuning: Some(if joined { Tuning::ALL } else { Tuning::NONE }),
+            ..chosen.clone()
+        };
+        for &budget in budgets {
+            measured += usize::from(against_first(&chosen, Factor::Measured, budget, false));
+        }
+        for factor in fixed {
+            for &budget in budgets {
+                other_tuning += usize::from(against_first(&other, factor, budget, false));
             }
         }
         // A share planned again after `ANALYZE`, as chosen, at one factor and the budgets.
         if share.one_in(3) {
             note::analysed_reads();
             for &budget in budgets {
-                against_first(&chosen, 16, budget, true);
+                against_first(&chosen, Factor::Fixed(16), budget, true);
             }
             analysed_ran += 1;
             analysed_met += usize::from(note::analysed_reads() > 0);
@@ -1584,7 +1612,7 @@ fn random_statements_against_a_reference() {
             note::rules();
             sql::create_plan_with(&db.begin().unwrap(), &prepared, &Params::new(), &joins).unwrap();
             subjoined_met += usize::from(made_joins(&note::rules()));
-            for factor in [0, 16, u64::MAX] {
+            for factor in fixed {
                 for &budget in budgets {
                     against_first(&joins, factor, budget, false);
                 }
@@ -1614,7 +1642,7 @@ fn random_statements_against_a_reference() {
                 counted += usize::from(pick == Pick::Chosen && note::counts() > 0);
                 plans.push(format!("{:?}", plan.0));
                 for &budget in budgets {
-                    against_first(&picked, 16, budget, false);
+                    against_first(&picked, Factor::Fixed(16), budget, false);
                     picks_ran += 1;
                 }
             }
@@ -1687,6 +1715,15 @@ fn random_statements_against_a_reference() {
     assert!(
         merged > 0,
         "{merged} statements a subquery in FROM was merged in, {carried} carried into"
+    );
+    eprintln!("sub_oracle: {merged_runs} statements a subquery in FROM was merged into a run");
+    eprintln!(
+        "sub_oracle: {other_tuning} runs with the other sections, {measured} at the table's \
+         length"
+    );
+    assert!(
+        other_tuning > 0 && measured > 0,
+        "{other_tuning} runs with the other sections, {measured} at the table's length"
     );
     // Compounds, plain and not, correlated, and with both arms correlated, run many times.
     assert!(unions_met.iter().all(|&k| k > 10), "{unions_met:?}");

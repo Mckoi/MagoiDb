@@ -23,7 +23,7 @@ pub(super) mod index;
 pub(super) mod join;
 pub(super) mod known;
 pub(super) mod numbers;
-mod order;
+pub(in crate::sql) mod order;
 mod proofs;
 pub(super) mod query;
 mod schema;
@@ -543,12 +543,25 @@ pub(in crate::sql) enum Weigh {
 /// it by the factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sql) struct Tuning {
-    /// A row by id priced by the table's length, and a lookup's rows as rows at random
-    /// (section 4, and gate 1's decision 8).
+    /// A row by id priced by the table's length, a lookup's rows the same (section 4; gate
+    /// 2 reversed gate 1's decision 8, a lookup's rows at random).
     pub(in crate::sql) lengths: bool,
     /// A search priced by what it reads, and by the table's length (section 5, and gate 1's
     /// decision 3).
     pub(in crate::sql) searches: bool,
+    /// The ordered read taken only with a margin, its budget and its fallback, and a
+    /// holding candidate picked sorted read sorted (section 6).
+    pub(in crate::sql) ordered: bool,
+    /// A held table's rows priced as held, and a table read again paying a try for each of
+    /// its rows (section 7's first fix).
+    pub(in crate::sql) holds: bool,
+    /// Stage 6's rule widened by statistics: an aggregate, an `IN` and a `NOT IN` where an
+    /// index answers the correlation, and an `EXISTS` and a `NOT EXISTS` whose outer
+    /// columns have many values (section 8).
+    pub(in crate::sql) subjoins: bool,
+    /// A subquery in `FROM` merged into a block run for each row where an index then
+    /// answers an equality to a captured value (section 9).
+    pub(in crate::sql) runs: bool,
 }
 
 impl Tuning {
@@ -556,12 +569,20 @@ impl Tuning {
     pub(in crate::sql) const ALL: Tuning = Tuning {
         lengths: true,
         searches: true,
+        ordered: true,
+        holds: true,
+        subjoins: true,
+        runs: true,
     };
 
     /// Every section off: the prices and choices as they were before the plan.
     pub(in crate::sql) const NONE: Tuning = Tuning {
         lengths: false,
         searches: false,
+        ordered: false,
+        holds: false,
+        subjoins: false,
+        runs: false,
     };
 }
 
@@ -747,17 +768,22 @@ impl fmt::Debug for Target {
     }
 }
 
-/// How a query's rows are read (`docs/index-picking-plan.md`, section 7).
-#[derive(Debug, Clone, PartialEq)]
+/// How a query's rows are read (`docs/index-picking-plan.md`, section 7). Its `Debug` form
+/// is written by hand, an index's `then` left out where there is none, so that a plan's
+/// form is as it was before the heuristics plan.
+#[derive(Clone, PartialEq)]
 pub(super) enum Access {
     /// Every row, in row id order.
     Scan,
     /// The rows of these ranges of the index of this stored name, read as `ids` says.
-    /// No ranges is a query that reads nothing (`a IN ()`).
+    /// No ranges is a query that reads nothing (`a IN ()`). Read in the index's order, an
+    /// ordered read the weighing took (`docs/sql-heuristics-plan.md`, section 6) holds its
+    /// budget and its fallback in `then`; every other read holds none.
     Index {
         index: String,
         ranges: Vec<Range>,
         ids: Ids,
+        then: Option<Box<Then>>,
     },
     /// The rows of the ranges of the index of this stored name that `values` make when
     /// the read opens (`docs/sql-subqueries-plan.md`, section 8), read as `ids` says:
@@ -767,6 +793,62 @@ pub(super) enum Access {
         values: Vec<Template>,
         ids: Ids,
     },
+}
+
+impl Access {
+    /// An index's read of `ranges`, as `ids` says, with no fallback.
+    pub(super) fn index(index: String, ranges: Vec<Range>, ids: Ids) -> Access {
+        Access::Index {
+            index,
+            ranges,
+            ids,
+            then: None,
+        }
+    }
+}
+
+impl fmt::Debug for Access {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Access::Scan => f.write_str("Scan"),
+            Access::Index {
+                index,
+                ranges,
+                ids,
+                then,
+            } => {
+                let mut s = f.debug_struct("Index");
+                s.field("index", index)
+                    .field("ranges", ranges)
+                    .field("ids", ids);
+                if let Some(then) = then {
+                    s.field("then", then);
+                }
+                s.finish()
+            }
+            Access::Made { index, values, ids } => f
+                .debug_struct("Made")
+                .field("index", index)
+                .field("values", values)
+                .field("ids", ids)
+                .finish(),
+        }
+    }
+}
+
+/// What an ordered read the weighing took does past its budget
+/// (`docs/sql-heuristics-plan.md`, section 6): it gives up after `budget` rows read by id,
+/// `EXPECTED_TIMES` times the rows it was expected to read, or sooner where the table's
+/// length gives a smaller budget (`n / factor`), and reads instead the cheapest read sorted
+/// the weighing costed: these ranges of the index of this name, every id sorted, the rows
+/// `filter` keeps, the conjuncts those ranges leave. Under a factor a test gives, the
+/// budget is that factor's alone, and the fallback is read whenever the read gives up.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Then {
+    pub(super) budget: u64,
+    pub(super) index: String,
+    pub(super) ranges: Vec<Range>,
+    pub(super) filter: Option<Bound>,
 }
 
 /// What a plan needs of the row ids an index's ranges give (section 7;

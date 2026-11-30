@@ -831,6 +831,9 @@ fn drop_source(block: &mut Block, t: usize) {
     block.sources.remove(t);
     block.joined.remove(t);
     block.starts.remove(t);
+    if t < block.merged_runs.len() {
+        block.merged_runs.remove(t);
+    }
     for s in &mut block.starts[t..] {
         *s -= width;
     }

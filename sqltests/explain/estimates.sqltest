@@ -58,14 +58,13 @@ test a-join {
     @columns plan TEXT
     @rows ordered {
         'join'
-        '  search users AS u'
+        '  scan orders AS o'
+        '    estimate: 6 rows read (guessed), 6 kept, cost 6'
+        '  hold users AS u'
         '    index users_age: age = 30'
-        '    ids: sorted'
-        '    estimate: 4 rows read (guessed), 4 kept, cost 15'
-        '  hold orders AS o'
         '    joining: o.user_id = u.id'
-        '    estimate: for 4 outer rows, 6 rows held (guessed), 2 kept, cost 14'
-        '  estimate: 6 rows, cost 29'
+        '    estimate: for 6 outer rows, 4 rows held (guessed), 1 kept, cost 24'
+        '  estimate: 6 rows, cost 30'
         'output: name TEXT = u.name, total INTEGER = o.total'
     }
 }

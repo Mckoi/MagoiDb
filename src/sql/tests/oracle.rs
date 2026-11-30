@@ -22,6 +22,12 @@
 //! - **Where the scan fails, the index plan** fails with an error the reference gives
 //!   for some row, or gives exactly the rows whose `WHERE` is TRUE, none of them a row
 //!   whose outputs fail.
+//! - **As chosen at the factor of the table's length, and with no section of the
+//!   heuristics plan on** (`docs/sql-heuristics-plan.md`, section 13): the plan the
+//!   planner made run as made under `Factor::Measured`, and the statement planned with
+//!   `Tuning::NONE` run as made at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`, each
+//!   by the two rules above in the scan's order: a scan, or `Any`, which reads its ids in
+//!   row id order at every factor.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -32,11 +38,11 @@ use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::exec::{self, Factor, WALK_FACTOR};
 use crate::sql::expr::Bound;
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::plan::index::conjuncts;
-use crate::sql::plan::{Access, Choices, Counts, Ids, Node, Pick, Plan};
+use crate::sql::plan::{Access, Choices, Counts, Ids, Node, Pick, Plan, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -584,6 +590,10 @@ struct Seen {
     /// 12), and those whose plan read a table's rows from its statistics.
     analysed_ran: usize,
     analysed_met: usize,
+    /// Runs of a statement planned with no section of `docs/sql-heuristics-plan.md` on, and
+    /// of a plan as chosen at the factor of the table's length (its section 13).
+    untuned: usize,
+    measured: usize,
 }
 
 /// The plan of `prepared` under `Counts::Always`, its read picked by `pick` (by cost, every
@@ -627,6 +637,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
         })
         .collect();
     let indexes = indexes();
+    let untuned = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
     let mut seen = Seen::default();
     for _ in 0..1_000 {
         let mut g = Gen { rng: &mut rng };
@@ -665,6 +679,46 @@ fn an_index_plan_gives_what_the_scan_gives() {
             *seen += usize::from(fired > 0);
         }
         super::support::check_text(&plan);
+        let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
+        let in_scan_order: Vec<Vec<Value>> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Outcome::Kept(row) => Some(row.clone()),
+                _ => None,
+            })
+            .collect();
+        // A row whose `WHERE` is TRUE and whose outputs fail.
+        let outputs_fail = rows.iter().zip(&outcomes).any(|(row, o)| {
+            matches!(o, Outcome::Fails(_))
+                && model::keeps(&model::filter_conjuncts(&filter), row).unwrap_or(false)
+        });
+        // Section 9's rule, for rows given in the order `kept` is in.
+        let fits = |got: &model::Rows, kept: &Vec<Vec<Value>>| match (&scan, got) {
+            (Ok(_), Ok(rows)) => rows == kept,
+            (Ok(_), Err(_)) => false,
+            (Err(_), Err(f)) => outcomes.contains(&Outcome::Fails(*f)),
+            (Err(_), Ok(rows)) => rows == kept && !outputs_fail,
+        };
+        // As chosen at the factor of the table's length, and with no section of
+        // `docs/sql-heuristics-plan.md` on at three factors (its section 13), each plan as
+        // made, against the scan by section 9's rule: a scan, or `Any`, in row id order.
+        let none = sql::create_plan_with(&tx, &prepared, &Params::new(), &untuned).unwrap();
+        super::support::check_text(&none);
+        for (made, tuning, factor) in [
+            (&plan, None, Factor::Measured),
+            (&none, Some(Tuning::NONE), Factor::Fixed(0)),
+            (&none, Some(Tuning::NONE), Factor::Fixed(WALK_FACTOR)),
+            (&none, Some(Tuning::NONE), Factor::Fixed(u64::MAX)),
+        ] {
+            let made = Plan(made.0.clone(), crate::sql::plan::Explain::No);
+            let got = result(exec::run_with(&mut tx, made, factor), &on_index);
+            assert!(
+                fits(&got, &in_scan_order),
+                "{on_index}, {tuning:?} at {factor:?}: {got:?}"
+            );
+            seen.untuned += usize::from(tuning.is_some());
+            seen.measured += usize::from(factor == Factor::Measured);
+        }
         let index = match access_of(&plan) {
             Access::Scan => None,
             Access::Index { index, ranges, .. } => {
@@ -706,30 +760,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
             seen.booleans_through_an_index += 1;
             seen.booleans_left_the_filter += usize::from(left);
         }
-        let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
-        let in_scan_order: Vec<Vec<Value>> = outcomes
-            .iter()
-            .filter_map(|o| match o {
-                Outcome::Kept(row) => Some(row.clone()),
-                _ => None,
-            })
-            .collect();
         let mut in_order = in_scan_order.clone();
         in_index_order(&mut in_order, &index, &by_id);
         let mut in_reverse = in_order.clone();
         in_reverse.reverse();
-        // A row whose `WHERE` is TRUE and whose outputs fail.
-        let outputs_fail = rows.iter().zip(&outcomes).any(|(row, o)| {
-            matches!(o, Outcome::Fails(_))
-                && model::keeps(&model::filter_conjuncts(&filter), row).unwrap_or(false)
-        });
-        // Section 9's rule, for rows given in the order `kept` is in.
-        let fits = |got: &model::Rows, kept: &Vec<Vec<Value>>| match (&scan, got) {
-            (Ok(_), Ok(rows)) => rows == kept,
-            (Ok(_), Err(_)) => false,
-            (Err(_), Err(f)) => outcomes.contains(&Outcome::Fails(*f)),
-            (Err(_), Ok(rows)) => rows == kept && !outputs_fail,
-        };
         let (scan_order, index_order) = (&in_scan_order, &in_order);
         let reverse_order = &in_reverse;
         let reads: [Read<'_>; 7] = [
@@ -854,6 +888,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
         seen.analysed_ran > 100 && seen.analysed_met > 30,
         "{seen:?}"
     );
+    assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
     facts.require("oracle", &["not null"]);
 }
 

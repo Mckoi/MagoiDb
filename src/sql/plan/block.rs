@@ -75,6 +75,18 @@ pub(in crate::sql) struct Block {
     /// a compound so itself. Set before its pass, where the proofs are on: its `DISTINCT`
     /// is then not proved away, and a subquery in its `FROM` keeps its sort keys.
     pub(in crate::sql) ordered: bool,
+    /// For each source, whether a merge into the block, which runs for each row, brought it
+    /// (`docs/sql-heuristics-plan.md`, section 9), so that stage 6's rule (1) passes over
+    /// its read; none where nothing was so merged. Kept in step with the sources by every
+    /// later change of them.
+    pub(in crate::sql) merged_runs: Vec<bool>,
+}
+
+impl Block {
+    /// Whether a merge into the block, run for each row, brought its source at `s`.
+    pub(in crate::sql) fn merged_run(&self, s: usize) -> bool {
+        self.merged_runs.get(s).copied().unwrap_or(false)
+    }
 }
 
 /// A query bound: one block, or a compound's arms and what is over them.
@@ -290,7 +302,10 @@ fn read_marked<C: Connector>(
     let mut copy = None;
     let node = read_block(cx, *block, done, false, false, true, Some(&mut copy))?;
     if let Some(copy) = copy {
-        marked.copies.push((id, copy));
+        // Stage 6's rule (1), passing over the reads of the tables a merge into the block
+        // brought (`docs/sql-heuristics-plan.md`, section 9).
+        let answers = sub::answers_past_merged(&node, &copy);
+        marked.copies.push((id, copy, answers));
     }
     Ok(node)
 }
@@ -804,7 +819,7 @@ pub(super) fn node_parts<'a>(
             group,
             ..
         } => {
-            access_parts(a, subqueries);
+            access_parts(a, bounds, subqueries);
             bounds.extend(filter.as_ref());
             tail_parts(output, order, group.as_deref(), bounds);
             source_parts(s, nodes, into_from)
@@ -826,7 +841,7 @@ pub(super) fn node_parts<'a>(
                         filter,
                         joining,
                     } => {
-                        access_parts(a, subqueries);
+                        access_parts(a, bounds, subqueries);
                         bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
                     }
                     Reading::Lookup {
@@ -865,7 +880,7 @@ pub(super) fn node_parts<'a>(
             order,
             ..
         } => {
-            access_parts(a, subqueries);
+            access_parts(a, bounds, subqueries);
             bounds.extend(filter.as_ref());
             bounds.extend(set.iter().map(|(_, b)| b));
             bounds.extend(order.iter().map(|k| &k.value));
@@ -877,7 +892,7 @@ pub(super) fn node_parts<'a>(
             order,
             ..
         } => {
-            access_parts(a, subqueries);
+            access_parts(a, bounds, subqueries);
             bounds.extend(filter.as_ref());
             bounds.extend(order.iter().map(|k| &k.value));
             true
@@ -903,10 +918,19 @@ fn source_parts<'a>(source: &'a Source, nodes: &mut Vec<&'a Node>, into_from: bo
     }
 }
 
-/// The subqueries a read's templates hold, for [`node_parts`].
-fn access_parts<'a>(access: &'a Access, subqueries: &mut Vec<&'a Subquery>) {
-    if let Access::Made { values, .. } = access {
-        template_parts(values, subqueries);
+/// The subqueries a read's templates hold, and its fallback's filter
+/// (`docs/sql-heuristics-plan.md`, section 6), for [`node_parts`].
+fn access_parts<'a>(
+    access: &'a Access,
+    bounds: &mut Vec<&'a Bound>,
+    subqueries: &mut Vec<&'a Subquery>,
+) {
+    match access {
+        Access::Made { values, .. } => template_parts(values, subqueries),
+        Access::Index {
+            then: Some(then), ..
+        } => bounds.extend(then.filter.as_ref()),
+        Access::Index { .. } | Access::Scan => {}
     }
 }
 

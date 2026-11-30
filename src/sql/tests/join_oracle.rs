@@ -26,6 +26,11 @@
 //!   table); and the statement as the planner chooses it, the proofs on, its lengths read
 //!   and random, against the order written held, as sets, wherever both run, for a
 //!   statement whose rows do not rest on their order (the proofs' section 19).
+//! - **As chosen at every factor** (`docs/sql-heuristics-plan.md`, section 13): the fifth
+//!   check's statement as the planner chooses it, its lengths read, also at a factor of 0
+//!   and of `u64::MAX` and at the factor of the table's length, and planned with no section
+//!   of that plan on (`Tuning::NONE`) at the three factors, against the order written
+//!   held, as sets, wherever both run.
 //! - **Conditions inferred** (`docs/sql-conditions-plan.md`, section 8): one time in two, a
 //!   column equal to the same column of another source, a chain of three now and then,
 //!   with a condition of constants beside it, in the `WHERE` or in an `ON` of each kind
@@ -45,8 +50,8 @@ use super::support::{
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, LoopOrder, Node, Pick, Reading, Reads, Rewrites};
+use crate::sql::exec::{self, Factor, HOLD_BYTES, WALK_FACTOR};
+use crate::sql::plan::{Choices, Counts, LoopOrder, Node, Pick, Reading, Reads, Rewrites, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1217,6 +1222,11 @@ struct Seen {
     /// rows from its statistics.
     analysed_against_written: usize,
     analysed_met: usize,
+    /// Runs held against the order written planned with no section of
+    /// `docs/sql-heuristics-plan.md` on, and as chosen at the factor of the table's length
+    /// (its section 13).
+    untuned: usize,
+    measured: usize,
 }
 
 /// The reads of check 2: lookups and the reads chosen, at three factors and three
@@ -1280,6 +1290,11 @@ fn a_join_gives_what_its_reference_gives() {
     // (`docs/sql-subquery-joins-plan.md`, section 18), and those a rule fired on.
     let mut joined_share = Rng::new(SUBJOINED_SEED);
     let (mut subjoined_ran, mut subjoined_met) = (0, 0);
+    let as_chosen = Choices::default();
+    let untuned = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
     let mut seen = Seen::default();
     for round in 0..700 {
         let mut g = Gen { rng: &mut rng };
@@ -1583,6 +1598,31 @@ fn a_join_gives_what_its_reference_gives() {
                     _ => {}
                 }
             }
+            // As chosen at the other two factors and at the factor of the table's length, and
+            // with no section of `docs/sql-heuristics-plan.md` on at three factors (its section
+            // 13): against the order written, as check 5 holds the loops chosen.
+            for (choices, factor) in [
+                (&as_chosen, Factor::Fixed(0)),
+                (&as_chosen, Factor::Fixed(u64::MAX)),
+                (&as_chosen, Factor::Measured),
+                (&untuned, Factor::Fixed(0)),
+                (&untuned, Factor::Fixed(WALK_FACTOR)),
+                (&untuned, Factor::Fixed(u64::MAX)),
+            ] {
+                let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), choices).unwrap();
+                super::support::check_text(&plan);
+                let got = result(exec::run_held(&mut tx, plan, factor, HOLD_BYTES), &text);
+                if let (Ok(a), Ok(b)) = (&got, &written) {
+                    let tuning = choices.tuning;
+                    assert_eq!(
+                        sorted(a.clone()),
+                        sorted(b.clone()),
+                        "{text}: {tuning:?} at {factor:?}"
+                    );
+                    seen.untuned += usize::from(tuning.is_some());
+                    seen.measured += usize::from(factor == Factor::Measured);
+                }
+            }
             // Check 6 (`docs/sql-counts-plan.md`, section 12): every other statement planned
             // with its tables' ranges counted whatever their length, each table's read
             // picked by cost and then as each of its first four candidates, against the
@@ -1733,5 +1773,6 @@ fn a_join_gives_what_its_reference_gives() {
         seen.analysed_against_written > 50 && seen.analysed_met > 30,
         "{seen:?}"
     );
+    assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
     facts.require("join_oracle", &["not null", "unique", "one row", "order"]);
 }
