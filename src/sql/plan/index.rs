@@ -45,7 +45,7 @@ use std::ops::Bound as Edge;
 
 use sqlparse::ast::LogicalOp;
 
-use super::choose::SEARCH;
+use super::choose::{self, SEARCH};
 use super::estimate::Read;
 use super::{Access, Ids, Range};
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Index, Table, Type, Value};
@@ -79,6 +79,9 @@ pub(in crate::sql) struct Picked {
 pub(in crate::sql) struct Reach {
     pub(in crate::sql) answered: Vec<usize>,
     pub(in crate::sql) ranges: usize,
+    /// The columns of the key its searches compare (`docs/sql-heuristics-plan.md`,
+    /// section 5): the most of any of its ranges' bounded ends.
+    pub(in crate::sql) columns: usize,
     pub(in crate::sql) unique: bool,
     pub(in crate::sql) set: Option<(usize, f64)>,
     /// What its ranges hold to points, where statistics can give its rows
@@ -168,6 +171,7 @@ pub(in crate::sql) fn pick_at(
     let reach = Reach {
         answered: walk.answered.clone(),
         ranges: ranges.len(),
+        columns: key_columns(&ranges),
         unique,
         set: None,
         pointed,
@@ -206,6 +210,7 @@ fn made_pick(
     let reach = Reach {
         answered: looked.answered.clone(),
         ranges: looked.ranges,
+        columns: looked.columns,
         unique: looked.unique,
         set,
         pointed: looked.pointed.clone(),
@@ -1639,12 +1644,27 @@ pub(in crate::sql) enum Form {
 
 /// A usable conjunct of a later table (section 9): the position of its column among the
 /// table's columns, what it gives there before the values are in, and whether it leaves
-/// the filter when the walk takes it.
-#[derive(Debug, Clone, PartialEq)]
+/// the filter when the walk takes it; and for a set or a row set, what a search of its
+/// index reads, for the rule of the set when the read opens
+/// (`docs/sql-heuristics-plan.md`, section 5): `None` where the plan's section is off,
+/// the rule then pricing a search at `SEARCH`. Its `Debug` form leaves that out, as the
+/// form before it, which the tests cut, had it.
+#[derive(Clone, PartialEq)]
 pub(in crate::sql) struct Template {
     pub(in crate::sql) column: usize,
     pub(in crate::sql) form: Form,
     pub(in crate::sql) leaves: bool,
+    pub(in crate::sql) search: Option<choose::Searched>,
+}
+
+impl std::fmt::Debug for Template {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Template")
+            .field("column", &self.column)
+            .field("form", &self.form)
+            .field("leaves", &self.leaves)
+            .finish()
+    }
 }
 
 impl Template {
@@ -1741,6 +1761,7 @@ pub(in crate::sql) fn template(
             column: u.column,
             form: Form::Gives(u.gives),
             leaves: u.leaves,
+            search: None,
         });
     }
     let n = columns.len();
@@ -1817,6 +1838,7 @@ pub(in crate::sql) fn template(
                     by: by.clone(),
                 },
                 leaves: false,
+                search: None,
             });
         }
         // `c op ANY (subquery)` or `c op ALL (subquery)` (`docs/sql-quantified-plan.md`,
@@ -1856,6 +1878,7 @@ pub(in crate::sql) fn template(
                     by: by.clone(),
                 },
                 leaves: false,
+                search: None,
             });
         }
         Bound::Quantified { operand, rest: q }
@@ -1883,6 +1906,7 @@ pub(in crate::sql) fn template(
         column,
         form,
         leaves: true,
+        search: None,
     })
 }
 
@@ -1926,6 +1950,10 @@ struct Shape {
     ranges: usize,
     /// Whether it takes a set, whose column ends the walk.
     set: bool,
+    /// The columns of the key its searches compare (`docs/sql-heuristics-plan.md`, section
+    /// 5): its columns with points, then a set's one column, a row set's run of the index's
+    /// columns, or the most of its bounds' keys (a row bound's cut as the walk cuts it).
+    columns: usize,
 }
 
 /// The shape of `index`'s walk over `templates`: as [`walk`], a column's points counted
@@ -1947,8 +1975,11 @@ fn shape(
         answered: Vec::new(),
         ranges: 1,
         set: false,
+        columns: 0,
     };
     let at = positions(index, columns);
+    // The columns a key holds past the points.
+    let mut past = 0;
     for (j, &c) in at.iter().enumerate() {
         let Some(c) = c else {
             break;
@@ -1985,13 +2016,28 @@ fn shape(
         // A set, or a row set that holds the column.
         let set = (templates.iter().enumerate())
             .find(|(_, t)| t.as_ref().is_some_and(|t| t.is_set_of(c)));
-        if let Some((i, _)) = set {
+        if let Some((i, t)) = set {
             shape.lower = true;
             shape.upper = true;
             shape.set = true;
             shape.taken.push(i);
+            // A row set's complete rows are points of the run of the index's columns from
+            // here that are the row's (`ranges_for`).
+            past = match &t.as_ref().expect("a set's template").form {
+                Form::RowSet { columns: row, .. } => run_of(&at, j, row).len(),
+                _ => 1,
+            };
             break;
         }
+        // A row bound's run: its first column and the index's next ones, as far as they are
+        // the row's next.
+        let run = |row: &RowBound| {
+            1 + (row.rest.iter().zip(&at[j + 1..]))
+                .take_while(|(r, c)| Some(**r) == **c)
+                .count()
+        };
+        // Its key cut to the run, as the walk's `row_place` cuts it.
+        let width = |row: &RowBound| run(row).min(row.key.len());
         for (i, t) in on_column() {
             let (lower, upper) = t.bounds();
             // Row points are not taken here: they stay in the filter.
@@ -2001,23 +2047,23 @@ fn shape(
             shape.lower |= lower;
             shape.upper |= upper;
             shape.taken.push(i);
-            // A row bound leaves only where the index's next columns take its whole key.
-            let whole = match &t.form {
-                Form::Gives(Gives::Row(row)) => {
-                    let run = 1
-                        + (row.rest.iter().zip(&at[j + 1..]))
-                            .take_while(|(r, c)| Some(**r) == **c)
-                            .count();
-                    row.key.len() <= run
+            let (key, whole) = match &t.form {
+                Form::Gives(Gives::Row(row)) => (width(row), row.key.len() <= run(row)),
+                Form::Gives(Gives::RowBetween(both)) => {
+                    let [lower, upper] = &**both;
+                    (width(lower).max(width(upper)), false)
                 }
-                _ => true,
+                _ => (1, true),
             };
+            past = past.max(key);
+            // A row bound leaves only where the index's next columns take its whole key.
             if t.leaves && whole {
                 shape.answered.push(i);
             }
         }
         break;
     }
+    shape.columns = shape.points + past;
     shape.answered.sort_unstable();
     let took = shape.points > 0 || shape.lower || shape.upper;
     took.then_some(shape)
@@ -2041,11 +2087,28 @@ pub(in crate::sql) struct Looked {
     pub(in crate::sql) unique: bool,
     /// The most ranges, a set's not counted.
     pub(in crate::sql) ranges: usize,
+    /// The columns of the key its searches compare: its columns with points, then a set's
+    /// one column, a row set's run, or the most of its bounds' keys
+    /// (`docs/sql-heuristics-plan.md`, section 5).
+    pub(in crate::sql) columns: usize,
     /// Whether it reads a set's points.
     pub(in crate::sql) set: bool,
     /// What its ranges hold to points, as [`Reach::pointed`] has it, the places among
     /// the conjuncts it was looked at over: none with a set.
     pub(in crate::sql) pointed: Option<Pointed>,
+}
+
+/// The columns of the key the searches of `ranges` compare (`docs/sql-heuristics-plan.md`,
+/// section 5): the most of any bounded end's key.
+pub(in crate::sql) fn key_columns(ranges: &[Range]) -> usize {
+    let width = |end: &std::ops::Bound<Vec<Value>>| match end {
+        std::ops::Bound::Included(key) | std::ops::Bound::Excluded(key) => key.len(),
+        std::ops::Bound::Unbounded => 0,
+    };
+    (ranges.iter())
+        .map(|r| width(&r.from).max(width(&r.to)))
+        .max()
+        .unwrap_or(0)
 }
 
 /// The index a lookup of `table`, whose columns start at `start` in the joined row,
@@ -2123,6 +2186,7 @@ fn best(
         answered: shape.answered,
         unique: rank.unique_whole,
         ranges: shape.ranges,
+        columns: shape.columns,
         set: shape.set,
         pointed,
     })
@@ -2151,6 +2215,56 @@ enum Instance {
     Always,
 }
 
+/// What a search of a set's points costs, for the rule of the set
+/// (`docs/sql-heuristics-plan.md`, section 5): by what it reads and the table's `length`,
+/// as the length is when the read opens, where the plan priced it; else [`SEARCH`].
+fn set_search(search: Option<choose::Searched>, length: f64) -> f64 {
+    match search {
+        Some(searched) => choose::searched(searched, length),
+        None => SEARCH,
+    }
+}
+
+/// What a search of a set's or a row set's points reads, put in each such template of
+/// `templates`, a read of `index` of `table` (`docs/sql-heuristics-plan.md`, section 5):
+/// the key's columns those [`ranges_for`] searches, the points before the set and the
+/// set's column, or a row set's run of the index's columns from there, `rows_a_value` the
+/// rows of a value of the index's first column. The planner calls it where the section is
+/// on.
+pub(in crate::sql) fn price_sets(
+    templates: &mut [Template],
+    table: &Table,
+    index: &str,
+    rows_a_value: f64,
+) {
+    let Some(ix) = table.indexes().find(|ix| ix.name() == index) else {
+        return;
+    };
+    let at = positions(ix, table.columns());
+    // The points before a set: each first column of the index a template gives points on,
+    // as `shape` takes them.
+    let before = (at.iter())
+        .take_while(|c| {
+            c.is_some_and(|c| (templates.iter()).any(|t| t.column == c && t.gives_points()))
+        })
+        .count();
+    for t in templates.iter_mut() {
+        let width = match &t.form {
+            Form::Set { .. } => (at.iter().position(|&c| c == Some(t.column))).map(|p| p + 1),
+            Form::RowSet { columns: row, .. } => {
+                let run = run_of(&at, before, row).len();
+                (run > 0).then_some(before + run)
+            }
+            _ => None,
+        };
+        if let Some(width) = width {
+            t.search = table
+                .search_reads(index, width)
+                .map(|reads| (reads, rows_a_value));
+        }
+    }
+}
+
 /// The ranges of `index`, of a table of `columns`, that `templates` (a [`Looked`]'s or a
 /// made read's) make when the read opens: with the values of `row`, the joined row, for
 /// an outer column; of `env` for a captured value; a scalar subquery's and a set run
@@ -2170,7 +2284,7 @@ pub(in crate::sql) fn ranges_for(
     let mut row_set = None;
     for t in templates {
         if let Form::Set { subquery, by } = &t.form {
-            set = Some((t.column, subquery, by));
+            set = Some((t.column, subquery, by, t.search));
             continue;
         }
         if let Form::RowSet {
@@ -2179,7 +2293,7 @@ pub(in crate::sql) fn ranges_for(
             by,
         } = &t.form
         {
-            row_set = Some((set_columns, subquery, by));
+            row_set = Some((set_columns, subquery, by, t.search));
             continue;
         }
         // A conjunct TRUE for every row is left out of the walk, as one no index answers.
@@ -2191,7 +2305,7 @@ pub(in crate::sql) fn ranges_for(
     }
     let collations = env.collations;
     let mut walk = walk(index, columns, &usable, collations);
-    if let Some((c, subquery, by)) = set {
+    if let Some((c, subquery, by, search)) = set {
         let column = &columns[c];
         let at = (index.columns().iter())
             .position(|name| name == column.name())
@@ -2218,7 +2332,8 @@ pub(in crate::sql) fn ranges_for(
             points.sort_by(order);
             points.dedup_by(|a, b| order(a, b) == Ordering::Equal);
             let ranges = (walk.as_ref().map_or(1, Walk::ranges_count)).saturating_mul(points.len());
-            if (ranges as f64) * SEARCH < length()? as f64 {
+            let length = length()? as f64;
+            if (ranges as f64) * set_search(search, length) < length {
                 let walk = walk.get_or_insert_with(Walk::empty);
                 walk.points.push(points);
             }
@@ -2227,7 +2342,7 @@ pub(in crate::sql) fn ranges_for(
     // A row set (`docs/sql-row-values-plan.md`, section 7): its complete rows as points
     // of several columns on the run of the index's columns, after the walk's points,
     // that are the row's; read by the rule of the set, and else left out.
-    if let Some((set_columns, subquery, by)) = row_set {
+    if let Some((set_columns, subquery, by, search)) = row_set {
         let before = walk.as_ref().map_or(0, |w| w.points.len());
         let open = walk
             .as_ref()
@@ -2249,7 +2364,8 @@ pub(in crate::sql) fn ranges_for(
             });
             let keys = on_run(cut_rows, &run, &at, before, columns, collations);
             let ranges = (walk.as_ref().map_or(1, Walk::ranges_count)).saturating_mul(keys.len());
-            if (ranges as f64) * SEARCH < length()? as f64 {
+            let length = length()? as f64;
+            if (ranges as f64) * set_search(search, length) < length {
                 let order = |k: usize, a: &Value, b: &Value| {
                     let column = &columns[at[before + k].expect("a run's column is the index's")];
                     collations

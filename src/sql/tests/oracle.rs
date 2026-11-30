@@ -737,9 +737,11 @@ fn an_index_plan_gives_what_the_scan_gives() {
             (Ids::Sorted, u64::MAX, &[scan_order]),
             (Ids::InIndexOrder, WALK_FACTOR, &[index_order]),
             (Ids::InReverseOrder, WALK_FACTOR, &[reverse_order]),
-            (Ids::Any, 0, &[index_order]),
+            // `Any` in row id order by id as well (`docs/sql-heuristics-plan.md`, gate 1's
+            // decision 9).
+            (Ids::Any, 0, &[scan_order]),
             (Ids::Any, u64::MAX, &[scan_order]),
-            (Ids::Any, WALK_FACTOR, &[index_order, scan_order]),
+            (Ids::Any, WALK_FACTOR, &[scan_order]),
         ];
         for (ids, factor, orders) in reads {
             let mut plan = Plan(plan.0.clone(), crate::sql::plan::Explain::No);

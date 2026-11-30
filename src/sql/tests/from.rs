@@ -1258,8 +1258,9 @@ fn conditions_carried_in() {
 /// The mark (section 3, assumption 23): a block whose order reaches a value, of one table
 /// with no sort key, reads in row id order: two a merge left so, under a grouping and a
 /// `LIMIT`; and one that stays, held in a join under a grouping. The row shown is the
-/// reference's at each factor; without the merges, at a factor that reads by id, the
-/// index's.
+/// reference's at each factor, and without the merges too: a read by id gave the index's
+/// order there before the heuristics plan's gate 1, whose decision 9 reads every id in
+/// row id order (`docs/sql-heuristics-plan.md`).
 #[test]
 fn an_ordered_block_of_one_table_reads_in_row_id_order() {
     let (_c, _magoi, db) = setup_tables("sql_from_mark");
@@ -1309,6 +1310,6 @@ fn an_ordered_block_of_one_table_reads_in_row_id_order() {
         }
         assert!(late(rows_by(&mut tx, text, &reference(), 0)), "{text}");
         let rows = rows_by(&mut tx, text, &unmerged(), 0);
-        assert!(!late(rows), "{text}: without the merges");
+        assert!(late(rows), "{text}: without the merges");
     }
 }

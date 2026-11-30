@@ -25,14 +25,14 @@
 
 use std::ops::ControlFlow;
 
-use super::{by_id, get, keeps, made, no_row, note};
+use super::{Factor, Span, by_id, get, keeps, made, no_row, note};
 use crate::magoi::{self, Connector};
 use crate::model::tables::{Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::eval::Env;
 use crate::sql::names;
 use crate::sql::plan::index::{Made, ranges_for};
-use crate::sql::plan::{Access, Fill, Ids, Range, Reading, Source, Step};
+use crate::sql::plan::{Access, Fill, Range, Reading, Source, Step};
 
 /// The bytes a held row is counted as taking: a fixed number for each value, and the
 /// bytes of a TEXT or a BLOB.
@@ -58,7 +58,7 @@ pub(super) fn rows<C: Connector>(
     steps: &[Step],
     fills: &[Fill],
     env: Env<'_>,
-    factor: u64,
+    factor: Factor,
     budget: u64,
     mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
@@ -176,7 +176,7 @@ struct Loops<'a, C: Connector> {
     steps: &'a [Step],
     fills: &'a [Fill],
     env: Env<'a>,
-    factor: u64,
+    factor: Factor,
     /// The bytes the held tables may still take.
     left: u64,
     states: Vec<State<'a>>,
@@ -196,7 +196,7 @@ impl<'a, C: Connector> Loops<'a, C> {
         steps: &'a [Step],
         fills: &'a [Fill],
         env: Env<'a>,
-        factor: u64,
+        factor: Factor,
         budget: u64,
     ) -> Self {
         let states: Vec<State<'a>> = steps
@@ -336,7 +336,7 @@ impl<'a, C: Connector> Loops<'a, C> {
                     Made::Nothing => Ok(Cursor::Empty),
                     Made::Scan => Ok(Cursor::Stream(Stream::Scan(Box::new(tx.rows(table, 0)?)))),
                     Made::Ranges(ranges) => {
-                        let stream = self.ids(q, table, index, &ranges, Ids::Sorted)?;
+                        let stream = self.ids(q, table, index, &ranges)?;
                         Ok(Cursor::Stream(stream))
                     }
                 }
@@ -390,16 +390,16 @@ impl<'a, C: Connector> Loops<'a, C> {
                 let rows = self.env.subqueries.derived(derived)?;
                 Ok(Stream::Made(Vec::clone(&rows).into_iter()))
             }
-            (Source::Table(table, _), Access::Index { index, ranges, ids }) => {
-                self.ids(q, table, index, ranges, *ids)
+            (Source::Table(table, _), Access::Index { index, ranges, .. }) => {
+                self.ids(q, table, index, ranges)
             }
             // Made when the read opens: of the joined row as it stands, and of the run.
-            (Source::Table(table, _), Access::Made { index, values, ids }) => {
+            (Source::Table(table, _), Access::Made { index, values, .. }) => {
                 let env = self.env;
                 match made(tx, table, index, values, &self.row, &env)? {
                     Made::Nothing => Ok(Stream::Empty),
                     Made::Scan => Ok(Stream::Scan(Box::new(tx.rows(table, 0)?))),
-                    Made::Ranges(ranges) => self.ids(q, table, index, &ranges, *ids),
+                    Made::Ranges(ranges) => self.ids(q, table, index, &ranges),
                 }
             }
             (
@@ -411,25 +411,28 @@ impl<'a, C: Connector> Loops<'a, C> {
         }
     }
 
-    /// The rows of the ranges of `index` of step `q`'s table: their ids gathered, then
-    /// read each by its id or by a walk, as [`by_id`] says of the table's length, read
-    /// once a statement; sorted first for `Ids::Sorted`, which the planner asks of every
-    /// read of a join, and for a walk.
+    /// The rows of the ranges of `index` of step `q`'s table: their ids gathered and
+    /// sorted, then read each by its id or by a walk, as [`by_id`] says of the walk they
+    /// would make ([`Span`]) and the factor of the table's length, read once a statement:
+    /// in row id order either way (`docs/sql-heuristics-plan.md`, section 3 and gate 1's
+    /// decision 9).
     fn ids(
         &mut self,
         q: usize,
         table: &'a Table,
         index: &str,
         ranges: &[Range],
-        order: Ids,
     ) -> Result<Stream<'a>, Error> {
         let tx = self.tx;
         let mut ids = Vec::new();
+        let mut span = Span::default();
         for range in ranges {
             let from = range.from.as_ref().map(Vec::as_slice);
             let to = range.to.as_ref().map(Vec::as_slice);
             for id in tx.index_range(table, index, from, to)? {
-                ids.push(id?);
+                let id = id?;
+                span.take(id);
+                ids.push(id);
             }
         }
         if ids.is_empty() {
@@ -443,14 +446,15 @@ impl<'a, C: Connector> Loops<'a, C> {
                 length
             }
         };
-        let by_id = by_id(ids.len() as u64, length, self.factor);
-        if order == Ids::Sorted || !by_id {
-            ids.sort_unstable();
-            debug_assert!(
-                ids.windows(2).all(|w| w[0] < w[1]),
-                "the ranges of a plan overlap"
-            );
-        }
+        let factor = self.factor.at(length);
+        let by_id = by_id(ids.len() as u64, span.walked(length, factor), factor);
+        // Sorted whichever read: a join's are `Ids::Sorted`, and `Any` reads in row id
+        // order too (`docs/sql-heuristics-plan.md`, gate 1's decision 9).
+        ids.sort_unstable();
+        debug_assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "the ranges of a plan overlap"
+        );
         if by_id {
             Ok(Stream::ById {
                 table,

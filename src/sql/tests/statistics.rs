@@ -252,6 +252,16 @@ fn estimates(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<String> {
 fn given(statistics: Vec<Option<Statistics>>) -> Choices {
     Choices {
         statistics: Some(Analysed::Given(statistics)),
+        ..uncounted()
+    }
+}
+
+/// The choices as chosen but nothing counted: on these short tables a count of an INTEGER
+/// index is within the length (`docs/sql-heuristics-plan.md`, section 5) and would stand
+/// where these tests read what statistics give.
+fn uncounted() -> Choices {
+    Choices {
+        counts: Some(crate::sql::plan::Counts::Never),
         ..Choices::default()
     }
 }
@@ -260,7 +270,9 @@ fn given(statistics: Vec<Option<Statistics>>) -> Choices {
 /// `(c, d)` and `t_e` on `e`; `p` (200 rows, `c` as `t`'s, `d` = `id % 100`) with `p_c` on
 /// `c` before `p_d` on `d`; `bare` (30 rows) with none; `o` (400 rows: `a` = `id % 4`, `b` = `id`) with
 /// `o_ab` on `(a, b)`; and `u` (5 rows, `a` = `b` = `id`). Every table is shorter than
-/// `COUNTED_ROWS`, so nothing is counted.
+/// `COUNTED_ROWS`, but an INTEGER index's count is within their lengths by its price
+/// (`docs/sql-heuristics-plan.md`, section 5), so the tests that read what statistics give
+/// count nothing ([`uncounted`]).
 fn tables(name: &str) -> (impl Sized, impl Sized, Db<Sim>, Tx<Sim>) {
     let (c, magoi, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
@@ -332,33 +344,33 @@ fn an_analysis_gives_the_statistics_a_test_gives() {
 fn a_read_of_constants_takes_the_rows_a_value() {
     let (_c, _magoi, _db, tx) = tables("sql_statistics_rows_a_value");
     let analysed = given(vec![Some(t_analysed())]);
-    let none = Choices::default();
+    let none = uncounted();
     // One point of `c`: 200 / 4 = 50 rows, where the guess is a tenth of the rows a value,
     // 200 / 20 = 10.
     let one = "SELECT * FROM t WHERE c = 1";
     assert_eq!(
         estimates(&tx, one, &analysed)[0],
-        "estimate: 50 rows read (statistics), 50 kept, cost 300"
+        "estimate: 50 rows read (statistics), 50 kept, cost 211"
     );
     assert_eq!(
         estimates(&tx, one, &none)[0],
-        "estimate: 10 rows read (guessed), 10 kept, cost 300"
+        "estimate: 10 rows read (guessed), 10 kept, cost 211"
     );
     // Two points, `(c, d)`: 200 / 20 = 10 rows (the guess: 200 / 20 / 20, a half).
     let two = "SELECT * FROM t WHERE c = 1 AND d = 1";
     assert_eq!(
         estimates(&tx, two, &analysed)[0],
-        "estimate: 10 rows read (statistics), 10 kept, cost 300"
+        "estimate: 10 rows read (statistics), 10 kept, cost 379"
     );
     assert_eq!(
         estimates(&tx, two, &none)[0],
-        "estimate: 1 rows read (guessed), 1 kept, cost 132"
+        "estimate: 1 rows read (guessed), 1 kept, cost 155"
     );
     // A bound on the next column: 50 rows a value of `c`, a quarter of them, 12.5.
     let bound = "SELECT * FROM t WHERE c = 1 AND d > 5";
     assert_eq!(
         estimates(&tx, bound, &analysed)[0],
-        "estimate: 13 rows read (statistics), 13 kept, cost 300"
+        "estimate: 13 rows read (statistics), 13 kept, cost 379"
     );
     // A bound on the column with points cuts the points met, 2 and 3, and is weighed no
     // more: two ranges of 50 rows, as `c IN (2, 3)` reads them. One on the next column
@@ -369,21 +381,21 @@ fn a_read_of_constants_takes_the_rows_a_value() {
     ] {
         assert_eq!(
             estimates(&tx, text, &analysed)[0],
-            "estimate: 100 rows read (statistics), 100 kept, cost 400",
+            "estimate: 100 rows read (statistics), 100 kept, cost 222",
             "{text}"
         );
     }
     let both = "SELECT * FROM t WHERE c IN (1, 2, 3) AND c > 1 AND d > 5";
     assert_eq!(
         estimates(&tx, both, &analysed)[0],
-        "estimate: 25 rows read (statistics), 25 kept, cost 400"
+        "estimate: 25 rows read (statistics), 25 kept, cost 558"
     );
     // Two points of `c`, each a range: 100 rows; and what the read leaves weighs as before,
     // a conjunct no index answers a half.
     let two_ranges = "SELECT * FROM t WHERE c IN (1, 2) AND id + 0 = 7";
     assert_eq!(
         estimates(&tx, two_ranges, &analysed)[0],
-        "estimate: 100 rows read (statistics), 50 kept, cost 400"
+        "estimate: 100 rows read (statistics), 50 kept, cost 222"
     );
 }
 
@@ -431,7 +443,7 @@ fn a_grown_table_keeps_its_rows_a_value() {
     );
     assert_eq!(
         estimates(&tx, "SELECT * FROM t WHERE c = 1", &grown)[0],
-        "estimate: 13 rows read (statistics), 13 kept, cost 300"
+        "estimate: 13 rows read (statistics), 13 kept, cost 211"
     );
 }
 
@@ -451,17 +463,19 @@ fn a_count_stands_beside_statistics() {
     let text = "SELECT * FROM t WHERE c = 1";
     assert_eq!(
         estimates(&tx, text, &counted)[0],
-        "estimate: 50 rows read (counted), 50 kept, cost 300"
+        "estimate: 50 rows read (counted), 50 kept, cost 211"
     );
     assert_eq!(
         estimates(&tx, text, &given(vec![Some(two)]))[0],
-        "estimate: 100 rows read (statistics), 100 kept, cost 300"
+        "estimate: 100 rows read (statistics), 100 kept, cost 211"
     );
 }
 
 /// The pick of an analysed table is by cost, counted or not (assumption 8): of `p_c` and
 /// `p_d`, of one point each, the rule takes the first, `p_c`; by its statistics `p_d`
-/// reads 2 rows where `p_c` reads 50.
+/// reads 2 rows where `p_c` reads 50. Not analysed, the rule's where nothing is counted;
+/// as chosen, counted, `p_d` by its count (`docs/sql-heuristics-plan.md`, section 5: a plan
+/// its step 4 moved, the rule's `p_c` before).
 #[test]
 fn an_analysed_short_table_is_picked_by_cost() {
     let (_c, _magoi, _db, tx) = tables("sql_statistics_pick");
@@ -476,7 +490,8 @@ fn an_analysed_short_table_is_picked_by_cost() {
             .to_string()
     };
     assert_eq!(index(&given(vec![Some(p)])), "index p_d: d = 3");
-    assert_eq!(index(&Choices::default()), "index p_c: c = 1");
+    assert_eq!(index(&uncounted()), "index p_c: c = 1");
+    assert_eq!(index(&Choices::default()), "index p_d: d = 3");
 }
 
 /// Section 8's third row: a lookup whose points are outer columns keeps the weights, no
@@ -553,14 +568,14 @@ fn an_analysed_table_is_estimated_by_its_statistics() {
     let (_c, _magoi, db, _tx) = tables("sql_statistics_analysed");
     let mut tx = db.begin().unwrap();
     run(&mut tx, "ANALYZE t").unwrap();
-    let none = Choices::default();
+    let none = uncounted();
     assert_eq!(
         estimates(&tx, "SELECT * FROM t WHERE c = 1", &none)[0],
-        "estimate: 50 rows read (statistics), 50 kept, cost 300"
+        "estimate: 50 rows read (statistics), 50 kept, cost 211"
     );
     assert_eq!(
         estimates(&tx, "SELECT * FROM p WHERE c = 1", &none)[0],
-        "estimate: 10 rows read (guessed), 10 kept, cost 300"
+        "estimate: 10 rows read (guessed), 10 kept, cost 211"
     );
 }
 
@@ -585,16 +600,16 @@ fn a_made_read_takes_the_rows_a_value() {
     };
     assert_eq!(
         line(&analysed, made),
-        "estimate: 50 rows read (statistics), 50 kept, cost 1300"
+        "estimate: 50 rows read (statistics), 50 kept, cost 1211"
     );
     assert_eq!(
-        line(&Choices::default(), made),
-        "estimate: 10 rows read (guessed), 10 kept, cost 1300"
+        line(&uncounted(), made),
+        "estimate: 10 rows read (guessed), 10 kept, cost 1211"
     );
     let key = "SELECT * FROM t WHERE id = (SELECT max(k) FROM bare)";
     assert_eq!(
         line(&analysed, key),
-        "estimate: 1 rows read (unique), 1 kept, cost 1164"
+        "estimate: 1 rows read (unique), 1 kept, cost 1075"
     );
 }
 

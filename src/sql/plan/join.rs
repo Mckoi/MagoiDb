@@ -576,7 +576,7 @@ pub(super) fn read<C: Connector>(
         || choices.counted() != Counts::Never;
     let numbers = match (cx.lengths(), needs_lengths) {
         (Some(_), _) | (None, true) => numbers::gather(cx, &sources)?,
-        (None, false) => Numbers::unread(sources.len()),
+        (None, false) => Numbers::unread(sources.len(), cx.choices.tuned()),
     };
     // Each table's read over its own conjuncts, picked once for every order weighed, its
     // ranges counted where the choices say (`docs/sql-counts-plan.md`, sections 5 and 6);
@@ -738,6 +738,27 @@ pub(super) fn read<C: Connector>(
         collations,
         &picks,
     );
+    // What a set's search reads, for its rule when the read opens
+    // (`docs/sql-heuristics-plan.md`, section 5): each made read's and lookup's sets.
+    if choices.tuned().searches {
+        for (step, &w) in steps.iter_mut().zip(&loops) {
+            let Source::Table(table, _) = &step.source else {
+                continue;
+            };
+            let (index, values) = match &mut step.read {
+                Reading::Held {
+                    access: Access::Made { index, values, .. },
+                    ..
+                }
+                | Reading::Lookup { index, values, .. } => (index, values),
+                Reading::Held { .. } => continue,
+            };
+            let analysed = numbers.statistics.get(w).and_then(Option::as_ref);
+            let rows_a_value =
+                (choose::rows_a_value(analysed, index, 1)).unwrap_or(choose::ROWS_A_VALUE as f64);
+            index::price_sets(values, table, index, rows_a_value);
+        }
+    }
     // One pick, used twice (`docs/sql-counts-plan.md`, section 12): each table read through
     // an index over its own conjuncts reads the one the estimate costed.
     #[cfg(test)]

@@ -1364,15 +1364,24 @@ conjuncts, and finds those an index can answer:
   give); a row bound by `>` or `>=` whose whole key the index took, and row points whose
   every column it took. The rest are a filter on the rows the ranges give, in the order
   written: anything past the index's reach, and anything no index answers.
-- **How the rows are read.** The ids of the ranges are gathered and counted. A few
-  are read each by its id, a search of the table's rows record each (some twenty
-  entries read to return one), and come in the index's order. Many, 1/64 of the
-  table's rows or more (`WALK_FACTOR`, 64: where reading ids one by one was measured to
-  cross one walk of the table, about 1 in 55 to 1 in 90 on a laptop server), are sorted
-  and read by one walk of the rows record from the
-  first id to the last, as a scan reads it, and come in row id order. So a wide range
-  costs about what a scan of the stretch it covers costs, and a narrow one a search a
-  row. The planner reads nothing for this: the executor counts the ids it gathered.
+- **How the rows are read.** The ids of the ranges are gathered and counted, and their
+  least and greatest noted, and sorted. A few are read each by its id, a search of the
+  table's rows record each (some twenty entries read to return one); many are read by one
+  walk of the rows record from the first id to the last, as a scan reads it. Either way
+  they come in row id order (by id they came in the index's order before 30 November
+  2026, which passed over the table once for each value they held). They are walked
+  where the ids times the factor of the table's length (`WALK_FACTOR`, 64, up to 300,000
+  rows, then rising to 90 at 1,000,000 and 107 at 3,000,000, on the logarithm of the
+  length: where reading ids spread evenly one by one was measured to cross one walk of the
+  table on a laptop server, 1 in 58 at 100,000 rows to 1 in 107 at 3,000,000) are at least
+  the rows that walk would cost, the ids from the first to the last and one more row by id
+  for the walk's start, or the table's rows if fewer. So 1/64 of a short table's rows or
+  more are always walked, and ids that lie side by
+  side (rows written together) are walked from two on: one id is read by its id, two
+  next to each other walked, and a thousand spread over 100,000 rows read by id where the
+  same thousand in one run are walked. A wide range costs about what a scan of the
+  stretch it covers costs, and a narrow one a search a row. The planner reads nothing
+  for this: the executor counts the ids it gathered.
 - **What it costs** beyond the schema: two searches of the index for each range, each
   reading a row at every step (through the transaction's cache of probed rows), the
   index's slots inside the ranges, and the index's length if the ranges gave any id;

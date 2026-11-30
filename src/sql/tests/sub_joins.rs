@@ -998,9 +998,9 @@ fn weighed_by_the_estimate() {
         // Section 10's table, the block's own read of 1,000 rows beside it.
         let want = match (text.contains("indexed"), text.contains("EXISTS")) {
             (false, false) => (10_001_000.0, 312_000.0),
-            (true, false) => (741_000.0, 312_000.0),
-            (false, true) => (1_001_000.0, 175_000.0),
-            (true, true) => (75_000.0, 175_000.0),
+            (true, false) => (665_000.0, 312_000.0),
+            (false, true) => (1_001_000.0, 86_000.0),
+            (true, true) => (67_400.0, 86_000.0),
         };
         let near = |a: f64, b: f64| (a - b).abs() <= b * 0.01;
         assert!(

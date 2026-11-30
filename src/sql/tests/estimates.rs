@@ -2,14 +2,16 @@
 //! function (section 4), the estimate a plan holds, each row of section 5's tables, which
 //! blocks are estimated (section 3), an estimate equal to any other, and `EXPLAIN
 //! ESTIMATE`'s lines (section 8). The numbers are worked out by hand from the plan's rules
-//! and the constants (`SEARCH` 100, `BY_ID` 64, a value a tenth of a table's rows).
+//! and the constants (`SEARCH` 100, `BY_ID` 64, a value a tenth of a table's rows), and,
+//! where the heuristics plan's sections are on (the default choices), a search by the
+//! table's length (`SEARCH_BY_LENGTH`, 11 on a table of up to 1,000 rows).
 
 use super::support::{Sim, plan_with, query, run, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note;
-use crate::sql::plan::choose::{BY_ID, SEARCH, gathered, read_cost};
+use crate::sql::plan::choose::{BY_ID, SEARCH, SEARCH_BY_LENGTH, gathered, read_cost};
 use crate::sql::plan::estimate::{self, Estimate, Gathered, Word};
-use crate::sql::plan::{Choices, LoopOrder, Node, Reads};
+use crate::sql::plan::{Choices, LoopOrder, Node, Reads, Tuning};
 use crate::sql::{self, Params};
 
 /// `users` and `orders` as `docs/sql-estimate-plan.md`'s examples have them, a few rows
@@ -76,12 +78,17 @@ fn assert_estimate(estimate: Estimate, rows: f64, cost: f64) {
 /// out.
 #[test]
 fn a_read_costs_one_function() {
-    assert_eq!(read_cost(1_000.0, None, 1_000.0), 1_000.0);
-    assert_eq!(
-        read_cost(1_000.0, Some(2.0), 10.0),
-        2.0 * SEARCH + 10.0 * BY_ID
-    );
-    assert_eq!(read_cost(100.0, Some(1.0), 50.0), SEARCH + 100.0);
+    for tuning in [Tuning::ALL, Tuning::NONE] {
+        assert_eq!(read_cost(tuning, 1_000.0, None, 1_000.0, SEARCH), 1_000.0);
+        assert_eq!(
+            read_cost(tuning, 1_000.0, Some(2.0), 10.0, SEARCH),
+            2.0 * SEARCH + 10.0 * BY_ID
+        );
+        assert_eq!(
+            read_cost(tuning, 100.0, Some(1.0), 50.0, SEARCH),
+            SEARCH + 100.0
+        );
+    }
     assert_eq!(gathered(1_000.0, 0.01, 3.0, false), 10.0);
     assert_eq!(gathered(1_000.0, 0.01, 3.0, true), 3.0);
     assert_eq!(gathered(1_000.0, 0.001, 3.0, true), 1.0);
@@ -262,7 +269,8 @@ fn compounds() {
     assert_estimate(
         at("SELECT id FROM p WHERE id = 1 UNION ALL SELECT count(*) FROM q"),
         2.0,
-        SEARCH + BY_ID.min(4.0) + 6.0,
+        // A search priced by the table's length (`docs/sql-heuristics-plan.md`, section 5).
+        SEARCH_BY_LENGTH.at(4.0) + BY_ID.min(4.0) + 6.0,
     );
 }
 
@@ -585,7 +593,7 @@ fn explain_estimate_lines() {
             "  set: v = v + 1",
             "  search q",
             "    index q_pkey: id > 2",
-            "    estimate: 2 rows read (guessed), 2 kept, cost 106",
+            "    estimate: 2 rows read (guessed), 2 kept, cost 17",
         ]
     );
     assert_eq!(

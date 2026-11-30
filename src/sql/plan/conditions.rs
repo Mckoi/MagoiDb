@@ -19,11 +19,13 @@
 
 use sqlparse::ast::LogicalOp;
 
-use super::choose::{self, COUNTED_ROWS, Guess};
+use super::choose::{self, Guess};
 use super::estimate::{self, Gathered, Read, Word};
 use super::index::{self, Picked, Reach};
 use super::join::{Conjunct, Layout, Segment, and};
-use super::{Access, Counts, Cx, Group, Ids, Key, Pick, Range, Source, Window, numbers, order};
+use super::{
+    Access, Analysed, Counts, Cx, Group, Ids, Key, Pick, Range, Source, Window, numbers, order,
+};
 use crate::magoi::Connector;
 use crate::model::tables::Table;
 use crate::sql::Error;
@@ -107,6 +109,13 @@ pub(super) fn picked<C: Connector>(
     };
     #[cfg(test)]
     kept_out(&inferred, picked.filter.as_ref());
+    if let (Some(table), Access::Made { index, values, .. }) = (table, &mut picked.access)
+        && cx.choices.tuned().searches
+    {
+        let rows_a_value = guess.and_then(|guess| guess.rows_a_value(0, index, 1));
+        let rows_a_value = rows_a_value.unwrap_or(choose::ROWS_A_VALUE as f64);
+        index::price_sets(values, table, index, rows_a_value);
+    }
     if let Some(guess) = guess {
         let numbers = (&shares[..], &costs[..], &families[..]);
         picked.read = match &take {
@@ -194,8 +203,11 @@ fn by_cost<C: Connector>(
     };
     // Two reads or more to weigh: one candidate that holds the keys and no index read
     // whole has nothing to weigh, the executor's budget deciding whether it reads in order
-    // (section 5's table).
-    let by_cost = choices.counted() != Counts::Never && picking == Pick::Chosen && reads > 1;
+    // (section 5's table). With nothing counted, statistics may still give every candidate
+    // a number of its own (`docs/sql-heuristics-plan.md`, section 5).
+    let numbers_read =
+        choices.counted() != Counts::Never || choices.analysed() != Analysed::Ignored;
+    let by_cost = numbers_read && picking == Pick::Chosen && reads > 1;
     let mut gathered = None;
     let lengths = match (numbers, nth) {
         (Some((_, lengths)), _) => lengths.to_vec(),
@@ -219,7 +231,14 @@ fn by_cost<C: Connector>(
         None => {
             let read = gathered.as_ref().expect("gathered above");
             let one = std::slice::from_ref(source);
-            made = Guess::new(one, &[0], &read.lengths, &read.statistics, collations);
+            made = Guess::new(
+                one,
+                &[0],
+                &read.lengths,
+                &read.statistics,
+                collations,
+                read.tuning,
+            );
             &made
         }
     };
@@ -229,16 +248,13 @@ fn by_cost<C: Connector>(
         list: &list,
         families: of.families,
         candidates: &candidates,
+        keep: numbers.is_some(),
     };
-    let (read, counts) = numbers::pick(tx, choices, among, lengths[0], guess, 0, collations)?;
-    let counted = match choices.counted() {
-        Counts::Never => false,
-        Counts::Always => true,
-        Counts::Chosen => lengths[0] >= COUNTED_ROWS,
-    };
-    // An analysed table is weighed by cost too (`docs/sql-statistics-plan.md`,
-    // assumption 8).
-    let weighed = (counted || guess.analysed(0)) && picking == Pick::Chosen;
+    let (read, counts, numbered) =
+        numbers::pick(tx, choices, among, lengths[0], guess, 0, collations)?;
+    // Weighed where the table is picked by cost (`numbers::counting`, the one place that
+    // is decided: `docs/sql-heuristics-plan.md`, section 5).
+    let weighed = numbered && picking == Pick::Chosen;
     let forced_whole = nth.filter(|&k| k >= candidates.len());
     let Some((_, window)) = tail.filter(|_| ordered && (weighed || forced_whole.is_some())) else {
         return Ok(Take::Candidate(read.index, read.count, None));
@@ -255,6 +271,7 @@ fn by_cost<C: Connector>(
         let reach = Reach {
             answered: c.walk.answered.clone(),
             ranges: c.ranges.len(),
+            columns: index::key_columns(&c.ranges),
             unique: c.unique,
             set: None,
             pointed: c.pointed.clone(),
@@ -262,7 +279,7 @@ fn by_cost<C: Connector>(
         estimate_of(
             guess,
             numbers,
-            Reading::Index,
+            (Reading::Index, Some(&c.index)),
             &reach,
             of.written,
             counts[k],
@@ -275,8 +292,9 @@ fn by_cost<C: Connector>(
     // A read in an index's order of ranges that hold `holds` rows, `ranges` of them,
     // leaving `filter`: each row it is expected to read by its id, and its filter's runs
     // for them; `None` past the executor's budget, where it gives up and sorts.
-    let in_order = |holds: f64, ranges: f64, filter: &[usize], word: Word| -> Option<Read> {
-        let (rows, within) = order::expected(holds, kept, end, length);
+    let in_order = |holds: f64, (ranges, search): (f64, f64), filter: &[usize], word: Word| {
+        let by_id = choose::by_id(guess.tuning(), length);
+        let (rows, within) = order::expected(holds, kept, end, length, by_id);
         if !within {
             return None;
         }
@@ -289,7 +307,7 @@ fn by_cost<C: Connector>(
         let filtering = estimate::evaluated(filter, &costs, rows, |before| {
             estimate::weighed(&shares, of.families, before)
         });
-        let cost = choose::SEARCH * ranges + choose::BY_ID * rows + filtering;
+        let cost = search * ranges + by_id * rows + filtering;
         let gives = match holds > 0.0 {
             true => (rows * kept / holds).min(kept),
             false => 0.0,
@@ -300,7 +318,12 @@ fn by_cost<C: Connector>(
     // A whole read in order: the table's rows, its filter every conjunct written; past the
     // budget the executor gives up after about a scan's worth and scans.
     let whole = |name: &str| {
-        let read = in_order(length, 1.0, &written, Word::Guessed)?;
+        let read = in_order(
+            length,
+            (1.0, guess.search(0, name, 0)),
+            &written,
+            Word::Guessed,
+        )?;
         Some((read.cost, Take::Whole(name.to_string(), read)))
     };
     // A whole read a test forces past the budget: the scan the executor falls back to, after
@@ -314,7 +337,7 @@ fn by_cost<C: Connector>(
                 let scan = estimate_of(
                     guess,
                     numbers,
-                    Reading::Scan,
+                    (Reading::Scan, None),
                     &Reach::default(),
                     of.written,
                     None,
@@ -335,9 +358,10 @@ fn by_cost<C: Connector>(
                 let filter: Vec<usize> = (written.iter().copied())
                     .filter(|i| !c.walk.answered.contains(i))
                     .collect();
+                let search = guess.search(0, &c.index, index::key_columns(&c.ranges));
                 match in_order(
                     read.gathered.rows,
-                    c.ranges.len() as f64,
+                    (c.ranges.len() as f64, search),
                     &filter,
                     read.gathered.word,
                 ) {
@@ -382,6 +406,7 @@ fn whole_read(index: String, filter: Option<Bound>) -> Picked {
         reach: Reach {
             answered: Vec::new(),
             ranges: 1,
+            columns: 0,
             unique: false,
             set: None,
             pointed: None,
@@ -401,10 +426,10 @@ fn estimated(
     written: usize,
     count: Option<f64>,
 ) -> Read {
-    let reading = match picked.access {
-        Access::Scan => Reading::Scan,
-        Access::Index { .. } => Reading::Index,
-        Access::Made { .. } => Reading::Made,
+    let reading = match &picked.access {
+        Access::Scan => (Reading::Scan, None),
+        Access::Index { index, .. } => (Reading::Index, Some(index)),
+        Access::Made { index, .. } => (Reading::Made, Some(index)),
     };
     estimate_of(guess, numbers, reading, &picked.reach, written, count)
 }
@@ -417,11 +442,11 @@ enum Reading {
     Made,
 }
 
-/// [`estimated`], of a read `reading` that reaches `reach`.
+/// [`estimated`], of a read `reading` of its index that reaches `reach`.
 fn estimate_of(
     guess: &Guess<'_>,
     (shares, costs, families): (&[f64], &[f64], &[Option<usize>]),
-    reading: Reading,
+    (reading, index): (Reading, Option<&String>),
     reach: &Reach,
     written: usize,
     count: Option<f64>,
@@ -492,7 +517,8 @@ fn estimate_of(
     let filtering = estimate::evaluated(&filter, costs, rows, |before| {
         estimate::weighed(shares, families, before)
     });
-    let cost = choose::read_cost(length, ranges, rows) + filtering;
+    let search = index.map_or(0.0, |index| guess.search(0, index, reach.columns));
+    let cost = choose::read_cost(guess.tuning(), length, ranges, rows, search) + filtering;
     Read::sound(Gathered { rows, word }, kept.min(rows), cost)
 }
 

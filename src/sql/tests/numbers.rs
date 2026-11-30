@@ -9,7 +9,9 @@ use super::support::{Sim, plan_with, run, setup_tables};
 use crate::model::tables::Tx;
 use crate::sql::exec::note;
 use crate::sql::plan::choose::{COUNTED_RANGES, COUNTED_ROWS};
-use crate::sql::plan::{Access, Choices, Counts, Ids, LoopOrder, Node, Pick, Reading, Reads};
+use crate::sql::plan::{
+    Access, Choices, Counts, Ids, LoopOrder, Node, Pick, Reading, Reads, Tuning,
+};
 
 /// `a` (20 rows, `x` = `id % 4`, `v` = `id`) with an index on `x` and one on `v`; `b` (12
 /// rows, `x` = `id % 6`) with an index on `x`; `big` of [`COUNTED_ROWS`] rows and `short` of
@@ -98,7 +100,9 @@ fn step_indexes(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<Option<Strin
         .collect()
 }
 
-/// Section 4, each rule by the ranges counted: a table of [`COUNTED_ROWS`] rows is counted
+/// Section 4, each rule by the ranges counted, as the counts plan had them, the heuristics
+/// plan's sections off (`Tuning::NONE`; its section 5 counts by a count's price, its
+/// `which_candidates_are_counted_by_price`): a table of [`COUNTED_ROWS`] rows is counted
 /// and one a row shorter is not; a candidate of [`COUNTED_RANGES`] ranges is, and one of a
 /// range more is not; a unique index with a point on every column never is; nor the
 /// reference, nor a plan under an order, reads or lengths a test gives, unless it gives the
@@ -106,14 +110,17 @@ fn step_indexes(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<Option<Strin
 #[test]
 fn which_ranges_are_counted() {
     let (_c, _magoi, tx) = tables("sql_numbers_which");
-    let chosen = Choices::default();
+    let chosen = Choices {
+        tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
     // Rule 2: one row short of `COUNTED_ROWS` and at it.
     let both = "SELECT * FROM big JOIN short ON short.v = big.v WHERE big.x = 5 AND short.x = 5";
     assert_eq!(counted(&tx, both, &chosen), 1);
     // `Counts::Always` drops rule 2.
     let always = Choices {
         counts: Some(Counts::Always),
-        ..Choices::default()
+        ..chosen.clone()
     };
     assert_eq!(counted(&tx, both, &always), 2);
     // Rule 3: `COUNTED_RANGES` ranges, and one more.
@@ -388,7 +395,10 @@ fn what_a_plan_of_one_table_reads() {
         (note::lengths(), note::counts(), note::take())
     };
     assert_eq!(reads("SELECT * FROM big WHERE x = 5"), (0, 0, (0, 0)));
-    assert_eq!(reads("SELECT * FROM narrow WHERE x = 5"), (1, 0, (0, 0)));
+    // `narrow`, a row short of `COUNTED_ROWS`, counted as `wide` is: a count of an INTEGER
+    // column of either index costs 0.8 of a search of 11, within its length four times
+    // (`docs/sql-heuristics-plan.md`, section 5).
+    assert_eq!(reads("SELECT * FROM narrow WHERE x = 5"), (1, 2, (0, 0)));
     assert_eq!(reads("SELECT * FROM wide WHERE x = 5"), (1, 2, (0, 0)));
     assert_eq!(
         reads("EXPLAIN ESTIMATE SELECT * FROM big WHERE x = 5"),
@@ -396,11 +406,11 @@ fn what_a_plan_of_one_table_reads() {
     );
     assert_eq!(
         reads("EXPLAIN ESTIMATE SELECT * FROM short WHERE x = 5"),
-        (1, 0, (0, 0))
+        (1, 1, (0, 0))
     );
     // A write's read, as a query's.
     assert_eq!(reads("DELETE FROM wide WHERE x = 5"), (1, 2, (0, 0)));
-    assert_eq!(reads("UPDATE narrow SET v = 0 WHERE x = 5"), (1, 0, (0, 0)));
+    assert_eq!(reads("UPDATE narrow SET v = 0 WHERE x = 5"), (1, 2, (0, 0)));
     // Keys and a `LIMIT`: one candidate that holds them and no index read whole for them
     // has nothing to weigh, and reads nothing (found by the second review); one index that is a
     // candidate and, read whole, holds them too is two reads, weighed.
@@ -532,7 +542,7 @@ fn the_index_that_holds_the_order() {
             "      index o_v: all",
             "      ids: index order",
             "      filter: x > 40",
-            "      estimate: 4 rows read (guessed), 2 kept, cost 317",
+            "      estimate: 4 rows read (guessed), 2 kept, cost 228",
             "output: id INTEGER = id, x INTEGER = x, v INTEGER = v",
         ]
     );
@@ -586,39 +596,46 @@ fn the_index_that_holds_the_order() {
             "    search o",
             "      index o_xv: x = 5",
             "      ids: index order",
-            "      estimate: 2 rows read (guessed), 2 kept, cost 228",
+            "      estimate: 2 rows read (guessed), 2 kept, cost 139",
             "output: id INTEGER = id, x INTEGER = x, v INTEGER = v",
         ]
     );
-    // A window past its 10 rows reads all of them: counted. In order, 100 + 640, ahead of
-    // `o_x`'s sort of the same 10 with `v > 0` left to filter.
+    // A window past its 10 rows reads all of them: counted. In order, a search of two
+    // columns, 11 and 4 probes of 28 among the guessed 10 rows of a value of `x`
+    // (`docs/sql-heuristics-plan.md`, section 5), and 640, behind `o_x`'s sort of the same
+    // 10 with `v > 0` left to filter, a search of one column, 11 and 640: a plan its step 4
+    // moved (it read `o_xv` in its order, 100 + 640 against 100 + 640 and the sort).
     let all = "SELECT * FROM o WHERE x = 5 AND v > 0 ORDER BY v LIMIT 12";
-    assert_eq!(read_of(&tx, all, &chosen), ordered("o_xv"));
+    assert_eq!(read_of(&tx, all, &chosen), sorted("o_x"));
     assert_eq!(
         explained(&tx, all, &chosen),
         [
             "limit 12",
             "  sort v",
             "    search o",
-            "      index o_xv: x = 5 AND v > 0",
-            "      ids: index order",
-            "      estimate: 10 rows read (counted), 10 kept, cost 740",
+            "      index o_x: x = 5",
+            "      ids: sorted",
+            "      filter: v > 0",
+            "      estimate: 10 rows read (counted), 3 kept, cost 651",
             "output: id INTEGER = id, x INTEGER = x, v INTEGER = v",
         ]
     );
     // A candidate that holds the order past the budget (a window of 20 is 1,280 by id) is
     // still read in its order by `order::access`: `o_v`'s 990 rows of `v > 10`, sorted,
-    // 100 + 1,000, and about a scan's worth by id first, 1,000, ahead of 25 ranges of `x`
-    // sorted, 2,500 + 1,000; its estimate pays the waste too (found by the second review).
+    // a search and 1,000, and about a scan's worth by id first, 1,000; its estimate pays
+    // the waste too (found by the second review).
     let wasted = format!(
         "SELECT * FROM o WHERE x IN ({}) AND v > 10 ORDER BY v LIMIT 20",
         values.join(", ")
     );
-    assert_eq!(read_of(&tx, &wasted, &chosen), ordered("o_v"));
+    // A plan the heuristics plan's step 4 moved: 25 ranges of `x` sorted, 25 searches of
+    // one column at 11, and the length, 1,275, now cost less than `o_v`'s waste, 11 + 1,000
+    // and 1,000 (`docs/sql-heuristics-plan.md`, section 5).
+    assert_eq!(read_of(&tx, &wasted, &chosen), sorted("o_x"));
     let lines = explained(&tx, &wasted, &chosen);
     assert_eq!(
         lines[6],
-        "      estimate: 990 rows read (counted), 20 kept, cost 2100"
+        "      estimate: 250 rows read (guessed), 20 kept, cost 1275"
     );
     // No `WHERE` index: the index of the order read whole, as before, counted or not.
     let none = "SELECT * FROM o ORDER BY v LIMIT 2";

@@ -349,6 +349,10 @@ pub(in crate::sql) struct Choices {
     /// section 3): `None` for the default, or [`Weigh::Never`] under an order, reads or
     /// lengths given.
     pub(in crate::sql) weigh: Option<Weigh>,
+    /// Which of the heuristics plan's sections price and choose
+    /// (`docs/sql-heuristics-plan.md`, section 13): `None` for [`Tuning::ALL`], or
+    /// [`Tuning::NONE`] in the reference and under an order, reads or lengths given.
+    pub(in crate::sql) tuning: Option<Tuning>,
 }
 
 impl Choices {
@@ -376,6 +380,7 @@ impl Choices {
                 other => other,
             }),
             weigh: Some(self.weighed()),
+            tuning: Some(self.tuned()),
         }
     }
 
@@ -431,6 +436,18 @@ impl Choices {
             None if self.given() => Weigh::Never,
             None => WEIGHED,
             Some(weigh) => weigh,
+        }
+    }
+
+    /// Which of the heuristics plan's sections are on (`docs/sql-heuristics-plan.md`,
+    /// section 13): none in the reference; none under an order, reads or lengths a test
+    /// gives, unless it gives them; else every one. The one place this is decided.
+    pub(in crate::sql) fn tuned(&self) -> Tuning {
+        match self.tuning {
+            _ if self.scanned() => Tuning::NONE,
+            None if self.given() => Tuning::NONE,
+            None => Tuning::ALL,
+            Some(tuning) => tuning,
         }
     }
 
@@ -518,6 +535,34 @@ pub(in crate::sql) enum Weigh {
     Always,
     /// None.
     Never,
+}
+
+/// The sections of the heuristics plan that are on (`docs/sql-heuristics-plan.md`,
+/// section 13), each a rule the planner prices or chooses by, which a test can take out
+/// alone. The executor's walk bounded by its ids (section 3) has no switch: a test forces
+/// it by the factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) struct Tuning {
+    /// A row by id priced by the table's length, and a lookup's rows as rows at random
+    /// (section 4, and gate 1's decision 8).
+    pub(in crate::sql) lengths: bool,
+    /// A search priced by what it reads, and by the table's length (section 5, and gate 1's
+    /// decision 3).
+    pub(in crate::sql) searches: bool,
+}
+
+impl Tuning {
+    /// Every section on: the default.
+    pub(in crate::sql) const ALL: Tuning = Tuning {
+        lengths: true,
+        searches: true,
+    };
+
+    /// Every section off: the prices and choices as they were before the plan.
+    pub(in crate::sql) const NONE: Tuning = Tuning {
+        lengths: false,
+        searches: false,
+    };
 }
 
 /// What [`Choices::weighed`] gives where nothing says otherwise

@@ -41,6 +41,23 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**Heuristics for the planner's choices**: `docs/sql-heuristics-plan.md`, written on 30
+November 2026 from a review of stages 3 to 6 of section 8's order, and not built. Its
+assumptions were confirmed by the user as written the same day; a second review then
+changed six of them (3, 5, 7, 9, 10 and 12), which the user confirmed as changed. Seven
+parts, each measured on the laptop server and kept or dropped at one of two gates: the
+executor's walk bounded by the span of its ids (bunched ids were read 33 to 84 times slower
+by id); a row by id priced by the table's length (`WALK_FACTOR` and `BY_ID` one function of
+it); a search priced by the rows it reads, `tables` saying how a search reads rows, a count
+priced apart, and a candidate counted where its count's price is within the table's length,
+in place of `COUNTED_ROWS`; an ordered read taken only with a margin, giving up sooner onto
+the cheapest read sorted (the counts plan's 2b, 12 to 16 times); a held row's cost with the
+read again's `TRY`, and a table picked by cost only where every candidate has a number of
+its own; stage 6's rule widened by statistics, and a merge into a block run for each row
+where an index then answers its correlation, stage 6 reading past that index. It leaves two
+of the review's eight points and part of a third (its section 16, entered in section 8
+below, as its assumption 14 has it).
+
 **Subqueries made joins**, stage 6 of section 8's order: `docs/sql-subquery-joins-plan.md`,
 written on 29 November 2026 and built the same day but its group (its steps 8 and 9), which
 its step 5 gate left out (its Implementation notes). A correlated `EXISTS`, `IN`, `NOT
@@ -1773,7 +1790,15 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   of a set**, where an equality on a column no index starts with is taken to keep ten rows,
   which made `Weigh::Chosen` keep sets that lose, and a set's rows guessed past `HOLD_BYTES`
   undo it under the rule too (`IN` and `NOT IN` of few values at 100,000 rows, which the set
-  would win); and the rest of the plan's section 21.
+  would win); and the rest of the plan's section 21. `docs/sql-heuristics-plan.md` (not built)
+  widens the rule by statistics: a set where an index answers, by a bound on the set's rows
+  and a run's cost, and an `EXISTS` or a `NOT EXISTS` whose outer columns have many values.
+  **A set over a subquery in `FROM` made from its rows, made first** (found by a review of
+  that plan, 30 November 2026): the copy the rewrite reads holds the subquery already read,
+  so `SELECT 1 FROM (SELECT * FROM orders) o WHERE o.user_id = u.id` holds `orders` as the
+  subquery and again as the set; the copy given with the subquery still bound would let the
+  set's block, which runs once, merge it. That plan's section 9 takes the case where an
+  index answers the correlation, and leaves the rest (its section 16).
 - **Left by the subquery joins plan, to be done later** (the user, 29 November 2026, on
   assumptions 10 and 30 of `docs/sql-subquery-joins-plan.md`, its section 21): a `NOT IN`
   where either side can be NULL, and the quantified comparisons (`x > ANY (S)`, `x > ALL
@@ -1788,7 +1813,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   comparison (1,024 answers a subquery, 1 KiB each); a row `IN` and a row quantified
   comparison keep nothing, and a row subquery its last row. Left: **a held table kept between
   runs** where its read names no captured value (each run holds its tables again, under a
-  budget of its own). The subqueries plan's section 20 and assumption 22.
+  budget of its own). The subqueries plan's section 20 and assumption 22. **Answers not
+  kept where the captured columns are a key of the block's rows**, proposed by a review on
+  29 November 2026, is left by `docs/sql-heuristics-plan.md` (its section 16): such answers
+  are taken again where an alias names the subquery twice or the block itself runs for each
+  row, the subquery joins plan's assumption 15 keeps them, and nothing measured the cost.
 - **A subquery in `FROM` is read whole**, where it stays: run once into memory, outside the
   budget, and held even where it is the first table of the loops. Built,
   `docs/sql-from-merge-plan.md` (28 November 2026): one that is a plain block is merged
@@ -1815,7 +1844,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   condition that can fail carried in; the columns nothing names of one that stays, not
   made; two alike, made once; the estimate of one that stays from what was carried in
   (stage 5); stage 1's rules seen by the step (an `OR`'s factor); ties of a sort read in an
-  index's order under a block whose order reaches a value.
+  index's order under a block whose order reaches a value. A merge into a block run for each
+  row where an index then answers an equality to a captured value is
+  `docs/sql-heuristics-plan.md`, section 9 (not built).
 - **A made read is never in the index's order**: a read whose ranges are made when it opens
   gives its ids sorted, so "the latest order of each user" (`ORDER BY o.at DESC LIMIT 1` under
   a captured `user_id`) sorts the user's orders where an index on `(user_id, at)` could give one
@@ -1867,13 +1898,18 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   column no index starts with by the guess. The shares of each form of conjunct,
   `ROWS_A_VALUE`, `ROW_BYTES`, `HOLD_BYTES` and `UNCOUNTED_ROWS` are not measured; the joins
   plan's step 8 gate kept them, and the statistics plan's step 4 gate kept them again.
+  **The number of values kept for a column of few values as a table grows**, and the rows a
+  value for one of many (a rule by `V / R`), proposed by a review on 29 November 2026, is
+  left by `docs/sql-heuristics-plan.md` (its section 16): every grown table the statistics
+  plan measured chose the fresh analysis's plan with the rows a value kept, as built.
 - **A table read again is costed with no try** (`docs/sql-statistics-plan.md`, its step 4
   gate, the user's decision of 29 November 2026 to leave it here): a later table held past
   `HOLD_BYTES` is costed as its read for each outer row, with no `TRY` for each of its rows
   tried against the outer row, which a held one pays. So a join of one rate to a million
   orders of five statuses, analysed (200,000 rows a status), read `orders` again, a scan,
   where the lookup was 1.57 to 1.59 times faster: the estimate gave the lookup 1,000,100 and
-  the scan 1,000,000. A fix moves the plans of statements not analysed too.
+  the scan 1,000,000. A fix moves the plans of statements not analysed too. Taken with a
+  held row's cost by `docs/sql-heuristics-plan.md`, section 7 (not built, its assumption 8).
 - **No index made for a statement**: a join on a column with no index tries every held pair,
   10,000 rows against 10,000 some 10^8 conditions (section 5).
 - **A held table past `HOLD_BYTES` is read again** for every outer row; nothing goes to disk.
@@ -1930,6 +1966,8 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   the budget, 12 to 16 times the sort, as its section 7 accepted. Left after its second
   review: on a table not counted, or picked by the rule, a read that holds the keys is
   estimated sorted, within the executor's budget or past it (the estimate plan's rule).
+  Taken up by `docs/sql-heuristics-plan.md` (not built): a candidate counted by its count's
+  cost against a share of the table's length, and the ordered read's budget and fallback.
 - **One index a query**: no `OR` read as several ranges of different columns, and no two indexes
   for one `AND` (section 5, "Index intersection").
 - **`WALK_FACTOR` was not measured**: measured by the load tool's `sql-costs` and set at 64
@@ -1945,7 +1983,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   transaction of its own, 10,000 ids spread 1 in 100 read one by one cost some 250 rows
   walked each, the read 2.2 to 2.7 times a walk of 300,000, where `WALK_FACTOR` and
   `BY_ID` (64) take them by id; part one, after an untimed walk, gave 61 to 102. A number
-  that depends on the table's length, or on how warm the cache is, is left.
+  that depends on the table's length, or on how warm the cache is, is left. Taken up by
+  `docs/sql-heuristics-plan.md` (not built): the walk bounded by its ids' span, and a row by
+  id and a search priced by the table's length and by the rows a search reads.
 - **Every column of a row is read**, its large values with it: `tables` has no read of chosen
   columns, and no read of an index alone where it holds every column a query names.
 - **An index read in order that gives up starts again** as a sort over the same ranges, in place
@@ -2009,6 +2049,14 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   (`docs/sql-proofs-plan.md`, sections 6 and 7).
 - **Everything held is held in memory**: a set, a subquery in `FROM`, a sort and a grouping,
   with no spill to disk.
+- **A `DISTINCT` or a sort in `FROM` kept under any grouping or `DISTINCT`**
+  (`Block::ordered`, the proofs plan's review). Narrowed to a block around that reads the
+  order, it would let them go: a group's shown row; `min` or `max` over values equal but not
+  alike (a REAL's `0.0` and `-0.0`, TEXT in a collation other than `binary`), which keep the
+  first; a REAL `sum` or `avg`; a key, or a row a `DISTINCT` or a plain `UNION` keeps, of
+  values equal but not alike. Proposed by a review on 29 November 2026 and left by
+  `docs/sql-heuristics-plan.md` (its section 16): a guard of what a statement gives, its
+  cost not measured.
 - **A grouping's rows read backwards.** Sort keys that order nothing are dropped
   (`docs/sql-proofs-plan.md`, section 8: one row, a fixed column, a key again, keys past a key
   of the rows, and the first keys of the grouping or of a `SELECT DISTINCT` in order,

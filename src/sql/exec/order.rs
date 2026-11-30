@@ -55,7 +55,7 @@ pub(super) fn rows<C: Connector>(
     ) = (source, read.access, read.window)
     {
         let rows = tx.index_len(table, index)?;
-        if by_id(window.wanted(), rows, read.factor)
+        if by_id(window.wanted(), rows, read.factor.at(rows))
             && let Some(taken) = in_order(tx, source, read, env, window, rows)?
         {
             return Ok(taken);
@@ -101,6 +101,7 @@ fn in_order<C: Connector>(
     rows: u64,
 ) -> Result<Option<Vec<Taken>>, Error> {
     let wanted = window.wanted();
+    let factor = read.factor.at(rows);
     let (mut kept, mut seen) = (0u64, 0u64);
     let mut taken = Vec::new();
     let mut gave_up = false;
@@ -115,7 +116,7 @@ fn in_order<C: Connector>(
                 return Ok(ControlFlow::Break(()));
             }
         }
-        if !by_id(seen + 1, rows, read.factor) {
+        if !by_id(seen + 1, rows, factor) {
             gave_up = true;
             return Ok(ControlFlow::Break(()));
         }

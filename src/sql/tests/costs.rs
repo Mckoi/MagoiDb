@@ -1,6 +1,7 @@
 //! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9), the
 //! statistics plan's, part three (`docs/sql-statistics-plan.md`, section 9), and the
-//! subquery-joins plan's, part four (`docs/sql-subquery-joins-plan.md`, section 20), at the end. Part two: each
+//! subquery-joins plan's, part four (`docs/sql-subquery-joins-plan.md`, section 20), and the
+//! heuristics plan's, part five (`docs/sql-heuristics-plan.md`, section 10), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -15,11 +16,12 @@
 //! `Choices`, which only the crate's tests can give (`sql::create_plan_with`), so it is a
 //! test that prints, as the joins plan's step 8 was measured.
 
+use std::ops::Bound;
 use std::time::{Duration, Instant};
 
 use crate::magoi::{LocalConfig, LocalConnector, Magoi, TreeCaps};
 use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
-use crate::sql::exec::{self, WALK_FACTOR};
+use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
 use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads};
 use crate::sql::{self, Params};
@@ -1130,5 +1132,759 @@ fn sql_costs_part_four() {
             drop(magoi);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The heuristics plan's measurement, part five (`docs/sql-heuristics-plan.md`, section 10,
+// step 2): the parts, what one read, one search or one hold costs, in rows walked, at each
+// of `SQL_COSTS_ROWS` (default `100000,300000,1000000,3000000`), each line fresh and warm,
+// in `ROUNDS` rounds, the least and greatest. Run by hand on the laptop server as the parts
+// before are:
+//
+//     SQL_COSTS_DIR=<dir> cargo test --release -p db --lib sql_costs_part_five -- --ignored --nocapture
+//
+// `SQL_COSTS_OPS` gives the calls of a line that is a mean (default 2,000), and
+// `SQL_COSTS_ONLY` a list of the groups run (`small`, `random`, `search`, `side`,
+// `crossing`, `passes`, `lookup`, `hold`), every one by default.
+//
+// - **Fresh**: in a transaction of its own, begun untimed and an index's length read in it
+//   untimed, as a statement planned and run alone meets the table: its tree's nodes not yet
+//   read in the transaction, the block client's cache of 16 MiB as the lines before left it.
+// - **Warm**: in the round's transaction, after an untimed walk of the whole table in it.
+
+/// The values of `few` in part five's `c`.
+const FEW_FIVE: u64 = 100;
+
+/// The crossing's spacings: 1 row in each.
+const SPACINGS_FIVE: [u64; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
+
+/// The runs of ids side by side.
+const SIDE: [u64; 7] = [1, 2, 4, 8, 16, 32, 64];
+
+/// The sizes of `ta` and `tb`, around `COUNTED_ROWS` and past it.
+const SMALL_FIVE: [u64; 6] = [100, 300, 1_000, 3_000, 10_000, 30_000];
+
+/// The outer rows of the lookup line.
+const OUTER: u64 = 1_000;
+
+/// A read of some ids of a table in a transaction.
+type ReadFive = fn(&tables::Tx<LocalConnector>, &tables::Table, &[u64]);
+
+/// The key of row `i` an index is searched for.
+type KeyOf = fn(u64) -> Vec<Value>;
+
+/// SplitMix64's mixing of `i`: a bijection, so distinct for each `i`.
+fn mix(i: u64) -> u64 {
+    let mut z = i.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// Row `i` of part five's `c`, as the counts plan's part one's (`src/bin/load/sql_costs.rs`):
+/// `few` of 100 values at random, `many` distinct, `t` twelve random letters.
+fn row_five(i: u64) -> Vec<Value> {
+    let mut letters = mix(i ^ 0x5555_5555);
+    let t: String = (0..12)
+        .map(|_| {
+            let c = char::from(b'a' + (letters % 26) as u8);
+            letters /= 26;
+            c
+        })
+        .collect();
+    vec![
+        Value::Integer(i as i64),
+        Value::Integer((mix(i ^ 0xAAAA) % FEW_FIVE) as i64),
+        Value::Integer(mix(i) as i64 >> 1),
+        Value::text(t),
+    ]
+}
+
+/// The searches of part five: a name, the index, and the key of row `i` searched for.
+const SEARCHES: [(&str, &str, KeyOf); 6] = [
+    ("the INTEGER key", "c_pkey", |i| {
+        vec![Value::Integer(i as i64)]
+    }),
+    ("few", "c_few", |i| vec![row_five(i)[1].clone()]),
+    ("many", "c_many", |i| vec![row_five(i)[2].clone()]),
+    ("t, TEXT, no prefix", "c_t", |i| {
+        vec![row_five(i)[3].clone()]
+    }),
+    ("(few, many), few alone", "c_few_many", |i| {
+        vec![row_five(i)[1].clone()]
+    }),
+    ("(few, many), both", "c_few_many", |i| {
+        let r = row_five(i);
+        vec![r[1].clone(), r[2].clone()]
+    }),
+];
+
+/// The tables of part five, `n` the long ones' rows: `c` (`id`, `few`, `many`, `t`), as the
+/// counts plan's part one's, an index on each and one on `(few, many)`; `g` (`r1` to `r64`,
+/// `rK` the id over `K`, so that each value's `K` rows lie side by side), an index on each;
+/// `go`, `OUTER` rows, `vK` spread over `g`'s values of `rK`; `orders` (the statistics
+/// plan's part three's width) and `rates` (5 rows).
+fn load_five(db: &Db<LocalConnector>, n: u64) {
+    let mut tx = db.begin().unwrap();
+    let columns = [
+        int("id"),
+        int("few"),
+        int("many"),
+        Column::new("t", Type::Text).not_null(),
+    ];
+    let indexes = [
+        Index::primary("c_pkey", &["id"]),
+        Index::new("c_few", &["few"]),
+        Index::new("c_many", &["many"]),
+        Index::new("c_t", &["t"]),
+        Index::new("c_few_many", &["few", "many"]),
+    ];
+    let def = TableDef {
+        name: "c",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, (1..=n).map(row_five)).unwrap();
+    let names: Vec<String> = SIDE.iter().map(|k| format!("r{k}")).collect();
+    let mut columns = vec![int("id")];
+    columns.extend(names.iter().map(|name| int(name)));
+    let mut indexes = vec![Index::primary("g_pkey", &["id"])];
+    indexes.extend((names.iter()).map(|name| Index::new(format!("g_{name}"), &[name.as_str()])));
+    let rows = (1..=n).map(|i| {
+        let mut row = vec![Value::Integer(i as i64)];
+        row.extend(SIDE.iter().map(|k| Value::Integer((i / k) as i64)));
+        row
+    });
+    let def = TableDef {
+        name: "g",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    let names: Vec<String> = SIDE.iter().map(|k| format!("v{k}")).collect();
+    let mut columns = vec![int("id")];
+    columns.extend(names.iter().map(|name| int(name)));
+    let indexes = [Index::primary("go_pkey", &["id"])];
+    let rows = (0..OUTER).map(|i| {
+        let mut row = vec![Value::Integer(i as i64)];
+        // A value of `rK` whose `K` rows are all there, from 1, spread over the table.
+        row.extend((SIDE.iter()).map(|k| Value::Integer((1 + i * (n / k - 2) / OUTER) as i64)));
+        row
+    });
+    let def = TableDef {
+        name: "go",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    let columns = [int("id"), int("status"), int("user_id"), int("skew")];
+    let indexes = [
+        Index::primary("orders_pkey", &["id"]),
+        Index::new("orders_status", &["status"]),
+        Index::new("orders_user", &["user_id"]),
+        Index::new("orders_skew", &["skew"]),
+    ];
+    let users = (n / 3).max(1);
+    let rows = (1..=n).map(|i| {
+        let skew = if i % 2 == 0 { 0 } else { i % 1_000 + 1 };
+        [i, i % 5, i % users + 1, skew]
+            .map(|v| Value::Integer(v as i64))
+            .to_vec()
+    });
+    let def = TableDef {
+        name: "orders",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    let columns = [int("k"), int("v")];
+    let indexes = [Index::primary("rates_pkey", &["k"])];
+    let rows = (0..5).map(|i| vec![Value::Integer(i), Value::Integer(i)]);
+    let def = TableDef {
+        name: "rates",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    // `one`, `rates`' first row alone: an outer row for `orders` held, so that holding is
+    // told apart from its tries.
+    let indexes = [Index::primary("one_pkey", &["k"])];
+    let rows = std::iter::once(vec![Value::Integer(0), Value::Integer(0)]);
+    let def = TableDef {
+        name: "one",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+}
+
+/// `ta<m>` and `tb<m>` of part two, at `SMALL_FIVE`'s sizes.
+fn load_small(db: &Db<LocalConnector>) {
+    let mut tx = db.begin().unwrap();
+    for m in SMALL_FIVE {
+        let columns = [int("id"), int("p"), int("q")];
+        let indexes = [
+            Index::primary(format!("ta{m}_pkey"), &["id"]),
+            Index::new(format!("ta{m}_p"), &["p"]),
+            Index::new(format!("ta{m}_q"), &["q"]),
+        ];
+        let rows = (1..=m).map(|i| {
+            [i, i % 10, i % 1_000]
+                .map(|v| Value::Integer(v as i64))
+                .to_vec()
+        });
+        let name = format!("ta{m}");
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+        let columns = [
+            int("id"),
+            int("p"),
+            int("q"),
+            Column::new("s", Type::Text).not_null(),
+        ];
+        let indexes = [
+            Index::primary(format!("tb{m}_pkey"), &["id"]),
+            Index::new(format!("tb{m}_p"), &["p"]),
+            Index::new(format!("tb{m}_s"), &["s"]),
+            Index::new(format!("tb{m}_pq"), &["p", "q"]),
+        ];
+        let rows = (1..=m).map(|i| {
+            let ints = [i, i % 10, i % 1_000].map(|v| Value::Integer(v as i64));
+            let mut row = ints.to_vec();
+            row.push(Value::text(letters(i)));
+            row
+        });
+        let name = format!("tb{m}");
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// A system of the single shape in a directory of its own under `SQL_COSTS_DIR`: the
+/// directory, the system, and a handle on its partition of tables.
+fn system_five(name: &str) -> (std::path::PathBuf, Magoi, Db<LocalConnector>) {
+    let root: std::path::PathBuf =
+        std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
+    let dir = root.join(format!("sql-costs-five-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = LocalConfig {
+        registry: crate::model::registry(),
+        ..LocalConfig::single()
+    };
+    let magoi = Magoi::local(&dir, config).unwrap();
+    magoi
+        .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
+        .unwrap();
+    let partition = magoi.partition("bench").unwrap();
+    let db = Db::new(&partition).unwrap();
+    (dir, magoi, db)
+}
+
+/// The whole of `table` walked in `tx`, and the time of a row.
+fn walk_whole(tx: &tables::Tx<LocalConnector>, table: &tables::Table, n: u64) -> Duration {
+    let started = Instant::now();
+    let mut walked = 0;
+    for row in tx.rows(table, 0).unwrap() {
+        row.unwrap();
+        walked += 1;
+    }
+    let took = started.elapsed();
+    assert_eq!(walked as u64, n);
+    took / n as u32
+}
+
+/// One walk of `Tx::rows` from the first of `ids` (sorted) to the last, keeping the rows
+/// they name, as the executor's walk does.
+fn walk_five(tx: &tables::Tx<LocalConnector>, table: &tables::Table, ids: &[u64]) {
+    let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
+        return;
+    };
+    let mut next = ids.iter().peekable();
+    let mut kept = 0;
+    for item in tx.rows(table, first).unwrap() {
+        let (id, _) = item.unwrap();
+        if next.peek() == Some(&&id) {
+            next.next();
+            kept += 1;
+        }
+        if id >= last {
+            break;
+        }
+    }
+    assert_eq!(kept, ids.len());
+}
+
+/// `ids` read each by `Tx::get`, in the order given.
+fn get_five(tx: &tables::Tx<LocalConnector>, table: &tables::Table, ids: &[u64]) {
+    for &id in ids {
+        tx.get(table, id).unwrap().expect("the row is there");
+    }
+}
+
+/// A transaction of `db` begun, and the length of `index` read in it, untimed: fresh.
+fn fresh_five(
+    db: &Db<LocalConnector>,
+    table: &tables::Table,
+    index: &str,
+) -> tables::Tx<LocalConnector> {
+    let tx = db.begin().unwrap();
+    tx.index_len(table, index).unwrap();
+    tx
+}
+
+/// `op`'s time.
+fn timed_five(op: impl FnOnce()) -> Duration {
+    let started = Instant::now();
+    op();
+    started.elapsed()
+}
+
+/// The least and greatest of `values`.
+fn edges(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    values.fold((f64::INFINITY, 0.0), |(least, most), v| {
+        (least.min(v), most.max(v))
+    })
+}
+
+/// Each line's time in each round, in the order first put, with the reads it is the time
+/// of, so that it is shown a read's.
+#[derive(Default)]
+struct LinesFive {
+    lines: Vec<(String, f64, [Option<Duration>; ROUNDS])>,
+}
+
+impl LinesFive {
+    fn put(&mut self, label: &str, reads: f64, round: usize, took: Duration) {
+        match self.lines.iter_mut().find(|(l, ..)| l == label) {
+            Some((_, _, rounds)) => rounds[round] = Some(took),
+            None => {
+                let mut rounds = [None; ROUNDS];
+                rounds[round] = Some(took);
+                self.lines.push((label.to_string(), reads, rounds));
+            }
+        }
+    }
+
+    /// Each line's rounds in rows walked a read (its time over its reads and the unit),
+    /// the least and the greatest.
+    fn print(&self, unit: Duration) {
+        for (label, reads, rounds) in &self.lines {
+            let walked: Vec<f64> = (rounds.iter().flatten())
+                .map(|t| t.as_secs_f64() / reads / unit.as_secs_f64())
+                .collect();
+            let (least, most) = edges(walked.iter().copied());
+            let shown: Vec<String> = walked.iter().map(|w| format!("{w:.1}")).collect();
+            println!(
+                "   {label:<46} {least:>9.1} - {most:>9.1}   ({})",
+                shown.join(" ")
+            );
+        }
+    }
+
+    /// The least and greatest of `label`'s rounds over `other`'s, round by round.
+    fn ratio(&self, label: &str, other: &str) -> Option<(f64, f64)> {
+        let find = |l: &str| self.lines.iter().find(|(x, ..)| x == l).map(|(_, _, r)| *r);
+        let (a, b) = (find(label)?, find(other)?);
+        let ratios = (a.iter().zip(&b))
+            .filter_map(|(a, b)| Some(a.as_ref()?.as_secs_f64() / b.as_ref()?.as_secs_f64()));
+        Some(edges(ratios))
+    }
+}
+
+/// `text` planned by `way` and run with `factor` and a budget for held rows of `budget`, in
+/// a transaction of its own: its time from the plan to the last row.
+fn once_five(db: &Db<LocalConnector>, text: &str, way: &Way, factor: u64, budget: u64) -> Duration {
+    let mut tx = db.begin().unwrap();
+    let prepared = sql::prepare(text).unwrap();
+    let started = Instant::now();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
+        .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    exec::run_held(&mut tx, plan, factor, budget).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    started.elapsed()
+}
+
+/// `text` run `ROUNDS` times by `way`, with `factor` and `budget`: the least and greatest of
+/// its time over `reads` and `unit`, in rows walked.
+fn rounds_five(
+    db: &Db<LocalConnector>,
+    text: &str,
+    way: &Way,
+    (factor, budget): (u64, u64),
+    reads: u64,
+    unit: Duration,
+) -> (f64, f64) {
+    let walked = (0..ROUNDS).map(|_| {
+        let took = once_five(db, text, way, factor, budget);
+        took.as_secs_f64() / reads as f64 / unit.as_secs_f64()
+    });
+    edges(walked)
+}
+
+/// Part five's lines of `ta` and `tb` (`COUNT_TIMES`): the rule, counted and each read
+/// forced, as part two's 4c, 4d and 4e, in a system of their own.
+fn small_five() {
+    let (dir, magoi, db) = system_five("small");
+    load_small(&db);
+    let last = SMALL_FIVE[SMALL_FIVE.len() - 1];
+    let unit = {
+        let tx = db.begin().unwrap();
+        let t = tx.table(&format!("ta{last}")).unwrap().unwrap();
+        (0..3).map(|_| walk_whole(&tx, &t, last)).min().unwrap()
+    };
+    println!();
+    println!("== ta and tb, a row walked {unit:?} (ta{last})");
+    for m in SMALL_FIVE {
+        let text = format!("SELECT id FROM ta{m} WHERE p = 3 AND q = 7");
+        measure(
+            &db,
+            &format!("4c, ta{m}"),
+            &text,
+            &one_table_counted(),
+            unit,
+        );
+        let text = format!("SELECT id FROM tb{m} WHERE p = 3 AND s = '{}'", letters(13));
+        let label = format!("4d, tb{m}, s");
+        measure(&db, &label, &text, &one_table_counted(), unit);
+        let text = format!("SELECT id FROM tb{m} WHERE p = 3 AND q < 5 AND s > 'm'");
+        let label = format!("4e, tb{m}, the rule right");
+        measure(&db, &label, &text, &one_table_counted(), unit);
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One round of part five's lines of reads of `c`, each a read of its own, fresh and warm:
+/// rows at random, the searches and counts, runs of ids side by side and the crossing.
+fn round_five(
+    db: &Db<LocalConnector>,
+    c: &tables::Table,
+    n: u64,
+    (round, ops): (usize, usize),
+    runs: &dyn Fn(&str) -> bool,
+    below: &mut dyn FnMut(u64) -> u64,
+    lines: &mut LinesFive,
+) {
+    let cached = db.clone().with_probe_cache(true);
+    let tx = db.begin().unwrap();
+    // Rows at random by `Tx::get` (`choose::probe`).
+    if runs("random") {
+        let fresh = (0..ops)
+            .map(|_| {
+                let id = 1 + below(n);
+                let tx = fresh_five(db, c, "c_pkey");
+                timed_five(|| get_five(&tx, c, &[id]))
+            })
+            .sum::<Duration>();
+        lines.put("a row at random, fresh", ops as f64, round, fresh);
+        walk_whole(&tx, c, n);
+        let warm = (0..ops)
+            .map(|_| {
+                let id = 1 + below(n);
+                timed_five(|| get_five(&tx, c, &[id]))
+            })
+            .sum::<Duration>();
+        lines.put("a row at random, warm", ops as f64, round, warm);
+    }
+    // The searches and counts (`SEARCH`, the probes, a count's price): a search is
+    // `index_range` opened and its first id read, as the executor's read begins; fresh
+    // with the cache of probed rows off and on (`+c`).
+    if runs("search") {
+        for (name, index, key) in SEARCHES {
+            let search = |tx: &tables::Tx<LocalConnector>, k: &[Value]| {
+                let mut ids =
+                    (tx.index_range(c, index, Bound::Included(k), Bound::Included(k))).unwrap();
+                ids.next().expect("a row").unwrap();
+            };
+            let count = |tx: &tables::Tx<LocalConnector>, k: &[Value]| {
+                let counted =
+                    (tx.index_count(c, index, Bound::Included(k), Bound::Included(k))).unwrap();
+                assert!(counted > 0);
+            };
+            for (way, db) in [("fresh", db), ("fresh +c", &cached)] {
+                let took = (0..ops)
+                    .map(|_| {
+                        let k = key(1 + below(n));
+                        let tx = fresh_five(db, c, index);
+                        timed_five(|| search(&tx, &k))
+                    })
+                    .sum::<Duration>();
+                lines.put(&format!("search {name}, {way}"), ops as f64, round, took);
+                let took = (0..ops)
+                    .map(|_| {
+                        let k = key(1 + below(n));
+                        let tx = fresh_five(db, c, index);
+                        timed_five(|| count(&tx, &k))
+                    })
+                    .sum::<Duration>();
+                lines.put(&format!("count {name}, {way}"), ops as f64, round, took);
+            }
+            walk_whole(&tx, c, n);
+            let took = (0..ops)
+                .map(|_| {
+                    let k = key(1 + below(n));
+                    timed_five(|| search(&tx, &k))
+                })
+                .sum::<Duration>();
+            lines.put(&format!("search {name}, warm"), ops as f64, round, took);
+            let took = (0..ops)
+                .map(|_| {
+                    let k = key(1 + below(n));
+                    timed_five(|| count(&tx, &k))
+                })
+                .sum::<Duration>();
+            lines.put(&format!("count {name}, warm"), ops as f64, round, took);
+        }
+    }
+    // Runs of ids side by side, by id and by a walk (the price of a walk's start), each
+    // way first in alternate rounds, so that neither always reads what the other loaded.
+    let mut ways: [(&str, ReadFive); 2] = [("by id", get_five), ("walk", walk_five)];
+    if round % 2 == 1 {
+        ways.reverse();
+    }
+    if runs("side") {
+        for k in SIDE {
+            let starts: Vec<u64> = (0..ops).map(|_| 1 + below(n - k)).collect();
+            let ids = |s: u64| (s..s + k).collect::<Vec<u64>>();
+            for (how, read) in ways {
+                let took = (starts.iter())
+                    .map(|&s| {
+                        let tx = fresh_five(db, c, "c_pkey");
+                        let ids = ids(s);
+                        timed_five(|| read(&tx, c, &ids))
+                    })
+                    .sum::<Duration>();
+                let label = format!("{k} side by side, {how}, fresh");
+                lines.put(&label, ops as f64, round, took);
+            }
+            walk_whole(&tx, c, n);
+            for (how, read) in ways {
+                let took = (starts.iter())
+                    .map(|&s| {
+                        let ids = ids(s);
+                        timed_five(|| read(&tx, c, &ids))
+                    })
+                    .sum::<Duration>();
+                let label = format!("{k} side by side, {how}, warm");
+                lines.put(&label, ops as f64, round, took);
+            }
+        }
+    }
+    // The counts plan's 1b's ids (`docs/sql-counts-plan.md`, its step 6): the rows of
+    // `i % 1000 < 10`, in an index's order (by the value, then the id: ten passes over the
+    // table, as `Ids::Any` reads them by id), sorted by id, and by a walk.
+    if runs("passes") {
+        let passes: Vec<u64> = (0..10u64)
+            .flat_map(|v| (1..=n).filter(move |i| i % 1_000 == v))
+            .collect();
+        let mut sorted = passes.clone();
+        sorted.sort_unstable();
+        let ways: [(&str, ReadFive, &Vec<u64>); 3] = [
+            ("by id, in the index's order", get_five, &passes),
+            ("by id, sorted", get_five, &sorted),
+            ("walk", walk_five, &sorted),
+        ];
+        for (way, read, ids) in ways {
+            let tx = fresh_five(db, c, "c_pkey");
+            let took = timed_five(|| read(&tx, c, ids));
+            let label = format!("1b's ids, {way}, fresh");
+            lines.put(&label, ids.len() as f64, round, took);
+        }
+        for (way, read, ids) in ways {
+            walk_whole(&tx, c, n);
+            let took = timed_five(|| read(&tx, c, ids));
+            let label = format!("1b's ids, {way}, warm");
+            lines.put(&label, ids.len() as f64, round, took);
+        }
+    }
+    // The crossing: ids spread evenly and bunched in one run, by id and by a walk
+    // (`BY_LENGTH`), each read fresh and after a whole walk (warm).
+    if runs("crossing") {
+        for spacing in SPACINGS_FIVE {
+            let count = n / spacing;
+            let spread: Vec<u64> = (0..count).map(|j| 1 + j * spacing).collect();
+            let start = 1 + below(n - count);
+            let bunched: Vec<u64> = (start..start + count).collect();
+            for (how, ids) in [("spread", &spread), ("bunched", &bunched)] {
+                for (way, read) in ways {
+                    let tx = fresh_five(db, c, "c_pkey");
+                    let took = timed_five(|| read(&tx, c, ids));
+                    let label = format!("1 in {spacing} {how}, {way}, fresh");
+                    lines.put(&label, count as f64, round, took);
+                }
+                for (way, read) in ways {
+                    walk_whole(&tx, c, n);
+                    let took = timed_five(|| read(&tx, c, ids));
+                    let label = format!("1 in {spacing} {how}, {way}, warm");
+                    lines.put(&label, count as f64, round, took);
+                }
+            }
+        }
+    }
+}
+
+/// Each spacing's and each run's reads by id over its walk, the least and greatest.
+fn ratios_five(lines: &LinesFive, runs: &dyn Fn(&str) -> bool) {
+    let mut pairs = Vec::new();
+    if runs("crossing") {
+        for spacing in SPACINGS_FIVE {
+            for how in ["spread", "bunched"] {
+                pairs.push(format!("1 in {spacing} {how}"));
+            }
+        }
+    }
+    if runs("side") {
+        pairs.extend(SIDE.iter().map(|k| format!("{k} side by side")));
+    }
+    if !pairs.is_empty() {
+        println!("   by id over the walk, least - greatest:");
+    }
+    for pair in pairs {
+        for way in ["fresh", "warm"] {
+            let by_id = format!("{pair}, by id, {way}");
+            let walk = format!("{pair}, walk, {way}");
+            if let Some((least, most)) = lines.ratio(&by_id, &walk) {
+                let label = format!("{pair}, {way}");
+                println!("   {label:<46} {least:>9.2} - {most:>9.2}");
+            }
+        }
+    }
+}
+
+/// A lookup's ids side by side for each of `OUTER` rows, by id, by a walk and as the
+/// executor chooses (its factor, with its span): rows walked an outer row.
+fn lookups_five(db: &Db<LocalConnector>, unit: Duration) {
+    println!(
+        "   a lookup of k ids side by side for each of {OUTER} outer rows, rows walked a row:"
+    );
+    let lookups = Choices {
+        order: LoopOrder::Given(vec![0, 1]),
+        reads: Reads::Lookups,
+        ..Choices::default()
+    };
+    let way = Way::new("lookups", lookups);
+    for k in SIDE {
+        let text = format!("SELECT count(*) FROM go JOIN g ON g.r{k} = go.v{k}");
+        let mut shown = Vec::new();
+        for (name, factor) in [("by id", 0), ("walk", u64::MAX), ("chosen", WALK_FACTOR)] {
+            let (least, most) = rounds_five(db, &text, &way, (factor, HOLD_BYTES), OUTER, unit);
+            shown.push(format!("{name} {least:.1} - {most:.1}"));
+        }
+        println!("   {k:>2} side by side: {}", shown.join("; "));
+    }
+}
+
+/// Holding (`HOLD`): `orders` held against `rates` held, the same tries either way (each
+/// order tried against 5 outer rows, or against 5 held rows), `orders` held for one outer
+/// row (`one`), so that its tries, each a clone of a held row of `orders`' width, are told
+/// apart from holding it, and `orders` read alone, not held; every held row kept (no
+/// budget). Rows walked a row of `orders`.
+fn holding_five(db: &Db<LocalConnector>, n: u64, unit: Duration) {
+    println!("   holding, rows walked a row of orders:");
+    let held = |order: Vec<usize>| {
+        let choices = Choices {
+            order: LoopOrder::Given(order),
+            reads: Reads::Held,
+            ..Choices::default()
+        };
+        Way::new("held", choices)
+    };
+    let text = "SELECT count(*) FROM rates JOIN orders ON orders.status = rates.k";
+    let alone = "SELECT count(*) FROM orders";
+    let one = "SELECT count(*) FROM one JOIN orders ON orders.status = one.k";
+    for (name, text, way) in [
+        (
+            "orders alone, not held",
+            alone,
+            Way::new("alone", Choices::default()),
+        ),
+        ("orders outer, rates held (5 rows)", text, held(vec![1, 0])),
+        ("rates outer, orders held (n rows)", text, held(vec![0, 1])),
+        ("one outer, orders held (n rows)", one, held(vec![0, 1])),
+    ] {
+        let (least, most) = rounds_five(db, text, &way, (WALK_FACTOR, u64::MAX), n, unit);
+        println!("   {name:<46} {least:>9.2} - {most:>9.2}");
+    }
+}
+
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-heuristics-plan.md, section 10, step 2"]
+fn sql_costs_part_five() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "100000,300000,1000000,3000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let ops: usize = std::env::var("SQL_COSTS_OPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2_000);
+    let only = std::env::var("SQL_COSTS_ONLY").ok();
+    let runs = |group: &str| {
+        only.as_ref()
+            .is_none_or(|o| o.split(',').any(|g| g == group))
+    };
+    println!(
+        "== part five: {ROUNDS} rounds, a mean of {ops} calls a line; in rows walked (a row of \
+         the table by `Tx::rows`, warm, the least of three walks); a block client cache of {} \
+         MiB",
+        crate::magoi::ClientConfig::default().cache_budget >> 20,
+    );
+    if runs("small") {
+        small_five();
+    }
+    let sized = [
+        "random", "search", "side", "crossing", "passes", "lookup", "hold",
+    ];
+    if !sized.iter().any(|group| runs(group)) {
+        return;
+    }
+    for n in sizes {
+        let (dir, magoi, db) = system_five(&n.to_string());
+        let started = Instant::now();
+        load_five(&db, n);
+        println!();
+        println!("== {n} rows, loaded in {:?}", started.elapsed());
+        let c = db.begin().unwrap().table("c").unwrap().unwrap();
+        let unit = {
+            let tx = db.begin().unwrap();
+            (0..3).map(|_| walk_whole(&tx, &c, n)).min().unwrap()
+        };
+        let fresh_walk = walk_whole(&fresh_five(&db, &c, "c_pkey"), &c, n);
+        println!("   a row walked: {unit:?} (fresh, a walk of its own: {fresh_walk:?})");
+        let mut lines = LinesFive::default();
+        let mut seed = n;
+        let mut below = |m: u64| {
+            seed = mix(seed);
+            seed % m
+        };
+        for round in 0..ROUNDS {
+            round_five(&db, &c, n, (round, ops), &runs, &mut below, &mut lines);
+        }
+        println!(
+            "   each line in rows walked a call (a crossing's: a row kept; a run's: its k rows):"
+        );
+        lines.print(unit);
+        ratios_five(&lines, &runs);
+        if runs("lookup") {
+            lookups_five(&db, unit);
+        }
+        if runs("hold") {
+            holding_five(&db, n, unit);
+        }
+        drop(db);
+        drop(magoi);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

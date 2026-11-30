@@ -1169,3 +1169,103 @@ fn a_load_that_would_break_a_unique_key_is_refused_and_changes_nothing() {
     let base = tx.base();
     assert_eq!(tx.commit().unwrap(), base);
 }
+
+/// `Table::search_reads` against the rows the comparator reads (`docs/sql-heuristics-plan.md`,
+/// section 5): none for an INTEGER, REAL or BOOLEAN first column with prefixes and a key of
+/// it alone, or an empty key; a few among the rows of one value of the first column with a
+/// key past it, or a TEXT first column with prefixes; about every step's without prefixes.
+#[test]
+fn a_search_reads_rows_as_search_reads_says() {
+    use crate::model::tables::SearchReads;
+    use crate::model::tables::index::compared_rows;
+    let (_c, _magoi, db) = setup_tables("tables_indexes_search_reads");
+    let mut tx = db.begin().unwrap();
+    let t = tx
+        .create_table(&TableDef {
+            name: "t",
+            columns: &[
+                Column::new("i", Type::Integer).not_null(),
+                Column::new("r", Type::Real).not_null(),
+                Column::new("b", Type::Boolean).not_null(),
+                Column::new("s", Type::Text).not_null(),
+                Column::new("x", Type::Blob).not_null(),
+                Column::new("f", Type::Integer).not_null(),
+            ],
+            indexes: &[
+                Index::new("ix_i", &["i"]),
+                Index::new("ix_r", &["r"]),
+                Index::new("ix_b", &["b"]),
+                Index::new("ix_s", &["s"]),
+                Index::new("ix_sp", &["s"]).with_prefix(),
+                Index::new("ix_x", &["x"]),
+                Index::new("ix_fi", &["f", "i"]),
+                Index::new("ix_ip", &["i"]).without_prefix(),
+            ],
+        })
+        .unwrap();
+    // 1,024 rows: `f` of 8 values, 128 rows each; `s` distinct in its first 8 bytes.
+    let row = |k: i64| {
+        vec![
+            Value::Integer(k + 1),
+            Value::Real(k as f64 + 0.5),
+            Value::Boolean(k % 2 == 0),
+            Value::text(format!("{k:08}-s")),
+            Value::blob(format!("{k:08}-x").into_bytes()),
+            Value::Integer(k % 8),
+        ]
+    };
+    for k in 0..1_024 {
+        tx.insert(&t, &row(k)).unwrap();
+    }
+    let read = |index: &str, key: &[Value]| -> u64 {
+        compared_rows();
+        let mut ids =
+            (tx.index_range(&t, index, Bound::Included(key), Bound::Included(key))).unwrap();
+        assert!(ids.next().is_some(), "{index} {key:?}");
+        compared_rows()
+    };
+    let r = row(500);
+    let cases: [(&str, Vec<Value>, SearchReads); 11] = [
+        ("ix_i", vec![r[0].clone()], SearchReads::None),
+        ("ix_r", vec![r[1].clone()], SearchReads::None),
+        ("ix_b", vec![r[2].clone()], SearchReads::None),
+        ("ix_s", vec![r[3].clone()], SearchReads::Every),
+        ("ix_sp", vec![r[3].clone()], SearchReads::AmongOneValue),
+        ("ix_x", vec![r[4].clone()], SearchReads::Every),
+        ("ix_fi", vec![r[5].clone()], SearchReads::None),
+        (
+            "ix_fi",
+            vec![r[5].clone(), r[0].clone()],
+            SearchReads::AmongOneValue,
+        ),
+        ("ix_ip", vec![r[0].clone()], SearchReads::Every),
+        ("ix_i", vec![], SearchReads::None),
+        ("ix_s", vec![], SearchReads::None),
+    ];
+    for (index, key, want) in cases {
+        assert_eq!(
+            t.search_reads(index, key.len()),
+            Some(want),
+            "{index} {key:?}"
+        );
+        if key.is_empty() {
+            compared_rows();
+            assert!(tx.index_from(&t, index, &[]).unwrap().next().is_some());
+            assert_eq!(compared_rows(), 0, "{index}, an empty key");
+            continue;
+        }
+        let rows = read(index, &key);
+        // The two searches of a range, each `log2 1,024`, 10 steps, at most; among one
+        // value of `f`, 128 rows, 7 steps; among one `s` prefix, one row.
+        match want {
+            SearchReads::None => assert_eq!(rows, 0, "{index} {key:?}"),
+            SearchReads::Every => assert!((10..=2 * 12).contains(&rows), "{index}: {rows}"),
+            SearchReads::AmongOneValue if index == "ix_fi" => {
+                assert!((7..=2 * 9).contains(&rows), "{index}: {rows}")
+            }
+            SearchReads::AmongOneValue => assert!((1..=4).contains(&rows), "{index}: {rows}"),
+        }
+    }
+    assert_eq!(t.search_reads("nosuch", 1), None);
+    tx.commit().unwrap();
+}

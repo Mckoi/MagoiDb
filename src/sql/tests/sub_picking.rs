@@ -252,6 +252,18 @@ fn the_rank_and_the_64() {
     same_rows_as_the_twin(&mut tx, text);
 }
 
+/// The plan of `text`, its search of a set priced at `SEARCH`, 100, as before the
+/// heuristics plan (`docs/sql-heuristics-plan.md`, section 5: its section off).
+fn node_unpriced(tx: &Tx<Sim>, text: &str) -> Node {
+    let choices = crate::sql::plan::Choices {
+        tuning: Some(crate::sql::plan::Tuning::NONE),
+        ..Default::default()
+    };
+    super::support::plan_with(tx, text, &choices).0
+}
+
+/// The rule of the set at its edge with a search priced at `SEARCH`, 100: the section of
+/// the heuristics plan that prices it by what it reads taken out.
 #[test]
 fn the_rule_of_the_set_at_its_edge() {
     let (_c, _magoi, db) = setup_tables("sql_sub_picking_rule");
@@ -260,7 +272,7 @@ fn the_rule_of_the_set_at_its_edge() {
     // `t` has 200 rows: a set's ranges are read where `n * 100 < 200`, one range, and
     // the table is scanned at two.
     let reads = |tx: &mut Tx<Sim>, text: &str| {
-        let plan = node(tx, text);
+        let plan = node_unpriced(tx, text);
         note::take();
         let rows = crate::sql::exec::run_with(
             tx,
@@ -283,7 +295,7 @@ fn the_rule_of_the_set_at_its_edge() {
     // With a column before the set, each row read by its id: two values, its point's
     // range alone; one value, the ranges of both.
     let by_ids = |tx: &mut Tx<Sim>, text: &str| {
-        let plan = node(tx, text);
+        let plan = node_unpriced(tx, text);
         note::take();
         let rows = crate::sql::exec::run_with(
             tx,
@@ -318,6 +330,50 @@ fn the_rule_of_the_set_at_its_edge() {
         (0, 300 + 1000),
         "past the rule's edge, a scan"
     );
+}
+
+/// The rule of the set priced by what its search reads and the table's length
+/// (`docs/sql-heuristics-plan.md`, section 5), as the plan's template carries it: on `t`
+/// of 200 rows a search of its key costs 11 (`SEARCH_BY_LENGTH`), so a set of 18 values is
+/// read as ranges (`198 < 200`) and one of 19 scanned (`209`); under `SEARCH`, 100, both
+/// scanned. A made read's template says what its search reads, which its `Debug` form
+/// leaves out.
+#[test]
+fn the_rule_of_the_set_priced_by_its_search() {
+    use crate::model::tables::SearchReads;
+    use crate::sql::plan::choose::SEARCH_BY_LENGTH;
+    let (_c, _magoi, db) = setup_tables("sql_sub_picking_priced");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    assert_eq!(SEARCH_BY_LENGTH.at(200.0), 11.0);
+    let walked = |tx: &mut Tx<Sim>, plan: Node| {
+        note::take();
+        let rows = crate::sql::exec::run_with(
+            tx,
+            crate::sql::Plan(plan, crate::sql::plan::Explain::No),
+            16,
+        )
+        .unwrap()
+        .rows()
+        .to_vec();
+        (note::take().1, rows.len())
+    };
+    for (n, priced, unpriced) in [(18, 18 + 200, 200 + 200), (19, 200 + 200, 200 + 200)] {
+        let text = format!("SELECT id FROM t WHERE id IN (SELECT id FROM s WHERE id <= {n})");
+        let plan = node(&tx, &text);
+        let Node::Query {
+            access: Access::Made { values, .. },
+            ..
+        } = &plan
+        else {
+            panic!("{text}: {plan:?}");
+        };
+        assert_eq!(values[0].search, Some((SearchReads::None, 10.0)), "{text}");
+        assert!(!format!("{plan:?}").contains("search:"), "{text}");
+        assert_eq!(walked(&mut tx, plan), (priced, n), "{text}");
+        let plan = node_unpriced(&tx, &text);
+        assert_eq!(walked(&mut tx, plan), (unpriced, n), "{text}, unpriced");
+    }
 }
 
 #[test]

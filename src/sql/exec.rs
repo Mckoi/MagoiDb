@@ -16,7 +16,9 @@
 //! are one record in row id order with nothing that maps an id to its place, so a row
 //! read by its id is a binary search of the record, some twenty entries read to return
 //! one. A few ids are read each by its id; many are sorted and read by one walk of the
-//! record from the first to the last, as a scan reads it. [`WALK_FACTOR`] decides.
+//! record from the first to the last, as a scan reads it. [`WALK_FACTOR`] decides,
+//! against the rows that walk would pass ([`Span`], `docs/sql-heuristics-plan.md`,
+//! section 3): ids side by side are walked where they would be few against the table.
 //!
 //! **A statement with a tail** (`docs/sql-order-limit-plan.md`, section 7) takes its
 //! rows through [`order::rows`]: read, filter, sort keys, sort, window, and only then
@@ -60,15 +62,45 @@ use crate::magoi::{self, Connector, RecordKey};
 use crate::model::tables::{self, Table, TableDef, Tx, Value};
 use subquery::Runner;
 
-/// How many times fewer than the table's rows the ids gathered must be for each to be
-/// read by its id: measured by the load tool's `sql-costs` (`docs/sql-counts-plan.md`,
-/// section 9, step 2), where reading ids spread evenly one by one crossed one walk of the
-/// table at about 1 in 55 of its rows on the laptop server at 100,000 rows and 1 in 85
-/// to 90 at 1,000,000 (measured again after the review of 29 November 2026; the first
-/// runs gave 50 and 85, and 40 and 58 on the development PC), and set at 64 by the user's
-/// decision at that step's gate, 28 November 2026 (it was 16, not measured). The
-/// estimate's `BY_ID` is the same number.
+/// How many times fewer than the rows a walk would pass the ids gathered must be for each
+/// to be read by its id, at a table of up to 300,000 rows: measured by the load tool's
+/// `sql-costs` (`docs/sql-counts-plan.md`, section 9, step 2), where reading ids spread
+/// evenly one by one crossed one walk of the table at about 1 in 55 of its rows on the
+/// laptop server at 100,000 rows and 1 in 85 to 90 at 1,000,000 (measured again after the
+/// review of 29 November 2026; the first runs gave 50 and 85, and 40 and 58 on the
+/// development PC), and set at 64 by the user's decision at that step's gate, 28 November
+/// 2026 (it was 16, not measured). Past 300,000 rows the factor is a function of the
+/// table's length (`choose::BY_LENGTH`, `docs/sql-heuristics-plan.md`, section 4), as a
+/// run reads it ([`Factor::Measured`]); this is the factor a test gives to read as before
+/// ([`Factor::Fixed`]). The estimate's `BY_ID` is the same number.
 pub(super) const WALK_FACTOR: u64 = 64;
+
+/// The factor of the executor's two reads of an index's ids
+/// (`docs/sql-heuristics-plan.md`, section 4): by the table's length, as a run reads it,
+/// or one a test gives, 0 to read every id by its id and `u64::MAX` to walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Factor {
+    /// The factor of the table's length (`choose::factor`).
+    Measured,
+    /// The same factor at every length.
+    Fixed(u64),
+}
+
+impl Factor {
+    /// The factor at a table of `rows` rows.
+    pub(super) fn at(self, rows: u64) -> u64 {
+        match self {
+            Factor::Measured => super::plan::choose::factor(rows),
+            Factor::Fixed(factor) => factor,
+        }
+    }
+}
+
+impl From<u64> for Factor {
+    fn from(factor: u64) -> Self {
+        Factor::Fixed(factor)
+    }
+}
 
 /// The most bytes a statement's held tables take together (`docs/sql-joins-plan.md`,
 /// section 8 and assumption 24): a later table of a join whose rows would pass it is
@@ -77,15 +109,16 @@ pub(super) const HOLD_BYTES: u64 = 64 << 20;
 
 /// Runs `plan` on `tx`.
 pub(super) fn run<C: Connector>(tx: &mut Tx<C>, plan: Plan) -> Result<ResultSet, Error> {
-    run_with(tx, plan, WALK_FACTOR)
+    run_with(tx, plan, Factor::Measured)
 }
 
-/// Runs `plan` on `tx`, with `factor` in place of [`WALK_FACTOR`]: for the tests, which
-/// read by id always with 0 and by a walk always with `u64::MAX`.
+/// Runs `plan` on `tx`, with `factor` in place of the table's length's: for the tests,
+/// which read by id always with 0 and by a walk always with `u64::MAX`, and as before the
+/// heuristics plan with [`WALK_FACTOR`].
 pub(super) fn run_with<C: Connector>(
     tx: &mut Tx<C>,
     plan: Plan,
-    factor: u64,
+    factor: impl Into<Factor>,
 ) -> Result<ResultSet, Error> {
     run_held(tx, plan, factor, HOLD_BYTES)
 }
@@ -95,9 +128,10 @@ pub(super) fn run_with<C: Connector>(
 pub(super) fn run_held<C: Connector>(
     tx: &mut Tx<C>,
     plan: Plan,
-    factor: u64,
+    factor: impl Into<Factor>,
     budget: u64,
 ) -> Result<ResultSet, Error> {
+    let factor = factor.into();
     if plan.1 != Explain::No {
         // `EXPLAIN` or `EXPLAIN ESTIMATE`: the text of the plan, and nothing run.
         let estimates = plan.1 == Explain::Estimate;
@@ -230,7 +264,7 @@ fn insert<C: Connector>(
 /// bytes a join's held tables may take.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
-    pub(super) factor: u64,
+    pub(super) factor: Factor,
     pub(super) budget: u64,
 }
 
@@ -291,7 +325,7 @@ pub(super) fn input_rows<C: Connector>(
 /// two reads, the filter, and the tail.
 struct Read<'a> {
     access: &'a Access,
-    factor: u64,
+    factor: Factor,
     filter: Option<&'a Bound>,
     order: &'a [Key],
     window: Option<Window>,
@@ -568,7 +602,7 @@ fn read<C: Connector>(
     source: &Source,
     access: &Access,
     env: &Env<'_>,
-    factor: u64,
+    factor: Factor,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     match (source, access) {
@@ -647,18 +681,17 @@ pub(super) fn made<C: Connector>(
 ///   as it comes; no id is held.
 /// - **`InReverseOrder`**: its mirror, the ranges last to first and each range's ids
 ///   last to first, by `Tx::index_range_rev`.
-/// - **`Sorted`**: every range's ids gathered and sorted, then read as [`by_id`] says,
-///   in row id order either way.
-/// - **`Any`**: every range's ids gathered and counted. If [`by_id`], each read by its
-///   id in the order gathered, the index's; if not, sorted and read by a walk, in row id
-///   order.
+/// - **`Sorted`** and **`Any`**: every range's ids gathered and sorted, then read as
+///   [`by_id`] says of the walk they would make ([`Span`]) and the factor of the table's
+///   length, in row id order either way (`Any` in the index's order by id before the
+///   heuristics plan's gate 1, `docs/sql-heuristics-plan.md`, decision 9).
 fn read_index<C: Connector>(
     tx: &Tx<C>,
     table: &Table,
     index: &str,
     ranges: &[Range],
     ids: Ids,
-    factor: u64,
+    factor: Factor,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     if let Ids::InIndexOrder | Ids::InReverseOrder = ids {
@@ -684,24 +717,30 @@ fn read_index<C: Connector>(
         return Ok(());
     }
     let mut gathered = Vec::new();
+    let mut span = Span::default();
     for range in ranges {
         let (from, to) = bounds(range);
         for id in tx.index_range(table, index, from, to)? {
-            gathered.push(id?);
+            let id = id?;
+            span.take(id);
+            gathered.push(id);
         }
     }
     if gathered.is_empty() {
         return Ok(());
     }
     // Every row of a table is in each of its indexes.
-    let by_id = by_id(gathered.len() as u64, tx.index_len(table, index)?, factor);
-    if ids == Ids::Sorted || !by_id {
-        gathered.sort_unstable();
-        debug_assert!(
-            gathered.windows(2).all(|w| w[0] < w[1]),
-            "the ranges of a plan overlap"
-        );
-    }
+    let length = tx.index_len(table, index)?;
+    let factor = factor.at(length);
+    let by_id = by_id(gathered.len() as u64, span.walked(length, factor), factor);
+    // Sorted whichever read, `Any`'s too: ids read by id in the index's order pass over
+    // the table once for each value they hold (`docs/sql-heuristics-plan.md`, gate 1's
+    // decision 9), four times dearer than in id order past the block cache.
+    gathered.sort_unstable();
+    debug_assert!(
+        gathered.windows(2).all(|w| w[0] < w[1]),
+        "the ranges of a plan overlap"
+    );
     if by_id {
         for id in gathered {
             if each(Some(id), get(tx, table, id)?)?.is_break() {
@@ -727,10 +766,45 @@ pub(super) fn get<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Result<Ve
     tx.get(table, id)?.ok_or_else(|| no_row(table))
 }
 
-/// Whether the rows of `ids` gathered ids, in a table of `rows` rows, are read each by
-/// its id rather than by a walk: when `ids * factor` is below `rows`.
+/// Whether the rows of `ids` gathered ids are read each by its id rather than by a walk
+/// that passes `rows` rows: when `ids * factor` is below `rows`.
 pub(super) fn by_id(ids: u64, rows: u64, factor: u64) -> bool {
     ids.saturating_mul(factor) < rows
+}
+
+/// The least and the greatest of the ids gathered, found as they are gathered
+/// (`docs/sql-heuristics-plan.md`, section 3), so that a read of ids side by side is
+/// weighed against the walk it would make, not a walk of the table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Span {
+    least: Option<u64>,
+    greatest: u64,
+}
+
+impl Span {
+    /// Takes in one more id.
+    pub(super) fn take(&mut self, id: u64) {
+        self.least = Some(self.least.map_or(id, |least| least.min(id)));
+        self.greatest = self.greatest.max(id);
+    }
+
+    /// What a walk of the ids taken costs, in rows walked, in a table of `rows` rows,
+    /// for [`by_id`]: the rows from the first id to the last, which the walk passes at
+    /// most (ids are leased in runs and rows deleted, so some are gaps), and its start,
+    /// a search of the rows record, priced as one row by id (`factor`); never more than
+    /// the table. One id, or a few far apart, is still read by id; two or more side by
+    /// side are walked. A factor of 0 reads every id by id (`0 < rows`) and `u64::MAX`
+    /// walks (`ids * factor` saturates at `u64::MAX`, never below what this gives).
+    pub(super) fn walked(&self, rows: u64, factor: u64) -> u64 {
+        match self.least {
+            Some(least) => rows.min(
+                (self.greatest - least)
+                    .saturating_add(1)
+                    .saturating_add(factor),
+            ),
+            None => rows,
+        }
+    }
 }
 
 /// The rows of `ids`, sorted and each once, by one walk of `rows`, the table's rows

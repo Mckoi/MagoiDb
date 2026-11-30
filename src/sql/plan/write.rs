@@ -311,8 +311,16 @@ fn read<C: Connector>(
         true => Some(numbers::gather(cx, &source)?),
     };
     let lengths = gathered.as_ref().map(|n| n.lengths.clone());
-    let guess = (gathered.as_ref())
-        .map(|n| Guess::new(&source, &[0], &n.lengths, &n.statistics, collations));
+    let guess = (gathered.as_ref()).map(|n| {
+        Guess::new(
+            &source,
+            &[0],
+            &n.lengths,
+            &n.statistics,
+            collations,
+            n.tuning,
+        )
+    });
     let (uncorrelated, per_row) = match guess.is_some() {
         true => {
             let mut roots = (filter.iter())
@@ -334,7 +342,7 @@ fn read<C: Connector>(
     let scanned = picked.access == Access::Scan;
     let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);
     if !estimated.is_none() && scanned && access != Access::Scan {
-        estimated.through_whole_index();
+        estimated.through_whole_index(cx.choices.tuned());
     }
     let estimate = block::write_estimate(estimated, &order, window, uncorrelated, per_row);
     Ok(Read {

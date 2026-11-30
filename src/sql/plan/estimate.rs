@@ -33,7 +33,7 @@ use std::fmt;
 use super::block;
 use super::choose::read_cost;
 use super::index::{Form, Template};
-use super::{Group, Key, Node, Output, Source, Window};
+use super::{Group, Key, Node, Output, Source, Tuning, Window};
 use crate::sql::expr::{Bound, Capture, Held, Subquery};
 
 /// How many values a set is weighed as having where its subquery is not estimated: the
@@ -341,9 +341,11 @@ impl Read {
     /// This read, a scan, once `order::access` has put an index read whole for the order
     /// in its place: what the index's read costs in place of the scan's, and what its
     /// filter costs kept (found by the review of the build).
-    pub(in crate::sql) fn through_whole_index(&mut self) {
+    pub(in crate::sql) fn through_whole_index(&mut self, tuning: Tuning) {
         let length = self.gathered.rows;
-        let index = read_cost(length, Some(1.0), length) - read_cost(length, None, length);
+        let search = super::choose::search(tuning, None, length);
+        let whole = read_cost(tuning, length, Some(1.0), length, search);
+        let index = whole - read_cost(tuning, length, None, length, 0.0);
         self.cost = sound(self.cost + index);
     }
 }

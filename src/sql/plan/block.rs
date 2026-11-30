@@ -988,7 +988,7 @@ fn one<C: Connector>(
     let lengths = gathered.as_ref().map(|n| n.lengths.clone());
     let guess = (gathered.as_ref()).map(|n| {
         let one = std::slice::from_ref(&source);
-        Guess::new(one, &[0], &n.lengths, &n.statistics, collations)
+        Guess::new(one, &[0], &n.lengths, &n.statistics, collations, n.tuning)
     });
     let width = source.width();
     let values = |p: usize| (p < width).then(|| guess.as_ref().map_or(1.0, |g| g.values(p)));
@@ -1059,7 +1059,7 @@ fn one<C: Connector>(
     let (access, filter, order) = order::access(table, collations, picked, order, window);
     // A scan the order's index took the place of is that index read whole.
     if !read.is_none() && scanned && access != Access::Scan {
-        read.through_whole_index();
+        read.through_whole_index(cx.choices.tuned());
     }
     let estimate = match read.is_none() {
         true => Note::NONE,

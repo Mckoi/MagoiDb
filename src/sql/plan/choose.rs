@@ -21,12 +21,12 @@
 //!   adds the least; a tie to the order written. Each run is ordered for its own cost, in
 //!   the order of the loops, given the rows estimated to reach it.
 
-use super::Source;
 use super::estimate::{self, MOST, Word};
 use super::index::{self, Looked, Pointed};
 use super::join::{Conjunct, Layout, Place, Segment, places};
 use super::numbers::{Numbers, OwnRead};
-use crate::model::tables::{Collations, Statistics};
+use super::{Source, Tuning};
+use crate::model::tables::{Collations, SearchReads, Statistics};
 use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR};
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::expr::{Bound, CompareOp, RowForm};
@@ -44,8 +44,186 @@ pub(in crate::sql) const SEARCH: f64 = 100.0;
 /// gate, 26 November 2026.
 pub(in crate::sql) const TRY: f64 = 0.3;
 
-/// What a row read by its id costs, in rows walked: the executor's [`WALK_FACTOR`].
+/// What a row read by its id costs, in rows walked: the executor's [`WALK_FACTOR`], and
+/// [`BY_LENGTH`]'s price of a table up to 300,000 rows.
 pub(in crate::sql) const BY_ID: f64 = WALK_FACTOR as f64;
+
+/// A price that is a function of a table's length (`docs/sql-heuristics-plan.md`, section
+/// 4): measured on the laptop server at some lengths, a price at each, interpolated
+/// between them on the logarithm of the length, so that one row more never moves it by a
+/// step, and flat below the least and past the greatest.
+pub(in crate::sql) struct ByLength(pub(in crate::sql) &'static [(f64, f64)]);
+
+impl ByLength {
+    /// The price at `length` rows.
+    pub(in crate::sql) fn at(&self, length: f64) -> f64 {
+        let points = self.0;
+        let (first, last) = (points[0], points[points.len() - 1]);
+        // A NaN, or a length at or below the least.
+        if length.is_nan() || length <= first.0 {
+            return first.1;
+        }
+        if length >= last.0 {
+            return last.1;
+        }
+        let i = (points.iter())
+            .position(|&(l, _)| l > length)
+            .expect("a length below the greatest");
+        let ((l0, p0), (l1, p1)) = (points[i - 1], points[i]);
+        let t = (length.ln() - l0.ln()) / (l1.ln() - l0.ln());
+        p0 + t * (p1 - p0)
+    }
+}
+
+/// What a row read by its id costs among ids read in id order, in rows walked, by the
+/// table's length (`docs/sql-heuristics-plan.md`, section 4): where reading ids spread
+/// evenly one by one crossed one walk of the table on the laptop server, fresh, 1 in 58 at
+/// 100,000 rows, 66 at 300,000, about 90 at 1,000,000 and 107 at 3,000,000 (its step 2);
+/// 64 up to 300,000 rows, so that no short table's number moved, by the user's decision at
+/// its gate 1, 30 November 2026. The executor's factor ([`factor`]) and the estimate's
+/// ([`by_id`]) both.
+pub(in crate::sql) const BY_LENGTH: ByLength =
+    ByLength(&[(300_000.0, 64.0), (1_000_000.0, 90.0), (3_000_000.0, 107.0)]);
+
+/// What a row at random costs, in rows walked, by the table's length: a lookup's rows,
+/// each outer row's ids anywhere in the table (`docs/sql-heuristics-plan.md`, gate 1's
+/// decision 8). Measured by `Tx::get` of a random id on the laptop server, fresh and warm
+/// (its step 2): 58 to 99 at 100,000 rows, 70 to 147 at 300,000, 530 to 720 at 1,000,000,
+/// 1,100 to 1,400 at 3,000,000 warm; no less than [`BY_LENGTH`] up to 100,000 rows, as the
+/// rows by id of a short table were priced before.
+pub(in crate::sql) const AT_RANDOM: ByLength = ByLength(&[
+    (100_000.0, 64.0),
+    (300_000.0, 70.0),
+    (1_000_000.0, 600.0),
+    (3_000_000.0, 1_250.0),
+]);
+
+/// What a row read by its id costs among ids read in id order, in a table of `length`
+/// rows, with `tuning`: [`BY_LENGTH`]'s price, rounded as the executor's [`factor`] is, so
+/// that the estimate never takes a read the executor gives up on; or [`BY_ID`] where the
+/// section is off.
+pub(in crate::sql) fn by_id(tuning: Tuning, length: f64) -> f64 {
+    match tuning.lengths {
+        true => BY_LENGTH.at(length).round(),
+        false => BY_ID,
+    }
+}
+
+/// What a row a lookup reads costs, in a table of `length` rows, with `tuning`: a row at
+/// random ([`AT_RANDOM`]), or [`BY_ID`] where the section is off.
+pub(in crate::sql) fn at_random(tuning: Tuning, length: f64) -> f64 {
+    match tuning.lengths {
+        true => AT_RANDOM.at(length),
+        false => BY_ID,
+    }
+}
+
+/// What a search its prefixes settle costs, in rows walked, by the table's length
+/// (`docs/sql-heuristics-plan.md`, section 5): measured on the laptop server, fresh, a
+/// search of an INTEGER index (`index_range` opened and its first id read): 11 at 1,000
+/// rows, 17 at 3,000, 24 at 10,000, 38 at 30,000, 75 at 100,000, 130 at 300,000 and
+/// 1,000,000, and 750 at 3,000,000 (a search of distinct keys there, past the block cache);
+/// set at these by the user's decision at its gate 1, 30 November 2026.
+pub(in crate::sql) const SEARCH_BY_LENGTH: ByLength = ByLength(&[
+    (1_000.0, 11.0),
+    (3_000.0, 17.0),
+    (10_000.0, 24.0),
+    (30_000.0, 38.0),
+    (100_000.0, 75.0),
+    (300_000.0, 130.0),
+    (1_000_000.0, 130.0),
+    (3_000_000.0, 750.0),
+]);
+
+/// What a probe costs, in rows walked, by the table's length: a comparison of a search
+/// that reads the slot's row (section 5), measured as a search's time past its prefix's
+/// over its probes, for a TEXT index without prefixes and an index whose first column
+/// repeats: 28 at 1,000 rows, 40 at 3,000, 50 at 10,000, 70 at 30,000, 115 at 100,000, 140
+/// at 300,000, 800 at 1,000,000 and 1,700 at 3,000,000; set at gate 1.
+pub(in crate::sql) const PROBE: ByLength = ByLength(&[
+    (1_000.0, 28.0),
+    (3_000.0, 40.0),
+    (10_000.0, 50.0),
+    (30_000.0, 70.0),
+    (100_000.0, 115.0),
+    (300_000.0, 140.0),
+    (1_000_000.0, 800.0),
+    (3_000_000.0, 1_700.0),
+]);
+
+/// What a count of a range costs against a search of it, past its probes (section 5): a
+/// count of an INTEGER index measured 0.45 to 0.85 of its search; set at 0.8 at gate 1.
+pub(in crate::sql) const COUNT_SHARE: f64 = 0.8;
+
+/// What a search of an index reads, as the estimate takes it: its rows by the prefix rules
+/// (`tables::Table::search_reads`), and the rows a value of the index's first column, as
+/// analysed or else the guess, [`ROWS_A_VALUE`].
+pub(in crate::sql) type Searched = (SearchReads, f64);
+
+/// The probes of a search that reads `reads` in a table of `length` rows, `rows_a_value`
+/// the rows of one value of the index's first column (section 5's table): none; the steps
+/// among one value's rows, `ceil(log2(rows a value))`, one value's rows no more than the
+/// table's (a guess of `ROWS_A_VALUE` on a shorter table, or statistics of a table that
+/// shrank, would price more steps than the whole index has); or every step, `ceil(log2 n)`.
+pub(in crate::sql) fn probes((reads, rows_a_value): Searched, length: f64) -> f64 {
+    match reads {
+        SearchReads::None => 0.0,
+        SearchReads::AmongOneValue => rows_a_value.min(length).max(1.0).log2().ceil(),
+        SearchReads::Every => length.max(1.0).log2().ceil(),
+    }
+}
+
+/// What one search of an index costs, in rows walked, in a table of `length` rows, with
+/// `tuning`: [`SEARCH_BY_LENGTH`]'s price and each probe [`PROBE`]'s, where `searched` says
+/// what it reads (`None`: a search of no index of the partition's, priced as one its
+/// prefixes settle); or [`SEARCH`] where the section is off.
+pub(in crate::sql) fn search(tuning: Tuning, searched: Option<Searched>, length: f64) -> f64 {
+    match (tuning.searches, searched) {
+        (false, _) => SEARCH,
+        (true, Some(searched)) => self::searched(searched, length),
+        (true, None) => SEARCH_BY_LENGTH.at(length),
+    }
+}
+
+/// What a search that reads `searched` costs in a table of `length` rows, the section on:
+/// [`SEARCH_BY_LENGTH`]'s price and each probe [`PROBE`]'s.
+pub(in crate::sql) fn searched(searched: Searched, length: f64) -> f64 {
+    SEARCH_BY_LENGTH.at(length) + probes(searched, length) * PROBE.at(length)
+}
+
+/// What a count of `ranges` costs, in rows walked, in a table of `length` rows
+/// (`docs/sql-heuristics-plan.md`, section 5): for each range, [`COUNT_SHARE`] of a search,
+/// and a search's probes for each end it bounds, a point's two ends one (`ends`, summed
+/// over the ranges by the caller). A count of ranges with two different bounded ends, or
+/// one, was not measured: its price is this rule's.
+pub(in crate::sql) fn count(
+    searched: Option<Searched>,
+    length: f64,
+    ranges: f64,
+    ends: f64,
+) -> f64 {
+    let probes = searched.map_or(0.0, |searched| probes(searched, length));
+    ranges * COUNT_SHARE * SEARCH_BY_LENGTH.at(length) + ends * probes * PROBE.at(length)
+}
+
+/// The rows a value of the first `k` columns of the index `index`, by `statistics`: its
+/// rows over those columns' values, `R / V(i, k)` (`docs/sql-statistics-plan.md`, section
+/// 8). `None` where there are none, the analysis did not see the index, or found no row.
+pub(in crate::sql) fn rows_a_value(
+    statistics: Option<&Statistics>,
+    index: &str,
+    k: usize,
+) -> Option<f64> {
+    let statistics = statistics?;
+    let values = *statistics.values(index)?.get(k.checked_sub(1)?)?;
+    (values > 0).then(|| statistics.rows() as f64 / values as f64)
+}
+
+/// The executor's factor of a table of `rows` rows (`docs/sql-heuristics-plan.md`, section
+/// 4): [`BY_LENGTH`]'s price, rounded, the same number the estimate takes ([`by_id`]).
+pub(in crate::sql) fn factor(rows: u64) -> u64 {
+    BY_LENGTH.at(rows as f64).round() as u64
+}
 
 /// How many rows a value of a column is taken to have, but for the one column of a
 /// unique index (assumption 22).
@@ -72,14 +250,34 @@ pub(in crate::sql) const COUNTED_RANGES: usize = 8;
 
 /// What a read costs, in rows walked (`docs/sql-estimate-plan.md`, section 4), the one
 /// function a join's estimate and a block's share: a scan (`ranges` of `None`) the table's
-/// `length`; an index's ranges, read once, [`SEARCH`] for each range and, for the `rows`
-/// they gather, [`BY_ID`] each or the table's length if that is less. A made read's set
-/// is taken as that many ranges by the caller.
-pub(in crate::sql) fn read_cost(length: f64, ranges: Option<f64>, rows: f64) -> f64 {
+/// `length`; an index's ranges, read once, `search` for each range (one search's price,
+/// [`search`]) and, for the `rows` they gather, a row by id each ([`by_id`] of the length,
+/// with `tuning`) or the table's length if that is less. A made read's set is taken as that
+/// many ranges by the caller.
+pub(in crate::sql) fn read_cost(
+    tuning: Tuning,
+    length: f64,
+    ranges: Option<f64>,
+    rows: f64,
+    search: f64,
+) -> f64 {
     match ranges {
         None => length,
-        Some(ranges) => SEARCH * ranges + (BY_ID * rows).min(length),
+        Some(ranges) => search * ranges + (by_id(tuning, length) * rows).min(length),
     }
+}
+
+/// What a lookup's read of its ranges for one outer row costs, in rows walked
+/// (`docs/sql-heuristics-plan.md`, gate 1's decision 8): [`read_cost`]'s, but each row
+/// read by id a row at random ([`at_random`]), since each outer row's ids lie anywhere.
+pub(in crate::sql) fn lookup_cost(
+    tuning: Tuning,
+    length: f64,
+    ranges: f64,
+    rows: f64,
+    search: f64,
+) -> f64 {
+    search * ranges + (at_random(tuning, length) * rows).min(length)
 }
 
 /// The rows an index's ranges gather (`docs/sql-estimate-plan.md`, section 4): for a unique
@@ -100,7 +298,7 @@ pub(in crate::sql) fn share_of(
     collations: &Collations,
     conjunct: &Bound,
 ) -> f64 {
-    Guess::new(sources, starts, lengths, &[], collations).share(conjunct)
+    Guess::new(sources, starts, lengths, &[], collations, Tuning::NONE).share(conjunct)
 }
 
 /// What the estimate takes of a block's sources (section 10's table of shares): their
@@ -114,6 +312,8 @@ pub(in crate::sql) struct Guess<'a> {
     lengths: Vec<f64>,
     statistics: &'a [Option<Statistics>],
     collations: &'a Collations,
+    /// Which of the heuristics plan's sections price the reads.
+    tuning: Tuning,
 }
 
 /// A join as the estimate sees it: its sources, where each one's columns start in the
@@ -171,6 +371,7 @@ impl<'a> Guess<'a> {
         lengths: &[u64],
         statistics: &'a [Option<Statistics>],
         collations: &'a Collations,
+        tuning: Tuning,
     ) -> Self {
         Self {
             sources,
@@ -178,7 +379,13 @@ impl<'a> Guess<'a> {
             lengths: lengths.iter().map(|&n| n as f64).collect(),
             statistics,
             collations,
+            tuning,
         }
+    }
+
+    /// Which of the heuristics plan's sections price the reads.
+    pub(in crate::sql) fn tuning(&self) -> Tuning {
+        self.tuning
     }
 
     /// The length of the source at `s`.
@@ -229,6 +436,11 @@ impl<'a> Guess<'a> {
         values.max(1.0)
     }
 
+    /// The statistics of the source at `s`, where they were read.
+    pub(in crate::sql) fn statistic(&self, s: usize) -> Option<&Statistics> {
+        self.statistics.get(s)?.as_ref()
+    }
+
     /// Whether the source at `s` is analysed: its statistics were read, or given.
     pub(in crate::sql) fn analysed(&self, s: usize) -> bool {
         matches!(self.statistics.get(s), Some(Some(_)))
@@ -239,9 +451,34 @@ impl<'a> Guess<'a> {
     /// (`docs/sql-statistics-plan.md`, section 8). `None` where it is not analysed, the
     /// analysis did not see the index, or found no row.
     pub(in crate::sql) fn rows_a_value(&self, s: usize, index: &str, k: usize) -> Option<f64> {
-        let statistics = self.statistics.get(s)?.as_ref()?;
-        let values = *statistics.values(index)?.get(k.checked_sub(1)?)?;
-        (values > 0).then(|| statistics.rows() as f64 / values as f64)
+        rows_a_value(self.statistics.get(s)?.as_ref(), index, k)
+    }
+
+    /// What a search of `index` of the source at `s` reads, for a key of `columns`
+    /// columns (`docs/sql-heuristics-plan.md`, section 5): `None` for a source that is no
+    /// table of the partition.
+    pub(in crate::sql) fn searched(
+        &self,
+        s: usize,
+        index: &str,
+        columns: usize,
+    ) -> Option<Searched> {
+        let Source::Table(table, _) = &self.sources[s] else {
+            return None;
+        };
+        let reads = table.search_reads(index, columns)?;
+        let rows_a_value = (self.rows_a_value(s, index, 1)).unwrap_or(ROWS_A_VALUE as f64);
+        Some((reads, rows_a_value))
+    }
+
+    /// What one search of `index` of the source at `s` costs, for a key of `columns`
+    /// columns: [`search`].
+    pub(in crate::sql) fn search(&self, s: usize, index: &str, columns: usize) -> f64 {
+        search(
+            self.tuning,
+            self.searched(s, index, columns),
+            self.lengths[s],
+        )
     }
 
     /// The rows `ranges` ranges of the source at `s` give, each holding the first
@@ -453,6 +690,7 @@ impl<'a> Problem<'a> {
             &numbers.lengths,
             &numbers.statistics,
             collations,
+            numbers.tuning,
         );
         let shares = conjuncts.iter().map(|c| guess.share(&c.bound)).collect();
         let costs: Vec<f64> = (conjuncts.iter())
@@ -670,6 +908,7 @@ impl<'a> Problem<'a> {
         list: &[usize],
         looked: &Looked,
         before: &[bool],
+        lookup: bool,
     ) -> (f64, f64, bool) {
         let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
         let set = match looked.set {
@@ -677,7 +916,8 @@ impl<'a> Problem<'a> {
             false => None,
         };
         let reach = (&answered[..], looked.ranges, looked.unique, set);
-        let (cost, given) = self.reach_cost(t, reach, before);
+        let key = (&looked.index[..], looked.columns);
+        let (cost, given) = self.reach_cost(t, reach, key, before, lookup);
         let analysed = (looked.pointed.as_ref())
             .filter(|_| !looked.unique)
             .and_then(|pointed| {
@@ -692,7 +932,12 @@ impl<'a> Problem<'a> {
             Some(rows) if !looked.outer || rows < given => {
                 crate::sql::exec::note::analysed();
                 let length = self.guess.lengths[t];
-                let cost = read_cost(length, Some(looked.ranges as f64), rows);
+                let ranges = looked.ranges as f64;
+                let search = self.guess.search(t, &looked.index, looked.columns);
+                let cost = match lookup {
+                    true => lookup_cost(self.guess.tuning, length, ranges, rows, search),
+                    false => read_cost(self.guess.tuning, length, Some(ranges), rows, search),
+                };
                 (cost, rows, true)
             }
             _ => (cost, given, false),
@@ -718,12 +963,15 @@ impl<'a> Problem<'a> {
     /// What one read of ranges of the table at `t` costs, and the rows it gives: `answered`,
     /// the places among the block's conjuncts of those the ranges answer, `ranges` of them,
     /// each one row at most where `unique`, and a set's column and size, the tables `before`
-    /// read before it.
+    /// read before it; a lookup's for one outer row where `lookup`, its rows at random; each
+    /// range a search of `index` for a key of `columns` columns.
     fn reach_cost(
         &self,
         t: usize,
         (answered, ranges, unique, set): (&[usize], usize, bool, Option<(usize, f64)>),
+        (index, columns): (&str, usize),
         before: &[bool],
+        lookup: bool,
     ) -> (f64, f64) {
         let length = self.guess.lengths[t];
         let mut answered = self.weighed(answered, t, before);
@@ -734,7 +982,12 @@ impl<'a> Problem<'a> {
             answered *= (size / values).min(1.0);
         }
         let given = gathered(length, answered, ranges, unique);
-        (read_cost(length, Some(ranges), given), given)
+        let search = self.guess.search(t, index, columns);
+        let cost = match lookup {
+            true => lookup_cost(self.guess.tuning, length, ranges, given, search),
+            false => read_cost(self.guess.tuning, length, Some(ranges), given, search),
+        };
+        (cost, given)
     }
 
     /// What the table at `t` costs read in its place, after the tables `before`, `outer`
@@ -779,18 +1032,20 @@ impl<'a> Problem<'a> {
         let (read_once, once_gathered, once_word, once_answered) = match (pick, counted) {
             (Some(pick), Some((_, count, word))) => {
                 let ranges = Some(pick.ranges as f64);
-                let cost = read_cost(length, ranges, count);
+                let search = self.guess.search(t, &pick.index, pick.columns);
+                let cost = read_cost(self.guess.tuning, length, ranges, count, search);
                 (cost, count, word, pick.answered.clone())
             }
             (Some(pick), None) => {
                 let reach = (&pick.answered[..], pick.ranges, pick.unique, None);
-                let (cost, given) = self.reach_cost(t, reach, before);
+                let key = (&pick.index[..], pick.columns);
+                let (cost, given) = self.reach_cost(t, reach, key, before, false);
                 (cost, given, word(pick.unique), pick.answered.clone())
             }
             (None, _) => match self.looked(t, &own) {
                 // A made read, whose index the rule picks.
                 Some(looked) => {
-                    let (cost, given, analysed) = self.ranges_cost(t, &own, &looked, before);
+                    let (cost, given, analysed) = self.ranges_cost(t, &own, &looked, before, false);
                     let answered: Vec<usize> = looked.answered.iter().map(|&i| own[i]).collect();
                     let word = match analysed {
                         true => Word::Statistics,
@@ -799,7 +1054,7 @@ impl<'a> Problem<'a> {
                     (cost, given, word, answered)
                 }
                 None => (
-                    read_cost(length, None, length),
+                    read_cost(self.guess.tuning, length, None, length, 0.0),
                     length,
                     Word::Guessed,
                     Vec::new(),
@@ -857,7 +1112,7 @@ impl<'a> Problem<'a> {
         if force != Some(false)
             && let Some(looked) = self.looked(t, &at).filter(|l| l.outer)
         {
-            let (per, given, analysed) = self.ranges_cost(t, &at, &looked, before);
+            let (per, given, analysed) = self.ranges_cost(t, &at, &looked, before, true);
             let answered: Vec<usize> = looked.answered.iter().map(|&i| at[i]).collect();
             let filter = left(&own, &answered);
             let filtered = given * self.weighed(&filter, t, before);

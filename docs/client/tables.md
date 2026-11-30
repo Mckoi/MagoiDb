@@ -189,7 +189,8 @@ and `head`, as on a transaction.
 | `Index::unique_key(name, &columns)` | A unique key: unique as `.unique()` makes an index, and marked a constraint's. |
 | `Type` | `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
 | `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. |
-| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`. Cheap to clone. |
+| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`, and `search_reads(index, columns)`, what a search of an index reads of the rows (section 5). Cheap to clone. |
+| `SearchReads` | What `search_reads` answers: `None`, `AmongOneValue` or `Every` (section 5). |
 | `Statistics` | What an analysis found of a table: `rows()`, and `values(index)`, how many values the index's first column had, its first two together, and so on, one number a column (`None` for an index the analysis did not see). |
 
 A `Table` is read from one version of the partition. Every call, read or write,
@@ -275,6 +276,18 @@ prefix and a key that is not NULL; otherwise the rows its last turns compare wit
 past 8 bytes, a key of several columns, a NULL). With the cache of probed rows on, a
 read of the same range then finds those rows there. A count is a read: it writes
 nothing and the commit carries nothing of it.
+
+**What a search reads.** `table.search_reads(index, columns)` says, from the index's
+stored definition, which rows a search of a key of its first `columns` columns reads, by
+the rules above: `SearchReads::None` for an empty key, or in an index with a prefix whose
+first column is INTEGER, REAL or BOOLEAN for a key of that column alone (the prefix
+settles every comparison); `AmongOneValue` in an index with a prefix and a key past its
+first column, or a TEXT or BLOB first column (a row at each step among the slots whose
+prefixes are the key's, about those of one value of the first column); and `Every` in an
+index without a prefix (a row at every step, about `log2` of the index's length). `None`
+for an index the table lacks. A key whose first value is a NULL or the lowest INTEGER,
+whose prefix is all zeros, reads rows where this says none. The SQL layer prices a search
+by it ([`sql.md`](sql.md), section 4).
 
 **Statistics.** `analyze(t)` reads every row of the table once, as the transaction sees
 it, and keeps in a record of the table's own its rows and, for each index the handle can

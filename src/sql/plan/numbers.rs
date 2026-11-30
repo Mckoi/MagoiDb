@@ -10,7 +10,7 @@
 //! read beside its length where the choices say, and kept in the [`Numbers`].
 
 use super::choose::{self, COUNTED_RANGES, COUNTED_ROWS, Guess, UNCOUNTED_ROWS};
-use super::{Analysed, Choices, Counts, Cx, Node, Pick, Range, Source, estimate, index};
+use super::{Analysed, Choices, Counts, Cx, Node, Pick, Range, Source, Tuning, estimate, index};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Statistics, Table, Tx};
 use crate::sql::exec::note;
@@ -18,19 +18,23 @@ use crate::sql::expr::Bound;
 use crate::sql::{Error, names};
 
 /// What a block's plan is made with: each source's length, and each one's statistics
-/// (`None` for a source not analysed, or none read), in the order written.
+/// (`None` for a source not analysed, or none read), in the order written; and which of
+/// the heuristics plan's sections price its reads (`docs/sql-heuristics-plan.md`, section
+/// 13), as the choices say.
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::sql) struct Numbers {
     pub(in crate::sql) lengths: Vec<u64>,
     pub(in crate::sql) statistics: Vec<Option<Statistics>>,
+    pub(in crate::sql) tuning: Tuning,
 }
 
 impl Numbers {
     /// Lengths with no statistics: what a join that reads no length is planned with.
-    pub(in crate::sql) fn unread(sources: usize) -> Self {
+    pub(in crate::sql) fn unread(sources: usize, tuning: Tuning) -> Self {
         Self {
             lengths: vec![0; sources],
             statistics: vec![None; sources],
+            tuning,
         }
     }
 }
@@ -47,7 +51,13 @@ pub(in crate::sql) fn gather<C: Connector>(
     cx: &Cx<'_, C>,
     sources: &[Source],
 ) -> Result<Numbers, Error> {
-    gather_with(cx.tx, sources, cx.analysed(), cx.lengths())
+    gather_with(
+        cx.tx,
+        sources,
+        cx.analysed(),
+        cx.lengths(),
+        cx.choices.tuned(),
+    )
 }
 
 /// [`gather`] in `tx` with the choices of a statement no test planned: each table's
@@ -57,17 +67,18 @@ pub(in crate::sql) fn gather_tx<C: Connector>(
     tx: &Tx<C>,
     sources: &[Source],
 ) -> Result<Numbers, Error> {
-    gather_with(tx, sources, Analysed::Read, None)
+    gather_with(tx, sources, Analysed::Read, None, Tuning::ALL)
 }
 
-/// [`gather`], the statistics as `analysed` says and the lengths `given` where a test
-/// gives them.
+/// [`gather`], the statistics as `analysed` says, the lengths `given` where a test gives
+/// them, and the reads priced by `tuning`.
 #[inline(never)]
 fn gather_with<C: Connector>(
     tx: &Tx<C>,
     sources: &[Source],
     analysed: Analysed,
     given: Option<&[u64]>,
+    tuning: Tuning,
 ) -> Result<Numbers, Error> {
     let statistics = match analysed {
         Analysed::Ignored => vec![None; sources.len()],
@@ -94,6 +105,7 @@ fn gather_with<C: Connector>(
         return Ok(Numbers {
             lengths: given.to_vec(),
             statistics,
+            tuning,
         });
     }
     let collations = tx.db().collations();
@@ -131,6 +143,7 @@ fn gather_with<C: Connector>(
     Ok(Numbers {
         lengths,
         statistics,
+        tuning,
     })
 }
 
@@ -168,6 +181,9 @@ pub(in crate::sql) struct OwnRead {
     pub(in crate::sql) answered: Vec<usize>,
     pub(in crate::sql) points: Vec<Option<usize>>,
     pub(in crate::sql) ranges: usize,
+    /// The columns of the key its searches compare (`docs/sql-heuristics-plan.md`,
+    /// section 5).
+    pub(in crate::sql) columns: usize,
     pub(in crate::sql) unique: bool,
     pub(in crate::sql) count: Option<f64>,
     /// What its ranges hold to points, its places among the conjuncts given, where
@@ -204,7 +220,14 @@ pub(in crate::sql) fn picks<C: Connector>(
     collations: &Collations,
 ) -> Result<Vec<Option<OwnRead>>, Error> {
     let lengths = &numbers.lengths;
-    let guess = Guess::new(sources, starts, lengths, &numbers.statistics, collations);
+    let guess = Guess::new(
+        sources,
+        starts,
+        lengths,
+        &numbers.statistics,
+        collations,
+        numbers.tuning,
+    );
     let mut picks = Vec::with_capacity(sources.len());
     for (s, source) in sources.iter().enumerate() {
         let Source::Table(table, _) = source else {
@@ -224,8 +247,9 @@ pub(in crate::sql) fn picks<C: Connector>(
             list: &list,
             families: &families,
             candidates: &candidates,
+            keep: true,
         };
-        let (mut read, _) = pick(tx, choices, at, lengths[s], &guess, s, collations)?;
+        let (mut read, _, _) = pick(tx, choices, at, lengths[s], &guess, s, collations)?;
         read.answered = read.answered.iter().map(|&a| own.own[s][a]).collect();
         if let Some(pointed) = &mut read.pointed {
             pointed.answered = pointed.answered.iter().map(|&a| own.own[s][a]).collect();
@@ -237,24 +261,111 @@ pub(in crate::sql) fn picks<C: Connector>(
 
 /// What one table's read is picked among: the table, where its columns start in the row
 /// the conjuncts read, its own conjuncts and each one's family, and its candidates over
-/// them, best first by the rule.
+/// them, best first by the rule; and whether the caller keeps a count the pick does not
+/// weigh (a join's, whose loops are costed by it, or an estimated block's).
 pub(in crate::sql) struct Among<'a> {
     pub(in crate::sql) table: &'a Table,
     pub(in crate::sql) start: usize,
     pub(in crate::sql) list: &'a [&'a Bound],
     pub(in crate::sql) families: &'a [Option<usize>],
     pub(in crate::sql) candidates: &'a [index::Candidate],
+    pub(in crate::sql) keep: bool,
+}
+
+/// How many times its price a candidate's count must fit in its table's length to be
+/// counted (`docs/sql-heuristics-plan.md`, section 5): set at 4 by the user's decision at
+/// its gate 1, 30 November 2026 (it counts `ta` of the counts plan's part two from 100
+/// rows, where a count costs some 9 to 17 rows walked, and leaves `tb` at 1,000, whose
+/// count of `s` costs some 285; any number from 3.5 to 11 did).
+pub(in crate::sql) const COUNT_TIMES: f64 = 4.0;
+
+/// What counting `candidate`'s ranges costs, in rows walked, a read of the source at `s`
+/// of `guess` (`docs/sql-heuristics-plan.md`, section 5): `choose::count` of its ranges,
+/// a point's two ends searched once, an end left open not at all.
+fn count_price(guess: &Guess<'_>, s: usize, candidate: &index::Candidate) -> f64 {
+    let columns = index::key_columns(&candidate.ranges);
+    let searched = guess.searched(s, &candidate.index, columns);
+    let bounded = |end: &std::ops::Bound<Vec<crate::model::tables::Value>>| match end {
+        std::ops::Bound::Unbounded => 0.0,
+        _ => 1.0,
+    };
+    let ends: f64 = (candidate.ranges.iter())
+        .map(|r| match (&r.from, &r.to) {
+            (std::ops::Bound::Included(a), std::ops::Bound::Included(b)) if a == b => 1.0,
+            (from, to) => bounded(from) + bounded(to),
+        })
+        .sum();
+    let ranges = candidate.ranges.len() as f64;
+    choose::count(searched, guess.length(s), ranges, ends)
+}
+
+/// Which of the candidates of the source at `s` of `guess`, `length` rows long, are
+/// counted, and whether the table is picked by cost, by `choices`, the one place this is
+/// decided (`docs/sql-heuristics-plan.md`, section 5): a candidate is counted where the
+/// counts plan's section 4 lets it (no unique whole key, at most `COUNTED_RANGES` ranges)
+/// and `COUNT_TIMES` times its count's price is within the table's length, where the
+/// section is on and the choices count by it; and the table is picked by cost where every
+/// candidate has a number of its own: its count, a unique whole key, statistics with an
+/// entry for its index that hold rows, or the guess `COUNTED_RANGES` forces where one of
+/// its ranges' counts would have been within the length. With the section off, or
+/// `Counts::Always`, as the counts plan had it: the table counted where it has
+/// `COUNTED_ROWS` rows, or always, and picked by cost where counted or analysed. Under
+/// `Counts::Never` nothing is counted, and a table not analysed is picked by the rule, as
+/// `conditions::by_cost` picks it when it reads no length.
+pub(in crate::sql) fn counting(
+    choices: &Choices,
+    guess: &Guess<'_>,
+    s: usize,
+    length: u64,
+    candidates: &[index::Candidate],
+) -> (Vec<bool>, bool) {
+    let countable = |c: &index::Candidate| !c.unique && c.ranges.len() <= COUNTED_RANGES;
+    let within = |price: f64| COUNT_TIMES * price <= guess.length(s);
+    let priced = guess.tuning().searches;
+    let (counted, numbered) = match choices.counted() {
+        // With nothing counted and no statistics the table is picked by the rule, as
+        // `conditions::by_cost` returns to it reading no length: a unique whole key alone
+        // makes no number of its own here, so that a plan and its `EXPLAIN ESTIMATE` agree.
+        Counts::Never if !priced || !guess.analysed(s) => {
+            (vec![false; candidates.len()], guess.analysed(s))
+        }
+        Counts::Always => ((candidates.iter()).map(countable).collect(), true),
+        Counts::Chosen if !priced => {
+            let table = length >= COUNTED_ROWS;
+            let counted = candidates.iter().map(|c| table && countable(c)).collect();
+            (counted, table || guess.analysed(s))
+        }
+        how => {
+            let counted: Vec<bool> = (candidates.iter())
+                .map(|c| how == Counts::Chosen && countable(c) && within(count_price(guess, s, c)))
+                .collect();
+            let numbered = !candidates.is_empty()
+                && (candidates.iter().zip(&counted)).all(|(c, &counted)| {
+                    let analysed = (guess.statistic(s))
+                        .is_some_and(|st| st.rows() > 0 && st.values(&c.index).is_some());
+                    // A candidate of too many ranges to count, whose one range's count would
+                    // have been within the length: the guess `COUNTED_RANGES` forces stands.
+                    let forced = how == Counts::Chosen
+                        && !c.unique
+                        && c.ranges.len() > COUNTED_RANGES
+                        && within(count_price(guess, s, c) / c.ranges.len() as f64);
+                    counted || c.unique || analysed || forced
+                });
+            (counted, numbered)
+        }
+    };
+    (counted, numbered)
 }
 
 /// The read of one table picked among its candidates (`docs/sql-counts-plan.md`, sections 4
 /// and 6), it the source at `s` of `guess` and `length` rows long, in `tx`: each range of
-/// the candidates a choice needs counted where `choices` count the table and rules 3 and 4
-/// let them; of least cost where the table is counted or analysed
-/// (`docs/sql-statistics-plan.md`, assumption 8), the choices pick by cost and there are
-/// two candidates or more (the read's cost and its filter's conjuncts' runs for the rows it
+/// the candidates a choice needs counted where [`counting`] counts them; of least cost
+/// where it picks the table by cost, the choices pick by cost and there are two
+/// candidates or more (the read's cost and its filter's conjuncts' runs for the rows it
 /// gathers, a count's, else its statistics' where they give them, else the guess's), the
 /// first of equal costs; else the rule's, or the one the choices give. The places it
-/// answers are among `among.list`; beside it, each candidate's count, where it was counted.
+/// answers are among `among.list`; beside it, each candidate's count, where it was counted,
+/// and whether [`counting`] picks the table by cost.
 pub(in crate::sql) fn pick<C: Connector>(
     tx: &Tx<C>,
     choices: &Choices,
@@ -263,22 +374,18 @@ pub(in crate::sql) fn pick<C: Connector>(
     guess: &Guess<'_>,
     s: usize,
     collations: &Collations,
-) -> Result<(OwnRead, Vec<Option<f64>>), Error> {
+) -> Result<(OwnRead, Vec<Option<f64>>, bool), Error> {
     let Among {
         table,
         start,
         list,
         families,
         candidates,
+        keep,
     } = among;
-    let counted = match choices.counted() {
-        Counts::Never => false,
-        Counts::Always => true,
-        Counts::Chosen => length >= COUNTED_ROWS,
-    };
+    let (countable, numbered) = counting(choices, guess, s, length, candidates);
     let analysed = guess.analysed(s);
-    let by_cost =
-        (counted || analysed) && choices.picking() == Pick::Chosen && candidates.len() > 1;
+    let by_cost = numbered && choices.picking() == Pick::Chosen && candidates.len() > 1;
     let wanted: Vec<usize> = match choices.picking() {
         Pick::Chosen if by_cost => (0..candidates.len()).collect(),
         Pick::Nth(k) => vec![k.min(candidates.len() - 1)],
@@ -293,7 +400,9 @@ pub(in crate::sql) fn pick<C: Connector>(
     let mut counts = vec![None; candidates.len()];
     for &k in &wanted {
         let candidate = &candidates[k];
-        let count = match counted && !candidate.unique && candidate.ranges.len() <= COUNTED_RANGES {
+        // A count is read where it is used: to weigh the table's reads by cost, or by the
+        // caller; a table [`counting`] leaves to the rule is not counted for nothing.
+        let count = match countable[k] && (numbered || keep) {
             true => Some(count_of(tx, table, &candidate.index, &candidate.ranges)? as f64),
             false => None,
         };
@@ -333,7 +442,9 @@ pub(in crate::sql) fn pick<C: Connector>(
             estimate::weighed(&shares, families, before)
         });
         let ranges = Some(candidate.ranges.len() as f64);
-        let cost = choose::read_cost(length, ranges, rows) + filtering;
+        let columns = index::key_columns(&candidate.ranges);
+        let search = guess.search(s, &candidate.index, columns);
+        let cost = choose::read_cost(guess.tuning(), length, ranges, rows, search) + filtering;
         if best.is_none_or(|(b, ..)| cost < b) {
             best = Some((cost, k, count));
         }
@@ -345,11 +456,12 @@ pub(in crate::sql) fn pick<C: Connector>(
         answered: candidate.walk.answered.clone(),
         points: index::answered_points(table, start, collations, list, candidate),
         ranges: candidate.ranges.len(),
+        columns: index::key_columns(&candidate.ranges),
         unique: candidate.unique,
         count,
         pointed: candidate.pointed.clone(),
     };
-    Ok((read, counts))
+    Ok((read, counts, numbered))
 }
 
 /// How many rows of `index` of `table` the ranges `ranges` hold, in `tx`: the sum of each

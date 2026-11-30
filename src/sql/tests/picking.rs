@@ -13,7 +13,9 @@ use crate::sql::{self, Params};
 
 /// The plan's `Debug` form for `text` with `params`: the rule's on these short tables,
 /// `index::candidates`' first, which every plan pinned here, as before the counts plan, holds
-/// to be the rule's pick of before it (`docs/sql-counts-plan.md`, section 12).
+/// to be the rule's pick of before it (`docs/sql-counts-plan.md`, section 12); but for one
+/// of `the_rule`'s, whose candidates are all unique whole keys and so picked by cost
+/// (`docs/sql-heuristics-plan.md`, section 5), which that test reads by the rule too.
 #[track_caller]
 fn plan_with(tx: &Tx<Sim>, text: &str, params: &Params) -> String {
     let prepared = sql::prepare(text).unwrap();
@@ -857,11 +859,39 @@ fn the_rule() {
     ];
     for (table, where_text, want) in cases {
         assert_eq!(
+            picked_by_rule(&tx, table, where_text),
+            want,
+            "{table}: {where_text}"
+        );
+        // As chosen, the same. Where every candidate is a unique whole key, which has a
+        // number of its own, the table is picked by cost (`docs/sql-heuristics-plan.md`,
+        // section 5): on the empty `u2`, `u2_a`'s search of one INTEGER column and
+        // `u2_ab`'s of two each cost 11, a value's rows no more than the table's, and the
+        // first of equal costs is the rule's (`searches::unique_keys_by_the_length` has a
+        // `u2` of 100 rows).
+        assert_eq!(
             picked(&tx, table, where_text),
             want,
             "{table}: {where_text}"
         );
     }
+}
+
+/// The index the rule picks for `SELECT * FROM <table> WHERE <where_text>`, or `scan`.
+#[track_caller]
+fn picked_by_rule(tx: &Tx<Sim>, table: &str, where_text: &str) -> String {
+    let text = format!("SELECT * FROM {table} WHERE {where_text}");
+    let choices = crate::sql::plan::Choices {
+        pick: Some(crate::sql::plan::Pick::Rule),
+        ..Default::default()
+    };
+    let debug = format!("{:?}", super::support::plan_with(tx, &text, &choices));
+    let access = access(&debug);
+    if access == "Scan" {
+        return "scan".into();
+    }
+    let rest = access.strip_prefix("Index { index: \"").expect("an index");
+    rest[..rest.find('"').unwrap()].to_string()
 }
 
 /// An index is picked by its columns' own collations; one the handle cannot open is

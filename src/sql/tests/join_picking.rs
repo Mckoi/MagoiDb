@@ -9,7 +9,7 @@
 use super::joins::{given, sorted};
 use super::support::{Sim, rows_with, run, setup_tables};
 use crate::model::tables::{Collations, Db, Tx, Value};
-use crate::sql::exec::note;
+use crate::sql::exec::{WALK_FACTOR, note};
 use crate::sql::plan::index::{Form, Operand};
 use crate::sql::plan::{Access, Node, Reading, Reads, Step};
 
@@ -559,4 +559,98 @@ fn an_inferred_condition_looked_up() {
             .any(|t| matches!(t.form, Form::Compare { .. })),
         "{values:?}"
     );
+}
+
+/// A lookup's ids, and a held table's read through an index, walked where they lie side
+/// by side (`docs/sql-heuristics-plan.md`, section 3): each user's three orders written
+/// together are walked for each outer row (`192 >= 67`), where by the table's length they
+/// were read by id (`192 < 300`); spread, read by id; factors 0 and `u64::MAX` each way;
+/// the rows those of the order held.
+#[test]
+fn a_lookups_ids_side_by_side_walked() {
+    let (_c, _magoi, db) = setup_tables("sql_join_picking_span");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE u (id INTEGER PRIMARY KEY, g INTEGER)",
+        "CREATE TABLE o (id INTEGER PRIMARY KEY, uid INTEGER, sid INTEGER, v INTEGER)",
+        "CREATE INDEX o_uid ON o (uid)",
+        "CREATE INDEX o_sid ON o (sid)",
+    ] {
+        run(&mut tx, text).unwrap();
+    }
+    let users: Vec<String> = (0..100).map(|i| format!("({i}, {})", i % 10)).collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO u VALUES {}", users.join(", ")),
+    )
+    .unwrap();
+    // 300 orders: `uid` each user's three written together, `sid` each user's three
+    // spread over the table.
+    let orders: Vec<String> = (0..300)
+        .map(|i| format!("({i}, {}, {}, {})", i / 3, i % 100, i % 7))
+        .collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO o VALUES {}", orders.join(", ")),
+    )
+    .unwrap();
+    let lookups = given(&[0, 1], Reads::Lookups);
+    for (text, index, want) in [
+        // Ten users, each three orders side by side: walked, 3 rows each.
+        (
+            "SELECT u.id, o.id FROM u JOIN o ON o.uid = u.id WHERE u.g = 4",
+            "lookup o_uid",
+            (0, 100 + 30),
+        ),
+        // The same users' orders spread: read by id, 3 each.
+        (
+            "SELECT u.id, o.id FROM u JOIN o ON o.sid = u.id WHERE u.g = 4",
+            "lookup o_sid",
+            (30, 100),
+        ),
+    ] {
+        let got = steps(&tx, text, &[0, 1], Reads::Lookups);
+        assert_eq!(read_of(&got[1]), index, "{text}");
+        let held =
+            sorted(rows_with(&mut tx, text, &given(&[0, 1], Reads::Held), 0, u64::MAX).unwrap());
+        note::take();
+        let rows = rows_with(&mut tx, text, &lookups, WALK_FACTOR, u64::MAX).unwrap();
+        assert_eq!(note::take(), want, "{text}");
+        assert_eq!(sorted(rows), held, "{text}");
+        for factor in [0, u64::MAX] {
+            let rows = rows_with(&mut tx, text, &lookups, factor, u64::MAX).unwrap();
+            let (by_id, _) = note::take();
+            assert_eq!(by_id == 0, factor == u64::MAX, "{text} at {factor}");
+            assert_eq!(sorted(rows), held, "{text} at {factor}");
+        }
+    }
+    // A held table read through an index: user 7's three orders side by side, walked
+    // once; spread, read by id.
+    for (text, index, want) in [
+        (
+            "SELECT u.id, o.id FROM u JOIN o ON o.v = u.g WHERE o.uid = 7",
+            "held o_uid",
+            (0, 100 + 3),
+        ),
+        (
+            "SELECT u.id, o.id FROM u JOIN o ON o.v = u.g WHERE o.sid = 7",
+            "held o_sid",
+            (3, 100),
+        ),
+    ] {
+        let got = steps(&tx, text, &[0, 1], Reads::Lookups);
+        assert_eq!(read_of(&got[1]), index, "{text}");
+        let held =
+            sorted(rows_with(&mut tx, text, &given(&[0, 1], Reads::Held), 0, u64::MAX).unwrap());
+        note::take();
+        let rows = rows_with(&mut tx, text, &lookups, WALK_FACTOR, u64::MAX).unwrap();
+        assert_eq!(note::take(), want, "{text}");
+        assert_eq!(sorted(rows), held, "{text}");
+        for factor in [0, u64::MAX] {
+            let rows = rows_with(&mut tx, text, &lookups, factor, u64::MAX).unwrap();
+            let (by_id, _) = note::take();
+            assert_eq!(by_id == 0, factor == u64::MAX, "{text} at {factor}");
+            assert_eq!(sorted(rows), held, "{text} at {factor}");
+        }
+    }
 }

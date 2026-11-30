@@ -46,6 +46,18 @@ use crate::btree::RecordKey;
 use crate::collections::{self, FixedList, FixedWidth, Search};
 use crate::magoi::{self, Edit, Snapshot};
 
+#[cfg(test)]
+thread_local! {
+    static COMPARED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows the comparator read since the last call, on this thread, whether the cache of
+/// probed rows held them or not: for the tests of `Table::search_reads`.
+#[cfg(test)]
+pub(crate) fn compared_rows() -> u64 {
+    COMPARED.replace(0)
+}
+
 /// A slot's form: a row id alone, or a prefix and a row id.
 trait Form: FixedWidth + 'static {
     fn make(prefix: [u8; 8], row: u64) -> Self;
@@ -456,6 +468,8 @@ impl Ix {
                 });
             }
         }
+        #[cfg(test)]
+        COMPARED.with(|n| n.set(n.get() + 1));
         let values = self.row_key(s, shape, row)?;
         let ord = self.compare_values(&values, target.values);
         if ord != Ordering::Equal || target.values.len() < self.cols.len() {

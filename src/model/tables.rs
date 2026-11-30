@@ -161,6 +161,20 @@ pub struct Table {
     schema: Arc<Schema>,
 }
 
+/// What a search of an index reads of its table's rows ([`Table::search_reads`]): the
+/// comparisons its slots' prefixes do not settle each read the slot's row (through the
+/// cache of probed rows, where it is on).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchReads {
+    /// No row: the prefixes settle every comparison.
+    None,
+    /// A row at each step among the slots whose prefixes are the key's: about the steps
+    /// among the rows of one value of the index's first column.
+    AmongOneValue,
+    /// A row at every step of the search.
+    Every,
+}
+
 impl Table {
     /// The table's id. Once the table is committed the id is never given to another,
     /// even after a drop; an id taken by a transaction that never committed is given
@@ -186,6 +200,33 @@ impl Table {
     /// The id of the live column named `name`.
     pub fn column_id(&self, name: &str) -> Option<u16> {
         self.schema.position(name).map(|i| self.schema.id_of(i))
+    }
+
+    /// What a search of the index named `index` reads of the table's rows, for a key of
+    /// `columns` of its first columns (`docs/sql-heuristics-plan.md`, section 5), by the
+    /// prefix rules of the index's slots (`index.rs`): nothing for an empty key, or in an
+    /// index with prefixes whose first column is INTEGER, REAL or BOOLEAN for a key of that
+    /// column alone, the prefix settling every comparison; a row at each step among the
+    /// rows whose prefixes are the key's, about those of one value of the first column, in
+    /// an index with prefixes and a key past its first column or a TEXT or BLOB first
+    /// column; and a row at every step in an index without prefixes. A key whose first
+    /// value is a NULL or the lowest INTEGER, whose prefix is all zeros, reads rows where
+    /// this says it reads none. `None` where the table has no such index.
+    pub fn search_reads(&self, index: &str, columns: usize) -> Option<SearchReads> {
+        let ix = self.indexes().find(|ix| ix.name() == index)?;
+        if columns == 0 {
+            return Some(SearchReads::None);
+        }
+        if ix.has_prefix() != Some(true) {
+            return Some(SearchReads::Every);
+        }
+        let first = (self.columns().iter())
+            .find(|c| c.name() == ix.columns()[0])
+            .expect("an index's column is a live column of its table");
+        Some(match (first.ty(), columns) {
+            (Type::Integer | Type::Real | Type::Boolean, 1) => SearchReads::None,
+            _ => SearchReads::AmongOneValue,
+        })
     }
 
     fn shape(&self) -> Shape {

@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 
 use super::support::{Sim, model_err, query, run, setup_tables};
 use crate::model::tables::{self, Table, Tx, Value, rows_key};
-use crate::sql::exec::{self, WALK_FACTOR, by_id, get, walk};
+use crate::sql::exec::{self, Span, WALK_FACTOR, by_id, get, walk};
 use crate::sql::plan::{Access, Ids, Node, Plan};
 use crate::sql::{self, Params, ResultSet};
 
@@ -56,10 +56,12 @@ fn the_choice_at_its_edge() {
     assert_eq!(WALK_FACTOR, 64);
 }
 
-/// The choice seen in the order of the rows: by id, the index's; by a walk, row id
-/// order. In a table of 192 rows whose `a` falls as the row id rises, two rows are read
-/// by id (`2 * 64 < 192`) and three by a walk (`3 * 64 = 192`). One id, no id, and a
-/// table of one row.
+/// The choice, seen by what was read: in a table of 192 rows whose `a` falls as the row id
+/// rises, two rows at the table's two ends are read by id (`2 * 64 < 192`, their span the
+/// table) and three by a walk (`3 * 64 = 192`); two side by side are walked (`128 >= 2 +
+/// 64`: their span and a walk's start, `docs/sql-heuristics-plan.md`, section 3). Every
+/// read gives row id order, by id as well (its gate 1's decision 9: the ids sorted first;
+/// by id they came in the index's order before). One id, no id, and a table of one row.
 #[test]
 fn the_choice_in_the_order_of_the_rows() {
     let (_c, _magoi, db) = setup_tables("sql_reads_choice");
@@ -67,25 +69,37 @@ fn the_choice_in_the_order_of_the_rows() {
     run(&mut tx, "CREATE TABLE t (id INTEGER, a INTEGER)").unwrap();
     run(&mut tx, "CREATE INDEX t_a ON t (a)").unwrap();
     let table = tx.table("t").unwrap().unwrap();
+    // `a` is `2 * (300 - id)`, but row 0's is 219, between rows 191's and 190's.
     for id in 0..192 {
-        tx.insert(&table, &[Value::Integer(id), Value::Integer(300 - id)])
+        let a = if id == 0 { 219 } else { 2 * (300 - id) };
+        tx.insert(&table, &[Value::Integer(id), Value::Integer(a)])
             .unwrap();
     }
-    // `a < 111` holds of ids 191 and 190; `a < 112` of 191, 190 and 189.
+    // `a < 220` holds of ids 191 and 0, at the two ends: by id, in row id order.
+    exec::note::take();
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 111")),
-        [191, 190]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 220")),
+        [0, 191]
     );
+    assert_eq!(exec::note::take(), (2, 0), "by id");
+    // `a < 221` holds of 191, 0 and 190: a walk of the table, in row id order.
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 112")),
-        [189, 190, 191]
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a < 221")),
+        [0, 190, 191]
     );
+    assert_eq!(exec::note::take(), (0, 192), "a walk of the table");
+    // 191 and 190 alone, side by side: a walk of the two rows, in row id order.
     assert_eq!(
-        ints(&query(&mut tx, "SELECT id FROM t WHERE a = 280")),
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a IN (218, 220)")),
+        [190, 191]
+    );
+    assert_eq!(exec::note::take(), (0, 2), "a walk of two rows");
+    assert_eq!(
+        ints(&query(&mut tx, "SELECT id FROM t WHERE a = 560")),
         [20]
     );
     assert!(query(&mut tx, "SELECT id FROM t WHERE a = 999").is_empty());
-    assert!(query(&mut tx, "SELECT id FROM t WHERE a > 300").is_empty());
+    assert!(query(&mut tx, "SELECT id FROM t WHERE a > 600").is_empty());
     // A table of one row.
     run(&mut tx, "CREATE TABLE one (id INTEGER, a INTEGER)").unwrap();
     run(&mut tx, "CREATE INDEX one_a ON one (a)").unwrap();
@@ -277,5 +291,106 @@ fn assert_no_row(err: tables::Error, table: &Table) {
             assert_eq!(why, "an index names a row the table does not have");
         }
         other => panic!("{other:?}"),
+    }
+}
+
+/// The rows a walk of the ids gathered costs (`docs/sql-heuristics-plan.md`, section 3):
+/// their span and a walk's start, one row by id, never more than the table; none
+/// gathered, the table.
+#[test]
+fn the_span_of_the_ids() {
+    let span = |ids: &[u64]| {
+        let mut span = Span::default();
+        for &id in ids {
+            span.take(id);
+        }
+        span
+    };
+    let f = WALK_FACTOR;
+    assert_eq!(span(&[]).walked(1_000, f), 1_000);
+    assert_eq!(span(&[7]).walked(1_000, f), 1 + f);
+    // Taken in any order.
+    assert_eq!(span(&[12, 10, 11]).walked(1_000, f), 3 + f);
+    assert_eq!(span(&[0, 999]).walked(1_000, f), 1_000);
+    assert_eq!(span(&[0, u64::MAX]).walked(1_000, f), 1_000);
+    // One id is read by id (`64 < 65`), two side by side walked (`128 >= 66`), and a
+    // thousand of 100,000 in one run walked, spread read by id.
+    assert!(by_id(1, span(&[7]).walked(100_000, f), f));
+    assert!(!by_id(2, span(&[7, 8]).walked(100_000, f), f));
+    let run: Vec<u64> = (5_000..6_000).collect();
+    assert!(!by_id(1_000, span(&run).walked(100_000, f), f));
+    let spread: Vec<u64> = (0..1_000).map(|i| i * 100).collect();
+    assert!(by_id(1_000, span(&spread).walked(100_000, f), f));
+    // The tests' two ends stand: 0 always by id, `u64::MAX` always a walk.
+    for ids in [&[7][..], &[7, 8], &[0, u64::MAX]] {
+        let n = ids.len() as u64;
+        assert!(by_id(n, span(ids).walked(1_000, 0), 0), "{ids:?}");
+        assert!(
+            !by_id(n, span(ids).walked(1_000, u64::MAX), u64::MAX),
+            "{ids:?}"
+        );
+    }
+}
+
+/// The walk bounded by its ids, read through a plan, by the rows read by id and walked:
+/// one run walked, one id by id, ids spread by id, two runs at the table's two ends by
+/// id, ids side by side with a gap of deleted rows walked over the rows left; factors 0
+/// and `u64::MAX` each way; the rows the same whichever read.
+#[test]
+fn a_walk_bounded_by_its_ids() {
+    let (_c, _magoi, db) = setup_tables("sql_reads_span");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE s (id INTEGER, a INTEGER, b INTEGER)").unwrap();
+    run(&mut tx, "CREATE INDEX s_a ON s (a)").unwrap();
+    run(&mut tx, "CREATE INDEX s_b ON s (b)").unwrap();
+    run(&mut tx, "CREATE INDEX s_id ON s (id)").unwrap();
+    let table = tx.table("s").unwrap().unwrap();
+    // 1,000 rows: `a` runs of ten side by side, `b` of a hundred values spread.
+    let mut row_ids = Vec::new();
+    for id in 0..1_000 {
+        let row = [id, id / 10, id % 100].map(Value::Integer);
+        row_ids.push(tx.insert(&table, &row).unwrap());
+    }
+    // Rows 501 and 502 deleted: a gap in the run of 500 to 503.
+    for k in [501, 502] {
+        assert!(tx.delete(&table, row_ids[k]).unwrap());
+    }
+    let cases: [(&str, (u64, u64)); 6] = [
+        // 100 ids in one run: a walk of the 100 (`6,400 >= 164`), as by the table's
+        // length; and 10 in one run, walked (`640 >= 74`) where by the table's length
+        // they were read by id (`640 < 998`).
+        ("a < 10", (0, 100)),
+        ("a = 3", (0, 10)),
+        // One id: by id (`64 < 65`).
+        ("id = 700", (1, 0)),
+        // Ten ids spread over the table: by id (`640 < 998`, their span 901).
+        ("b = 7", (10, 0)),
+        // Four ids at the two ends: by id (`256 < 998`, their span the table).
+        ("id IN (0, 1, 998, 999)", (4, 0)),
+        // Ids 500 and 503, a gap of two deleted rows between: walked, two rows passed.
+        ("id IN (500, 503)", (0, 2)),
+    ];
+    for (w, want) in cases {
+        let text = format!("SELECT id FROM s WHERE {w}");
+        let scan = query(&mut tx, &format!("SELECT id FROM s WHERE {w} OR FALSE"));
+        exec::note::take();
+        let rows = run_plan(&mut tx, &text, Ids::Sorted, WALK_FACTOR);
+        assert_eq!(exec::note::take(), want, "{text}");
+        assert_eq!(rows.rows(), scan, "{text}");
+        // Factor 0 reads every id by id, `u64::MAX` walks from the first to the last.
+        let by_id = run_plan(&mut tx, &text, Ids::Sorted, 0);
+        assert_eq!(exec::note::take().1, 0, "{text} at 0");
+        assert_eq!(by_id.rows(), scan, "{text} at 0");
+        let walked = run_plan(&mut tx, &text, Ids::Sorted, u64::MAX);
+        assert_eq!(exec::note::take().0, 0, "{text} at u64::MAX");
+        assert_eq!(walked.rows(), scan, "{text} at u64::MAX");
+        // `Any`: its ids sorted, by id in row id order (the heuristics plan's gate 1,
+        // decision 9), else a walk in row id order; the same rows.
+        let mut any = run_plan(&mut tx, &text, Ids::Any, WALK_FACTOR)
+            .rows()
+            .to_vec();
+        assert_eq!(exec::note::take(), want, "{text}, Any");
+        any.sort_by_key(|r| ints(std::slice::from_ref(r))[0]);
+        assert_eq!(any, scan, "{text}, Any");
     }
 }

@@ -243,9 +243,10 @@ pub(super) fn holds(index: &Index, columns: &[Column], fixed: &[usize], keys: &[
 /// block keeps `kept`, the window's offset and count, `end`, over the share kept (no more
 /// than every row, where `kept` was guessed past what a count found the ranges hold), each
 /// row by its id, no more than it holds; read in order only where `end` and those rows
-/// are within the executor's budget, fewer than `length / WALK_FACTOR` by id
-/// (`exec/order.rs`), past which it gives up and sorts.
-pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64) -> (f64, bool) {
+/// are within the executor's budget, fewer than `length / factor` by id (`exec/order.rs`),
+/// `factor` a row by id's price at the table's length (`choose::by_id`,
+/// `docs/sql-heuristics-plan.md`, section 4), past which it gives up and sorts.
+pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64, factor: f64) -> (f64, bool) {
     let share = if holds > 0.0 {
         (kept / holds).min(1.0)
     } else {
@@ -255,7 +256,6 @@ pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64) -> (f64, bo
         true => (end / share).min(holds),
         false => holds,
     };
-    let factor = crate::sql::exec::WALK_FACTOR as f64;
     let within = end * factor < length && rows * factor < length;
     (rows, within)
 }
@@ -355,14 +355,38 @@ mod tests {
     #[test]
     fn what_an_ordered_read_is_expected_to_read() {
         use super::expected;
-        assert_eq!(expected(100.0, 10.0, 2.0, 100_000.0), (20.0, true));
-        assert_eq!(expected(100.0, 10.0, 20.0, 100_000.0), (100.0, true));
-        assert_eq!(expected(10.0, 40.0, 2.0, 100_000.0), (2.0, true));
-        assert_eq!(expected(0.0, 0.0, 2.0, 100_000.0), (0.0, true));
+        assert_eq!(expected(100.0, 10.0, 2.0, 100_000.0, 64.0), (20.0, true));
+        assert_eq!(expected(100.0, 10.0, 20.0, 100_000.0, 64.0), (100.0, true));
+        assert_eq!(expected(10.0, 40.0, 2.0, 100_000.0, 64.0), (2.0, true));
+        assert_eq!(expected(0.0, 0.0, 2.0, 100_000.0, 64.0), (0.0, true));
         // A table of 4,096 rows: 63 by id within its budget; 64 by id at it, given up; a
         // window of 64 at it, given up.
-        assert_eq!(expected(64.0, 64.0, 63.0, 4_096.0), (63.0, true));
-        assert_eq!(expected(128.0, 2.0, 1.0, 4_096.0), (64.0, false));
-        assert_eq!(expected(1_000.0, 1_000.0, 64.0, 4_096.0), (64.0, false));
+        assert_eq!(expected(64.0, 64.0, 63.0, 4_096.0, 64.0), (63.0, true));
+        assert_eq!(expected(128.0, 2.0, 1.0, 4_096.0, 64.0), (64.0, false));
+        assert_eq!(
+            expected(1_000.0, 1_000.0, 64.0, 4_096.0, 64.0),
+            (64.0, false)
+        );
+    }
+
+    /// The budget by the table's length (`docs/sql-heuristics-plan.md`, section 4): at
+    /// 1,000,000 rows `length / 90` by id, at 300,000 rows `length / 64`, the factor the
+    /// executor gives up by.
+    #[test]
+    fn the_budget_by_the_length() {
+        use super::expected;
+        use crate::sql::plan::Tuning;
+        use crate::sql::plan::choose::{by_id, factor};
+        let at = |length: f64| by_id(Tuning::ALL, length);
+        assert!(expected(1e6, 1e6, 11_111.0, 1e6, at(1e6)).1);
+        assert!(!expected(1e6, 1e6, 11_112.0, 1e6, at(1e6)).1);
+        assert!(expected(3e5, 3e5, 4_687.0, 3e5, at(3e5)).1);
+        assert!(!expected(3e5, 3e5, 4_688.0, 3e5, at(3e5)).1);
+        // Between the measured lengths the price rounded, as the executor's factor is:
+        // 100.7 at 2,000,000 rows, 101 (19,802 rows by id at 100.7 would be within).
+        assert!(expected(2e6, 2e6, 19_801.0, 2e6, at(2e6)).1);
+        assert!(!expected(2e6, 2e6, 19_802.0, 2e6, at(2e6)).1);
+        assert_eq!((factor(1_000_000), factor(300_000)), (90, 64));
+        assert_eq!((factor(2_000_000), at(2e6)), (101, 101.0));
     }
 }
