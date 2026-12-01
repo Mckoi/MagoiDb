@@ -337,10 +337,16 @@ fn read<C: Connector>(
     let picked = (!choices.scanned()).then_some(table);
     let numbers = guess.as_ref().zip(lengths.as_deref());
     let tail = window.filter(|_| !keys.is_empty()).map(|w| (&keys[..], w));
-    let picked = conditions::picked(cx, picked, &source[0], filter, numbers, tail)?;
+    // A write has no block, and so no scope's facts (`docs/sql-ordered-reads-plan.md`,
+    // section 3).
+    let facts = order::Facts::default();
+    let picked = conditions::picked(cx, picked, &source[0], filter, numbers, tail, &facts, None)?;
     let mut estimated = picked.read;
     let scanned = picked.access == Access::Scan;
-    let (access, filter, order) = order::access(Some(table), collations, picked, keys, window);
+    let in_order = cx.choices.in_order();
+    let made = (in_order.made, in_order.carried);
+    let (access, filter, order) =
+        order::access(Some(table), collations, picked, keys, window, &facts, made);
     if !estimated.is_none() && scanned && access != Access::Scan {
         estimated.through_whole_index(cx.choices.tuned());
     }

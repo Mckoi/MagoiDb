@@ -82,7 +82,9 @@ fn read(tx: &Tx<Sim>, text: &str) -> String {
     match access {
         Access::Scan => format!("scan{kept}"),
         Access::Index { index, ids, .. } => format!("index {index} {ids:?}{kept}"),
-        Access::Made { index, values, ids } => {
+        Access::Made {
+            index, values, ids, ..
+        } => {
             let forms: Vec<String> = values.iter().map(form).collect();
             format!("made {index} {ids:?} [{}]{kept}", forms.join(", "))
         }
@@ -441,13 +443,38 @@ fn a_made_read_under_a_tail_a_grouping_and_a_write() {
     let (_c, _magoi, db) = setup_tables("sql_sub_picking_tail");
     let mut tx = db.begin().unwrap();
     setup(&mut tx);
-    // Never in the index's order: sorted, and the keys kept.
-    let text = "SELECT id FROM t WHERE a IN (SELECT x FROM v) ORDER BY a LIMIT 3";
-    assert_eq!(read(&tx, text), "made t_a Sorted [set]");
+    // In the index's order, the keys kept, where the index holds them
+    // (`docs/sql-ordered-reads-plan.md`, section 9; before it never, the subqueries plan's
+    // assumption 18); with the section off, sorted, and the same rows.
+    let text = "SELECT a FROM t WHERE a IN (SELECT x FROM v) ORDER BY a LIMIT 3";
+    assert_eq!(read(&tx, text), "made t_a InIndexOrder [set]");
     let Node::Query { order, .. } = node(&tx, text) else {
         unreachable!()
     };
     assert_eq!(order.len(), 1);
+    let off = crate::sql::plan::Choices {
+        in_order: Some(crate::sql::plan::InOrder {
+            made: false,
+            ..crate::sql::plan::InOrder::ALL
+        }),
+        ..Default::default()
+    };
+    let Node::Query { access, .. } = plan_with(&tx, text, &off).0 else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            access,
+            Access::Made {
+                ids: Ids::Sorted,
+                ..
+            }
+        ),
+        "{access:?}"
+    );
+    let plan = plan_with(&tx, text, &off);
+    let sorted = crate::sql::exec::run(&mut tx, plan).unwrap();
+    assert_eq!(query(&mut tx, text), sorted.rows());
     let text = "SELECT id FROM t WHERE a = (SELECT max(x) FROM v) LIMIT 3";
     assert_eq!(read(&tx, text), "made t_a Sorted [Eq scalar], no filter");
     let rows = query(&mut tx, text);
@@ -482,7 +509,7 @@ fn a_made_read_under_a_tail_a_grouping_and_a_write() {
     assert_eq!(read(&tx, text), "made t_pkey Any [set]");
     assert_eq!(run(&mut tx, text).unwrap().rows_changed(), 2);
     let text = "DELETE FROM t WHERE id IN (SELECT x FROM v) ORDER BY id LIMIT 1";
-    assert_eq!(read(&tx, text), "made t_pkey Sorted [set]");
+    assert_eq!(read(&tx, text), "made t_pkey InIndexOrder [set]");
 }
 
 #[test]

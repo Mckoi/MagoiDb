@@ -166,7 +166,7 @@ fn settle(
     }
 }
 
-/// How an index's order stands to a statement's keys (section 8).
+/// How an index's order stands to every one of a statement's keys (section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Held {
     /// Every key is on a fixed column: every row ties.
@@ -177,65 +177,184 @@ enum Held {
     Backward,
 }
 
-/// Whether reading `index` in its order, or in its reverse, gives the rows in the order
-/// of `keys`, on the table's `columns`, where every range holds each column of `fixed`
-/// (positions among the index's columns) to one point:
-///
-/// 1. every key is a bare column, a TEXT one compared by the column's own collation;
-/// 2. keys on a fixed column, and a column named a second time, are dropped;
-/// 3. the keys left have one direction;
-/// 4. they are, in order, the first of the index's columns that are not fixed.
-fn held(index: &Index, columns: &[Column], fixed: &[usize], keys: &[Key]) -> Option<Held> {
-    let mut left: Vec<(usize, bool)> = Vec::new();
-    for key in keys {
-        let Bound::Column(c) = key.value else {
-            return None;
-        };
-        let column = &columns[c];
-        if key.collation.as_deref() != own_collation(column) {
-            return None;
-        }
-        let at = index
-            .columns()
-            .iter()
-            .position(|name| name == column.name());
-        if let Some(at) = at
-            && fixed.contains(&at)
-        {
-            continue;
-        }
-        if left.iter().any(|&(p, _)| at == Some(p)) {
-            continue;
-        }
-        left.push((at?, key.descending));
-    }
-    let Some(&(_, descending)) = left.first() else {
-        return Some(Held::Ties);
-    };
-    if left.iter().any(|&(_, d)| d != descending) {
-        return None;
-    }
-    let open = (0..index.columns().len()).filter(|p| !fixed.contains(p));
-    if left.len() > open.clone().count() || !left.iter().map(|&(p, _)| p).eq(open.take(left.len()))
-    {
-        return None;
-    }
-    Some(if descending {
-        Held::Backward
-    } else {
-        Held::Forward
-    })
+/// What a block's scope says of its rows that a read's order is weighed by
+/// (`docs/sql-ordered-reads-plan.md`, section 3): the classes of its equalities, each with
+/// the collation its columns are equal in, and its columns fixed, each with the collation it
+/// is one value in, positions of the block's row (`known::Row`'s). Read once from the block
+/// by its read before the block is taken apart, and handed down; empty where the plan's
+/// `joins` is off, and for a write, which has no block.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(in crate::sql) struct Facts {
+    pub(in crate::sql) classes: Vec<(Option<String>, Vec<usize>)>,
+    pub(in crate::sql) fixed: Vec<(usize, Option<String>)>,
 }
 
-/// Whether reading `index` of a table of `columns` in its order, or in its reverse, gives
-/// the rows in the order of `keys`, where every range holds the positions `fixed` to one
-/// point ([`held`]'s four rules), and not every row tied: an ordered read
-/// (`docs/sql-counts-plan.md`, section 7).
-pub(super) fn holds(index: &Index, columns: &[Column], fixed: &[usize], keys: &[Key]) -> bool {
-    matches!(
-        held(index, columns, fixed, keys),
-        Some(Held::Forward | Held::Backward)
-    )
+/// How many of a statement's keys a read in an index's order holds
+/// (`docs/sql-ordered-reads-plan.md`, section 3, rule 6): `count`, the length of the first
+/// run of the keys, as given, whose every key is held or dropped, and the direction of those
+/// held, `None` where every one of them is dropped. A count of 0 holds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) struct Holding {
+    pub(in crate::sql) count: usize,
+    pub(in crate::sql) descending: Option<bool>,
+    /// The index's first columns the keys held cover with its fixed ones: past the last of
+    /// them held, 0 where none is (section 8's run).
+    pub(in crate::sql) columns: usize,
+}
+
+impl Holding {
+    /// How it stands to every one of `keys`, as before rule 6: `None` where it holds fewer.
+    fn every(self, keys: &[Key]) -> Option<Held> {
+        match (self.count == keys.len(), self.descending) {
+            (false, _) => None,
+            (true, None) => Some(Held::Ties),
+            (true, Some(false)) => Some(Held::Forward),
+            (true, Some(true)) => Some(Held::Backward),
+        }
+    }
+}
+
+/// How many of `keys` reading `index` in its order, or in its reverse, holds
+/// (`docs/sql-ordered-reads-plan.md`, section 3), the index's table's `columns` starting at
+/// `start` in the row the keys read, every range holding each column of `fixed` (positions
+/// among the index's columns) to one point, and `facts` the scope's:
+///
+/// 1. every key held is a bare column, a TEXT one compared by the column's own collation;
+/// 2. a key on a fixed column, and a column named a second time, are dropped; so is a key
+///    whose column the scope fixes in the key's collation;
+/// 3. the keys held have one direction;
+/// 4. they are, in order, the first of the index's columns that are not fixed: fixed only
+///    where every range holds it to one point, in its own collation;
+/// 5. a key stands for its class: a key whose column is not the index's, or not the
+///    table's, is read as any column of its class that is, where the class's collation is
+///    the key's, and a key of the class of an earlier one is dropped by rule 2;
+/// 6. where rule 1, 3 or 4 fails at a key, the keys before it are held: [`Holding`].
+pub(in crate::sql) fn held(
+    index: &Index,
+    columns: &[Column],
+    start: usize,
+    fixed: &[usize],
+    keys: &[Key],
+    facts: &Facts,
+) -> Holding {
+    let width = columns.len();
+    // The index's place of the column at `p` of the row, where it is the table's and its
+    // own collation is `collation`.
+    let place = |p: usize, collation: &Option<String>| -> Option<usize> {
+        let column = (p.checked_sub(start))
+            .filter(|&i| i < width)
+            .map(|i| &columns[i])?;
+        if collation.as_deref() != own_collation(column) {
+            return None;
+        }
+        (index.columns().iter()).position(|name| name == column.name())
+    };
+    let open: Vec<usize> = (0..index.columns().len())
+        .filter(|p| !fixed.contains(p))
+        .collect();
+    let mut taken: Vec<usize> = Vec::new();
+    let mut descending = None;
+    for (k, key) in keys.iter().enumerate() {
+        let stop = Holding {
+            count: k,
+            descending,
+            columns: taken.last().map_or(0, |&p| p + 1),
+        };
+        let Bound::Column(c) = key.value else {
+            return stop;
+        };
+        if (facts.fixed.iter()).any(|(p, by)| *p == c && *by == key.collation) {
+            continue;
+        }
+        // The key's column, then each of its class in the key's collation.
+        let mut stands = vec![c];
+        for (by, members) in &facts.classes {
+            if *by == key.collation && members.contains(&c) {
+                stands.extend(members.iter().copied().filter(|&m| m != c));
+            }
+        }
+        let at: Vec<usize> = (stands.into_iter())
+            .filter_map(|p| place(p, &key.collation))
+            .collect();
+        if at.iter().any(|p| fixed.contains(p) || taken.contains(p)) {
+            continue;
+        }
+        let Some(&next) = open.get(taken.len()) else {
+            return stop;
+        };
+        if !at.contains(&next) || descending.is_some_and(|d| d != key.descending) {
+            return stop;
+        }
+        descending = Some(key.descending);
+        taken.push(next);
+    }
+    Holding {
+        count: keys.len(),
+        descending,
+        columns: taken.last().map_or(0, |&p| p + 1),
+    }
+}
+
+/// Whether `holding` holds the first of a statement's `keys` and not every one: an index
+/// whose order is the first keys', each run of them sorted by the rest
+/// (`docs/sql-ordered-reads-plan.md`, section 8).
+pub(in crate::sql) fn holds_first(holding: Holding, keys: &[Key]) -> bool {
+    holding.descending.is_some() && holding.count > 0 && holding.count < keys.len()
+}
+
+/// How many times the bar a read in order whose run's length is the guess may cost at its
+/// margin's rows (`docs/sql-ordered-reads-plan.md`, section 8, a heuristic): a quarter, so
+/// that a wrong guess wastes a quarter of the sort it falls back on, at most, each run; kept
+/// at gate 1 by the user's decision (30 November 2026): part seven found runs of 10 guessed
+/// taken and 100 to 1,000 times cheaper, and runs of 10,000 guessed (the guess wrong) taken
+/// and 1.09 to 1.19 times the sort.
+pub(in crate::sql) const ON_A_GUESS: f64 = 0.25;
+
+/// [`ON_A_GUESS`] for a grouping read in its keys' order whose groups are the guess
+/// (section 12): the bar itself, the margin of a number read. Part seven B (the laptop
+/// server, 1 December 2026): at a quarter, 100,000 rows turned away a grouping of a row a
+/// group 489 times faster than the map, where at 1,000,000 rows all five groupings were
+/// taken, that one 3,940 times faster and those of 100 to 10,000 rows a group 1.11 to 1.16
+/// times slower; read in order the loss is bounded (1.2 times the map to its end, 1.8 past
+/// its budget), the gain not. The user's decision at gate 2.
+pub(in crate::sql) const ON_A_GUESS_GROUPED: f64 = 1.0;
+
+/// The rows of a run of a read in `index`'s order of `table`, `length` rows long, that holds
+/// the index's first `k` columns (`docs/sql-ordered-reads-plan.md`, section 8), and whether
+/// the number was read: one where they are a key of the table's rows (a unique index whose
+/// every column is among them and NOT NULL); the rows a value of them where `statistics`
+/// give one; else the guess, `ROWS_A_VALUE`, no more than the table.
+pub(in crate::sql) fn run_length(
+    table: &Table,
+    index: &Index,
+    k: usize,
+    statistics: Option<&crate::model::tables::Statistics>,
+    length: f64,
+) -> (f64, bool) {
+    let held = &index.columns()[..k.min(index.columns().len())];
+    let not_null =
+        |name: &String| (table.columns().iter()).any(|c| c.name() == name && !c.is_nullable());
+    let key = (table.indexes())
+        .any(|ix| ix.is_unique() && ix.columns().iter().all(|c| held.contains(c) && not_null(c)));
+    if key {
+        return (1.0, true);
+    }
+    if let Some(per) = super::choose::rows_a_value(statistics, index.name(), k) {
+        return (per, true);
+    }
+    let guess = super::choose::ROWS_A_VALUE as f64;
+    (guess.min(length.max(1.0)), false)
+}
+
+/// Whether the first `k` columns of `index` of `table` are a key of its rows: a unique index
+/// whose every column is among them and NOT NULL (`docs/sql-ordered-reads-plan.md`, sections
+/// 7 and 8).
+pub(in crate::sql) fn is_key(table: &Table, index: &Index, k: usize) -> bool {
+    let held = &index.columns()[..k.min(index.columns().len())];
+    let not_null =
+        |name: &String| (table.columns().iter()).any(|c| c.name() == name && !c.is_nullable());
+    (table.indexes())
+        .any(|ix| ix.is_unique() && ix.columns().iter().all(|c| held.contains(c) && not_null(c)))
 }
 
 /// How many times the rows an ordered read is expected to read it may read by id before it
@@ -288,13 +407,21 @@ pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64, factor: f64
 /// for a system table, with what the tail asks of its ids; and the keys, emptied where
 /// the index holds every row tied. An index that holds the keys is read in its order unless
 /// the weighing picked it sorted (`docs/sql-heuristics-plan.md`, section 6), and then with
-/// the budget and the fallback the weighing gave, where it gave them.
+/// the budget and the fallback the weighing gave, where it gave them. The keys are read
+/// through `facts`, the block's scope's (`docs/sql-ordered-reads-plan.md`, section 3). A
+/// made read is read in its index's order where `made` (the plan's section 9) and the index
+/// holds the keys under the columns its templates fix when it opens, unless the weighing
+/// picked it sorted, and then with the budget the weighing gave, where it gave one. A read in
+/// the index's order carries on past its budget where `carried` (section 10).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn access(
     table: Option<&Table>,
     collations: &Collations,
     picked: Picked,
     mut keys: Vec<Key>,
     window: Option<Window>,
+    facts: &Facts,
+    (made, carried): (bool, bool),
 ) -> (Access, Option<Bound>, Vec<Key>) {
     let Picked {
         access,
@@ -311,15 +438,27 @@ pub(super) fn access(
         (Access::Index { index, ranges, .. }, Some(table)) => {
             let ids = if limited {
                 let ix = table.indexes().find(|ix| ix.name() == index);
-                match ix.and_then(|ix| held(ix, table.columns(), &fixed, &keys)) {
-                    Some(Held::Ties) => {
+                let holding = ix.map(|ix| held(ix, table.columns(), 0, &fixed, &keys, facts));
+                match (holding.and_then(|held| held.every(&keys)), &order) {
+                    (Some(Held::Ties), _) => {
                         keys.clear();
                         Ids::Sorted
                     }
-                    Some(_) if order == Order::Sorted => Ids::Sorted,
-                    Some(Held::Forward) => Ids::InIndexOrder,
-                    Some(Held::Backward) => Ids::InReverseOrder,
-                    None => Ids::Sorted,
+                    (Some(_), Order::Sorted) => Ids::Sorted,
+                    (Some(Held::Forward), _) => Ids::InIndexOrder,
+                    (Some(Held::Backward), _) => Ids::InReverseOrder,
+                    // The first keys held, each run sorted by the rest, where the weighing
+                    // took the read so (`docs/sql-ordered-reads-plan.md`, section 8).
+                    (None, Order::Then(then))
+                        if holding
+                            .is_some_and(|h| holds_first(h, &keys) && h.count == then.held) =>
+                    {
+                        match holding.and_then(|h| h.descending) {
+                            Some(true) => Ids::InReverseOrder,
+                            _ => Ids::InIndexOrder,
+                        }
+                    }
+                    (None, _) => Ids::Sorted,
                 }
             } else {
                 Ids::Sorted
@@ -334,18 +473,80 @@ pub(super) fn access(
                 ranges,
                 ids,
                 then,
+                carry: false,
             }
         }
-        // A made read is never read in the index's order (assumption 18).
+        // A made read in the index's order (`docs/sql-ordered-reads-plan.md`, section 9);
+        // without the section never, the subqueries plan's assumption 18.
+        (Access::Made { index, values, .. }, Some(table)) if limited && made => {
+            let ix = table.indexes().find(|ix| ix.name() == index);
+            let held = ix.map(|ix| {
+                let fixed = super::index::made_fixed(ix, table.columns(), &values);
+                held(ix, table.columns(), 0, &fixed, &keys, facts)
+            });
+            let (ids, budget) = match (held.and_then(|held| held.every(&keys)), order) {
+                (Some(Held::Ties), _) => {
+                    keys.clear();
+                    (Ids::Sorted, None)
+                }
+                (Some(_), Order::Sorted) | (None, _) => (Ids::Sorted, None),
+                (Some(Held::Forward), Order::Budget(budget)) => (Ids::InIndexOrder, Some(budget)),
+                (Some(Held::Backward), Order::Budget(budget)) => {
+                    (Ids::InReverseOrder, Some(budget))
+                }
+                (Some(Held::Forward), _) => (Ids::InIndexOrder, None),
+                (Some(Held::Backward), _) => (Ids::InReverseOrder, None),
+            };
+            Access::Made {
+                index,
+                values,
+                ids,
+                budget,
+                carry: false,
+            }
+        }
         (Access::Made { index, values, .. }, _) => Access::Made {
             index,
             values,
             ids: Ids::Sorted,
+            budget: None,
+            carry: false,
         },
         (Access::Scan, Some(table)) if limited => {
-            for_the_order(table, collations, &keys).unwrap_or(Access::Scan)
+            for_the_order(table, collations, &keys, facts).unwrap_or(Access::Scan)
         }
         (access, _) => access,
+    };
+    // A read in the index's order that gives up carries on, where section 10 is on.
+    let in_order = |ids: Ids| carried && matches!(ids, Ids::InIndexOrder | Ids::InReverseOrder);
+    let access = match access {
+        Access::Index {
+            index,
+            ranges,
+            ids,
+            then,
+            ..
+        } => Access::Index {
+            carry: in_order(ids),
+            index,
+            ranges,
+            ids,
+            then,
+        },
+        Access::Made {
+            index,
+            values,
+            ids,
+            budget,
+            ..
+        } => Access::Made {
+            carry: in_order(ids),
+            index,
+            values,
+            ids,
+            budget,
+        },
+        Access::Scan => Access::Scan,
     };
     (access, filter, keys)
 }
@@ -353,14 +554,20 @@ pub(super) fn access(
 /// An index of `table` picked for the order of `keys` alone (section 11): of the
 /// indexes the handle can open whose first columns are the keys, the one of fewest
 /// columns, the first of equal ones; read whole, in its order or its reverse.
-fn for_the_order(table: &Table, collations: &Collations, keys: &[Key]) -> Option<Access> {
+fn for_the_order(
+    table: &Table,
+    collations: &Collations,
+    keys: &[Key],
+    facts: &Facts,
+) -> Option<Access> {
     let columns = table.columns();
     let mut best: Option<(&Index, Held)> = None;
     for index in table.indexes() {
         if !can_open(index, columns, collations) {
             continue;
         }
-        let Some(held @ (Held::Forward | Held::Backward)) = held(index, columns, &[], keys) else {
+        let holding = held(index, columns, 0, &[], keys, facts);
+        let Some(held @ (Held::Forward | Held::Backward)) = holding.every(keys) else {
             continue;
         };
         if best.is_none_or(|(b, _)| index.columns().len() < b.columns().len()) {

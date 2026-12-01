@@ -156,7 +156,7 @@ through the unique key's index, `users_name_key`.
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run; for `EXPLAIN ESTIMATE <statement>`, the same with the planner's numbers (section 4, "`EXPLAIN`"). |
-| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another, or one that could and holds them, weighed in its order against itself sorted), of the tables of a query with a correlated subquery that an index answers or whose outer columns are no key (`docs/sql-heuristics-plan.md`, section 8), and under `EXPLAIN ESTIMATE` of every table; beside each length, the table's statistics (`Tx::statistics`, one record read whole, `None` for a table never analysed; section 4, "`ANALYZE`"); and, where a count costs a quarter of the table's length or less and the table is picked by cost or estimated, counts of the ranges an index would read (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it, nor holding them itself) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
+| `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another, or one that could and holds them, weighed in its order against itself sorted), of the tables of a query with a correlated subquery that an index answers or whose outer columns are no key (`docs/sql-heuristics-plan.md`, section 8), of a table read by a read made when it opens whose index holds an `ORDER BY` under a `LIMIT`, and of one whose `WHERE` no index takes where an index holds the first of its sort keys (`docs/sql-ordered-reads-plan.md`, sections 8 and 9), and under `EXPLAIN ESTIMATE` of every table; beside each length, the table's statistics (`Tx::statistics`, one record read whole, `None` for a table never analysed; section 4, "`ANALYZE`"); and, where a count costs a quarter of the table's length or less and the table is picked by cost or estimated, counts of the ranges an index would read (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it, nor holding them itself) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
@@ -393,16 +393,32 @@ aggregate in its select items ``), and so is an aggregate in its `ORDER BY`.
   `GROUP BY`'s first keys, ascending, each in its key's collation (`GROUP BY city ORDER BY
   city`), since the groups come in it; keys past those that cover every key of the `GROUP
   BY`; a key on a column the `WHERE` holds to one value, or one written again; and every
-  key of a query with no `GROUP BY`, or of one row. The window cuts the group rows; a
-  `LIMIT` does not stop the read, and `LIMIT 0` reads nothing.
+  key of a query with no `GROUP BY`, or of one row. **An `ORDER BY` of every key of the
+  `GROUP BY`, all descending, is not made either**: the groups are given last to first
+  (`EXPLAIN` writes `group by <key>, ..., last first`). The window cuts the group rows,
+  and `LIMIT 0` reads nothing. **A grouping can be read in its keys' order**
+  (`docs/sql-ordered-reads-plan.md`, section 12): one table, a `LIMIT`, no sort key left,
+  no `DISTINCT`, and an index that holds every key of the `GROUP BY` ascending, with no
+  column after them its ranges do not fix (`GROUP BY a` on an index of `a`, or of `(c,
+  a)` under `c = 1`). Its groups come one after another, a group ending at the first row
+  whose keys differ, and the read stops once the window's end is reached. It is weighed as
+  a read in order is: its rows expected the groups wanted over the share the `HAVING`
+  keeps, times a group's rows (from the table's statistics, or one where the keys are a
+  key of the rows; else the guess, weighed as a number is, `ON_A_GUESS_GROUPED`: read in
+  order where the groups are large it costs at most about 1.2 times the map, and where
+  they are small it was up to 3,940 times cheaper); past its budget it reads the cheapest
+  read sorted (the scan, where the index is read whole) and groups it as below. Its groups and their rows are the same as below; a statement that fails on a
+  group past the window (in its `HAVING`, or an INTEGER `sum`) gives the window's rows.
+  `EXPLAIN` writes `ids: index order` and `gives up after: <n> rows, then:` under `group
+  by`.
 - **An aggregate written twice is computed once**: two of one function, `DISTINCT`
   inside and collation, of the same argument (`count(*)` and `count(*)`, `max(a)` in a
   select item and in the `HAVING`), give one result, read in each place. The row a group
   shows stays the one the aggregates as written decide: `min(a), min(a), name` shows each
   group's first row, as two `min` written do.
 - **What it reads and holds**: every row the `WHERE` keeps, in row id order through an
-  index too, so a group's first row, a REAL `sum`, and the result, are the same by any
-  access. Each group holds its keys, its shown row whole with its large values (even
+  index too (read in its keys' order, above, a group's rows still come in row id order),
+  so a group's first row, a REAL `sum`, and the result, are the same by any access. Each group holds its keys, its shown row whole with its large values (even
   when no column of it is asked for), and its aggregates' states, every value that
   differs for a `DISTINCT` inside one, until the read ends. Groups are found by
   comparing keys, not by hashing: each row costs about `log g` comparisons among `g`
@@ -635,8 +651,31 @@ e` and `a RIGHT [OUTER] JOIN b ON e`, mixed, as many as you write.
 - **The tail** takes the joined rows where it took a table's: the `WHERE`, `GROUP BY`,
   the aggregates, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT` and `OFFSET`. A group row is
   the joined row's columns, then the aggregates; with no `GROUP BY` and no row, NULL in
-  every column of every source. No index is read for a join's `ORDER BY`; a `LIMIT` with
-  no `ORDER BY` stops the loops once the window is full, and `LIMIT 0` reads nothing.
+  every column of every source. A `LIMIT` with no `ORDER BY` stops the loops once the
+  window is full, and `LIMIT 0` reads nothing. **With an `ORDER BY` and a `LIMIT` the
+  loops can be read in the keys' order** (`docs/sql-ordered-reads-plan.md`, sections 4 to
+  6): their first table read through an index that holds the keys, a key of another table
+  standing for a column of its class (`ORDER BY u.id` under `o.user_id = u.id` is held by
+  an index of `orders` that starts with `user_id`), the loops stopped at the window's end
+  and nothing sorted. The planner weighs it against the cheapest loops sorted, the rest of
+  the loops chosen for the rows it expects to read, and takes it within the same margin as
+  one table's read (`EXPECTED_TIMES`, 4); past four times those rows of its first table
+  it gives up and reads those cheapest loops sorted, or, where a condition holds a
+  subquery, the same loops sorted (where they cost no more than `SAME_LOOPS_TIMES`, 2,
+  times the sort; else the join sorts). An index that holds only
+  the first keys is read too, each run of rows equal in them sorted by the rest. **The keys
+  can run past the first table** (section 7): where the keys held so far, with the columns
+  fixed before them, are a key of that table's rows (a unique index whose columns are all
+  NOT NULL), the next table is looked up through the first of its indexes that takes the
+  outer row's value and holds the next keys, read in that index's order, and so on:
+  `ORDER BY c.code, o.at` over `o.user_id = c.id`, `code` unique and NOT NULL, reads `c`
+  by `code` and each customer's orders by an index on `(user_id, at)`. Its rows by id come
+  out of id order, priced by the table's length (`OUT_OF_ORDER`: as in id order up to
+  300,000 rows, twice as dear from 1,000,000; measured, such lookups cost the same as
+  sorted ones at 100,000 rows and 0.7 to 1.9 times them at 1,000,000). `EXPLAIN`
+  writes `gives up after: <n> rows of <table>, then:` under `join`, and the fallback's
+  steps or `the same loops, sorted`, and `ids: index order` (or `reverse index order`)
+  under a lookup so read. Which rows tie at the window's edge follow the read.
 - **Parameters** are numbered in the order of the text: the select items, each `ON`
   from left to right, the `WHERE` and on.
 - **The plan's `Debug` form** shows the order of the loops, `steps`, the outermost first,
@@ -853,6 +892,22 @@ value of an assignment to several columns. It runs in a query and in a write.
   index of that table that starts with them (a column named by two equalities counted
   once), no more than the rows reaching the conjunct. Neither fires on a table not analysed. The query's lengths and statistics
   are then read to plan it, where a candidate needs them.
+  **A query of one table with an `ORDER BY` and a `LIMIT`** (`docs/sql-ordered-reads-plan.md`,
+  section 13): where no index holds its keys within the read-in-order budget, or it groups
+  or is a `SELECT DISTINCT`, it sorts whatever is done, and the subqueries of its
+  conditions are made joins as any query's; a subquery in a select item, made for the
+  window's rows alone, is then never made a join (made one, its set was probed for every
+  row before the sort: 787 times the runs at `LIMIT 1`), but in a `SELECT DISTINCT`, which
+  makes its items for every row it reads, as any query's. Where an index holds the keys, the query may read in that order and stop,
+  running a subquery only for the rows it reads: so the rule is asked with those rows, four
+  times the rows it expects to read (no more than the index's ranges hold), as `n`: a set
+  the rule would make is made where `n` is at least 2 (`SET_MAKING`), for an `EXISTS` and
+  a `NOT EXISTS` at least twice the rows a run is expected to find; the two widenings by
+  statistics with this `n`; and only where every conjunct holding a subquery is made a
+  join, else none is (a join with a conjunct that holds a subquery sorts whatever is
+  done); a subquery in a select item is asked with the window's rows as `n`, and is made
+  only once every conjunct's set stands. A set found too large to hold undoes every
+  conjunct's set made before it, and then no item's set is made.
   A set whose estimated rows, at 128 bytes a row, pass 64 MiB is not made; it is held in
   memory outside that budget, and tried row by row, no index made for it. A condition of
   constants on the outer column is carried into the set (`WHERE u.id > 2` gives the set
@@ -1105,9 +1160,16 @@ or `UNION ALL`, with one `ORDER BY` and one `LIMIT` after the last:
 - **What is read.** With no `ORDER BY`, a `LIMIT` stops the read once its window is full:
   `SELECT a FROM t UNION ALL SELECT b FROM u LIMIT 3` reads three rows of `t` and nothing
   of `u`, and runs none of `u`'s subqueries; `LIMIT 0` reads nothing. An `EXISTS` and a
-  correlated `IN` stop the read where they have their answer. With an `ORDER BY`, every
-  arm is read whole. Nothing of the tail reaches an arm: no index is read for the
-  compound's order, and no `LIMIT` is carried into an arm.
+  correlated `IN` stop the read where they have their answer. **With an `ORDER BY` and a
+  `LIMIT` over `UNION ALL` alone, each key a result column**, each arm is given the tail
+  (`docs/sql-ordered-reads-plan.md`, section 11): the keys, as the arm's items at their
+  columns in the compound's collations and directions (an item that is a constant left
+  out, the arm's rows tying in it), and a `LIMIT` of the window's end, so that an arm may
+  read an index in its order and stop; the compound then sorts what the arms give and cuts
+  its window. Not under a plain `UNION`, a key that is an expression, an item that holds a
+  subquery, or where the compound's order decides a value of what holds it. Which rows
+  tie at the window's edge follow the arms' reads. `EXPLAIN` writes an arm's own `limit`
+  and `sort` lines. Else, with an `ORDER BY`, every arm is read whole.
 - **What is held in memory**, outside the 64 MiB a join's held tables take: for a plain
   `UNION`, every distinct row of the arms up to the one after the last plain `UNION`,
   until the last of them ends, each a copy; with an `ORDER BY`, the rows the sort holds
@@ -1221,8 +1283,13 @@ conjuncts, and finds those an index can answer:
   memory. **For the planner's estimate a set holds as many values as its subquery is
   estimated to give**, no more than its column's values where that is a bare column (a
   row set as many as its rows): an `IN` of that many values, and its made read that many
-  ranges. A made read's ids are always gathered and read by id or by a walk, sorted
-  under a tail or a grouping: it is never read in the index's order.
+  ranges. A made read's ids are gathered and read by id or by a walk, sorted under a
+  grouping; under an `ORDER BY` and a `LIMIT` its index is read in its order where it holds
+  the keys under the columns its values hold to one point (`WHERE o.user_id = u.id ORDER BY
+  o.at DESC LIMIT 1` reads one row of `(user_id, at)`), giving up past the budget below onto
+  its ranges sorted; on a table analysed it is first weighed against itself sorted, and
+  `EXPLAIN` writes `gives up after: <n> rows, then: its ranges, sorted`
+  (`docs/sql-ordered-reads-plan.md`, section 9).
 - **A quantified comparison's bound** (the last two rows of the table) comes from the
   four things kept of its subquery's values ("Subqueries"): the subquery is run when the
   read opens, if it has not been. **An `ANY` of no value (no row, or NULLs alone) and an
@@ -1490,7 +1557,21 @@ conjuncts, and finds those an index can answer:
   or whose read is past the budget, is read sorted from the start. An index read whole
   past the budget is a scan, never weighed against an index. `EXPLAIN` writes the
   fallback under the read: `gives up after: <n> rows, then:` and the read it gives up
-  onto, its index, `ids: sorted` and its filter.
+  onto, its index, `ids: sorted` and its filter, or, where that read is an index read
+  whole (no `WHERE` it answers), `scan` and its filter.
+- **An index that holds the first keys** (`docs/sql-ordered-reads-plan.md`, section 8):
+  `ORDER BY age, name LIMIT 10` with an index on `age` reads it in its order, the rows of
+  each run of one `age` sorted by `name`, and stops at the end of the run in which the
+  window fills. It is weighed as a read in order is, expecting one run more: a run's
+  length from the table's statistics, or one row where the columns are a key; else the
+  guess, ten rows, and then taken only within a wider margin, a quarter of the sort's
+  cost (`ON_A_GUESS`: runs of 10 guessed were 100 to 1,000 times cheaper than the sort,
+  runs of 10,000 guessed 1.09 to 1.19 times dearer). `EXPLAIN` writes `in order: the first K
+  of M keys` under the `sort` line. **A key stands for its class**: under `WHERE a = b`,
+  `ORDER BY b` is held by an index of `a`.
+- **Carrying on** (`docs/sql-ordered-reads-plan.md`, section 10): a read of one table in an
+  index's order that gives up keeps the rows it took, and its fallback passes over the
+  rows it read, reading only the rest.
 - **The same rows as a scan**, for every query a scan runs without an error, but which
   of the rows that tie at a `LIMIT`'s edge: there, any of the tied rows may be kept;
   **and but this**: a subquery whose value makes a range is run when the read opens,
@@ -1877,12 +1958,15 @@ above it.
 | `sort <key>, ...` | Each sort key; `COLLATE <c>` for a TEXT one, ` DESC` if descending. A key that folds to a constant is not there |
 | `distinct`, `distinct by <column> COLLATE <c>, ...` | `SELECT DISTINCT`, and the collation each TEXT result column is compared by |
 | `having <expression>` | Over the group row, above the `group` it applies to |
-| `group`, `group by <key>, ...` | One group, or the keys; under it `aggregates: <call>, ...` and, where a group shows the row of its one `min` or `max`, `shows: the row of <call>` |
+| `group`, `group by <key>, ...` | One group, or the keys; under it `aggregates: <call>, ...` and, where a group shows the row of its one `min` or `max`, `shows: the row of <call>`; `, last first` after the keys where the groups are given last to first (an `ORDER BY` of every key, all descending) |
 | `scan <source>` | Every row, in row id order |
 | `search <source>` | Through an index: under it `index <name>: <ranges>`, or `index <name>, made when the read opens: <conditions>` for ranges made from a captured value or a subquery's result |
-| `ids: sorted`, `ids: index order`, `ids: reverse index order` | What a sort, a `LIMIT` or an order the index holds needs of the ids; no line where nothing does |
+| `ids: sorted`, `ids: index order`, `ids: reverse index order` | What a sort, a `LIMIT` or an order the index holds needs of the ids; no line where nothing does. Under a `lookup`, `ids: index order` (or `reverse index order`) where loops read in their keys' order look the table up in its index's order (`docs/sql-ordered-reads-plan.md`, section 7); a sorted lookup writes none |
 | `filter: <expression>` | What the ranges leave of the `WHERE` |
-| `gives up after: <n> rows, then:` | Under a read in an index's order the planner weighed: it gives up past `n` rows read by id (or the budget of the table's length, if less), and then reads the read under this line, its `index` line, `ids: sorted` and its `filter:`, what that read's ranges leave of the `WHERE` |
+| `gives up after: <n> rows, then:` | Under a read in an index's order the planner weighed: it gives up past `n` rows read by id (or the budget of the table's length, if less), and then reads the read under this line, its `index` line, `ids: sorted` and its `filter:`, what that read's ranges leave of the `WHERE`, or `scan` and its `filter:` where it would read an index whole |
+| `gives up after: <n> rows, then: its ranges, sorted` | Under a read made when it opens, in its index's order (`docs/sql-ordered-reads-plan.md`, section 9): it gives up past `n` rows read by id (or the budget of the table's length, if less) and reads the same ranges sorted |
+| `gives up after: <n> rows of <table>, then:` | Under `join`, where its loops are read in their keys' order (`docs/sql-ordered-reads-plan.md`, sections 4 to 6): they give up past `n` rows read of their first table, `<table>`, and then read the loops under this line, the cheapest loops sorted, written as any join's steps; or `the same loops, sorted` |
+| `in order: the first K of M keys` | Under the `sort` line, where a read in an index's order holds only the first `K` of the `M` sort keys (`docs/sql-ordered-reads-plan.md`, section 8): each run of rows equal in them is sorted by the rest |
 | `join` | A join; under it its tables in the order of the loops, the outermost first |
 | `hold <source>` | A later table read once and held; its `index` line if read through one, its `filter:`, and `joining: <expression>`, the conjuncts that read an outer table too |
 | `lookup <source>` | A later table looked up: `index <name>, for each outer row: <conditions>`, `filter:`, `joining:` |
@@ -2902,9 +2986,9 @@ rows 1, 2 and 3:
   positions handed to the read, so that it does not search again, and a count kept
   across the statements that plan it again.
   A `LIKE` that leaves the filter, one with no wildcard read as a point, and a stem from
-  a pattern that is not a constant. An index on a function of a column. An index that
-  holds only the first sort keys, a read in an index's order without a `LIMIT`, indexes
-  in descending order, and a sort larger than memory. `NULLS FIRST` and `NULLS LAST`, a
+  a pattern that is not a constant. An index on a function of a column. A read in an
+  index's order without a `LIMIT`, indexes in descending order, and a sort larger than
+  memory. `NULLS FIRST` and `NULLS LAST`, a
   column's position in `ORDER BY` and `GROUP BY`, and `LIMIT a, b`. `REGEXP`, `||`, `%`
   and `CASE`.
 - More of compounds: `INTERSECT` and `EXCEPT`, and `UNION DISTINCT` as a spelling;

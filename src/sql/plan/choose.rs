@@ -311,12 +311,32 @@ pub(in crate::sql) struct Problem<'a> {
     /// The classes of the equalities that name each position of the joined row: how a
     /// counted point meets the equality its copy came through (section 8).
     classes: Vec<Vec<usize>>,
+    /// Each source's lookup as a chain of loops read in their keys' order names it
+    /// (`docs/sql-ordered-reads-plan.md`, section 7), in the order written: `None` but for a
+    /// table looked up through the index of this name, read in its order, priced by the
+    /// table's length (`OUT_OF_ORDER`) where the flag says.
+    chains: Vec<Option<(String, bool)>>,
 }
+
+/// What a row read by its id costs out of id order, times a row by id in id order, by the
+/// table's length (`docs/sql-ordered-reads-plan.md`, section 7, a heuristic): 1 up to
+/// 300,000 rows and 2 from 1,000,000. Part seven B of `tests/costs.rs` (the laptop server, 1
+/// December 2026): at 100,000 rows a chain's lookups in their index's order cost the same as
+/// sorted; at 1,000,000, best against best, 0.7 to 1.9 times (median about 1.1), and priced
+/// at 1 the chain was once 4.5 times the way chosen. The user's decision at gate 2: 2, so
+/// that a chain stopping inside its first outer row is taken and one of several outer rows,
+/// against the first key held and its lookups sorted, is not (it was 4, a starting value).
+pub(in crate::sql) const OUT_OF_ORDER: ByLength = ByLength(&[(300_000.0, 1.0), (1_000_000.0, 2.0)]);
 
 /// What one table's read costs at its place, the rows it gives for each outer row, and
 /// whether it is looked up; the rows its read gathers (once, or for each outer row where
 /// it is read for each), where that number came from, and whether it is read for each
-/// outer row.
+/// outer row; and of `cost`, what does not depend on the outer rows that reach it
+/// (`docs/sql-ordered-reads-plan.md`, section 5): a held table's one read, its filter's runs
+/// and its hold, paid before the first joined row; nothing for a table looked up, read
+/// again for each outer row, or first. Everything else is linear in the outer rows. For the
+/// first table, `filter` is what its filter's runs cost on every row its read gathers, which
+/// a read of it in an index's order pays for the share of them it reads (section 5).
 #[derive(Debug, Clone, Copy)]
 pub(in crate::sql) struct Costed {
     pub(in crate::sql) cost: f64,
@@ -325,13 +345,29 @@ pub(in crate::sql) struct Costed {
     pub(in crate::sql) gathered: f64,
     pub(in crate::sql) word: Word,
     pub(in crate::sql) each: bool,
+    pub(in crate::sql) whole: f64,
+    pub(in crate::sql) filter: f64,
+}
+
+/// Loops read in their first table's order, as the estimate costs them
+/// (`docs/sql-ordered-reads-plan.md`, section 5): the first table's read in place of its
+/// cheapest, `first` what it costs reading `read` of its rows by id, and every row after it
+/// scaled by `scale`, the share of its rows read.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::sql) struct Cut {
+    pub(in crate::sql) first: f64,
+    pub(in crate::sql) read: f64,
+    pub(in crate::sql) scale: f64,
 }
 
 /// The loops of one order as the estimate costs them ([`Problem::costed_as`]): what they
-/// cost, the rows after the last table, and each table's read in the order of the loops,
-/// with the outer rows that reach it.
+/// cost, of which `whole` is paid whatever they read of their rows (each step's
+/// [`Costed::whole`]), the rows after the last table, and each table's read in the order of
+/// the loops, with the outer rows that reach it.
+#[derive(Clone)]
 pub(in crate::sql) struct Costing {
     pub(in crate::sql) cost: f64,
+    pub(in crate::sql) whole: f64,
     pub(in crate::sql) rows: f64,
     pub(in crate::sql) steps: Vec<(f64, Costed)>,
 }
@@ -693,7 +729,15 @@ impl<'a> Problem<'a> {
             costly,
             picks,
             classes,
+            chains: vec![None; sources.len()],
         }
+    }
+
+    /// The table at `s` looked up through the index `index`, read in that index's order,
+    /// a link of a chain (`docs/sql-ordered-reads-plan.md`, section 7), priced by the
+    /// table's length where `priced`.
+    pub(in crate::sql) fn chain(&mut self, s: usize, index: &str, priced: bool) {
+        self.chains[s] = Some((index.to_string(), priced));
     }
 
     /// The read of the table at `t` over its own conjuncts as the gather picked it, which
@@ -728,7 +772,14 @@ impl<'a> Problem<'a> {
             return None;
         };
         let bounds: Vec<&Bound> = list.iter().map(|&i| &self.conjuncts[i].bound).collect();
-        index::look_up(table, self.guess.starts[t], self.guess.collations, &bounds)
+        let take = self.chains[t].as_ref().map(|(index, _)| index.as_str());
+        index::look_up(
+            table,
+            self.guess.starts[t],
+            self.guess.collations,
+            &bounds,
+            take,
+        )
     }
 
     /// What the conjunct at `i` weighs among `list`, the conjuncts of one place or one read
@@ -961,6 +1012,9 @@ impl<'a> Problem<'a> {
     /// (`Some(false)`), as a test's reads give them.
     fn step(&self, t: usize, before: &[bool], outer: f64, force: Option<bool>) -> Costed {
         let first = !before.iter().any(|&b| b);
+        // A chain's link is looked up, whatever else would be cheaper.
+        let chained = self.chains[t].as_ref().filter(|_| !first);
+        let force = if chained.is_some() { Some(true) } else { force };
         // A conjunct is weighed where it is placed, by what it reads and what it waits for
         // (`docs/sql-proofs-plan.md`, section 13); one that waits is no table's own.
         let at: Vec<usize> = (0..self.conjuncts.len())
@@ -1053,6 +1107,8 @@ impl<'a> Problem<'a> {
                 gathered: once_gathered,
                 word: once_word,
                 each: false,
+                whole: 0.0,
+                filter: filtering,
             };
         }
         // A counted read holds its count, times what its own conjuncts it does not answer
@@ -1076,15 +1132,31 @@ impl<'a> Problem<'a> {
             true => (HOLD * held_rows, tries),
             false => (0.0, 0.0),
         };
-        let held = if again {
-            outer * (read_once + filtering) + tried_again + joined
+        let (held, whole) = if again {
+            (outer * (read_once + filtering) + tried_again + joined, 0.0)
         } else {
-            read_once + filtering + hold + tries + joined
+            let whole = read_once + filtering + hold;
+            (whole + tries + joined, whole)
         };
         if force != Some(false)
             && let Some(looked) = self.looked(t, &at).filter(|l| l.outer)
         {
-            let (per, given, analysed) = self.ranges_cost(t, &at, &looked, before);
+            let (mut per, given, analysed) = self.ranges_cost(t, &at, &looked, before);
+            // A chain's link read in its index's order, out of id order: its rows by id
+            // priced by the table's length, no cap at it (section 7).
+            if let Some((_, true)) = chained {
+                let n = self.guess.lengths[t];
+                let mut ranges = looked.ranges as f64;
+                if let Some((_, size)) = looked
+                    .set
+                    .then(|| estimate::set_of(&looked.templates))
+                    .flatten()
+                {
+                    ranges *= size;
+                }
+                let search = self.guess.search(t, &looked.index, looked.columns);
+                per = search * ranges + by_id(self.guess.tuning, n) * OUT_OF_ORDER.at(n) * given;
+            }
             let answered: Vec<usize> = looked.answered.iter().map(|&i| at[i]).collect();
             let filter = left(&own, &answered);
             let filtered = given * self.weighed(&filter, t, before);
@@ -1109,6 +1181,8 @@ impl<'a> Problem<'a> {
                     gathered: given,
                     word,
                     each: true,
+                    whole: 0.0,
+                    filter: 0.0,
                 };
             }
         }
@@ -1119,6 +1193,8 @@ impl<'a> Problem<'a> {
             gathered: once_gathered,
             word: once_word,
             each: again,
+            whole,
+            filter: 0.0,
         }
     }
 
@@ -1152,9 +1228,30 @@ impl<'a> Problem<'a> {
     /// a test gives them (each source, in the order written, looked up wherever it can be,
     /// or held); what they cost, the rows after the last table, and each step.
     pub(in crate::sql) fn costed_as(&self, order: &[usize], reads: Option<&[bool]>) -> Costing {
+        self.costed_cut(order, reads, None)
+    }
+
+    /// What the first table of the loops costs read in its place, before any other: its
+    /// read over its own conjuncts and the rows it gives (`docs/sql-ordered-reads-plan.md`,
+    /// section 5).
+    pub(in crate::sql) fn first(&self, t: usize) -> Costed {
+        self.step(t, &vec![false; self.guess.sources.len()], 1.0, None)
+    }
+
+    /// [`Problem::costed_as`], the loops read in their first table's order where `cut`
+    /// says (`docs/sql-ordered-reads-plan.md`, section 5): the first step's cost `cut.first`,
+    /// the rows it reads `cut.read`, and the rows it gives scaled by `cut.scale`, so that
+    /// each later step is costed for the outer rows a read that stops early sends it,
+    /// everything but what it pays whole being linear in them.
+    pub(in crate::sql) fn costed_cut(
+        &self,
+        order: &[usize],
+        reads: Option<&[bool]>,
+        cut: Option<Cut>,
+    ) -> Costing {
         let spans = self.group_spans(order);
         let mut before = vec![false; self.guess.sources.len()];
-        let (mut rows, mut cost) = (1.0, 0.0);
+        let (mut rows, mut cost, mut whole) = (1.0, 0.0, 0.0);
         let mut steps = Vec::with_capacity(order.len());
         let mut entering = vec![0.0; spans.len()];
         // A fill's conjuncts that cost anything (`docs/sql-estimate-plan.md`, section 7):
@@ -1184,11 +1281,17 @@ impl<'a> Problem<'a> {
                     }
                 }
             }
-            let step = self.step(t, &before, rows, reads.map(|r| r[t]));
+            let mut step = self.step(t, &before, rows, reads.map(|r| r[t]));
+            if let Some(cut) = cut.filter(|_| p == 0) {
+                step.cost = cut.first;
+                step.gathered = cut.read;
+                step.rows *= cut.scale;
+            }
             steps.push((rows, step));
             // Held to the most an estimate holds, so that a join of many tables gives
             // no infinity (`estimate::MOST`).
             cost = (cost + step.cost).min(MOST);
+            whole = (whole + step.whole).min(MOST);
             rows = (rows * step.rows).min(MOST);
             before[t] = true;
             for (g, span) in spans.iter().enumerate() {
@@ -1202,7 +1305,12 @@ impl<'a> Problem<'a> {
                 }
             }
         }
-        Costing { cost, rows, steps }
+        Costing {
+            cost,
+            whole,
+            rows,
+            steps,
+        }
     }
 
     /// Whether each source, in the order written, is looked up in the loops `order`.
@@ -1213,6 +1321,22 @@ impl<'a> Problem<'a> {
     /// The order of the loops the estimate chooses: each run ordered for its own cost,
     /// the runs in the order of the loops.
     pub(in crate::sql) fn order(&self) -> Vec<usize> {
+        self.ordered(None)
+    }
+
+    /// The order of the loops the estimate chooses with `prefix` first, its first table read
+    /// in an index's order and the rest a chain's links (`docs/sql-ordered-reads-plan.md`,
+    /// sections 5 and 7): the rest of their run ordered after them, by the search there is,
+    /// given as the rows that reach it the prefix's rows, the first table's kept rows times
+    /// `scale`, the share of them read; then the runs after it as [`Problem::order`] orders
+    /// them. The prefix's tables are of the first segment, the first one it allows first.
+    pub(in crate::sql) fn order_from(&self, prefix: &[usize], scale: f64) -> Vec<usize> {
+        self.ordered(Some((prefix, scale)))
+    }
+
+    /// [`Problem::order`], or with `first` its first tables and the share of its first
+    /// table's rows read.
+    fn ordered(&self, first: Option<(&[usize], f64)>) -> Vec<usize> {
         let n = self.guess.sources.len();
         let segment_of = |w: usize| {
             (self.layout.segments.iter())
@@ -1238,11 +1362,39 @@ impl<'a> Problem<'a> {
                     entering[g] = rows;
                 }
             }
+            let first = first.filter(|_| k == 0);
             match segment {
                 Segment::Outer(t) => {
-                    rows = (rows * self.step(*t, &before, rows, None).rows).min(MOST);
+                    let scale = first.map_or(1.0, |(_, scale)| scale);
+                    rows = (rows * self.step(*t, &before, rows, None).rows * scale).min(MOST);
                     before[*t] = true;
                     order.push(*t);
+                }
+                Segment::Run(run) if first.is_some() => {
+                    let (prefix, scale) = first.expect("a first table");
+                    let t = prefix[0];
+                    rows = (self.step(t, &before, rows, None).rows * scale).min(MOST);
+                    before[t] = true;
+                    order.push(t);
+                    // A chain's links, each at its place in turn.
+                    for &w in &prefix[1..] {
+                        rows = (rows * self.step(w, &before, rows, None).rows).min(MOST);
+                        before[w] = true;
+                        order.push(w);
+                    }
+                    let rest: Vec<usize> = (run.iter().copied())
+                        .filter(|w| !prefix.contains(w))
+                        .collect();
+                    let (run_order, after) = if rest.len() <= EXACT_TABLES {
+                        self.exact(&rest, &before, rows)
+                    } else {
+                        self.greedy(&rest, &before, rows)
+                    };
+                    for &w in &run_order {
+                        before[w] = true;
+                    }
+                    order.extend(run_order);
+                    rows = after;
                 }
                 Segment::Run(run) => {
                     let (run_order, after) = if run.len() <= EXACT_TABLES {
@@ -1270,6 +1422,20 @@ impl<'a> Problem<'a> {
     /// a `CROSS JOIN`'s table only after every table of its run written before it.
     fn may_place(&self, run: &[usize], i: usize, placed: impl Fn(usize) -> bool) -> bool {
         self.layout.joined[run[i]] != super::join::Joined::Cross || (0..i).all(placed)
+    }
+
+    /// The tables the layout allows first (`docs/sql-ordered-reads-plan.md`, section 4): of
+    /// the first segment's run each that may be placed with none before it, in the order
+    /// written; or the first segment's one table.
+    pub(in crate::sql) fn firsts(&self) -> Vec<usize> {
+        match self.layout.segments.first() {
+            Some(Segment::Run(run)) => (0..run.len())
+                .filter(|&i| self.may_place(run, i, |_| false))
+                .map(|i| run[i])
+                .collect(),
+            Some(Segment::Outer(t)) => vec![*t],
+            None => Vec::new(),
+        }
     }
 
     /// The order of `run`, in the order written, of the least cost after the tables

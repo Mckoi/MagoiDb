@@ -146,3 +146,68 @@ test looked-up-or-held {
         3, 5
     }
 }
+
+# A join read in its keys' order (docs/sql-ordered-reads-plan.md, sections 4 to 6): the
+# same rows as the sort, the loops stopped at the window's end; explain/joins.sqltest has
+# their plans.
+
+setup shop {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER, total INTEGER);
+    CREATE INDEX orders_user ON orders (user_id, at);
+    INSERT INTO users VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f'), (7, 'g'), (8, 'h');
+    INSERT INTO users SELECT id + 8, name FROM users;
+    INSERT INTO users SELECT id + 16, name FROM users;
+    INSERT INTO users SELECT id + 32, name FROM users;
+    INSERT INTO orders SELECT u.id * 100 + k.id, u.id, k.id * 10, mod(u.id + k.id, 7) FROM users u, users k WHERE k.id <= 10;
+}
+
+@setup shop
+test a-join-in-its-keys-order {
+    SELECT u.id, u.name, o.at FROM users u JOIN orders o ON o.user_id = u.id ORDER BY u.id, o.at LIMIT 3;
+    @columns id, name, at
+    @rows ordered {
+        1, 'a', 10
+        1, 'a', 20
+        1, 'a', 30
+    }
+    SELECT u.id, o.at FROM users u JOIN orders o ON o.user_id = u.id WHERE (SELECT count(*) FROM orders p WHERE p.user_id = u.id AND p.total = o.total) > 0 ORDER BY u.id DESC, o.at DESC LIMIT 2 OFFSET 1;
+    @columns id, at
+    @rows ordered {
+        64, 90
+        64, 80
+    }
+}
+
+# A chain (docs/sql-ordered-reads-plan.md, section 7): keys past the first table, each
+# later table looked up in its index's order, where the keys held before it are a key of
+# the rows read; each link its own direction.
+
+setup chain {
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, name TEXT);
+    CREATE UNIQUE INDEX customers_code ON customers (code);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER, total INTEGER);
+    CREATE INDEX orders_user ON orders (user_id, at);
+    INSERT INTO customers VALUES (1, 37, 'a'), (2, 74, 'b'), (3, 111, 'c'), (4, 148, 'd'), (5, 185, 'e'), (6, 11, 'f'), (7, 48, 'g'), (8, 85, 'h');
+    INSERT INTO customers SELECT id + 8, mod((id + 8) * 37, 211), name FROM customers;
+    INSERT INTO customers SELECT id + 16, mod((id + 16) * 37, 211), name FROM customers;
+    INSERT INTO customers SELECT id + 32, mod((id + 32) * 37, 211), name FROM customers;
+    INSERT INTO orders SELECT c.id * 100 + k.id, c.id, k.id * 10, mod(c.id + k.id, 7) FROM customers c, customers k WHERE k.id <= 10;
+}
+
+@setup chain
+test a-chain-past-the-first-table {
+    SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code, o.at LIMIT 3;
+    @columns code, at
+    @rows ordered {
+        3, 10
+        3, 20
+        3, 30
+    }
+    SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code DESC, o.at LIMIT 2 OFFSET 9;
+    @columns code, at
+    @rows ordered {
+        210, 100
+        207, 10
+    }
+}

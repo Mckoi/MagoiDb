@@ -28,6 +28,14 @@
 //!   chosen at the factor of the table's length, and planned with no section of
 //!   `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section
 //!   13).
+//! - **A grouping read in its keys' order** (`docs/sql-ordered-reads-plan.md`, section 12):
+//!   statements of their own, drawn by a generator apart, keyed on an index's columns,
+//!   with a window and no sort key, or one of every key descending, each forced (the
+//!   margin off) at three factors, the table's and under the one-row budget, against the
+//!   map on the same table (the section off): its rows, in its order; where the map fails,
+//!   a failure it may give, or rows, a group past the window never ended (its section
+//!   15's third exception). The groups read backwards against the sort, exactly; and the
+//!   scans with the proofs above meet them too.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -41,7 +49,7 @@ use super::support::{
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, Pick, Reads, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -731,6 +739,9 @@ fn result(run: Result<sql::ResultSet, Error>, text: &str) -> Result<Vec<Vec<Valu
 
 #[derive(Debug, Default)]
 struct Seen {
+    /// The scans with the proofs whose groups read backwards
+    /// (`docs/sql-ordered-reads-plan.md`, section 12).
+    backward: u64,
     /// Plans made under `Counts::Always` that counted a range, and statements whose second
     /// candidate's plan differed from the first's (`docs/sql-counts-plan.md`, section 12).
     counted: u64,
@@ -910,6 +921,7 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         note::rules();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
         let fired = note::rules();
+        seen.backward += u64::from(format!("{:?}", plan.0).contains("backward: true"));
         seen.merged += u64::from(fired[Rule::Merged as usize] > 0);
         seen.distinct_proved += u64::from(fired[Rule::Distinct as usize] > 0);
         seen.keys_dropped += u64::from(fired[Rule::Keys as usize] > 0);
@@ -1119,5 +1131,118 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
+    assert!(seen.backward > 0, "{seen:?}");
     facts.require("group_oracle", &["not null", "unique", "one row", "order"]);
+}
+
+/// The checks of a grouping read in its keys' order (`docs/sql-ordered-reads-plan.md`,
+/// sections 12 and 17), on `group_oracle`'s twins and rows: statements of `random_query`'s
+/// drawn by a generator of their own, each made a grouping by an index's columns, in its
+/// order, with a window, and no sort key or, one time in three, every key descending.
+#[test]
+fn a_grouping_in_its_keys_order_gives_what_the_map_gives() {
+    let (_c, _magoi, db) = setup_tables("sql_group_oracle_in_order");
+    let mut rng = Rng::new(4242);
+    let rows = model::rows(&mut rng, 60);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut keyed = Rng::new(0x6b65_7965_6421);
+    let all = indexes();
+    let forced = Choices {
+        in_order: Some(InOrder {
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    let map = Choices {
+        in_order: Some(InOrder {
+            groups: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    let (mut statements, mut in_order, mut backward, mut ran_where_failed) = (0, 0, 0, 0);
+    let mut runs = 0;
+    for _ in 0..400 {
+        let mut g = Gen { rng: &mut keyed };
+        let mut q = random_query(&mut g);
+        if !q.grouped {
+            continue;
+        }
+        // The keys an index's columns; no sort key, or every key descending; a window.
+        let ix = &all[g.rng.below(all.len() as u64) as usize];
+        let columns: Vec<usize> = (ix.columns().iter())
+            .map(|c| COLUMNS.iter().position(|(n, ..)| n == c).expect("a column"))
+            .collect();
+        q.keys = columns.iter().map(|&c| e(K::Col(c))).collect();
+        let sort_aggs = (q.order.iter())
+            .filter(|(k, _)| matches!(k, SortKey::Agg(_)))
+            .count();
+        q.aggs.truncate(q.aggs.len() - sort_aggs);
+        q.order = match g.rng.one_in(3) {
+            true => (columns.iter())
+                .map(|&c| (SortKey::Expr(e(K::Col(c))), true))
+                .collect(),
+            false => Vec::new(),
+        };
+        q.window = Some((g.rng.below(3), 1 + g.rng.below(4)));
+        q.distinct = false;
+        let text = text_of(&mut q);
+        let from = text.find(" FROM sc").unwrap();
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        statements += 1;
+        let prepared = sql::prepare(&on_index).unwrap();
+        let mapped = sql::create_plan_with(&tx, &prepared, &Params::new(), &map).unwrap();
+        let mapped = result(exec::run_with(&mut tx, mapped, WALK_FACTOR), &on_index);
+        let failures = every_failure(&q, &rows);
+        // As chosen: the groups read backwards, against the sort.
+        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        super::support::check_text(&plan);
+        if format!("{:?}", plan.0).contains("backward: true") {
+            backward += 1;
+            let got = result(exec::run_with(&mut tx, plan, WALK_FACTOR), &on_index);
+            match (&mapped, &got) {
+                (Ok(want), Ok(got)) => assert_eq!(got, want, "{on_index}, backward"),
+                (Err(f), Err(g)) => assert_eq!(f, g, "{on_index}, backward"),
+                other => panic!("{on_index}, backward: {other:?}"),
+            }
+        }
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+        super::support::check_text(&plan);
+        if !format!("{:?}", plan.0).contains("InIndexOrder") {
+            continue;
+        }
+        in_order += 1;
+        for (factor, one_row) in [
+            (Factor::Fixed(0), false),
+            (Factor::Fixed(WALK_FACTOR), false),
+            (Factor::Fixed(u64::MAX), false),
+            (Factor::Measured, false),
+            (Factor::Fixed(0), true),
+        ] {
+            let plan = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+            let was = exec::order::budget::set(one_row);
+            let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+            exec::order::budget::set(was);
+            runs += 1;
+            let context = format!("{on_index} in order, {factor:?}, one row {one_row}");
+            match (&mapped, &got) {
+                (Ok(want), Ok(got)) => assert_eq!(got, want, "{context}"),
+                (Ok(_), Err(f)) => panic!("{context}: failed where the map ran: {f:?}"),
+                (Err(_), Err(f)) => assert!(failures.contains(f), "{context}: {f:?}"),
+                (Err(_), Ok(_)) => ran_where_failed += 1,
+            }
+        }
+    }
+    eprintln!(
+        "group_oracle in order: {statements} statements, {in_order} read in order ({runs} \
+         runs, {ran_where_failed} ran where the map failed), {backward} read backwards"
+    );
+    assert!(
+        statements > 200 && in_order > 100 && backward > 30,
+        "{statements} {in_order} {backward}"
+    );
 }

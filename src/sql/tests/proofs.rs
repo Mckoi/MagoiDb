@@ -846,6 +846,17 @@ fn sort_keys_that_order_nothing() {
                 r#"output: age INTEGER = age, "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
+        // Every key of a grouping, all descending: the groups read backwards
+        // (`docs/sql-ordered-reads-plan.md`, section 12).
+        (
+            "SELECT age, count(*) FROM users GROUP BY age ORDER BY age DESC",
+            &[
+                "group by age, last first",
+                "  aggregates: count(*)",
+                "  scan users",
+                r#"output: age INTEGER = age, "count(*)" INTEGER = count(*)"#,
+            ][..],
+        ),
         // A `SELECT DISTINCT`'s first items.
         (
             "SELECT DISTINCT age, boss FROM users ORDER BY age",
@@ -859,9 +870,9 @@ fn sort_keys_that_order_nothing() {
         assert_proved(&mut tx, text, Rule::Keys, lines, true);
     }
     for text in [
-        // A grouping's second key, its keys descending, an aggregate first.
+        // A grouping's second key, its first key alone descending, an aggregate first.
         "SELECT age, boss, count(*) FROM users GROUP BY age, boss ORDER BY boss",
-        "SELECT age, count(*) FROM users GROUP BY age ORDER BY age DESC",
+        "SELECT age, boss, count(*) FROM users GROUP BY age, boss ORDER BY age DESC",
         "SELECT age FROM users GROUP BY age ORDER BY count(*), age",
         // A `DISTINCT`'s second item first.
         "SELECT DISTINCT age, boss FROM users ORDER BY boss",

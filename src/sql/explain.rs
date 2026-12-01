@@ -41,8 +41,8 @@ use super::expr::{ArithmeticOp, Bound, By, Capture, CompareOp, RowForm, Subquery
 use super::plan::estimate::{Estimate, Gathered, Note, Stepped};
 use super::plan::index::{Form, Gives, Limit, Operand, RowBound, Template};
 use super::plan::{
-    Access, Derived, Fill, Group, Ids, Key, Node, Output, Range, Reading, Rows, Source, Step,
-    Target, Union, Window,
+    Access, Derived, Fallback, Fill, Group, Ids, Key, KeysHeld, Node, Output, Range, Reading, Rows,
+    Source, Step, Target, Union, Window,
 };
 use crate::model::tables::{Column, Index, Table, Type, Value};
 
@@ -180,11 +180,12 @@ enum Read<'a> {
         filter: Option<&'a Bound>,
         estimate: &'a Note,
     },
-    /// A join's steps in the loops' order, the groups its outer joins fill, and its
-    /// estimate.
+    /// A join's steps in the loops' order, the groups its outer joins fill, how its loops
+    /// read in their keys' order give up, and its estimate.
     Join {
         steps: &'a [Step],
         fills: &'a [Fill],
+        keys_held: Option<&'a KeysHeld>,
         estimate: &'a Note,
     },
 }
@@ -356,6 +357,7 @@ impl Writer {
                 window,
                 group,
                 distinct,
+                keys_held,
                 estimate,
             } => {
                 let base = Scope::new(joined(steps), captures, around);
@@ -369,6 +371,7 @@ impl Writer {
                 let read = Read::Join {
                     steps,
                     fills,
+                    keys_held: keys_held.as_deref(),
                     estimate,
                 };
                 self.query(parts, read, depth, &base);
@@ -397,6 +400,7 @@ impl Writer {
                 }
                 self.line(depth + 1, text);
                 let d = self.tail(*window, order, depth + 1, &scope);
+                self.first_keys(d, first_held(access), order.len());
                 self.one(&source, access, filter.as_ref(), d, &scope, true);
                 self.read_estimate(d + 1, estimate.gathered(), estimate.estimate());
             }
@@ -412,6 +416,7 @@ impl Writer {
                 let source = Source::Table(table.0.clone(), None);
                 let scope = Scope::new(one_source(&source), &[], None);
                 let d = self.tail(*window, order, depth + 1, &scope);
+                self.first_keys(d, first_held(access), order.len());
                 self.one(&source, access, filter.as_ref(), d, &scope, true);
                 self.read_estimate(d + 1, estimate.gathered(), estimate.estimate());
             }
@@ -476,6 +481,11 @@ impl Writer {
         let group_row = parts.group.map(|group| base.grouped(&group.aggregates));
         let top = group_row.as_ref().unwrap_or(base);
         let mut d = self.tail(parts.window, parts.order, depth, top);
+        let held = match &read {
+            Read::One { access, .. } => first_held(access),
+            Read::Join { keys_held, .. } => keys_held.map(|held| held.count),
+        };
+        self.first_keys(d, held, parts.order.len());
         if let Some(distinct) = parts.distinct {
             let by: Vec<String> = (parts.output.iter().zip(distinct))
                 .filter_map(|(output, collation)| {
@@ -501,6 +511,10 @@ impl Writer {
             if !group.keys.is_empty() {
                 text.out.push_str(" by ");
                 self.keys(&mut text, &group.keys, base);
+            }
+            // The groups given last to first (`docs/sql-ordered-reads-plan.md`, section 12).
+            if group.backward {
+                text.out.push_str(", last first");
             }
             self.line(d, text);
             if !group.aggregates.is_empty() {
@@ -533,9 +547,10 @@ impl Writer {
             Read::Join {
                 steps,
                 fills,
+                keys_held,
                 estimate,
             } => {
-                self.join(steps, fills, d, base);
+                self.join(steps, fills, keys_held, d, base);
                 self.block_estimate(d + 1, estimate.estimate());
             }
         }
@@ -554,6 +569,15 @@ impl Writer {
                 self.expr(&mut text, &output.value, 0, top);
             }
             self.line(depth, text);
+        }
+    }
+
+    /// Under the `sort` line, where a read in an index's order holds only the first `held`
+    /// of the `keys` sort keys (`docs/sql-ordered-reads-plan.md`, section 14): `in order: the
+    /// first K of M keys`.
+    fn first_keys(&mut self, depth: usize, held: Option<usize>, keys: usize) {
+        if let Some(held) = held.filter(|&h| h > 0 && h < keys) {
+            self.plain(depth, format!("in order: the first {held} of {keys} keys"));
         }
     }
 
@@ -655,7 +679,9 @@ impl Writer {
                 self.plain(depth, line);
                 ids
             }
-            Access::Made { index, values, ids } => {
+            Access::Made {
+                index, values, ids, ..
+            } => {
                 let mut text =
                     Text::new(format!("index {}, made when the read opens: ", name(index)));
                 self.templates(&mut text, table, index, values, scope);
@@ -678,7 +704,10 @@ impl Writer {
 
     /// The lines of an ordered read's fallback (`docs/sql-heuristics-plan.md`, section 6),
     /// if `access` has one, after the read's own filter: its budget, then the read it gives
-    /// up onto, as any read's index line, its ids sorted, and its filter.
+    /// up onto, as any read's index line, its ids sorted, and its filter, or `scan` and its
+    /// filter where that read is the index read whole, which the executor scans; for a made read
+    /// with a budget (`docs/sql-ordered-reads-plan.md`, section 14), `gives up after: N rows,
+    /// then: its ranges, sorted`.
     fn fallback<'a>(
         &mut self,
         source: &'a Source,
@@ -686,6 +715,15 @@ impl Writer {
         depth: usize,
         scope: &'a Scope<'a>,
     ) {
+        if let Access::Made {
+            budget: Some(budget),
+            ..
+        } = access
+        {
+            let line = format!("gives up after: {budget} rows, then: its ranges, sorted");
+            self.plain(depth, line);
+            return;
+        }
         let (
             Source::Table(table, _),
             Access::Index {
@@ -699,39 +737,89 @@ impl Writer {
             depth,
             format!("gives up after: {} rows, then:", then.budget),
         );
-        let columns = index_columns(Some(table), &then.index);
-        let line = format!(
-            "index {}: {}",
-            name(&then.index),
-            ranges(&columns, &then.ranges)
+        let whole = matches!(
+            then.ranges.as_slice(),
+            [Range {
+                from: Edge::Unbounded,
+                to: Edge::Unbounded
+            }]
         );
-        self.plain(depth + 1, line);
-        self.plain(depth + 1, "ids: sorted");
+        if whole {
+            self.plain(depth + 1, format!("scan {}", source_text(source)));
+        } else {
+            let columns = index_columns(Some(table), &then.index);
+            let line = format!(
+                "index {}: {}",
+                name(&then.index),
+                ranges(&columns, &then.ranges)
+            );
+            self.plain(depth + 1, line);
+            self.plain(depth + 1, "ids: sorted");
+        }
         self.detail(depth + 1, "filter: ", then.filter.as_ref(), scope);
     }
 
-    /// A join (section 4): `join`, and under it its steps in the loops' order, each group
-    /// an outer join fills with NULLs around its steps, the groups nested as they are.
+    /// A join (section 4): `join`, and under it, where its loops are read in their keys'
+    /// order and give up (`docs/sql-ordered-reads-plan.md`, section 14), `gives up after: N
+    /// rows of <table>, then:` and the fallback's steps as any join's, or `then: the same
+    /// loops, sorted`; then its steps in the loops' order, each group an outer join fills
+    /// with NULLs around its steps, the groups nested as they are.
     fn join<'a>(
         &mut self,
         steps: &'a [Step],
         fills: &'a [Fill],
+        keys_held: Option<&'a KeysHeld>,
         depth: usize,
         scope: &'a Scope<'a>,
     ) {
         self.plain(depth, "join");
+        if let Some(held) = keys_held {
+            let first = source_text(&steps[0].source);
+            let line = format!("gives up after: {} rows of {first}, then:", held.budget);
+            match &held.fallback {
+                Fallback::Same => {
+                    self.plain(depth + 1, line);
+                    self.plain(depth + 2, "the same loops, sorted");
+                }
+                Fallback::Loops {
+                    steps: fell,
+                    fills: fell_fills,
+                } => {
+                    self.plain(depth + 1, line);
+                    let parts: Vec<(&'a Source, &'a Reading, Stepped)> = (fell.iter())
+                        .map(|f| (&steps[f.source].source, &f.read, Stepped::NONE))
+                        .collect();
+                    self.loops(&parts, fell_fills, depth + 2, scope);
+                }
+            }
+        }
+        let parts: Vec<(&'a Source, &'a Reading, Stepped)> = (steps.iter())
+            .map(|s| (&s.source, &s.read, s.estimate))
+            .collect();
+        self.loops(&parts, fills, depth + 1, scope);
+    }
+
+    /// The steps of loops, each its source, its read and its estimate, from `depth`, each
+    /// group an outer join fills with NULLs around its steps.
+    fn loops<'a>(
+        &mut self,
+        steps: &[(&'a Source, &'a Reading, Stepped)],
+        fills: &'a [Fill],
+        depth: usize,
+        scope: &'a Scope<'a>,
+    ) {
         let mut fills: Vec<&Fill> = fills.iter().collect();
         fills.sort_by_key(|fill| (fill.first, std::cmp::Reverse(fill.last)));
         let mut open: Vec<&Fill> = Vec::new();
-        let mut d = depth + 1;
-        for (i, step) in steps.iter().enumerate() {
+        let mut d = depth;
+        for (i, &(source, read, estimate)) in steps.iter().enumerate() {
             for fill in fills.iter().filter(|fill| fill.first == i) {
                 self.plain(d, "fill with NULLs");
                 self.detail(d + 1, "before: ", fill.before.as_ref(), scope);
                 open.push(fill);
                 d += 1;
             }
-            self.step(step, i == 0, d, scope);
+            self.step(source, read, estimate, i == 0, d, scope);
             while let Some(fill) = open.last().copied().filter(|fill| fill.last == i) {
                 open.pop();
                 d -= 1;
@@ -740,45 +828,61 @@ impl Writer {
         }
     }
 
-    /// A step of a join: the first read as a read of one source, a later one held or
-    /// looked up, with what it keeps of the joined row.
-    fn step<'a>(&mut self, step: &'a Step, first: bool, depth: usize, scope: &'a Scope<'a>) {
-        match &step.read {
+    /// A step of a join, `source` read by `read`: the first read as a read of one source, a
+    /// later one held or looked up, with what it keeps of the joined row.
+    fn step<'a>(
+        &mut self,
+        source: &'a Source,
+        read: &'a Reading,
+        estimate: Stepped,
+        first: bool,
+        depth: usize,
+        scope: &'a Scope<'a>,
+    ) {
+        match read {
             Reading::Held {
                 access,
                 filter,
                 joining,
             } => {
                 if first {
-                    self.one(&step.source, access, filter.as_ref(), depth, scope, true);
+                    self.one(source, access, filter.as_ref(), depth, scope, true);
                 } else {
-                    self.plain(depth, format!("hold {}", source_text(&step.source)));
-                    if let Source::Derived(derived) = &step.source {
+                    self.plain(depth, format!("hold {}", source_text(source)));
+                    if let Source::Derived(derived) = source {
                         self.derived(derived, depth + 1);
                     }
-                    self.access(&step.source, access, depth + 1, scope, false);
+                    self.access(source, access, depth + 1, scope, false);
                     self.detail(depth + 1, "filter: ", filter.as_ref(), scope);
                 }
                 self.detail(depth + 1, "joining: ", joining.as_ref(), scope);
-                self.step_estimate(depth + 1, first, step.estimate);
+                self.step_estimate(depth + 1, first, estimate);
             }
             Reading::Lookup {
                 index,
                 values,
                 filter,
                 joining,
+                ids,
             } => {
-                self.plain(depth, format!("lookup {}", source_text(&step.source)));
-                let table = match &step.source {
+                self.plain(depth, format!("lookup {}", source_text(source)));
+                let table = match source {
                     Source::Table(table, _) => Some(table),
                     Source::System(..) | Source::Derived(_) => None,
                 };
                 let mut text = Text::new(format!("index {}, for each outer row: ", name(index)));
                 self.templates(&mut text, table, index, values, scope);
                 self.line(depth + 1, text);
+                // A link of a chain of loops read in their keys' order
+                // (`docs/sql-ordered-reads-plan.md`, section 7); sorted ids write nothing.
+                match ids {
+                    Ids::InIndexOrder => self.plain(depth + 1, "ids: index order"),
+                    Ids::InReverseOrder => self.plain(depth + 1, "ids: reverse index order"),
+                    Ids::Sorted | Ids::Any => {}
+                }
                 self.detail(depth + 1, "filter: ", filter.as_ref(), scope);
                 self.detail(depth + 1, "joining: ", joining.as_ref(), scope);
-                self.step_estimate(depth + 1, first, step.estimate);
+                self.step_estimate(depth + 1, first, estimate);
             }
         }
     }
@@ -1690,6 +1794,19 @@ fn source_text(source: &Source) -> String {
 }
 
 /// The scope's names of one source's row: each column bare.
+/// How many keys a read of one source in an index's order holds, where the weighing gave it
+/// a fallback (`docs/sql-ordered-reads-plan.md`, section 8).
+fn first_held(access: &Access) -> Option<usize> {
+    match access {
+        Access::Index {
+            ids: Ids::InIndexOrder | Ids::InReverseOrder,
+            then: Some(then),
+            ..
+        } => Some(then.held),
+        _ => None,
+    }
+}
+
 fn one_source(source: &Source) -> Vec<String> {
     source.columns().iter().map(|c| name(c.name())).collect()
 }

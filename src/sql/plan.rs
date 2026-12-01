@@ -24,6 +24,7 @@ pub(super) mod join;
 pub(super) mod known;
 pub(super) mod numbers;
 pub(in crate::sql) mod order;
+pub(in crate::sql) mod ordering;
 mod proofs;
 pub(super) mod query;
 mod schema;
@@ -129,6 +130,10 @@ pub(super) enum Node {
         window: Option<Window>,
         group: Option<Box<Group>>,
         distinct: Option<Vec<Option<String>>>,
+        /// Where the loops are read in their keys' order (`docs/sql-ordered-reads-plan.md`,
+        /// section 14): how many keys they hold, their budget and their fallback. `None` is a
+        /// join as before, its keys sorted. Boxed: one slot in the derived traits.
+        keys_held: Option<Box<KeysHeld>>,
         /// As a [`Node::Query`]'s.
         estimate: Note,
     },
@@ -286,8 +291,9 @@ pub(super) struct Step {
 }
 
 /// How a step's rows are read. Every filter is over the joined row, the step's row
-/// written at its start.
-#[derive(Debug, Clone, PartialEq)]
+/// written at its start. Its `Debug` form leaves out a lookup's `ids` where they are sorted,
+/// so that a plan's form is as it was before a lookup could be read in order.
+#[derive(Clone, PartialEq)]
 pub(super) enum Reading {
     /// Read by `access` (`Ids::Sorted` for an index), the rows `filter` keeps: for the
     /// first step its rows in turn, and for a later one held (or, past the budget, read
@@ -301,13 +307,82 @@ pub(super) enum Reading {
     },
     /// Looked up: the index of this stored name read for each outer row at the ranges
     /// its `values` make from that row, each row read by id and tried against what the
-    /// ranges leave, `filter` and then `joining`.
+    /// ranges leave, `filter` and then `joining`; its ids sorted, or, a link of a chain of
+    /// loops read in their keys' order, in the index's order (`ids`,
+    /// `docs/sql-ordered-reads-plan.md`, section 7).
     Lookup {
         index: String,
         values: Vec<Template>,
         filter: Option<Bound>,
         joining: Option<Bound>,
+        ids: Ids,
     },
+}
+
+impl fmt::Debug for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reading::Held {
+                access,
+                filter,
+                joining,
+            } => (f.debug_struct("Held"))
+                .field("access", access)
+                .field("filter", filter)
+                .field("joining", joining)
+                .finish(),
+            Reading::Lookup {
+                index,
+                values,
+                filter,
+                joining,
+                ids,
+            } => {
+                let mut s = f.debug_struct("Lookup");
+                s.field("index", index)
+                    .field("values", values)
+                    .field("filter", filter)
+                    .field("joining", joining);
+                if *ids != Ids::Sorted {
+                    s.field("ids", ids);
+                }
+                s.finish()
+            }
+        }
+    }
+}
+
+/// How a join's loops read in their keys' order stop and give up
+/// (`docs/sql-ordered-reads-plan.md`, sections 4 and 6): the first `count` of the node's keys
+/// they hold, which a run of rows is compared by (all of them where the loops hold every
+/// key); past `budget` rows read at the first step, before its filter, the loops give up
+/// and `fallback` is read and sorted in their place.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct KeysHeld {
+    pub(super) count: usize,
+    pub(super) budget: u64,
+    pub(super) fallback: Fallback,
+}
+
+/// What loops in their keys' order read past their budget (`docs/sql-ordered-reads-plan.md`,
+/// section 6).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Fallback {
+    /// The cheapest loops sorted, the plan the block would have had: for each of their
+    /// steps, the place among the loops' steps of its source, and its read; and their groups'
+    /// fills. It holds no source, and is made only where no conjunct holds a subquery.
+    Loops { steps: Vec<Fell>, fills: Vec<Fill> },
+    /// The same loops, sorted: the first step's read again with its ids sorted (a scan for
+    /// an index read whole), and every other step as it is.
+    Same,
+}
+
+/// A step of a fallback's loops (`docs/sql-ordered-reads-plan.md`, section 6): the place
+/// among the loops' steps of its source, whose start it takes, and its read.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Fell {
+    pub(super) source: usize,
+    pub(super) read: Reading,
 }
 
 /// A group an outer join fills with NULLs (`docs/sql-joins-plan.md`, section 11): the
@@ -353,6 +428,10 @@ pub(in crate::sql) struct Choices {
     /// (`docs/sql-heuristics-plan.md`, section 13): `None` for [`Tuning::ALL`], or
     /// [`Tuning::NONE`] in the reference and under an order, reads or lengths given.
     pub(in crate::sql) tuning: Option<Tuning>,
+    /// Which of the ordered-reads plan's sections read in an index's order
+    /// (`docs/sql-ordered-reads-plan.md`, section 14): `None` for [`InOrder::ALL`], or
+    /// [`InOrder::NONE`] in the reference and under an order, reads or lengths given.
+    pub(in crate::sql) in_order: Option<InOrder>,
 }
 
 impl Choices {
@@ -381,6 +460,7 @@ impl Choices {
             }),
             weigh: Some(self.weighed()),
             tuning: Some(self.tuned()),
+            in_order: Some(self.in_order()),
         }
     }
 
@@ -448,6 +528,18 @@ impl Choices {
             None if self.given() => Tuning::NONE,
             None => Tuning::ALL,
             Some(tuning) => tuning,
+        }
+    }
+
+    /// Which of the ordered-reads plan's sections are on (`docs/sql-ordered-reads-plan.md`,
+    /// section 14): none in the reference; none under an order, reads or lengths a test
+    /// gives, unless it gives them; else every one. The one place this is decided.
+    pub(in crate::sql) fn in_order(&self) -> InOrder {
+        match self.in_order {
+            _ if self.scanned() => InOrder::NONE,
+            None if self.given() => InOrder::NONE,
+            None => InOrder::ALL,
+            Some(in_order) => in_order,
         }
     }
 
@@ -583,6 +675,85 @@ impl Tuning {
         holds: false,
         subjoins: false,
         runs: false,
+    };
+}
+
+/// The sections of the ordered-reads plan that are on (`docs/sql-ordered-reads-plan.md`,
+/// section 14), each a read in an index's order a test can take out alone, and the five
+/// heuristics, each a rule that judges a case the estimate cannot price; a heuristic's field
+/// off leaves its section as it is without the heuristic (section 18). The scope's classes
+/// and fixed columns `order::held` reads (section 3, rules 2 and 5) go with `joins`, whose
+/// case they were written for: a choice the plan left open (its step 1 notes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) struct InOrder {
+    /// A join read in its keys' order (sections 4 to 6), and `held`'s classes.
+    pub(in crate::sql) joins: bool,
+    /// Keys past the first table, a lookup read in its index's order (section 7).
+    pub(in crate::sql) chains: bool,
+    /// An index that holds the first keys, each run sorted (section 8).
+    pub(in crate::sql) runs: bool,
+    /// A made read in its index's order (section 9).
+    pub(in crate::sql) made: bool,
+    /// A read of one table that gives up carries on (section 10).
+    pub(in crate::sql) carried: bool,
+    /// The tail carried into a compound's arms (section 11).
+    pub(in crate::sql) arms: bool,
+    /// A grouping read in its keys' order, and the groups read backwards (section 12).
+    pub(in crate::sql) groups: bool,
+    /// Stage 6's rule 14 lifted (section 13).
+    pub(in crate::sql) sorted_blocks: bool,
+    /// The same loops, sorted, as a join's second fallback (`SAME_LOOPS_TIMES`, section 6).
+    pub(in crate::sql) same_loops: bool,
+    /// A run's or a group's length guessed taken by the wider margin (`ON_A_GUESS`,
+    /// sections 8 and 12).
+    pub(in crate::sql) guesses: bool,
+    /// A made read weighed by statistics (section 9).
+    pub(in crate::sql) made_weighed: bool,
+    /// A lookup in its index's order priced by the table's length (`OUT_OF_ORDER`,
+    /// section 7).
+    pub(in crate::sql) out_of_order: bool,
+    /// Rule 14 by the runs a block may make (section 13).
+    pub(in crate::sql) runs_expected: bool,
+    /// The margin: off, a read in order is taken wherever the keys allow, the first way,
+    /// nothing weighed, for the tests.
+    pub(in crate::sql) margin: bool,
+}
+
+impl InOrder {
+    /// Every section and heuristic on, and the margin: the default.
+    pub(in crate::sql) const ALL: InOrder = InOrder {
+        joins: true,
+        chains: true,
+        runs: true,
+        made: true,
+        carried: true,
+        arms: true,
+        groups: true,
+        sorted_blocks: true,
+        same_loops: true,
+        guesses: true,
+        made_weighed: true,
+        out_of_order: true,
+        runs_expected: true,
+        margin: true,
+    };
+
+    /// Every section off: the plans as they were before the plan.
+    pub(in crate::sql) const NONE: InOrder = InOrder {
+        joins: false,
+        chains: false,
+        runs: false,
+        made: false,
+        carried: false,
+        arms: false,
+        groups: false,
+        sorted_blocks: false,
+        same_loops: false,
+        guesses: false,
+        made_weighed: false,
+        out_of_order: false,
+        runs_expected: false,
+        margin: false,
     };
 }
 
@@ -778,20 +949,29 @@ pub(super) enum Access {
     /// The rows of these ranges of the index of this stored name, read as `ids` says.
     /// No ranges is a query that reads nothing (`a IN ()`). Read in the index's order, an
     /// ordered read the weighing took (`docs/sql-heuristics-plan.md`, section 6) holds its
-    /// budget and its fallback in `then`; every other read holds none.
+    /// budget and its fallback in `then`; every other read holds none. Read in the index's
+    /// order, one of one table that gives up carries on where `carry`
+    /// (`docs/sql-ordered-reads-plan.md`, section 10): its fallback passes over the rows it
+    /// read, its rows kept first.
     Index {
         index: String,
         ranges: Vec<Range>,
         ids: Ids,
         then: Option<Box<Then>>,
+        carry: bool,
     },
     /// The rows of the ranges of the index of this stored name that `values` make when
-    /// the read opens (`docs/sql-subqueries-plan.md`, section 8), read as `ids` says:
-    /// never in the index's order.
+    /// the read opens (`docs/sql-subqueries-plan.md`, section 8), read as `ids` says: in
+    /// the index's order where it holds a tail's keys (`docs/sql-ordered-reads-plan.md`,
+    /// section 9), giving up after `budget` rows by id where the weighing gave one, else
+    /// after the executor's, onto the same ranges sorted, carrying on where `carry`
+    /// (section 10).
     Made {
         index: String,
         values: Vec<Template>,
         ids: Ids,
+        budget: Option<u64>,
+        carry: bool,
     },
 }
 
@@ -803,6 +983,7 @@ impl Access {
             ranges,
             ids,
             then: None,
+            carry: false,
         }
     }
 }
@@ -811,11 +992,14 @@ impl fmt::Debug for Access {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Access::Scan => f.write_str("Scan"),
+            // `carry` is left out, so that a plan's form is as it was before the
+            // ordered-reads plan: what a read does once it gives up, which no test cuts.
             Access::Index {
                 index,
                 ranges,
                 ids,
                 then,
+                ..
             } => {
                 let mut s = f.debug_struct("Index");
                 s.field("index", index)
@@ -826,12 +1010,23 @@ impl fmt::Debug for Access {
                 }
                 s.finish()
             }
-            Access::Made { index, values, ids } => f
-                .debug_struct("Made")
-                .field("index", index)
-                .field("values", values)
-                .field("ids", ids)
-                .finish(),
+            Access::Made {
+                index,
+                values,
+                ids,
+                budget,
+                ..
+            } => {
+                let mut s = f.debug_struct("Made");
+                s.field("index", index)
+                    .field("values", values)
+                    .field("ids", ids);
+                // Left out where there is none, so that a plan's form is as it was.
+                if let Some(budget) = budget {
+                    s.field("budget", budget);
+                }
+                s.finish()
+            }
         }
     }
 }
@@ -849,6 +1044,10 @@ pub(super) struct Then {
     pub(super) index: String,
     pub(super) ranges: Vec<Range>,
     pub(super) filter: Option<Bound>,
+    /// How many of the node's keys the read in order holds
+    /// (`docs/sql-ordered-reads-plan.md`, section 8): every one, or the first of them, the
+    /// rows of each run of them sorted by the rest.
+    pub(super) held: usize,
 }
 
 /// What a plan needs of the row ids an index's ranges give (section 7;
@@ -891,8 +1090,9 @@ pub(super) struct Key {
 
 /// The grouping of an aggregate query (`docs/sql-aggregates-plan.md`, sections 3 to 9
 /// and 15): its rows gathered into groups by `keys`, and for each group a group row,
-/// the columns of the row it shows and then each aggregate's result.
-#[derive(Debug, Clone, PartialEq)]
+/// the columns of the row it shows and then each aggregate's result. Its `Debug` form
+/// leaves out `backward` where it is not set, so that a plan's form is as it was.
+#[derive(Clone, PartialEq)]
 pub(super) struct Group {
     /// Each key's value for a source row, and a TEXT key's collation; never
     /// `descending`. Two rows are in one group when every key is equal. No key is one
@@ -906,6 +1106,23 @@ pub(super) struct Group {
     /// BOOLEAN or an untyped NULL, over the group row: the groups it makes TRUE are
     /// kept.
     pub(super) having: Option<Bound>,
+    /// The groups given last to first (`docs/sql-ordered-reads-plan.md`, section 12): an
+    /// `ORDER BY` of every key, all descending, which `proofs::keys` drops.
+    pub(super) backward: bool,
+}
+
+impl fmt::Debug for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Group");
+        s.field("keys", &self.keys)
+            .field("aggregates", &self.aggregates)
+            .field("shown", &self.shown)
+            .field("having", &self.having);
+        if self.backward {
+            s.field("backward", &self.backward);
+        }
+        s.finish()
+    }
 }
 
 /// `LIMIT count OFFSET offset`, settled when the plan is made: the rows from `offset`

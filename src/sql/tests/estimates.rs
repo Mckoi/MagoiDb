@@ -402,12 +402,14 @@ fn an_estimate_equals_any_other() {
         cost: 2.0,
         values: 1.0,
         once: 0.0,
+        whole: 0.0,
     };
     let b = Estimate {
         rows: 3.0,
         cost: 4.0,
         values: 2.0,
         once: 1.0,
+        whole: 0.0,
     };
     assert_eq!(a, b);
     assert_eq!(a, Estimate::NONE);
@@ -1147,6 +1149,7 @@ fn a_nan_made_in_an_estimate_is_refused() {
         cost: 10.0,
         values: 10.0,
         once: 0.0,
+        whole: 0.0,
     };
     estimate::Note::of(gathered, made);
 }

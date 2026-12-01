@@ -384,7 +384,7 @@ fn the_key_columns_of_a_bound_a_row_and_a_set() {
         };
         let conjuncts: Vec<_> = block.conjuncts.iter().map(|c| &c.bound).collect();
         let collations = tx.db().collations();
-        let mut looked = index::look_up(handle, 0, collations, &conjuncts).expect("an index");
+        let mut looked = index::look_up(handle, 0, collations, &conjuncts, None).expect("an index");
         assert_eq!(looked.columns, columns, "{text}");
         index::price_sets(&mut looked.templates, handle, &looked.index, 10.0);
         let set = (looked.templates.iter())

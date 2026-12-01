@@ -32,6 +32,14 @@
 //! 3. **Each correlated subquery of a select item**, run again as a statement with its
 //!    captured values written in as constants for each row of a statement that ran,
 //!    gives the same value.
+//! 5. **A made read in its index's order** (`docs/sql-ordered-reads-plan.md`, sections 9
+//!    and 17), a test of its own: scalar subqueries drawn apart, each correlated by an
+//!    equality on the first column of an index of `ix` and sorted by its next, `LIMIT 1`,
+//!    under a random condition of their own; on `ix` as chosen and forced in order at
+//!    three factors and under the one-row budget, each the rows `sc` gives scanned and
+//!    held, by the rule of ties: the item is the key itself, so that any row of a tie
+//!    gives its value (the sort leaves equal keys in row id order, the index in the order
+//!    of its later columns).
 //! 4. **Every other statement planned under `Counts::Always`** (`docs/sql-counts-plan.md`,
 //!    section 12), each table's read by cost, every range counted, and as each of its
 //!    first four candidates, gives what the second gives, with its exception: a
@@ -49,7 +57,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::Factor;
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1752,4 +1760,82 @@ fn random_statements_against_a_reference() {
 fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
     rows.sort_by_key(|r| format!("{r:?}"));
     rows
+}
+
+/// Check 5 (`docs/sql-ordered-reads-plan.md`, sections 9 and 17): see the module's
+/// documentation. The correlations and keys are those an index of `ix` holds: `n` then `i`
+/// (`ix_n_i`), `i` then `r` (`ix_i_r_n`, a range on `r` beside, so that the rule's index is
+/// it and not `ix_i`), `o` then `t` (`ix_o_t`).
+#[test]
+fn made_reads_in_order_give_the_scans_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_sub_oracle_made_in_order");
+    let mut rng = Rng::new(20_261_130);
+    let rows = model::rows(&mut rng, 40);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let reference = Choices {
+        reads: Reads::Held,
+        ..Choices::default()
+    };
+    let forced = Choices {
+        in_order: Some(InOrder {
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    let pairs = [
+        ("n", "i", ""),
+        ("i", "r", " AND b.r IS NOT NULL"),
+        ("o", "t", ""),
+    ];
+    let conditions = [
+        "",
+        " AND b.r IS NOT NULL",
+        " AND b.i > a.i",
+        " AND b.t <> 'b'",
+    ];
+    let (mut ran, mut in_order) = (0, 0);
+    for _ in 0..200 {
+        let (by, key, steer) = pairs[rng.below(pairs.len() as u64) as usize];
+        let condition = conditions[rng.below(conditions.len() as u64) as usize];
+        let dir = if rng.one_in(2) { " DESC" } else { "" };
+        let column = key;
+        let text = |t: &str| {
+            format!(
+                "SELECT a.id, (SELECT b.{column} FROM {t} b WHERE b.{by} = a.{by}{steer}\
+                 {condition} ORDER BY b.{key}{dir} LIMIT 1) FROM {t} a ORDER BY a.id"
+            )
+        };
+        let (scanned, indexed) = (text("sc"), text("ix"));
+        let want = layer(&mut tx, &scanned, &reference, 0, u64::MAX);
+        let Ok(want) = want else {
+            continue;
+        };
+        ran += 1;
+        let prepared = sql::prepare(&indexed).unwrap();
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+        let debug = format!("{:?}", plan.0);
+        in_order += usize::from(debug.contains("InIndexOrder") || debug.contains("InReverseOrder"));
+        for (choices, factor, one_row) in [
+            (&Choices::default(), Factor::Measured, false),
+            (&forced, Factor::Fixed(0), false),
+            (&forced, Factor::Fixed(crate::sql::exec::WALK_FACTOR), false),
+            (&forced, Factor::Fixed(u64::MAX), false),
+            (&forced, Factor::Fixed(0), true),
+        ] {
+            let was = crate::sql::exec::order::budget::set(one_row);
+            let got = layer(&mut tx, &indexed, choices, factor, u64::MAX);
+            crate::sql::exec::order::budget::set(was);
+            assert_eq!(
+                got,
+                Ok(want.clone()),
+                "{indexed} at {factor:?}, one row {one_row}"
+            );
+        }
+    }
+    eprintln!("sub_oracle, made reads in order: {ran} ran, {in_order} planned in order");
+    assert!(ran > 150 && in_order > 50, "{ran} ran, {in_order} in order");
 }

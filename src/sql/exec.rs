@@ -515,6 +515,7 @@ pub(super) fn query_each<C: Connector>(
         window,
         group,
         distinct,
+        keys_held,
         ..
     } = node
     {
@@ -528,7 +529,8 @@ pub(super) fn query_each<C: Connector>(
                 each(outputs(output, &row, env)?)
             });
         }
-        for row in order::joined(tx, input, order, *window, env, limits)? {
+        let held = keys_held.as_deref();
+        for row in order::joined(tx, input, order, *window, held, env, limits)? {
             if each(outputs(output, &row, env)?)?.is_break() {
                 break;
             }
@@ -628,19 +630,52 @@ fn read<C: Connector>(
             Access::Index {
                 index, ranges, ids, ..
             },
-        ) => read_index(tx, table, index, ranges, *ids, factor, each)?,
-        (Source::Table(table, _), Access::Made { index, values, ids }) => {
-            match made(tx, table, index, values, &[], env)? {
-                Made::Nothing => {}
-                Made::Scan => scan(tx, table, each)?,
-                Made::Ranges(ranges) => read_index(tx, table, index, &ranges, *ids, factor, each)?,
+        ) => read_index(tx, table, index, ranges, *ids, factor, None, each)?,
+        (
+            Source::Table(table, _),
+            Access::Made {
+                index, values, ids, ..
+            },
+        ) => match made(tx, table, index, values, &[], env)? {
+            Made::Nothing => {}
+            Made::Scan => scan(tx, table, each)?,
+            Made::Ranges(ranges) => {
+                read_index(tx, table, index, &ranges, *ids, factor, None, each)?
             }
-        }
+        },
         (Source::System(..) | Source::Derived(_), Access::Index { .. } | Access::Made { .. }) => {
             unreachable!("a system table and a subquery in FROM have no index")
         }
     }
     Ok(())
+}
+
+/// The rows of `source`, a table of the partition, that `access`, a scan or an index's
+/// ranges read sorted, reads, but those of the ids `passed` (`docs/sql-ordered-reads-plan.md`,
+/// section 10: a read in an index's order that gave up carrying on): an index's ids passed
+/// over among those it gathers, before their rows are read; a scan's rows passed over
+/// before anything is done with them.
+pub(super) fn read_passing<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    access: &Access,
+    factor: Factor,
+    passed: &std::collections::BTreeSet<u64>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    match (source, access) {
+        (Source::Table(table, _), Access::Scan) => scan(tx, table, |id, row| match id {
+            Some(id) if passed.contains(&id) => Ok(ControlFlow::Continue(())),
+            _ => each(id, row),
+        }),
+        (
+            Source::Table(table, _),
+            Access::Index {
+                index, ranges, ids, ..
+            },
+        ) => read_index(tx, table, index, ranges, *ids, factor, Some(passed), each),
+        _ => unreachable!("a read that carries on is a table's scan or an index's ranges"),
+    }
 }
 
 /// Every row of `table` in row id order, each given to `each` until it answers
@@ -687,7 +722,9 @@ pub(super) fn made<C: Connector>(
 /// - **`Sorted`** and **`Any`**: every range's ids gathered and sorted, then read as
 ///   [`by_id`] says of the walk they would make ([`Span`]) and the factor of the table's
 ///   length, in row id order either way (`Any` in the index's order by id before the
-///   heuristics plan's gate 1, `docs/sql-heuristics-plan.md`, decision 9).
+///   heuristics plan's gate 1, `docs/sql-heuristics-plan.md`, decision 9); those of `passed`
+///   passed over as they are gathered, where given.
+#[allow(clippy::too_many_arguments)]
 fn read_index<C: Connector>(
     tx: &Tx<C>,
     table: &Table,
@@ -695,6 +732,7 @@ fn read_index<C: Connector>(
     ranges: &[Range],
     ids: Ids,
     factor: Factor,
+    passed: Option<&std::collections::BTreeSet<u64>>,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     if let Ids::InIndexOrder | Ids::InReverseOrder = ids {
@@ -725,6 +763,9 @@ fn read_index<C: Connector>(
         let (from, to) = bounds(range);
         for id in tx.index_range(table, index, from, to)? {
             let id = id?;
+            if passed.is_some_and(|passed| passed.contains(&id)) {
+                continue;
+            }
             span.take(id);
             gathered.push(id);
         }
@@ -757,7 +798,7 @@ fn read_index<C: Connector>(
 }
 
 /// A range's two bounds, as `Tx::index_range` takes them.
-fn bounds(range: &Range) -> (ops::Bound<&[Value]>, ops::Bound<&[Value]>) {
+pub(super) fn bounds(range: &Range) -> (ops::Bound<&[Value]>, ops::Bound<&[Value]>) {
     let from = range.from.as_ref().map(Vec::as_slice);
     let to = range.to.as_ref().map(Vec::as_slice);
     (from, to)

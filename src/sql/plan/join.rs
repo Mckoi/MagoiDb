@@ -30,13 +30,15 @@ use sqlparse::ast::{Expr, LogicalOp};
 use super::block::{self, Block, Blocks};
 use super::choose::Problem;
 use super::estimate::{self, Note, Stepped};
+use super::from::{MERGE_HEIGHT, MERGE_NODES};
 use super::group;
 use super::index;
 use super::numbers::Numbers;
+
 use super::query::{Made, Star, Tree, items, selection_of};
 use super::{
-    Access, Counts, Cx, Fill, LoopOrder, Node, Planned, Reading, Reads, Source, Step, choose,
-    conditions, numbers,
+    Access, Counts, Cx, Fallback, Fell, Fill, Ids, KeysHeld, LoopOrder, Node, Planned, Range,
+    Reading, Reads, Source, Step, choose, conditions, known, numbers, ordering,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Table, Type};
@@ -529,6 +531,9 @@ pub(super) fn read<C: Connector>(
 ) -> Result<Node, Error> {
     let (tx, choices) = (cx.tx, cx.choices);
     let collations = tx.db().collations();
+    // The scope's facts the keys are read through (`docs/sql-ordered-reads-plan.md`, section
+    // 3), read before the block is taken apart.
+    let facts = known::facts_asked(cx.choices, &block);
     let Block {
         sources,
         starts,
@@ -539,6 +544,7 @@ pub(super) fn read<C: Connector>(
         group,
         order,
         window,
+        ordered,
         ..
     } = block;
     let written = Layout::of(&joined);
@@ -654,11 +660,75 @@ pub(super) fn read<C: Connector>(
         Reads::Held => vec![false; sources.len()],
         Reads::Lookups => vec![true; sources.len()],
     };
+    // The picks of the layout taken, which `steps` plans through as the estimate costed
+    // them.
+    let sorted_picks = match std::ptr::eq(layout, &written) {
+        true => picks.clone(),
+        false => second_picks.clone().expect("the second layout's picks"),
+    };
+    // The loops read in their keys' order (`docs/sql-ordered-reads-plan.md`, sections 4 to
+    // 6), weighed against the cheapest loops sorted, these, where the block asks: decided in
+    // a function of its own, which hands back a box, so that this frame holds one slot.
+    let in_order = choices.in_order();
+    let asks = in_order.joins
+        && !order.is_empty()
+        && group.is_none()
+        && distinct.is_none()
+        && !ordered
+        && choices.reads == Reads::Chosen;
+    let joined_block = ordering::Joined {
+        sources: &sources,
+        starts: &starts,
+        conjuncts: &conjuncts,
+        numbers: &numbers,
+        collations,
+    };
+    let asked = window.filter(|_| asks).map(|window| ordering::Asked {
+        keys: &order,
+        end: window.wanted() as f64,
+        facts: &facts,
+    });
+    let sorted = Sorted {
+        written: &written,
+        second: second.as_ref(),
+        own: &own,
+        picks: &picks,
+        second_picks: second_picks.as_deref(),
+        layout,
+        problem,
+        loops: &loops,
+        given: *loop_order != LoopOrder::Chosen,
+    };
+    let taken = match asked {
+        Some(asked) => ordered_loops(cx, joined_block, &sorted, asked)?,
+        None => None,
+    };
+    // The loops as they are planned: in their keys' order where a way was taken, else the
+    // cheapest loops sorted.
+    let (plan_layout, plan_problem, plan_loops, plan_looked_up, plan_picks) = match &taken {
+        Some(t) => (
+            t.layout,
+            &t.problem,
+            &t.way.order[..],
+            &t.way.looked_up[..],
+            &t.way.picks[..],
+        ),
+        None => (
+            layout,
+            problem,
+            &loops[..],
+            &looked_up[..],
+            &sorted_picks[..],
+        ),
+    };
     // The estimate of the loops as they are read: by the reads a test gives, where it
-    // gives them.
-    let costing = estimated.then(|| {
-        let given = (choices.reads != Reads::Chosen).then_some(looked_up.as_slice());
-        problem.costed_as(&loops, given)
+    // gives them; in their keys' order, costed at the rows expected.
+    let costing = estimated.then(|| match &taken {
+        Some(t) => t.way.costing.clone(),
+        None => {
+            let given = (choices.reads != Reads::Chosen).then_some(looked_up.as_slice());
+            problem.costed_as(&loops, given)
+        }
     });
     let width: usize = sources.iter().map(Source::width).sum();
     let estimate = match &costing {
@@ -670,8 +740,9 @@ pub(super) fn read<C: Connector>(
                 order: &order,
                 window,
             };
-            let values = |p| (p < width).then(|| problem.guess().values(p));
-            let mut estimate = estimate::block(costing.rows, costing.cost, tail, values);
+            let values = |p| (p < width).then(|| plan_problem.guess().values(p));
+            let mut estimate =
+                estimate::block(costing.rows, costing.cost, costing.whole, tail, values);
             // What its uncorrelated subqueries and its subqueries in `FROM` cost, once
             // each, where it runs once (`docs/sql-estimate-plan.md`, section 7).
             if once {
@@ -704,7 +775,7 @@ pub(super) fn read<C: Connector>(
                 .sound()
             })
             .collect(),
-        None => vec![Stepped::NONE; loops.len()],
+        None => vec![Stepped::NONE; plan_loops.len()],
     };
     // The inferred conditions no scope wrote: one may be the same as a conjunct another
     // scope wrote, which is in a fill where it stands.
@@ -718,52 +789,70 @@ pub(super) fn read<C: Connector>(
         })
         .map(|c| c.bound.clone())
         .collect();
-    // The picks of the layout taken, which `steps` plans through as the estimate costed
-    // them; and, for the tests, the index of each table's own read the estimate costed.
-    let picks = match std::ptr::eq(layout, &written) {
-        true => picks,
-        false => second_picks.expect("the second layout's picks"),
-    };
+    // For the tests, the index of each table's own read the estimate costed.
     #[cfg(test)]
     let costed: Vec<Option<String>> = (0..sources.len())
-        .map(|w| problem.own_read(w).map(|p| p.index.clone()))
+        .map(|w| plan_problem.own_read(w).map(|p| p.index.clone()))
         .collect();
-    let (mut steps, fills) = steps(
-        layout,
-        &loops,
-        conjuncts,
-        sources,
-        &starts,
-        &looked_up,
-        choices.reads == Reads::Held,
-        collations,
-        &picks,
+    let scanned = choices.reads == Reads::Held;
+    // The first step in its index's order, and its chain's links, where a way was taken.
+    let first = taken.as_ref().map(|t| InOrderAt {
+        index: t.way.index.as_str(),
+        ids: in_order_ids(t.way.descending),
+        chain: &t.way.chain,
+    });
+    let laid_out = Laid {
+        layout: plan_layout,
+        loops: plan_loops,
+        looked_up: plan_looked_up,
+        picks: plan_picks,
+    };
+    let (reads, fills) = readings(
+        laid_out, &conjuncts, &sources, &starts, scanned, collations, first,
     );
+    // The fallback's reads, the cheapest loops sorted's, each with its source's place among
+    // the loops in order.
+    let keys_held = match &taken {
+        Some(t) => {
+            let sorted = Laid {
+                layout,
+                loops: &loops,
+                looked_up: &looked_up,
+                picks: &sorted_picks,
+            };
+            let held = fallback_of(choices, joined_block, sorted, t, t.way.held);
+            #[cfg(test)]
+            if let Fallback::Loops { fills, .. } = &held.fallback {
+                for fill in fills {
+                    conditions::kept_out(&inferred, fill.before.as_ref());
+                    conditions::kept_out(&inferred, fill.after.as_ref());
+                }
+            }
+            Some(held)
+        }
+        None => None,
+    };
+    // The sources, each moved to its step: none is cloned.
+    let mut moved: Vec<Option<Source>> = sources.into_iter().map(Some).collect();
+    let mut steps: Vec<Step> = (plan_loops.iter().zip(reads))
+        .map(|(&w, read)| Step {
+            source: moved[w].take().expect("each source once"),
+            start: starts[w],
+            read,
+            estimate: Stepped::NONE,
+        })
+        .collect();
     // What a set's search reads, for its rule when the read opens
     // (`docs/sql-heuristics-plan.md`, section 5): each made read's and lookup's sets.
     if choices.tuned().searches {
-        for (step, &w) in steps.iter_mut().zip(&loops) {
-            let Source::Table(table, _) = &step.source else {
-                continue;
-            };
-            let (index, values) = match &mut step.read {
-                Reading::Held {
-                    access: Access::Made { index, values, .. },
-                    ..
-                }
-                | Reading::Lookup { index, values, .. } => (index, values),
-                Reading::Held { .. } => continue,
-            };
-            let analysed = numbers.statistics.get(w).and_then(Option::as_ref);
-            let rows_a_value =
-                (choose::rows_a_value(analysed, index, 1)).unwrap_or(choose::ROWS_A_VALUE as f64);
-            index::price_sets(values, table, index, rows_a_value);
+        for (step, &w) in steps.iter_mut().zip(plan_loops) {
+            price_reading(&mut step.read, &step.source, &numbers, w);
         }
     }
     // One pick, used twice (`docs/sql-counts-plan.md`, section 12): each table read through
     // an index over its own conjuncts reads the one the estimate costed.
     #[cfg(test)]
-    for (step, &w) in steps.iter().zip(&loops) {
+    for (step, &w) in steps.iter().zip(plan_loops) {
         if let (
             Reading::Held {
                 access: Access::Index { index, .. },
@@ -796,33 +885,275 @@ pub(super) fn read<C: Connector>(
         window,
         group: group.map(Box::new),
         distinct,
+        keys_held,
         estimate,
     })
 }
 
-/// The steps of the loops `loops`, and the groups' fills: each conjunct at its place, each
+/// The cheapest loops sorted of a join (`docs/sql-ordered-reads-plan.md`, section 5), and
+/// what they were chosen among: the written layout, the second where there is one, each's
+/// own conjuncts (the written one's) and picks; the layout taken, its problem, the order of
+/// its loops, and whether that order is a test's.
+struct Sorted<'a> {
+    written: &'a Layout,
+    second: Option<&'a Layout>,
+    own: &'a [Vec<usize>],
+    picks: &'a [Option<numbers::OwnRead>],
+    second_picks: Option<&'a [Option<numbers::OwnRead>]>,
+    layout: &'a Layout,
+    problem: &'a Problem<'a>,
+    loops: &'a [usize],
+    given: bool,
+}
+
+/// Loops read in their keys' order, as [`ordered_loops`] took them: the way, its fallback,
+/// its layout, and the problem of its picks.
+struct Taken<'a> {
+    way: ordering::Way,
+    kept: Kept,
+    layout: &'a Layout,
+    problem: Problem<'a>,
+}
+
+/// The loops of a join `joined` read in their keys' order, `asked`, where a way is taken
+/// (`docs/sql-ordered-reads-plan.md`, sections 4 to 6): weighed against `sorted`, the
+/// cheapest loops sorted, over the layouts weighed (the written one first, and the second
+/// where there is one; or the one an order a test gives is of, its order kept); and its
+/// fallback, the cheapest loops sorted where no conjunct holds a subquery and the
+/// conjuncts are within the measure, else, by the heuristic, the same loops sorted (with
+/// the margin off, nothing weighed); `None` where no way is taken or none of the two can
+/// be had. Not inlined, and boxed: the frame of `read`, which calls it, holds one slot.
+#[inline(never)]
+fn ordered_loops<'a, C: Connector>(
+    cx: &Cx<'_, C>,
+    joined: ordering::Joined<'a>,
+    sorted: &Sorted<'a>,
+    asked: ordering::Asked<'_>,
+) -> Result<Option<Box<Taken<'a>>>, Error> {
+    let in_order = cx.choices.in_order();
+    let second_own =
+        (sorted.second).map(|s| choose::own_conjuncts(s, joined.conjuncts, joined.sources.len()));
+    let written = ordering::Laid {
+        layout: sorted.written,
+        own: sorted.own,
+        picks: sorted.picks,
+    };
+    let second = (sorted.second)
+        .zip(second_own.as_deref())
+        .zip(sorted.second_picks)
+        .map(|((layout, own), picks)| ordering::Laid { layout, own, picks });
+    let mut laid: Vec<ordering::Laid<'_>> = Vec::new();
+    match (sorted.given, second) {
+        (false, second) => laid.extend(std::iter::once(written).chain(second)),
+        (true, Some(second)) if !std::ptr::eq(sorted.layout, sorted.written) => laid.push(second),
+        (true, _) => laid.push(written),
+    }
+    // The layouts weighed, in the order of `laid`.
+    let layouts: Vec<&'a Layout> = match sorted.given {
+        true => vec![sorted.layout],
+        false => std::iter::once(sorted.written)
+            .chain(sorted.second)
+            .collect(),
+    };
+    let given = sorted.given.then_some(sorted.loops);
+    let cheapest = sorted.problem.costed_as(sorted.loops, None);
+    let bar = (cheapest.cost, cheapest.rows);
+    // With no second list, the loops in order fall back on themselves alone (section 6).
+    let same = !second_list(joined.conjuncts);
+    if same && !in_order.same_loops {
+        return Ok(None);
+    }
+    let Some(way) = ordering::best(cx, joined, &laid, asked, bar, given, same)? else {
+        return Ok(None);
+    };
+    let layout = layouts[way.layout];
+    let mut problem = Problem::new(
+        joined.sources,
+        joined.starts,
+        layout,
+        joined.conjuncts,
+        joined.numbers,
+        joined.collations,
+        way.picks.clone(),
+    );
+    // A chain's links looked up through their indexes, priced as the same loops sorted read
+    // them: their ids sorted (section 7).
+    for link in &way.chain {
+        problem.chain(link.source, &link.index, false);
+    }
+    // `best` weighed each way by the heuristic where the fallback is the same loops.
+    debug_assert!(
+        !same || !in_order.margin || ordering::same_loops_within(&problem, &way, bar.0),
+        "a way within the same loops' heuristic"
+    );
+    let kept = match same {
+        false => Kept::Loops,
+        true => Kept::Same,
+    };
+    Ok(Some(Box::new(Taken {
+        way,
+        kept,
+        layout,
+        problem,
+    })))
+}
+
+/// How loops in their keys' order, `taken`, of a join `joined`, holding `count` keys, give
+/// up (`docs/sql-ordered-reads-plan.md`, section 6): past their budget, the same loops
+/// sorted, or `sorted`'s reads, the cheapest loops sorted, each with its source's place
+/// among the loops in order. Not inlined: each conjunct is cloned into the second list here.
+#[inline(never)]
+fn fallback_of(
+    choices: &crate::sql::plan::Choices,
+    joined: ordering::Joined<'_>,
+    sorted: Laid<'_>,
+    taken: &Taken<'_>,
+    count: usize,
+) -> Box<KeysHeld> {
+    let fallback = match taken.kept {
+        Kept::Same => Fallback::Same,
+        Kept::Loops => {
+            let (reads, fills) = readings(
+                sorted,
+                joined.conjuncts,
+                joined.sources,
+                joined.starts,
+                false,
+                joined.collations,
+                None,
+            );
+            let order = &taken.way.order;
+            let mut steps: Vec<Fell> = (sorted.loops.iter().zip(reads))
+                .map(|(&s, read)| Fell {
+                    source: order.iter().position(|&o| o == s).expect("a source"),
+                    read,
+                })
+                .collect();
+            if choices.tuned().searches {
+                for (fell, &s) in steps.iter_mut().zip(sorted.loops) {
+                    price_reading(&mut fell.read, &joined.sources[s], joined.numbers, s);
+                }
+            }
+            Fallback::Loops { steps, fills }
+        }
+    };
+    Box::new(KeysHeld {
+        count,
+        budget: taken.way.budget,
+        fallback,
+    })
+}
+
+/// Which fallback loops in their keys' order have (`docs/sql-ordered-reads-plan.md`,
+/// section 6).
+#[derive(Clone, Copy)]
+enum Kept {
+    /// The cheapest loops sorted, a second list of reads.
+    Loops,
+    /// The same loops, sorted.
+    Same,
+}
+
+/// Whether a second list of reads may be made of `conjuncts` (`docs/sql-ordered-reads-plan.md`,
+/// sections 6 and 16): none holds a subquery, whose whole plan a copy would hold again, and
+/// they are within `MERGE_NODES` and `MERGE_HEIGHT`, measured before anything is cloned.
+fn second_list(conjuncts: &[Conjunct]) -> bool {
+    let mut nodes = 0;
+    for c in conjuncts {
+        if c.bound.holds_subquery() || c.bound.height() > MERGE_HEIGHT {
+            return false;
+        }
+        nodes += c.bound.nodes();
+        if nodes > MERGE_NODES {
+            return false;
+        }
+    }
+    true
+}
+
+/// What a set's search reads in `read`, a step's of `source`, the source at `w` of the
+/// block whose numbers are `numbers`, for its rule when the read opens
+/// (`docs/sql-heuristics-plan.md`, section 5): a made read's and a lookup's sets.
+fn price_reading(read: &mut Reading, source: &Source, numbers: &Numbers, w: usize) {
+    let Source::Table(table, _) = source else {
+        return;
+    };
+    let (index, values) = match read {
+        Reading::Held {
+            access: Access::Made { index, values, .. },
+            ..
+        }
+        | Reading::Lookup { index, values, .. } => (index, values),
+        Reading::Held { .. } => return,
+    };
+    let analysed = numbers.statistics.get(w).and_then(Option::as_ref);
+    let rows_a_value =
+        (choose::rows_a_value(analysed, index, 1)).unwrap_or(choose::ROWS_A_VALUE as f64);
+    index::price_sets(values, table, index, rows_a_value);
+}
+
+/// Ids read in an index's order, backwards where `descending`.
+fn in_order_ids(descending: bool) -> Ids {
+    match descending {
+        true => Ids::InReverseOrder,
+        false => Ids::InIndexOrder,
+    }
+}
+
+/// Loops read in their keys' order as [`readings`] plans them
+/// (`docs/sql-ordered-reads-plan.md`, sections 4 and 7): the index the first table is read
+/// in the order of, its ids, and the links of its chain.
+#[derive(Clone, Copy)]
+struct InOrderAt<'a> {
+    index: &'a str,
+    ids: Ids,
+    chain: &'a [ordering::Link],
+}
+
+/// The loops as [`readings`] plans them: their layout, the order of the loops, whether each
+/// source, in the order written, is looked up, and each table's read over its own
+/// conjuncts as the gather picked it.
+#[derive(Clone, Copy)]
+struct Laid<'a> {
+    layout: &'a Layout,
+    loops: &'a [usize],
+    looked_up: &'a [bool],
+    picks: &'a [Option<numbers::OwnRead>],
+}
+
+/// The reads of the loops `laid`, and the groups' fills: each conjunct at its place, each
 /// later table looked up where `looked_up` says and an index answers a conjunct with an
 /// outer column, held otherwise; with `scanned`, every table read by a scan (the reference
 /// of the order). A table read over its own conjuncts reads through the index `picks`
-/// gives it, the gather's (`docs/sql-counts-plan.md`, section 6).
+/// gives it, the gather's (`docs/sql-counts-plan.md`, section 6). Where `first` is given,
+/// the first table is read in its index's order (`docs/sql-ordered-reads-plan.md`,
+/// section 4): its access as the pick made it, not put in row id order, or, where the index
+/// takes none of its conjuncts, the index read whole, every conjunct at it its filter; and
+/// each link of its chain looked up through the link's index, read in its order (section 7).
+/// Each conjunct is cloned into its place; no source is.
 #[allow(clippy::too_many_arguments)]
-fn steps(
-    layout: &Layout,
-    loops: &[usize],
-    conjuncts: Vec<Conjunct>,
-    sources: Vec<Source>,
+#[inline(never)]
+fn readings(
+    laid: Laid<'_>,
+    conjuncts: &[Conjunct],
+    sources: &[Source],
     starts: &[usize],
-    looked_up: &[bool],
     scanned: bool,
     collations: &crate::model::tables::Collations,
-    picks: &[Option<numbers::OwnRead>],
-) -> (Vec<Step>, Vec<Fill>) {
-    let places = places(layout, loops, &conjuncts);
+    first: Option<InOrderAt<'_>>,
+) -> (Vec<Reading>, Vec<Fill>) {
+    let Laid {
+        layout,
+        loops,
+        looked_up,
+        picks,
+    } = laid;
+    let places = places(layout, loops, conjuncts);
     let mut position = vec![0; loops.len()];
     for (p, &w) in loops.iter().enumerate() {
         position[w] = p;
     }
-    let mut steps = Vec::with_capacity(loops.len());
+    let mut reads = Vec::with_capacity(loops.len());
     for (p, &w) in loops.iter().enumerate() {
         let at: Vec<&Conjunct> = (conjuncts.iter().zip(&places))
             .filter(|(_, place)| **place == Place::At(p))
@@ -831,8 +1162,7 @@ fn steps(
         // A conjunct that waits is a joining one, evaluated after those of its table.
         let is_own = |c: &Conjunct| c.waits.is_empty() && c.reads.iter().all(|&r| r == w);
         let start = starts[w];
-        let source = sources[w].clone();
-        let table = match (&source, scanned) {
+        let table = match (&sources[w], scanned) {
             (Source::Table(table, _), false) => Some(table),
             _ => None,
         };
@@ -883,8 +1213,56 @@ fn steps(
         };
         let all = || (0..at.len()).collect::<Vec<usize>>();
         let read = if p == 0 {
-            match table {
-                Some(table) if !at.is_empty() => {
+            match (table, first.map(|f| (f.index, f.ids))) {
+                (Some(table), Some((x, ids))) => {
+                    let picked = (!at.is_empty()).then(|| picked(table, all()));
+                    match picked {
+                        Some(index::Picked {
+                            access:
+                                Access::Index {
+                                    index,
+                                    ranges,
+                                    then,
+                                    ..
+                                },
+                            filter,
+                            ..
+                        }) if index == x => Reading::Held {
+                            access: Access::Index {
+                                index,
+                                ranges,
+                                ids,
+                                then,
+                                carry: false,
+                            },
+                            filter,
+                            joining: None,
+                        },
+                        // A made read, read in its own index's order
+                        // (`docs/sql-ordered-reads-plan.md`, section 9).
+                        Some(index::Picked {
+                            access: Access::Made { index, values, .. },
+                            filter,
+                            ..
+                        }) if index == x => Reading::Held {
+                            access: Access::Made {
+                                index,
+                                values,
+                                ids,
+                                budget: None,
+                                carry: false,
+                            },
+                            filter,
+                            joining: None,
+                        },
+                        _ => Reading::Held {
+                            access: Access::index(x.to_string(), vec![whole_range()], ids),
+                            filter: kept(all()),
+                            joining: None,
+                        },
+                    }
+                }
+                (Some(table), None) if !at.is_empty() => {
                     let picked = picked(table, all());
                     Reading::Held {
                         access: group::in_row_id_order(picked.access),
@@ -900,12 +1278,22 @@ fn steps(
             }
         } else {
             let bounds: Vec<&Bound> = at.iter().map(|c| &c.bound).collect();
+            // A link of a chain, looked up through its index in that index's order.
+            let link = first.and_then(|f| f.chain.iter().find(|link| link.source == w));
+            let take = link.map(|link| link.index.as_str());
             let looked = match table {
                 Some(table) if looked_up[w] => {
-                    index::look_up(table, start, collations, &bounds).filter(|l| l.outer)
+                    index::look_up(table, start, collations, &bounds, take).filter(|l| l.outer)
                 }
                 _ => None,
             };
+            debug_assert!(
+                link.is_none()
+                    || looked
+                        .as_ref()
+                        .is_some_and(|l| Some(l.index.as_str()) == take),
+                "a chain's link is looked up through its index"
+            );
             let of = |own: bool| -> Vec<usize> {
                 (0..at.len()).filter(|&i| is_own(at[i]) == own).collect()
             };
@@ -916,11 +1304,16 @@ fn steps(
                         list.retain(|i| !looked.answered.contains(i));
                         kept(list)
                     };
+                    let ids = match link {
+                        Some(link) if link.index == looked.index => in_order_ids(link.descending),
+                        _ => Ids::Sorted,
+                    };
                     Reading::Lookup {
                         filter: left(true),
                         joining: left(false),
                         index: looked.index,
                         values: looked.templates,
+                        ids,
                     }
                 }
                 None => {
@@ -941,12 +1334,7 @@ fn steps(
                 }
             }
         };
-        steps.push(Step {
-            source,
-            start,
-            read,
-            estimate: Stepped::NONE,
-        });
+        reads.push(read);
     }
     let fills = (layout.groups.iter().enumerate())
         .map(|(g, group)| {
@@ -965,5 +1353,13 @@ fn steps(
             }
         })
         .collect();
-    (steps, fills)
+    (reads, fills)
+}
+
+/// One range of an index, unbounded at both ends: the index read whole.
+fn whole_range() -> Range {
+    Range {
+        from: std::ops::Bound::Unbounded,
+        to: std::ops::Bound::Unbounded,
+    }
 }

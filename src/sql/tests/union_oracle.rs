@@ -27,6 +27,12 @@
 //!    (`docs/sql-counts-plan.md`, section 12), each arm's read by cost, every range
 //!    counted, and as each of its first four candidates, gives the reference's rows in
 //!    its order: an arm on one table is read in row id order by any index.
+//!
+//! Where check 2's plan carries the compound's tail into its arms
+//! (`docs/sql-ordered-reads-plan.md`, section 11), its rows and those of check 4 are held
+//! by `order_oracle`'s rule of ties: the window's rows have the reference's keys place by
+//! place, and a row that ties with none outside the window is among them; and the compound
+//! planned with that section off (`InOrder::arms`) gives the reference's rows exactly.
 
 use std::cmp::Ordering;
 
@@ -39,7 +45,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor};
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, Node, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -339,6 +345,65 @@ struct Seen {
     /// run at the factor of the table's length (its section 13).
     untuned: usize,
     measured: usize,
+    /// Compounds whose arms were given the compound's tail
+    /// (`docs/sql-ordered-reads-plan.md`, section 11), and the rows of their windows that
+    /// tie with one outside.
+    tails: usize,
+    ties: usize,
+}
+
+/// Whether `node`, a compound's, gives an arm the compound's tail
+/// (`docs/sql-ordered-reads-plan.md`, section 11): an arm with a window, which no arm has
+/// of its own.
+fn has_tails(node: &Node) -> bool {
+    let Node::Union(union) = node else {
+        return false;
+    };
+    (union.arms.iter()).any(|arm| match arm {
+        Node::Query { window, .. } | Node::Join { window, .. } => window.is_some(),
+        _ => false,
+    })
+}
+
+/// `got` against `want`, the reference's rows of `c` in its window, by `order_oracle`'s
+/// rule of ties, `whole` the reference's every row: as many rows; the keys of each, place by
+/// place, the reference's; and every row of `want` that ties with no row of `whole` outside
+/// the window among `got`. The rows that tie with one outside, counted.
+fn by_ties(c: &Compound, got: &[Vec<Value>], want: &[Vec<Value>], whole: &[Vec<Value>]) -> usize {
+    let (count, offset) = c.window.expect("a window");
+    let keys = |row: &[Value]| -> Vec<Value> {
+        (c.keys.iter())
+            .map(|(k, _)| model::eval(k, row).expect("the reference ran"))
+            .collect()
+    };
+    let compare = |a: &[Value], b: &[Value]| {
+        let (x, y) = (keys(a), keys(b));
+        for ((k, descending), (a, b)) in c.keys.iter().zip(x.iter().zip(&y)) {
+            let o = reference_cmp(key_collation(k) == "nocase", a, b);
+            let o = if *descending { o.reverse() } else { o };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        Ordering::Equal
+    };
+    assert_eq!(got.len(), want.len(), "{got:?}\n{want:?}");
+    for (place, (a, b)) in got.iter().zip(want).enumerate() {
+        assert!(compare(a, b).is_eq(), "{a:?} at {place}, not {b:?}");
+    }
+    let (offset, count) = (offset as usize, count as usize);
+    let mut ties = 0;
+    for row in want {
+        let outside = (whole.iter().enumerate())
+            .filter(|(i, _)| *i < offset || *i >= offset + count)
+            .any(|(_, o)| compare(o, row).is_eq());
+        if outside {
+            ties += 1;
+        } else {
+            assert!(got.contains(row), "{row:?} left out\n{got:?}");
+        }
+    }
+    ties
 }
 
 #[test]
@@ -367,6 +432,13 @@ fn random_compounds_against_an_oracle() {
     let chosen = Choices::default();
     let untuned = Choices {
         tuning: Some(Tuning::NONE),
+        ..Choices::default()
+    };
+    let no_tails = Choices {
+        in_order: Some(InOrder {
+            arms: false,
+            ..InOrder::ALL
+        }),
         ..Choices::default()
     };
     let mut seen = Seen::default();
@@ -429,6 +501,29 @@ fn random_compounds_against_an_oracle() {
         let (indexed, _) = text_of(&mut c, "ix", "");
         let plan = sql::create_plan(&tx, &sql::prepare(&indexed).unwrap(), &Params::new()).unwrap();
         super::support::check_text(&plan);
+        // Where the arms are given the compound's tail, the reference's every row, for the
+        // rule of ties.
+        let tails = has_tails(&plan.0);
+        let whole = match tails {
+            true => {
+                let window = c.window.take();
+                let whole = oracle(&c, &rows);
+                c.window = window;
+                match whole {
+                    Expected::Rows(whole) => Some(whole),
+                    _ => None,
+                }
+            }
+            false => None,
+        };
+        seen.tails += usize::from(whole.is_some());
+        let mut held = |got: model::Rows, what: &str| match &whole {
+            Some(whole) => {
+                let got = got.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                seen.ties += by_ties(&c, &got, &want, whole);
+            }
+            None => assert_eq!(got, Ok(want.clone()), "{what}"),
+        };
         let plan = format!("{plan:?}");
         seen.by_index += usize::from(plan.contains("Index {") || plan.contains("Made {"));
         // As chosen at three factors and at the factor of the table's length, and with no
@@ -444,10 +539,13 @@ fn random_compounds_against_an_oracle() {
         ] {
             let got = layer(&mut tx, &indexed, choices, factor);
             let tuning = choices.tuning;
-            assert_eq!(got, Ok(want.clone()), "{indexed} at {factor:?}, {tuning:?}");
+            held(got, &format!("{indexed} at {factor:?}, {tuning:?}"));
             seen.untuned += usize::from(tuning.is_some());
             seen.measured += usize::from(factor == Factor::Measured);
         }
+        // With the arms given no tail: the reference's rows exactly.
+        let got = layer(&mut tx, &indexed, &no_tails, Factor::Fixed(0));
+        assert_eq!(got, Ok(want.clone()), "{indexed}, no tails");
         // Check 4: every other compound that ran, under `Counts::Always`.
         if seen.ran % 2 == 0 {
             let prepared = sql::prepare(&indexed).unwrap();
@@ -469,7 +567,7 @@ fn random_compounds_against_an_oracle() {
                 seen.counted += usize::from(pick == Pick::Chosen && note::counts() > 0);
                 plans.push(format!("{:?}", plan.0));
                 let got = layer(&mut tx, &indexed, &picked, exec::WALK_FACTOR);
-                assert_eq!(got, Ok(want.clone()), "{indexed}, {pick:?}");
+                held(got, &format!("{indexed}, {pick:?}"));
             }
             seen.two_candidates += usize::from(plans[1] != plans[2]);
         }
@@ -556,5 +654,6 @@ fn random_compounds_against_an_oracle() {
     assert!(seen.counted > 40 && seen.two_candidates > 40, "{seen:?}");
     assert!(seen.analysed_ran > 50 && seen.analysed_met > 20, "{seen:?}");
     assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
+    assert!(seen.tails > count / 20, "{seen:?}");
     facts.require("union_oracle", &["unique"]);
 }

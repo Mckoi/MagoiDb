@@ -241,3 +241,44 @@ test a-sort-by-the-keys {
         'Leeds', 400, 1
     }
 }
+
+# A grouping read in its keys' order (docs/sql-ordered-reads-plan.md, section 12): with a
+# GROUP BY an index holds, a window and no sort key, the groups come in their keys' order
+# and the read stops at the window's end, its fallback the map; ORDER BY every key
+# descending, the map's groups last to first.
+
+setup runs {
+    CREATE TABLE g (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    CREATE INDEX g_a ON g (a);
+    INSERT INTO g VALUES (1, 0, 5), (2, 0, 3), (3, 1, 7), (4, 1, 2), (5, 2, 9), (6, 2, 4), (7, 3, 1), (8, 3, 8);
+    INSERT INTO g SELECT id + 8, a + 4, b FROM g;
+    INSERT INTO g SELECT id + 16, a + 8, b FROM g;
+    INSERT INTO g SELECT id + 32, a + 16, b FROM g;
+    INSERT INTO g SELECT id + 64, a + 32, b FROM g;
+    INSERT INTO g SELECT id + 128, a + 64, b FROM g;
+    INSERT INTO g SELECT id + 256, a + 128, b FROM g;
+    INSERT INTO g SELECT id + 512, a + 256, b FROM g;
+    INSERT INTO g SELECT id + 1024, a + 512, b FROM g;
+    INSERT INTO g SELECT id + 2048, a + 1024, b FROM g;
+    ANALYZE g;
+}
+
+@setup runs
+test a-grouping-in-its-keys-order {
+    SELECT a, count(*), max(b), id FROM g GROUP BY a LIMIT 2 OFFSET 1;
+    @rows ordered {
+        1, 2, 7, 3
+        2, 2, 9, 5
+    }
+    SELECT a, count(*), sum(b) FROM g WHERE a > 100 GROUP BY a HAVING sum(b) > 10 LIMIT 3;
+    @rows ordered {
+        102, 2, 13
+        106, 2, 13
+        110, 2, 13
+    }
+    SELECT a, count(*), min(id) FROM g GROUP BY a ORDER BY a DESC LIMIT 2;
+    @rows ordered {
+        2047, 2, 4095
+        2046, 2, 4093
+    }
+}

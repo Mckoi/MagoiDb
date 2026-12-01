@@ -102,6 +102,7 @@ pub(super) fn tail(
         shown: shown(&aggregates),
         aggregates,
         having,
+        backward: false,
     });
     Ok(Tail {
         group,
@@ -131,6 +132,8 @@ pub(super) fn in_row_id_order(access: Access) -> Access {
             index,
             values,
             ids: Ids::Sorted,
+            budget: None,
+            carry: false,
         },
         Access::Scan => Access::Scan,
     }

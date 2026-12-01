@@ -19,15 +19,17 @@
 //! `SELECT DISTINCT` (`exec/group.rs`) sort the rows they make by it.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-use std::ops::{Bound as Edge, ControlFlow};
+use std::collections::{BTreeSet, BinaryHeap};
+use std::ops::ControlFlow;
 
+use super::join::{self, View};
 use super::{Factor, Input, Limits, Read, by_id, input_rows, keeps};
 use crate::magoi::Connector;
-use crate::model::tables::{Collations, Tx, Value};
+use crate::model::tables::{Collations, Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::eval::{Env, eval};
-use crate::sql::plan::{Access, Ids, Key, Range, Source, Window};
+use crate::sql::plan::index::Made;
+use crate::sql::plan::{Access, Fallback, Fill, Ids, Key, KeysHeld, Source, Step, Window};
 
 /// A row a statement takes: its id (`None` for a system table's) and its values.
 pub(super) type Taken = (Option<u64>, Vec<Value>);
@@ -46,61 +48,25 @@ pub(super) fn rows<C: Connector>(
     }
     if let (
         Source::Table(table, _),
-        Access::Index {
-            index,
-            ranges,
+        Access::Made {
             ids: Ids::InIndexOrder | Ids::InReverseOrder,
-            then,
+            ..
         },
         Some(window),
     ) = (source, read.access, read.window)
     {
-        let rows = tx.index_len(table, index)?;
-        let factor = read.factor.at(rows);
-        // With a fallback, the factor of the table's length gives up after the fallback's
-        // budget too (`docs/sql-heuristics-plan.md`, section 6); a factor a test gives
-        // keeps its own budget alone.
-        let most = match (then, read.factor) {
-            (Some(then), Factor::Measured) => Some(then.budget),
-            _ => None,
-        };
-        #[cfg(test)]
-        let most = match budget::one_row() {
-            true => Some(1),
-            false => most,
-        };
-        if by_id(window.wanted(), rows, factor)
-            && let Some(taken) = in_order(tx, source, read, env, window, (rows, factor, most))?
-        {
-            return Ok(taken);
-        }
-        // The fallback the plan gives; else the sort path of the same ranges, or of an
-        // index read whole, the scan.
-        let whole = matches!(
-            ranges.as_slice(),
-            [Range {
-                from: Edge::Unbounded,
-                to: Edge::Unbounded
-            }]
-        );
-        let (access, filter) = match then {
-            Some(then) => {
-                let ranges = then.ranges.clone();
-                let access = Access::index(then.index.clone(), ranges, Ids::Sorted);
-                (access, then.filter.as_ref())
-            }
-            None if whole => (Access::Scan, read.filter),
-            None => {
-                let access = Access::index(index.clone(), ranges.clone(), Ids::Sorted);
-                (access, read.filter)
-            }
-        };
-        let read = Read {
-            access: &access,
-            filter,
-            ..*read
-        };
-        return sorted(tx, source, &read, env);
+        return made_in_order(tx, (source, table), read, env, window);
+    }
+    if let (
+        Source::Table(table, _),
+        Access::Index {
+            ids: Ids::InIndexOrder | Ids::InReverseOrder,
+            ..
+        },
+        Some(window),
+    ) = (source, read.access, read.window)
+    {
+        return index_order(tx, (source, table), read, env, window);
     }
     if read.order.is_empty() {
         let window = read.window.expect("a tail with no keys has a LIMIT");
@@ -109,23 +75,219 @@ pub(super) fn rows<C: Connector>(
     sorted(tx, source, read, env)
 }
 
-/// The index path: the rows read in the access's order until the window is full, or
-/// `None` if the rows read by id reach the budget first: in a table of `rows` rows, fewer
-/// than `rows / factor`, and no more than `most` where given.
+/// The index path (`docs/sql-order-limit-plan.md`, section 9): `read`, an index's in its
+/// order, of `source`, `table`, read in that order until `window` is full, or past its
+/// budget its fallback, carried on where its access says. Not inlined: [`rows`] sits under a
+/// subquery's run at every level, and its frame then holds none of this path's slots.
+#[inline(never)]
+fn index_order<C: Connector>(
+    tx: &Tx<C>,
+    (source, table): (&Source, &Table),
+    read: &Read<'_>,
+    env: &Env<'_>,
+    window: Window,
+) -> Result<Vec<Taken>, Error> {
+    let Access::Index {
+        index,
+        ranges,
+        then,
+        carry,
+        ..
+    } = read.access
+    else {
+        unreachable!("an index's read in its order");
+    };
+    let rows = tx.index_len(table, index)?;
+    let factor = read.factor.at(rows);
+    // With a fallback, the factor of the table's length gives up after the fallback's
+    // budget too (`docs/sql-heuristics-plan.md`, section 6); a factor a test gives
+    // keeps its own budget alone.
+    let most = match (then, read.factor) {
+        (Some(then), Factor::Measured) => Some(then.budget),
+        _ => None,
+    };
+    #[cfg(test)]
+    let most = match budget::one_row() {
+        true => Some(1),
+        false => most,
+    };
+    let held = then.as_ref().map_or(read.order.len(), |t| t.held);
+    let gave = match by_id(window.wanted(), rows, factor) {
+        true => match in_order(tx, source, read, env, (window, held), (rows, factor, most))? {
+            Ok(taken) => return Ok(taken),
+            Err(gave) => Some(gave),
+        },
+        false => None,
+    };
+    // The fallback the plan gives; else the sort path of the same ranges, or of an
+    // index read whole, the scan.
+    let whole = super::join::is_whole(ranges);
+    let (access, filter) = match then {
+        // A fallback of an index read whole: the scan, as with none.
+        Some(then) if super::join::is_whole(&then.ranges) => (Access::Scan, then.filter.as_ref()),
+        Some(then) => {
+            let ranges = then.ranges.clone();
+            let access = Access::index(then.index.clone(), ranges, Ids::Sorted);
+            (access, then.filter.as_ref())
+        }
+        None if whole => (Access::Scan, read.filter),
+        None => {
+            let access = Access::index(index.clone(), ranges.clone(), Ids::Sorted);
+            (access, read.filter)
+        }
+    };
+    let read = Read {
+        access: &access,
+        filter,
+        ..*read
+    };
+    match gave.filter(|_| *carry) {
+        Some(gave) => carried_on(tx, source, &read, env, (window, gave)),
+        None => sorted(tx, source, &read, env),
+    }
+}
+
+/// A made read in its index's order (`docs/sql-ordered-reads-plan.md`, section 9): its
+/// ranges made once, when the read opens; none, no row; a scan (a set too large to read as
+/// ranges), the sort path; else read in the index's order until the window is full, giving
+/// up past the executor's budget, `n / factor` rows by id, and past the weighing's where it
+/// gave one, onto the same ranges sorted. Not inlined: a frame of its own, under a
+/// subquery's run at every level.
+#[inline(never)]
+fn made_in_order<C: Connector>(
+    tx: &Tx<C>,
+    (source, table): (&Source, &crate::model::tables::Table),
+    read: &Read<'_>,
+    env: &Env<'_>,
+    window: Window,
+) -> Result<Vec<Taken>, Error> {
+    let Access::Made {
+        index,
+        values,
+        ids,
+        budget,
+        carry,
+    } = read.access
+    else {
+        unreachable!("a made read");
+    };
+    let ranges = match super::made(tx, table, index, values, &[], env)? {
+        Made::Nothing => return Ok(Vec::new()),
+        Made::Scan => {
+            let read = Read {
+                access: &Access::Scan,
+                ..*read
+            };
+            return sorted(tx, source, &read, env);
+        }
+        Made::Ranges(ranges) => ranges,
+    };
+    let rows = tx.index_len(table, index)?;
+    let factor = read.factor.at(rows);
+    let most = match read.factor {
+        Factor::Measured => *budget,
+        Factor::Fixed(_) => None,
+    };
+    #[cfg(test)]
+    let most = match budget::one_row() {
+        true => Some(1),
+        false => most,
+    };
+    let mut access = Access::index(index.clone(), ranges, *ids);
+    let mut gave = None;
+    if by_id(window.wanted(), rows, factor) {
+        let ordered = Read {
+            access: &access,
+            ..*read
+        };
+        let every = (window, read.order.len());
+        match in_order(tx, source, &ordered, env, every, (rows, factor, most))? {
+            Ok(taken) => return Ok(taken),
+            Err(given) => gave = Some(given),
+        }
+    }
+    if let Access::Index { ids, .. } = &mut access {
+        *ids = Ids::Sorted;
+    }
+    let read = Read {
+        access: &access,
+        ..*read
+    };
+    match gave.filter(|_| *carry) {
+        Some(gave) => carried_on(tx, source, &read, env, (window, gave)),
+        None => sorted(tx, source, &read, env),
+    }
+}
+
+/// What a read in an index's order that gave up has (`docs/sql-ordered-reads-plan.md`,
+/// section 10): the rows it took for the window, how many it kept (those before the offset
+/// with them), and the ids of the rows it read whose places are final: every one it read,
+/// but those of the run in hand where it holds only the first keys.
+pub(super) struct GaveUp {
+    taken: Vec<Taken>,
+    kept: u64,
+    read: Vec<u64>,
+}
+
+/// The fallback `read` of a read in an index's order that gave up, `gave` what it has,
+/// carrying on (`docs/sql-ordered-reads-plan.md`, section 10): every row it had not read
+/// sorts after, or ties with, every one it had, so its rows come first, and the fallback
+/// reads the rest, passing over the ids it read, for what is left of `window`. Not inlined:
+/// a frame of its own, under a subquery's run at every level.
+#[inline(never)]
+fn carried_on<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+    env: &Env<'_>,
+    (window, gave): (Window, GaveUp),
+) -> Result<Vec<Taken>, Error> {
+    let GaveUp {
+        mut taken,
+        kept,
+        read: ids,
+    } = gave;
+    let left = Window {
+        offset: window.offset.saturating_sub(kept),
+        count: window.count.saturating_sub(taken.len() as u64),
+    };
+    if left.count == 0 {
+        return Ok(taken);
+    }
+    let passed: BTreeSet<u64> = ids.into_iter().collect();
+    let mut held = Held::new(read.order, env.collations, Some(left));
+    super::read_passing(tx, source, read.access, read.factor, &passed, |id, row| {
+        if keeps(read.filter, &row, env)? {
+            held.push(key_values(read.order, &row, env)?, (id, row));
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    taken.extend(held.into_window());
+    Ok(taken)
+}
+
+/// The index path: the rows read in the access's order until the window is full, or what
+/// it has ([`GaveUp`]) if the rows read by id reach the budget first: in a table of `rows`
+/// rows, fewer than `rows / factor`, and no more than `most` where given.
 fn in_order<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
     read: &Read<'_>,
     env: &Env<'_>,
-    window: Window,
+    (window, held): (Window, usize),
     (rows, factor, most): (u64, u64, Option<u64>),
-) -> Result<Option<Vec<Taken>>, Error> {
+) -> Result<Result<Vec<Taken>, GaveUp>, Error> {
+    if held < read.order.len() {
+        return in_runs(tx, source, read, env, (window, held), (rows, factor, most));
+    }
     let wanted = window.wanted();
     let (mut kept, mut seen) = (0u64, 0u64);
     let mut taken = Vec::new();
+    let mut ids = Vec::new();
     let mut gave_up = false;
     super::read(tx, source, read.access, env, read.factor, |id, row| {
         seen += 1;
+        ids.extend(id);
         if keeps(read.filter, &row, env)? {
             kept += 1;
             if kept > window.offset {
@@ -141,7 +303,162 @@ fn in_order<C: Connector>(
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok((!gave_up).then_some(taken))
+    Ok(match gave_up {
+        false => Ok(taken),
+        true => Err(GaveUp {
+            taken,
+            kept,
+            read: ids,
+        }),
+    })
+}
+
+/// [`in_order`] of a read that holds only the first `held` of its keys
+/// (`docs/sql-ordered-reads-plan.md`, section 8): each run of rows equal in those keys sorted
+/// by every key and given to the window when the next begins, the read stopped once the
+/// window is full, or what it has past the budget, the ids read before the run in hand
+/// began. Not inlined: a frame of its own, under a subquery's run at every level.
+#[inline(never)]
+fn in_runs<C: Connector>(
+    tx: &Tx<C>,
+    source: &Source,
+    read: &Read<'_>,
+    env: &Env<'_>,
+    (window, held): (Window, usize),
+    (rows, factor, most): (u64, u64, Option<u64>),
+) -> Result<Result<Vec<Taken>, GaveUp>, Error> {
+    let mut runs = Runs::new(read.order, env.collations, held, window);
+    let mut seen = 0u64;
+    let mut ids = Vec::new();
+    let mut run_began = 0;
+    let mut gave_up = false;
+    super::read(tx, source, read.access, env, read.factor, |id, row| {
+        seen += 1;
+        ids.extend(id);
+        if keeps(read.filter, &row, env)? {
+            let values = key_values(read.order, &row, env)?;
+            if runs.begins(&values) {
+                run_began = ids.len().saturating_sub(1);
+            }
+            if runs.push(values, (id, row)) {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        if !by_id(seen + 1, rows, factor) || most.is_some_and(|most| seen >= most) {
+            gave_up = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    if !gave_up {
+        return Ok(Ok(runs.finish()));
+    }
+    // The run in hand is not final: its rows, and those read since it began, read again.
+    let final_ids = match runs.in_hand() {
+        true => run_began,
+        false => ids.len(),
+    };
+    ids.truncate(final_ids);
+    let (taken, kept) = runs.given();
+    Ok(Err(GaveUp {
+        taken,
+        kept,
+        read: ids,
+    }))
+}
+
+/// The stage of a read in order that holds only the first `held` of its `keys`
+/// (`docs/sql-ordered-reads-plan.md`, section 8): the rows of each run, equal in those keys,
+/// held by the sort of every key, no more than the window still wants, and given to the
+/// window, in that order, when the next run begins or the read ends.
+struct Runs<'a, T> {
+    keys: &'a [Key],
+    collations: &'a Collations,
+    held: usize,
+    window: Window,
+    /// The run in hand: its values of the keys held, and its rows.
+    run: Option<(Vec<Value>, Held<'a, T>)>,
+    /// The rows given to the window, those before its offset with them.
+    given: u64,
+    taken: Vec<T>,
+}
+
+impl<'a, T> Runs<'a, T> {
+    fn new(keys: &'a [Key], collations: &'a Collations, held: usize, window: Window) -> Self {
+        Runs {
+            keys,
+            collations,
+            held,
+            window,
+            run: None,
+            given: 0,
+            taken: Vec::new(),
+        }
+    }
+
+    /// Whether a row whose keys' values are `values` begins a run: there is none in hand, or
+    /// it differs from the run in hand in the keys held.
+    fn begins(&self, values: &[Value]) -> bool {
+        let order = Order {
+            keys: &self.keys[..self.held],
+            collations: self.collations,
+        };
+        (self.run.as_ref())
+            .is_none_or(|(first, _)| !order.compare(first, &values[..self.held]).is_eq())
+    }
+
+    /// Whether a run is in hand, not given to the window yet.
+    fn in_hand(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// The rows given to the window from the runs it has finished, and how many were given,
+    /// those before the offset with them; the run in hand dropped.
+    fn given(self) -> (Vec<T>, u64) {
+        (self.taken, self.given)
+    }
+
+    /// Takes `row`, whose keys' values are `values`: where it begins a run, the run in hand
+    /// is first given to the window. Whether the window is full, the row then not wanted.
+    fn push(&mut self, values: Vec<Value>, row: T) -> bool {
+        if self.begins(&values) {
+            if self.flush() {
+                return true;
+            }
+            let wanted = Window {
+                offset: 0,
+                count: self.window.wanted() - self.given,
+            };
+            let held = Held::new(self.keys, self.collations, Some(wanted));
+            self.run = Some((values[..self.held].to_vec(), held));
+        }
+        let (_, run) = self.run.as_mut().expect("a run in hand");
+        run.push(values, row);
+        false
+    }
+
+    /// Gives the run in hand, sorted, to the window: whether it is then full.
+    fn flush(&mut self) -> bool {
+        let Some((_, run)) = self.run.take() else {
+            return false;
+        };
+        for row in run.into_window() {
+            self.given += 1;
+            if self.given > self.window.offset {
+                self.taken.push(row);
+            }
+            if self.given == self.window.wanted() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The window's rows, the last run given.
+    fn finish(mut self) -> Vec<T> {
+        self.flush();
+        self.taken
+    }
 }
 
 /// A `LIMIT` with no key: the rows the filter keeps in the order of the read, from the
@@ -193,17 +510,24 @@ fn sorted<C: Connector>(
 /// The rows of a join with no grouping and no `DISTINCT` (`docs/sql-joins-plan.md`,
 /// section 13): with no tail every joined row in the loops' order; with a `LIMIT` alone
 /// the first of the loops' order, the loops stopped once the window is full; with keys
-/// every row held by the sort and cut to the window. `LIMIT 0` reads nothing.
+/// every row held by the sort and cut to the window; and with loops read in their keys'
+/// order, `held` (`docs/sql-ordered-reads-plan.md`, section 4), their rows as they come,
+/// stopped at the window's end, or past their budget the fallback read and sorted. `LIMIT
+/// 0` reads nothing.
 pub(super) fn joined<C: Connector>(
     tx: &Tx<C>,
     input: Input<'_>,
     keys: &[Key],
     window: Option<Window>,
+    held: Option<&KeysHeld>,
     env: &Env<'_>,
     limits: Limits,
 ) -> Result<Vec<Vec<Value>>, Error> {
     if window.is_some_and(|w| w.count == 0) {
         return Ok(Vec::new());
+    }
+    if let (Some(held), Some(window), Input::Join { steps, fills }) = (held, window, input) {
+        return loops_in_order(tx, (steps, fills), keys, window, held, env, limits);
     }
     if keys.is_empty() {
         let mut taken = Vec::new();
@@ -235,6 +559,124 @@ pub(super) fn joined<C: Connector>(
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(held.into_window())
+}
+
+/// The rows of a join whose loops are read in their keys' order
+/// (`docs/sql-ordered-reads-plan.md`, sections 4 and 6): the joined rows as the loops give
+/// them, the first `offset` dropped, the loops stopped at the window's end; or, where the
+/// first step's rows read reach the budget first, what they have dropped and the fallback
+/// read in their place, every row it gives held by the sort and cut to the window. Not
+/// inlined: a frame of its own, under a subquery's run at every level.
+#[inline(never)]
+fn loops_in_order<C: Connector>(
+    tx: &Tx<C>,
+    (steps, fills): (&[Step], &[Fill]),
+    keys: &[Key],
+    window: Window,
+    held: &KeysHeld,
+    env: &Env<'_>,
+    limits: Limits,
+) -> Result<Vec<Vec<Value>>, Error> {
+    let most = first_budget(tx, &steps[0], held, limits.factor)?;
+    let wanted = window.wanted();
+    let mut kept = 0u64;
+    let mut taken = Vec::new();
+    let views: Vec<View<'_>> = steps.iter().map(View::of).collect();
+    let (factor, budget) = (limits.factor, limits.budget);
+    // Where the loops hold only the first keys, each run sorted by the rest (section 8).
+    let mut runs =
+        (held.count < keys.len()).then(|| Runs::new(keys, env.collations, held.count, window));
+    let gave_up = join::rows_viewed(tx, views, fills, *env, factor, budget, Some(most), |row| {
+        if let Some(runs) = &mut runs {
+            let full = runs.push(key_values(keys, &row, env)?, row);
+            return Ok(match full {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            });
+        }
+        kept += 1;
+        if kept > window.offset {
+            taken.push(row);
+        }
+        Ok(match kept == wanted {
+            true => ControlFlow::Break(()),
+            false => ControlFlow::Continue(()),
+        })
+    })?;
+    if !gave_up {
+        return Ok(match runs {
+            Some(runs) => runs.finish(),
+            None => taken,
+        });
+    }
+    drop(taken);
+    drop(runs);
+    let (views, fills): (Vec<View<'_>>, &[Fill]) = match &held.fallback {
+        Fallback::Loops {
+            steps: fell,
+            fills: fell_fills,
+        } => {
+            let views = (fell.iter())
+                .map(|f| View {
+                    source: &steps[f.source].source,
+                    start: steps[f.source].start,
+                    read: &f.read,
+                    in_order: false,
+                })
+                .collect();
+            (views, fell_fills)
+        }
+        // The same loops, the first step's ids sorted.
+        Fallback::Same => {
+            let views = (steps.iter())
+                .map(|s| View {
+                    in_order: false,
+                    ..View::of(s)
+                })
+                .collect();
+            (views, fills)
+        }
+    };
+    let mut sorted = Held::new(keys, env.collations, Some(window));
+    join::rows_viewed(tx, views, fills, *env, factor, budget, None, |row| {
+        sorted.push(key_values(keys, &row, env)?, row);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(sorted.into_window())
+}
+
+/// How many rows the first step of loops read in their keys' order, `first`, may read
+/// before they give up (`docs/sql-ordered-reads-plan.md`, section 6): the plan's budget
+/// under the factor of a run; under a factor a test gives, the ordering table's length over
+/// it, so that 0 never gives up and `u64::MAX` gives up before the first row; one row under
+/// `budget::one_row()`.
+fn first_budget<C: Connector>(
+    tx: &Tx<C>,
+    first: &Step,
+    held: &KeysHeld,
+    factor: Factor,
+) -> Result<u64, Error> {
+    #[cfg(test)]
+    if budget::one_row() {
+        return Ok(1);
+    }
+    match factor {
+        Factor::Measured => Ok(held.budget),
+        Factor::Fixed(0) => Ok(u64::MAX),
+        Factor::Fixed(factor) => {
+            let length = match (&first.source, &first.read) {
+                (
+                    Source::Table(table, _),
+                    crate::sql::plan::Reading::Held {
+                        access: Access::Index { index, .. } | Access::Made { index, .. },
+                        ..
+                    },
+                ) => tx.index_len(table, index)?,
+                _ => 0,
+            };
+            Ok(length / factor)
+        }
+    }
 }
 
 /// The values of `keys` for `row`, from left to right.

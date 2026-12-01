@@ -22,17 +22,22 @@
 //!   once it is finished, its rows or its NULLs in place: they can drop a match, which
 //!   stays a match, and the row of NULLs.
 //! - **No recursion**: the loops are a list of frames, a step's place and its cursor.
+//! - **The first step in its index's order** (`docs/sql-ordered-reads-plan.md`, section 4):
+//!   where the plan reads the loops in their keys' order, the first step's ranges are read
+//!   in turn as the index gives their ids (the ranges last to first, backwards, for a
+//!   reverse order), each row by its id as it comes, no id gathered ([`Stream::InOrder`]);
+//!   the loops count the rows it reads, and past a budget they stop and say so.
 
 use std::ops::ControlFlow;
 
-use super::{Factor, Span, by_id, get, keeps, made, no_row, note};
+use super::{Factor, Span, bounds, by_id, get, keeps, made, no_row, note};
 use crate::magoi::{self, Connector};
 use crate::model::tables::{Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::eval::Env;
 use crate::sql::names;
 use crate::sql::plan::index::{Made, ranges_for};
-use crate::sql::plan::{Access, Fill, Range, Reading, Source, Step};
+use crate::sql::plan::{Access, Fill, Ids, Range, Reading, Source, Step};
 
 /// The bytes a held row is counted as taking: a fixed number for each value, and the
 /// bytes of a TEXT or a BLOB.
@@ -62,8 +67,87 @@ pub(super) fn rows<C: Connector>(
     budget: u64,
     mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
-    let mut loops = Loops::new(tx, steps, fills, env, factor, budget);
+    let mut loops = Loops::new(tx, views(steps), fills, env, factor, budget, u64::MAX);
     loops.run(&mut each)
+}
+
+/// Each of `steps` as it is planned ([`View::of`]). Not inlined: the frame of [`rows`],
+/// under a subquery's run at every level, does not hold the iterator.
+#[inline(never)]
+pub(super) fn views(steps: &[Step]) -> Vec<View<'_>> {
+    steps.iter().map(View::of).collect()
+}
+
+/// A step as the loops read it (`docs/sql-ordered-reads-plan.md`, section 6): its source,
+/// where its columns start in the joined row, its read, and whether its read is in its
+/// index's order, so that either a join's own steps or a fallback's reads, each borrowing
+/// its source from the join's steps, are read alike.
+#[derive(Clone, Copy)]
+pub(super) struct View<'a> {
+    pub(super) source: &'a Source,
+    pub(super) start: usize,
+    pub(super) read: &'a Reading,
+    pub(super) in_order: bool,
+}
+
+impl<'a> View<'a> {
+    /// `step` as it is planned: read in its index's order where its access says, as only
+    /// a first step's can, or a lookup's ids say, a link of a chain's (section 7).
+    pub(super) fn of(step: &'a Step) -> Self {
+        let in_order = matches!(
+            step.read,
+            Reading::Held {
+                access: Access::Index {
+                    ids: Ids::InIndexOrder | Ids::InReverseOrder,
+                    ..
+                } | Access::Made {
+                    ids: Ids::InIndexOrder | Ids::InReverseOrder,
+                    ..
+                },
+                ..
+            } | Reading::Lookup {
+                ids: Ids::InIndexOrder | Ids::InReverseOrder,
+                ..
+            }
+        );
+        View {
+            source: &step.source,
+            start: step.start,
+            read: &step.read,
+            in_order,
+        }
+    }
+}
+
+/// [`rows`] of `views`, the first step's rows read no more than `first` where given: whether
+/// the loops gave up there before `each` stopped them (`docs/sql-ordered-reads-plan.md`,
+/// section 6).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rows_viewed<C: Connector>(
+    tx: &Tx<C>,
+    views: Vec<View<'_>>,
+    fills: &[Fill],
+    env: Env<'_>,
+    factor: Factor,
+    budget: u64,
+    first: Option<u64>,
+    mut each: impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<bool, Error> {
+    let first = first.unwrap_or(u64::MAX);
+    let mut loops = Loops::new(tx, views, fills, env, factor, budget, first);
+    loops.run(&mut each)?;
+    Ok(loops.gave_up)
+}
+
+/// Whether `ranges` are one range unbounded at both ends: an index read whole.
+pub(super) fn is_whole(ranges: &[Range]) -> bool {
+    matches!(
+        ranges,
+        [Range {
+            from: std::ops::Bound::Unbounded,
+            to: std::ops::Bound::Unbounded
+        }]
+    )
 }
 
 /// The width of the joined row of `steps`.
@@ -73,8 +157,14 @@ pub(super) fn width(steps: &[Step]) -> usize {
 
 type RowsIter<'a> = Box<dyn Iterator<Item = Result<(u64, Vec<Value>), magoi::Error>> + 'a>;
 
-/// An open read of a table, giving its rows in row id order.
+type IdsIter<'a> = Box<dyn Iterator<Item = Result<u64, magoi::Error>> + 'a>;
+
+/// An open read of a table, giving its rows in row id order, or in its index's.
 enum Stream<'a> {
+    /// The rows of `ranges` of `index` in the index's order, or its reverse: each range's
+    /// ids in turn as the index gives them, each row read by its id as it comes, no id
+    /// gathered (`docs/sql-ordered-reads-plan.md`, section 4).
+    InOrder(Box<InOrder<'a>>),
     Empty,
     /// A scan: every row.
     Scan(RowsIter<'a>),
@@ -94,10 +184,52 @@ enum Stream<'a> {
     },
 }
 
-impl Stream<'_> {
-    fn next<C: Connector>(&mut self, tx: &Tx<C>) -> Result<Option<Vec<Value>>, Error> {
+/// Where a read in an index's order is: its table, the index, the ranges and whether they
+/// are read last to first, the next range's place, and the ids of the range in hand.
+struct InOrder<'a> {
+    table: &'a Table,
+    index: &'a str,
+    ranges: std::borrow::Cow<'a, [Range]>,
+    backward: bool,
+    at: usize,
+    ids: Option<IdsIter<'a>>,
+}
+
+impl<'a> InOrder<'a> {
+    /// The next row of the read, or `None` past its last range. Not inlined: a frame of its
+    /// own, under a subquery's run at every level.
+    #[inline(never)]
+    fn next<C: Connector>(&mut self, tx: &'a Tx<C>) -> Result<Option<Vec<Value>>, Error> {
+        loop {
+            if let Some(ids) = &mut self.ids {
+                match ids.next() {
+                    Some(id) => return Ok(Some(get(tx, self.table, id?)?)),
+                    None => self.ids = None,
+                }
+            }
+            if self.at == self.ranges.len() {
+                return Ok(None);
+            }
+            let range = match self.backward {
+                true => &self.ranges[self.ranges.len() - 1 - self.at],
+                false => &self.ranges[self.at],
+            };
+            self.at += 1;
+            let (from, to) = bounds(range);
+            let ids = match self.backward {
+                true => tx.index_range_rev(self.table, self.index, from, to)?,
+                false => tx.index_range(self.table, self.index, from, to)?,
+            };
+            self.ids = Some(Box::new(ids));
+        }
+    }
+}
+
+impl<'a> Stream<'a> {
+    fn next<C: Connector>(&mut self, tx: &'a Tx<C>) -> Result<Option<Vec<Value>>, Error> {
         match self {
             Stream::Empty => Ok(None),
+            Stream::InOrder(read) => read.next(tx),
             Stream::Scan(rows) => match rows.next() {
                 None => Ok(None),
                 Some(item) => {
@@ -173,7 +305,7 @@ struct Frame {
 
 struct Loops<'a, C: Connector> {
     tx: &'a Tx<C>,
-    steps: &'a [Step],
+    steps: Vec<View<'a>>,
     fills: &'a [Fill],
     env: Env<'a>,
     factor: Factor,
@@ -188,16 +320,23 @@ struct Loops<'a, C: Connector> {
     ending: Vec<Vec<usize>>,
     /// The joined row.
     row: Vec<Value>,
+    /// The most rows the first step reads before the loops give up, where given, and how
+    /// many it has read (`docs/sql-ordered-reads-plan.md`, section 6).
+    first: u64,
+    read: u64,
+    /// Whether the loops gave up at the first step's budget.
+    gave_up: bool,
 }
 
 impl<'a, C: Connector> Loops<'a, C> {
     fn new(
         tx: &'a Tx<C>,
-        steps: &'a [Step],
+        steps: Vec<View<'a>>,
         fills: &'a [Fill],
         env: Env<'a>,
         factor: Factor,
         budget: u64,
+        first: u64,
     ) -> Self {
         let states: Vec<State<'a>> = steps
             .iter()
@@ -230,6 +369,9 @@ impl<'a, C: Connector> Loops<'a, C> {
             starting,
             ending,
             row: vec![Value::Null; width],
+            first,
+            read: 0,
+            gave_up: false,
         }
     }
 
@@ -256,6 +398,9 @@ impl<'a, C: Connector> Loops<'a, C> {
                 }
                 None => {
                     if !self.next_at(frame.at)? {
+                        if self.gave_up {
+                            return Ok(());
+                        }
                         frames.pop();
                         if let Some(g) = self.starting[frame.at]
                             && !self.matched[g]
@@ -307,9 +452,8 @@ impl<'a, C: Connector> Loops<'a, C> {
 
     /// The cursor of step `q` for the outer row in hand.
     fn cursor(&mut self, q: usize) -> Result<Cursor<'a>, Error> {
-        let steps: &'a [Step] = self.steps;
-        let step = &steps[q];
-        match &step.read {
+        let (read, source): (&'a Reading, &'a Source) = (self.steps[q].read, self.steps[q].source);
+        match read {
             Reading::Held { access, filter, .. } => {
                 if q == 0 {
                     return Ok(Cursor::Stream(self.open(q, access)?));
@@ -322,8 +466,10 @@ impl<'a, C: Connector> Loops<'a, C> {
                     _ => Cursor::Stream(self.open(q, access)?),
                 })
             }
-            Reading::Lookup { index, values, .. } => {
-                let Source::Table(table, _) = &step.source else {
+            Reading::Lookup {
+                index, values, ids, ..
+            } => {
+                let Source::Table(table, _) = source else {
                     unreachable!("a system table has no index");
                 };
                 let ix = (table.indexes())
@@ -334,14 +480,44 @@ impl<'a, C: Connector> Loops<'a, C> {
                 let env = self.env;
                 match ranges_for(ix, table.columns(), values, &self.row, &env, &mut length)? {
                     Made::Nothing => Ok(Cursor::Empty),
-                    Made::Scan => Ok(Cursor::Stream(Stream::Scan(Box::new(tx.rows(table, 0)?)))),
+                    Made::Scan => {
+                        debug_assert!(!self.steps[q].in_order, "a chain's lookup made a scan");
+                        Ok(Cursor::Stream(Stream::Scan(Box::new(tx.rows(table, 0)?))))
+                    }
                     Made::Ranges(ranges) => {
-                        let stream = self.ids(q, table, index, &ranges)?;
+                        let backward = *ids == Ids::InReverseOrder;
+                        let stream = self.looked_up(q, table, index, ranges, backward)?;
                         Ok(Cursor::Stream(stream))
                     }
                 }
             }
         }
+    }
+
+    /// The rows of a lookup's `ranges` of `index` of step `q`'s `table`: in that index's
+    /// order, backwards where `backward`, for a link of a chain read so
+    /// (`docs/sql-ordered-reads-plan.md`, section 7); else sorted. Not inlined, as
+    /// [`Loops::in_order`] is not.
+    #[inline(never)]
+    fn looked_up(
+        &mut self,
+        q: usize,
+        table: &'a Table,
+        index: &'a str,
+        ranges: Vec<Range>,
+        backward: bool,
+    ) -> Result<Stream<'a>, Error> {
+        if self.steps[q].in_order {
+            return Ok(Stream::InOrder(Box::new(InOrder {
+                table,
+                index,
+                ranges: std::borrow::Cow::Owned(ranges),
+                backward,
+                at: 0,
+                ids: None,
+            })));
+        }
+        self.ids(q, table, index, &ranges)
     }
 
     /// Reads step `q` once and holds the rows its filter keeps, or, past the budget,
@@ -373,11 +549,26 @@ impl<'a, C: Connector> Loops<'a, C> {
         Ok(())
     }
 
-    /// An open read of step `q` by `access`.
-    fn open(&mut self, q: usize, access: &Access) -> Result<Stream<'a>, Error> {
+    /// An open read of step `q` by `access`: in its index's order where the step is read
+    /// so, and an index read whole whose order is not wanted a scan.
+    fn open(&mut self, q: usize, access: &'a Access) -> Result<Stream<'a>, Error> {
         let tx = self.tx;
-        let steps: &'a [Step] = self.steps;
-        match (&steps[q].source, access) {
+        let source: &'a Source = self.steps[q].source;
+        match (source, access) {
+            (
+                Source::Table(table, _),
+                Access::Index {
+                    ids: Ids::InIndexOrder | Ids::InReverseOrder,
+                    ..
+                },
+            ) => self.in_order(q, table, access),
+            (
+                Source::Table(table, _),
+                Access::Made {
+                    ids: Ids::InIndexOrder | Ids::InReverseOrder,
+                    ..
+                },
+            ) => self.made_in_order(q, table, access),
             (Source::Table(table, _), Access::Scan) => {
                 Ok(Stream::Scan(Box::new(tx.rows(table, 0)?)))
             }
@@ -408,6 +599,79 @@ impl<'a, C: Connector> Loops<'a, C> {
             ) => {
                 unreachable!("a system table and a subquery in FROM have no index")
             }
+        }
+    }
+
+    /// The read of `access`, an index's in its order, of step `q`'s `table`: in that order
+    /// where the step is read so (`docs/sql-ordered-reads-plan.md`, section 4); else, the
+    /// same loops sorted (section 6), a scan for an index read whole, or its ranges' ids
+    /// sorted. Not inlined, so that the frame of [`Loops::open`], under a subquery's run at
+    /// every level, does not hold it.
+    #[inline(never)]
+    fn in_order(
+        &mut self,
+        q: usize,
+        table: &'a Table,
+        access: &'a Access,
+    ) -> Result<Stream<'a>, Error> {
+        let Access::Index {
+            index, ranges, ids, ..
+        } = access
+        else {
+            unreachable!("an index's read");
+        };
+        if self.steps[q].in_order {
+            return Ok(Stream::InOrder(Box::new(InOrder {
+                table,
+                index,
+                ranges: std::borrow::Cow::Borrowed(ranges),
+                backward: *ids == Ids::InReverseOrder,
+                at: 0,
+                ids: None,
+            })));
+        }
+        if is_whole(ranges) {
+            return Ok(Stream::Scan(Box::new(self.tx.rows(table, 0)?)));
+        }
+        self.ids(q, table, index, ranges)
+    }
+
+    /// The read of `access`, a made read's in its index's order, of step `q`'s `table`
+    /// (`docs/sql-ordered-reads-plan.md`, section 9): its ranges made for the outer row in
+    /// hand, then read in that order where the step is read so, else sorted. The plan reads a
+    /// first step so only where its walk never makes a scan. Not inlined, as
+    /// [`Loops::in_order`] is not.
+    #[inline(never)]
+    fn made_in_order(
+        &mut self,
+        q: usize,
+        table: &'a Table,
+        access: &'a Access,
+    ) -> Result<Stream<'a>, Error> {
+        let Access::Made {
+            index, values, ids, ..
+        } = access
+        else {
+            unreachable!("a made read");
+        };
+        let env = self.env;
+        match made(self.tx, table, index, values, &self.row, &env)? {
+            Made::Nothing => Ok(Stream::Empty),
+            Made::Scan => {
+                debug_assert!(!self.steps[q].in_order, "a made read in order made a scan");
+                Ok(Stream::Scan(Box::new(self.tx.rows(table, 0)?)))
+            }
+            Made::Ranges(ranges) if self.steps[q].in_order => {
+                Ok(Stream::InOrder(Box::new(InOrder {
+                    table,
+                    index,
+                    ranges: std::borrow::Cow::Owned(ranges),
+                    backward: *ids == Ids::InReverseOrder,
+                    at: 0,
+                    ids: None,
+                })))
+            }
+            Made::Ranges(ranges) => self.ids(q, table, index, &ranges),
         }
     }
 
@@ -479,9 +743,10 @@ impl<'a, C: Connector> Loops<'a, C> {
     }
 
     /// The next row of step `q` that its conjuncts keep, and that the groups ending at
-    /// it keep, written into the joined row; `false` when it has no more.
+    /// it keep, written into the joined row; `false` when it has no more, or, the first step
+    /// at its budget, when the loops give up.
     fn next_at(&mut self, q: usize) -> Result<bool, Error> {
-        let (filter, joining) = match &self.steps[q].read {
+        let (filter, joining) = match self.steps[q].read {
             Reading::Held {
                 filter, joining, ..
             }
@@ -490,6 +755,13 @@ impl<'a, C: Connector> Loops<'a, C> {
             } => (filter.as_ref(), joining.as_ref()),
         };
         'rows: loop {
+            if q == 0 {
+                if self.read >= self.first {
+                    self.gave_up = true;
+                    return Ok(false);
+                }
+                self.read += 1;
+            }
             let state = &mut self.states[q];
             let (values, filtered) = match &mut state.cursor {
                 Cursor::Empty => return Ok(false),

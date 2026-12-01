@@ -1385,6 +1385,128 @@ fn tuned_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
     }
 }
 
+/// The ordered-reads plan's shapes (`docs/sql-ordered-reads-plan.md`, section 16), on `ct`,
+/// each nested `n` deep through an `IN` (`SQL_DEPTH_NEST` gives `n`, 15 by default): a join
+/// read in its keys' order; a made read in its index's order, each level correlated on the
+/// one around it, a scalar (a range on `j` beside, so that the rule's index is `ct_ij`); a compound whose arms take its tail; and a grouping read in its keys'
+/// order.
+fn in_order_statements() -> Vec<(&'static str, usize, String)> {
+    let n = std::env::var("SQL_DEPTH_NEST")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(15);
+    let mut out = Vec::new();
+    let mut q = "SELECT a.id FROM ct a JOIN ct b ON b.id = a.id WHERE a.i = 0 ORDER BY a.j LIMIT 3"
+        .to_string();
+    for _ in 1..n {
+        q = format!(
+            "SELECT a.id FROM ct a JOIN ct b ON b.id = a.id WHERE a.i = 0 AND a.id + 0 IN ({q}) \
+             ORDER BY a.j LIMIT 3"
+        );
+    }
+    out.push(("in order: a join nested", n, q));
+    // A scalar subquery each level, its answer kept by its captured value alone (an `IN`'s is
+    // kept by its operand too, and would run again for every row); as deep as the parser
+    // takes (12, each level in a comparison and a chain of `AND`), and no more than 11: 12
+    // levels overflow the run on 448 KiB, with the plan's sections on and with them off.
+    let made = |n: usize| {
+        let mut q = format!(
+            "(SELECT c{n}.id FROM ct c{n} WHERE c{n}.i = c{}.i AND c{n}.j >= 0 \
+             ORDER BY c{n}.j LIMIT 1)",
+            n - 1
+        );
+        for k in (1..n).rev() {
+            q = format!(
+                "(SELECT c{k}.id FROM ct c{k} WHERE c{k}.i = c{}.i AND c{k}.j >= 0 \
+                 AND c{k}.id + 0 >= {q} ORDER BY c{k}.j LIMIT 1)",
+                k - 1
+            );
+        }
+        format!("SELECT c0.id FROM ct c0 WHERE c0.i = 0 AND c0.id + 0 >= {q} LIMIT 2")
+    };
+    let deep = (1..=n.min(11))
+        .rev()
+        .find(|&m| sql::prepare(&made(m)).is_ok())
+        .expect("one level parses");
+    out.push((
+        "in order: a made read nested, each correlated on the one around it",
+        deep,
+        made(deep),
+    ));
+    // No more than 13 deep: 14 levels of arms read in order under their tails overflow the run
+    // on 448 KiB, where with the section off (`InOrder::arms`) 14 pass and 15 overflow.
+    let arms = n.min(13);
+    let mut q = "SELECT j AS k FROM ct WHERE i = 0 UNION ALL SELECT j FROM ct WHERE i = 1 \
+                 ORDER BY k LIMIT 3"
+        .to_string();
+    for _ in 1..arms {
+        q = format!(
+            "SELECT j AS k FROM ct WHERE i = 0 AND id + 0 IN ({q}) UNION ALL \
+             SELECT j FROM ct WHERE i = 1 ORDER BY k LIMIT 3"
+        );
+    }
+    out.push((
+        "in order: a compound's arms nested, each taking its tail",
+        arms,
+        q,
+    ));
+    // No more than 12 deep: 13 levels of groupings overflow the run on 448 KiB, read in order;
+    // with the section off (`InOrder::groups`), the map's, 12 already overflow.
+    let groups = n.min(12);
+    let mut q = "SELECT j FROM ct WHERE i = 0 GROUP BY j LIMIT 3".to_string();
+    for _ in 1..groups {
+        q = format!("SELECT j FROM ct WHERE i = 0 AND id + 0 IN ({q}) GROUP BY j LIMIT 3");
+    }
+    out.push(("in order: a grouping nested", groups, q));
+    out
+}
+
+/// Plans each of `statements` in `tx` with every read in order taken that the keys allow (the
+/// margin off: `docs/sql-ordered-reads-plan.md`, section 16), each asserted to read in an
+/// index's order, writes it, runs it under the one-row budget that reads every fallback,
+/// and plans it under `EXPLAIN ESTIMATE`. A pass of its own after [`tuned_all`].
+fn in_order_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::plan::{Choices, InOrder};
+    let choices = Choices {
+        in_order: Some(InOrder {
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE in order");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        assert!(
+            format!("{plan:?}").contains("InIndexOrder"),
+            "{what}: not read in order"
+        );
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE in order run");
+        }
+        let was = crate::sql::exec::order::budget::set(true);
+        let ran = crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX);
+        crate::sql::exec::order::budget::set(was);
+        ran.unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE in order estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan_with(tx, &explained, &Params::new(), &choices)
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Binds each query of `statements` in `tx` alone, its reads not chosen
 /// (`docs/sql-planner-form-plan.md`, section 12): what is known of its rows (`known::of`,
 /// which recurses once a level of subqueries in `FROM`), and each expression of its block,
@@ -1522,6 +1644,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let counted = counted_statements();
     let forced = forced_statements();
     let tuned = tuned_statements();
+    let in_order = in_order_statements();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
     // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
@@ -1779,6 +1902,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 analysed_all(&mut tx, &counted);
                 forced_all(&mut tx, &forced);
                 tuned_all(&mut tx, &tuned);
+                in_order_all(&mut tx, &in_order);
             })
             .unwrap()
             .join()

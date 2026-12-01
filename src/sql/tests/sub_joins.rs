@@ -9,7 +9,7 @@ use super::support::{Sim, check_text, plan_with, query, rows_with, run, setup_ta
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::WALK_FACTOR;
 use crate::sql::exec::note::{self, RULES, Rule};
-use crate::sql::plan::{Choices, LoopOrder, Reads, Rewrites, Weigh};
+use crate::sql::plan::{Choices, InOrder, LoopOrder, Reads, Rewrites, Weigh};
 
 /// The tables of the plan's section 22: `users`, `orders` and `notes`, a NULL in
 /// `notes.user_id` and in `users.age`, an index on `users.age` and on `orders (user_id,
@@ -376,9 +376,6 @@ fn what_turns_a_subquery_away() {
         // Rule 13: a conjunct that can fail inside a group, after the subquery's table.
         "SELECT u.id FROM users u LEFT JOIN orders o ON o.user_id = u.id AND 10 / o.at > 0 \
          WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id)",
-        // Rule 14: one table with sort keys and a window.
-        "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id) \
-         ORDER BY u.id LIMIT 2",
         // An aggregate: grouped by a key, a `HAVING`, a `DISTINCT`, a bare column beside
         // the aggregate, an argument that can fail, an INTEGER `sum`, a `sum` of an
         // expression, no aggregate.
@@ -399,6 +396,19 @@ fn what_turns_a_subquery_away() {
     ] {
         stays(&mut tx, text);
     }
+    // Rule 14: one table with sort keys and a window, with `docs/sql-ordered-reads-plan.md`'s
+    // section 13 off (`tests/in_order.rs` holds the rule as that section lifts it).
+    let text = "SELECT u.id FROM users u WHERE EXISTS (SELECT 1 FROM notes n \
+                WHERE n.user_id = u.id) ORDER BY u.id LIMIT 2";
+    let off = Choices {
+        in_order: Some(InOrder {
+            sorted_blocks: false,
+            ..InOrder::ALL
+        }),
+        ..always()
+    };
+    let (got, fired) = planned(&tx, text, &off);
+    assert_eq!(made(&fired), [0, 0, 0], "{text}\n{got}");
 }
 
 /// The copy (section 3): the subquery as its own pass left it, a sort key it does not read

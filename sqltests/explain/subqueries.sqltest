@@ -334,3 +334,33 @@ test carried-in {
         'output: a INTEGER = t.a, v REAL = d.v, one INTEGER = d.one'
     }
 }
+
+# A made read in its index's order (docs/sql-ordered-reads-plan.md, section 9): under an
+# ORDER BY and a LIMIT whose keys the index holds past the column a captured value holds to
+# a point, the latest row of each outer row read backwards, one row by id; on a table not
+# analysed, by the rule, the executor's budget alone.
+
+setup latest {
+    CREATE TABLE w (id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, at INTEGER, total INTEGER);
+    CREATE INDEX p_k_at ON p (k, at);
+    INSERT INTO w VALUES (1, 'a'), (2, 'b');
+    INSERT INTO p VALUES (1, 1, 10, 5), (2, 1, 20, 6), (3, 2, 30, 7);
+}
+
+@setup latest
+test a-made-read-in-order {
+    EXPLAIN SELECT id, (SELECT total FROM p WHERE p.k = w.id ORDER BY at DESC LIMIT 1) FROM w;
+    @columns plan TEXT
+    @rows ordered {
+        'scan w'
+        'output: id INTEGER = id, "(SELECT total FROM p WHERE p.k = w.id ORDER BY at DESC LIMIT 1)" INTEGER = (subquery 0)'
+        '  subquery 0, run for each row'
+        '    limit 1'
+        '      sort at DESC'
+        '        search p'
+        '          index p_k_at, made when the read opens: k = outer(id)'
+        '          ids: reverse index order'
+        '    output: total INTEGER = total'
+    }
+}

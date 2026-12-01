@@ -35,6 +35,16 @@
 //!   inner table a subquery in `FROM` (`(SELECT * FROM k2) s`), under the default and with
 //!   the section off, their rows the reference's of the same text wherever both run; the
 //!   statements merged into a run, above zero.
+//!
+//! **Section 13's blocks** (`docs/sql-ordered-reads-plan.md`, sections 13 and 17), a test of
+//! their own, drawn by a generator of its own: a block of `k1` alone with sort keys that order
+//! every row (`a.id` last) and a window, one or two correlated subqueries of the forms above,
+//! in its `WHERE` or its items; as chosen (rule 14 lifted) at three factors, the table's and
+//! under the one-row budget, with the rule as it was (`InOrder::sorted_blocks` off) and with
+//! its heuristic off, each the reference's sequence wherever both run; the statements a
+//! subquery of was made a join, above zero. These tables are short, so a read in the keys'
+//! order is past the executor's budget and the block sorts whatever is done (the rule's
+//! lifting outright); `tests/in_order.rs`'s `rule_14_lifted` holds the other case.
 
 use super::proof_oracle;
 use super::support::{
@@ -43,7 +53,7 @@ use super::support::{
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
-use crate::sql::plan::{Choices, LoopOrder, Reads, Rewrites, Tuning, Weigh};
+use crate::sql::plan::{Choices, InOrder, LoopOrder, Reads, Rewrites, Tuning, Weigh};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -594,4 +604,102 @@ fn subqueries_made_joins_give_the_references_rows() {
         "{untuned_ran} runs with no section on, {measured_ran} at the table's length"
     );
     facts.require("subjoin_oracle", &[]);
+}
+
+/// Section 13's blocks (`docs/sql-ordered-reads-plan.md`, sections 13 and 17): see the module's
+/// documentation.
+#[test]
+fn section_13s_blocks_give_the_references_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_subjoin_oracle_rule_14");
+    let mut tx = db.begin().unwrap();
+    proof_oracle::tables(&mut tx);
+    let mut rng = Rng::new(0x5345_4331_3133);
+    let outer = [
+        ("a.id", true),
+        ("a.x", false),
+        ("a.u", false),
+        ("a.a", true),
+        ("a.b", true),
+    ];
+    let reference = Choices {
+        order: LoopOrder::Written,
+        reads: Reads::Held,
+        ..Choices::default()
+    };
+    let with = |in_order: InOrder| Choices {
+        in_order: Some(in_order),
+        ..Choices::default()
+    };
+    let as_it_was = with(InOrder {
+        sorted_blocks: false,
+        ..InOrder::ALL
+    });
+    let unexpected = with(InOrder {
+        runs_expected: false,
+        ..InOrder::ALL
+    });
+    let (mut ran, mut made, mut chosen_failed) = (0u64, 0u64, 0u64);
+    for _ in 0..200 {
+        let mut items = vec!["a.id AS r0".to_string()];
+        let mut conjuncts = Vec::new();
+        for _ in 0..1 + rng.below(2) {
+            match rng.below(3) {
+                0 => items.push(format!(
+                    "{} AS r{}",
+                    scalar_form(&mut rng, &outer),
+                    items.len()
+                )),
+                _ => conjuncts.push(conjunct_form(&mut rng, &outer)),
+            }
+        }
+        let keys = pick(
+            &mut rng,
+            &["a.id", "a.x, a.id", "a.a DESC, a.id", "a.b, a.x, a.id"],
+        );
+        let mut text = format!("SELECT {} FROM k1 a", items.join(", "));
+        if !conjuncts.is_empty() {
+            text.push_str(&format!(" WHERE {}", conjuncts.join(" AND ")));
+        }
+        text.push_str(&format!(" ORDER BY {keys} LIMIT {}", 1 + rng.below(5)));
+        let (want, _) = rows(&mut tx, &text, &reference, 0);
+        let Ok(want) = want else {
+            continue;
+        };
+        ran += 1;
+        let mut held = |got: Result<Vec<Vec<Value>>, Error>, how: &str| match got {
+            Ok(got) => assert_eq!(got, want, "{text}: {how}"),
+            Err(_) => chosen_failed += 1,
+        };
+        for factor in [
+            Factor::Fixed(0),
+            Factor::Fixed(WALK_FACTOR),
+            Factor::Fixed(u64::MAX),
+            Factor::Measured,
+        ] {
+            let (got, fired) = rows(&mut tx, &text, &Choices::default(), factor);
+            if factor == Factor::Fixed(0) {
+                made += u64::from(made_joins(&fired));
+            }
+            held(got, &format!("as chosen at {factor:?}"));
+        }
+        let was = exec::order::budget::set(true);
+        let (got, _) = rows(&mut tx, &text, &Choices::default(), 0);
+        exec::order::budget::set(was);
+        held(got, "under the one-row budget");
+        let (got, fired) = rows(&mut tx, &text, &as_it_was, WALK_FACTOR);
+        assert!(
+            !made_joins(&fired),
+            "{text}: the rule as it was made a join"
+        );
+        held(got, "the rule as it was");
+        let (got, _) = rows(&mut tx, &text, &unexpected, WALK_FACTOR);
+        held(got, "the heuristic off");
+    }
+    eprintln!(
+        "subjoin_oracle, section 13: {ran} ran, {made} made joins, {chosen_failed} failed \
+         where the reference ran"
+    );
+    // A select item's subquery of a block that sorts whatever is never made a join (gate 2):
+    // fewer are made than the conjuncts' alone would give.
+    assert!(ran > 150 && made > 10, "{ran} ran, {made} made joins");
 }

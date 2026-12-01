@@ -35,7 +35,7 @@ pub(super) fn pass(choices: &Choices, block: &mut Block) {
     merged(block);
     shared(block);
     distinct(block);
-    if keys(block) {
+    if keys(block, choices.in_order().groups) {
         dropped(choices, block);
     }
 }
@@ -168,9 +168,12 @@ fn distinct(block: &mut Block) {
 ///
 /// A block of one source whose keys all went, which neither groups nor is a `SELECT
 /// DISTINCT`, is marked to read in row id order: the order the sort read its rows in and
-/// left its ties in. Whether a key went.
+/// left its ties in. Where `backward`, keys left that are every key of the `GROUP BY` (a
+/// constant passed over), in order and all descending, are dropped too, and the groups
+/// given last to first (`Group::backward`, `docs/sql-ordered-reads-plan.md`, section 12):
+/// the groups differ in their keys, so it is the sort's sequence. Whether a key went.
 #[inline(never)]
-fn keys(block: &mut Block) -> bool {
+fn keys(block: &mut Block, backward: bool) -> bool {
     if block.order.is_empty() {
         return false;
     }
@@ -186,6 +189,7 @@ fn keys(block: &mut Block) -> bool {
     // The places of the keys kept: a key is never cloned, its value as tall as an
     // expression bound twice.
     let mut kept: Vec<usize> = Vec::new();
+    let mut reversed = false;
     if !row.single && !group.is_some_and(|g| g.keys.is_empty()) {
         for (i, key) in order.iter().enumerate() {
             let p = bare(&key.value);
@@ -239,8 +243,22 @@ fn keys(block: &mut Block) -> bool {
             }
             _ => false,
         };
+        // Every key of the `GROUP BY`, all descending: the groups read backwards.
+        let descending = left().all(|k| k.descending);
+        let every = match (&block.distinct, group) {
+            (None, Some(g)) if backward && descending && !kept.is_empty() => {
+                let firsts: Vec<&Key> = g.keys.iter().filter(|k| !k.value.is_const()).collect();
+                kept.len() == firsts.len()
+                    && (left().zip(firsts))
+                        .all(|(k, g)| k.collation == g.collation && k.value.alike(&g.value))
+            }
+            _ => false,
+        };
         if ascending && sorted {
             kept.clear();
+        } else if every {
+            kept.clear();
+            reversed = true;
         }
     }
     if kept.len() == order.len() {
@@ -248,6 +266,9 @@ fn keys(block: &mut Block) -> bool {
     }
     note::fired(Rule::Keys);
     drop(scope);
+    if reversed && let Some(group) = &mut block.group {
+        group.backward = true;
+    }
     let mut i = 0;
     block.order.retain(|_| {
         let keep = kept.contains(&i);

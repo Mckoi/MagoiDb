@@ -259,6 +259,71 @@ pub(in crate::sql) fn picks<C: Connector>(
     Ok(picks)
 }
 
+/// The read of the source at `s` through `index` over its own conjuncts, a second pick of
+/// it (`docs/sql-ordered-reads-plan.md`, section 4), in `tx`: the index's candidate among
+/// `index::candidates` over them, its ranges counted where the table is counted and its rows
+/// from statistics where it is analysed, as [`pick`] gives any candidate's; or, where the
+/// index takes none of them, the index read whole, one range of no columns, no count. `None`
+/// for a source that is no table of the partition, and for a made read, whose index the
+/// rule picks. Not inlined: it sits under every level of subqueries.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::sql) fn ordering<C: Connector>(
+    tx: &Tx<C>,
+    choices: &Choices,
+    sources: &[Source],
+    starts: &[usize],
+    own: Own<'_>,
+    numbers: &Numbers,
+    collations: &Collations,
+    (s, index): (usize, &str),
+) -> Result<Option<OwnRead>, Error> {
+    let Source::Table(table, _) = &sources[s] else {
+        return Ok(None);
+    };
+    let list: Vec<&Bound> = own.own[s].iter().map(|&i| own.conjuncts[i]).collect();
+    if index::made_looked(table, starts[s], collations, &list).is_some() {
+        return Ok(None);
+    }
+    let candidates = index::candidates(table, starts[s], collations, &list);
+    let Some(candidate) = candidates.into_iter().find(|c| c.index == index) else {
+        return Ok(Some(OwnRead {
+            index: index.to_string(),
+            answered: Vec::new(),
+            points: Vec::new(),
+            ranges: 1,
+            columns: 0,
+            unique: false,
+            count: None,
+            pointed: None,
+        }));
+    };
+    let guess = Guess::new(
+        sources,
+        starts,
+        &numbers.lengths,
+        &numbers.statistics,
+        collations,
+        numbers.tuning,
+    );
+    let families: Vec<Option<usize>> = own.own[s].iter().map(|&i| own.families[i]).collect();
+    let at = Among {
+        table,
+        start: starts[s],
+        list: &list,
+        families: &families,
+        candidates: std::slice::from_ref(&candidate),
+        keep: true,
+    };
+    let length = numbers.lengths[s];
+    let (mut read, _, _) = pick(tx, choices, at, length, &guess, s, collations)?;
+    read.answered = read.answered.iter().map(|&a| own.own[s][a]).collect();
+    if let Some(pointed) = &mut read.pointed {
+        pointed.answered = pointed.answered.iter().map(|&a| own.own[s][a]).collect();
+    }
+    Ok(Some(read))
+}
+
 /// What one table's read is picked among: the table, where its columns start in the row
 /// the conjuncts read, its own conjuncts and each one's family, and its candidates over
 /// them, best first by the rule; and whether the caller keeps a count the pick does not

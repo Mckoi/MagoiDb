@@ -1,7 +1,9 @@
 //! The counts plan's measurement, part two (`docs/sql-counts-plan.md`, section 9), the
 //! statistics plan's, part three (`docs/sql-statistics-plan.md`, section 9), and the
 //! subquery-joins plan's, part four (`docs/sql-subquery-joins-plan.md`, section 20), and the
-//! heuristics plan's, part five (`docs/sql-heuristics-plan.md`, section 10), at the end. Part two: each
+//! heuristics plan's, part five (`docs/sql-heuristics-plan.md`, section 10), and part six, and
+//! the ordered-reads plan's, part seven (`docs/sql-ordered-reads-plan.md`, section 18), at
+//! the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -23,7 +25,7 @@ use crate::magoi::{LocalConfig, LocalConnector, Magoi, TreeCaps};
 use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
-use crate::sql::plan::{Choices, Counts, LoopOrder, Pick, Reads, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, Pick, Reads, Tuning};
 use crate::sql::{self, Params};
 
 /// The rounds each statement is run in.
@@ -2772,6 +2774,632 @@ fn sql_costs_part_six() {
                 if n * ratio <= 10_000_000 {
                     four_six(n, ratio);
                 }
+            }
+        }
+    }
+}
+
+/// Part seven's ways of a statement (`docs/sql-ordered-reads-plan.md`, section 18): as chosen,
+/// with each section and heuristic named in `off` taken out, and with the read in order forced
+/// (the margin off).
+fn ways_seven(off: &[(&str, InOrder)]) -> Vec<WaySix> {
+    let mut ways = vec![WaySix::chosen()];
+    for (name, in_order) in off {
+        ways.push(WaySix::new(
+            name,
+            Choices {
+                in_order: Some(*in_order),
+                ..Choices::default()
+            },
+        ));
+    }
+    ways.push(WaySix::new(
+        "forced",
+        Choices {
+            in_order: Some(InOrder {
+                margin: false,
+                ..InOrder::ALL
+            }),
+            ..Choices::default()
+        },
+    ));
+    ways.push(WaySix::new(
+        "plan off",
+        Choices {
+            in_order: Some(InOrder::NONE),
+            ..Choices::default()
+        },
+    ));
+    ways
+}
+
+/// `InOrder::ALL` with `change` made.
+fn all_but(change: impl FnOnce(&mut InOrder)) -> InOrder {
+    let mut in_order = InOrder::ALL;
+    change(&mut in_order);
+    in_order
+}
+
+/// Part seven's tables at `n` orders (`docs/sql-ordered-reads-plan.md`, section 18, A):
+/// `users` of `n / 100` rows (`city` of 50 values, `d10` 1 in 10); `orders` of `n`, 100 a user
+/// spread over the table (`user_id` the id modulo the users), `at` the id, `far` 1 for the last
+/// hundredth of the users' orders, `d10` and `d1000` 0 one time in 10 and in 1,000, an index on
+/// `(user_id, at)`, on `at`, and on each of `far`, `d10` and `d1000`, so that their shares are
+/// counted or analysed and only their place in the order is against the read; `runs` of `n`, `r10` in runs of 10 and `r10k` of 10,000, an
+/// index on each, `x` a shuffle; `made` of `n`, `g10` and `g1000` of 10 and 1,000 rows a
+/// value, an index on `(g10, at)` and on `(g1000, at)`, `d1000` as `orders`'.
+fn load_seven(db: &Db<LocalConnector>, n: u64) {
+    let users = (n / 100).max(1);
+    let mut tx = db.begin().unwrap();
+    let def = |name, columns: &[Column], indexes: &[Index]| -> (String, Vec<Column>, Vec<Index>) {
+        let _: &str = name;
+        (name.to_string(), columns.to_vec(), indexes.to_vec())
+    };
+    let shuffled = |i: u64| i * 7_919 % n;
+    let tables = [
+        (
+            def(
+                "users",
+                &[int("id"), int("city"), int("d10")],
+                &[Index::primary("users_pkey", &["id"])],
+            ),
+            (1..=users)
+                .map(|i| vec![i, i % 50, u64::from(i % 10 == 0)])
+                .collect::<Vec<_>>(),
+        ),
+        (
+            def(
+                "orders",
+                &[
+                    int("id"),
+                    int("user_id"),
+                    int("at"),
+                    int("far"),
+                    int("d10"),
+                    int("d1000"),
+                ],
+                &[
+                    Index::primary("orders_pkey", &["id"]),
+                    Index::new("orders_user", &["user_id", "at"]),
+                    Index::new("orders_at", &["at"]),
+                    Index::new("orders_far", &["far"]),
+                    Index::new("orders_d10", &["d10"]),
+                    Index::new("orders_d1000", &["d1000"]),
+                ],
+            ),
+            (1..=n)
+                .map(|i| {
+                    let user = i % users + 1;
+                    vec![
+                        i,
+                        user,
+                        i,
+                        u64::from(user > users - users / 100),
+                        u64::from(i % 10 != 0),
+                        u64::from(i % 1_000 != 0),
+                    ]
+                })
+                .collect(),
+        ),
+        (
+            def(
+                "runs",
+                &[int("id"), int("r10"), int("r10k"), int("x")],
+                &[
+                    Index::primary("runs_pkey", &["id"]),
+                    Index::new("runs_r10", &["r10"]),
+                    Index::new("runs_r10k", &["r10k"]),
+                ],
+            ),
+            (1..=n)
+                .map(|i| vec![i, i / 10, i / 10_000, shuffled(i)])
+                .collect(),
+        ),
+        (
+            def(
+                "made",
+                &[int("id"), int("g10"), int("g1000"), int("at"), int("d1000")],
+                &[
+                    Index::primary("made_pkey", &["id"]),
+                    Index::new("made_g10", &["g10", "at"]),
+                    Index::new("made_g1000", &["g1000", "at"]),
+                ],
+            ),
+            (1..=n)
+                .map(|i| {
+                    vec![
+                        i,
+                        i % (n / 10),
+                        i % (n / 1_000).max(1),
+                        i,
+                        u64::from(i % 1_000 != 0),
+                    ]
+                })
+                .collect(),
+        ),
+    ];
+    for ((name, columns, indexes), rows) in tables {
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        let rows = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| Value::Integer(v as i64)).collect());
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Part seven, A (`docs/sql-ordered-reads-plan.md`, section 18), at `n` orders, its tables
+/// analysed where `analysed`: each statement as chosen, with its section or heuristic off,
+/// forced, and with the plan off.
+fn seven_a(n: u64, analysed: bool) {
+    let label = if analysed { "analysed" } else { "not analysed" };
+    let (dir, magoi, db) = system_six(&format!("seven-{n}-{label}"));
+    let started = Instant::now();
+    load_seven(&db, n);
+    if analysed {
+        analyze_six(&db);
+    }
+    println!();
+    println!(
+        "== part seven, A, {n} orders, {label}, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "orders", n);
+    let joins = || {
+        ways_seven(&[(
+            "joins off",
+            all_but(|o| {
+                o.joins = false;
+            }),
+        )])
+    };
+    // A join with keys on the first table: near the start of the order, at three windows.
+    for limit in [1, 10, 1_000] {
+        let text = format!(
+            "SELECT u.id, o.at FROM users u JOIN orders o ON o.user_id = u.id \
+             ORDER BY u.id LIMIT {limit}"
+        );
+        measure_six(
+            &db,
+            &format!("join, near, LIMIT {limit}"),
+            &text,
+            &joins(),
+            unit,
+        );
+    }
+    // The far end: the users whose orders the `WHERE` keeps come last in the order.
+    let text = "SELECT u.id, o.at FROM users u JOIN orders o ON o.user_id = u.id \
+                WHERE o.far = 1 ORDER BY u.id LIMIT 10";
+    measure_six(&db, "join, the far end", text, &joins(), unit);
+    // A `WHERE` on the other table keeping 1 in 10 and 1 in 1,000.
+    for column in ["d10", "d1000"] {
+        let text = format!(
+            "SELECT u.id, o.at FROM users u JOIN orders o ON o.user_id = u.id \
+             WHERE o.{column} = 0 ORDER BY u.id LIMIT 10"
+        );
+        measure_six(&db, &format!("join, {column}"), &text, &joins(), unit);
+    }
+    // A conjunct that holds a subquery, near and at the far end: the same loops sorted as
+    // the fallback, and with the heuristic off, sorted.
+    let same = || {
+        ways_seven(&[(
+            "same loops off",
+            all_but(|o| {
+                o.same_loops = false;
+            }),
+        )])
+    };
+    for (where_, label) in [("", "near"), ("o.far = 1 AND ", "the far end")] {
+        let text = format!(
+            "SELECT u.id, o.at FROM users u JOIN orders o ON o.user_id = u.id \
+             WHERE {where_}(SELECT count(*) FROM users v WHERE v.id = o.user_id \
+             AND v.d10 = u.d10) > 0 ORDER BY u.id LIMIT 10"
+        );
+        measure_six(
+            &db,
+            &format!("join with a subquery, {label}"),
+            &text,
+            &same(),
+            unit,
+        );
+    }
+    // An index that holds the first keys: runs of 10 and of 10,000 (the guess right and
+    // wrong where not analysed).
+    let runs = || {
+        ways_seven(&[
+            (
+                "runs off",
+                all_but(|o| {
+                    o.runs = false;
+                }),
+            ),
+            (
+                "guesses off",
+                all_but(|o| {
+                    o.guesses = false;
+                }),
+            ),
+        ])
+    };
+    for column in ["r10", "r10k"] {
+        let text = format!("SELECT id FROM runs ORDER BY {column}, x LIMIT 10");
+        measure_six(&db, &format!("first keys, {column}"), &text, &runs(), unit);
+    }
+    // A made read under a captured value, 10 and 1,000 rows a value, its filter keeping
+    // every row and one in a thousand.
+    let made = || {
+        ways_seven(&[
+            (
+                "made off",
+                all_but(|o| {
+                    o.made = false;
+                }),
+            ),
+            (
+                "weighing off",
+                all_but(|o| {
+                    o.made_weighed = false;
+                }),
+            ),
+        ])
+    };
+    for column in ["g10", "g1000"] {
+        for filter in ["", " AND m.d1000 = 0"] {
+            let text = format!(
+                "SELECT u.id, (SELECT m.at FROM made m WHERE m.{column} = u.id{filter} \
+                 ORDER BY m.at DESC LIMIT 1) FROM users u WHERE u.id <= 100"
+            );
+            let label = format!(
+                "made read, {column}{}",
+                if filter.is_empty() { "" } else { ", filtered" }
+            );
+            measure_six(&db, &label, &text, &made(), unit);
+        }
+    }
+    // The carry-on at the far end: the rule's read in `at`'s order (the heuristics plan's
+    // margin off) giving up at `n / factor` rows, carried on and starting again.
+    let carried = |carried: bool| {
+        WaySix::new(
+            if carried { "carried" } else { "started again" },
+            Choices {
+                tuning: Some(Tuning {
+                    ordered: false,
+                    ..Tuning::ALL
+                }),
+                in_order: Some(all_but(|o| o.carried = carried)),
+                ..Choices::default()
+            },
+        )
+    };
+    let text = "SELECT id FROM orders WHERE far = 1 AND at > 0 ORDER BY at LIMIT 10";
+    let ways = [WaySix::chosen(), carried(true), carried(false)];
+    measure_six(&db, "the carry-on, the far end", text, &ways, unit);
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A table of part seven, B: its name, columns and indexes, and its rows.
+type TableSeven = (String, Vec<Column>, Vec<Index>, Vec<Vec<u64>>);
+
+/// Part seven's tables for B at `n` rows (`docs/sql-ordered-reads-plan.md`, section 18, B):
+/// `lines` of `n`, `k1`, `k10`, `k100` and `k1000` each a key of that many rows spread over
+/// the table, `at` a shuffle of the ids (so that a key's rows in `at`'s order are not in id
+/// order), `v` the id modulo 1,000, an index on each key with `at` and one on `at`; `c1` to
+/// `c1000`, a key's table, `n` over its rows, `code` a shuffle of the ids, NOT NULL and
+/// unique; `grouped` of `n`, `g1`, `g100` and `g10k` of groups of 1, 100 and 10,000 rows side
+/// by side, `g100s` and `g10ks` the same sizes spread over the table, an index on each;
+/// `outer_t` of `n / 10`, `s` and `u` shuffles of the ids, an index on `s` alone, `k` of two
+/// rows a value (no key, `n / 20` values), `v` of 10 values; `inner_t` of `n / 10`, `r` and
+/// `q` the outer ids spread, an index on `r` alone, `w` of 10 values.
+fn load_seven_b(db: &Db<LocalConnector>, n: u64) {
+    let mut tx = db.begin().unwrap();
+    let small = (n / 10).max(1);
+    let shuffle = |i: u64, m: u64| i * 7_919 % m + 1;
+    let mut tables: Vec<TableSeven> = Vec::new();
+    tables.push((
+        "lines".to_string(),
+        ["id", "k1", "k10", "k100", "k1000", "at", "v"]
+            .map(int)
+            .to_vec(),
+        vec![
+            Index::primary("lines_pkey", &["id"]),
+            Index::new("lines_k1", &["k1", "at"]),
+            Index::new("lines_k10", &["k10", "at"]),
+            Index::new("lines_k100", &["k100", "at"]),
+            Index::new("lines_k1000", &["k1000", "at"]),
+            Index::new("lines_at", &["at"]),
+        ],
+        (1..=n)
+            .map(|i| {
+                let key = |per: u64| i % (n / per).max(1) + 1;
+                vec![
+                    i,
+                    key(1),
+                    key(10),
+                    key(100),
+                    key(1_000),
+                    shuffle(i, n),
+                    i % 1_000,
+                ]
+            })
+            .collect(),
+    ));
+    for per in [1, 10, 100, 1_000] {
+        let keys = (n / per).max(1);
+        let name = format!("c{per}");
+        tables.push((
+            name.clone(),
+            vec![int("id"), int("code")],
+            vec![
+                Index::primary(format!("{name}_pkey"), &["id"]),
+                Index::new(format!("{name}_code"), &["code"]).unique(),
+            ],
+            (1..=keys).map(|i| vec![i, shuffle(i, keys)]).collect(),
+        ));
+    }
+    tables.push((
+        "grouped".to_string(),
+        ["id", "g1", "g100", "g10k", "g100s", "g10ks", "v"]
+            .map(int)
+            .to_vec(),
+        vec![
+            Index::primary("grouped_pkey", &["id"]),
+            Index::new("grouped_g1", &["g1"]),
+            Index::new("grouped_g100", &["g100"]),
+            Index::new("grouped_g10k", &["g10k"]),
+            Index::new("grouped_g100s", &["g100s"]),
+            Index::new("grouped_g10ks", &["g10ks"]),
+        ],
+        (1..=n)
+            .map(|i| {
+                let spread = |per: u64| i % (n / per).max(1);
+                vec![
+                    i,
+                    i,
+                    i / 100,
+                    i / 10_000,
+                    spread(100),
+                    spread(10_000),
+                    i % 97,
+                ]
+            })
+            .collect(),
+    ));
+    tables.push((
+        "outer_t".to_string(),
+        ["id", "s", "u", "k", "v"].map(int).to_vec(),
+        vec![
+            Index::primary("outer_t_pkey", &["id"]),
+            Index::new("outer_t_s", &["s"]),
+        ],
+        (1..=small)
+            .map(|i| {
+                let u = (i * 104_729) % small + 1;
+                vec![i, shuffle(i, small), u, i / 2 + 1, i % 10]
+            })
+            .collect(),
+    ));
+    tables.push((
+        "inner_t".to_string(),
+        ["id", "r", "q", "w"].map(int).to_vec(),
+        vec![
+            Index::primary("inner_t_pkey", &["id"]),
+            Index::new("inner_t_r", &["r"]),
+        ],
+        (1..=small)
+            .map(|i| {
+                let outer = shuffle(i, small);
+                vec![i, outer, outer, i % 10]
+            })
+            .collect(),
+    ));
+    for (name, columns, indexes, rows) in tables {
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        let rows = rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| Value::Integer(v as i64)).collect());
+        tx.load_table(&def, rows).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Part seven, B (`docs/sql-ordered-reads-plan.md`, section 18), at `n` rows, its tables
+/// analysed where `analysed`, the groups `runs` names (`chains`, `arms`, `groups`, `rule14`):
+/// each statement as chosen, with its section or heuristic off, forced, and with the plan
+/// off.
+fn seven_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
+    let label = if analysed { "analysed" } else { "not analysed" };
+    let (dir, magoi, db) = system_six(&format!("seven-b-{n}-{label}"));
+    let started = Instant::now();
+    load_seven_b(&db, n);
+    if analysed {
+        analyze_six(&db);
+    }
+    println!();
+    println!(
+        "== part seven, B, {n} rows, {label}, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "lines", n);
+    // A lookup in its index's order against the same lookup sorted: a chain past a unique
+    // key, 1, 10, 100 and 1,000 rows an outer row (`OUT_OF_ORDER`), a window of 10,000 rows,
+    // whole outer rows, so that both read the same rows; the lookups sorted forced (the
+    // chain off, the margin off: the first key held, each run sorted).
+    if runs("chains") {
+        let chains = || {
+            ways_seven(&[
+                ("chains off", all_but(|o| o.chains = false)),
+                ("out of order off", all_but(|o| o.out_of_order = false)),
+                (
+                    "lookups sorted, forced",
+                    all_but(|o| {
+                        o.chains = false;
+                        o.margin = false;
+                    }),
+                ),
+            ])
+        };
+        for per in [1, 10, 100, 1_000] {
+            let text = format!(
+                "SELECT c.code, l.at FROM c{per} c JOIN lines l ON l.k{per} = c.id \
+                 ORDER BY c.code, l.at LIMIT 10000"
+            );
+            measure_six(&db, &format!("chain, {per} a row"), &text, &chains(), unit);
+        }
+    }
+    // A compound of two and of eight arms, the tail carried into each.
+    if runs("arms") {
+        let arms = || ways_seven(&[("arms off", all_but(|o| o.arms = false))]);
+        for count in [2, 8] {
+            let text = (0..count)
+                .map(|j| format!("SELECT at AS k FROM lines WHERE mod(v, {count}) = {j}"))
+                .collect::<Vec<_>>()
+                .join(" UNION ALL ")
+                + " ORDER BY k LIMIT 10";
+            measure_six(
+                &db,
+                &format!("compound, {count} arms"),
+                &text,
+                &arms(),
+                unit,
+            );
+        }
+    }
+    // A grouping in order, groups of 1, 100 and 10,000 rows (`ON_A_GUESS` not analysed).
+    if runs("groups") {
+        let groups = || {
+            ways_seven(&[
+                ("groups off", all_but(|o| o.groups = false)),
+                ("guesses off", all_but(|o| o.guesses = false)),
+            ])
+        };
+        for column in ["g1", "g100", "g10k", "g100s", "g10ks"] {
+            let text = format!(
+                "SELECT {column}, count(*), max(v) FROM grouped GROUP BY {column} LIMIT 10"
+            );
+            measure_six(&db, &format!("grouping, {column}"), &text, &groups(), unit);
+        }
+    }
+    // Section 13's five forms at three windows, where an index holds the keys (`s`) and
+    // where none does (`u`), an index answering the correlation (`r`) and none (`q`).
+    if runs("rule14") {
+        // `SQL_COSTS_FORMS`, the forms run, `|` between them (every one by default).
+        let wanted = std::env::var("SQL_COSTS_FORMS").ok();
+        let wanted = |form: &str| {
+            wanted
+                .as_deref()
+                .is_none_or(|w| w.split('|').any(|f| f == form))
+        };
+        let rule = || {
+            ways_seven(&[
+                ("rule as it was", all_but(|o| o.sorted_blocks = false)),
+                ("runs expected off", all_but(|o| o.runs_expected = false)),
+            ])
+        };
+        for key in ["s", "u"] {
+            for column in ["r", "q"] {
+                for limit in [1, 10, 1_000] {
+                    let forms = [
+                        (
+                            "EXISTS",
+                            format!(
+                                "SELECT o.id FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i \
+                                 WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+                            ),
+                        ),
+                        (
+                            "NOT EXISTS",
+                            format!(
+                                "SELECT o.id FROM outer_t o WHERE NOT EXISTS (SELECT 1 FROM \
+                                 inner_t i WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+                            ),
+                        ),
+                        (
+                            "IN",
+                            format!(
+                                "SELECT o.id FROM outer_t o WHERE o.v IN (SELECT i.w FROM inner_t i \
+                                 WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+                            ),
+                        ),
+                        (
+                            "NOT IN",
+                            format!(
+                                "SELECT o.id FROM outer_t o WHERE o.v NOT IN (SELECT i.w FROM \
+                                 inner_t i WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+                            ),
+                        ),
+                        (
+                            "scalar",
+                            format!(
+                                "SELECT o.id, (SELECT count(*) FROM inner_t i WHERE i.{column} = \
+                                 o.id) FROM outer_t o ORDER BY o.{key} LIMIT {limit}"
+                            ),
+                        ),
+                    ];
+                    let no_key = format!(
+                        "SELECT o.id FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i \
+                         WHERE i.{column} = o.k) ORDER BY o.{key} LIMIT {limit}"
+                    );
+                    for (form, text) in forms.into_iter().chain([("EXISTS, no key", no_key)]) {
+                        if !wanted(form) {
+                            continue;
+                        }
+                        let label =
+                            format!("rule 14, {form}, keys {key}, by {column}, LIMIT {limit}");
+                        measure_six(&db, &label, &text, &rule(), unit);
+                    }
+                }
+            }
+        }
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part seven (`docs/sql-ordered-reads-plan.md`, section 18), A before gate 1 and B before
+/// gate 2: run by hand on the laptop server in a release build, `SQL_COSTS_DIR=<dir> cargo
+/// test --release -p db sql_costs_part_seven -- --ignored --nocapture`, `SQL_COSTS_ROWS` the
+/// rows (default `100000,1000000`), `SQL_COSTS_ONLY` `analysed` or `guessed` for one of the
+/// two, `SQL_COSTS_SEVEN` the parts (`a`, `b`; both by default), `SQL_COSTS_B` B's groups
+/// (`chains`, `arms`, `groups`, `rule14`; every one by default), `SQL_COSTS_FORMS` rule 14's
+/// forms, `|` between them (`EXISTS`, `NOT EXISTS`, `IN`, `NOT IN`, `scalar`, `EXISTS, no
+/// key`; every one by default).
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-ordered-reads-plan.md, section 18"]
+fn sql_costs_part_seven() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "100000,1000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let named = |name: &str, group: &str| {
+        std::env::var(name)
+            .ok()
+            .is_none_or(|o| o.split(',').any(|g| g == group))
+    };
+    let only = |group: &str| named("SQL_COSTS_ONLY", group);
+    let part = |group: &str| named("SQL_COSTS_SEVEN", group);
+    let b_runs = |group: &str| named("SQL_COSTS_B", group);
+    for &n in &sizes {
+        for (analysed, group) in [(false, "guessed"), (true, "analysed")] {
+            if !only(group) {
+                continue;
+            }
+            if part("a") {
+                seven_a(n, analysed);
+            }
+            if part("b") {
+                seven_b(n, analysed, &b_runs);
             }
         }
     }

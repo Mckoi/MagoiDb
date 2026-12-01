@@ -22,7 +22,8 @@
 use super::block::{Block, Blocks, Compound};
 use super::conditions;
 use super::join::{Conjunct, Layout};
-use super::{Group, Source};
+use super::order::Facts;
+use super::{Choices, Group, Source};
 use crate::model::tables::{Column, DEFAULT_COLLATION, Type, Value};
 use crate::sql::expr::func::AggregateFn;
 use crate::sql::expr::{Bound, By, CompareOp};
@@ -86,6 +87,24 @@ pub(in crate::sql) fn row(block: &Block) -> Row {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::sql) fn key(block: &Block, set: &[(usize, Option<String>)]) -> bool {
     Scope::of(block).key(set)
+}
+
+/// The classes and the fixed columns of `block`'s scope, as `order::held` reads them
+/// (`docs/sql-ordered-reads-plan.md`, section 3), where the block asks for an order, sort
+/// keys and a window or a grouping, and the plan's `joins` is on by `choices`; else none.
+/// Its read takes them before it takes the block apart. Not inlined: a block's read, under
+/// every level of subqueries, calls it.
+#[inline(never)]
+pub(in crate::sql) fn facts_asked(choices: &Choices, block: &Block) -> Facts {
+    let asks = !block.order.is_empty() || block.group.is_some();
+    if !asks || block.window.is_none() || !choices.in_order().joins {
+        return Facts::default();
+    }
+    let scope = Scope::of(block);
+    Facts {
+        classes: scope.classes,
+        fixed: scope.fixed,
+    }
 }
 
 /// What is known of a block's rows, read once, for its facts and its keys.
@@ -427,7 +446,9 @@ pub(super) fn of_block(block: &Block) -> Known {
     let order = match (&block.distinct, group) {
         // The executor's map gives a `DISTINCT`'s rows in the order of its result columns.
         (Some(by), _) => by.iter().cloned().enumerate().collect(),
-        (None, Some(group)) if !group.keys.is_empty() => {
+        // Groups read backwards come last first (`docs/sql-ordered-reads-plan.md`,
+        // section 12), set by the pass after it reads this.
+        (None, Some(group)) if !group.keys.is_empty() && !group.backward => {
             let mut order = Vec::new();
             for key in &group.keys {
                 match (block.output.iter()).position(|o| o.value.same(&key.value)) {

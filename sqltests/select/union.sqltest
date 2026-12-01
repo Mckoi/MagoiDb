@@ -322,3 +322,22 @@ test a-union-that-holds-no-row {
         5
     }
 }
+
+# A compound's tail carried into its arms (docs/sql-ordered-reads-plan.md, section 11):
+# the same rows as the compound sorted whole.
+
+@setup tu
+test a-tail-carried-into-the-arms {
+    SELECT 1 AS g, a FROM t UNION ALL SELECT 2, b FROM u ORDER BY g DESC, a LIMIT 3;
+    @rows ordered {
+        2, NULL
+        2, 1
+        2, 2
+    }
+    SELECT a, id FROM t UNION ALL SELECT b, id FROM u ORDER BY a DESC, id LIMIT 3 OFFSET 2;
+    @rows ordered {
+        3, 4
+        2, 2
+        1, 1
+    }
+}

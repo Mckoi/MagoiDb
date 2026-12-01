@@ -36,7 +36,7 @@ use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, Pick, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, Pick, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -238,6 +238,11 @@ struct Seen {
     /// under the one-row budget (`docs/sql-heuristics-plan.md`, section 6).
     fallbacks: u64,
     fallbacks_read: u64,
+    /// Plans of `docs/sql-ordered-reads-plan.md`'s section 8, forced: an index that holds the
+    /// first keys read in its order, each run sorted by the rest; and runs of them that gave
+    /// rows where the scan fails.
+    runs: u64,
+    runs_gave_rows: u64,
 }
 
 #[test]
@@ -378,6 +383,22 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
             seen.fallbacks += u64::from(format!("{plan:?}").contains("then: Then"));
             runs.push((tuned.clone(), Factor::Fixed(WALK_FACTOR), false));
             runs.push((tuned.clone(), Factor::Measured, false));
+            // `docs/sql-ordered-reads-plan.md`'s sections 8 and 10, forced by their switch
+            // (the margin off): an index that holds the first keys read in its order, each run
+            // sorted, and every read in an index's order that gives up carrying on, at factors
+            // 0 and `u64::MAX` and under the budget of one, by the rule of ties.
+            let forced = Choices {
+                in_order: Some(InOrder {
+                    margin: false,
+                    ..InOrder::ALL
+                }),
+                ..tuned.clone()
+            };
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+            seen.runs += u64::from(plan.to_string().contains("in order: the first"));
+            runs.push((forced.clone(), Factor::Fixed(0), false));
+            runs.push((forced.clone(), Factor::Fixed(u64::MAX), false));
+            runs.push((forced, Factor::Fixed(0), true));
             runs.push((tuned, Factor::Fixed(0), true));
         }
         for (choices, factor, one_row) in runs {
@@ -397,7 +418,13 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
                 "{on_index} with {factor}, {:?} {:?} {:?} {one_row}",
                 choices.pick, choices.lengths, choices.tuning
             );
+            // A read forced in an index's order evaluates only the rows it reads, and one
+            // that holds the first keys the rest of them only on the runs it reads: where
+            // every reading fails, it may give rows (`docs/sql-ordered-reads-plan.md`,
+            // section 15's third exception).
+            let forced = choices.in_order.is_some();
             match (&scan, &got) {
+                (Err(_), Ok(_)) if forced => seen.runs_gave_rows += 1,
                 (_, Err(f)) => {
                     assert!(
                         scan.is_err() || !total,
@@ -481,5 +508,6 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.fallbacks > 5 && seen.fallbacks_read > 5, "{seen:?}");
+    assert!(seen.runs > 20, "{seen:?}");
     facts.require("order_oracle", &["not null", "one row"]);
 }

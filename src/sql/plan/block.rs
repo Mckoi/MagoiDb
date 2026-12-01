@@ -34,8 +34,8 @@ use super::join::{self, Conjunct, Joined};
 use super::proofs::{self, Holder};
 use super::sub;
 use super::{
-    Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Rows, Source, Union, Window,
-    conditions, from, group, numbers, order,
+    Access, Choices, Cx, Derived, Fallback, Group, InOrder, Key, Node, Output, Reading, Rows,
+    Source, Union, Window, conditions, from, group, known, numbers, order,
 };
 use crate::magoi::Connector;
 use crate::model::tables::Collations;
@@ -200,7 +200,11 @@ fn alike_block<'a>(a: &'a Block, b: &'a Block, work: &mut Alike<'a>) -> bool {
                 }
                 _ => false,
             };
-            aggregates && having && x.shown == y.shown && alike_keys(&x.keys, &y.keys, work)
+            aggregates
+                && having
+                && x.shown == y.shown
+                && x.backward == y.backward
+                && alike_keys(&x.keys, &y.keys, work)
         }
         _ => false,
     }
@@ -331,6 +335,11 @@ fn read_compound<C: Connector>(
     let mut compound = compound;
     proofs::compound(cx.choices, &mut compound, cx.tx.db().collations());
     proofs::ordered_arms(cx.choices, &mut compound);
+    // The compound's tail carried into its arms (`docs/sql-ordered-reads-plan.md`, section
+    // 11).
+    if cx.choices.in_order().arms {
+        super::union::tails(&mut compound);
+    }
     let Compound {
         arms,
         once,
@@ -389,9 +398,13 @@ fn read_block<C: Connector>(
     copy: Option<&mut Option<Box<Block>>>,
 ) -> Result<Node, Error> {
     pass(cx.choices, cx.tx.db().collations(), &mut block, arm, once);
+    // An arm with a sort key of its own, the compound's tail carried into it, is not read
+    // in row id order (`docs/sql-ordered-reads-plan.md`, section 11).
     if arm {
-        block.by_row_id =
-            block.sources.len() == 1 && block.group.is_none() && block.distinct.is_none();
+        block.by_row_id = block.sources.len() == 1
+            && block.group.is_none()
+            && block.distinct.is_none()
+            && block.order.is_empty();
     }
     let mut marked = sub::marked(cx.choices, &block);
     finish(cx, &mut block, done, &mut marked)?;
@@ -402,6 +415,32 @@ fn read_block<C: Connector>(
         *copy = sub::copy_of(&block);
     }
     let estimated = estimated && cx.choices.estimates();
+    // Where the order of the block's rows reaches a value of what holds it, none of the
+    // ordered-reads plan's reads is taken (`docs/sql-ordered-reads-plan.md`, section 15): the
+    // block reads as before it.
+    if block.ordered && cx.choices.in_order() != InOrder::NONE {
+        let choices = Choices {
+            in_order: Some(InOrder::NONE),
+            ..cx.choices.clone()
+        };
+        let cx = Cx {
+            choices: &choices,
+            ..*cx
+        };
+        return read_own(&cx, block, estimated, once);
+    }
+    read_own(cx, block, estimated, once)
+}
+
+/// The reads of `block`, its pass and its subqueries done: a join's, or one source's. Not
+/// inlined: it sits under every level of subqueries.
+#[inline(never)]
+fn read_own<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: Block,
+    estimated: bool,
+    once: bool,
+) -> Result<Node, Error> {
     if block.sources.len() > 1 {
         return join::read(cx, block, estimated, once);
     }
@@ -743,18 +782,48 @@ fn existing(node: &mut Node) {
             output,
             order,
             distinct,
-            ..
-        }
-        | Node::Join {
-            output,
-            order,
-            distinct,
+            access,
             ..
         } => {
             if distinct.is_none() {
                 output.clear();
             }
             order.clear();
+            // A read that holds the first keys holds none of them once they are cleared
+            // (`docs/sql-ordered-reads-plan.md`, section 14); its budget and fallback stand.
+            if let Access::Index {
+                then: Some(then), ..
+            } = access
+            {
+                then.held = 0;
+            }
+        }
+        Node::Join {
+            output,
+            order,
+            distinct,
+            keys_held: None,
+            ..
+        } => {
+            if distinct.is_none() {
+                output.clear();
+            }
+            order.clear();
+        }
+        // Loops read in their keys' order hold none of them once they are cleared, and keep
+        // their budget and fallback (`docs/sql-ordered-reads-plan.md`, section 14).
+        Node::Join {
+            output,
+            order,
+            distinct,
+            keys_held: Some(held),
+            ..
+        } => {
+            if distinct.is_none() {
+                output.clear();
+            }
+            order.clear();
+            held.count = 0;
         }
         Node::Union(union) => {
             union.order.clear();
@@ -830,33 +899,33 @@ pub(super) fn node_parts<'a>(
             output,
             order,
             group,
+            keys_held,
             ..
         } => {
             let mut finished = true;
             for step in steps {
                 finished &= source_parts(&step.source, nodes, into_from);
-                match &step.read {
-                    Reading::Held {
-                        access: a,
-                        filter,
-                        joining,
-                    } => {
-                        access_parts(a, bounds, subqueries);
-                        bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
-                    }
-                    Reading::Lookup {
-                        values,
-                        filter,
-                        joining,
-                        ..
-                    } => {
-                        template_parts(values, subqueries);
-                        bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
-                    }
-                }
+                reading_parts(&step.read, bounds, subqueries);
             }
             for fill in fills {
                 bounds.extend(fill.before.as_ref().into_iter().chain(fill.after.as_ref()));
+            }
+            // A fallback's second list of reads (`docs/sql-ordered-reads-plan.md`, section
+            // 16), which holds no source, and no subquery: a debug build asserts it.
+            if let Some(held) = keys_held
+                && let Fallback::Loops { steps, fills } = &held.fallback
+            {
+                let from = bounds.len();
+                for fell in steps {
+                    reading_parts(&fell.read, bounds, subqueries);
+                }
+                for fill in fills {
+                    bounds.extend(fill.before.as_ref().into_iter().chain(fill.after.as_ref()));
+                }
+                debug_assert!(
+                    bounds[from..].iter().all(|b| !b.holds_subquery()),
+                    "a fallback's second list holds a subquery"
+                );
             }
             tail_parts(output, order, group.as_deref(), bounds);
             finished
@@ -903,6 +972,34 @@ pub(super) fn node_parts<'a>(
         | Node::DropIndex { .. }
         | Node::Analyze { .. }
         | Node::Nothing => true,
+    }
+}
+
+/// What a step's read holds, for [`node_parts`]: its access's, or its lookup's templates',
+/// subqueries, and its filter and joining conjuncts.
+fn reading_parts<'a>(
+    read: &'a Reading,
+    bounds: &mut Vec<&'a Bound>,
+    subqueries: &mut Vec<&'a Subquery>,
+) {
+    match read {
+        Reading::Held {
+            access: a,
+            filter,
+            joining,
+        } => {
+            access_parts(a, bounds, subqueries);
+            bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
+        }
+        Reading::Lookup {
+            values,
+            filter,
+            joining,
+            ..
+        } => {
+            template_parts(values, subqueries);
+            bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
+        }
     }
 }
 
@@ -991,6 +1088,9 @@ fn one<C: Connector>(
     estimated: bool,
     once: bool,
 ) -> Result<Node, Error> {
+    // The scope's facts the keys are read through (`docs/sql-ordered-reads-plan.md`, section
+    // 3), read before the block is taken apart.
+    let facts = known::facts_asked(cx.choices, &block);
     let Block {
         sources,
         conjuncts,
@@ -1042,7 +1142,15 @@ fn one<C: Connector>(
             conditions::having(group, &mut filter, source.columns().len());
         }
         let numbers = guess.as_ref().zip(lengths.as_deref());
-        let picked = conditions::picked(cx, table, &source, filter, numbers, None)?;
+        // A grouping read in its keys' order (`docs/sql-ordered-reads-plan.md`, section 12):
+        // its keys, ascending, constants passed over, each a column of the source.
+        let keys = grouped_keys(group.as_ref(), &order, window, distinct.is_some(), width);
+        let groups = (keys.as_ref()).map(|(keys, window, having)| conditions::Groups {
+            keys,
+            window: *window,
+            having: *having,
+        });
+        let picked = conditions::picked(cx, table, &source, filter, numbers, None, &facts, groups)?;
         let read = picked.read;
         let estimate = match read.is_none() {
             true => Note::NONE,
@@ -1054,13 +1162,29 @@ fn one<C: Connector>(
                     order: &order,
                     window,
                 };
-                let mut estimate = estimate::block(read.kept, read.cost, tail, values);
+                let mut estimate = estimate::block(read.kept, read.cost, 0.0, tail, values);
                 estimate.pay_once(uncorrelated);
                 Note::of(read.gathered, estimate)
             }
         };
+        // Taken, the read in its index's order, giving up past its budget onto its fallback;
+        // else in row id order.
+        let access = match (picked.access, picked.order) {
+            (Access::Index { index, ranges, .. }, super::index::Order::Then(then))
+                if keys.is_some() =>
+            {
+                Access::Index {
+                    index,
+                    ranges,
+                    ids: super::Ids::InIndexOrder,
+                    then: Some(then),
+                    carry: false,
+                }
+            }
+            (access, _) => group::in_row_id_order(access),
+        };
         return Ok(Node::Query {
-            access: group::in_row_id_order(picked.access),
+            access,
             filter: picked.filter,
             source,
             output,
@@ -1077,10 +1201,13 @@ fn one<C: Connector>(
     let tail = window
         .filter(|_| !order.is_empty())
         .map(|w| (&order[..], w));
-    let picked = conditions::picked(cx, table, &source, filter, numbers, tail)?;
+    let picked = conditions::picked(cx, table, &source, filter, numbers, tail, &facts, None)?;
     let mut read = picked.read;
     let scanned = picked.access == Access::Scan;
-    let (access, filter, order) = order::access(table, collations, picked, order, window);
+    let in_order = cx.choices.in_order();
+    let made = (in_order.made, in_order.carried);
+    let (access, filter, order) =
+        order::access(table, collations, picked, order, window, &facts, made);
     // A scan the order's index took the place of is that index read whole.
     if !read.is_none() && scanned && access != Access::Scan {
         read.through_whole_index(cx.choices.tuned());
@@ -1095,7 +1222,7 @@ fn one<C: Connector>(
                 order: &order,
                 window,
             };
-            let mut estimate = estimate::block(read.kept, read.cost, tail, values);
+            let mut estimate = estimate::block(read.kept, read.cost, 0.0, tail, values);
             estimate.pay_once(uncorrelated);
             Note::of(read.gathered, estimate)
         }
@@ -1115,6 +1242,48 @@ fn one<C: Connector>(
         distinct: None,
         estimate,
     })
+}
+
+/// What a grouping of a block of one source asks of its read
+/// (`docs/sql-ordered-reads-plan.md`, section 12): with a `GROUP BY`, a window, no sort key
+/// left (`order`), no `SELECT DISTINCT` and its groups not read backwards, its keys,
+/// ascending, in the order written, a constant passed over, each a column of the source
+/// (`width` of them); the window; and the share of the groups its `HAVING` keeps, a half a
+/// conjunct, as the estimate has it. `None` otherwise.
+fn grouped_keys(
+    group: Option<&Group>,
+    order: &[Key],
+    window: Option<Window>,
+    distinct: bool,
+    width: usize,
+) -> Option<(Vec<Key>, Window, f64)> {
+    let (group, window) = (group?, window?);
+    if !order.is_empty() || distinct || group.backward {
+        return None;
+    }
+    let keys: Vec<&Key> = (group.keys.iter())
+        .filter(|k| !k.value.is_const())
+        .collect();
+    let bare = |k: &&Key| matches!(k.value, Bound::Column(p) if p < width);
+    if keys.is_empty() || !keys.iter().all(bare) {
+        return None;
+    }
+    let conjuncts = match &group.having {
+        None => 0,
+        Some(Bound::Logical {
+            op: sqlparse::ast::LogicalOp::And,
+            operands,
+        }) => operands.len(),
+        Some(_) => 1,
+    };
+    let keys = (keys.into_iter())
+        .map(|k| Key {
+            value: k.value.clone(),
+            collation: k.collation.clone(),
+            descending: false,
+        })
+        .collect();
+    Some((keys, window, 0.5f64.powi(conjuncts as i32)))
 }
 
 /// The expressions of a grouping: its keys, its aggregates' arguments and its `HAVING`.
@@ -1146,7 +1315,7 @@ pub(super) fn write_estimate(
         order,
         window,
     };
-    let mut estimate = estimate::block(read.kept, read.cost, tail, |_| None);
+    let mut estimate = estimate::block(read.kept, read.cost, 0.0, tail, |_| None);
     estimate.pay_once(uncorrelated);
     estimate.cost += estimate.rows * per_row;
     Note::of(read.gathered, estimate)

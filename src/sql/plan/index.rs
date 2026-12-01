@@ -85,6 +85,9 @@ pub(in crate::sql) enum Order {
     Sorted,
     /// In its order where it holds the keys, giving up and falling back as this says.
     Then(Box<super::Then>),
+    /// A made read in its index's order where it holds the keys, giving up after these
+    /// rows by id onto its own ranges sorted (`docs/sql-ordered-reads-plan.md`, section 9).
+    Budget(u64),
 }
 
 /// What the estimate reads of a pick (`docs/sql-estimate-plan.md`, section 4): the places
@@ -239,12 +242,61 @@ fn made_pick(
             index: looked.index,
             values: looked.templates,
             ids: Ids::Any,
+            budget: None,
+            carry: false,
         },
         filter: super::join::and(residual),
         fixed: Vec::new(),
         reach,
         read: Read::NONE,
         order: Order::Held,
+    })
+}
+
+/// The positions among `index`'s columns, of a table of `columns`, that every range a made
+/// read's `templates` make holds to one value when the read opens
+/// (`docs/sql-ordered-reads-plan.md`, section 9): from the first, each column an `=` of a
+/// constant, a captured value, an outer column or an uncorrelated scalar subquery gives a
+/// point on, as the walk takes a column's points before the next; the first column with
+/// none ends them.
+pub(in crate::sql) fn made_fixed(
+    index: &Index,
+    columns: &[Column],
+    templates: &[Template],
+) -> Vec<usize> {
+    let mut fixed = Vec::new();
+    for (j, c) in positions(index, columns).into_iter().enumerate() {
+        let Some(c) = c else {
+            break;
+        };
+        let one = (templates.iter()).any(|t| {
+            t.column == c
+                && match &t.form {
+                    Form::Value { op, .. } | Form::Compare { op, .. } => *op == CompareOp::Eq,
+                    Form::Gives(Gives::Points(points)) => points.len() == 1,
+                    Form::In(list) => list.len() == 1,
+                    _ => false,
+                }
+        });
+        if !one {
+            break;
+        }
+        fixed.push(j);
+    }
+    fixed
+}
+
+/// Whether a read whose ranges `templates` make, a lookup's or a made read's, is never read
+/// as a scan when it opens (`docs/sql-ordered-reads-plan.md`, section 7, "Never a scan"): its
+/// walk takes a template that never drops out of it, a point or a bound that is no `ALL`'s.
+/// A set and a row set whose points cost more than a scan, and an `ALL` over no rows, drop
+/// out, each the last thing its walk takes; one that does strands nothing else.
+pub(in crate::sql) fn never_scans(templates: &[Template]) -> bool {
+    (templates.iter()).any(|t| {
+        !matches!(
+            t.form,
+            Form::Set { .. } | Form::RowSet { .. } | Form::Quantified { all: true, .. }
+        )
     })
 }
 
@@ -264,7 +316,7 @@ pub(in crate::sql) fn made_looked(
     if !templates.iter().flatten().any(Template::waits) {
         return None;
     }
-    let looked = best(table, columns, &templates, collations, false)?;
+    let looked = best(table, columns, &templates, collations, false, None)?;
     looked
         .templates
         .iter()
@@ -2136,35 +2188,46 @@ pub(in crate::sql) fn key_columns(ranges: &[Range]) -> usize {
 /// anything. An index that takes an outer column's value comes before one that takes
 /// constants alone, whatever their ranks: only the first is a lookup, and a point of a
 /// constant on another index (`ON t.x = u.x AND t.flag`) must not hide it. Which of the
-/// lookup and the held read through the other index is made, the estimate says.
+/// lookup and the held read through the other index is made, the estimate says. Where
+/// `take` names an index, it is that index, where it too takes an outer value
+/// (`docs/sql-ordered-reads-plan.md`, section 7: a chain names the index that holds its
+/// keys), else the best.
 pub(in crate::sql) fn look_up(
     table: &Table,
     start: usize,
     collations: &Collations,
     conjuncts: &[&Bound],
+    take: Option<&str>,
 ) -> Option<Looked> {
     let columns = table.columns();
     let templates: Vec<Option<Template>> = conjuncts
         .iter()
         .map(|c| template(c, start, columns, collations))
         .collect();
-    best(table, columns, &templates, collations, true)
+    if let Some(name) = take
+        && let Some(named) = best(table, columns, &templates, collations, true, Some(name))
+        && named.outer
+    {
+        return Some(named);
+    }
+    best(table, columns, &templates, collations, true, None)
 }
 
 /// The best index of `table` over `templates`, by the rank of [`pick_at`]; with
 /// `outer_first`, one whose walk takes a template with an outer column before any that
-/// takes none; the first of equal ones.
+/// takes none; the first of equal ones; only the index named `only` where given.
 fn best(
     table: &Table,
     columns: &[Column],
     templates: &[Option<Template>],
     collations: &Collations,
     outer_first: bool,
+    only: Option<&str>,
 ) -> Option<Looked> {
     let has_outer = |i: &usize| templates[*i].as_ref().is_some_and(Template::has_outer);
     let mut best: Option<((bool, Rank), &Index, Shape)> = None;
     for index in table.indexes() {
-        if !can_open(index, columns, collations) {
+        if !can_open(index, columns, collations) || only.is_some_and(|name| index.name() != name) {
             continue;
         }
         let Some(shape) = shape(index, columns, templates, collations) else {

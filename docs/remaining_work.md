@@ -41,6 +41,34 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**An order read, not sorted**: `docs/sql-ordered-reads-plan.md`, written on 30 November
+2026, stage 7 of section 8's order, and built every step by 1 December 2026. Gate 1 (30
+November, after part seven A) kept every section and heuristic and their numbers; gate 2 (1
+December, after part seven B) kept sections 7, 11, 12 and 13, lowered `OUT_OF_ORDER` to 2
+from 1,000,000 rows, weighed a grouping on a guessed group length against the bar itself
+(`ON_A_GUESS_GROUPED`), and asked a select item's subquery of rule 14's block with the
+window's rows, never made a join where the block sorts whatever (but in a `SELECT DISTINCT`,
+which makes its items for every row: as any block's; its Implementation notes).
+What it leaves is in section 8, "What stage 7 leaves". Its twenty assumptions were confirmed
+by the user as written the same day (section 3). A review the user gave the same day found eight faults,
+and a second, of its heuristics, five points more: each checked against the source and
+fixed in the plan (its section 22). Thirteen steps, each section behind a switch and kept or
+dropped at one of two gates after a measurement on the laptop server (part seven of
+`tests/costs.rs`): `order::held` taught the classes of equal columns and how many of the
+first keys an index holds; a join read in its keys' order, its first table through an index
+that holds them, costed at the rows a `LIMIT` stops at, with a margin, a budget and the
+cheapest loops sorted as its fallback; keys past the first table's, looked up in an index's
+order; an index that holds only the first keys, each run sorted by the rest; a made read in
+its index's order; a read of one table that gives up carrying on; a `UNION ALL`'s tail
+carried into its arms; a grouping read in its keys' order, and its groups read backwards;
+and stage 6's rule 14 lifted, by the runs a block may make before its `LIMIT` stops it.
+After the user's note of 30 November 2026 that a heuristic is welcome where measured
+methods differ by scenario, it holds five (its section 18), three with a new number that
+starts unmeasured and is set at a gate: the same loops sorted as a join's fallback where a
+conjunct holds a subquery (`SAME_LOOPS_TIMES`), a wider margin on a guessed length
+(`ON_A_GUESS`), a made read weighed by statistics, a lookup out of id order priced by the
+table's length (`OUT_OF_ORDER`), and rule 14 by the runs expected.
+
 **Heuristics for the planner's choices**: `docs/sql-heuristics-plan.md`, written on 30
 November 2026 from a review of stages 3 to 6 of section 8's order, and built the same day
 every step, its gate 2 (after step 9's measurement of the choices, part six) decided by the
@@ -354,6 +382,21 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-ordered-reads-plan.md`** (stage 7). The plan was written on
+30 November 2026 with no question asked first, twenty assumptions, each with its other
+choice (two changed and one added by a review the same day, and six changed for the
+heuristics the user asked for after it). **The user confirmed all twenty as written the same
+day**, in one answer, given as a review's recommendation of each with its reason: **no
+assumption of the plan is open.** The ones that decide most: one plan for the stage (1); an order read only with a `LIMIT` (2); ties left unpromised for the new reads,
+a scalar subquery's tied value among them (3); a join's fallback a second list of reads,
+the cheapest loops sorted, and the same loops sorted, by a heuristic, where a conjunct
+holds a subquery (4); a join weighed on guessed numbers too (5); every cut of an estimate
+leaving a held table's read whole (7); a read on a guessed length taken by a wider margin
+(9); three new numbers, each starting unmeasured (16); a grouping read
+in its keys' order only where it gives today's rows (13); and stage 6's rule 14 lifted
+outright where the block sorts whatever is done, and by the runs the block may make where
+an index holds its keys, decided at the plan's second gate (15).
 
 **The assumptions of `docs/sql-subquery-joins-plan.md`** (stage 6). The plan was written on
 29 November 2026 with no question asked first, twenty-one assumptions, each with its other
@@ -1645,6 +1688,11 @@ them.
    arms"; "A made read is never in the index's order"; "An index read in order that gives up
    starts again", with the index that holds only the first keys; and a `GROUP BY` an index
    holds the order of ("An aggregate reads every row its `WHERE` keeps").
+   Built: `docs/sql-ordered-reads-plan.md` (30 November and 1 December 2026), which takes
+   all five, with keys past the first table's, the groups read backwards and stage 6's
+   rule 14 (a block of one table with keys and a `LIMIT`), and answers the last open
+   question below as "only with a `LIMIT`" (its assumption 2). What it leaves is "What
+   stage 7 leaves" below; its assumptions are in section 3.
 8. **New reads.** Each is one more read for the chooser to weigh, so after stage 5. "No index
    made for a statement"; "Each lookup reads its rows by id", and lookups kept by their values
    ("Ways of reading a join not tried"); "Every column of a row is read", which needs `tables`
@@ -1701,6 +1749,8 @@ them.
   under a grouping or a `DISTINCT` the sort stays.
 - **Whether an index's order is read without a `LIMIT`** before stage 8's read of an index
   alone: until then a row read by its id costs more than its place in a sort held in memory.
+  Settled by the user on 30 November 2026 (`docs/sql-ordered-reads-plan.md`, assumption 2):
+  only with a `LIMIT`, as the order plan's assumption 8 has it for one table.
 
 ### The planner's form
 
@@ -1893,6 +1943,16 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
 
 ### Joins
 
+- **A lookup of loops read in their keys' order is priced as any lookup's rows**
+  (`docs/sql-ordered-reads-plan.md`, gate 1, 30 November 2026, left for later by the user):
+  at 1,000,000 orders, the far end of a join in order (`WHERE o.far = 1 ORDER BY u.id LIMIT
+  10`, the kept users last in the order) gave up after 400 users whose lookups cost about
+  4,700 rows walked each, where the estimate prices a row of a lookup at `BY_LENGTH`'s 90 (a
+  row at random past the block cache costs 470 to 720, the heuristics plan's part five): the
+  budget's work came to about twice the sort, 3.06 times the sort in all not analysed, 1.21
+  analysed. Pricing those lookups as rows at random would turn it away; the heuristics plan's
+  gate 2 priced every lookup by `BY_LENGTH` on purpose.
+
 - **Ways of reading a join not tried** (the joins plan's section 20): a table moved across a
   `RIGHT` join (one moved across a `LEFT` join, and an outer join made an inner one where the
   `WHERE` refuses its NULLs, are built: `docs/sql-proofs-plan.md`, sections 13 and 15; an
@@ -1972,6 +2032,17 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   section 7).
 
 ### One table: the index and the rows
+
+- **Rows by id in an index's order are priced as if their ids were spread**
+  (`docs/sql-ordered-reads-plan.md`, section 21's "a heuristic told how ids lie", and its gate
+  1, 30 November 2026, left for later by the user): where an index's order is the ids'
+  order, a read in it reads by id as a walk does. At 1,000,000 rows a run of 10,000 rows read
+  in order (`ORDER BY r10k, x LIMIT 10`, `r10k` the id over 10,000) cost 449,013 rows walked
+  where the sort the margin chose cost 1,144,199 (2.55 times); at 100,000 rows it was 1.7
+  times dearer. A join in order under a filter that keeps one row in 1,000 was 1.5 to 1.8
+  times cheaper than the sort the margin chose. A heuristic that tells how an index's ids lie
+  (from statistics, or the index's columns against the order the ids were leased in) would
+  take them.
 
 - **The index is picked by rule, not by cost** (`index::pick_at`'s `Rank`): built by
   `docs/sql-counts-plan.md` on a table of at least `COUNTED_ROWS` (1,000) rows, two indexes
@@ -2100,3 +2171,61 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   schema and plans again at each call, a parameter's value planned in as a constant. Plans kept
   across calls, with a parameter's type from where it stands, are the expressions plan's
   section 18 and the layer's plan's section 15.
+
+### What stage 7 leaves
+
+`docs/sql-ordered-reads-plan.md`'s section 21, and what its gate 2 left (1 December 2026,
+part seven B on the laptop server; its step 11 notes give the numbers). Gate 1's two are
+under "Joins" and "One table" above.
+
+- **The bar of a join read in order rests on the guess of rows a value.** Not analysed, the
+  loops sorted are estimated at `ROWS_A_VALUE`'s 10 rows a value where they hold 100 or
+  1,000, and the sort itself is not priced, so a chain (or any join in order) within 10 % of
+  that bar is turned away: 9.7 to 9.9 times slower at 100,000 rows, 92 times at 1,000,000
+  (`ORDER BY c.code, l.at LIMIT 10000`, 1,000 lines a code). Analysed, it is taken. The
+  sort's cost in the bar, or a join's fan-out told by the index (stage 8's numbers), would
+  take it.
+- **Rule 14 where the set made turns the read in order away.** Section 13 weighs a block's
+  subqueries for the read in order it may take, and then the block, a join now, is weighed
+  again and may sort: an `EXISTS` correlated by a column no index answers, `ORDER BY s LIMIT
+  10`, ran 18.7 times the rule as it was, a `NOT IN` at `LIMIT 1` 3.9 times. The block's
+  read and its subqueries decided together (section 21's "rule 14 where a conjunct is left
+  holding a subquery", below) would see it. The same blind spot for a select item (gate 2's
+  rule, never made where the block sorts whatever): `ORDER BY s LIMIT 1000` over an index of
+  `s`, which section 13's test takes for a block that sorts (no read in order within the
+  budget), made its item a join 4.7 times faster than now, the join reading in order after all.
+- **A grouping's margin turns away a read in order several times cheaper.** Analysed, at
+  100,000 rows, `GROUP BY g LIMIT 10` over groups of 100 rows read in order was 3.9 times
+  (3.2 spread) cheaper than the map, and `EXPECTED_TIMES` times its rows passed the bar; at
+  1,000,000 rows the same was taken and 35 times cheaper. A grouping's loss read in order is
+  bounded (1.2 times the map to its end, 1.8 past its budget), so a narrower margin may suit
+  it.
+- **`OUT_OF_ORDER` rests on one noisy run at 1,000,000 rows.** There one plan measured as two
+  ways differed by up to three times, and the slow ways ran once (past the 20 s cutoff); set
+  at 2 by the user from best against best (0.7 to 1.9 times). Rounds interleaved across the
+  ways, or the block cache's size given, would settle it.
+- **An order read with no `LIMIT`**, which waits for a read of an index alone (stage 8,
+  "Every column of a row is read").
+- **A compound's arms merged**: each arm read in its order and the least row taken, so that
+  the compound reads `end` rows in all and holds none; and a plain `UNION`'s arms.
+- **A grouping in order** over a join; descending (a group's rows then come last first,
+  which a shown row and a REAL `sum` see); through an index with columns after the keys,
+  where nothing reads the order within a group; a `SELECT DISTINCT` the same way.
+- **A made read that holds only the first keys**, and one weighed on a table not analysed.
+- **A join in order whose conjuncts hold a subquery, past `SAME_LOOPS_TIMES`**: the two
+  lists of reads sharing their conjuncts (a filter as places in one list, or a subquery held
+  by an `Arc`, as a row subquery is).
+- **A join's fallback carried on**, and its loops sorted within runs past a chain.
+- **A `LIMIT` with no sort key**: its loops chosen under the cut (the plan's assumption 7).
+- **Rule 14 where a conjunct is left holding a subquery**, and where an index holds the keys
+  only through an inferred condition; the block's read and its subqueries decided together,
+  so that `n` is the rows of the read taken.
+- **A chain through a held table**, its rows held in the keys' order; and a join through the
+  order of two indexes (stage 8).
+- **Where a lookup's outer rows come in its index's order**, told from rows at random (the
+  heuristics plan's gate 2).
+- **Ties settled**, an index in descending order, `NULLS FIRST` (the order plan's section
+  19).
+- **A read in order under `Block::ordered`**, where the tie does not reach the value.
+- **`Known::order` for a plain block**: the order its read gives, known only once the read
+  is chosen, for a block around it to read.

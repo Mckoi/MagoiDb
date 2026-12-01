@@ -22,14 +22,13 @@ test groups {
     @columns plan TEXT
     @rows ordered {
         'limit 5'
-        '  sort b COLLATE nocase DESC'
-        '    having count(*) > 1'
-        '      group by b COLLATE nocase'
-        '        aggregates: max(r), count(*)'
-        '        shows: the row of max(r)'
-        '        search t'
-        '          index t_a: a > 0'
-        '          ids: sorted'
+        '  having count(*) > 1'
+        '    group by b COLLATE nocase, last first'
+        '      aggregates: max(r), count(*)'
+        '      shows: the row of max(r)'
+        '      search t'
+        '        index t_a: a > 0'
+        '        ids: sorted'
         'output: b TEXT = b, "max(r)" REAL = max(r)'
     }
     EXPLAIN SELECT a, count(DISTINCT b), min(b) FROM t GROUP BY a;
@@ -106,6 +105,54 @@ test the-proofs {
         'group by a'
         '  aggregates: count(*)'
         '  scan t'
+        'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
+    }
+}
+
+# A grouping read in its keys' order (docs/sql-ordered-reads-plan.md, section 12): with a
+# GROUP BY an index holds, a window and no sort key, the groups come in their keys' order
+# and the read stops at the window's end, its fallback the map; ORDER BY every key
+# descending, the map's groups last to first.
+
+setup runs {
+    CREATE TABLE g (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    CREATE INDEX g_a ON g (a);
+    INSERT INTO g VALUES (1, 0, 5), (2, 0, 3), (3, 1, 7), (4, 1, 2), (5, 2, 9), (6, 2, 4), (7, 3, 1), (8, 3, 8);
+    INSERT INTO g SELECT id + 8, a + 4, b FROM g;
+    INSERT INTO g SELECT id + 16, a + 8, b FROM g;
+    INSERT INTO g SELECT id + 32, a + 16, b FROM g;
+    INSERT INTO g SELECT id + 64, a + 32, b FROM g;
+    INSERT INTO g SELECT id + 128, a + 64, b FROM g;
+    INSERT INTO g SELECT id + 256, a + 128, b FROM g;
+    INSERT INTO g SELECT id + 512, a + 256, b FROM g;
+    INSERT INTO g SELECT id + 1024, a + 512, b FROM g;
+    INSERT INTO g SELECT id + 2048, a + 1024, b FROM g;
+    ANALYZE g;
+}
+
+@setup runs
+test a-grouping-in-its-keys-order {
+    EXPLAIN SELECT a, count(*), max(b) FROM g GROUP BY a LIMIT 2 OFFSET 1;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2 offset 1'
+        '  group by a'
+        '    aggregates: count(*), max(b)'
+        '    shows: the row of max(b)'
+        '    search g'
+        '      index g_a: all'
+        '      ids: index order'
+        '      gives up after: 28 rows, then:'
+        '        scan g'
+        'output: a INTEGER = a, "count(*)" INTEGER = count(*), "max(b)" INTEGER = max(b)'
+    }
+    EXPLAIN SELECT a, count(*) FROM g GROUP BY a ORDER BY a DESC LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  group by a, last first'
+        '    aggregates: count(*)'
+        '    scan g'
         'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
     }
 }

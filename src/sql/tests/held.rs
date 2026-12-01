@@ -373,10 +373,11 @@ fn the_budget() {
     let (reads, rows) = counted(&mut tx, text, 0);
     assert_eq!((reads, column(&rows)), ((2, 0), vec![70, 60]));
     let text = "SELECT k FROM k WHERE k IN (8, 9, 40, 41) AND f = 0 ORDER BY k LIMIT 1";
-    // Three read by id, the budget's; then the four ids gathered, too many to read by
-    // id, walked from the first to the last: rows 8 to 41.
+    // Three read by id, the budget's; then, carrying on (`docs/sql-ordered-reads-plan.md`,
+    // section 10), the one id of the four gathered that the read had not read, by id;
+    // before it, the four walked from the first to the last, rows 8 to 41.
     let (reads, rows) = counted(&mut tx, text, 30);
-    assert_eq!((reads, column(&rows)), ((3, 34), Vec::<i64>::new()));
+    assert_eq!((reads, column(&rows)), ((4, 0), Vec::<i64>::new()));
 }
 
 /// Several ranges and NULLs: an `IN` on the first column with a range or points after

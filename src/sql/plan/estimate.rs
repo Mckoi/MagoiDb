@@ -76,6 +76,10 @@ pub(in crate::sql) struct Estimate {
     /// runs of its uncorrelated subqueries and of its subqueries in `FROM`, made whole
     /// before its first row, which a cut leaves whole ([`Estimate::pay_once`]).
     pub(in crate::sql) once: f64,
+    /// Of `cost`, what a run pays however few of its rows are wanted, beside `once`: a
+    /// join's held tables' reads, each paid before the first joined row
+    /// (`docs/sql-ordered-reads-plan.md`, section 5), which every cut leaves whole.
+    pub(in crate::sql) whole: f64,
 }
 
 impl Estimate {
@@ -85,6 +89,7 @@ impl Estimate {
         cost: f64::NAN,
         values: f64::NAN,
         once: f64::NAN,
+        whole: f64::NAN,
     };
 
     /// Whether this is [`Estimate::NONE`].
@@ -99,6 +104,7 @@ impl Estimate {
             cost: sound(self.cost),
             values: sound(self.values),
             once: sound(self.once),
+            whole: sound(self.whole),
         }
     }
 
@@ -120,12 +126,17 @@ impl fmt::Debug for Estimate {
         if self.is_none() {
             return f.write_str("NONE");
         }
-        (f.debug_struct("Estimate"))
-            .field("rows", &self.rows)
+        let mut s = f.debug_struct("Estimate");
+        s.field("rows", &self.rows)
             .field("cost", &self.cost)
             .field("values", &self.values)
-            .field("once", &self.once)
-            .finish()
+            .field("once", &self.once);
+        // Left out where nothing is paid whole, so that a plan's form is as it was before
+        // the ordered-reads plan.
+        if self.whole != 0.0 {
+            s.field("whole", &self.whole);
+        }
+        s.finish()
     }
 }
 
@@ -464,22 +475,25 @@ pub(in crate::sql) fn cut(cost: f64, rows: f64, needed: f64) -> f64 {
     }
 }
 
-/// The estimate of a block: `rows` kept by its read or its join, at `cost`; its tail as
-/// [`tail`] has it, and its cost [`cut`] where a `LIMIT` with no sort key, grouping or
-/// `DISTINCT` stops it early; and what its tail's correlated subqueries cost
-/// (section 7): a run for each row that reaches the part that holds one, a key or an
-/// aggregate's argument each row grouped, a `HAVING` each group, a sort key each row
-/// sorted, a select item each row given (each row a `DISTINCT` compares).
+/// The estimate of a block: `rows` kept by its read or its join, at `cost`, of which
+/// `whole` is paid whatever it reads of its rows (a join's held tables' reads); its tail as
+/// [`tail`] has it, and its cost but `whole` [`cut`] where a `LIMIT` with no sort key,
+/// grouping or `DISTINCT` stops it early (`docs/sql-ordered-reads-plan.md`, section 5); and
+/// what its tail's correlated subqueries cost (section 7): a run for each row that reaches
+/// the part that holds one, a key or an aggregate's argument each row grouped, a `HAVING`
+/// each group, a sort key each row sorted, a select item each row given (each row a
+/// `DISTINCT` compares).
 pub(in crate::sql) fn block(
     rows: f64,
     cost: f64,
+    whole: f64,
     tail: Tail<'_>,
     values: impl Fn(usize) -> Option<f64>,
 ) -> Estimate {
     let stages = stages(rows, tail, &values);
     let cost = match tail.window {
         Some(w) if tail.order.is_empty() && tail.group.is_none() && !tail.distinct => {
-            cut(cost, rows, w.wanted() as f64)
+            whole + cut((cost - whole).max(0.0), rows, w.wanted() as f64)
         }
         _ => cost,
     };
@@ -507,6 +521,7 @@ pub(in crate::sql) fn block(
         cost: cost + tail_cost,
         values: first.map_or(stages.given, |v| v.min(stages.given)),
         once: 0.0,
+        whole,
     }
 }
 
@@ -627,8 +642,9 @@ pub(in crate::sql) fn evaluated(
 /// `LIMIT` with no sort key stops it early; and what its sort keys `order` cost (section
 /// 7): a run of each correlated subquery for each row sorted, every row of the arms, and,
 /// where the compound runs `once`, each uncorrelated one once (found by the verification
-/// of the review's fixes: they were in no cost). What its arms pay once is never cut.
-/// [`Estimate::NONE`] where an arm has none.
+/// of the review's fixes: they were in no cost). What its arms pay once, and what they pay
+/// whole (`docs/sql-ordered-reads-plan.md`, section 5), is never cut. [`Estimate::NONE`]
+/// where an arm has none.
 pub(in crate::sql) fn compound(
     arms: &[Node],
     order: &[Key],
@@ -636,6 +652,7 @@ pub(in crate::sql) fn compound(
     once: bool,
 ) -> Estimate {
     let (mut rows, mut cost, mut values, mut paid) = (0.0, 0.0, 0.0, 0.0);
+    let mut whole = 0.0;
     for arm in arms {
         let estimate = of(arm);
         if estimate.is_none() {
@@ -645,9 +662,13 @@ pub(in crate::sql) fn compound(
         cost += estimate.cost;
         values += estimate.values;
         paid += estimate.once;
+        whole += estimate.whole;
     }
     let mut cost = match window {
-        Some(w) if order.is_empty() => paid + cut((cost - paid).max(0.0), rows, w.wanted() as f64),
+        Some(w) if order.is_empty() => {
+            let kept = paid + whole;
+            kept + cut((cost - kept).max(0.0), rows, w.wanted() as f64)
+        }
         _ => cost,
     };
     let keys = || order.iter().map(|k| &k.value);
@@ -658,6 +679,7 @@ pub(in crate::sql) fn compound(
         cost,
         values: values.min(rows),
         once: paid,
+        whole,
     };
     if once {
         estimate.pay_once(subquery_costs(&mut keys(), false));
@@ -728,8 +750,9 @@ pub(in crate::sql) fn of(node: &Node) -> Estimate {
 /// no `DISTINCT`; for a compound, its arms in turn), its cost without its select items' and
 /// sort keys' correlated subqueries, which `existing` drops (a compound's sort keys, every
 /// one: its estimate made again with none), and then cut to the share of its rows it needs,
-/// one, what it pays once left whole. Its rows stand. A compound's arms keep what their
-/// items cost.
+/// one, what it pays once and what it pays whole (a join's held tables' reads:
+/// `docs/sql-ordered-reads-plan.md`, section 5) left whole. Its rows stand. A compound's arms
+/// keep what their items cost.
 pub(in crate::sql) fn under_exists(node: &mut Node) {
     let (estimate, dropped) = match node {
         Node::Query {
@@ -767,7 +790,8 @@ pub(in crate::sql) fn under_exists(node: &mut Node) {
     if let Some(estimate) = estimate
         && !estimate.is_none()
     {
-        let cost = (estimate.cost - estimate.once - estimate.rows * dropped).max(0.0);
-        estimate.cost = sound(estimate.once + cut(cost, estimate.rows, 1.0));
+        let kept = estimate.once + estimate.whole;
+        let cost = (estimate.cost - kept - estimate.rows * dropped).max(0.0);
+        estimate.cost = sound(kept + cut(cost, estimate.rows, 1.0));
     }
 }

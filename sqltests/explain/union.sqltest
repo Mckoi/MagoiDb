@@ -91,3 +91,50 @@ test a-union-proved-a-union-all {
         'output: id INTEGER'
     }
 }
+
+# A compound's tail carried into its arms (docs/sql-ordered-reads-plan.md, section 11):
+# under UNION ALL with keys that are result columns and a window, each arm sorted by its
+# items at the keys' columns and cut to the window's end, a constant left out; the
+# compound still sorts and cuts. Not under a plain UNION.
+
+@setup t
+test a-tail-carried-into-the-arms {
+    EXPLAIN SELECT a, id FROM t UNION ALL SELECT k, id FROM u ORDER BY a DESC, id LIMIT 3 OFFSET 1;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3 offset 1'
+        '  sort a DESC, id'
+        '    union all'
+        '      arm 1'
+        '        limit 4'
+        '          sort a DESC, id'
+        '            scan t'
+        '        output: a INTEGER = a, id INTEGER = id'
+        '      arm 2'
+        '        limit 4'
+        '          sort k DESC, id'
+        '            scan u'
+        '        output: k INTEGER = k, id INTEGER = id'
+        'output: a INTEGER, id INTEGER'
+    }
+    EXPLAIN SELECT 1 AS g, a FROM t UNION ALL SELECT 2, k FROM u ORDER BY g, a LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort g, a'
+        '    union all'
+        '      arm 1'
+        '        limit 2'
+        '          sort a'
+        '            search t'
+        '              index t_a: all'
+        '              ids: index order'
+        '        output: g INTEGER = 1, a INTEGER = a'
+        '      arm 2'
+        '        limit 2'
+        '          sort k'
+        '            scan u'
+        '        output: "2" INTEGER = 2, k INTEGER = k'
+        'output: g INTEGER, a INTEGER'
+    }
+}

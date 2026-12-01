@@ -1235,12 +1235,16 @@ const READS: [Reads; 2] = [Reads::Lookups, Reads::Chosen];
 const FACTORS: [u64; 3] = [0, WALK_FACTOR, u64::MAX];
 const BUDGETS: [u64; 3] = [0, 300, HOLD_BYTES];
 
-fn tables_of(tx: &mut Tx<Sim>, rng: &mut Rng) -> Vec<Vec<Vec<Value>>> {
+fn tables_of(tx: &mut Tx<Sim>, rng: &mut Rng, ids_not_null: bool) -> Vec<Vec<Vec<Value>>> {
     let columns: Vec<Column> = COLUMNS
         .iter()
         .map(|(name, ty, collation)| match collation {
             Some(c) => Column::new(*name, *ty).collate(*c),
             None => Column::new(*name, *ty),
+        })
+        .map(|c| match ids_not_null && c.name() == "id" {
+            true => c.not_null(),
+            false => c,
         })
         .collect();
     let mut all = Vec::new();
@@ -1281,7 +1285,7 @@ fn a_join_gives_what_its_reference_gives() {
     let mut rng = Rng::new(707);
     let mut extra = Rng::new(707 ^ 0x5eed);
     let mut tx = db.begin().unwrap();
-    let tables = tables_of(&mut tx, &mut rng);
+    let tables = tables_of(&mut tx, &mut rng, false);
     tx.commit().unwrap();
     let mut tx = db.begin().unwrap();
     let mut with_statistics = analysed(&db);
@@ -1775,4 +1779,225 @@ fn a_join_gives_what_its_reference_gives() {
     );
     assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
     facts.require("join_oracle", &["not null", "unique", "one row", "order"]);
+}
+
+/// The sixth check (`docs/sql-ordered-reads-plan.md`, section 17): a join with keys and a
+/// window read in its keys' order, each way the keys allow forced (the margin off, the
+/// first, second and third way), at three factors and with the one-row budget, so that
+/// every fallback is read, against the reference of the order written (every table scanned
+/// and held) by `order_oracle`'s rule of ties: the window's rows have the reference's keys
+/// place by place, and a row that ties with none outside the window is among them. Its
+/// generator, its own, draws keys on an index's first columns of the first source written,
+/// one time in three the first through an equality in the `WHERE` from another source, one
+/// time in four a key on any column after them; and one time in four a conjunct that holds
+/// a subquery. A third generator draws, one time in three, keys past a unique column (a
+/// chain, section 7): the first source's `id`, NOT NULL in this check's tables, then a
+/// later source's column after the first of one of its indexes, that first column equal to
+/// the first source's. Its items begin with the keys, so that each row carries its keys'
+/// values.
+#[test]
+fn a_join_in_its_keys_order_gives_what_its_reference_gives() {
+    use crate::sql::plan::InOrder;
+    use crate::sql::plan::ordering::WAY;
+    use crate::test_support::reference_cmp;
+    let (_c, _magoi, db) = setup_tables("sql_join_oracle_in_order");
+    let mut rng = Rng::new(0x6f72_6465);
+    let mut keys_rng = Rng::new(0x6b65_7973);
+    let mut chain_rng = Rng::new(0x6368_6169);
+    let mut tx = db.begin().unwrap();
+    let tables = tables_of(&mut tx, &mut rng, true);
+    drop(tables);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let forced = Choices {
+        in_order: Some(InOrder {
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    let reference = Choices {
+        order: LoopOrder::Written,
+        reads: Reads::Held,
+        ..Choices::default()
+    };
+    let (mut ran, mut in_order, mut fallbacks, mut same, mut ties) = (0, 0, 0, 0, 0);
+    let (mut other_ways, mut chains) = (0, 0);
+    let mut ways: BTreeMap<String, usize> = BTreeMap::new();
+    let columns = |ix: &Index| -> Vec<usize> {
+        (ix.columns().iter())
+            .map(|c| COLUMNS.iter().position(|(n, ..)| n == c).expect("a column"))
+            .collect()
+    };
+    for _ in 0..400 {
+        let mut g = Gen { rng: &mut rng };
+        let mut j = random_join(&mut g);
+        let n = j.sources.len();
+        let k = &mut keys_rng;
+        // The keys: a prefix of an index's columns on the first source, one direction.
+        let all = indexes();
+        let ix = &all[k.below(all.len() as u64) as usize];
+        let on = columns(ix);
+        let prefix = 1 + k.below(on.len() as u64) as usize;
+        let descending = k.one_in(2);
+        let mut keys: Vec<(E, bool)> = (on[..prefix].iter())
+            .map(|&c| (field(0, c), descending))
+            .collect();
+        // Through a class: the first key written on another source's column, equal to the
+        // first source's in the `WHERE`.
+        if n > 1 && k.one_in(3) {
+            let other = 1 + k.below(n as u64 - 1) as usize;
+            let c = on[0];
+            let equal = K::Cmp("=", Box::new(field(other, c)), Box::new(field(0, c)));
+            j.filter.push(e(equal));
+            keys[0].0 = field(other, c);
+        }
+        // Past a unique column (section 7), drawn apart: the first source's `id`, NOT NULL
+        // and unique, then a later source's column after the first of one of its indexes,
+        // that first column equal to the first source's in the `WHERE`.
+        let c = &mut chain_rng;
+        if n > 1 && c.one_in(3) {
+            let other = 1 + c.below(n as u64 - 1) as usize;
+            let wide: Vec<&Index> = all.iter().filter(|ix| ix.columns().len() > 1).collect();
+            let y = columns(wide[c.below(wide.len() as u64) as usize]);
+            let equal = K::Cmp("=", Box::new(field(other, y[0])), Box::new(field(0, y[0])));
+            j.filter.push(e(equal));
+            keys = vec![
+                (field(0, 0), c.one_in(2)),
+                (field(other, y[1]), c.one_in(2)),
+            ];
+        }
+        if k.one_in(4) {
+            let source = k.below(n as u64) as usize;
+            let c = k.below(WIDTH as u64) as usize;
+            keys.push((field(source, c), k.one_in(2)));
+        }
+        let subquery = k.one_in(4);
+        let window = (k.below(3), 1 + k.below(5));
+        let nocase: Vec<bool> = (keys.iter())
+            .map(|(x, _)| model::key_collation(x) == "nocase")
+            .collect();
+        j.items = (keys.iter().map(|(x, _)| x.clone()))
+            .chain((0..n).map(|s| field(s, 0)))
+            .collect();
+        j.tail = Tail::Order(keys.clone(), Some(window));
+        let mut text = String::new();
+        write_pre(&mut j, &mut text);
+        write_from(&mut j, &mut text);
+        if subquery {
+            let joiner = if j.filter.is_empty() {
+                " WHERE "
+            } else {
+                " AND "
+            };
+            text.push_str(joiner);
+            text.push_str("EXISTS (SELECT 1 FROM ix x WHERE x.i = s0.i)");
+        }
+        let body = text.clone();
+        write_post(&mut j, &mut text);
+        j.tail = Tail::Order(keys.clone(), None);
+        let mut whole = body;
+        write_post(&mut j, &mut whole);
+        // The reference: every row in the keys' order, ties in the written loops' order.
+        let full = sql::prepare(&whole).unwrap();
+        let plan = sql::create_plan_with(&tx, &full, &Params::new(), &reference).unwrap();
+        let Ok(full) = result(exec::run_held(&mut tx, plan, 0, u64::MAX), &whole) else {
+            continue;
+        };
+        let (offset, count) = (window.0 as usize, window.1 as usize);
+        let wanted: Vec<&Vec<Value>> = full.iter().skip(offset).take(count).collect();
+        let compare = |a: &[Value], b: &[Value]| {
+            for (i, (x, y)) in a.iter().zip(b).enumerate().take(keys.len()) {
+                let o = reference_cmp(nocase[i], x, y);
+                let o = if keys[i].1 { o.reverse() } else { o };
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            std::cmp::Ordering::Equal
+        };
+        let prepared = sql::prepare(&text).unwrap();
+        let mut first_way = String::new();
+        for way in 0..3 {
+            WAY.set(Some(way));
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced);
+            WAY.set(None);
+            let plan = plan.unwrap();
+            super::support::check_text(&plan);
+            let debug = format!("{:?}", plan.0);
+            let held = debug.contains("keys_held: Some");
+            in_order += usize::from(held && way == 0);
+            if let Node::Join { steps, .. } = &plan.0 {
+                chains += usize::from(steps.iter().any(|s| {
+                    matches!(
+                        s.read,
+                        Reading::Lookup {
+                            ids: crate::sql::plan::Ids::InIndexOrder
+                                | crate::sql::plan::Ids::InReverseOrder,
+                            ..
+                        }
+                    )
+                }));
+            }
+            same += usize::from(held && way == 0 && debug.contains("fallback: Same"));
+            if held
+                && let Node::Join { steps, .. } = &plan.0
+                && let Reading::Held {
+                    access: crate::sql::plan::Access::Index { index, .. },
+                    ..
+                } = &steps[0].read
+            {
+                *ways.entry(index.clone()).or_default() += 1;
+                if way == 0 {
+                    first_way = index.clone();
+                } else if *index != first_way {
+                    other_ways += 1;
+                }
+            }
+            for (factor, one_row) in [
+                (0, false),
+                (WALK_FACTOR, false),
+                (u64::MAX, false),
+                (0, true),
+            ] {
+                let plan = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+                let was = exec::order::budget::set(one_row);
+                let got = result(exec::run_held(&mut tx, plan, factor, HOLD_BYTES), &text);
+                exec::order::budget::set(was);
+                let Ok(got) = got else {
+                    continue;
+                };
+                ran += 1;
+                fallbacks += usize::from(held && one_row);
+                let what = format!("{text}\nway {way} at {factor}, one row {one_row}");
+                assert_eq!(got.len(), wanted.len(), "{what}\n{got:?}\n{wanted:?}");
+                for (place, (a, b)) in got.iter().zip(&wanted).enumerate() {
+                    assert!(compare(a, b).is_eq(), "{what}: {a:?} at {place}, not {b:?}");
+                }
+                for row in &wanted {
+                    let outside = (full.iter().enumerate())
+                        .filter(|(i, _)| *i < offset || *i >= offset + count)
+                        .any(|(_, o)| compare(o, row).is_eq());
+                    if outside {
+                        ties += 1;
+                    } else {
+                        assert!(got.contains(row), "{what}: {row:?} left out\n{got:?}");
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "join_oracle in order: {ran} ran, {in_order} read in order ({same} falling back on \
+         the same loops), {other_ways} by a second or third way, {chains} plans with a \
+         chain, {fallbacks} fallbacks read, {ties} ties at the edge, through {ways:?}"
+    );
+    assert!(
+        ran > 1_000 && in_order > 100 && fallbacks > 300,
+        "{ran} {in_order} {fallbacks}"
+    );
+    assert!(
+        same > 5 && ties > 50 && ways.len() > 10 && other_ways > 10 && chains > 30,
+        "{same} {ties} {other_ways} {chains} {ways:?}"
+    );
 }

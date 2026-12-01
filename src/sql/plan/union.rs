@@ -22,8 +22,9 @@ use sqlparse::Span;
 use sqlparse::ast::{CompoundOp, Ident, Query, Select};
 
 use super::block::{Block, Blocks, Compound};
+use super::from::{MERGE_HEIGHT, MERGE_NODES};
 use super::query::{self, Tree, check_forms, table_span};
-use super::{Cx, Output, Planned, order};
+use super::{Cx, Key, Output, Planned, Window, order};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, DEFAULT_COLLATION, Type};
 use crate::sql::expr::Bound;
@@ -322,4 +323,61 @@ fn compared_by(
         return Err(Error::name(NameError::NoCollation, name, first.at(c)));
     }
     Ok(Some(name.to_string()))
+}
+
+/// The compound's tail carried into its arms (`docs/sql-ordered-reads-plan.md`, section
+/// 11): where every arm is appended, none is `ordered` and none has a tail of its own, the
+/// compound has sort keys and a window, every key is a bare result column, and in every arm
+/// the items at the keys' columns hold no subquery and are within `MERGE_NODES` and
+/// `MERGE_HEIGHT`, measured before anything is cloned, each arm is given those items as its
+/// keys, in the compound's collations and directions, an item that is a constant left out
+/// (its rows tie in that key), and the window of no offset and the compound's end. The
+/// compound still sorts what its arms give and cuts its window. Not inlined: it sits under
+/// every level of subqueries that are compounds.
+#[inline(never)]
+pub(super) fn tails(compound: &mut Compound) {
+    let Some(window) = compound.window else {
+        return;
+    };
+    let bare = (compound.arms.iter())
+        .all(|arm| !arm.ordered && arm.order.is_empty() && arm.window.is_none());
+    if compound.once != 0 || compound.order.is_empty() || !bare {
+        return;
+    }
+    let mut columns = Vec::with_capacity(compound.order.len());
+    for key in &compound.order {
+        match key.value {
+            Bound::Column(c) => columns.push(c),
+            _ => return,
+        }
+    }
+    for arm in &compound.arms {
+        let mut nodes = 0;
+        for &c in &columns {
+            let item = &arm.output[c].value;
+            if item.holds_subquery() || item.height() > MERGE_HEIGHT {
+                return;
+            }
+            nodes += item.nodes();
+            if nodes > MERGE_NODES {
+                return;
+            }
+        }
+    }
+    let end = Window {
+        offset: 0,
+        count: window.wanted(),
+    };
+    for arm in &mut compound.arms {
+        let keys: Vec<Key> = (compound.order.iter().zip(&columns))
+            .filter(|(_, c)| !arm.output[**c].value.is_const())
+            .map(|(key, &c)| Key {
+                value: arm.output[c].value.clone(),
+                collation: key.collation.clone(),
+                descending: key.descending,
+            })
+            .collect();
+        arm.order = keys;
+        arm.window = Some(end);
+    }
 }

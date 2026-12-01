@@ -34,7 +34,7 @@ use super::join::{self, Conjunct, Joined, Layout, Place};
 use super::numbers::{self, Numbers};
 use super::{
     Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Source, Weigh, conditions,
-    estimate, known,
+    estimate, known, order,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Type, Value};
@@ -163,7 +163,9 @@ fn written_places(block: &Block) -> Vec<(usize, usize)> {
 
 /// The subqueries of `block` marked to be rewritten (section 4's first table): with the
 /// choices' `weighed()` not `Never` (rule 1), of a block that is not one source with sort
-/// keys and a window (rule 14), each correlated (rule 2) and of one block (rule 3), whose
+/// keys and a window (rule 14), but where `docs/sql-ordered-reads-plan.md`'s section 13
+/// lifts the rule (`InOrder::sorted_blocks`; [`decided`] tells its two cases apart), each
+/// correlated (rule 2) and of one block (rule 3), whose
 /// number stands once in the block (rule 5), standing as the table of forms says (rule 6);
 /// for the four that are conjuncts, with no conjunct of the block that can fail inside a
 /// group and placed, in the order written, at its table or after it (rule 13). In the
@@ -172,9 +174,7 @@ fn written_places(block: &Block) -> Vec<(usize, usize)> {
 #[inline(never)]
 pub(super) fn marked(choices: &Choices, block: &Block) -> Marked {
     let mut marked = Marked::default();
-    if choices.weighed() == Weigh::Never
-        || (block.sources.len() == 1 && !block.order.is_empty() && block.window.is_some())
-    {
+    if choices.weighed() == Weigh::Never || (rule_14(block) && !choices.in_order().sorted_blocks) {
         return marked;
     }
     let eligible = |s: &Subquery| s.is_correlated() && matches!(&s.bound, Some(Blocks::One(_)));
@@ -304,6 +304,82 @@ pub(super) fn copy_of(block: &Block) -> Option<Box<Block>> {
 enum Standing {
     Conjunct(usize),
     Item(usize, Vec<usize>),
+}
+
+/// Whether `block` is one rule 14 is of: one source, with sort keys and a window.
+fn rule_14(block: &Block) -> bool {
+    block.sources.len() == 1 && !block.order.is_empty() && block.window.is_some()
+}
+
+/// Under rule 14 lifted (`docs/sql-ordered-reads-plan.md`, section 13), the outer rows a run
+/// of a subquery of `block`, a block of one table with sort keys and a window, may be made
+/// for, where an index of its table holds every key asked under the columns its ranges
+/// over the block's conjuncts fix, read through the scope's facts, within the executor's
+/// budget: `EXPECTED_TIMES` times the rows `order::expected` gives, no more than its ranges
+/// hold, the least of such reads, by the block's numbers. `None` where the block sorts
+/// whatever is done: it groups, is a `SELECT DISTINCT` or is `ordered`, or no index holds
+/// the keys within the budget. Not inlined: it sits under every level of subqueries.
+#[inline(never)]
+fn runs_in_order<C: Connector>(cx: &Cx<'_, C>, block: &Block) -> Result<Option<f64>, Error> {
+    if block.group.is_some() || block.distinct.is_some() || block.ordered {
+        return Ok(None);
+    }
+    let (Source::Table(table, _), Some(window)) = (&block.sources[0], block.window) else {
+        return Ok(None);
+    };
+    let collations = cx.tx.db().collations();
+    let columns = table.columns();
+    let facts = known::facts_asked(cx.choices, block);
+    let list: Vec<&Bound> = block.conjuncts.iter().map(|c| &c.bound).collect();
+    let candidates = index::candidates(table, 0, collations, &list);
+    let keys = &block.order;
+    let every = |h: order::Holding| h.count == keys.len() && h.descending.is_some();
+    // Each read that holds the keys: the conjuncts its ranges answer, none read whole.
+    let mut holders: Vec<Option<&[usize]>> = Vec::new();
+    for c in &candidates {
+        if let Some(ix) = (table.indexes()).find(|ix| ix.name() == c.index)
+            && every(order::held(ix, columns, 0, &c.fixed(), keys, &facts))
+        {
+            holders.push(Some(&c.walk.answered));
+        }
+    }
+    for ix in (table.indexes()).filter(|ix| index::can_open(ix, columns, collations)) {
+        if every(order::held(ix, columns, 0, &[], keys, &facts)) {
+            holders.push(None);
+        }
+    }
+    if holders.is_empty() {
+        return Ok(None);
+    }
+    let numbers = numbers::gather(cx, &block.sources)?;
+    let guess = Guess::new(
+        &block.sources,
+        &block.starts,
+        &numbers.lengths,
+        &numbers.statistics,
+        collations,
+        numbers.tuning,
+    );
+    let length = guess.length(0);
+    let share =
+        |list: &mut dyn Iterator<Item = &Bound>| -> f64 { list.map(|b| guess.share(b)).product() };
+    let kept = length * share(&mut list.iter().copied());
+    let by_id = super::choose::by_id(guess.tuning(), length);
+    let end = window.wanted() as f64;
+    let mut least: Option<f64> = None;
+    for answered in holders {
+        let holds = match answered {
+            Some(answered) => length * share(&mut answered.iter().map(|&i| list[i])),
+            None => length,
+        };
+        let (rows, within) = order::expected(holds, kept, end, length, by_id);
+        if !within {
+            continue;
+        }
+        let n = (order::expected_times() * rows).min(holds);
+        least = Some(least.map_or(n, |l: f64| l.min(n)));
+    }
+    Ok(least)
 }
 
 /// Where the subquery of number `id` stands in `block`.
@@ -843,6 +919,7 @@ fn grouped_of(mark: Mark, copy: Box<Block>, correlating: Vec<Correlating>) -> Op
             aggregates,
             shown,
             having: None,
+            backward: false,
         }),
         order: Vec::new(),
         window: None,
@@ -1280,7 +1357,7 @@ fn runs_for(block: &Block, at: &Standing, numbers: &Numbers, collations: &Collat
             };
             let r = width(block);
             let values = |p| (p < r).then(|| problem.guess().values(p));
-            estimate::block(costing.rows, costing.cost, tail, values).rows
+            estimate::block(costing.rows, costing.cost, costing.whole, tail, values).rows
         }
     }
 }
@@ -1462,6 +1539,136 @@ thread_local! {
     pub(in crate::sql) static WEIGHED: std::cell::RefCell<Vec<(f64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// How the rule is asked of a block's candidates (`docs/sql-ordered-reads-plan.md`, section
+/// 13).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asked {
+    /// As any block's: with the runs made for each row that reaches it.
+    Runs,
+    /// A block that may read in its keys' order, with the heuristic: every case asked with
+    /// the rows that read may read (a select item's subquery: the window's rows, gate 2).
+    InOrder(f64),
+    /// Such a block without the heuristic: the rule's first case alone, the set made where
+    /// no index answers the correlation, and no case weighed by statistics.
+    FirstCase,
+}
+
+impl Asked {
+    /// Whether the block may read in its keys' order: its conjuncts' subqueries made joins
+    /// every one, or none.
+    fn in_order(self) -> bool {
+        self != Asked::Runs
+    }
+}
+
+/// Whether the rule (section 9, and the heuristics plan's section 8) keeps the candidate
+/// `made`, standing at `at` in `block`, whose rows' facts are `facts` and whose plan
+/// `answers` its correlation through an index: [`rule_takes`], and where it says to weigh by
+/// statistics, [`indexed_takes`] or [`many_values`] with the runs made for it, the block's
+/// numbers gathered into `ruled` the first time. As `asked` says
+/// (`docs/sql-ordered-reads-plan.md`, section 13): where the block may read in its keys'
+/// order, with the rows that read may read, every case asked with them, one the rule keeps
+/// outright where they are at least `SET_MAKING`, or for an `EXISTS` and a `NOT EXISTS`
+/// `SET_MAKING` times the rows a run is estimated to find, at least one; without the
+/// heuristic, the rule's first case alone.
+#[allow(clippy::too_many_arguments)]
+fn takes_with<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: &Block,
+    made: &Made,
+    at: &Standing,
+    (facts, answers): (&known::Row, bool),
+    asked: Asked,
+    ruled: &mut Option<Numbers>,
+) -> Result<bool, Error> {
+    let collations = cx.tx.db().collations();
+    let says = rule_takes(block, made, facts, answers);
+    match says {
+        Says::Yes => Ok(match asked {
+            Asked::Runs | Asked::FirstCase => true,
+            Asked::InOrder(n) => {
+                let finds = match made.form {
+                    Form::Exists | Form::NotExists => {
+                        let rows = estimate::of(&subquery_at(block, at).0.node).rows;
+                        if rows.is_nan() { 1.0 } else { rows.max(1.0) }
+                    }
+                    _ => 1.0,
+                };
+                n >= SET_MAKING * finds
+            }
+        }),
+        Says::No => Ok(false),
+        // The heuristics plan's section 8: weighed by statistics, the block's numbers
+        // gathered only here.
+        _ if !cx.choices.tuned().subjoins || asked == Asked::FirstCase => Ok(false),
+        Says::Indexed | Says::NoKey => {
+            if ruled.is_none() {
+                *ruled = Some(numbers::gather(cx, &block.sources)?);
+            }
+            let numbers = ruled.as_ref().expect("gathered above");
+            let n = match asked {
+                Asked::InOrder(n) => n,
+                _ => runs_for(block, at, numbers, collations),
+            };
+            match says {
+                Says::Indexed => indexed_takes(cx, made, &subquery_at(block, at).0.node, n),
+                _ => Ok(many_values(block, made, numbers, n)),
+            }
+        }
+    }
+}
+
+/// Whether every conjunct of `block` that holds a subquery is a candidate `marks` names,
+/// that the rule, as `asked`, keeps where the choices weigh by it
+/// (`docs/sql-ordered-reads-plan.md`, section 13, the test before any set is applied): a
+/// block that may read in its keys' order is made a join only where no conjunct of it would
+/// be left holding a subquery. Each candidate made of a copy of its mark's copy, measured
+/// when it was made.
+#[allow(clippy::too_many_arguments)]
+fn every_conjunct<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: &Block,
+    marks: &[Mark],
+    copies: &[(usize, Box<Block>, bool)],
+    asked: Asked,
+    facts: &mut Option<known::Row>,
+    ruled: &mut Option<Numbers>,
+) -> Result<bool, Error> {
+    for (i, c) in block.conjuncts.iter().enumerate() {
+        if !c.bound.holds_subquery() {
+            continue;
+        }
+        let mark = marks
+            .iter()
+            .copied()
+            .find(|m| matches!(standing(block, m.id), Some(Standing::Conjunct(j)) if j == i));
+        let Some(mark) = mark else {
+            return Ok(false);
+        };
+        let Some((_, copy, answers)) = copies.iter().find(|(id, ..)| *id == mark.id) else {
+            return Ok(false);
+        };
+        let at = Standing::Conjunct(i);
+        let Some(made) = candidate(block, mark, &at, copy.clone()) else {
+            return Ok(false);
+        };
+        if cx.choices.weighed() == Weigh::Rule {
+            let facts = facts.get_or_insert_with(|| known::row(block));
+            if !takes_with(cx, block, &made, &at, (facts, *answers), asked, ruled)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `block` put back as it was before every set of `applied`, the last undone first.
+fn undo_every(block: &mut Block, applied: &mut Vec<Applied>) {
+    while let Some(applied) = applied.pop() {
+        undo(block, applied);
+    }
+}
+
 /// What `block` costs as the estimate sees it (section 10), its sources' `numbers` given:
 /// the estimate `join::read` makes of a block by the same functions, over the block by
 /// reference, before stage 1's rewrite and with no pick (each table's read by the rule): a
@@ -1492,7 +1699,7 @@ pub(in crate::sql) fn cost(block: &Block, numbers: &Numbers, collations: &Collat
     };
     let r = width(block);
     let values = |p| (p < r).then(|| problem.guess().values(p));
-    let estimate = estimate::block(costing.rows, costing.cost, tail, values);
+    let estimate = estimate::block(costing.rows, costing.cost, costing.whole, tail, values);
     let mut roots = roots(block).into_iter();
     estimate.cost
         + estimate::subquery_costs(&mut roots, false)
@@ -1513,8 +1720,16 @@ pub(in crate::sql) fn keeps(before: f64, after: f64) -> bool {
 /// subquery in `FROM` (`from::carry`), and read (`block::read_derived`), undone where its
 /// estimate passes what a held table may hold, or, weighed, where the block with it costs
 /// no less than the block without it (a tie too), whose cost the next candidate is then
-/// weighed against. Each rule kept notes itself. Not inlined: it sits under every level of
-/// subqueries.
+/// weighed against. Each rule kept notes itself.
+///
+/// A block rule 14 is of, the rule lifted (`docs/sql-ordered-reads-plan.md`, section 13):
+/// where it sorts whatever is done ([`runs_in_order`] `None`), as any block; where an index
+/// holds its keys, with `InOrder::runs_expected`, every case of the rule asked with the rows
+/// the read in order may read, without it the rule's first case alone ([`Asked`]), and
+/// either way only where every conjunct holding a subquery is a candidate it keeps
+/// ([`every_conjunct`]); one of its conjuncts' sets not made after all, or undone, every set
+/// made before it undone too, the last first, and nothing more made. Not inlined: it sits
+/// under every level of subqueries.
 #[inline(never)]
 pub(super) fn decided<C: Connector>(
     cx: &Cx<'_, C>,
@@ -1522,7 +1737,10 @@ pub(super) fn decided<C: Connector>(
     marked: Marked,
     done: &mut Done,
 ) -> Result<(), Error> {
-    let Marked { marks, mut copies } = marked;
+    let Marked {
+        mut marks,
+        mut copies,
+    } = marked;
     let weigh = cx.choices.weighed();
     let chosen = weigh == Weigh::Chosen && cx.choices.estimates();
     let collations = cx.tx.db().collations();
@@ -1533,6 +1751,51 @@ pub(super) fn decided<C: Connector>(
     // The block's numbers, once the rule widened by statistics asks
     // (`docs/sql-heuristics-plan.md`, section 8), a set kept given its rows.
     let mut ruled: Option<Numbers> = None;
+    // Rule 14 lifted (`docs/sql-ordered-reads-plan.md`, section 13): the rows a read in the
+    // keys' order may read, where an index holds them.
+    let fourteen = rule_14(block);
+    let asked = match fourteen {
+        false => Asked::Runs,
+        true => match runs_in_order(cx, block)? {
+            None => Asked::Runs,
+            Some(n) if cx.choices.in_order().runs_expected => Asked::InOrder(n),
+            Some(_) => Asked::FirstCase,
+        },
+    };
+    // A select item's subquery of such a block, made for the window's rows alone (the
+    // user's decision at gate 2, 1 December 2026: part seven B measured one made a join of
+    // a block that sorts 787 times the runs, its set probed for every row before the sort):
+    // never made a join where the block sorts whatever, else asked with the window's rows.
+    // A `SELECT DISTINCT` makes its items for every row it reads, so its are asked as any
+    // block's; without the heuristic, the rule's first case alone, as the conjuncts.
+    let item_asked = match (fourteen, asked) {
+        (false, _) | (true, Asked::FirstCase) => Some(asked),
+        (true, Asked::Runs) if block.distinct.is_some() => Some(asked),
+        (true, Asked::Runs) => None,
+        (true, Asked::InOrder(_)) => {
+            Some(Asked::InOrder(block.window.map_or(0.0, |w| w.count as f64)))
+        }
+    };
+    if asked.in_order()
+        && !every_conjunct(cx, block, &marks, &copies, asked, &mut facts, &mut ruled)?
+    {
+        return Ok(());
+    }
+    // Such a block's conjuncts first (an item is a scalar): their sets are then the last
+    // applied when they are undone together (`undo` pops the last source), and no item is
+    // made a join before they are undone, after which none is (section 13: no join is left
+    // with a conjunct holding a subquery; an item is weighed only once every conjunct's
+    // set stands).
+    if asked.in_order() {
+        marks.sort_by_key(|mark| mark.form == Form::Scalar);
+    }
+    // The conjuncts' sets applied to such a block, to undo together, and what was noted and
+    // the block as they were before the first.
+    let mut applied_all: Vec<Applied> = Vec::new();
+    #[cfg(test)]
+    let first_noted = note::rules_now();
+    #[cfg(test)]
+    let first_before = (asked.in_order() && CHECK_UNDO.get()).then(|| block.clone());
     for mark in marks {
         let Some(place) = copies.iter().position(|(id, ..)| *id == mark.id) else {
             continue;
@@ -1541,6 +1804,8 @@ pub(super) fn decided<C: Connector>(
         let Some(at) = standing(block, mark.id) else {
             continue;
         };
+        // A conjunct of a block that may read in order: every one made, or none.
+        let all = asked.in_order() && matches!(at, Standing::Conjunct(_));
         let kept = match weigh {
             Weigh::Always | Weigh::Rule => true,
             Weigh::Chosen => chosen,
@@ -1550,32 +1815,31 @@ pub(super) fn decided<C: Connector>(
             continue;
         }
         let Some(made) = candidate(block, mark, &at, copy) else {
+            if all {
+                undo_every(block, &mut applied_all);
+                #[cfg(test)]
+                note::put_back(first_noted);
+                break;
+            }
             continue;
         };
         if weigh == Weigh::Rule {
-            let facts = facts.get_or_insert_with(|| known::row(block));
-            let says = rule_takes(block, &made, facts, answers);
-            let takes = match says {
-                Says::Yes => true,
-                Says::No => false,
-                // The heuristics plan's section 8: weighed by statistics, the block's
-                // numbers gathered only here.
-                _ if !cx.choices.tuned().subjoins => false,
-                Says::Indexed | Says::NoKey => {
-                    if ruled.is_none() {
-                        ruled = Some(numbers::gather(cx, &block.sources)?);
-                    }
-                    let numbers = ruled.as_ref().expect("gathered above");
-                    let n = runs_for(block, &at, numbers, collations);
-                    match says {
-                        Says::Indexed => {
-                            indexed_takes(cx, &made, &subquery_at(block, &at).0.node, n)?
-                        }
-                        _ => many_values(block, &made, numbers, n),
-                    }
-                }
+            let asked = match at {
+                Standing::Item(..) => item_asked,
+                Standing::Conjunct(_) => Some(asked),
             };
-            if !takes {
+            let Some(asked) = asked else {
+                continue;
+            };
+            let facts = facts.get_or_insert_with(|| known::row(block));
+            let row = (&*facts, answers);
+            if !takes_with(cx, block, &made, &at, row, asked, &mut ruled)? {
+                if all {
+                    undo_every(block, &mut applied_all);
+                    #[cfg(test)]
+                    note::put_back(first_noted);
+                    break;
+                }
                 continue;
             }
         }
@@ -1627,6 +1891,17 @@ pub(super) fn decided<C: Connector>(
             if let Some(before) = before {
                 assert_eq!(*block, before, "a candidate undone puts its block back");
             }
+            // A conjunct's set undone: every set made before it too, and nothing more.
+            if all {
+                undo_every(block, &mut applied_all);
+                #[cfg(test)]
+                note::put_back(first_noted);
+                #[cfg(test)]
+                if let Some(first) = &first_before {
+                    assert_eq!(block, first, "every set undone puts the block back");
+                }
+                break;
+            }
             continue;
         }
         if with.is_some() {
@@ -1641,6 +1916,9 @@ pub(super) fn decided<C: Connector>(
             Form::NotExists | Form::NotIn => Rule::SubAnti,
             Form::Scalar => Rule::SubGrouped,
         });
+        if all {
+            applied_all.push(applied);
+        }
     }
     Ok(())
 }
