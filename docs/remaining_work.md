@@ -41,6 +41,16 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**A select item's subquery under rule 14, by the index that holds the keys**:
+`docs/sql-rule14-items-plan.md`, written on 1 December 2026 from stage 7's gate 2 and its
+rerun of the scalar cases. Gate 2 made no select item's subquery of rule 14's block a join
+where `sub::runs_in_order` finds the window past the executor's budget for one table, and
+lost a win of 4.7 times there (`ORDER BY s LIMIT 1000` over an index of `s`, the item made a
+join read in order after all). The plan asks such an item with the window's rows wherever
+an index holds the keys, no item made where a conjunct is left holding a subquery, behind
+`InOrder::items_held`, measured at windows of 1 to 5,000 and kept or dropped at a gate. Its
+six assumptions are open.
+
 **An order read, not sorted**: `docs/sql-ordered-reads-plan.md`, written on 30 November
 2026, stage 7 of section 8's order, and built every step by 1 December 2026. Gate 1 (30
 November, after part seven A) kept every section and heuristic and their numbers; gate 2 (1
@@ -2193,7 +2203,8 @@ under "Joins" and "One table" above.
   holding a subquery", below) would see it. The same blind spot for a select item (gate 2's
   rule, never made where the block sorts whatever): `ORDER BY s LIMIT 1000` over an index of
   `s`, which section 13's test takes for a block that sorts (no read in order within the
-  budget), made its item a join 4.7 times faster than now, the join reading in order after all.
+  budget), made its item a join 4.7 times faster than now, the join reading in order after all
+  (planned: `docs/sql-rule14-items-plan.md`).
 - **A grouping's margin turns away a read in order several times cheaper.** Analysed, at
   100,000 rows, `GROUP BY g LIMIT 10` over groups of 100 rows read in order was 3.9 times
   (3.2 spread) cheaper than the map, and `EXPECTED_TIMES` times its rows passed the bar; at
