@@ -538,7 +538,7 @@ fn merge(collations: &Collations, block: &mut Block, w: usize) {
 /// alias.
 fn goes_by(source: &Source) -> &str {
     match source {
-        Source::Table(table, alias) => alias.as_deref().unwrap_or(table.name()),
+        Source::Table(table, alias) => alias.alias().unwrap_or(table.name()),
         Source::System(table, alias) => alias.as_deref().unwrap_or(table.name()),
         Source::Derived(derived) => &derived.name,
     }
@@ -547,7 +547,8 @@ fn goes_by(source: &Source) -> &str {
 /// `source` to go by `name`.
 fn go_by(source: &mut Source, name: &str) {
     match source {
-        Source::Table(_, alias) | Source::System(_, alias) => *alias = Some(name.into()),
+        Source::Table(_, alias) => alias.set_alias(name),
+        Source::System(_, alias) => *alias = Some(name.into()),
         Source::Derived(derived) => derived.name = name.to_string(),
     }
 }

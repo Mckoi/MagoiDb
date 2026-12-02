@@ -29,18 +29,19 @@ use std::sync::Arc;
 
 use super::choose::Guess;
 use super::estimate::{self, Estimate, Note};
-use super::index::{Form, Operand, Template};
+use super::index::{Form, Known, Operand, Template};
 use super::join::{self, Conjunct, Joined};
 use super::proofs::{self, Holder};
 use super::sub;
 use super::{
-    Access, Choices, Cx, Derived, Fallback, Group, InOrder, Key, Node, Output, Reading, Rows,
-    Source, Union, Window, conditions, from, group, known, numbers, order,
+    Access, Choices, Cx, Derived, EdgesRead, Fallback, Fill, Group, InOrder, Key, KeysHeld, Node,
+    Output, Range, Reading, Rows, Source, Step, Union, Window, conditions, from, group, known,
+    numbers, order,
 };
 use crate::magoi::Connector;
 use crate::model::tables::Collations;
 use crate::sql::Error;
-use crate::sql::expr::{Alike, Bound, Capture, Held, HeldMut, RowColumn, Subquery};
+use crate::sql::expr::{Alike, Bound, By, Capture, Held, HeldMut, RowColumn, Subquery};
 
 /// One `SELECT` and its tail, bound: every name resolved, every expression a [`Bound`]
 /// over the block's row, and no read chosen. It owns everything it names: the binder, its
@@ -500,6 +501,10 @@ enum Slot<'a> {
         bound: &'a mut Option<Blocks>,
         holder: Holder,
         once: bool,
+        /// Its edges read from an index, set once its plan is finished, and the `By` of the
+        /// uncorrelated quantified comparison it stands in, where it does
+        /// (`docs/sql-new-reads-plan.md`, section 9).
+        edges: (&'a mut Option<Box<EdgesRead>>, Option<By>),
     },
     /// A column of a row subquery, one `Arc` its columns share.
     Row(&'a mut RowColumn),
@@ -602,6 +607,14 @@ fn finish_all<'a, C: Connector>(
     let mut stack = roots;
     while let Some(bound) = stack.pop() {
         let holder = proofs::holder_of(bound);
+        // An uncorrelated quantified comparison's `By`, whose edges an index may give
+        // (`docs/sql-new-reads-plan.md`, section 9).
+        let quantified = match &*bound {
+            Bound::Quantified { rest, .. } if !rest.subquery.is_correlated() => {
+                Some(rest.by.clone())
+            }
+            _ => None,
+        };
         match bound.parts_mut(&mut stack) {
             None => {}
             Some(HeldMut::Subquery(subquery)) => {
@@ -610,6 +623,7 @@ fn finish_all<'a, C: Connector>(
                     node,
                     bound,
                     captures,
+                    edges,
                     ..
                 } = subquery;
                 let once = captures.is_empty();
@@ -624,6 +638,7 @@ fn finish_all<'a, C: Connector>(
                         bound,
                         holder,
                         once,
+                        edges: (edges, quantified),
                     },
                 ));
             }
@@ -661,6 +676,7 @@ fn finish_all<'a, C: Connector>(
                 bound,
                 holder,
                 once,
+                edges,
             } => {
                 let finished = match seen.nodes.get(&id) {
                     Some(plan) => (*plan).clone(),
@@ -684,13 +700,25 @@ fn finish_all<'a, C: Connector>(
                     }
                 };
                 *bound = None;
+                let ends = inner.choices.new_reads().ends;
+                let collations = cx.tx.db().collations();
+                let read_edges = |(edges, by): (&mut Option<Box<EdgesRead>>, Option<By>)| {
+                    if let (true, Some(by)) = (ends, by) {
+                        *edges = group::edges_read(&finished, &by, collations);
+                    }
+                };
                 for other in others {
-                    let Slot::Boxed { node, bound, .. } = other else {
+                    let Slot::Boxed {
+                        node, bound, edges, ..
+                    } = other
+                    else {
                         unreachable!("one number is one form");
                     };
                     *bound = None;
+                    read_edges(edges);
                     *node = finished.clone();
                 }
+                read_edges(edges);
                 *node = finished;
                 seen.nodes.insert(id, node);
             }
@@ -712,6 +740,7 @@ fn finish_all<'a, C: Connector>(
                             bound: None,
                             captures: Vec::new(),
                             span: first.subquery.span,
+                            edges: None,
                         });
                         for other in &mut others {
                             other.subquery = aside.clone();
@@ -983,10 +1012,12 @@ fn reading_parts<'a>(
     subqueries: &mut Vec<&'a Subquery>,
 ) {
     match read {
+        // A key's values are its equalities' operands, in `joining`.
         Reading::Held {
             access: a,
             filter,
             joining,
+            ..
         } => {
             access_parts(a, bounds, subqueries);
             bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
@@ -997,7 +1028,7 @@ fn reading_parts<'a>(
             joining,
             ..
         } => {
-            template_parts(values, subqueries);
+            template_parts(values, bounds, subqueries);
             bounds.extend(filter.as_ref().into_iter().chain(joining.as_ref()));
         }
     }
@@ -1015,6 +1046,200 @@ fn source_parts<'a>(source: &'a Source, nodes: &mut Vec<&'a Node>, into_from: bo
     }
 }
 
+/// The columns `source`, a block's one source, reads (`docs/sql-new-reads-plan.md`, section
+/// 13): those its read's filters name (its fallback's among them), and its outputs, sort keys
+/// and grouping, a subquery's captures among them; set on its [`As`] where they are not every
+/// column, and only where `on.0`; and where `on.1`, its read of an index alone where the index
+/// gives them (section 14). Not inlined: it sits under every level of subqueries.
+#[inline(never)]
+pub(super) fn name_one(
+    on: (bool, bool),
+    source: &mut Source,
+    (access, filter): (&Access, Option<&Bound>),
+    (output, order, group): (&[Output], &[Key], Option<&Group>),
+) {
+    if on == (false, false) {
+        return;
+    }
+    let mut bounds = Vec::new();
+    let mut subqueries = Vec::new();
+    access_parts(access, &mut bounds, &mut subqueries);
+    bounds.extend(filter);
+    tail_parts(output, order, group, &mut bounds);
+    set_named(source, &bounds, (on, read_of(access)));
+}
+
+/// The columns the table of an `UPDATE` or a `DELETE`, `source`, reads
+/// (`docs/sql-new-reads-plan.md`, section 13): those its read's filters and its sort keys name,
+/// and an `UPDATE`'s assigned `values`; set where they are not every column, and only where
+/// `on.0`; its read of an index alone where `on.1` and the index gives them.
+pub(super) fn name_write(
+    on: (bool, bool),
+    source: &mut Source,
+    (access, filter): (&Access, Option<&Bound>),
+    (values, order): (&[&Bound], &[Key]),
+) {
+    if on == (false, false) {
+        return;
+    }
+    let mut bounds: Vec<&Bound> = values.to_vec();
+    let mut subqueries = Vec::new();
+    access_parts(access, &mut bounds, &mut subqueries);
+    bounds.extend(filter);
+    bounds.extend(order.iter().map(|k| &k.value));
+    set_named(source, &bounds, (on, read_of(access)));
+}
+
+/// The index of a read, and its ranges where they are known before it opens (a made read's
+/// are not): for [`super::index::alone`].
+type IndexRead<'a> = Option<(&'a str, Option<&'a [Range]>)>;
+
+/// The index an access reads, and its ranges where they are known before it opens (a made
+/// read's are not): for [`super::index::alone`].
+fn read_of(access: &Access) -> IndexRead<'_> {
+    match access {
+        Access::Index { index, ranges, .. } => Some((index, Some(ranges))),
+        Access::Made { index, .. } => Some((index, None)),
+        Access::Scan | Access::Merged(_) | Access::Skipped(_) => None,
+    }
+}
+
+/// Sets on `source`'s [`As`] the columns of it `bounds` name, where they are not every one
+/// and `on.0`, and, where `on.1`, the read of the index of `read` alone where it gives them.
+fn set_named(source: &mut Source, bounds: &[&Bound], (on, read): ((bool, bool), IndexRead<'_>)) {
+    let width = source.width();
+    let named: Vec<usize> = (bounds.iter())
+        .flat_map(|b| b.columns())
+        .filter(|&p| p < width)
+        .collect::<BTreeSet<usize>>()
+        .into_iter()
+        .collect();
+    set_on(source, named, on, read);
+}
+
+/// Sets on `source`'s [`As`] the columns `named`, as [`set_named`] says.
+fn set_on(
+    source: &mut Source,
+    named: Vec<usize>,
+    (named_on, alone_on): (bool, bool),
+    read: IndexRead<'_>,
+) {
+    let width = source.width();
+    if let Source::Table(table, alias) = source {
+        let alone = (read.filter(|_| alone_on))
+            .and_then(|(index, ranges)| super::index::alone(table, index, ranges, &named));
+        alias.set_alone(alone);
+        if named_on {
+            alias.set_columns((named.len() < width).then_some(named));
+        }
+    }
+}
+
+/// The columns each table of a join's `steps` reads (`docs/sql-new-reads-plan.md`, section 13):
+/// those every filter, joining conjunct and fill of the join names, its fallback's among them,
+/// its outputs, sort keys and grouping, a subquery's captures among them, and the outer
+/// columns a lookup's values take; set on each table's [`As`] where they are not every column,
+/// and only where `on.0`; and where `on.1`, each step's read of an index alone where the index
+/// gives them (section 14). Not inlined.
+#[inline(never)]
+pub(super) fn name_join(
+    on: (bool, bool),
+    steps: &mut [Step],
+    (fills, keys_held): (&[Fill], Option<&KeysHeld>),
+    (output, order, group): (&[Output], &[Key], Option<&Group>),
+) {
+    if on == (false, false) {
+        return;
+    }
+    let mut named: BTreeSet<usize> = BTreeSet::new();
+    {
+        let mut bounds = Vec::new();
+        let mut subqueries = Vec::new();
+        let mut reads: Vec<&Reading> = steps.iter().map(|s| &s.read).collect();
+        let mut all_fills: Vec<&Fill> = fills.iter().collect();
+        if let Some(held) = keys_held
+            && let Fallback::Loops { steps, fills } = &held.fallback
+        {
+            reads.extend(steps.iter().map(|f| &f.read));
+            all_fills.extend(fills);
+        }
+        for read in &reads {
+            reading_parts(read, &mut bounds, &mut subqueries);
+            if let Reading::Lookup { values, .. } = read {
+                outer_columns(values, &mut named);
+            }
+        }
+        for fill in all_fills {
+            bounds.extend(fill.before.as_ref().into_iter().chain(fill.after.as_ref()));
+        }
+        tail_parts(output, order, group, &mut bounds);
+        named.extend(bounds.iter().flat_map(|b| b.columns()));
+    }
+    for step in steps {
+        let (start, width) = (step.start, step.source.width());
+        let own: Vec<usize> = (named.range(start..start + width))
+            .map(|p| p - start)
+            .collect();
+        let read = match &step.read {
+            Reading::Held { access, .. } => read_of(access),
+            Reading::Lookup { index, .. } => Some((index.as_str(), None)),
+        };
+        set_on(&mut step.source, own, on, read);
+    }
+}
+
+/// The bytes a held row of each of `sources`, its columns at `starts`, is priced at
+/// (`docs/sql-new-reads-plan.md`, section 13): `ROW_BYTES` times the share of its columns the
+/// join names (its `conjuncts`, outputs, sort keys and grouping), no fewer than `NAMED_BYTES`;
+/// `ROW_BYTES` where it names every one, as the run holds what it reads. Not inlined.
+#[inline(never)]
+pub(super) fn row_bytes(
+    (sources, starts): (&[Source], &[usize]),
+    conjuncts: &[Conjunct],
+    (output, order, group): (&[Output], &[Key], Option<&Group>),
+) -> Vec<f64> {
+    use super::choose::{NAMED_BYTES, ROW_BYTES};
+    let mut bounds: Vec<&Bound> = conjuncts.iter().map(|c| &c.bound).collect();
+    tail_parts(output, order, group, &mut bounds);
+    let named: BTreeSet<usize> = bounds.iter().flat_map(|b| b.columns()).collect();
+    (sources.iter().zip(starts))
+        .map(|(source, &start)| {
+            let width = source.width();
+            let count = named.range(start..start + width).count();
+            match source {
+                Source::Table(..) if count < width => {
+                    (ROW_BYTES as f64 * count as f64 / width as f64).max(NAMED_BYTES)
+                }
+                _ => ROW_BYTES as f64,
+            }
+        })
+        .collect()
+}
+
+/// The places in the joined row of the outer columns a lookup's `values` take.
+fn outer_columns(values: &[Template], named: &mut BTreeSet<usize>) {
+    let operand = |operand: &Operand, named: &mut BTreeSet<usize>| {
+        if let Operand::Outer(p) = operand {
+            named.insert(*p);
+        }
+    };
+    for template in values {
+        match &template.form {
+            Form::Compare { value, .. } => {
+                named.insert(*value);
+            }
+            Form::Between { low, high, .. } => {
+                operand(low, named);
+                operand(high, named);
+            }
+            Form::In(list) => list.iter().for_each(|(o, _)| operand(o, named)),
+            Form::Value { value, .. } => operand(value, named),
+            Form::Stem { pattern, .. } => operand(pattern, named),
+            Form::Gives(_) | Form::Set { .. } | Form::RowSet { .. } | Form::Quantified { .. } => {}
+        }
+    }
+}
+
 /// The subqueries a read's templates hold, and its fallback's filter
 /// (`docs/sql-heuristics-plan.md`, section 6), for [`node_parts`].
 fn access_parts<'a>(
@@ -1023,35 +1248,47 @@ fn access_parts<'a>(
     subqueries: &mut Vec<&'a Subquery>,
 ) {
     match access {
-        Access::Made { values, .. } => template_parts(values, subqueries),
+        Access::Made { values, .. } => template_parts(values, bounds, subqueries),
         Access::Index {
             then: Some(then), ..
         } => bounds.extend(then.filter.as_ref()),
-        Access::Index { .. } | Access::Scan => {}
+        Access::Index { .. } | Access::Scan | Access::Merged(_) | Access::Skipped(_) => {}
     }
 }
 
-/// The subqueries `values`, a made read's templates or a lookup's, hold.
-fn template_parts<'a>(values: &'a [Template], subqueries: &mut Vec<&'a Subquery>) {
-    fn operand<'a>(operand: &'a Operand, subqueries: &mut Vec<&'a Subquery>) {
-        if let Operand::Scalar(subquery) = operand {
-            subqueries.push(subquery);
+/// The subqueries `values`, a made read's templates or a lookup's, hold, and the expressions
+/// of the values known from the outer row they hold themselves
+/// (`docs/sql-new-reads-plan.md`, section 5); those in the step's `joining` are walked there.
+fn template_parts<'a>(
+    values: &'a [Template],
+    bounds: &mut Vec<&'a Bound>,
+    subqueries: &mut Vec<&'a Subquery>,
+) {
+    let mut operand = |operand: &'a Operand, bounds: &mut Vec<&'a Bound>| match operand {
+        Operand::Scalar(subquery) => subqueries.push(subquery),
+        Operand::Known(known) => {
+            if let Known::Own(bound) = &**known {
+                bounds.push(bound);
+            }
         }
-    }
+        Operand::Const(_) | Operand::Outer(_) | Operand::Captured(_) => {}
+    };
+    let mut held = Vec::new();
     for template in values {
         match &template.form {
             Form::Gives(_) | Form::Compare { .. } => {}
             Form::Between { low, high, .. } => {
-                operand(low, subqueries);
-                operand(high, subqueries);
+                operand(low, bounds);
+                operand(high, bounds);
             }
-            Form::In(list) => list.iter().for_each(|(o, _)| operand(o, subqueries)),
-            Form::Value { value, .. } => operand(value, subqueries),
+            Form::In(list) => list.iter().for_each(|(o, _)| operand(o, bounds)),
+            Form::Value { value, .. } | Form::Stem { pattern: value, .. } => operand(value, bounds),
             Form::Set { subquery, .. }
             | Form::RowSet { subquery, .. }
-            | Form::Quantified { subquery, .. } => subqueries.push(subquery),
+            | Form::Quantified { subquery, .. } => held.push(&**subquery),
         }
     }
+    subqueries.extend(held);
 }
 
 /// The expressions of a query's tail, for [`node_parts`].
@@ -1077,9 +1314,9 @@ fn tail_parts<'a>(
 /// to its keys and its window ([`order::access`]); the rows under a grouping or a `SELECT
 /// DISTINCT` are read in row id order, and nothing of the tail reaches the read
 /// (`docs/sql-aggregates-plan.md`), a `HAVING`'s conjuncts on a key first moved to the
-/// `WHERE`; and an arm `by_row_id` reads in row id order. Where it is `estimated`, its
-/// source's length is gathered (one `Tx::index_len`, or the length a test gives) and its
-/// plan holds its estimate (`docs/sql-estimate-plan.md`, section 5): where it runs `once`
+/// `WHERE`; and an arm `by_row_id` reads in row id order. Where it is `estimated`, or its
+/// grouping may be read by hops and is weighed (`group::hops_weighed`), its source's length is
+/// gathered (one `Tx::index_len`, or the length a test gives) and its plan holds its estimate (`docs/sql-estimate-plan.md`, section 5): where it runs `once`
 /// a statement, what its uncorrelated subqueries cost, once each, with it (section 7).
 #[inline(never)]
 fn one<C: Connector>(
@@ -1100,12 +1337,21 @@ fn one<C: Connector>(
         order,
         window,
         by_row_id,
+        ordered,
         ..
     } = block;
     let source = sources.into_iter().next().expect("a block has a source");
     let collations = cx.tx.db().collations();
     let rewrites = cx.choices.rewrites();
-    let gathered = match estimated {
+    // A grouping that may be read by hops gathers its numbers to be weighed
+    // (`docs/sql-new-reads-plan.md`, section 10).
+    let hops_weighed = match (&source, &group) {
+        (Source::Table(table, _), Some(group)) if !cx.choices.scanned() => {
+            group::hops_weighed(cx.choices, table, group, source.width())
+        }
+        _ => false,
+    };
+    let gathered = match estimated || hops_weighed {
         false => None,
         true => Some(numbers::gather(cx, std::slice::from_ref(&source))?),
     };
@@ -1150,7 +1396,10 @@ fn one<C: Connector>(
             window: *window,
             having: *having,
         });
-        let picked = conditions::picked(cx, table, &source, filter, numbers, None, &facts, groups)?;
+        let alone = cx.choices.new_reads().alone;
+        let outside = outside(alone, (&output, &order, group.as_ref()), width);
+        let facts = (&facts, outside.as_deref());
+        let picked = conditions::picked(cx, table, &source, filter, numbers, None, facts, groups)?;
         let read = picked.read;
         let estimate = match read.is_none() {
             true => Note::NONE,
@@ -1183,6 +1432,58 @@ fn one<C: Connector>(
             }
             (access, _) => group::in_row_id_order(access),
         };
+        // Its one group answered from indexes (`docs/sql-new-reads-plan.md`, section 9).
+        let mut estimate = estimate;
+        if let (Some(table), Some(group)) = (table, group.as_mut()) {
+            let named: Vec<&Bound> = (output.iter().map(|o| &o.value))
+                .chain(order.iter().map(|k| &k.value))
+                .collect();
+            let filter = picked.filter.as_ref();
+            let new_reads = cx.choices.new_reads();
+            let weighed = guess.as_ref().map(|g| (g, read.cost));
+            let answered = group::answered(
+                table, collations, group, &access, filter, &named, width, new_reads, ordered,
+                weighed,
+            );
+            if let (Some(answered), Some(guess), Some(e)) =
+                (&answered, &guess, estimate.estimate_mut())
+            {
+                e.cost = estimate::sound(e.once + group::answered_cost(answered, guess));
+            }
+            group.from_index = answered;
+            // Its groups by hops along an index (section 10), weighed first, over its read's
+            // range; their fallback the read as picked, stage 7's in its keys' order among them.
+            let sorted = group::in_row_id_order(access.clone());
+            let named: Vec<&Bound> = (named.into_iter()).chain(group.having.as_ref()).collect();
+            let stop =
+                (window.filter(|_| order.is_empty() && distinct.is_none())).map(|w| w.wanted());
+            let weighed = guess.as_ref().map(|g| (g, read));
+            let hops = group::hops(
+                table, collations, group, &sorted, filter, &named, width, new_reads, stop, weighed,
+            );
+            if let Some((_, Some(cost))) = &hops
+                && let Some(e) = estimate.estimate_mut()
+            {
+                e.cost = estimate::sound(e.once + cost);
+            }
+            group.hops = hops.map(|(hops, _)| hops);
+        }
+        let saving = alone_numbers(alone, guess.as_ref(), width);
+        let mut source = source;
+        let new_reads = cx.choices.new_reads();
+        let picked_read = read;
+        let read = (&access, picked.filter.as_ref());
+        let on = (new_reads.named, new_reads.alone);
+        name_one(on, &mut source, read, (&output, &order, group.as_ref()));
+        // A read of an index alone saves its rows by id, where the read is made: a plain
+        // `SELECT DISTINCT`'s too (the review's second look, 2 December 2026).
+        let made = group
+            .as_ref()
+            .is_none_or(|g| g.from_index.is_none() && g.hops.is_none());
+        if made && let Some(e) = estimate.estimate_mut() {
+            let saved = alone_saved(&source, &picked_read, saving.as_ref());
+            e.cost = estimate::sound((e.cost - saved).max(e.once));
+        }
         return Ok(Node::Query {
             access,
             filter: picked.filter,
@@ -1201,17 +1502,62 @@ fn one<C: Connector>(
     let tail = window
         .filter(|_| !order.is_empty())
         .map(|w| (&order[..], w));
-    let picked = conditions::picked(cx, table, &source, filter, numbers, tail, &facts, None)?;
+    let alone = cx.choices.new_reads().alone;
+    let outside = outside(alone, (&output, &order, None), width);
+    let picked = conditions::picked(
+        cx,
+        table,
+        &source,
+        filter,
+        numbers,
+        tail,
+        (&facts, outside.as_deref()),
+        None,
+    )?;
     let mut read = picked.read;
     let scanned = picked.access == Access::Scan;
     let in_order = cx.choices.in_order();
     let made = (in_order.made, in_order.carried);
-    let (access, filter, order) =
-        order::access(table, collations, picked, order, window, &facts, made);
+    // An index read alone in its order with no `LIMIT` (`docs/sql-new-reads-plan.md`, section
+    // 14), but where the order of the rows reaches a value: equal keys come in the index's order.
+    // It drops the keys, so the columns it must give are the outputs' alone, not a key's that
+    // nothing else names (the review's second look, 2 December 2026).
+    let outputs = outside_of(alone, &output, width);
+    let in_order_alone = outputs.as_deref().filter(|_| !ordered);
+    let (access, filter, order) = order::access(
+        table,
+        collations,
+        picked,
+        order,
+        window,
+        &facts,
+        made,
+        in_order_alone,
+    );
     // A scan the order's index took the place of is that index read whole.
     if !read.is_none() && scanned && access != Access::Scan {
         read.through_whole_index(cx.choices.tuned());
     }
+    let access = match by_row_id {
+        true => group::in_row_id_order(access),
+        false => access,
+    };
+    // The source named, and its read alone priced, before the estimate is made of the read.
+    let saving = alone_numbers(alone, guess.as_ref(), width);
+    let column_values: Vec<Option<f64>> = (0..width).map(values).collect();
+    let mut source = source;
+    let new_reads = cx.choices.new_reads();
+    name_one(
+        (new_reads.named, new_reads.alone),
+        &mut source,
+        (&access, filter.as_ref()),
+        (&output, &order, None),
+    );
+    // A read of an index alone saves its rows by id.
+    if !read.is_none() {
+        read.cost = estimate::sound(read.cost - alone_saved(&source, &read, saving.as_ref()));
+    }
+    let values = |p: usize| column_values.get(p).copied().flatten();
     let estimate = match read.is_none() {
         true => Note::NONE,
         false => {
@@ -1227,10 +1573,6 @@ fn one<C: Connector>(
             Note::of(read.gathered, estimate)
         }
     };
-    let access = match by_row_id {
-        true => group::in_row_id_order(access),
-        false => access,
-    };
     Ok(Node::Query {
         source,
         access,
@@ -1242,6 +1584,59 @@ fn one<C: Connector>(
         distinct: None,
         estimate,
     })
+}
+
+/// The places of the columns of a block's one source, `width` of them, its tail names (its
+/// outputs, sort keys and grouping), where a read of an index alone is weighed (`alone`,
+/// `docs/sql-new-reads-plan.md`, section 14): the columns it names outside its `WHERE`.
+fn outside(
+    alone: bool,
+    (output, order, group): (&[Output], &[Key], Option<&Group>),
+    width: usize,
+) -> Option<Vec<usize>> {
+    if !alone {
+        return None;
+    }
+    let mut bounds = Vec::new();
+    tail_parts(output, order, group, &mut bounds);
+    let named: BTreeSet<usize> = (bounds.iter())
+        .flat_map(|b| b.columns())
+        .filter(|&p| p < width)
+        .collect();
+    Some(named.into_iter().collect())
+}
+
+/// The places of the columns of a block's one source, `width` of them, its `output` names, where
+/// `alone` (as [`outside`]): what a read alone in its index's order that drops the sort keys must
+/// give ([`order::access`]).
+fn outside_of(alone: bool, output: &[Output], width: usize) -> Option<Vec<usize>> {
+    outside(alone, (output, &[], None), width)
+}
+
+/// What the estimate of a block's one source of `width` columns takes to price a read of an
+/// index alone, where it is on and the block is estimated (`guess`): the tuning, the length and
+/// each column's values.
+type AloneNumbers = (super::Tuning, f64, Vec<f64>);
+
+/// The [`AloneNumbers`] of `guess`, where `alone`.
+fn alone_numbers(alone: bool, guess: Option<&Guess<'_>>, width: usize) -> Option<AloneNumbers> {
+    let guess = guess.filter(|_| alone)?;
+    let values = (0..width).map(|p| guess.values(p)).collect();
+    Some((guess.tuning(), guess.length(0), values))
+}
+
+/// What `read`, `source`'s, saves where the source is read through an index alone
+/// (`docs/sql-new-reads-plan.md`, section 14): its rows by id, but those read all the same; none
+/// where the block is not estimated.
+fn alone_saved(source: &Source, read: &estimate::Read, numbers: Option<&AloneNumbers>) -> f64 {
+    let (Source::Table(table, alias), Some((tuning, length, values))) = (source, numbers) else {
+        return 0.0;
+    };
+    let Some(alone) = alias.alone() else {
+        return 0.0;
+    };
+    let share = super::index::read_alone_rows(table, alone, values[alone.places[0]]);
+    super::choose::alone_saving(*tuning, *length, read.gathered.rows, share)
 }
 
 /// What a grouping of a block of one source asks of its read

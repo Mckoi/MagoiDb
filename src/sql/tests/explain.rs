@@ -2,7 +2,8 @@
 //! hand, each text asserted whole: every line of section 4's tables, each `Ids`, a range
 //! of each shape of section 6, a made read and a lookup of each `Form`, joins and their
 //! fills, groups, `DISTINCT`, compounds, subqueries of each form and their captured
-//! values, the writes and the schema statements, literals and names.
+//! values, the writes and the schema statements, literals and names; and the new reads'
+//! lines (`docs/sql-new-reads-plan.md`, section 18).
 
 use super::joins::{given, without_spans};
 use super::support::{
@@ -216,6 +217,7 @@ fn explain_refuses_as_its_statement() {
         [
             [Value::text("search u")],
             [Value::text("  index u_k: k = 7")],
+            [Value::text("  columns: id, n")],
             [Value::text("  filter: n COLLATE binary = 'a'")],
             [Value::text("output: id INTEGER = id")],
         ]
@@ -257,7 +259,10 @@ fn display_is_the_lines() {
     let prepared = sql::prepare("SELECT id FROM t WHERE r > 1.5").unwrap();
     let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
     let text = plan.to_string();
-    assert_eq!(text, "scan t\n  filter: r > 1.5\noutput: id INTEGER = id");
+    assert_eq!(
+        text,
+        "scan t\n  columns: id, r\n  filter: r > 1.5\noutput: id INTEGER = id"
+    );
     assert!(!text.ends_with('\n'));
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
@@ -284,12 +289,20 @@ fn a_read_of_one_table() {
         &[
             (
                 "SELECT id FROM t WHERE r > 1.5",
-                &["scan t", "  filter: r > 1.5", "output: id INTEGER = id"],
+                &[
+                    "scan t",
+                    "  columns: id, r",
+                    "  filter: r > 1.5",
+                    "output: id INTEGER = id",
+                ],
             ),
-            ("SELECT id FROM t", &["scan t", "output: id INTEGER = id"]),
+            (
+                "SELECT id FROM t",
+                &["scan t", "  columns: id", "output: id INTEGER = id"],
+            ),
             (
                 "SELECT x.id FROM t AS x",
-                &["scan t AS x", "output: id INTEGER = id"],
+                &["scan t AS x", "  columns: id", "output: id INTEGER = id"],
             ),
             // Points: a unique key's, and two columns of an index.
             (
@@ -297,6 +310,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_pkey: id = 3",
+                    "  columns: a",
                     "output: a INTEGER = a",
                 ],
             ),
@@ -305,6 +319,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a = 5 AND c >= 1 AND c <= 9",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -314,6 +329,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: (a = 1 AND c > 4) OR (a = 2 AND c > 4)",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -322,6 +338,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a = 1 OR a = 2 OR a = 3",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -331,6 +348,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a > NULL AND a < 10",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -339,6 +357,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a = 2 AND c > NULL AND c < 10",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -347,6 +366,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a IS NULL",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -355,6 +375,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a > NULL",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -363,6 +384,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a >= 7",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -371,6 +393,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: nothing",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -380,6 +403,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: (a, c) > (1, 2)",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -388,6 +412,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a = 1 AND c >= 2 AND c < 9",
+                    "  columns: id, a, c",
                     "  filter: (a, c) < (1, 9)",
                     "output: id INTEGER = id",
                 ],
@@ -397,6 +422,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: (a = 1 AND c = 2) OR (a = 3 AND c = 4)",
+                    "  columns: id",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -405,6 +431,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: (a, c) >= (1, 2) AND (a, c) <= (3, 4)",
+                    "  columns: id, a, c",
                     "  filter: (a, c) BETWEEN (1, 2) AND (3, 4)",
                     "output: id INTEGER = id",
                 ],
@@ -415,6 +442,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_b: b >= 'ab' AND b < 'ac'",
+                    "  columns: id, b",
                     "  filter: b LIKE 'ab%' COLLATE nocase",
                     "output: id INTEGER = id",
                 ],
@@ -425,6 +453,7 @@ fn a_read_of_one_table() {
                 &[
                     "search t",
                     "  index t_ac: a = 1",
+                    "  columns: id, r",
                     "  filter: r > 0.5",
                     "output: id INTEGER = id",
                 ],
@@ -438,6 +467,7 @@ fn a_read_of_one_table() {
                     "    search t",
                     "      index t_ac: a > 1",
                     "      ids: index order",
+                    "      columns: id, a",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -449,6 +479,7 @@ fn a_read_of_one_table() {
                     "    search t",
                     "      index t_ac: a > 1",
                     "      ids: reverse index order",
+                    "      columns: id, a, c",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -460,6 +491,7 @@ fn a_read_of_one_table() {
                     "    search t",
                     "      index t_ac: a > 1",
                     "      ids: sorted",
+                    "      columns: id, r",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -471,6 +503,7 @@ fn a_read_of_one_table() {
                     "    search t",
                     "      index t_b: all",
                     "      ids: reverse index order",
+                    "      columns: id, b",
                     "output: id INTEGER = id",
                 ],
             ),
@@ -479,12 +512,18 @@ fn a_read_of_one_table() {
                 &[
                     "sort 1 + id, b COLLATE nocase",
                     "  scan t",
+                    "    columns: id, b",
                     "output: id INTEGER = id",
                 ],
             ),
             (
                 "SELECT id FROM t LIMIT 0",
-                &["limit 0", "  scan t", "output: id INTEGER = id"],
+                &[
+                    "limit 0",
+                    "  scan t",
+                    "    columns: id",
+                    "output: id INTEGER = id",
+                ],
             ),
             // A system table, with an alias and without.
             (
@@ -502,7 +541,12 @@ fn a_read_of_one_table() {
             // A key that folds to a constant is not there.
             (
                 "SELECT id FROM t WHERE a = 1 + 2 ORDER BY 1 + 1",
-                &["search t", "  index t_ac: a = 3", "output: id INTEGER = id"],
+                &[
+                    "search t",
+                    "  index t_ac: a = 3",
+                    "  columns: id",
+                    "output: id INTEGER = id",
+                ],
             ),
             // `SELECT *` shows every column by name.
             (
@@ -528,6 +572,7 @@ fn groups_and_distinct() {
                     "group",
                     "  aggregates: count(*), sum(r)",
                     "  scan t",
+                    "    columns: r",
                     "output: \"count(*)\" INTEGER = count(*), \"sum(r)\" REAL = sum(r)",
                 ],
             ),
@@ -543,6 +588,7 @@ fn groups_and_distinct() {
                     "      search t",
                     "        index t_ac: a > 1",
                     "        ids: sorted",
+                    "        columns: b, r",
                     "output: b TEXT = b, \"max(r)\" REAL = max(r)",
                 ],
             ),
@@ -553,6 +599,7 @@ fn groups_and_distinct() {
                     "  aggregates: count(DISTINCT a), min(b COLLATE nocase), \
                         max(b COLLATE nocase)",
                     "  scan t",
+                    "    columns: a, b",
                     "output: \"count(DISTINCT a)\" INTEGER = count(DISTINCT a), \
                         \"min(b)\" TEXT = min(b COLLATE nocase), \
                         \"max(b)\" TEXT = max(b COLLATE nocase)",
@@ -563,12 +610,18 @@ fn groups_and_distinct() {
                 &[
                     "group by a, c",
                     "  scan t",
+                    "    columns: a, c",
                     "output: a INTEGER = a, c INTEGER = c",
                 ],
             ),
             (
                 "SELECT DISTINCT a FROM t",
-                &["distinct", "  scan t", "output: a INTEGER = a"],
+                &[
+                    "distinct",
+                    "  scan t",
+                    "    columns: a",
+                    "output: a INTEGER = a",
+                ],
             ),
             (
                 "SELECT DISTINCT a, b, b COLLATE binary AS bb FROM t ORDER BY a DESC",
@@ -576,12 +629,17 @@ fn groups_and_distinct() {
                     "sort a DESC",
                     "  distinct by b COLLATE nocase, bb COLLATE binary",
                     "    scan t",
+                    "      columns: a, b",
                     "output: a INTEGER = a, b TEXT = b, bb TEXT = b",
                 ],
             ),
             (
                 "SELECT NULL AS z, NULL + 1 AS y FROM w",
-                &["scan w", "output: z NULL = NULL, y INTEGER = NULL"],
+                &[
+                    "scan w",
+                    "  columns: none",
+                    "output: z NULL = NULL, y INTEGER = NULL",
+                ],
             ),
         ],
     );
@@ -825,12 +883,15 @@ fn compounds() {
                     "        search t",
                     "          index t_ac: a = 1",
                     "          ids: sorted",
+                    "          columns: id, b",
                     "        output: b TEXT = b, id INTEGER = id",
                     "      arm 2",
                     "        scan u",
+                    "          columns: k, n",
                     "        output: \"n COLLATE nocase\" TEXT = n, k INTEGER = k",
                     "      arm 3",
                     "        scan t",
+                    "          columns: id, b",
                     "        output: b TEXT = b, id INTEGER = id",
                     "output: b TEXT, id INTEGER",
                 ],
@@ -841,9 +902,11 @@ fn compounds() {
                     "union all",
                     "  arm 1",
                     "    scan t",
+                    "      columns: id",
                     "    output: id INTEGER = id",
                     "  arm 2",
                     "    scan w",
+                    "      columns: id",
                     "    output: id INTEGER = id",
                     "output: id INTEGER",
                 ],
@@ -854,9 +917,11 @@ fn compounds() {
                     "union, arms 1 to 2 given once",
                     "  arm 1",
                     "    scan t",
+                    "      columns: id",
                     "    output: id INTEGER = id",
                     "  arm 2",
                     "    scan w",
+                    "      columns: id",
                     "    output: id INTEGER = id",
                     "output: id INTEGER",
                 ],
@@ -883,6 +948,7 @@ fn subqueries() {
             format!("{pad}    aggregates: max(k)"),
             format!("{pad}    shows: the row of max(k)"),
             format!("{pad}    scan w"),
+            format!("{pad}      columns: k"),
             format!("{pad}  output: \"max(k)\" INTEGER = max(k)"),
         ]
     };
@@ -898,7 +964,7 @@ fn subqueries() {
                     "  index u_k, made when the read opens: k = (subquery 0)",
                 ]),
                 max_k(2, 0),
-                s(&["output: id INTEGER = id"]),
+                s(&["  columns: id", "output: id INTEGER = id"]),
             ]),
         ),
         // `Between` and `In` with a subquery's value; `Gives` beside one that waits.
@@ -910,7 +976,7 @@ fn subqueries() {
                     "  index u_k, made when the read opens: k BETWEEN 1 AND (subquery 0)",
                 ]),
                 max_k(2, 0),
-                s(&["output: id INTEGER = id"]),
+                s(&["  columns: id", "output: id INTEGER = id"]),
             ]),
         ),
         (
@@ -921,7 +987,7 @@ fn subqueries() {
                     "  index u_k, made when the read opens: k IN (1, (subquery 0))",
                 ]),
                 max_k(2, 0),
-                s(&["output: id INTEGER = id"]),
+                s(&["  columns: id", "output: id INTEGER = id"]),
             ]),
         ),
         (
@@ -932,7 +998,7 @@ fn subqueries() {
                     "  index t_ac, made when the read opens: a = 1 AND c > (subquery 0)",
                 ]),
                 max_k(2, 0),
-                s(&["output: id INTEGER = id"]),
+                s(&["  columns: id", "output: id INTEGER = id"]),
             ]),
         ),
         // A row bound beside a value that waits: written as its range would be, cut to
@@ -945,7 +1011,11 @@ fn subqueries() {
                     "  index t_ac, made when the read opens: a = (subquery 0) AND c >= 2",
                 ]),
                 max_k(2, 0),
-                s(&["  filter: (c, id) > (2, 3)", "output: id INTEGER = id"]),
+                s(&[
+                    "  columns: id, c",
+                    "  filter: (c, id) > (2, 3)",
+                    "output: id INTEGER = id",
+                ]),
             ]),
         ),
         (
@@ -956,7 +1026,11 @@ fn subqueries() {
                     "  index t_ac, made when the read opens: a = (subquery 0) AND c <= 2",
                 ]),
                 max_k(2, 0),
-                s(&["  filter: (c, a) <= (2, 3)", "output: id INTEGER = id"]),
+                s(&[
+                    "  columns: id, a, c",
+                    "  filter: (c, a) <= (2, 3)",
+                    "output: id INTEGER = id",
+                ]),
             ]),
         ),
         // A set, kept in the filter too, and the filter's naming of it its number alone.
@@ -968,7 +1042,9 @@ fn subqueries() {
                 "    subquery 0, run at most once",
                 "      search w",
                 "        index w_pkey: id > 1",
+                "        columns: k",
                 "      output: k INTEGER = k",
+                "  columns: id, k",
                 "  filter: k IN (subquery 0)",
                 "output: id INTEGER = id",
             ]),
@@ -982,6 +1058,7 @@ fn subqueries() {
                 "    subquery 0, run at most once",
                 "      scan w",
                 "      output: id INTEGER = id, k INTEGER = k",
+                "  columns: id, a, c",
                 "  filter: (a, c) IN (subquery 0)",
                 "output: id INTEGER = id",
             ]),
@@ -993,7 +1070,9 @@ fn subqueries() {
                 "  index u_k, made when the read opens: k > ALL (subquery 0)",
                 "    subquery 0, run at most once",
                 "      scan w",
+                "        columns: k",
                 "      output: k INTEGER = k",
+                "  columns: id",
                 "output: id INTEGER = id",
             ]),
         ),
@@ -1004,13 +1083,16 @@ fn subqueries() {
                 AND EXISTS (SELECT 1 FROM w WHERE w.k = t.c))",
             s(&[
                 "scan t",
+                "  columns: id, a, c",
                 "  filter: EXISTS (subquery 1)",
                 "    subquery 1, run for each row",
                 "      search u",
                 "        index u_k, made when the read opens: k = outer(a)",
+                "        rows: none read",
                 "        filter: EXISTS (subquery 0)",
                 "          subquery 0, run for each row",
                 "            scan w",
+                "              columns: k",
                 "              filter: k = outer(outer(c))",
                 "output: id INTEGER = id",
             ]),
@@ -1021,15 +1103,19 @@ fn subqueries() {
             s(&[
                 "join",
                 "  scan t",
+                "    columns: id, a, r",
                 "    filter: NOT EXISTS (subquery 1)",
                 "      subquery 1, run for each row",
                 "        scan u",
+                "          columns: id, v",
                 "          filter: v > outer(t.r) AND id IN (subquery 0)",
                 "            subquery 0, run for each row",
                 "              scan w AS w2",
                 "                filter: k = outer(outer(t.a))",
                 "              output: id INTEGER = id",
                 "  hold w",
+                "    columns: id",
+                "    keyed by: w.id = t.id",
                 "    joining: w.id = t.id",
                 "output: id INTEGER = t.id",
             ]),
@@ -1039,9 +1125,11 @@ fn subqueries() {
             "SELECT id FROM w WHERE EXISTS (SELECT 1 FROM u WHERE v > 2.0)",
             s(&[
                 "scan w",
+                "  columns: id",
                 "  filter: EXISTS (subquery 0)",
                 "    subquery 0, run at most once",
                 "      scan u",
+                "        columns: v",
                 "        filter: v > 2.0",
                 "output: id INTEGER = id",
             ]),
@@ -1051,9 +1139,11 @@ fn subqueries() {
             "SELECT a + 1 AS y FROM t WHERE EXISTS (SELECT 1 FROM w WHERE w.k = y)",
             s(&[
                 "scan t",
+                "  columns: a",
                 "  filter: EXISTS (subquery 0)",
                 "    subquery 0, run for each row",
                 "      scan w",
+                "        columns: k",
                 "        filter: k = outer(a + 1)",
                 "output: y INTEGER = a + 1",
             ]),
@@ -1066,6 +1156,7 @@ fn subqueries() {
                 max_k(1, 0),
                 s(&[
                     "  scan u",
+                    "    columns: none",
                     "    filter: (subquery 0) > 0",
                     "output: m INTEGER = (subquery 0)",
                 ]),
@@ -1076,6 +1167,7 @@ fn subqueries() {
             "SELECT id FROM u WHERE (k, id) = (SELECT k, id FROM w)",
             s(&[
                 "scan u",
+                "  columns: id, k",
                 "  filter: k = (subquery 0).1 AND id = (subquery 0).2",
                 "    subquery 0, run at most once",
                 "      scan w",
@@ -1090,13 +1182,16 @@ fn subqueries() {
                 AND (k, id) < ALL (SELECT k, id FROM w)",
             s(&[
                 "scan u",
+                "  columns: id, k, v",
                 "  filter: k NOT IN (subquery 1) AND v >= ANY (subquery 2) \
                     AND (k, id) < ALL (subquery 3)",
                 "    subquery 1, run at most once",
                 "      scan w",
+                "        columns: k",
                 "      output: k INTEGER = k",
                 "    subquery 2, run at most once",
                 "      scan t",
+                "        columns: r",
                 "      output: r REAL = r",
                 "    subquery 3, run at most once",
                 "      scan w",
@@ -1107,6 +1202,7 @@ fn subqueries() {
                 "      aggregates: max(k)",
                 "      shows: the row of max(k)",
                 "      scan w",
+                "        columns: k",
                 "        filter: k < outer(k)",
                 "    output: \"max(k)\" INTEGER = max(k)",
             ]),
@@ -1118,6 +1214,7 @@ fn subqueries() {
             s(&[
                 "search u AS d",
                 "  index u_k: k = 1",
+                "  columns: n",
                 "  filter: n COLLATE binary > 'a'",
                 "output: n TEXT = n",
             ]),
@@ -1133,6 +1230,7 @@ fn subqueries() {
                 "      search u",
                 "        index u_k: k = 1",
                 "        ids: sorted",
+                "        columns: n",
                 "    output: n TEXT = n",
                 "  filter: n COLLATE binary > 'a'",
                 "output: n TEXT = n",
@@ -1151,10 +1249,12 @@ fn subqueries() {
                 "          search t",
                 "            index t_ac, made when the read opens: a = outer(k)",
                 "            ids: sorted",
+                "            rows: none read",
                 "        arm 2",
                 "          search u",
                 "            index u_k, made when the read opens: k = outer(id)",
                 "            ids: sorted",
+                "            rows: none read",
                 "output: id INTEGER = id",
             ]),
         ),
@@ -1182,6 +1282,7 @@ fn writes() {
                     "  set: v = 0.0, n = n",
                     "  search u",
                     "    index u_k: k = 3",
+                    "    columns: n",
                 ],
             ),
             (
@@ -1194,6 +1295,7 @@ fn writes() {
                     "      search u",
                     "        index u_k: all",
                     "        ids: reverse index order",
+                    "        columns: k, v",
                     "        filter: v > 1.0",
                 ],
             ),
@@ -1203,10 +1305,14 @@ fn writes() {
                     "delete from t",
                     "  search t",
                     "    index t_b: b >= 'a' AND b < 'b'",
+                    "    columns: b",
                     "    filter: b LIKE 'a%' COLLATE nocase",
                 ],
             ),
-            ("DELETE FROM w", &["delete from w", "  scan w"]),
+            (
+                "DELETE FROM w",
+                &["delete from w", "  scan w", "    columns: none"],
+            ),
             (
                 "INSERT INTO u (id, n) VALUES (3, 'c')",
                 &[
@@ -1237,6 +1343,7 @@ fn writes() {
                     "  columns: id = #2, k = NULL, n = #1, v = #3",
                     "  search t",
                     "    index t_ac: a = 2",
+                    "    columns: id, b",
                     "  output: b TEXT = b, id INTEGER = id, \"1.0\" REAL = 1.0",
                 ],
             ),
@@ -1251,6 +1358,7 @@ fn writes() {
                     "        aggregates: max(k)",
                     "        shows: the row of max(k)",
                     "        scan w",
+                    "          columns: k",
                     "      output: \"max(k)\" INTEGER = max(k)",
                 ],
             ),
@@ -1410,7 +1518,7 @@ fn expressions_and_literals() {
     assert_eq!(
         text_of(&tx, &text),
         format!(
-            "scan w\noutput: l TEXT = {cut}, m BLOB = {blob_cut}, c TEXT = 'a\\u{{9}}b\\u{{1b}}'"
+            "scan w\n  columns: none\noutput: l TEXT = {cut}, m BLOB = {blob_cut}, c TEXT = 'a\\u{{9}}b\\u{{1b}}'"
         )
     );
     // Names that need quotes, and one that does not.
@@ -1442,13 +1550,18 @@ fn names_hold_no_line_break() {
         &[
             (
                 "SELECT a +\n 1 FROM t",
-                &["scan t", "output: \"a +\\u{a} 1\" INTEGER = a + 1"],
+                &[
+                    "scan t",
+                    "  columns: a",
+                    "output: \"a +\\u{a} 1\" INTEGER = a + 1",
+                ],
             ),
             (
                 "SELECT x.a AS \"x\ny\" FROM t AS \"x\" WHERE \"x\".a = 1",
                 &[
                     "search t AS x",
                     "  index t_ac: a = 1",
+                    "  rows: a from the index",
                     "output: \"x\\u{a}y\" INTEGER = a",
                 ],
             ),
@@ -1457,6 +1570,7 @@ fn names_hold_no_line_break() {
                 &[
                     "distinct by \"x\\u{a}y\" COLLATE nocase",
                     "  scan t",
+                    "    columns: b",
                     "output: \"x\\u{a}y\" TEXT = b",
                 ],
             ),
@@ -1478,6 +1592,7 @@ fn names_hold_no_line_break() {
         rows,
         [
             "scan t AS \"x\\u{a}y\"",
+            "  columns: a",
             "output: \"a +\\u{a} 1\" INTEGER = a + 1, \"\\u{1b}\" INTEGER = a",
         ]
     );
@@ -1508,15 +1623,19 @@ fn an_alias_captured_through_levels() {
             &statement(3, 2),
             &[
                 "scan t",
+                "  columns: a",
                 "  filter: EXISTS (subquery 2)",
                 "    subquery 2, run for each row",
                 "      scan w",
+                "        columns: none",
                 "        filter: EXISTS (subquery 1)",
                 "          subquery 1, run for each row",
                 "            scan w",
+                "              columns: none",
                 "              filter: EXISTS (subquery 0)",
                 "                subquery 0, run for each row",
                 "                  scan w",
+                "                    columns: k",
                 "                    filter: k = outer(outer(outer(a) + outer(...) + outer(...)) \
                     + outer(...) + outer(...))",
                 "output: m0 INTEGER = a",
@@ -1527,9 +1646,237 @@ fn an_alias_captured_through_levels() {
     let text = statement(10, 12);
     let written = text_of(&tx, &text);
     assert!(
-        written.len() < 4 * text.len(),
+        written.len() < 5 * text.len(),
         "{} for {}",
         written.len(),
         text.len()
     );
+}
+
+/// The new reads' lines (`docs/sql-new-reads-plan.md`, sections 8 to 14 and 18), each read
+/// forced (the margin off) but where it is weighed on `h`, 2,000 rows not analysed, as chosen:
+/// a count from an index's length and from its ranges; the first and the last of a range; an end
+/// with a filter left and its budget; a quantified comparison's edges; a grouping by hops, and
+/// on trial with its budget; any of and all of several indexes; a read past a first column, and
+/// on trial with its budget; a lookup batched and one kept; and in an `EXPLAIN ESTIMATE` a table
+/// held and keyed and a lookup kept, looked up for its values.
+#[test]
+fn the_new_reads_lines() {
+    use crate::sql::plan::{LoopOrder, NewReads};
+    let (_c, _magoi, db) = setup_tables("sql_explain_new_reads");
+    let mut tx = db.begin().unwrap();
+    setup(&mut tx);
+    run(
+        &mut tx,
+        "CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, s INTEGER)",
+    )
+    .unwrap();
+    run(&mut tx, "CREATE INDEX h_gs ON h (g, s)").unwrap();
+    let rows: Vec<String> = (1..=2_000)
+        .map(|i| format!("({i}, {}, {})", i % 5, i % 7))
+        .collect();
+    run(
+        &mut tx,
+        &format!("INSERT INTO h VALUES {}", rows.join(", ")),
+    )
+    .unwrap();
+    let forced = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let looked_up = |kept: bool| Choices {
+        order: LoopOrder::Written,
+        reads: Reads::Lookups,
+        new_reads: Some(NewReads {
+            margin: false,
+            kept,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let chosen = Choices::default();
+    let cases: [(&str, &Choices, &[&str]); 12] = [
+        (
+            "SELECT count(*) FROM t",
+            &forced,
+            &[
+                "group",
+                "  aggregates: count(*)",
+                "  count(*) from: the length of index t_pkey",
+                "output: \"count(*)\" INTEGER = count(*)",
+            ],
+        ),
+        (
+            "SELECT count(a), min(a), max(a) FROM t WHERE a > 0",
+            &forced,
+            &[
+                "group",
+                "  aggregates: count(a), min(a), max(a)",
+                "  count(a) from: index t_ac: a > 0",
+                "  min(a) from: the first of index t_ac: a > 0",
+                "  max(a) from: the last of index t_ac: a > 0",
+                "output: \"count(a)\" INTEGER = count(a), \"min(a)\" INTEGER = min(a), \
+                 \"max(a)\" INTEGER = max(a)",
+            ],
+        ),
+        (
+            "SELECT max(a) FROM t WHERE r > 1.0",
+            &forced,
+            &[
+                "group",
+                "  aggregates: max(a)",
+                "  shows: the row of max(a)",
+                "  max(a) from: the last of index t_ac: all",
+                "    gives up after: 8 rows, then: the rows read and grouped",
+                "  filter: r > 1.0",
+                "output: \"max(a)\" INTEGER = max(a)",
+            ],
+        ),
+        (
+            "SELECT id FROM u WHERE k > ALL (SELECT a FROM t)",
+            &forced,
+            &[
+                "search u",
+                "  index u_k, made when the read opens: k > ALL (subquery 0)",
+                "    subquery 0, its edges from: index t_ac: all",
+                "  columns: id",
+                "output: id INTEGER = id",
+            ],
+        ),
+        (
+            "SELECT a, count(*), max(c) FROM t GROUP BY a",
+            &forced,
+            &[
+                "group by a, by hops of index t_ac",
+                "  aggregates: count(*), max(c)",
+                "  shows: the row of max(c)",
+                "  scan t",
+                "    columns: a, c",
+                "output: a INTEGER = a, \"count(*)\" INTEGER = count(*), \"max(c)\" INTEGER = \
+                 max(c)",
+            ],
+        ),
+        (
+            "SELECT g, count(*) FROM h GROUP BY g",
+            &chosen,
+            &[
+                "group by g, by hops of index h_gs",
+                "  gives up after: 3 groups, then: its rows",
+                "  aggregates: count(*)",
+                "  scan h",
+                "    columns: g",
+                "output: g INTEGER = g, \"count(*)\" INTEGER = count(*)",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE a = 1 OR b = 'x'",
+            &forced,
+            &[
+                "search t",
+                "  any of:",
+                "    index t_ac: a = 1",
+                "    index t_b: b = 'x'",
+                "  ids: sorted",
+                "  columns: id, a, b",
+                "  filter: a = 1 OR b COLLATE nocase = 'x'",
+                "output: id INTEGER = id",
+            ],
+        ),
+        (
+            "SELECT id FROM t WHERE a > 0 AND b > 'a'",
+            &forced,
+            &[
+                "search t",
+                "  all of:",
+                "    index t_b: b > 'a'",
+                "    index t_ac: a > 0",
+                "  ids: sorted",
+                "  columns: id",
+                "output: id INTEGER = id",
+            ],
+        ),
+        (
+            "SELECT id FROM h WHERE s = 3",
+            &chosen,
+            &[
+                "search h",
+                "  index h_gs, past g: s = 3",
+                "  ids: sorted",
+                "  columns: id, s",
+                "  filter: s = 3",
+                "  gives up after: 1 values of g, then: a scan",
+                "output: id INTEGER = id",
+            ],
+        ),
+        (
+            "SELECT t.id, u.n FROM t JOIN u ON u.k = t.a",
+            &looked_up(false),
+            &[
+                "join",
+                "  scan t",
+                "    columns: id, a",
+                "  lookup u",
+                "    index u_k, for each outer row: k = t.a",
+                "    batched",
+                "    columns: n",
+                "output: id INTEGER = t.id, n TEXT = u.n",
+            ],
+        ),
+        (
+            "SELECT t.id, u.n FROM t JOIN u ON u.k = t.a",
+            &looked_up(true),
+            &[
+                "join",
+                "  scan t",
+                "    columns: id, a",
+                "  lookup u",
+                "    index u_k, for each outer row: k = t.a",
+                "    kept by: t.a",
+                "    columns: n",
+                "output: id INTEGER = t.id, n TEXT = u.n",
+            ],
+        ),
+        (
+            "SELECT t.id, w.id FROM t JOIN w ON w.k = t.a",
+            &forced,
+            &[
+                "join",
+                "  scan t",
+                "    columns: id, a",
+                "  hold w",
+                "    keyed by: w.k = t.a",
+                "    joining: w.k = t.a",
+                "output: id INTEGER = t.id, id INTEGER = w.id",
+            ],
+        ),
+    ];
+    for (text, choices, lines) in cases {
+        let plan = super::support::plan_with(&tx, text, choices);
+        check_text(&plan);
+        let got = crate::sql::explain::lines(&plan.0, false);
+        assert_eq!(got.join("\n"), lines.join("\n"), "\n{text}");
+    }
+    // The estimate's words: a table held and keyed, and a lookup kept, looked up for its values.
+    for (text, words) in [
+        (
+            "SELECT t.id, w.id FROM t JOIN w ON w.k = t.a",
+            "1 rows held and keyed (guessed)",
+        ),
+        (
+            "SELECT t.id, h.s FROM t JOIN h ON h.g = t.a",
+            "looked up for 1 values",
+        ),
+    ] {
+        let text = format!("EXPLAIN ESTIMATE {text}");
+        let plan = super::support::plan_with(&tx, &text, &forced);
+        check_text(&plan);
+        let lines = crate::sql::explain::lines(&plan.0, true);
+        assert!(
+            (lines.iter()).any(|l| l.trim_start().starts_with("estimate: ") && l.contains(words)),
+            "{text}: {lines:#?}"
+        );
+    }
 }

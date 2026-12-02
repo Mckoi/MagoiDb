@@ -25,18 +25,24 @@
 //! `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section 13),
 //! each held as the plan as chosen is.
 //!
+//! Every statement planned again with the new reads forced (the margin off:
+//! `docs/sql-new-reads-plan.md`, section 18), where that reads through several indexes or
+//! past an index's first column, run at factors 0 and `u64::MAX`, held as the plan as chosen
+//! is; and, in a test of its own, `DELETE`s drawn apart read through an index alone, the
+//! scan's rows left, no row read where the plan names no column.
+//!
 //! `sc` has no unique key, and no statement assigns `id`, so no key is refused here;
 //! `write_model` has those.
 
 use std::cmp::Ordering;
 
-use super::model::{self, COLUMNS, E, Gen, write};
-use super::oracle::{indexes, random_where, twins, with_an_equality, with_an_or};
+use super::model::{self, COLUMNS, E, Gen, K, e, write};
+use super::oracle::{conjunct, indexes, random_where, twins, with_an_equality, with_an_or};
 use super::support::{ANALYSED_SEED, Sim, TUNED_SEED, setup_tables};
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{Factor, WALK_FACTOR, run_with};
-use crate::sql::plan::{Choices, Counts, Pick, Tuning};
+use crate::sql::plan::{Choices, Counts, NewReads, Pick, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -61,22 +67,31 @@ fn changed(result: Result<sql::ResultSet, Error>, text: &str) -> Result<u64, ()>
 /// Runs `text` on a new transaction of `db`'s head with `factor`: what it gave, the
 /// twin `name` after it, and whether its plan read through an index.
 fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>, Rows, bool) {
-    run_picked(db, text, name, factor.into(), None, None, false)
+    run_picked(
+        db,
+        text,
+        name,
+        factor.into(),
+        None,
+        &Choices::default(),
+        false,
+    )
 }
 
-/// [`run_on`], planned under `Counts::Always` and the read picked by `pick` where it is
-/// given: by cost, every range counted; a candidate named, nothing counted
-/// (`docs/sql-counts-plan.md`, section 12); with the sections of
-/// `docs/sql-heuristics-plan.md` `tuning` says, where it is given (its section 13). Where
+/// [`run_on`], planned with `base`'s choices (the sections of `docs/sql-heuristics-plan.md`
+/// its `tuning` says, its section 13; the new reads its `new_reads` says), under
+/// `Counts::Always` and the read picked by `pick` where it is given: by cost, every range
+/// counted; a candidate named, nothing counted (`docs/sql-counts-plan.md`, section 12). Where
 /// `analysed`, every table is analysed in the transaction first
-/// (`docs/sql-statistics-plan.md`, section 12).
+/// (`docs/sql-statistics-plan.md`, section 12). Whether its plan read through an index counts
+/// a read of several and one past a first column.
 fn run_picked(
     db: &Db<Sim>,
     text: &str,
     name: &str,
     factor: Factor,
     pick: Option<Pick>,
-    tuning: Option<Tuning>,
+    base: &Choices,
     analysed: bool,
 ) -> (Result<u64, ()>, Rows, bool) {
     let mut tx = db.begin().unwrap();
@@ -88,13 +103,15 @@ fn run_picked(
     let choices = Choices {
         counts: pick.map(|_| Counts::Always),
         pick,
-        tuning,
-        ..Choices::default()
+        ..base.clone()
     };
     let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices)
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
     super::support::check_text(&plan);
-    let indexed = format!("{plan:?}").contains("access: Index");
+    let debug = format!("{plan:?}");
+    let indexed = ["access: Index", "access: Merged", "access: Skipped"]
+        .iter()
+        .any(|a| debug.contains(a));
     let got = changed(run_with(&mut tx, plan, factor), text);
     (got, read(&tx, name), indexed)
 }
@@ -271,6 +288,11 @@ struct Seen {
     /// the factor of the table's length (its section 13).
     untuned: u64,
     measured: u64,
+    /// Statements whose plan with the new reads forced (the margin off) read through several
+    /// indexes, or past an index's first column (`docs/sql-new-reads-plan.md`, section 18),
+    /// `UPDATE`s and `DELETE`s.
+    forced_merged: [u64; 2],
+    forced_skipped: [u64; 2],
 }
 
 /// Writes `set`'s assignments after `SET`: each `c = x`, or now and then two side by side
@@ -319,6 +341,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     let mut seen = Seen::default();
     let mut share = Rng::new(ANALYSED_SEED);
     let mut tuned_share = Rng::new(TUNED_SEED);
+    let forced = forced();
     for _ in 0..500 {
         let mut g = Gen { rng: &mut rng };
         let filter = random_where(&mut g, &indexes);
@@ -376,11 +399,16 @@ fn an_index_write_does_what_the_scan_write_does() {
         // (nothing counted; `docs/sql-counts-plan.md`, section 12): a write's rows are chosen
         // in row id order, or by keys that end in `id`.
         let fixed = [0, WALK_FACTOR, u64::MAX].map(Factor::Fixed);
-        let mut runs: Vec<(Option<Pick>, Option<Tuning>, Factor, bool)> =
-            fixed.map(|f| (None, None, f, false)).to_vec();
+        let chosen = Choices::default();
+        let untuned = Choices {
+            tuning: Some(Tuning::NONE),
+            ..Choices::default()
+        };
+        let mut runs: Vec<(Option<Pick>, &Choices, Factor, bool)> =
+            fixed.map(|f| (None, &chosen, f, false)).to_vec();
         if tuned_share.one_in(2) {
-            runs.push((None, None, Factor::Measured, false));
-            runs.extend(fixed.map(|f| (None, Some(Tuning::NONE), f, false)));
+            runs.push((None, &chosen, Factor::Measured, false));
+            runs.extend(fixed.map(|f| (None, &untuned, f, false)));
         }
         if seen.statements % 2 == 0 {
             runs.extend(
@@ -391,18 +419,32 @@ fn an_index_write_does_what_the_scan_write_does() {
                     Pick::Nth(2),
                     Pick::Nth(3),
                 ]
-                .map(|p| (Some(p), None, Factor::Fixed(WALK_FACTOR), false)),
+                .map(|p| (Some(p), &chosen, Factor::Fixed(WALK_FACTOR), false)),
             );
         }
         // A share planned again after `ANALYZE`, as chosen.
         if share.one_in(3) {
-            runs.push((None, None, Factor::Fixed(WALK_FACTOR), true));
+            runs.push((None, &chosen, Factor::Fixed(WALK_FACTOR), true));
         }
-        for (pick, tuning, factor, analysed) in runs {
+        // The new reads forced (the margin off: `docs/sql-new-reads-plan.md`, section 18): an
+        // `UPDATE` or a `DELETE` read through several indexes or past an index's first column,
+        // at factors 0 and `u64::MAX`, held as the plan as chosen is.
+        let made = forced_plan(&db, &on_index, &forced);
+        let (merged, skipped) = (
+            made.contains("Merged(Merged"),
+            made.contains("Skipped(Skipped"),
+        );
+        if merged || skipped {
+            seen.forced_merged[usize::from(update)] += u64::from(merged);
+            seen.forced_skipped[usize::from(update)] += u64::from(skipped);
+            runs.extend([0, u64::MAX].map(|f| (None, &forced, Factor::Fixed(f), false)));
+        }
+        for (pick, choices, factor, analysed) in runs {
+            let tuning = choices.tuning;
             note::counts();
             note::analysed_reads();
             let (got, after, indexed) =
-                run_picked(&db, &on_index, "ix", factor, pick, tuning, analysed);
+                run_picked(&db, &on_index, "ix", factor, pick, choices, analysed);
             seen.counted += u64::from(pick.is_some() && note::counts() > 0);
             if analysed {
                 seen.analysed_ran += 1;
@@ -412,7 +454,8 @@ fn an_index_write_does_what_the_scan_write_does() {
             seen.measured += u64::from(factor == Factor::Measured);
             // The runs as they were before section 13's, which the counts below are of, and of
             // those the plan as chosen at a factor of 0.
-            let before = tuning.is_none() && factor != Factor::Measured;
+            let before =
+                tuning.is_none() && choices.new_reads.is_none() && factor != Factor::Measured;
             let zero = before && pick.is_none() && factor == Factor::Fixed(0);
             let factor = format!(
                 "{factor:?} {pick:?} {tuning:?}{}",
@@ -472,6 +515,137 @@ fn an_index_write_does_what_the_scan_write_does() {
         "{seen:?}"
     );
     assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
+    assert!(
+        (seen.forced_merged.iter().chain(&seen.forced_skipped)).all(|&n| n > 10),
+        "{seen:?}"
+    );
+}
+
+/// A `DELETE` read through an index alone (`docs/sql-new-reads-plan.md`, sections 14 and 18):
+/// statements drawn by a generator apart, each on one index of `ix`, its `WHERE` one or two of
+/// `oracle`'s conjuncts on the index's columns, run on both twins from the head, the index's
+/// with the reads alone forced (a read of several indexes and a skip off, so that the pick's
+/// index is read) at factors 0 and `u64::MAX`. The scan's write is the reference's; the index's
+/// leaves the scan's rows and changes as many, or, where the scan fails, as the plan as chosen
+/// may. Where its plan names no column (`rows: none read`), it reads no row, by id or by a
+/// walk, and one entry for each row it deletes.
+#[test]
+fn a_delete_through_an_index_alone_reads_no_row() {
+    let (_c, _magoi, db) = setup_tables("sql_write_oracle_alone");
+    let mut rng = Rng::new(601);
+    let rows = model::rows(&mut rng, 40);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let base = read(&db.begin().unwrap(), "sc");
+    let indexes = indexes();
+    let mut drawn = Rng::new(0x6465_6c65_7465);
+    let alone = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            merged: false,
+            skipped: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let (mut statements, mut none_read, mut deleted) = (0, 0, 0);
+    for _ in 0..300 {
+        let mut g = Gen { rng: &mut drawn };
+        let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+        let columns: Vec<usize> = (index.columns().iter())
+            .map(|c| COLUMNS.iter().position(|(n, ..)| n == c).expect("a column"))
+            .collect();
+        let mut conjuncts: Vec<E> = (0..1 + g.rng.below(2))
+            .map(|_| {
+                let c = columns[g.rng.below(columns.len() as u64) as usize];
+                conjunct(&mut g, c)
+            })
+            .collect();
+        let mut filter = match conjuncts.len() {
+            1 => conjuncts.pop().expect("one"),
+            _ => e(K::Logic(true, conjuncts)),
+        };
+        let mut text = String::from("DELETE FROM sc WHERE ");
+        write(&mut filter, &mut text);
+        let on_index = text.replacen(" sc", " ix", 1);
+        statements += 1;
+        let (scan, scanned, _) = run_on(&db, &text, "sc", 0);
+        let want = reference(&base, &filter, None, None, false);
+        match (&scan, &want) {
+            (Ok(n), Some((m, rows))) => assert_eq!((n, &scanned), (m, rows), "{text}"),
+            (Err(()), None) => assert_eq!(scanned, base, "{text}"),
+            other => panic!("{text}: {other:?}"),
+        }
+        let alternative = reference(&base, &filter, None, None, true);
+        let lines = {
+            let tx = db.begin().unwrap();
+            let prepared = sql::prepare(&on_index).unwrap();
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &alone).unwrap();
+            crate::sql::explain::lines(&plan.0, false)
+        };
+        let reads_none = lines.iter().any(|l| l.trim_start() == "rows: none read");
+        none_read += usize::from(reads_none);
+        for factor in [0, u64::MAX] {
+            note::take();
+            note::entries();
+            let (got, after, _) = run_picked(
+                &db,
+                &on_index,
+                "ix",
+                Factor::Fixed(factor),
+                None,
+                &alone,
+                false,
+            );
+            let (read, entries) = (note::take(), note::entries());
+            let context = format!("{on_index} at {factor}");
+            match (&scan, &got) {
+                (Ok(n), Ok(m)) => assert_eq!((n, &after), (m, &scanned), "{context}"),
+                (Ok(_), Err(())) => panic!("{context}: failed where the scan ran"),
+                (Err(()), Err(())) => assert_eq!(after, base, "{context}"),
+                (Err(()), Ok(m)) => {
+                    let Some((n, rows)) = &alternative else {
+                        panic!("{context}: ran where a kept row fails");
+                    };
+                    assert_eq!((m, &after), (n, rows), "{context}");
+                }
+            }
+            if reads_none {
+                assert_eq!(read, (0, 0), "{context}: {lines:?}");
+                if let Ok(m) = got {
+                    assert_eq!(entries, m, "{context}: {lines:?}");
+                    deleted += m;
+                }
+            }
+        }
+    }
+    eprintln!(
+        "write_oracle alone: {statements} DELETEs, {none_read} reading no row, {deleted} rows \
+         deleted so"
+    );
+    assert!(none_read > 50 && deleted > 100, "{none_read} {deleted}");
+}
+
+/// The new reads forced: the margin off (`docs/sql-new-reads-plan.md`, section 17), so that
+/// each is taken wherever it applies.
+fn forced() -> Choices {
+    Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    }
+}
+
+/// The `Debug` form of the plan of `text` on `db`'s head under `choices`.
+fn forced_plan(db: &Db<Sim>, text: &str, choices: &Choices) -> String {
+    let tx = db.begin().unwrap();
+    let prepared = sql::prepare(text).unwrap();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), choices).unwrap();
+    super::support::check_text(&plan);
+    format!("{plan:?}")
 }
 
 /// An `INSERT` from a compound of two of `oracle`'s random `WHERE`s on the indexed twin,

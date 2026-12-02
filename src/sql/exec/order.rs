@@ -622,6 +622,7 @@ fn loops_in_order<C: Connector>(
                     start: steps[f.source].start,
                     read: &f.read,
                     in_order: false,
+                    fetch: super::join::fetch_of(&steps[f.source].source),
                 })
                 .collect();
             (views, fell_fills)

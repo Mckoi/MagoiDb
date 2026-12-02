@@ -58,6 +58,14 @@ fn read_of(step: &Step) -> String {
             access: Access::Made { index, .. },
             ..
         } => format!("made {index}"),
+        Reading::Held {
+            access: Access::Merged(merged),
+            ..
+        } => format!("merged {merged:?}"),
+        Reading::Held {
+            access: Access::Skipped(skipped),
+            ..
+        } => format!("skipped {skipped:?}"),
         Reading::Lookup { index, .. } => format!("lookup {index}"),
     }
 }

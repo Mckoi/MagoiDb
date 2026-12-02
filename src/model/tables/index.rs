@@ -775,6 +775,24 @@ impl Ix {
     where
         S::Store: 's,
     {
+        let slots = self.slots_as::<_, T>(s, shape, (from, to), backward)?;
+        Ok(IndexRows {
+            rows: Box::new(slots.map(|slot| slot.map(|(_, row)| row))),
+        })
+    }
+
+    /// The slots between `from` and `to`, as [`range`](Self::range) reads them, each its
+    /// prefix (where the index has them) and its row id; last to first where `backward`.
+    fn slots_as<'s, S: Snapshot, T: Form>(
+        &self,
+        s: &'s S,
+        shape: &Shape,
+        (from, to): (Bound<&[Value]>, Bound<&[Value]>),
+        backward: bool,
+    ) -> Result<Slots<'s>, magoi::Error>
+    where
+        S::Store: 's,
+    {
         let (start, end) = self.positions_as::<_, T>(s, shape, from, to)?;
         let list = self.list::<T>();
         let slots = if backward {
@@ -783,9 +801,64 @@ impl Ix {
             list.range(s, start..end.max(start))
         }
         .map_err(stored)?;
-        Ok(IndexRows {
-            rows: Box::new(slots.map(|slot| slot.map(|s| s.parts().1).map_err(stored))),
+        Ok(Box::new(
+            slots.map(|slot| slot.map(|s| s.parts()).map_err(stored)),
+        ))
+    }
+
+    /// The row ids between `from` and `to`, as [`range`](Self::range) gives them (last to
+    /// first where `backward`), each with the value of the index's first column its slot's
+    /// prefix gives ([`value_of_prefix`]): `None` in an index without prefixes
+    /// (`docs/sql-new-reads-plan.md`, section 13).
+    pub(crate) fn entries<'s, S: Snapshot>(
+        &self,
+        s: &'s S,
+        shape: &Shape,
+        (from, to): (Bound<&[Value]>, Bound<&[Value]>),
+        backward: bool,
+    ) -> Result<IndexEntries<'s>, magoi::Error>
+    where
+        S::Store: 's,
+    {
+        let slots = match self.prefixed {
+            true => self.slots_as::<_, Prefixed>(s, shape, (from, to), backward)?,
+            false => self.slots_as::<_, u64>(s, shape, (from, to), backward)?,
+        };
+        let ty = self.cols[0].ty;
+        Ok(IndexEntries {
+            entries: Box::new(slots.map(move |slot| {
+                slot.map(|(prefix, row)| (row, prefix.and_then(|p| value_of_prefix(ty, p))))
+            })),
         })
+    }
+}
+
+/// An index's slots, each its prefix (where it has one) and its row id.
+type Slots<'s> = Box<dyn Iterator<Item = Result<(Option<[u8; 8]>, u64), magoi::Error>> + 's>;
+
+/// The value of a first column of type `ty` whose prefix is `p`, where the prefix is the
+/// whole value ([`prefix`] inverted): INTEGER and REAL but for all zeros, which NULL shares
+/// with the lowest INTEGER and with one REAL, a NaN; BOOLEAN, all zeros its NULL. `None`
+/// for any other, and for a BOOLEAN prefix no value has.
+pub(crate) fn value_of_prefix(ty: Type, p: [u8; 8]) -> Option<Value> {
+    let bits = u64::from_be_bytes(p);
+    match ty {
+        _ if p == [0; 8] && ty == Type::Boolean => Some(Value::Null),
+        _ if p == [0; 8] => None,
+        Type::Integer => Some(Value::Integer((bits ^ (1 << 63)) as i64)),
+        Type::Real => {
+            let bits = match bits >> 63 == 1 {
+                true => bits ^ (1 << 63),
+                false => !bits,
+            };
+            Some(Value::Real(f64::from_bits(bits)))
+        }
+        Type::Boolean => match bits {
+            1 => Some(Value::Boolean(false)),
+            2 => Some(Value::Boolean(true)),
+            _ => None,
+        },
+        Type::Text | Type::Blob => None,
     }
 }
 
@@ -840,6 +913,30 @@ pub(crate) fn prefix(value: &Value, text: Option<&PrefixFn>) -> [u8; 8] {
             out
         }
         Value::Text(text_value) => text.map_or([0; 8], |f| f(text_value)),
+    }
+}
+
+/// Row ids in an index's order, each with the value of the index's first column its slot
+/// gives, where it gives it ([`Tx::index_entries`](super::Tx::index_entries)). Each item is
+/// a `Result`; after an error it ends.
+pub struct IndexEntries<'s> {
+    entries: Box<dyn Iterator<Item = Entry> + 's>,
+}
+
+/// An entry of [`IndexEntries`]: a row id and the first value its slot gives.
+type Entry = Result<(u64, Option<Value>), magoi::Error>;
+
+impl Iterator for IndexEntries<'_> {
+    type Item = Entry;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next()
+    }
+}
+
+impl fmt::Debug for IndexEntries<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexEntries").finish_non_exhaustive()
     }
 }
 

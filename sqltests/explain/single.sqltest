@@ -17,6 +17,7 @@ test a-scan-and-its-filter {
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, b, r'
         '  filter: r > 1.5'
         'output: id INTEGER = id, b TEXT = b'
     }
@@ -35,6 +36,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_pkey: id = 2'
+        '  rows: id from the index'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a = 5 AND c BETWEEN 1 AND 9;
@@ -42,6 +44,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: a = 5 AND c >= 1 AND c <= 9'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a IN (2, 1) AND c > 4;
@@ -49,6 +52,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: (a = 1 AND c > 4) OR (a = 2 AND c > 4)'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a < 10;
@@ -56,6 +60,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: a > NULL AND a < 10'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a IS NULL;
@@ -63,6 +68,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: a IS NULL'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a IS NOT NULL;
@@ -70,6 +76,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: a > NULL'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE (a, c) > (1, 2);
@@ -77,6 +84,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: (a, c) > (1, 2)'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE (a, c) IN ((1, 2), (3, 4));
@@ -84,6 +92,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: (a = 1 AND c = 2) OR (a = 3 AND c = 4)'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a IN ();
@@ -91,6 +100,7 @@ test each-kind-of-range {
     @rows ordered {
         'search t'
         '  index t_ac: nothing'
+        '  columns: id'
         'output: id INTEGER = id'
     }
 }
@@ -102,6 +112,7 @@ test a-like-stem-and-a-filter-left {
     @rows ordered {
         'search t'
         '  index t_b: b >= ''ab'' AND b < ''ac'''
+        '  columns: id, b, r'
         '  filter: b LIKE ''ab%'' COLLATE nocase AND r > 0.5'
         'output: id INTEGER = id'
     }
@@ -109,6 +120,7 @@ test a-like-stem-and-a-filter-left {
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, b'
         '  filter: b LIKE ''%b'' COLLATE nocase'
         'output: id INTEGER = id'
     }
@@ -124,6 +136,7 @@ test ids-and-the-order-from-an-index {
         '    search t'
         '      index t_ac: a > 1'
         '      ids: index order'
+        '      columns: id, a'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a > 1 ORDER BY a DESC LIMIT 2 OFFSET 1;
@@ -134,6 +147,7 @@ test ids-and-the-order-from-an-index {
         '    search t'
         '      index t_ac: a > 1'
         '      ids: reverse index order'
+        '      columns: id, a'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a > 1 ORDER BY r LIMIT 2;
@@ -144,6 +158,7 @@ test ids-and-the-order-from-an-index {
         '    search t'
         '      index t_ac: a > 1'
         '      ids: sorted'
+        '      columns: id, r'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t ORDER BY b LIMIT 3;
@@ -154,6 +169,7 @@ test ids-and-the-order-from-an-index {
         '    search t'
         '      index t_b: all'
         '      ids: index order'
+        '      columns: id, b'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a = 1 + 2 ORDER BY 1 + 1, id DESC;
@@ -163,6 +179,7 @@ test ids-and-the-order-from-an-index {
         '  search t'
         '    index t_ac: a = 3'
         '    ids: sorted'
+        '    columns: id'
         'output: id INTEGER = id'
     }
 }
@@ -180,6 +197,7 @@ test a-boolean-column {
     @rows ordered {
         'search f'
         '  index f_o: o = TRUE'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM f WHERE NOT o AND a = 1;
@@ -187,6 +205,7 @@ test a-boolean-column {
     @rows ordered {
         'search f'
         '  index f_o: o = FALSE'
+        '  columns: id, a'
         '  filter: a = 1'
         'output: id INTEGER = id'
     }
@@ -195,6 +214,7 @@ test a-boolean-column {
     @rows ordered {
         'search f'
         '  index f_o: o IS NULL OR o = FALSE'
+        '  columns: id'
         'output: id INTEGER = id'
     }
 }
@@ -208,6 +228,7 @@ test conditions-on-one-column {
     @rows ordered {
         'search t'
         '  index t_pkey: nothing'
+        '  rows: id from the index'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a IN (1, 2, 3) AND a IN (2, 3, 4) AND c = 1;
@@ -215,6 +236,7 @@ test conditions-on-one-column {
     @rows ordered {
         'search t'
         '  index t_ac: (a = 2 AND c = 1) OR (a = 3 AND c = 1)'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE id IN (1, 5, 9) AND id > 2 AND r > 0.5;
@@ -222,6 +244,7 @@ test conditions-on-one-column {
     @rows ordered {
         'search t'
         '  index t_pkey: id = 5 OR id = 9'
+        '  columns: id, r'
         '  filter: r > 0.5'
         'output: id INTEGER = id'
     }
@@ -236,6 +259,7 @@ test an-or {
     @rows ordered {
         'search t'
         '  index t_pkey: id = 1 OR id = 2 OR id = 3'
+        '  rows: id from the index'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE (a = 30 AND b = 'a') OR (a = 30 AND b = 'c');
@@ -243,6 +267,7 @@ test an-or {
     @rows ordered {
         'search t'
         '  index t_b: b = ''a'' OR b = ''c'''
+        '  columns: id, a'
         '  filter: a = 30'
         'output: id INTEGER = id'
     }
@@ -251,6 +276,7 @@ test an-or {
     @rows ordered {
         'search t'
         '  index t_ac: a = 1'
+        '  columns: id, r'
         '  filter: r > 1.0 OR r < 0.0'
         'output: id INTEGER = id'
     }
@@ -279,6 +305,7 @@ test inferred-conditions {
     @rows ordered {
         'search users'
         '  index users_boss: boss = 40'
+        '  columns: id, age, boss'
         '  filter: age = boss AND age = 40'
         'output: id INTEGER = id'
     }
@@ -287,6 +314,7 @@ test inferred-conditions {
     @rows ordered {
         'search users'
         '  index users_pkey: id > 30'
+        '  columns: id, name, age'
         '  filter: name COLLATE binary = ''x'' AND age = id AND age > 30'
         'output: id INTEGER = id'
     }
@@ -305,6 +333,7 @@ test the-proofs {
         '    search t'
         '      index t_pkey: all'
         '      ids: index order'
+        '      columns: id, b'
         'output: id INTEGER = id, b TEXT = b'
     }
     EXPLAIN SELECT id FROM t WHERE a = 1 ORDER BY a, id;
@@ -314,6 +343,7 @@ test the-proofs {
         '  search t'
         '    index t_ac: a = 1'
         '    ids: sorted'
+        '    columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id, b FROM t ORDER BY id, b;
@@ -321,6 +351,110 @@ test the-proofs {
     @rows ordered {
         'sort id'
         '  scan t'
+        '    columns: id, b'
         'output: id INTEGER = id, b TEXT = b'
+    }
+}
+
+# Reads of several indexes, past a first column and of an index alone
+# (docs/sql-new-reads-plan.md, sections 11, 12 and 14): `index/reads.sqltest`'s statements,
+# as chosen.
+setup reads {
+    CREATE TABLE d (v INTEGER);
+    INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+    CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, s INTEGER);
+    CREATE INDEX h_gs ON h (g, s);
+    INSERT INTO h SELECT a.v * 100 + b.v * 10 + c.v + 1, a.v, b.v FROM d a CROSS JOIN d b CROSS JOIN d c;
+    INSERT INTO h SELECT id + 1000, g, s FROM h;
+    CREATE TABLE m (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, z INTEGER);
+    CREATE INDEX m_x ON m (x);
+    CREATE INDEX m_y ON m (y);
+    INSERT INTO m SELECT a.v * 100 + b.v * 10 + c.v + 1, a.v * 10 + b.v, b.v * 10 + c.v, c.v FROM d a CROSS JOIN d b CROSS JOIN d c;
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase);
+    CREATE INDEX e_a ON e (a);
+    CREATE INDEX e_b ON e (b);
+    INSERT INTO e VALUES (1, 3, 'x'), (2, NULL, 'X'), (3, 3, 'y'), (4, 1, NULL), (5, 1, 'Y'), (6, NULL, 'a');
+}
+
+@setup reads
+test several-indexes-past-a-first-column-and-alone {
+    EXPLAIN SELECT count(*), sum(z) FROM m WHERE x = 5 OR id < 4;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), sum(z)'
+        '  search m'
+        '    any of:'
+        '      index m_x: x = 5'
+        '      index m_pkey: id > NULL AND id < 4'
+        '    ids: sorted'
+        '    columns: id, x, z'
+        '    filter: x = 5 OR id < 4'
+        'output: "count(*)" INTEGER = count(*), "sum(z)" INTEGER = sum(z)'
+    }
+    EXPLAIN SELECT count(*), sum(z) FROM m WHERE x = 5 AND y < 55;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), sum(z)'
+        '  search m'
+        '    all of:'
+        '      index m_x: x = 5'
+        '      index m_y: y > NULL AND y < 55'
+        '    ids: sorted'
+        '    columns: z'
+        'output: "count(*)" INTEGER = count(*), "sum(z)" INTEGER = sum(z)'
+    }
+    EXPLAIN SELECT count(*), sum(id) FROM h WHERE s = 3;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), sum(id)'
+        '  search h'
+        '    index h_gs, past g: s = 3'
+        '    ids: sorted'
+        '    columns: id, s'
+        '    filter: s = 3'
+        '    gives up after: 1 values of g, then: a scan'
+        'output: "count(*)" INTEGER = count(*), "sum(id)" INTEGER = sum(id)'
+    }
+    EXPLAIN SELECT g FROM h WHERE g > 7 ORDER BY g LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  sort g'
+        '    search h'
+        '      index h_gs: g > 7'
+        '      ids: index order'
+        '      rows: g from the index'
+        '      gives up after: 12 rows, then:'
+        '        index h_gs: g > 7'
+        '        ids: sorted'
+        'output: g INTEGER = g'
+    }
+    EXPLAIN SELECT a FROM e WHERE a >= 1 ORDER BY a;
+    @columns plan TEXT
+    @rows ordered {
+        'search e'
+        '  index e_a: a >= 1'
+        '  ids: index order'
+        '  rows: a from the index'
+        'output: a INTEGER = a'
+    }
+    EXPLAIN SELECT b FROM e WHERE b = 'X';
+    @columns plan TEXT
+    @rows ordered {
+        'search e'
+        '  index e_b: b = ''X'''
+        '  columns: b'
+        'output: b TEXT = b'
+    }
+    EXPLAIN DELETE FROM e WHERE a = 3;
+    @columns plan TEXT
+    @rows ordered {
+        'delete from e'
+        '  search e'
+        '    index e_a: a = 3'
+        '    rows: none read'
     }
 }

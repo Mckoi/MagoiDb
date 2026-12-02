@@ -148,8 +148,10 @@ fn chain_of(
                 if !can_open(ix, table.columns(), joined.collations) {
                     continue;
                 }
+                let values = joined.numbers.new_reads.values;
+                let take = Some(ix.name());
                 let Some(looked) =
-                    index::look_up(table, start, joined.collations, &bounds, Some(ix.name()))
+                    index::look_up(table, start, joined.collations, &bounds, take, values)
                 else {
                     continue;
                 };
@@ -469,7 +471,8 @@ fn weighed<C: Connector>(
     let cut = |r: f64| {
         let scale = if held > 0.0 { r / held } else { 0.0 };
         Cut {
-            first: (searches + by_id * r + scale * first.filter).min(MOST),
+            first: (searches + by_id * r + choose::slots(guess.tuning(), r) + scale * first.filter)
+                .min(MOST),
             read: r,
             scale,
         }

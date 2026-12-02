@@ -22,6 +22,7 @@ mod group;
 pub(super) mod index;
 pub(super) mod join;
 pub(super) mod known;
+mod merged;
 pub(super) mod numbers;
 pub(in crate::sql) mod order;
 pub(in crate::sql) mod ordering;
@@ -304,6 +305,10 @@ pub(super) enum Reading {
         filter: Option<Bound>,
         /// The conjuncts here that read an outer source too.
         joining: Option<Bound>,
+        /// The key its held rows are searched by for each outer row, where equalities of
+        /// `joining` join it (`docs/sql-new-reads-plan.md`, section 4): `None` for every held
+        /// row tried. Boxed: one slot in the derived traits.
+        keyed: Option<Box<Keyed>>,
     },
     /// Looked up: the index of this stored name read for each outer row at the ranges
     /// its `values` make from that row, each row read by id and tried against what the
@@ -316,7 +321,41 @@ pub(super) enum Reading {
         filter: Option<Bound>,
         joining: Option<Bound>,
         ids: Ids,
+        /// What the new-reads plan reads it by (`docs/sql-new-reads-plan.md`, sections 5 to
+        /// 7, 14).
+        looking: Looking,
     },
+}
+
+/// How a lookup is read beyond its ranges (`docs/sql-new-reads-plan.md`, sections 5 to 7):
+/// each flag off as before the plan. Its `Debug` form leaves out `batch` where it is off, so
+/// that a lookup's form is as it was before section 7.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Looking {
+    /// Where its ranges come to a scan, its table held once, the rows its own filter keeps,
+    /// and tried for that outer row and every later one that scans (section 5).
+    pub(super) scan_held: bool,
+    /// The rows it gave after its own filter kept by the bytes of its values, up to
+    /// `KEPT_LOOKUPS` keys (section 6).
+    pub(super) kept: bool,
+    /// The rows of its last key kept (section 6).
+    pub(super) last: bool,
+    /// Its outer rows gathered a batch at a time, and every id of the batch read once, in
+    /// row id order (section 7).
+    pub(super) batch: bool,
+}
+
+impl fmt::Debug for Looking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Looking");
+        s.field("scan_held", &self.scan_held)
+            .field("kept", &self.kept)
+            .field("last", &self.last);
+        if self.batch {
+            s.field("batch", &self.batch);
+        }
+        s.finish()
+    }
 }
 
 impl fmt::Debug for Reading {
@@ -326,17 +365,25 @@ impl fmt::Debug for Reading {
                 access,
                 filter,
                 joining,
-            } => (f.debug_struct("Held"))
-                .field("access", access)
-                .field("filter", filter)
-                .field("joining", joining)
-                .finish(),
+                keyed,
+            } => {
+                let mut s = f.debug_struct("Held");
+                s.field("access", access)
+                    .field("filter", filter)
+                    .field("joining", joining);
+                // Left out where there is none, so that a plan's form is as it was.
+                if let Some(keyed) = keyed {
+                    s.field("keyed", keyed);
+                }
+                s.finish()
+            }
             Reading::Lookup {
                 index,
                 values,
                 filter,
                 joining,
                 ids,
+                looking,
             } => {
                 let mut s = f.debug_struct("Lookup");
                 s.field("index", index)
@@ -346,8 +393,61 @@ impl fmt::Debug for Reading {
                 if *ids != Ids::Sorted {
                     s.field("ids", ids);
                 }
+                // Left out where it is as before the new-reads plan.
+                if *looking != Looking::default() {
+                    s.field("looking", looking);
+                }
                 s.finish()
             }
+        }
+    }
+}
+
+/// A held table's key (`docs/sql-new-reads-plan.md`, section 4): one part for each equality
+/// of the step's `joining` that joins a column of the held source to a value of the tables
+/// before it, compared as an index orders them in one type. The held rows whose key has no
+/// NULL are sorted by it, and then by their place, at the first probe; each outer row's
+/// values find the run of equal keys, whose rows are tried in held order. The equalities stay
+/// in `joining`: the key need only never lose a row.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Keyed {
+    pub(super) parts: Vec<KeyPart>,
+}
+
+/// A part of a [`Keyed`]: the held source's column, its place among the source's columns;
+/// the equality, its place among the step's `joining` conjuncts ([`joining_conjuncts`]);
+/// whether the value is its left operand (the column then its right); and the collation the
+/// equality compares by (`None` for a type that is not TEXT). The value is read from the
+/// equality itself, so that no expression of the plan is held twice.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct KeyPart {
+    pub(super) column: usize,
+    pub(super) conjunct: usize,
+    pub(super) value_left: bool,
+    pub(super) collation: Option<String>,
+}
+
+/// The conjuncts of a step's `joining`, as the planner joined them (`join::and`): the
+/// operands of its `AND`, or itself alone.
+pub(super) fn joining_conjuncts(joining: &Bound) -> &[Bound] {
+    match joining {
+        Bound::Logical {
+            op: sqlparse::ast::LogicalOp::And,
+            operands,
+        } => operands,
+        other => std::slice::from_ref(other),
+    }
+}
+
+impl KeyPart {
+    /// The value this part's equality compares the column with, of `joining`'s conjuncts.
+    pub(super) fn value<'a>(&self, joining: &'a Bound) -> &'a Bound {
+        let Bound::Compare { left, right, .. } = &joining_conjuncts(joining)[self.conjunct] else {
+            unreachable!("a key's part is an equality");
+        };
+        match self.value_left {
+            true => left,
+            false => right,
         }
     }
 }
@@ -432,6 +532,10 @@ pub(in crate::sql) struct Choices {
     /// (`docs/sql-ordered-reads-plan.md`, section 14): `None` for [`InOrder::ALL`], or
     /// [`InOrder::NONE`] in the reference and under an order, reads or lengths given.
     pub(in crate::sql) in_order: Option<InOrder>,
+    /// Which of the new-reads plan's reads and heuristics are on
+    /// (`docs/sql-new-reads-plan.md`, section 17): `None` for [`NewReads::ALL`], or
+    /// [`NewReads::NONE`] in the reference and under an order, reads or lengths given.
+    pub(in crate::sql) new_reads: Option<NewReads>,
 }
 
 impl Choices {
@@ -461,6 +565,7 @@ impl Choices {
             weigh: Some(self.weighed()),
             tuning: Some(self.tuned()),
             in_order: Some(self.in_order()),
+            new_reads: Some(self.new_reads()),
         }
     }
 
@@ -523,11 +628,30 @@ impl Choices {
     /// section 13): none in the reference; none under an order, reads or lengths a test
     /// gives, unless it gives them; else every one. The one place this is decided.
     pub(in crate::sql) fn tuned(&self) -> Tuning {
-        match self.tuning {
+        let tuning = match self.tuning {
             _ if self.scanned() => Tuning::NONE,
             None if self.given() => Tuning::NONE,
             None => Tuning::ALL,
             Some(tuning) => tuning,
+        };
+        // A slot priced only where the new-reads plan's term is on too
+        // (`docs/sql-new-reads-plan.md`, section 2).
+        Tuning {
+            slots: tuning.slots && self.new_reads().slots,
+            ..tuning
+        }
+    }
+
+    /// Which of the new-reads plan's reads and heuristics are on
+    /// (`docs/sql-new-reads-plan.md`, section 17): none in the reference; none under an
+    /// order, reads or lengths a test gives, unless it gives them; else every one. The one
+    /// place this is decided.
+    pub(in crate::sql) fn new_reads(&self) -> NewReads {
+        match self.new_reads {
+            _ if self.scanned() => NewReads::NONE,
+            None if self.given() => NewReads::NONE,
+            None => NewReads::ALL,
+            Some(new_reads) => new_reads,
         }
     }
 
@@ -654,6 +778,10 @@ pub(in crate::sql) struct Tuning {
     /// A subquery in `FROM` merged into a block run for each row where an index then
     /// answers an equality to a captured value (section 9).
     pub(in crate::sql) runs: bool,
+    /// An index's slots read priced, `SLOT` each, in every read of an index
+    /// (`docs/sql-new-reads-plan.md`, section 2): on only where [`NewReads::slots`] is too,
+    /// as [`Choices::tuned`] decides.
+    pub(in crate::sql) slots: bool,
 }
 
 impl Tuning {
@@ -665,6 +793,7 @@ impl Tuning {
         holds: true,
         subjoins: true,
         runs: true,
+        slots: true,
     };
 
     /// Every section off: the prices and choices as they were before the plan.
@@ -675,6 +804,119 @@ impl Tuning {
         holds: false,
         subjoins: false,
         runs: false,
+        slots: false,
+    };
+}
+
+/// The reads and heuristics of the new-reads plan that are on
+/// (`docs/sql-new-reads-plan.md`, section 17): a field a read, which a test can take out
+/// alone, one a heuristic (section 19), each a rule that judges a case the estimate cannot
+/// price, whose field off leaves its section as it is without the heuristic; the slot's
+/// price; and the margin. Under `NONE` every plan is the plan before the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) struct NewReads {
+    /// A held table keyed by the columns an equality joins it on (section 4).
+    pub(in crate::sql) keyed: bool,
+    /// A value known from the outer row as a lookup's and a key's: an expression, a
+    /// correlated scalar subquery, a `LIKE`'s stem (section 5).
+    pub(in crate::sql) values: bool,
+    /// Lookups kept by their values (section 6).
+    pub(in crate::sql) kept: bool,
+    /// Lookups a batch of outer rows at a time (section 7).
+    pub(in crate::sql) batched: bool,
+    /// `count` from an index's length or its ranges' counts (section 9).
+    pub(in crate::sql) counted: bool,
+    /// `min` and `max` from a range's two ends, and an uncorrelated quantified comparison's
+    /// edges (section 9).
+    pub(in crate::sql) ends: bool,
+    /// A grouping by hops along an index (section 10).
+    pub(in crate::sql) hops: bool,
+    /// Several indexes read for one table (section 11).
+    pub(in crate::sql) merged: bool,
+    /// An index read past a first column (section 12).
+    pub(in crate::sql) skipped: bool,
+    /// Only the columns a block names read and held (section 13).
+    pub(in crate::sql) named: bool,
+    /// An index read alone (section 14).
+    pub(in crate::sql) alone: bool,
+    /// A lookup gives way to a keyed hold by the estimate (section 4).
+    pub(in crate::sql) keyed_over_lookup: bool,
+    /// A lookup that scans holds its table (section 5).
+    pub(in crate::sql) hold_scan: bool,
+    /// Lookups kept where the outer rows repeat their values (`KEPT_FROM`, section 6).
+    pub(in crate::sql) kept_from: bool,
+    /// Lookups batched past `BATCH_LENGTH` rows (section 7).
+    pub(in crate::sql) batch_length: bool,
+    /// A grouping by hops and a skip tried on a table not analysed (`TRIAL_SHARE`, sections
+    /// 10 and 12).
+    pub(in crate::sql) on_trial: bool,
+    /// An `OR`'s merged read weighed by cost (section 11).
+    pub(in crate::sql) or_by_cost: bool,
+    /// An `AND`'s merged read within `MET_SHARE` (section 11).
+    pub(in crate::sql) met_share: bool,
+    /// A held row's bytes by the share of its columns named (`NAMED_BYTES`, section 13).
+    pub(in crate::sql) named_bytes: bool,
+    /// An index's slots priced in every read of an index (`SLOT`, section 2).
+    pub(in crate::sql) slots: bool,
+    /// Stage 6's rule weighed where an index answers the correlation, the set priced keyed
+    /// (`sub::rule_takes`, gate 1's decision): with `keyed`.
+    pub(in crate::sql) rule_keyed: bool,
+    /// The margin: off, a new read is taken wherever it applies, the first way, nothing
+    /// weighed, for the tests.
+    pub(in crate::sql) margin: bool,
+}
+
+impl NewReads {
+    /// Every read and heuristic on, and the margin: the default.
+    pub(in crate::sql) const ALL: NewReads = NewReads {
+        keyed: true,
+        values: true,
+        kept: true,
+        batched: true,
+        counted: true,
+        ends: true,
+        hops: true,
+        merged: true,
+        skipped: true,
+        named: true,
+        alone: true,
+        keyed_over_lookup: true,
+        hold_scan: true,
+        kept_from: true,
+        batch_length: true,
+        on_trial: true,
+        or_by_cost: true,
+        met_share: true,
+        named_bytes: true,
+        slots: true,
+        rule_keyed: true,
+        margin: true,
+    };
+
+    /// Every read off: the plans as they were before the plan.
+    pub(in crate::sql) const NONE: NewReads = NewReads {
+        keyed: false,
+        values: false,
+        kept: false,
+        batched: false,
+        counted: false,
+        ends: false,
+        hops: false,
+        merged: false,
+        skipped: false,
+        named: false,
+        alone: false,
+        keyed_over_lookup: false,
+        hold_scan: false,
+        kept_from: false,
+        batch_length: false,
+        on_trial: false,
+        or_by_cost: false,
+        met_share: false,
+        named_bytes: false,
+        slots: false,
+        rule_keyed: false,
+        margin: false,
     };
 }
 
@@ -849,11 +1091,96 @@ pub(super) enum Rows {
 /// no `Debug` form shows it.
 #[derive(Clone, PartialEq)]
 pub(super) enum Source {
-    /// A table of the partition.
-    Table(Table, Option<Box<str>>),
+    /// A table of the partition, how the block names it and what it reads of it.
+    Table(Table, As),
     System(SystemTable, Option<Box<str>>),
     /// A subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10).
     Derived(Box<Derived>),
+}
+
+/// How a block names a table of the partition, and what it reads of it: the alias as written,
+/// for the text alone, and the places of the columns the block names of the table, every
+/// filter that runs on its rows among them, read alone where given
+/// (`docs/sql-new-reads-plan.md`, section 13). One pointer wide, so that a source is no wider
+/// for it; no `Debug` form shows it.
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct As(Option<Box<AsOf>>);
+
+/// What an [`As`] holds.
+#[derive(Clone, Default, PartialEq)]
+struct AsOf {
+    alias: Option<Box<str>>,
+    columns: Option<Box<[usize]>>,
+    alone: Option<Alone>,
+}
+
+/// A table's read of an index alone (`docs/sql-new-reads-plan.md`, section 14): every column
+/// its block names taken from the index, no row read. Held on the source's [`As`], so that
+/// every read of the source through this index takes it, and any other (a fallback's through
+/// another index, a scan) reads the rows.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Alone {
+    /// The index read so.
+    pub(super) index: String,
+    /// Each row's first column of the index from its entry, where no range fixes it: a slot
+    /// whose prefix does not give the value (all zeros on INTEGER or REAL) reads its row.
+    pub(super) first: bool,
+    /// How many of the index's first columns each range holds to one value, the value each
+    /// row's: a range that does not (a made read's) reads its rows.
+    pub(super) fixed: usize,
+    /// The places in the table of the index's first `max(fixed, 1)` columns.
+    pub(super) places: Vec<usize>,
+}
+
+impl As {
+    /// A table named by `alias`, or by its own name.
+    pub(super) fn alias_of(alias: Option<Box<str>>) -> As {
+        As(alias.map(|alias| {
+            Box::new(AsOf {
+                alias: Some(alias),
+                columns: None,
+                alone: None,
+            })
+        }))
+    }
+
+    /// The alias as written.
+    pub(super) fn alias(&self) -> Option<&str> {
+        self.0.as_ref()?.alias.as_deref()
+    }
+
+    /// The table to go by `name`.
+    pub(super) fn set_alias(&mut self, name: &str) {
+        self.0.get_or_insert_default().alias = Some(name.into());
+    }
+
+    /// The places of the columns read, where not every one.
+    pub(super) fn columns(&self) -> Option<&[usize]> {
+        self.0.as_ref()?.columns.as_deref()
+    }
+
+    /// Reads the columns at `columns` alone, or with `None` every one.
+    pub(super) fn set_columns(&mut self, columns: Option<Vec<usize>>) {
+        match (&mut self.0, columns) {
+            (None, None) => {}
+            (of, columns) => {
+                of.get_or_insert_default().columns = columns.map(Vec::into_boxed_slice)
+            }
+        }
+    }
+
+    /// The read of an index alone, where the block reads one so.
+    pub(super) fn alone(&self) -> Option<&Alone> {
+        self.0.as_ref()?.alone.as_ref()
+    }
+
+    /// Reads the index of `alone` alone, or with `None` reads its rows.
+    pub(super) fn set_alone(&mut self, alone: Option<Alone>) {
+        match (&mut self.0, alone) {
+            (None, None) => {}
+            (of, alone) => of.get_or_insert_default().alone = alone,
+        }
+    }
 }
 
 /// A subquery in `FROM`: the name it goes by, its alias; its columns, its query's result
@@ -928,10 +1255,11 @@ impl fmt::Debug for Source {
     }
 }
 
-/// The table a write changes, a table of the partition: a `Debug` form of its name
-/// alone, as a query's source has.
+/// The table a write changes, a table of the partition, and the columns an `UPDATE` or a
+/// `DELETE` reads of it (`docs/sql-new-reads-plan.md`, section 13): a `Debug` form of its
+/// name alone, as a query's source has.
 #[derive(Clone, PartialEq)]
-pub(super) struct Target(pub(super) Table);
+pub(super) struct Target(pub(super) Table, pub(super) As);
 
 impl fmt::Debug for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -973,6 +1301,43 @@ pub(super) enum Access {
         budget: Option<u64>,
         carry: bool,
     },
+    /// The rows of several indexes' ranges (`docs/sql-new-reads-plan.md`, section 11): each
+    /// part's ids gathered, then met or joined, an id that comes twice dropped, and read in
+    /// row id order, by id or by a walk as [`Ids::Sorted`] reads them. Boxed whole.
+    Merged(Box<Merged>),
+    /// The rows of an index read past its first column (`docs/sql-new-reads-plan.md`, section
+    /// 12), its ids sorted and read as [`Ids::Sorted`] reads them; past its budget, a scan.
+    /// Boxed whole.
+    Skipped(Box<Skipped>),
+}
+
+/// An index read past its first column (`docs/sql-new-reads-plan.md`, section 12): its stored
+/// name; the ranges of its columns after the first, read under each value of the first in
+/// turn, the first slot past the last value giving the next (a hop); and the hops it takes at
+/// most (`None`: every one) before it gives up, its ids dropped, and the table is scanned. Every
+/// conjunct stays in the filter, those its ranges answer too, so that the scan needs nothing
+/// more.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Skipped {
+    pub(super) index: String,
+    pub(super) ranges: Vec<Range>,
+    pub(super) budget: Option<u64>,
+}
+
+/// A read of several indexes of one table (`docs/sql-new-reads-plan.md`, section 11): its
+/// parts, at most `MERGED_INDEXES`, each an index and its ranges; and whether a row is read
+/// where every part gives its id (`all`, an `AND`'s) or where any does (an `OR`'s).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Merged {
+    pub(super) parts: Vec<Part>,
+    pub(super) all: bool,
+}
+
+/// One index's ranges, a part of a [`Merged`] read.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Part {
+    pub(super) index: String,
+    pub(super) ranges: Vec<Range>,
 }
 
 impl Access {
@@ -1027,6 +1392,8 @@ impl fmt::Debug for Access {
                 }
                 s.finish()
             }
+            Access::Merged(merged) => f.debug_tuple("Merged").field(merged).finish(),
+            Access::Skipped(skipped) => f.debug_tuple("Skipped").field(skipped).finish(),
         }
     }
 }
@@ -1109,6 +1476,12 @@ pub(super) struct Group {
     /// The groups given last to first (`docs/sql-ordered-reads-plan.md`, section 12): an
     /// `ORDER BY` of every key, all descending, which `proofs::keys` drops.
     pub(super) backward: bool,
+    /// Its one group answered from indexes, no row read but those an end shows
+    /// (`docs/sql-new-reads-plan.md`, section 9): `None` for the rows read and grouped.
+    pub(super) from_index: Option<Box<Answered>>,
+    /// Its groups read by hops along an index (`docs/sql-new-reads-plan.md`, section 10):
+    /// `None` for the rows read and grouped.
+    pub(super) hops: Option<Box<Hops>>,
 }
 
 impl fmt::Debug for Group {
@@ -1121,8 +1494,112 @@ impl fmt::Debug for Group {
         if self.backward {
             s.field("backward", &self.backward);
         }
+        // Left out where there is none, so that a plan's form is as it was.
+        if let Some(from_index) = &self.from_index {
+            s.field("from_index", from_index);
+        }
+        if let Some(hops) = &self.hops {
+            s.field("hops", hops);
+        }
         s.finish()
     }
+}
+
+/// A grouping with no `GROUP BY` answered from indexes (`docs/sql-new-reads-plan.md`, section
+/// 9): for each of its aggregates, in order, where its value comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Answered {
+    pub(super) aggregates: Vec<FromIndex>,
+}
+
+/// A grouping read by hops along an index (`docs/sql-new-reads-plan.md`, section 10): the
+/// index of this name, whose entries in `range` hold `prefix`, the `WHERE`'s single points, in
+/// its first columns, and then the keys, the table's columns at `keys`, in the index's order. A
+/// hop reads the first entry past the last group's point (the last before it, read backwards),
+/// its row by id giving the group's keys; each aggregate is then answered within the group's
+/// point; the next hop starts past it. The group shows the row of the aggregate at `shows`, or,
+/// with none, the hop's row, its first by id: read backwards, where `first`, the point's first
+/// read again (with none named but exact keys, any row of the group gives the same). Where
+/// `keyed_alone`, a hop reads no row: its one key, the index's first column, is its entry's
+/// value, and the group row nothing else of it (`docs/sql-new-reads-plan.md`, section 14). Past
+/// `budget` hops (`None`: none) the groups are
+/// dropped and the rows read and grouped; with no sort key and no `DISTINCT`, the hops stop at
+/// `stop` groups the `HAVING` keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Hops {
+    pub(super) index: String,
+    pub(super) prefix: Vec<Value>,
+    pub(super) range: Range,
+    pub(super) keys: Vec<usize>,
+    pub(super) aggregates: Vec<Hopped>,
+    pub(super) shows: Option<usize>,
+    pub(super) first: bool,
+    pub(super) budget: Option<u64>,
+    pub(super) stop: Option<u64>,
+    pub(super) keyed_alone: bool,
+}
+
+/// How an aggregate of a grouping read by hops is answered within its group's point
+/// (`docs/sql-new-reads-plan.md`, section 10).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Hopped {
+    /// A count of the point's entries: `count(*)`, or a column's of no NULL.
+    Count,
+    /// The `min` or `max` of the table's column at `column`, the index's next after the keys:
+    /// as an end of section 9, `exact` where a last entry gives its value as its run's first.
+    End {
+        column: usize,
+        max: bool,
+        exact: bool,
+    },
+}
+
+/// An uncorrelated quantified comparison's edges read from an index
+/// (`docs/sql-new-reads-plan.md`, section 9): its subquery a bare column of one table, at
+/// `column`, its `WHERE` answered whole by `all`, a range of the index of this name whose
+/// entries hold `prefix`; whether it has a row, `all`'s first entry; whether a NULL is among
+/// them, where `nulls` (its range admits the column's NULLs), the NULL point's; and the least
+/// and greatest values, the rows of the first and last entries of `values`, `all` past the
+/// column's NULLs. No other row is read.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct EdgesRead {
+    pub(super) index: String,
+    pub(super) prefix: Vec<Value>,
+    pub(super) all: Range,
+    pub(super) values: Range,
+    pub(super) nulls: bool,
+    pub(super) column: usize,
+}
+
+/// Where an aggregate answered from an index takes its value (`docs/sql-new-reads-plan.md`,
+/// section 9).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum FromIndex {
+    /// A count: the entries of `ranges` of the index of this name, which never overlap,
+    /// counted; its length where it is read whole.
+    Count { index: String, ranges: Vec<Range> },
+    /// A `min` or a `max` of the table's column at `column`: the first or the last entry of
+    /// `range` of the index of this name, a range past the column's NULLs whose entries hold
+    /// `prefix` in the index's first columns, its row read by id; where `shows`, the group
+    /// shows the row of the first entry of its value's run (the tied row of the lowest id,
+    /// the row `min` and `max` keep), and with no value the first of the NULL point's where
+    /// `nulls` (the `WHERE`'s range admits the column's NULLs), else no row; where `exact`, a
+    /// `max`'s last entry gives its value as the run's first does, so that it needs no second
+    /// search unless it shows its row. With a filter left, `budget`: the range read in its
+    /// order until the filter keeps a row, giving up past that many rows by id (or the
+    /// executor's budget, the rows a walk of the table reads as cheaply) onto the rows read
+    /// and grouped.
+    End {
+        index: String,
+        prefix: Vec<Value>,
+        range: Range,
+        column: usize,
+        max: bool,
+        shows: bool,
+        exact: bool,
+        budget: Option<u64>,
+        nulls: bool,
+    },
 }
 
 /// `LIMIT count OFFSET offset`, settled when the plan is made: the rows from `offset`

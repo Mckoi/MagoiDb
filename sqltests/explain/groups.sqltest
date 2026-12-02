@@ -16,6 +16,7 @@ test groups {
         'group'
         '  aggregates: count(*), sum(r)'
         '  scan t'
+        '    columns: r'
         'output: "count(*)" INTEGER = count(*), "sum(r)" REAL = sum(r)'
     }
     EXPLAIN SELECT b, max(r) FROM t WHERE a > 0 GROUP BY b HAVING count(*) > 1 ORDER BY b DESC LIMIT 5;
@@ -29,6 +30,7 @@ test groups {
         '      search t'
         '        index t_a: a > 0'
         '        ids: sorted'
+        '        columns: b, r'
         'output: b TEXT = b, "max(r)" REAL = max(r)'
     }
     EXPLAIN SELECT a, count(DISTINCT b), min(b) FROM t GROUP BY a;
@@ -38,6 +40,7 @@ test groups {
         '  aggregates: count(DISTINCT b COLLATE nocase), min(b COLLATE nocase)'
         '  shows: the row of min(b COLLATE nocase)'
         '  scan t'
+        '    columns: a, b'
         'output: a INTEGER = a, "count(DISTINCT b)" INTEGER = count(DISTINCT b COLLATE nocase), "min(b)" TEXT = min(b COLLATE nocase)'
     }
 }
@@ -49,6 +52,7 @@ test distinct {
     @rows ordered {
         'distinct'
         '  scan t'
+        '    columns: a'
         'output: a INTEGER = a'
     }
     EXPLAIN SELECT DISTINCT b, a FROM t ORDER BY a;
@@ -57,6 +61,7 @@ test distinct {
         'sort a'
         '  distinct by b COLLATE nocase'
         '    scan t'
+        '      columns: a, b'
         'output: b TEXT = b, a INTEGER = a'
     }
 }
@@ -74,6 +79,7 @@ test a-having-on-a-key {
         '    search t'
         '      index t_a: a = 1'
         '      ids: sorted'
+        '      rows: a from the index'
         'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
     }
     EXPLAIN SELECT b, count(*) FROM t GROUP BY b HAVING b = 'x' COLLATE binary;
@@ -83,6 +89,7 @@ test a-having-on-a-key {
         '  group by b COLLATE nocase'
         '    aggregates: count(*)'
         '    scan t'
+        '      columns: b'
         'output: b TEXT = b, "count(*)" INTEGER = count(*)'
     }
 }
@@ -97,6 +104,7 @@ test the-proofs {
         'group by a'
         '  aggregates: count(*)'
         '  scan t'
+        '    columns: a'
         'output: a INTEGER = a, "count(*)" INTEGER = count(*), "count(*)" INTEGER = count(*)'
     }
     EXPLAIN SELECT DISTINCT a, count(*) FROM t GROUP BY a;
@@ -105,6 +113,7 @@ test the-proofs {
         'group by a'
         '  aggregates: count(*)'
         '  scan t'
+        '    columns: a'
         'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
     }
 }
@@ -142,6 +151,7 @@ test a-grouping-in-its-keys-order {
         '    search g'
         '      index g_a: all'
         '      ids: index order'
+        '      columns: a, b'
         '      gives up after: 28 rows, then:'
         '        scan g'
         'output: a INTEGER = a, "count(*)" INTEGER = count(*), "max(b)" INTEGER = max(b)'
@@ -153,6 +163,125 @@ test a-grouping-in-its-keys-order {
         '  group by a, last first'
         '    aggregates: count(*)'
         '    scan g'
+        '      columns: a'
         'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
+    }
+}
+
+# Counts and ends read from an index, and groupings an index could read by hops
+# (docs/sql-new-reads-plan.md, sections 9 and 10): `select/aggregates.sqltest`'s and
+# `select/group-by.sqltest`'s statements, as chosen; an end with a filter left and its budget;
+# the hops on trial, not analysed, their budget a group or two; after a point, the grouping
+# read in its keys' order; in `nocase`, the map.
+setup ends {
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase, c INTEGER, r REAL);
+    CREATE INDEX e_a ON e (a);
+    CREATE INDEX e_b ON e (b);
+    CREATE INDEX e_ca ON e (c, a);
+    INSERT INTO e VALUES (1, 3, 'x', 1, 1.0), (2, NULL, 'X', 1, NULL), (3, 3, 'y', 2, 2.0), (4, 1, NULL, NULL, 3.0), (5, 1, 'Y', 2, NULL), (6, NULL, 'a', 1, 0.0);
+}
+
+@setup ends
+test counts-and-ends-from-an-index {
+    EXPLAIN SELECT count(*), count(a), count(b), min(a), max(a) FROM e;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), count(a), count(b), min(a), max(a)'
+        '  count(*) from: the length of index e_pkey'
+        '  count(a) from: index e_a: a > NULL'
+        '  count(b) from: index e_b: b > NULL'
+        '  min(a) from: the first of index e_a: all'
+        '  max(a) from: the last of index e_a: all'
+        'output: "count(*)" INTEGER = count(*), "count(a)" INTEGER = count(a), "count(b)" INTEGER = count(b), "min(a)" INTEGER = min(a), "max(a)" INTEGER = max(a)'
+    }
+    EXPLAIN SELECT max(a), id FROM e;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: max(a)'
+        '  shows: the row of max(a)'
+        '  max(a) from: the last of index e_a: all'
+        'output: "max(a)" INTEGER = max(a), id INTEGER = id'
+    }
+    EXPLAIN SELECT max(a), id FROM e WHERE r > 1.0;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: max(a)'
+        '  shows: the row of max(a)'
+        '  max(a) from: the last of index e_a: all'
+        '    gives up after: 8 rows, then: the rows read and grouped'
+        '  filter: r > 1.0'
+        'output: "max(a)" INTEGER = max(a), id INTEGER = id'
+    }
+    EXPLAIN SELECT max(a), min(a) FROM e WHERE c = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: max(a), min(a)'
+        '  max(a) from: the last of index e_ca: c = 1'
+        '  min(a) from: the first of index e_ca: c = 1'
+        'output: "max(a)" INTEGER = max(a), "min(a)" INTEGER = min(a)'
+    }
+}
+
+setup hops {
+    CREATE TABLE d (v INTEGER);
+    INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+    CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, s INTEGER, n TEXT COLLATE nocase);
+    CREATE INDEX h_gs ON h (g, s);
+    CREATE INDEX h_n ON h (n);
+    INSERT INTO h SELECT a.v * 100 + b.v * 10 + c.v + 1, a.v, b.v, substr('aAbBcCdDeE', b.v + 1, 1) FROM d a CROSS JOIN d b CROSS JOIN d c;
+    INSERT INTO h SELECT id + 1000, g, s, n FROM h;
+}
+
+@setup hops
+test a-grouping-by-hops {
+    EXPLAIN SELECT g, count(*), min(s), max(s) FROM h GROUP BY g ORDER BY g LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  group by g, by hops of index h_gs'
+        '    gives up after: 1 groups, then: its rows'
+        '    aggregates: count(*), min(s), max(s)'
+        '    scan h'
+        '      columns: g, s'
+        'output: g INTEGER = g, "count(*)" INTEGER = count(*), "min(s)" INTEGER = min(s), "max(s)" INTEGER = max(s)'
+    }
+    EXPLAIN SELECT s, count(*) FROM h WHERE g = 3 GROUP BY s ORDER BY s LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  group by s'
+        '    aggregates: count(*)'
+        '    search h'
+        '      index h_gs: g = 3'
+        '      ids: index order'
+        '      columns: s'
+        '      gives up after: 16 rows, then:'
+        '        index h_gs: g = 3'
+        '        ids: sorted'
+        'output: s INTEGER = s, "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT g, count(*) FROM h GROUP BY g;
+    @columns plan TEXT
+    @rows ordered {
+        'group by g, by hops of index h_gs'
+        '  gives up after: 3 groups, then: its rows'
+        '  aggregates: count(*)'
+        '  scan h'
+        '    columns: g'
+        'output: g INTEGER = g, "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT n, count(*) FROM h GROUP BY n ORDER BY n LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  group by n COLLATE nocase'
+        '    aggregates: count(*)'
+        '    scan h'
+        '      columns: n'
+        'output: n TEXT = n, "count(*)" INTEGER = count(*)'
     }
 }

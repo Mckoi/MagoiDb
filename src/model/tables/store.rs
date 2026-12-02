@@ -17,8 +17,8 @@ use std::fmt;
 use std::io::Read;
 
 use super::value::{
-    Cell, ROW_ID_BYTES, Type, Value, decode_body, decode_entry, encode_body, encode_entry,
-    escaped_len, row_id_bytes,
+    Cell, ROW_ID_BYTES, Type, Value, decode_body, decode_body_of, decode_entry, encode_body,
+    encode_entry, escaped_len, row_id_bytes,
 };
 use super::{Error, INLINE_MAX, MAX_ROW, large_key, rows_key, stored};
 use crate::collections::{self, DelimitedList, EntrySearch};
@@ -97,6 +97,26 @@ impl Shape {
         }
     }
 
+    /// The row's version and the cells of the slots `chosen`, in the order chosen, or `None`
+    /// if the table has no such row: a cell not chosen is passed over
+    /// (`docs/sql-new-reads-plan.md`, section 13).
+    pub(crate) fn get_of<S: Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+        chosen: &[usize],
+    ) -> Result<Option<Stored>, magoi::Error> {
+        match self.layout {
+            Layout::Rows => match self.find(s, row)? {
+                EntrySearch::Found { entry, .. } => match self.decode_of(&entry, chosen)? {
+                    (id, stored) if id == row => Ok(Some(stored)),
+                    _ => Err(Error::malformed(rows_key(self.table), BAD_ENTRY)),
+                },
+                EntrySearch::Missing { .. } => Ok(None),
+            },
+        }
+    }
+
     /// The row's values, one for each slot, each large value read whole from its
     /// record, or `None` if the table has no such row. For the tests: the handle shows
     /// the live columns alone.
@@ -139,6 +159,8 @@ impl Shape {
         row: u64,
         position: usize,
     ) -> Result<Value, magoi::Error> {
+        #[cfg(test)]
+        LOADED.set(LOADED.get() + 1);
         let key = large_key(self.table, self.ids[position], row);
         let mut bytes = Vec::new();
         s.record(key)?.read_to_end(&mut bytes)?;
@@ -391,12 +413,24 @@ impl Shape {
         s: &'s S,
         from: u64,
     ) -> Result<Rows<'s, S::Store>, magoi::Error> {
+        self.scan_of(s, from, None)
+    }
+
+    /// [`scan`](Self::scan), each row the cells of the slots `chosen` alone, in the order
+    /// chosen, where given.
+    pub(crate) fn scan_of<'s, S: Snapshot>(
+        &self,
+        s: &'s S,
+        from: u64,
+        chosen: Option<Vec<usize>>,
+    ) -> Result<Rows<'s, S::Store>, magoi::Error> {
         match self.layout {
             Layout::Rows => {
                 let offset = self.find(s, from)?.offset();
                 Ok(Rows {
                     entries: self.rows().iter_from(s, offset).map_err(stored)?,
                     shape: self.clone(),
+                    chosen,
                     failed: false,
                 })
             }
@@ -433,6 +467,15 @@ impl Shape {
         }
     }
 
+    /// A row entry, decoded, with its row id, its cells those of the slots `chosen`.
+    fn decode_of(&self, entry: &[u8], chosen: &[usize]) -> Result<(u64, Stored), magoi::Error> {
+        let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
+        let (row, body) = decode_entry(entry).ok_or_else(bad)?;
+        let (version, cells) =
+            decode_body_of(&body, &self.types, &self.fills, chosen).ok_or_else(bad)?;
+        Ok((row, Stored { version, cells }))
+    }
+
     /// A row entry, decoded, with its row id.
     fn decode_any(&self, entry: &[u8]) -> Result<(u64, Stored), magoi::Error> {
         let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
@@ -459,6 +502,8 @@ fn stored_error(err: collections::Error) -> magoi::Error {
 pub(crate) struct Rows<'a, B: BlockStore> {
     entries: collections::Entries<'a, B>,
     shape: Shape,
+    /// The slots chosen, where a row's cells are theirs alone.
+    chosen: Option<Vec<usize>>,
     failed: bool,
 }
 
@@ -469,9 +514,10 @@ impl<B: BlockStore> Iterator for Rows<'_, B> {
         if self.failed {
             return None;
         }
-        let item = match self.entries.next()? {
-            Ok((_, entry)) => self.shape.decode_any(&entry),
-            Err(err) => Err(stored(err)),
+        let item = match (self.entries.next()?, &self.chosen) {
+            (Ok((_, entry)), None) => self.shape.decode_any(&entry),
+            (Ok((_, entry)), Some(chosen)) => self.shape.decode_of(&entry, chosen),
+            (Err(err), _) => Err(stored(err)),
         };
         self.failed = item.is_err();
         Some(item)
@@ -484,6 +530,18 @@ impl<B: BlockStore> fmt::Debug for Rows<'_, B> {
             .field("table", &self.shape.table)
             .finish_non_exhaustive()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOADED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many large values [`Shape::load`] read on this thread since the last call: for the
+/// tests of `Tx::get_of` and `Tx::rows_of`.
+#[cfg(test)]
+pub(crate) fn loaded() -> u64 {
+    LOADED.replace(0)
 }
 
 /// The keys of a table's large values that the store holds, for the tests.

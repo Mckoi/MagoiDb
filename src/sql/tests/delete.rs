@@ -76,8 +76,9 @@ fn through_an_index_by_id_and_by_a_walk() {
         let prepared =
             sql::prepare("DELETE FROM t WHERE id IN (3, 30, 7) OR id BETWEEN 11 AND 13").unwrap();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
-        // `OR` is no conjunct an index answers: a scan.
-        assert!(format!("{plan:?}").contains("access: Scan"), "{plan:?}");
+        // An `OR` whose arms an index takes each: read through two parts
+        // (`docs/sql-new-reads-plan.md`, section 11), their ids joined.
+        assert!(format!("{plan:?}").contains("access: Merged("), "{plan:?}");
         assert_eq!(run_with(&mut tx, plan, factor).unwrap().rows_changed(), 6);
         let prepared = sql::prepare("DELETE FROM t WHERE id IN (20, 2, 21) AND v > 0").unwrap();
         let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();

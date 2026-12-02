@@ -241,3 +241,40 @@ test nested {
         5
     }
 }
+
+# A quantified comparison's edges read from an index (docs/sql-new-reads-plan.md, section
+# 9): its least and greatest values, a NULL among them, and no row.
+setup edges {
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER);
+    CREATE INDEX e_ca ON e (c, a);
+    CREATE INDEX e_a ON e (a);
+    INSERT INTO e VALUES (1, 3, 1), (2, NULL, 1), (3, 3, 2), (4, 1, NULL), (5, 1, 2), (6, NULL, 1);
+}
+
+@setup edges
+test edges-from-an-index {
+    SELECT id FROM e WHERE a >= ALL (SELECT a FROM e WHERE c = 2);
+    @rows {
+        1
+        3
+    }
+    SELECT id FROM e WHERE c > ALL (SELECT a FROM e WHERE c = 1);
+    @rows {}
+    SELECT id FROM e WHERE c < ANY (SELECT a FROM e);
+    @rows {
+        1
+        2
+        3
+        5
+        6
+    }
+    SELECT id FROM e WHERE a > ALL (SELECT a FROM e WHERE c = 9);
+    @rows {
+        1
+        2
+        3
+        4
+        5
+        6
+    }
+}

@@ -26,7 +26,9 @@ as it was              x0.21                          x1.00
 **Status:** written on 1 December 2026 against the working tree (stage 7 built, not yet
 committed). **Not built.** Reviewed on 1 December 2026 (section 10): recommended to skip
 rather than build as a standalone heuristic. Its [assumptions](#assumptions) are open: each
-gives the other choice.
+gives the other choice. **Left unbuilt at the new-reads plan's gate 1** (2 December 2026, the
+user's decision): its part A ran this plan's case with every way one plan, so it does not
+decide it; entered in `docs/remaining_work.md`, section 8, "What stage 8 leaves".
 
 ## 1. What goes wrong today
 

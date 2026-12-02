@@ -293,10 +293,11 @@ pub(in crate::sql) fn made_fixed(
 /// out, each the last thing its walk takes; one that does strands nothing else.
 pub(in crate::sql) fn never_scans(templates: &[Template]) -> bool {
     (templates.iter()).any(|t| {
-        !matches!(
-            t.form,
-            Form::Set { .. } | Form::RowSet { .. } | Form::Quantified { all: true, .. }
-        )
+        !t.may_drop()
+            && !matches!(
+                t.form,
+                Form::Set { .. } | Form::RowSet { .. } | Form::Quantified { all: true, .. }
+            )
     })
 }
 
@@ -311,7 +312,7 @@ pub(in crate::sql) fn made_looked(
     let columns = table.columns();
     // A value of another source's column has no place in a read of this table alone.
     let templates: Vec<Option<Template>> = (conjuncts.iter())
-        .map(|c| template(c, start, columns, collations).filter(|t| !t.has_outer()))
+        .map(|c| template(c, start, columns, collations, None).filter(|t| !t.has_outer()))
         .collect();
     if !templates.iter().flatten().any(Template::waits) {
         return None;
@@ -457,6 +458,59 @@ fn walks(
         ranked.push((rank, candidate));
     }
     // Best first; the sort is stable, so the first of equal ranks stays first.
+    ranked.sort_by_key(|(rank, _)| Reverse(*rank));
+    ranked.into_iter().map(|(_, c)| c).collect()
+}
+
+/// The candidates of a read of `table` past an index's first column
+/// (`docs/sql-new-reads-plan.md`, section 12) over `conjuncts`, its columns at `start` in the
+/// row they read: each index the handle can open, of two columns or more, whose first column no
+/// conjunct takes, and of whose later columns the walk takes something, walked as an index of
+/// those columns alone; best first by the rule, the first of equal ranks first. Each one's
+/// `index` is the index's own name, its ranges those of the columns after the first.
+pub(in crate::sql) fn past_first(
+    table: &Table,
+    start: usize,
+    collations: &Collations,
+    conjuncts: &[&Bound],
+) -> Vec<Candidate> {
+    let columns = table.columns();
+    let usable: Vec<Option<Usable>> = conjuncts
+        .iter()
+        .map(|c| usable_at(c, start, columns, collations))
+        .collect();
+    let mut ranked: Vec<(Rank, Candidate)> = Vec::new();
+    for index in table.indexes() {
+        let names = index.columns();
+        if names.len() < 2 || !can_open(index, columns, collations) {
+            continue;
+        }
+        let Some(first) = columns.iter().position(|c| c.name() == names[0]) else {
+            continue;
+        };
+        // Where a conjunct takes the first column, the index is read as any other.
+        let takes_first = usable.iter().flatten().any(|u| match &u.gives {
+            Gives::RowPoints(row) => row.columns.contains(&first),
+            _ => u.column == first,
+        });
+        if takes_first {
+            continue;
+        }
+        let rest: Vec<&str> = names[1..].iter().map(String::as_str).collect();
+        let past = Index::new(index.name(), &rest);
+        let Some(walk) = walk(&past, columns, &usable, collations) else {
+            continue;
+        };
+        let rank = Rank::of(&past, &walk);
+        let candidate = Candidate {
+            index: index.name().to_string(),
+            ranges: ranges(&walk),
+            unique: false,
+            walk,
+            pointed: None,
+        };
+        ranked.push((rank, candidate));
+    }
     ranked.sort_by_key(|(rank, _)| Reverse(*rank));
     ranked.into_iter().map(|(_, c)| c).collect()
 }
@@ -1659,12 +1713,69 @@ pub(in crate::sql) enum Operand {
     Captured(usize),
     /// An uncorrelated scalar subquery's value, run when the read opens if it has not.
     Scalar(Box<Subquery>),
+    /// A value known from the outer row (`docs/sql-new-reads-plan.md`, section 5): an
+    /// expression over the columns of the tables before the step, a correlated scalar
+    /// subquery's among them, evaluated when the read opens.
+    Known(Box<Known>),
 }
 
 impl Operand {
     /// Whether it is known only when the read opens.
     fn waits(&self) -> bool {
         matches!(self, Operand::Captured(_) | Operand::Scalar(_))
+    }
+}
+
+/// Where a value known from the outer row is (`docs/sql-new-reads-plan.md`, sections 5 and
+/// 17): never a copy of an expression the plan holds elsewhere, so that no subquery's plan is
+/// held twice.
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::sql) enum Known {
+    /// The operand of the conjunct at this place among those [`look_up`] was given: until
+    /// the lookup's reading is planned, which puts in one of the others.
+    Pending(usize, Side),
+    /// The expression itself, its conjunct out of the filter: one that cannot fail.
+    Own(Box<Bound>),
+    /// The operand of the conjunct at this place among the step's `joining` conjuncts
+    /// (`plan::joining_conjuncts`), which it stays in.
+    Joining(usize, Side),
+}
+
+/// Which operand of a conjunct a [`Known`] value is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::sql) enum Side {
+    Left,
+    Right,
+    /// A `LIKE`'s pattern.
+    Pattern,
+}
+
+impl Side {
+    /// This operand of `conjunct`.
+    pub(in crate::sql) fn of(self, conjunct: &Bound) -> &Bound {
+        match (self, conjunct) {
+            (Side::Left, Bound::Compare { left, .. }) => left,
+            (Side::Right, Bound::Compare { right, .. }) => right,
+            (Side::Pattern, Bound::Like { pattern, .. }) => match &**pattern {
+                Pattern::Operands { pattern, .. } => pattern,
+                Pattern::Read(_) => unreachable!("a stem's pattern is read for each row"),
+            },
+            (side, other) => unreachable!("{side:?} of {other:?}"),
+        }
+    }
+}
+
+impl Known {
+    /// The expression, of `joining`, the step's, where it is there.
+    pub(in crate::sql) fn bound<'a>(&'a self, joining: Option<&'a Bound>) -> &'a Bound {
+        match self {
+            Known::Own(bound) => bound,
+            Known::Joining(k, side) => {
+                let joining = joining.expect("a value in the step's joining conjuncts");
+                side.of(&super::joining_conjuncts(joining)[*k])
+            }
+            Known::Pending(..) => unreachable!("a known value put in when its read is planned"),
+        }
     }
 }
 
@@ -1712,6 +1823,16 @@ pub(in crate::sql) enum Form {
         all: bool,
         by: By,
     },
+    /// `column LIKE pattern [ESCAPE escape]`, the pattern a value known from the outer row
+    /// and the escape a constant, in the column's own collation (`docs/sql-new-reads-plan.md`,
+    /// section 5): the range from the pattern's stem to the stem's end, made for each outer
+    /// row; never TRUE for a NULL pattern, and no bound where it has no stem. It stays in the
+    /// filter.
+    Stem {
+        pattern: Operand,
+        escape: Option<String>,
+        collation: String,
+    },
 }
 
 /// A usable conjunct of a later table (section 9): the position of its column among the
@@ -1743,28 +1864,44 @@ impl Template {
     /// Whether it reads the joined row: a value of it is an outer column, so that its
     /// ranges are made for each outer row.
     pub(in crate::sql) fn has_outer(&self) -> bool {
-        let outer = |o: &Operand| matches!(o, Operand::Outer(_));
+        let outer = |o: &Operand| matches!(o, Operand::Outer(_) | Operand::Known(_));
         match &self.form {
-            Form::Gives(_)
-            | Form::Value { .. }
-            | Form::Set { .. }
-            | Form::RowSet { .. }
-            | Form::Quantified { .. } => false,
+            Form::Gives(_) | Form::Set { .. } | Form::RowSet { .. } | Form::Quantified { .. } => {
+                false
+            }
             Form::Compare { .. } => true,
+            Form::Value { value, .. } | Form::Stem { pattern: value, .. } => outer(value),
             Form::Between { low, high, .. } => outer(low) || outer(high),
             Form::In(list) => list.iter().any(|(o, _)| outer(o)),
         }
+    }
+
+    /// Whether its value is known from the outer row (`docs/sql-new-reads-plan.md`, section
+    /// 5): an expression's, or a stem's.
+    pub(in crate::sql) fn is_known(&self) -> bool {
+        matches!(
+            &self.form,
+            Form::Value {
+                value: Operand::Known(_),
+                ..
+            } | Form::Stem { .. }
+        )
+    }
+
+    /// Whether it may drop out of its walk when the read opens (section 5): a stem, which
+    /// may have none, or a value known from the outer row that can fail, its conjunct left in
+    /// the filter.
+    pub(in crate::sql) fn may_drop(&self) -> bool {
+        matches!(self.form, Form::Stem { .. }) || (self.is_known() && !self.leaves)
     }
 
     /// Whether a value of it is known only when the read opens: a captured value, an
     /// uncorrelated subquery's value or set (`docs/sql-subqueries-plan.md`, section 8).
     pub(in crate::sql) fn waits(&self) -> bool {
         match &self.form {
-            Form::Gives(_) | Form::Compare { .. } => false,
-            Form::Value { .. }
-            | Form::Set { .. }
-            | Form::RowSet { .. }
-            | Form::Quantified { .. } => true,
+            Form::Gives(_) | Form::Compare { .. } | Form::Stem { .. } => false,
+            Form::Value { value, .. } => value.waits(),
+            Form::Set { .. } | Form::RowSet { .. } | Form::Quantified { .. } => true,
             Form::Between { low, high, .. } => low.waits() || high.waits(),
             Form::In(list) => list.iter().any(|(o, _)| o.waits()),
         }
@@ -1787,7 +1924,8 @@ impl Template {
             Form::Between { .. }
             | Form::Set { .. }
             | Form::RowSet { .. }
-            | Form::Quantified { .. } => false,
+            | Form::Quantified { .. }
+            | Form::Stem { .. } => false,
             Form::In(_) => true,
         }
     }
@@ -1802,7 +1940,10 @@ impl Template {
             Form::Gives(Gives::RowBetween(_)) => (true, true),
             Form::Gives(Gives::RowPoints(_)) => (false, false),
             Form::RowSet { .. } => (true, true),
-            Form::Gives(Gives::Both(..)) | Form::Between { .. } | Form::Set { .. } => (true, true),
+            Form::Gives(Gives::Both(..))
+            | Form::Between { .. }
+            | Form::Set { .. }
+            | Form::Stem { .. } => (true, true),
             Form::Compare { op, .. } | Form::Value { op, .. } | Form::Quantified { op, .. } => {
                 match op {
                     CompareOp::Gt | CompareOp::GtEq => (true, false),
@@ -1827,6 +1968,7 @@ pub(in crate::sql) fn template(
     start: usize,
     columns: &[Column],
     collations: &Collations,
+    known: Option<usize>,
 ) -> Option<Template> {
     if let Some(u) = usable_at(conjunct, start, columns, collations) {
         return Some(Template {
@@ -1845,17 +1987,70 @@ pub(in crate::sql) fn template(
             by,
             ..
         } if *op != CompareOp::NotEq => {
-            let (c, op, other) = match (own(left, start, n), own(right, start, n)) {
-                (Some(c), None) => (c, *op, &**right),
-                (None, Some(c)) => (c, reversed(*op), &**left),
+            let (c, op, other, side) = match (own(left, start, n), own(right, start, n)) {
+                (Some(c), None) => (c, *op, &**right, Side::Right),
+                (None, Some(c)) => (c, reversed(*op), &**left, Side::Left),
                 _ => return None,
             };
             let by = by.clone();
-            match operand(&columns[c], other, &by, start, n)? {
-                Operand::Outer(value) => (c, Form::Compare { op, value, by }),
-                Operand::Const(_) => return None,
-                value => (c, Form::Value { op, value, by }),
+            match operand(&columns[c], other, &by, start, n) {
+                Some(Operand::Outer(value)) => (c, Form::Compare { op, value, by }),
+                Some(Operand::Const(_)) => return None,
+                Some(value) => (c, Form::Value { op, value, by }),
+                // A value known from the outer row (`docs/sql-new-reads-plan.md`, section
+                // 5): it leaves the filter only where it cannot fail.
+                None => {
+                    let i = known.filter(|_| is_known(other, start, n))?;
+                    if !in_order(&columns[c], &by) {
+                        return None;
+                    }
+                    let value = Operand::Known(Box::new(Known::Pending(i, side)));
+                    return Some(Template {
+                        column: c,
+                        form: Form::Value { op, value, by },
+                        leaves: !other.fails(),
+                        search: None,
+                    });
+                }
             }
+        }
+        // A `LIKE` whose pattern is a value known from the outer row and whose escape is a
+        // constant, in the column's own collation (`docs/sql-new-reads-plan.md`, section 5):
+        // a stem made for each outer row; it stays in the filter.
+        Bound::Like {
+            value,
+            pattern,
+            negated: false,
+            collation,
+            ..
+        } => {
+            let i = known?;
+            let Pattern::Operands { pattern, escape } = &**pattern else {
+                return None;
+            };
+            let c = own(value, start, n)?;
+            // A bare outer column is a pattern known from the outer row too.
+            let outer = matches!(&**pattern, Bound::Column(p) if !(start..start + n).contains(p));
+            if own_collation(&columns[c]) != Some(collation.as_str())
+                || !(outer || is_known(pattern, start, n))
+            {
+                return None;
+            }
+            let escape = match escape.as_deref() {
+                None => None,
+                Some(Bound::Const(Value::Text(e))) => Some(e.clone()),
+                Some(_) => return None,
+            };
+            return Some(Template {
+                column: c,
+                form: Form::Stem {
+                    pattern: Operand::Known(Box::new(Known::Pending(i, Side::Pattern))),
+                    escape,
+                    collation: collation.clone(),
+                },
+                leaves: false,
+                search: None,
+            });
         }
         Bound::Between {
             operand: x,
@@ -2004,6 +2199,18 @@ fn operand(column: &Column, bound: &Bound, by: &By, start: usize, n: usize) -> O
     }
 }
 
+/// Whether `bound` is a value known from the outer row (`docs/sql-new-reads-plan.md`,
+/// section 5) of a table whose columns, `n` of them, start at `start`: it reads a column of
+/// another source and none of this one's, and is not a bare column or a constant, which
+/// [`operand`] takes. Captured values and constants may stand in it, and a correlated scalar
+/// subquery is one.
+fn is_known(bound: &Bound, start: usize, n: usize) -> bool {
+    let columns = bound.columns();
+    !matches!(bound, Bound::Column(_) | Bound::Const(_))
+        && !columns.is_empty()
+        && columns.iter().all(|&p| !(start..start + n).contains(&p))
+}
+
 /// What the walk of one index takes of a later table's templates, the values aside
 /// (section 9): the choices [`walk`] makes, which rest on the conjuncts' forms alone,
 /// and the 64 counted before the values are known.
@@ -2052,6 +2259,9 @@ fn shape(
     let at = positions(index, columns);
     // The columns a key holds past the points.
     let mut past = 0;
+    // Whether a point taken may drop out of the walk when the read opens: then nothing after
+    // it leaves the filter (`docs/sql-new-reads-plan.md`, section 5).
+    let mut dropped = false;
     for (j, &c) in at.iter().enumerate() {
         let Some(c) = c else {
             break;
@@ -2082,7 +2292,10 @@ fn shape(
             shape.ranges *= count;
             shape.points += 1;
             shape.taken.push(i);
-            shape.answered.push(i);
+            if t.leaves && !dropped {
+                shape.answered.push(i);
+            }
+            dropped |= t.may_drop();
             continue;
         }
         // A set, or a row set that holds the column.
@@ -2129,7 +2342,7 @@ fn shape(
             };
             past = past.max(key);
             // A row bound leaves only where the index's next columns take its whole key.
-            if t.leaves && whole {
+            if t.leaves && whole && !dropped {
                 shape.answered.push(i);
             }
         }
@@ -2168,6 +2381,10 @@ pub(in crate::sql) struct Looked {
     /// What its ranges hold to points, as [`Reach::pointed`] has it, the places among
     /// the conjuncts it was looked at over: none with a set.
     pub(in crate::sql) pointed: Option<Pointed>,
+    /// The positions among the conjuncts of those the estimate weighs its rows by: those that
+    /// leave the filter, and those of values known from the outer row it takes, which stay
+    /// (`docs/sql-new-reads-plan.md`, section 5).
+    pub(in crate::sql) weighed: Vec<usize>,
 }
 
 /// The columns of the key the searches of `ranges` compare (`docs/sql-heuristics-plan.md`,
@@ -2181,6 +2398,85 @@ pub(in crate::sql) fn key_columns(ranges: &[Range]) -> usize {
         .map(|r| width(&r.from).max(width(&r.to)))
         .max()
         .unwrap_or(0)
+}
+
+/// How a read of `index` of `table` gives every column of `named` (their places in the table)
+/// with no row read (`docs/sql-new-reads-plan.md`, section 14), `None` where it does not: each
+/// a column of the index's first ones that every range of `ranges` holds to one value of the
+/// column's type (or NULL), its value the range's, of a type whose equal values are the same
+/// (not TEXT, or TEXT in `binary`); or the index's first column where its entries give its
+/// value (`Table::entry_value`). `ranges` of `None` are a made read's, made when it opens: its
+/// first column alone. No range reads nothing, alone.
+pub(in crate::sql) fn alone(
+    table: &Table,
+    index: &str,
+    ranges: Option<&[Range]>,
+    named: &[usize],
+) -> Option<super::Alone> {
+    let ix = table.indexes().find(|ix| ix.name() == index)?;
+    let columns = table.columns();
+    let places: Vec<usize> = (ix.columns().iter())
+        .map(|name| columns.iter().position(|c| c.name() == name.as_str()))
+        .collect::<Option<_>>()?;
+    let exact = |p: usize| {
+        let column = &columns[p];
+        column.ty() != Type::Text || own_collation(column) == Some("binary")
+    };
+    let key = |end: &Edge<Vec<Value>>| match end {
+        Edge::Included(key) | Edge::Excluded(key) => Some(key.clone()),
+        Edge::Unbounded => None,
+    };
+    // How many of the index's first columns every range holds to one value.
+    let held = |i: usize| {
+        let p = places[i];
+        exact(p)
+            && (ranges.unwrap_or(&[]).iter()).all(|range| {
+                match (key(&range.from), key(&range.to)) {
+                    (Some(from), Some(to)) => {
+                        from.len() > i
+                            && to.len() > i
+                            && from[i] == to[i]
+                            && (from[i].is_null() || from[i].type_of() == Some(columns[p].ty()))
+                    }
+                    _ => false,
+                }
+            })
+    };
+    let fixed_all = match ranges {
+        Some(_) => (0..places.len()).take_while(|&i| held(i)).count(),
+        None => 0,
+    };
+    let entry = table.entry_value(index);
+    let mut fixed = 0;
+    let mut first = false;
+    for &p in named {
+        match places.iter().position(|&q| q == p) {
+            Some(i) if i < fixed_all => fixed = fixed.max(i + 1),
+            Some(0) if entry => first = true,
+            _ => return None,
+        }
+    }
+    let first = first && fixed == 0;
+    let places = places[..fixed.max(1).min(places.len())].to_vec();
+    Some(super::Alone {
+        index: index.to_string(),
+        first,
+        fixed,
+        places,
+    })
+}
+
+/// The share of the slots of a read `alone` of `table` whose rows are read all the same
+/// (`docs/sql-new-reads-plan.md`, section 14): where its first column is taken from the entries
+/// and is INTEGER or REAL and may be NULL, a NULL's, one value's share of the column's `values`
+/// (a prefix of all zeros gives no value); none otherwise.
+pub(in crate::sql) fn read_alone_rows(table: &Table, alone: &super::Alone, values: f64) -> f64 {
+    let column = &table.columns()[alone.places[0]];
+    let zeros = matches!(column.ty(), Type::Integer | Type::Real) && column.is_nullable();
+    match alone.first && zeros {
+        true => 1.0 / values.max(1.0),
+        false => 0.0,
+    }
 }
 
 /// The index a lookup of `table`, whose columns start at `start` in the joined row,
@@ -2198,11 +2494,11 @@ pub(in crate::sql) fn look_up(
     collations: &Collations,
     conjuncts: &[&Bound],
     take: Option<&str>,
+    values: bool,
 ) -> Option<Looked> {
     let columns = table.columns();
-    let templates: Vec<Option<Template>> = conjuncts
-        .iter()
-        .map(|c| template(c, start, columns, collations))
+    let templates: Vec<Option<Template>> = (conjuncts.iter().enumerate())
+        .map(|(i, c)| template(c, start, columns, collations, values.then_some(i)))
         .collect();
     if let Some(name) = take
         && let Some(named) = best(table, columns, &templates, collations, true, Some(name))
@@ -2246,11 +2542,12 @@ fn best(
         }
     }
     let ((_, rank), index, shape) = best?;
+    let templates_in = templates;
     let mut taken = shape.taken.clone();
     taken.sort_unstable();
     let templates: Vec<Template> = taken
         .iter()
-        .map(|&i| templates[i].clone().expect("a template taken"))
+        .map(|&i| templates_in[i].clone().expect("a template taken"))
         .collect();
     // The walk takes the points of each first column first, one template each.
     let pointed = (shape.points > 0 && !shape.set).then(|| {
@@ -2262,10 +2559,20 @@ fn best(
             answered,
         }
     });
+    let mut weighed: Vec<usize> = (taken.iter().copied())
+        .filter(|&i| {
+            shape.answered.contains(&i)
+                || templates_in[i]
+                    .as_ref()
+                    .is_some_and(|t| t.is_known() && !t.is_set_of(t.column))
+        })
+        .collect();
+    weighed.sort_unstable();
     Some(Looked {
         index: index.name().to_string(),
         outer: templates.iter().any(Template::has_outer),
         templates,
+        weighed,
         answered: shape.answered,
         unique: rank.unique_whole,
         ranges: shape.ranges,
@@ -2361,11 +2668,12 @@ pub(in crate::sql) fn ranges_for(
     row: &[Value],
     env: &Env<'_>,
     length: &mut dyn FnMut() -> Result<u64, Error>,
+    known: &[Option<Value>],
 ) -> Result<Made, Error> {
     let mut usable = Vec::with_capacity(templates.len());
     let mut set = None;
     let mut row_set = None;
-    for t in templates {
+    for (i, t) in templates.iter().enumerate() {
         if let Form::Set { subquery, by } = &t.form {
             set = Some((t.column, subquery, by, t.search));
             continue;
@@ -2380,7 +2688,8 @@ pub(in crate::sql) fn ranges_for(
             continue;
         }
         // A conjunct TRUE for every row is left out of the walk, as one no index answers.
-        match instantiate(t, &columns[t.column], row, env)? {
+        let known = known.get(i).and_then(Option::as_ref);
+        match instantiate(t, &columns[t.column], row, env, known)? {
             Instance::Usable(u) => usable.push(Some(u)),
             Instance::Never => return Ok(Made::Nothing),
             Instance::Always => usable.push(None),
@@ -2466,6 +2775,43 @@ pub(in crate::sql) fn ranges_for(
     })
 }
 
+/// The values known from the outer row of `templates`, a lookup's, for `row`, the joined row
+/// in hand (`docs/sql-new-reads-plan.md`, section 5), evaluated in `env` before its ranges are
+/// made, each from `joining`, the step's, or the template itself: one a template, `None` for
+/// a template with none, and for one whose value fails, which leaves no bound. A value that
+/// cannot fail, whose conjunct left the filter, raises what it raises, and so does any value an
+/// error of the store or the transaction stops (`Error::Db`, a correlated subquery's read): no
+/// value that fails, which its conjunct would raise again only where a row reaches it.
+pub(in crate::sql) fn known_values(
+    templates: &[Template],
+    row: &[Value],
+    env: &Env<'_>,
+    joining: Option<&Bound>,
+) -> Result<Vec<Option<Value>>, Error> {
+    let mut values = Vec::with_capacity(templates.len());
+    for t in templates {
+        let (Form::Value {
+            value: Operand::Known(known),
+            ..
+        }
+        | Form::Stem {
+            pattern: Operand::Known(known),
+            ..
+        }) = &t.form
+        else {
+            values.push(None);
+            continue;
+        };
+        let bound = known.bound(joining);
+        match crate::sql::expr::eval::eval(bound, row, env) {
+            Ok(value) => values.push(Some(value.into_owned())),
+            Err(e) if !t.leaves && !matches!(*e, Error::Db(_)) => values.push(None),
+            Err(e) => return Err(*e),
+        }
+    }
+    Ok(values)
+}
+
 /// `t` with the values put in, of `row` for an outer column and of `env` for the others:
 /// what it gives, as [`usable`] would for the same conjunct with those values as
 /// constants. Never TRUE for a NULL in a comparison or a `BETWEEN`. A quantified
@@ -2477,6 +2823,7 @@ fn instantiate(
     column: &Column,
     row: &[Value],
     env: &Env<'_>,
+    known_value: Option<&Value>,
 ) -> Result<Instance, Error> {
     let value = |operand: &Operand| -> Result<Value, Error> {
         Ok(match operand {
@@ -2486,7 +2833,17 @@ fn instantiate(
             Operand::Scalar(subquery) => {
                 env.subqueries.scalar(subquery, row, env).map_err(|e| *e)?
             }
+            Operand::Known(_) => unreachable!("a known value evaluated before"),
         })
+    };
+    // A value known from the outer row, evaluated by [`known_values`]: where it failed, no
+    // bound from it, its conjunct, left in the filter, failing where a row reaches it
+    // (`docs/sql-new-reads-plan.md`, section 5).
+    let known = |operand: &Operand| -> Result<Option<Value>, Error> {
+        match operand {
+            Operand::Known(_) => Ok(known_value.cloned()),
+            _ => value(operand).map(Some),
+        }
     };
     let compared =
         |op: CompareOp, k: &Value, by: &By| cut(column, k, by).and_then(|c| gives(op, c));
@@ -2496,10 +2853,40 @@ fn instantiate(
             Some(gives) => gives,
             None => return Ok(Instance::Never),
         },
-        Form::Value { op, value: v, by } => match compared(*op, &value(v)?, by) {
-            Some(gives) => gives,
-            None => return Ok(Instance::Never),
-        },
+        Form::Value { op, value: v, by } => {
+            let Some(v) = known(v)? else {
+                return Ok(Instance::Always);
+            };
+            match compared(*op, &v, by) {
+                Some(gives) => gives,
+                None => return Ok(Instance::Never),
+            }
+        }
+        Form::Stem {
+            pattern,
+            escape,
+            collation,
+        } => {
+            let pattern = match known(pattern)? {
+                None => return Ok(Instance::Always),
+                Some(Value::Null) => return Ok(Instance::Never),
+                Some(Value::Text(pattern)) => pattern,
+                Some(_) => return Ok(Instance::Always),
+            };
+            let Ok(parts) = crate::sql::expr::like::read(&pattern, escape.as_deref()) else {
+                return Ok(Instance::Always);
+            };
+            let stem = stem(&parts);
+            if stem.is_empty() {
+                return Ok(Instance::Always);
+            }
+            let lower = Limit::included(Value::text(stem.as_str()));
+            match env.collations.stem_end(collation, &stem) {
+                Some(Some(end)) => Gives::Both(lower, Limit::excluded(Value::text(end))),
+                Some(None) => Gives::Lower(lower),
+                None => return Ok(Instance::Always),
+            }
+        }
         Form::Between { low, high, by } => {
             let (low, high) = (value(low)?, value(high)?);
             let (Some(lower), Some(upper)) = (

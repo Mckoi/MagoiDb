@@ -7,6 +7,7 @@ mod alter_merge;
 mod batch;
 mod catalog;
 mod catch_up;
+mod chosen;
 mod codec;
 mod faults;
 mod index_names;

@@ -332,18 +332,20 @@ fn column(rows: &[Vec<Value>]) -> Vec<i64> {
 fn the_budget() {
     let (_c, _magoi, db) = setup_tables("sql_held_budget");
     let mut tx = db.begin().unwrap();
-    // `f` is 1 at 8, 9, 40 and 41.
+    // `f` is 1 at 8, 9, 40 and 41. Named beside `k` where nothing else names it, so that the
+    // reads of `k_k` read their rows, not its entries alone (`docs/sql-new-reads-plan.md`,
+    // section 14).
     table_k(&mut tx, 100, |k| [8, 9, 40, 41].contains(&k));
-    let (reads, rows) = counted(&mut tx, "SELECT k FROM k ORDER BY k LIMIT 9", 10);
+    let (reads, rows) = counted(&mut tx, "SELECT k, f FROM k ORDER BY k LIMIT 9", 10);
     assert_eq!((reads, column(&rows)), ((9, 0), (0..9).collect()));
     let (reads, rows) = counted(
         &mut tx,
-        "SELECT k FROM k ORDER BY k DESC LIMIT 3 OFFSET 2",
+        "SELECT k, f FROM k ORDER BY k DESC LIMIT 3 OFFSET 2",
         10,
     );
     assert_eq!((reads, column(&rows)), ((5, 0), vec![97, 96, 95]));
     // `w` past the budget: the sort at once, the index read whole as a scan.
-    let (reads, rows) = counted(&mut tx, "SELECT k FROM k ORDER BY k LIMIT 10", 10);
+    let (reads, rows) = counted(&mut tx, "SELECT k, f FROM k ORDER BY k LIMIT 10", 10);
     assert_eq!((reads, column(&rows)), ((0, 100), (0..10).collect()));
     // The 9th row read is the first kept: within the budget.
     let (reads, rows) = counted(
@@ -365,7 +367,7 @@ fn the_budget() {
     // A factor of 0 never gives up; the largest always sorts.
     let (reads, rows) = counted(&mut tx, "SELECT k FROM k WHERE f = 1 ORDER BY k LIMIT 3", 0);
     assert_eq!((reads, column(&rows)), ((41, 0), vec![8, 9, 40]));
-    let (reads, _) = counted(&mut tx, "SELECT k FROM k ORDER BY k LIMIT 1", u64::MAX);
+    let (reads, _) = counted(&mut tx, "SELECT k, f FROM k ORDER BY k LIMIT 1", u64::MAX);
     assert_eq!(reads, (0, 100));
     // Through ranges: the sort path reads the same ranges as `Sorted`, by id or walked.
     let text = "SELECT k FROM k WHERE k IN (5, 50, 60, 70) AND f = 0 ORDER BY k DESC LIMIT 2";

@@ -617,6 +617,7 @@ fn an_aggregate_written_twice_is_computed_once() {
             "  group by age",
             "    aggregates: count(*)",
             "    scan users",
+            "      columns: age",
             r#"output: age INTEGER = age, "count(*)" INTEGER = count(*), "count(*)" INTEGER = count(*)"#,
         ],
         true,
@@ -641,6 +642,7 @@ fn an_aggregate_written_twice_is_computed_once() {
             "  group by boss",
             "    aggregates: min(age)",
             "    scan users",
+            "      columns: name, age, boss",
             r#"output: "min(age)" INTEGER = min(age), "min(age)" INTEGER = min(age), name TEXT = name"#,
         ],
         true,
@@ -659,6 +661,7 @@ fn an_aggregate_written_twice_is_computed_once() {
             "    aggregates: count(*), max(age)",
             "    shows: the row of max(age)",
             "    scan users",
+            "      columns: name, age, boss",
             r#"output: "count(*)" INTEGER = count(*), "max(age)" INTEGER = max(age), name TEXT = name, "count(*)" INTEGER = count(*)"#,
         ],
         true,
@@ -692,6 +695,7 @@ fn a_distinct_proved_away() {
             "    search users",
             "      index users_pkey: all",
             "      ids: index order",
+            "      columns: id, name",
             "output: id INTEGER = id, name TEXT = name",
         ],
         true,
@@ -710,6 +714,7 @@ fn a_distinct_proved_away() {
         &[
             "search users",
             "  index users_age: age > 20",
+            "  columns: name, age",
             "output: name TEXT = name, age INTEGER = age",
         ],
         false,
@@ -721,6 +726,7 @@ fn a_distinct_proved_away() {
             &[
                 "search users",
                 "  index users_pkey: id = 3",
+                "  columns: boss",
                 "output: boss INTEGER = boss",
             ][..],
         ),
@@ -730,6 +736,7 @@ fn a_distinct_proved_away() {
                 "group by boss",
                 "  aggregates: count(*)",
                 "  scan users",
+                "    columns: boss",
                 r#"output: boss INTEGER = boss, "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
@@ -738,7 +745,7 @@ fn a_distinct_proved_away() {
             &[
                 "group",
                 "  aggregates: count(*)",
-                "  scan users",
+                "  count(*) from: the length of index users_pkey",
                 r#"output: "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
@@ -780,6 +787,7 @@ fn sort_keys_that_order_nothing() {
                 "search users",
                 "  index users_pkey: id = 3",
                 "  ids: sorted",
+                "  rows: id from the index",
                 "output: id INTEGER = id",
             ][..],
         ),
@@ -788,7 +796,7 @@ fn sort_keys_that_order_nothing() {
             &[
                 "group",
                 "  aggregates: count(*)",
-                "  scan users",
+                "  count(*) from: the length of index users_pkey",
                 r#"output: "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
@@ -801,19 +809,26 @@ fn sort_keys_that_order_nothing() {
                 "    search users",
                 "      index users_age: age = 30",
                 "      ids: sorted",
+                "      columns: name",
                 "output: name TEXT = name",
             ][..],
         ),
         // A key again; a key of an earlier key's class.
         (
             "SELECT id FROM users ORDER BY age, boss, age DESC",
-            &["sort age, boss", "  scan users", "output: id INTEGER = id"][..],
+            &[
+                "sort age, boss",
+                "  scan users",
+                "    columns: id, age, boss",
+                "output: id INTEGER = id",
+            ][..],
         ),
         (
             "SELECT age FROM users WHERE age = boss ORDER BY age, boss",
             &[
                 "sort age",
                 "  scan users",
+                "    columns: age, boss",
                 "    filter: age = boss",
                 "output: age INTEGER = age",
             ][..],
@@ -824,6 +839,7 @@ fn sort_keys_that_order_nothing() {
             &[
                 "sort id",
                 "  scan users",
+                "    columns: id, name",
                 "output: id INTEGER = id, name TEXT = name",
             ][..],
         ),
@@ -834,6 +850,7 @@ fn sort_keys_that_order_nothing() {
                 "group by age, boss",
                 "  aggregates: count(*)",
                 "  scan users",
+                "    columns: age, boss",
                 r#"output: age INTEGER = age, boss INTEGER = boss, "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
@@ -843,6 +860,7 @@ fn sort_keys_that_order_nothing() {
                 "group by age",
                 "  aggregates: count(*)",
                 "  scan users",
+                "    columns: age",
                 r#"output: age INTEGER = age, "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
@@ -854,6 +872,7 @@ fn sort_keys_that_order_nothing() {
                 "group by age, last first",
                 "  aggregates: count(*)",
                 "  scan users",
+                "    columns: age",
                 r#"output: age INTEGER = age, "count(*)" INTEGER = count(*)"#,
             ][..],
         ),
@@ -863,6 +882,7 @@ fn sort_keys_that_order_nothing() {
             &[
                 "distinct",
                 "  scan users",
+                "    columns: age, boss",
                 "output: age INTEGER = age, boss INTEGER = boss",
             ][..],
         ),
@@ -902,6 +922,7 @@ fn a_block_whose_keys_went_reads_in_row_id_order() {
             "search users",
             "  index users_age: age = 30",
             "  ids: sorted",
+            "  columns: id",
             "output: id INTEGER = id",
         ],
         true,
@@ -933,10 +954,12 @@ fn what_a_subquerys_holder_does_not_read() {
              WHERE o.user_id = u.id ORDER BY o.total)",
             &[
                 "scan users AS u",
+                "  columns: id",
                 "  filter: EXISTS (subquery 0)",
                 "    subquery 0, run for each row",
                 "      search orders AS o",
                 "        index orders_user, made when the read opens: user_id = outer(id)",
+                "        columns: total",
                 "output: id INTEGER = id",
             ][..],
         ),
@@ -945,13 +968,16 @@ fn what_a_subquerys_holder_does_not_read() {
              UNION SELECT bio FROM notes n WHERE n.user_id = u.id)",
             &[
                 "scan users AS u",
+                "  columns: id",
                 "  filter: EXISTS (subquery 0)",
                 "    subquery 0, run for each row",
                 "      union all",
                 "        arm 1",
                 "          scan users",
+                "            columns: name",
                 "        arm 2",
                 "          scan notes AS n",
+                "            columns: user_id, bio",
                 "            filter: user_id = outer(id)",
                 "output: id INTEGER = id",
             ][..],
@@ -963,7 +989,9 @@ fn what_a_subquerys_holder_does_not_read() {
                 "  index users_pkey, made when the read opens: id IN (subquery 0)",
                 "    subquery 0, run at most once",
                 "      scan orders",
+                "        columns: user_id",
                 "      output: user_id INTEGER = user_id",
+                "  rows: id from the index",
                 "  filter: id IN (subquery 0)",
                 "output: id INTEGER = id",
             ][..],
@@ -976,8 +1004,10 @@ fn what_a_subquerys_holder_does_not_read() {
                 "  index users_age, made when the read opens: age > ALL (subquery 0)",
                 "    subquery 0, run at most once",
                 "      scan orders",
+                "        columns: total",
                 "        filter: total < 20",
                 "      output: total INTEGER = total",
+                "  columns: id",
                 "output: id INTEGER = id",
             ][..],
         ),
@@ -987,6 +1017,7 @@ fn what_a_subquerys_holder_does_not_read() {
             &[
                 "search users",
                 "  index users_pkey: id = 1",
+                "  rows: none read",
                 "output: \"(SELECT DISTINCT total FROM orders WHERE user_id = 2 ORDER BY at)\" \
                  INTEGER = (subquery 0)",
                 "  subquery 0, run at most once",
@@ -994,6 +1025,7 @@ fn what_a_subquerys_holder_does_not_read() {
                 "      search orders",
                 "        index orders_user: user_id = 2",
                 "        ids: sorted",
+                "        columns: total",
                 "    output: total INTEGER = total",
             ][..],
         ),
@@ -1008,6 +1040,8 @@ fn what_a_subquerys_holder_does_not_read() {
                 "      output: id INTEGER = id, user_id INTEGER = user_id, \
                  total INTEGER = total, at INTEGER = at",
                 "  hold users AS u",
+                "    columns: id, name",
+                "    keyed by: u.id = t.user_id",
                 "    joining: u.id = t.user_id",
                 "output: user_id INTEGER = t.user_id, name TEXT = u.name",
             ][..],
@@ -1030,7 +1064,8 @@ fn what_a_subquerys_holder_does_not_read() {
                 FROM orders o WHERE o.user_id = u.id)";
     let (rows, (by_id, walked)) = rows_at(&mut tx, text, &Choices::default(), 0);
     assert_eq!(rows, [vec![Value::Integer(1)]]);
-    assert_eq!(by_id + walked, 2, "{text}: one user and one order");
+    // The user's key read alone (`docs/sql-new-reads-plan.md`, section 14): no row of it.
+    assert_eq!(by_id + walked, 1, "{text}: one order");
     // What stays: the `DISTINCT` beside an offset (the keys go), the keys beside a
     // `LIMIT`, a scalar subquery's `DISTINCT`, a subquery in `FROM` the block reads in its
     // order.
@@ -1178,7 +1213,9 @@ fn a_subquery_written_twice_runs_once() {
             "        aggregates: min(total)",
             "        shows: the row of min(total)",
             "        scan orders",
+            "          columns: total",
             "      output: \"min(total)\" INTEGER = min(total)",
+            "  columns: id, boss",
             "  filter: boss < (subquery 0)",
             "output: id INTEGER = id",
         ]
@@ -1229,9 +1266,11 @@ fn a_union_proved_a_union_all() {
                 "union all",
                 "  arm 1",
                 "    scan users",
+                "      columns: id",
                 "    output: \"'u'\" TEXT = 'u', id INTEGER = id",
                 "  arm 2",
                 "    scan orders",
+                "      columns: id",
                 "    output: \"'o'\" TEXT = 'o', id INTEGER = id",
                 "output: \"'u'\" TEXT, id INTEGER",
             ][..],
@@ -1245,11 +1284,13 @@ fn a_union_proved_a_union_all() {
                 "    search users",
                 "      index users_pkey: id = 1 OR id = 2",
                 "      ids: sorted",
+                "      rows: id from the index",
                 "    output: id INTEGER = id",
                 "  arm 2",
                 "    search users",
                 "      index users_pkey: id >= 3 AND id <= 4",
                 "      ids: sorted",
+                "      rows: id from the index",
                 "    output: id INTEGER = id",
                 "output: id INTEGER",
             ][..],
@@ -1263,11 +1304,13 @@ fn a_union_proved_a_union_all() {
                 "    search users",
                 "      index users_name_key: name > NULL AND name < 'c'",
                 "      ids: sorted",
+                "      columns: name",
                 "    output: name TEXT = name",
                 "  arm 2",
                 "    search users",
                 "      index users_name_key: name > 'd'",
                 "      ids: sorted",
+                "      columns: name",
                 "    output: name TEXT = name",
                 "output: name TEXT",
             ][..],
@@ -1280,14 +1323,17 @@ fn a_union_proved_a_union_all() {
                 "union, arms 1 to 2 given once",
                 "  arm 1",
                 "    scan users",
+                "      columns: id",
                 "    output: \"1\" INTEGER = 1, id INTEGER = id",
                 "  arm 2",
                 "    search users",
                 "      index users_pkey: id > 3",
                 "      ids: sorted",
+                "      rows: id from the index",
                 "    output: \"1\" INTEGER = 1, id INTEGER = id",
                 "  arm 3",
                 "    scan orders",
+                "      columns: id",
                 "    output: \"2\" INTEGER = 2, id INTEGER = id",
                 "output: \"1\" INTEGER, id INTEGER",
             ][..],
@@ -1355,7 +1401,10 @@ fn a_left_join_whose_table_gives_nothing() {
     let text = "SELECT u.name FROM users u LEFT JOIN profiles p ON p.user_id = u.id";
     let (got, fired) = planned(&tx, text, &Choices::default());
     assert!(fired[Rule::Dropped as usize] > 0);
-    assert_eq!(got, "scan users AS u\noutput: name TEXT = name");
+    assert_eq!(
+        got,
+        "scan users AS u\n  columns: name\noutput: name TEXT = name"
+    );
     assert_same_rows(&mut tx, text);
     for (text, lines) in [
         // Last of three, under a grouping: the aggregate's place moved.
@@ -1368,7 +1417,10 @@ fn a_left_join_whose_table_gives_nothing() {
                 "    aggregates: count(*)",
                 "    join",
                 "      scan orders AS o",
+                "        columns: id, user_id",
                 "      hold users AS u",
+                "        columns: id, name",
+                "        keyed by: u.id = o.user_id",
                 "        joining: u.id = o.user_id",
                 "output: id INTEGER = o.id, name TEXT = u.name, \"count(*)\" INTEGER = count(*)",
             ][..],
@@ -1381,7 +1433,10 @@ fn a_left_join_whose_table_gives_nothing() {
             &[
                 "join",
                 "  scan users AS u",
+                "    columns: id",
                 "  hold orders AS o",
+                "    columns: user_id",
+                "    keyed by: o.user_id = u.id",
                 "    joining: o.user_id = u.id",
                 "output: id INTEGER = u.id, \"(SELECT max(total) FROM orders x WHERE x.user_id = \
                  o.user_id)\" INTEGER = (subquery 0)",
@@ -1392,6 +1447,7 @@ fn a_left_join_whose_table_gives_nothing() {
                 "      search orders AS x",
                 "        index orders_user, made when the read opens: user_id = outer(o.user_id)",
                 "        ids: sorted",
+                "        columns: total",
                 "    output: \"max(total)\" INTEGER = max(total)",
             ][..],
         ),
@@ -1399,7 +1455,11 @@ fn a_left_join_whose_table_gives_nothing() {
         (
             "SELECT u.id FROM users u LEFT JOIN (SELECT user_id, count(*) AS n FROM orders \
              GROUP BY user_id) c ON c.user_id = u.id",
-            &["scan users AS u", "output: id INTEGER = id"][..],
+            &[
+                "scan users AS u",
+                "  columns: id",
+                "output: id INTEGER = id",
+            ][..],
         ),
     ] {
         let (got, fired) = planned(&tx, text, &Choices::default());

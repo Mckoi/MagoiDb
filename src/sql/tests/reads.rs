@@ -371,8 +371,10 @@ fn a_walk_bounded_by_its_ids() {
         ("id IN (500, 503)", (0, 2)),
     ];
     for (w, want) in cases {
-        let text = format!("SELECT id FROM s WHERE {w}");
-        let scan = query(&mut tx, &format!("SELECT id FROM s WHERE {w} OR FALSE"));
+        // `a` named beside `id`, so that `s_id`'s reads read their rows, not its entries alone
+        // (`docs/sql-new-reads-plan.md`, section 14).
+        let text = format!("SELECT id, a FROM s WHERE {w}");
+        let scan = query(&mut tx, &format!("SELECT id, a FROM s WHERE {w} OR FALSE"));
         exec::note::take();
         let rows = run_plan(&mut tx, &text, Ids::Sorted, WALK_FACTOR);
         assert_eq!(exec::note::take(), want, "{text}");

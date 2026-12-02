@@ -17,15 +17,19 @@ test each-form {
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, a'
         '  filter: EXISTS (subquery 1) AND a IN (subquery 2) AND a > ALL (subquery 3)'
         '    subquery 1, run at most once'
         '      scan u'
+        '        columns: v'
         '        filter: v > 1.0'
         '    subquery 2, run at most once'
         '      scan u'
+        '        columns: k'
         '      output: k INTEGER = k'
         '    subquery 3, run at most once'
         '      scan u'
+        '        columns: k, v'
         '        filter: v > 5.0'
         '      output: k INTEGER = k'
         'output: id INTEGER = id, m REAL = (subquery 0)'
@@ -34,16 +38,19 @@ test each-form {
         '      aggregates: max(v)'
         '      shows: the row of max(v)'
         '      scan u'
+        '        columns: v'
         '    output: "max(v)" REAL = max(v)'
     }
     EXPLAIN SELECT id FROM t WHERE (a, id) = (SELECT k, id FROM u WHERE id = 1);
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, a'
         '  filter: a = (subquery 0).1 AND id = (subquery 0).2'
         '    subquery 0, run at most once'
         '      search u'
         '        index u_pkey: id = 1'
+        '        columns: id, k'
         '      output: k INTEGER = k, id INTEGER = id'
         'output: id INTEGER = id'
     }
@@ -55,6 +62,7 @@ test correlated {
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, a'
         'output: id INTEGER = id, "(SELECT count(*) FROM u WHERE u.k = t.a)" INTEGER = (subquery 0)'
         '  subquery 0, run for each row'
         '    group'
@@ -62,20 +70,24 @@ test correlated {
         '      search u'
         '        index u_k, made when the read opens: k = outer(a)'
         '        ids: sorted'
+        '        rows: none read'
         '    output: "count(*)" INTEGER = count(*)'
     }
     EXPLAIN SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.k = t.a AND EXISTS (SELECT 1 FROM t AS t2 WHERE t2.id = t.id));
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, a'
         '  filter: EXISTS (subquery 1)'
         '    subquery 1, run for each row'
         '      search u'
         '        index u_k, made when the read opens: k = outer(a)'
+        '        rows: none read'
         '        filter: EXISTS (subquery 0)'
         '          subquery 0, run for each row'
         '            search t AS t2'
         '              index t_pkey, made when the read opens: id = outer(outer(id))'
+        '              rows: none read'
         'output: id INTEGER = id'
     }
 }
@@ -92,7 +104,9 @@ test made-reads {
         '        aggregates: max(a)'
         '        shows: the row of max(a)'
         '        scan t'
+        '          columns: a'
         '      output: "max(a)" INTEGER = max(a)'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM u WHERE k IN (SELECT a FROM t);
@@ -102,7 +116,9 @@ test made-reads {
         '  index u_k, made when the read opens: k IN (subquery 0)'
         '    subquery 0, run at most once'
         '      scan t'
+        '        columns: a'
         '      output: a INTEGER = a'
+        '  columns: id, k'
         '  filter: k IN (subquery 0)'
         'output: id INTEGER = id'
     }
@@ -113,7 +129,9 @@ test made-reads {
         '  index u_k, made when the read opens: k < ANY (subquery 0)'
         '    subquery 0, run at most once'
         '      scan t'
+        '        columns: a'
         '      output: a INTEGER = a'
+        '  columns: id'
         'output: id INTEGER = id'
     }
 }
@@ -128,6 +146,7 @@ test a-subquery-in-from {
     @rows ordered {
         'search t AS d'
         '  index t_pkey: id > 1'
+        '  columns: a'
         '  filter: a > 0'
         'output: c INTEGER = a'
     }
@@ -140,6 +159,7 @@ test a-subquery-in-from {
         '      search t'
         '        index t_pkey: id > 1'
         '        ids: sorted'
+        '        columns: a'
         '    output: c INTEGER = a'
         '  filter: c > 0'
         'output: c INTEGER = c'
@@ -155,19 +175,23 @@ test the-proofs {
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, a'
         '  filter: EXISTS (subquery 0)'
         '    subquery 0, run for each row'
         '      search u'
         '        index u_k, made when the read opens: k = outer(a)'
+        '        columns: v'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE a IN (SELECT k FROM u ORDER BY v);
     @columns plan TEXT
     @rows ordered {
         'scan t'
+        '  columns: id, a'
         '  filter: a IN (subquery 0)'
         '    subquery 0, run at most once'
         '      scan u'
+        '        columns: k'
         '      output: k INTEGER = k'
         'output: id INTEGER = id'
     }
@@ -180,8 +204,9 @@ test the-proofs {
         '      group'
         '        aggregates: min(k)'
         '        shows: the row of min(k)'
-        '        scan u'
+        '        min(k) from: the first of index u_k: all'
         '      output: "min(k)" INTEGER = min(k)'
+        '  columns: id, a'
         '  filter: a > (subquery 0)'
         'output: id INTEGER = id'
     }
@@ -200,6 +225,7 @@ test the-merges {
     @rows ordered {
         'search t AS d'
         '  index t_pkey: id > 1 AND id < 5'
+        '  columns: a'
         'output: w INTEGER = a + 1'
     }
     EXPLAIN SELECT d.w FROM (SELECT id, a + 1 AS w FROM t WHERE id > 1) d WHERE d.w > 2;
@@ -207,6 +233,7 @@ test the-merges {
     @rows ordered {
         'search t AS d'
         '  index t_pkey: id > 1'
+        '  columns: a'
         '  filter: a + 1 > 2'
         'output: w INTEGER = a + 1'
     }
@@ -215,8 +242,11 @@ test the-merges {
     @rows ordered {
         'join'
         '  scan t'
+        '    columns: a, b'
         '  hold u AS d'
+        '    columns: k, v'
         '    filter: d.v > 1.0'
+        '    keyed by: d.k = t.a'
         '    joining: d.k = t.a'
         'output: b TEXT = t.b, v REAL = d.v'
     }
@@ -225,9 +255,12 @@ test the-merges {
     @rows ordered {
         'join'
         '  scan t'
+        '    columns: id, a'
         '  fill with NULLs'
         '    hold u AS d'
+        '      columns: k, v'
         '      filter: d.v > 1.0'
+        '      keyed by: d.k = t.a'
         '      joining: d.k = t.a'
         'output: id INTEGER = t.id, v REAL = d.v'
     }
@@ -236,9 +269,14 @@ test the-merges {
     @rows ordered {
         'join'
         '  scan u'
+        '    columns: id'
         '  hold u AS d_u'
+        '    columns: id, k'
+        '    keyed by: d_u.id = u.id'
         '    joining: d_u.id = u.id'
         '  hold t'
+        '    columns: id, b'
+        '    keyed by: t.id = d_u.k'
         '    joining: t.id = d_u.k'
         'output: id INTEGER = u.id, b TEXT = t.b'
     }
@@ -247,6 +285,7 @@ test the-merges {
     @rows ordered {
         'sort v DESC'
         '  scan u AS d'
+        '    columns: id, v'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT d.k, d.v FROM (SELECT * FROM u WHERE k IN (1, 2)) d GROUP BY d.k;
@@ -256,6 +295,7 @@ test the-merges {
         '  search u AS d'
         '    index u_k: k = 1 OR k = 2'
         '    ids: sorted'
+        '    columns: k, v'
         'output: k INTEGER = k, v REAL = v'
     }
 }
@@ -276,6 +316,7 @@ test carried-in {
         '        search u'
         '          index u_k: k = 1'
         '          ids: sorted'
+        '          rows: k from the index'
         '    output: k INTEGER = k, n INTEGER = count(*)'
         '  filter: k = 1 AND n > 0'
         'output: k INTEGER = k, n INTEGER = n'
@@ -290,11 +331,13 @@ test carried-in {
         '        search t'
         '          index t_pkey: id = 2'
         '          ids: sorted'
+        '          rows: id from the index'
         '        output: id INTEGER = id'
         '      arm 2'
         '        search u'
         '          index u_k: k = 2'
         '          ids: sorted'
+        '          rows: k from the index'
         '        output: k INTEGER = k'
         '    output: id INTEGER'
         '  filter: id = 2'
@@ -305,6 +348,7 @@ test carried-in {
     @rows ordered {
         'join'
         '  scan t'
+        '    columns: a, b'
         '    filter: t.a = 2'
         '  hold (subquery 0) AS d'
         '    subquery 0, in FROM, run once and held'
@@ -313,7 +357,9 @@ test carried-in {
         '        search u'
         '          index u_k: k = 2'
         '          ids: sorted'
+        '          rows: k from the index'
         '      output: k INTEGER = k, n INTEGER = count(*)'
+        '    keyed by: d.k = t.a'
         '    joining: d.k = t.a'
         'output: b TEXT = t.b, n INTEGER = d.n'
     }
@@ -323,13 +369,16 @@ test carried-in {
         'group by t.a'
         '  join'
         '    scan t'
+        '      columns: a'
         '    fill with NULLs'
         '      hold (subquery 0) AS d'
         '        subquery 0, in FROM, run once and held'
         '          search u'
         '            index u_k: k = 1 OR k = 2'
         '            ids: sorted'
+        '            columns: k, v'
         '          output: k INTEGER = k, v REAL = v, one INTEGER = 1'
+        '        keyed by: d.k = t.a'
         '        joining: d.k = t.a'
         'output: a INTEGER = t.a, v REAL = d.v, one INTEGER = d.one'
     }
@@ -354,6 +403,7 @@ test a-made-read-in-order {
     @columns plan TEXT
     @rows ordered {
         'scan w'
+        '  columns: id'
         'output: id INTEGER = id, "(SELECT total FROM p WHERE p.k = w.id ORDER BY at DESC LIMIT 1)" INTEGER = (subquery 0)'
         '  subquery 0, run for each row'
         '    limit 1'
@@ -361,6 +411,76 @@ test a-made-read-in-order {
         '        search p'
         '          index p_k_at, made when the read opens: k = outer(id)'
         '          ids: reverse index order'
+        '          columns: at, total'
         '    output: total INTEGER = total'
+    }
+}
+
+# A quantified comparison's edges from an index, and a correlated scalar subquery as the
+# value of a held table's key (docs/sql-new-reads-plan.md, sections 4, 5 and 9):
+# `subqueries/quantified.sqltest`'s and `subqueries/joins.sqltest`'s statements, as chosen.
+setup edges {
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER);
+    CREATE INDEX e_ca ON e (c, a);
+    CREATE INDEX e_a ON e (a);
+    INSERT INTO e VALUES (1, 3, 1), (2, NULL, 1), (3, 3, 2), (4, 1, NULL), (5, 1, 2), (6, NULL, 1);
+}
+
+@setup edges
+test edges-from-an-index {
+    EXPLAIN SELECT id FROM e WHERE a >= ALL (SELECT a FROM e WHERE c = 2);
+    @columns plan TEXT
+    @rows ordered {
+        'search e'
+        '  index e_a, made when the read opens: a >= ALL (subquery 0)'
+        '    subquery 0, its edges from: index e_ca: c = 2'
+        '  columns: id'
+        'output: id INTEGER = id'
+    }
+}
+
+setup keys {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, n TEXT COLLATE nocase, r REAL);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER, n TEXT COLLATE nocase, r REAL, pid INTEGER);
+    CREATE INDEX q_pid ON q (pid);
+    INSERT INTO p VALUES (1, 1, 'a', 1.0), (2, 2, 'B', 2.5), (3, NULL, NULL, NULL), (4, 2, 'b', 2.0);
+    INSERT INTO q VALUES (1, 1, 'A', 1.0, 1), (2, 2, 'b', 2.0, 1), (3, NULL, 'x', NULL, 2), (4, 2, NULL, 3.0, 4), (5, 3, 'B', 1.0, 4), (6, 1, 'a', 2.5, NULL);
+}
+
+@setup keys
+test a-value-from-a-subquery {
+    EXPLAIN SELECT p.id FROM p WHERE p.k IN (SELECT q.k FROM q WHERE q.pid = p.id);
+    @columns plan TEXT
+    @rows ordered {
+        'scan p'
+        '  columns: id, k'
+        '  filter: k IN (subquery 0)'
+        '    subquery 0, run for each row'
+        '      search q'
+        '        index q_pid, made when the read opens: pid = outer(id)'
+        '        columns: k'
+        '      output: k INTEGER = k'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.id = (SELECT max(x.id) FROM q x WHERE x.pid = p.id);
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '    columns: id'
+        '  hold q'
+        '    columns: id'
+        '    keyed by: q.id = (subquery 0)'
+        '      subquery 0, run for each row'
+        '        group'
+        '          aggregates: max(id)'
+        '          shows: the row of max(id)'
+        '          search q AS x'
+        '            index q_pid, made when the read opens: pid = outer(p.id)'
+        '            ids: sorted'
+        '            columns: id'
+        '        output: "max(x.id)" INTEGER = max(id)'
+        '    joining: q.id = (subquery 0)'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
     }
 }

@@ -41,8 +41,8 @@ use super::expr::{ArithmeticOp, Bound, By, Capture, CompareOp, RowForm, Subquery
 use super::plan::estimate::{Estimate, Gathered, Note, Stepped};
 use super::plan::index::{Form, Gives, Limit, Operand, RowBound, Template};
 use super::plan::{
-    Access, Derived, Fallback, Fill, Group, Ids, Key, KeysHeld, Node, Output, Range, Reading, Rows,
-    Source, Step, Target, Union, Window,
+    Access, Answered, Derived, Fallback, Fill, FromIndex, Group, Ids, Key, KeysHeld, Node, Output,
+    Range, Reading, Rows, Source, Step, Target, Union, Window,
 };
 use crate::model::tables::{Column, Index, Table, Type, Value};
 
@@ -258,9 +258,19 @@ impl Writer {
         let line = if first {
             format!("estimate: {read} rows read ({word}), {kept} kept, cost {cost}")
         } else {
-            let how = if stepped.each { "read each" } else { "held" };
+            let how = match (stepped.each, stepped.keyed) {
+                (true, _) => "read each",
+                (false, true) => "held and keyed",
+                (false, false) => "held",
+            };
+            // A lookup kept by its values: the values it looks up (section 8).
+            let values = match stepped.values {
+                Some(values) => format!(" looked up for {} values,", number(values)),
+                None => String::new(),
+            };
             format!(
-                "estimate: for {} outer rows, {read} rows {how} ({word}), {kept} kept, cost {cost}",
+                "estimate: for {} outer rows,{values} {read} rows {how} ({word}), {kept} kept, \
+                 cost {cost}",
                 number(stepped.outer)
             )
         };
@@ -293,6 +303,23 @@ impl Writer {
     /// A subquery of an expression: its header, then its block under it, its captured
     /// values found in `naming`, the scope of the line that named it.
     fn subquery<'a>(&mut self, subquery: &'a Subquery, depth: usize, naming: &'a Scope<'a>) {
+        // A quantified comparison's edges read from an index, no row of it run
+        // (`docs/sql-new-reads-plan.md`, section 9): `its edges from: index t_k: all`.
+        if let (Some(read), Node::Query { source, .. }) = (&subquery.edges, &subquery.node) {
+            let table = match source {
+                Source::Table(table, _) => Some(table),
+                Source::System(..) | Source::Derived(_) => None,
+            };
+            let columns = index_columns(table, &read.index);
+            let line = format!(
+                "subquery {}, its edges from: index {}: {}",
+                subquery.id,
+                name(&read.index),
+                ranges(&columns, std::slice::from_ref(&read.all))
+            );
+            self.plain(depth, line);
+            return;
+        }
         let how = if subquery.is_correlated() {
             "run for each row"
         } else {
@@ -388,7 +415,7 @@ impl Writer {
                 estimate,
             } => {
                 self.plain(depth, format!("update {}", name(table.0.name())));
-                let source = Source::Table(table.0.clone(), None);
+                let source = Source::Table(table.0.clone(), table.1.clone());
                 let scope = Scope::new(one_source(&source), &[], None);
                 let mut text = Text::new("set: ");
                 for (i, (column, value)) in set.iter().enumerate() {
@@ -413,7 +440,7 @@ impl Writer {
                 estimate,
             } => {
                 self.plain(depth, format!("delete from {}", name(table.0.name())));
-                let source = Source::Table(table.0.clone(), None);
+                let source = Source::Table(table.0.clone(), table.1.clone());
                 let scope = Scope::new(one_source(&source), &[], None);
                 let d = self.tail(*window, order, depth + 1, &scope);
                 self.first_keys(d, first_held(access), order.len());
@@ -516,7 +543,15 @@ impl Writer {
             if group.backward {
                 text.out.push_str(", last first");
             }
+            // Read by hops along an index (`docs/sql-new-reads-plan.md`, section 10).
+            if let Some(hops) = &group.hops {
+                let _ = write!(text.out, ", by hops of index {}", name(&hops.index));
+            }
             self.line(d, text);
+            if let Some(budget) = group.hops.as_ref().and_then(|hops| hops.budget) {
+                let line = format!("gives up after: {budget} groups, then: its rows");
+                self.plain(d + 1, line);
+            }
             if !group.aggregates.is_empty() {
                 let mut text = Text::new("aggregates: ");
                 for (i, aggregate) in group.aggregates.iter().enumerate() {
@@ -541,7 +576,18 @@ impl Writer {
                 filter,
                 estimate,
             } => {
-                self.one(source, access, filter, d, base, true);
+                // A grouping answered from indexes writes where each aggregate comes from in
+                // place of the read (`docs/sql-new-reads-plan.md`, section 9).
+                let answered = parts
+                    .group
+                    .and_then(|g| Some((g, g.from_index.as_deref()?)));
+                match answered {
+                    Some((group, answered)) => {
+                        self.answered(group, answered, source, d - 1, base);
+                        self.detail(d, "filter: ", filter, base);
+                    }
+                    None => self.one(source, access, filter, d, base, true),
+                }
                 self.read_estimate(d + 1, estimate.gathered(), estimate.estimate());
             }
             Read::Join {
@@ -569,6 +615,83 @@ impl Writer {
                 self.expr(&mut text, &output.value, 0, top);
             }
             self.line(depth, text);
+        }
+    }
+
+    /// A grouping's aggregates `answered` from indexes of `source`'s table
+    /// (`docs/sql-new-reads-plan.md`, section 9), each a line under the `group` line at
+    /// `depth`: `count(*) from: the length of index users_pkey`, `count(*) from: index
+    /// users_age: age > 35`, `min(age) from: the first of index users_age: all`, `max(at) from:
+    /// the last of index orders_user: user_id = 1`; an end's range written as the `WHERE`'s,
+    /// the bound past its column's NULLs left out.
+    fn answered<'a>(
+        &mut self,
+        group: &'a Group,
+        answered: &'a Answered,
+        source: &'a Source,
+        depth: usize,
+        base: &'a Scope<'a>,
+    ) {
+        let table = match source {
+            Source::Table(table, _) => Some(table),
+            Source::System(..) | Source::Derived(_) => None,
+        };
+        for (aggregate, part) in group.aggregates.iter().zip(&answered.aggregates) {
+            let mut text = Text::new("");
+            self.run(&mut text, call(aggregate, base));
+            let from = match part {
+                FromIndex::Count { index, ranges: rs }
+                    if matches!(
+                        &rs[..],
+                        [Range {
+                            from: Edge::Unbounded,
+                            to: Edge::Unbounded
+                        }]
+                    ) =>
+                {
+                    format!("the length of index {}", name(index))
+                }
+                FromIndex::Count { index, ranges: rs } => {
+                    let columns = index_columns(table, index);
+                    format!("index {}: {}", name(index), ranges(&columns, rs))
+                }
+                FromIndex::End {
+                    index,
+                    prefix,
+                    range,
+                    max,
+                    ..
+                } => {
+                    let columns = index_columns(table, index);
+                    let from = match prefix.is_empty() {
+                        true => std::ops::Bound::Unbounded,
+                        false => std::ops::Bound::Included(prefix.clone()),
+                    };
+                    let past_nulls = matches!(&range.from, std::ops::Bound::Excluded(key)
+                        if key.len() == prefix.len() + 1 && key[prefix.len()].is_null());
+                    let written = Range {
+                        from: if past_nulls { from } else { range.from.clone() },
+                        to: range.to.clone(),
+                    };
+                    let end = if *max { "last" } else { "first" };
+                    let range = ranges(&columns, std::slice::from_ref(&written));
+                    format!("the {end} of index {}: {range}", name(index))
+                }
+            };
+            let _ = write!(text.out, " from: {from}");
+            self.line(depth + 1, text);
+            // With a filter left: read in the index's order until the filter keeps a row,
+            // giving up past its budget onto the rows read and grouped.
+            if let FromIndex::End {
+                budget: Some(budget),
+                ..
+            } = part
+            {
+                self.plain(
+                    depth + 2,
+                    format!("gives up after: {budget} rows, then: the rows read and grouped"),
+                );
+            }
         }
     }
 
@@ -641,15 +764,50 @@ impl Writer {
     ) {
         let word = match access {
             Access::Scan => "scan",
-            Access::Index { .. } | Access::Made { .. } => "search",
+            Access::Index { .. } | Access::Made { .. } | Access::Merged(_) | Access::Skipped(_) => {
+                "search"
+            }
         };
         self.plain(depth, format!("{word} {}", source_text(source)));
         if let Source::Derived(derived) = source {
             self.derived(derived, depth + 1);
         }
         self.access(source, access, depth + 1, scope, ids);
+        self.columns(source, index_of(access), depth + 1);
         self.detail(depth + 1, "filter: ", filter, scope);
         self.fallback(source, access, depth + 1, scope);
+    }
+
+    /// The `columns:` line of a read of a table that leaves a column out
+    /// (`docs/sql-new-reads-plan.md`, section 13): the columns it reads, in the table's order,
+    /// or `none`; where it reads `index`, the index its source is read alone through, `rows:`.
+    fn columns(&mut self, source: &Source, index: Option<&str>, depth: usize) {
+        let Source::Table(table, alias) = source else {
+            return;
+        };
+        // An index read alone (`docs/sql-new-reads-plan.md`, section 14): its rows from the
+        // index, in place of the columns read. Any other read of the source (a fallback's scan,
+        // another index) reads rows, as the executor's `Fetch::alone` has it.
+        let alone = (alias.alone()).filter(|a| index == Some(a.index.as_str()));
+        let every: Vec<usize>;
+        let read = match (alias.columns(), alone) {
+            (Some(read), _) => read,
+            (None, Some(_)) => {
+                every = (0..table.columns().len()).collect();
+                &every
+            }
+            (None, None) => return,
+        };
+        let names: Vec<String> = (read.iter())
+            .map(|&p| name(table.columns()[p].name()))
+            .collect();
+        let line = match (alone.is_some(), names.is_empty()) {
+            (true, true) => "rows: none read".to_string(),
+            (true, false) => format!("rows: {} from the index", names.join(", ")),
+            (false, true) => "columns: none".to_string(),
+            (false, false) => format!("columns: {}", names.join(", ")),
+        };
+        self.plain(depth, line);
     }
 
     /// The lines of how `source` is read through an index, if it is: the index and its
@@ -684,9 +842,41 @@ impl Writer {
             } => {
                 let mut text =
                     Text::new(format!("index {}, made when the read opens: ", name(index)));
-                self.templates(&mut text, table, index, values, scope);
+                self.templates(&mut text, table, index, values, None, scope);
                 self.line(depth, text);
                 ids
+            }
+            // Several indexes (`docs/sql-new-reads-plan.md`, section 11): `any of:` or `all
+            // of:`, then a part's index line each, its ids sorted.
+            Access::Merged(merged) => {
+                let word = match merged.all {
+                    true => "all of:",
+                    false => "any of:",
+                };
+                self.plain(depth, word);
+                for part in &merged.parts {
+                    let columns = index_columns(table, &part.index);
+                    let line = format!(
+                        "index {}: {}",
+                        name(&part.index),
+                        ranges(&columns, &part.ranges)
+                    );
+                    self.plain(depth + 1, line);
+                }
+                &Ids::Sorted
+            }
+            // Past its first column (`docs/sql-new-reads-plan.md`, section 12): `index x, past
+            // a: b = 1`, the ranges of its later columns.
+            Access::Skipped(skipped) => {
+                let columns = index_columns(table, &skipped.index);
+                let (first, rest) = columns.split_first().expect("an index of two columns");
+                let line = format!(
+                    "index {}, past {first}: {}",
+                    name(&skipped.index),
+                    ranges(rest, &skipped.ranges)
+                );
+                self.plain(depth, line);
+                &Ids::Sorted
             }
         };
         if ids {
@@ -721,6 +911,16 @@ impl Writer {
         } = access
         {
             let line = format!("gives up after: {budget} rows, then: its ranges, sorted");
+            self.plain(depth, line);
+            return;
+        }
+        // A skip's budget of hops (`docs/sql-new-reads-plan.md`, section 12).
+        if let (Source::Table(table, _), Access::Skipped(skipped)) = (source, access)
+            && let Some(budget) = skipped.budget
+        {
+            let columns = index_columns(Some(table), &skipped.index);
+            let first = columns.first().map_or("", String::as_str);
+            let line = format!("gives up after: {budget} values of {first}, then: a scan");
             self.plain(depth, line);
             return;
         }
@@ -844,6 +1044,7 @@ impl Writer {
                 access,
                 filter,
                 joining,
+                keyed,
             } => {
                 if first {
                     self.one(source, access, filter.as_ref(), depth, scope, true);
@@ -853,7 +1054,23 @@ impl Writer {
                         self.derived(derived, depth + 1);
                     }
                     self.access(source, access, depth + 1, scope, false);
+                    self.columns(source, index_of(access), depth + 1);
                     self.detail(depth + 1, "filter: ", filter.as_ref(), scope);
+                    // A skip's budget, which a held step gives up past as a first one does.
+                    self.fallback(source, access, depth + 1, scope);
+                }
+                // A key's equalities (`docs/sql-new-reads-plan.md`, section 8), joined by
+                // `AND`, before the joining conjuncts, which hold them still.
+                if let (Some(keyed), Some(joining)) = (keyed, joining) {
+                    let conjuncts = crate::sql::plan::joining_conjuncts(joining);
+                    let mut text = Text::new("keyed by: ");
+                    for (i, part) in keyed.parts.iter().enumerate() {
+                        if i > 0 {
+                            text.out.push_str(" AND ");
+                        }
+                        self.expr(&mut text, &conjuncts[part.conjunct], AND, scope);
+                    }
+                    self.line(depth + 1, text);
                 }
                 self.detail(depth + 1, "joining: ", joining.as_ref(), scope);
                 self.step_estimate(depth + 1, first, estimate);
@@ -864,6 +1081,7 @@ impl Writer {
                 filter,
                 joining,
                 ids,
+                looking,
             } => {
                 self.plain(depth, format!("lookup {}", source_text(source)));
                 let table = match source {
@@ -871,8 +1089,17 @@ impl Writer {
                     Source::System(..) | Source::Derived(_) => None,
                 };
                 let mut text = Text::new(format!("index {}, for each outer row: ", name(index)));
-                self.templates(&mut text, table, index, values, scope);
+                self.templates(&mut text, table, index, values, joining.as_ref(), scope);
                 self.line(depth + 1, text);
+                // Kept by its values (`docs/sql-new-reads-plan.md`, section 8): those of the
+                // outer row its templates read.
+                if looking.kept {
+                    self.kept_by(values, joining.as_ref(), depth + 1, scope);
+                }
+                // Its outer rows a batch at a time (section 8).
+                if looking.batch {
+                    self.plain(depth + 1, "batched");
+                }
                 // A link of a chain of loops read in their keys' order
                 // (`docs/sql-ordered-reads-plan.md`, section 7); sorted ids write nothing.
                 match ids {
@@ -880,11 +1107,51 @@ impl Writer {
                     Ids::InReverseOrder => self.plain(depth + 1, "ids: reverse index order"),
                     Ids::Sorted | Ids::Any => {}
                 }
+                self.columns(source, Some(index), depth + 1);
                 self.detail(depth + 1, "filter: ", filter.as_ref(), scope);
                 self.detail(depth + 1, "joining: ", joining.as_ref(), scope);
                 self.step_estimate(depth + 1, first, estimate);
             }
         }
+    }
+
+    /// A kept lookup's `kept by:` line (`docs/sql-new-reads-plan.md`, section 8): the values
+    /// of the outer row `values`, its templates, read, joined by commas, each an outer column
+    /// or an expression of `joining`, its step's.
+    fn kept_by<'a>(
+        &mut self,
+        values: &'a [Template],
+        joining: Option<&'a Bound>,
+        depth: usize,
+        scope: &'a Scope<'a>,
+    ) {
+        let mut items: Vec<Item<'a>> = Vec::new();
+        let mut push = |item: Item<'a>| {
+            if !items.is_empty() {
+                items.push(Item::Str(", "));
+            }
+            items.push(item);
+        };
+        for template in values {
+            let mut outer = |operand: &'a Operand| match operand {
+                Operand::Outer(p) => push(Item::Column(*p, scope)),
+                Operand::Known(known) => push(Item::Expr(known.bound(joining), 0, scope)),
+                _ => {}
+            };
+            match &template.form {
+                Form::Compare { value, .. } => push(Item::Column(*value, scope)),
+                Form::Between { low, high, .. } => {
+                    outer(low);
+                    outer(high);
+                }
+                Form::In(list) => list.iter().for_each(|(o, _)| outer(o)),
+                Form::Value { value, .. } | Form::Stem { pattern: value, .. } => outer(value),
+                _ => {}
+            }
+        }
+        let mut text = Text::new("kept by: ");
+        self.run(&mut text, items);
+        self.line(depth, text);
     }
 
     /// A compound (section 4): its tail over the result row, the `union` line, each arm
@@ -966,12 +1233,14 @@ impl Writer {
     /// A made read's or a lookup's templates (section 6), as the conjuncts they came
     /// from, on the table's columns, joined by `AND`; those of constants as their ranges
     /// on the index of this stored name would be, a row bound cut to its columns.
+    #[allow(clippy::too_many_arguments)]
     fn templates<'a>(
         &mut self,
         text: &mut Text<'a>,
         table: Option<&'a Table>,
         index: &str,
         values: &'a [Template],
+        joining: Option<&'a Bound>,
         scope: &'a Scope<'a>,
     ) {
         let columns: Vec<String> = match table {
@@ -1031,12 +1300,12 @@ impl Writer {
                         None => items.push(Item::Text(col)),
                     }
                     items.push(Item::Str(" BETWEEN "));
-                    operand(&mut items, low, scope);
+                    operand(&mut items, low, joining, scope);
                     if shared.is_none() {
                         items.push(Item::Text(by_collate(&by[0])));
                     }
                     items.push(Item::Str(" AND "));
-                    operand(&mut items, high, scope);
+                    operand(&mut items, high, joining, scope);
                     if shared.is_none() {
                         items.push(Item::Text(by_collate(&by[1])));
                     }
@@ -1052,7 +1321,7 @@ impl Writer {
                         if j > 0 {
                             items.push(Item::Str(", "));
                         }
-                        operand(&mut items, value, scope);
+                        operand(&mut items, value, joining, scope);
                         if shared.is_none() {
                             items.push(Item::Text(by_collate(by)));
                         }
@@ -1062,7 +1331,19 @@ impl Writer {
                 Form::Value { op, value, by } => {
                     items.push(Item::Text(format!("{col}{}", by_collate(by))));
                     items.push(Item::Str(op_text(*op)));
-                    operand(&mut items, value, scope);
+                    operand(&mut items, value, joining, scope);
+                }
+                // A stem of a pattern known from the outer row (`docs/sql-new-reads-plan.md`,
+                // section 8): the `LIKE` as written.
+                Form::Stem {
+                    pattern, escape, ..
+                } => {
+                    items.push(Item::Text(format!("{col} LIKE ")));
+                    operand(&mut items, pattern, joining, scope);
+                    if let Some(escape) = escape {
+                        let escape = literal(&Value::Text(escape.clone()));
+                        items.push(Item::Text(format!(" ESCAPE {escape}")));
+                    }
                 }
                 Form::Set { subquery, by } => {
                     items.push(Item::Text(format!("{col}{} IN ", by_collate(by))));
@@ -1580,13 +1861,22 @@ fn shared<'b>(mut bys: impl Iterator<Item = &'b By>) -> Option<&'b String> {
 }
 
 /// A template's operand: a constant, an outer column by its name in the joined row, a
-/// captured value, or a scalar subquery.
-fn operand<'a>(items: &mut Vec<Item<'a>>, operand: &'a Operand, scope: &'a Scope<'a>) {
+/// captured value, a scalar subquery, or a value known from the outer row, an expression of
+/// the step's `joining` or its own (`docs/sql-new-reads-plan.md`, section 8).
+fn operand<'a>(
+    items: &mut Vec<Item<'a>>,
+    operand: &'a Operand,
+    joining: Option<&'a Bound>,
+    scope: &'a Scope<'a>,
+) {
     match operand {
         Operand::Const(value) => items.push(Item::Text(literal(value))),
         Operand::Outer(position) => items.push(Item::Column(*position, scope)),
         Operand::Captured(k) => items.push(Item::Captured(*k, scope)),
         Operand::Scalar(subquery) => items.push(Item::Subquery(subquery, scope, None)),
+        Operand::Known(known) => {
+            items.push(Item::Expr(known.bound(joining), EQUALITY_OPERAND, scope))
+        }
     }
 }
 
@@ -1778,7 +2068,7 @@ fn column_text(column: &Column) -> String {
 /// <n>)`, and its alias.
 fn source_text(source: &Source) -> String {
     let (text, alias) = match source {
-        Source::Table(table, alias) => (name(table.name()), alias.as_deref()),
+        Source::Table(table, alias) => (name(table.name()), alias.alias()),
         Source::System(table, alias) => {
             (format!("system.{}", name(table.name())), alias.as_deref())
         }
@@ -1820,7 +2110,7 @@ fn joined(steps: &[Step]) -> Vec<String> {
     let mut names = Vec::new();
     for step in sources {
         let goes_by = match &step.source {
-            Source::Table(table, alias) => alias.as_deref().unwrap_or(table.name()),
+            Source::Table(table, alias) => alias.alias().unwrap_or(table.name()),
             Source::System(table, alias) => alias.as_deref().unwrap_or(table.name()),
             Source::Derived(derived) => &derived.name,
         };
@@ -1830,6 +2120,15 @@ fn joined(steps: &[Step]) -> Vec<String> {
         }
     }
     names
+}
+
+/// The one index `access` reads its rows through, which may read it alone
+/// (`docs/sql-new-reads-plan.md`, section 14): `None` for a scan, a merged read and a skip.
+fn index_of(access: &Access) -> Option<&str> {
+    match access {
+        Access::Index { index, .. } | Access::Made { index, .. } => Some(index),
+        Access::Scan | Access::Merged(_) | Access::Skipped(_) => None,
+    }
 }
 
 /// The names of the columns of the index of this stored name, among `table`'s.

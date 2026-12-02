@@ -391,14 +391,15 @@ fn the_openings_select_item() {
         }
         other => panic!("{other:?}"),
     }
-    // For each row of the result, that user's 20 orders read by id, and no other; the
-    // three users by a walk of their range.
+    // For each row of the result, that user's 20 orders' entries read alone, no row
+    // (`docs/sql-new-reads-plan.md`, section 14), and no other; the three users by a walk of
+    // their range.
     note::take();
     let rows = query(&mut tx, text);
     let (by_id, walked) = note::take();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r[1] == Value::Integer(20)));
-    assert_eq!((by_id, walked), (3 * 20, 3));
+    assert_eq!((by_id, walked), (0, 3));
 }
 
 /// The value of the select item named `name`.

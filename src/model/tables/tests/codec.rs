@@ -1,10 +1,10 @@
 //! The row codec: row ids, the escape, the varint and zigzag codecs, and row bodies of
-//! every type, round trip and refused.
+//! every type, round trip and refused, whole and of chosen slots.
 
 use super::support::{escapy_bytes, value};
 use crate::model::tables::value::{
-    Cell, decode_body, decode_entry, decode_row_id, encode_body, encode_entry, encode_row_id,
-    escape, escaped_len, raw, unescape,
+    Cell, decode_body, decode_body_of, decode_entry, decode_row_id, encode_body, encode_entry,
+    encode_row_id, escape, escaped_len, raw, unescape,
 };
 use crate::model::tables::{Error, Type, Value};
 use crate::test_support::Rng;
@@ -351,4 +351,68 @@ fn a_value_of_every_type_is_stepped_over_to_the_next_slot() {
             assert_eq!(decode_body(&body, &types, &[]).unwrap().1, cells);
         }
     }
+}
+
+/// A body read of chosen slots (`docs/sql-new-reads-plan.md`, section 13) against the whole
+/// body read: random rows of every type, large marks among them, written with fewer slots
+/// than the table and read with fill values, and random choices (in any order, a slot twice,
+/// none): the whole read's cells of the slots chosen; every cut short, a byte left over and a
+/// random byte changed refused by the one exactly where by the other.
+#[test]
+fn a_body_of_chosen_slots_reads_as_the_whole_body_does() {
+    let mut rng = Rng::new(0x5107);
+    for round in 0..2_000 {
+        let n = 1 + rng.below(12) as usize;
+        let types: Vec<Type> = (0..n).map(|_| TYPES[rng.below(5) as usize]).collect();
+        let ids: Vec<u16> = (1..=n as u16).collect();
+        let written = match rng.one_in(3) {
+            true => rng.below(n as u64 + 1) as usize,
+            false => n,
+        };
+        let cells: Vec<Cell> = (types[..written].iter())
+            .map(|&ty| match ty.is_string() && rng.one_in(6) {
+                true => Cell::Large,
+                false => Cell::Value(value(&mut rng, ty, true)),
+            })
+            .collect();
+        let fills: Vec<Option<Value>> = (types.iter())
+            .map(|&ty| (!rng.one_in(3)).then(|| value(&mut rng, ty, false)))
+            .collect();
+        let body = encode_body(round, &cells, &types[..written], &ids[..written]).unwrap();
+        let chosen: Vec<usize> = (0..rng.below(n as u64 + 2))
+            .map(|_| rng.below(n as u64) as usize)
+            .collect();
+        let whole = decode_body(&body, &types, &fills).unwrap();
+        let of = decode_body_of(&body, &types, &fills, &chosen);
+        let want: Vec<Cell> = chosen.iter().map(|&i| whole.1[i].clone()).collect();
+        assert_eq!(of, Some((whole.0, want)), "round {round}");
+        for cut in 0..body.len() {
+            assert_eq!(
+                decode_body_of(&body[..cut], &types, &fills, &chosen),
+                None,
+                "round {round}, cut at {cut}"
+            );
+        }
+        let mut long = body.clone();
+        long.push(0);
+        assert_eq!(decode_body_of(&long, &types, &fills, &chosen), None);
+        let mut changed = body.clone();
+        let at = rng.below(body.len() as u64) as usize;
+        changed[at] = rng.next() as u8;
+        assert_eq!(
+            decode_body_of(&changed, &types, &fills, &chosen).is_some(),
+            decode_body(&changed, &types, &fills).is_some(),
+            "round {round}, byte {at} changed"
+        );
+    }
+    // A TEXT cell not chosen is still UTF-8.
+    let types = [Type::Integer, Type::Text];
+    let cells = [
+        Cell::Value(Value::Integer(1)),
+        Cell::Value(Value::text("hi")),
+    ];
+    let mut body = encode_body(1, &cells, &types, &[1, 2]).unwrap();
+    let last = body.len() - 1;
+    body[last] = 0xC0;
+    assert_eq!(decode_body_of(&body, &types, &[], &[0]), None);
 }

@@ -37,8 +37,9 @@ use super::numbers::Numbers;
 
 use super::query::{Made, Star, Tree, items, selection_of};
 use super::{
-    Access, Counts, Cx, Fallback, Fell, Fill, Ids, KeysHeld, LoopOrder, Node, Planned, Range,
-    Reading, Reads, Source, Step, choose, conditions, known, numbers, ordering,
+    Access, Counts, Cx, Fallback, Fell, Fill, Ids, KeyPart, Keyed, KeysHeld, Looking, LoopOrder,
+    NewReads, Node, Planned, Range, Reading, Reads, Source, Step, choose, conditions, known,
+    numbers, ordering,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Column, Table, Type};
@@ -581,10 +582,17 @@ pub(super) fn read<C: Connector>(
         || choices.order == LoopOrder::Chosen
         || choices.reads == Reads::Chosen
         || choices.counted() != Counts::Never;
-    let numbers = match (cx.lengths(), needs_lengths) {
+    let mut numbers = match (cx.lengths(), needs_lengths) {
         (Some(_), _) | (None, true) => numbers::gather(cx, &sources)?,
-        (None, false) => Numbers::unread(sources.len(), cx.choices.tuned()),
+        (None, false) => Numbers::unread(sources.len(), cx.choices.tuned(), cx.choices.new_reads()),
     };
+    // A held row priced by the columns the join names of its table
+    // (`docs/sql-new-reads-plan.md`, section 13).
+    let new_reads = choices.new_reads();
+    if new_reads.named && new_reads.named_bytes {
+        let names = (&output[..], &order[..], group.as_ref());
+        numbers.row_bytes = block::row_bytes((&sources, &starts), &conjuncts, names);
+    }
     // Each table's read over its own conjuncts, picked once for every order weighed, its
     // ranges counted where the choices say (`docs/sql-counts-plan.md`, sections 5 and 6);
     // again for the second layout only where its own conjuncts differ.
@@ -771,6 +779,8 @@ pub(super) fn read<C: Connector>(
                     kept: c.rows,
                     cost: c.cost,
                     each: c.each,
+                    keyed: c.keyed,
+                    values: c.kept,
                 }
                 .sound()
             })
@@ -792,7 +802,12 @@ pub(super) fn read<C: Connector>(
     // For the tests, the index of each table's own read the estimate costed.
     #[cfg(test)]
     let costed: Vec<Option<String>> = (0..sources.len())
-        .map(|w| plan_problem.own_read(w).map(|p| p.index.clone()))
+        .map(|w| {
+            (plan_problem.own_read(w)).map(|p| match p.instead {
+                Some(_) => "a read in its place".to_string(),
+                None => p.index.clone(),
+            })
+        })
         .collect();
     let scanned = choices.reads == Reads::Held;
     // The first step in its index's order, and its chain's links, where a way was taken.
@@ -801,23 +816,36 @@ pub(super) fn read<C: Connector>(
         ids: in_order_ids(t.way.descending),
         chain: &t.way.chain,
     });
+    // The lookups kept by their values, as the estimate decided them
+    // (`docs/sql-new-reads-plan.md`, section 6).
+    let plan_kept = plan_problem.kept_lookups(plan_loops, plan_looked_up);
     let laid_out = Laid {
         layout: plan_layout,
         loops: plan_loops,
         looked_up: plan_looked_up,
+        kept: &plan_kept,
         picks: plan_picks,
     };
     let (reads, fills) = readings(
-        laid_out, &conjuncts, &sources, &starts, scanned, collations, first,
+        laid_out,
+        &conjuncts,
+        &sources,
+        &starts,
+        scanned,
+        collations,
+        first,
+        choices.new_reads(),
     );
     // The fallback's reads, the cheapest loops sorted's, each with its source's place among
     // the loops in order.
     let keys_held = match &taken {
         Some(t) => {
+            let sorted_kept = problem.kept_lookups(&loops, &looked_up);
             let sorted = Laid {
                 layout,
                 loops: &loops,
                 looked_up: &looked_up,
+                kept: &sorted_kept,
                 picks: &sorted_picks,
             };
             let held = fallback_of(choices, joined_block, sorted, t, t.way.held);
@@ -832,6 +860,13 @@ pub(super) fn read<C: Connector>(
         }
         None => None,
     };
+    // What a lookup read a batch at a time is weighed by (`docs/sql-new-reads-plan.md`,
+    // section 7): the rows expected to reach each step, whether its lookup gives one row a
+    // value at most, and its table's length.
+    let batching = (choices.new_reads().batched && keys_held.is_none()).then(|| {
+        let lengths: Vec<u64> = plan_loops.iter().map(|&w| numbers.lengths[w]).collect();
+        (lengths, plan_problem.batching(plan_loops, plan_looked_up))
+    });
     // The sources, each moved to its step: none is cloned.
     let mut moved: Vec<Option<Source>> = sources.into_iter().map(Some).collect();
     let mut steps: Vec<Step> = (plan_loops.iter().zip(reads))
@@ -877,6 +912,15 @@ pub(super) fn read<C: Connector>(
         conditions::kept_out(&inferred, fill.before.as_ref());
         conditions::kept_out(&inferred, fill.after.as_ref());
     }
+    let new_reads = choices.new_reads();
+    let names = (&output[..], &order[..], group.as_ref());
+    let on = (new_reads.named, new_reads.alone);
+    block::name_join(on, &mut steps, (&fills, keys_held.as_deref()), names);
+    // One lookup read a batch at a time (`docs/sql-new-reads-plan.md`, section 7), once the
+    // steps, their fills and their reads alone are known.
+    if let Some((lengths, outer)) = &batching {
+        batch_first(&mut steps, &fills, new_reads, (lengths, outer));
+    }
     Ok(Node::Join {
         steps,
         fills,
@@ -888,6 +932,54 @@ pub(super) fn read<C: Connector>(
         keys_held,
         estimate,
     })
+}
+
+/// Marks the first of `steps` worth reading a batch at a time (`docs/sql-new-reads-plan.md`,
+/// section 7), with `new_reads`, its table's length, and the outer rows expected to reach it and
+/// whether its lookup gives one row a value at most (`numbers`, by place in the loops): a lookup
+/// whose ids are sorted (not a chain's link), not kept by its values (section 6 wins; one whose
+/// values pass `KEPT_LOOKUPS` and that would be batched is not kept: `Problem::kept_cost`), not
+/// read alone (it has no rows to batch: section 14), in no group that starts before it and at
+/// the start of none that goes past it; with the margin on, where `choose::batch_worth` says
+/// (its table of `BATCH_LENGTH` rows, `BATCH_FIRST` outer rows, one row a value: gate 2), and
+/// with it off wherever it may be. At most one a join, so that the loops are cut once.
+fn batch_first(
+    steps: &mut [Step],
+    fills: &[Fill],
+    new_reads: super::NewReads,
+    (lengths, numbers): (&[u64], &[(f64, bool)]),
+) {
+    for q in 1..steps.len() {
+        let grouped =
+            (fills.iter()).any(|f| (f.first < q && q <= f.last) || (f.first == q && f.last > q));
+        let step = &mut steps[q];
+        let Reading::Lookup {
+            index,
+            ids: Ids::Sorted,
+            looking,
+            ..
+        } = &mut step.read
+        else {
+            continue;
+        };
+        let alone = match &step.source {
+            Source::Table(_, alias) => alias.alone().is_some_and(|a| a.index == *index),
+            _ => true,
+        };
+        if grouped || alone || looking.kept {
+            continue;
+        }
+        let worth = match new_reads.margin {
+            false => true,
+            true => numbers.get(q).is_some_and(|&(outer, one_row)| {
+                super::choose::batch_worth(new_reads, lengths[q] as f64, outer, one_row)
+            }),
+        };
+        if worth {
+            looking.batch = true;
+            return;
+        }
+    }
 }
 
 /// The cheapest loops sorted of a join (`docs/sql-ordered-reads-plan.md`, section 5), and
@@ -1021,6 +1113,7 @@ fn fallback_of(
                 false,
                 joined.collations,
                 None,
+                choices.new_reads(),
             );
             let order = &taken.way.order;
             let mut steps: Vec<Fell> = (sorted.loops.iter().zip(reads))
@@ -1118,6 +1211,9 @@ struct Laid<'a> {
     layout: &'a Layout,
     loops: &'a [usize],
     looked_up: &'a [bool],
+    /// Whether each source, in the order written, looked up, is kept by its values
+    /// (`docs/sql-new-reads-plan.md`, section 6).
+    kept: &'a [bool],
     picks: &'a [Option<numbers::OwnRead>],
 }
 
@@ -1141,14 +1237,22 @@ fn readings(
     scanned: bool,
     collations: &crate::model::tables::Collations,
     first: Option<InOrderAt<'_>>,
+    new_reads: NewReads,
 ) -> (Vec<Reading>, Vec<Fill>) {
     let Laid {
         layout,
         loops,
         looked_up,
+        kept: kept_lookups,
         picks,
     } = laid;
     let places = places(layout, loops, conjuncts);
+    debug_assert!(
+        (picks.iter().flatten())
+            .filter_map(|p| p.instead.as_ref())
+            .all(|m| m.answered.iter().all(|&a| a < conjuncts.len())),
+        "a merged read answers the block's conjuncts"
+    );
     let mut position = vec![0; loops.len()];
     for (p, &w) in loops.iter().enumerate() {
         position[w] = p;
@@ -1158,6 +1262,10 @@ fn readings(
         let at: Vec<&Conjunct> = (conjuncts.iter().zip(&places))
             .filter(|(_, place)| **place == Place::At(p))
             .map(|(c, _)| c)
+            .collect();
+        // Each one's place among the block's conjuncts.
+        let at_index: Vec<usize> = (0..conjuncts.len())
+            .filter(|&i| places[i] == Place::At(p))
             .collect();
         // A conjunct that waits is a joining one, evaluated after those of its table.
         let is_own = |c: &Conjunct| c.waits.is_empty() && c.reads.iter().all(|&r| r == w);
@@ -1202,6 +1310,21 @@ fn readings(
         // does not answer stays in its filter, but the implied ones, put last, which only
         // a read takes.
         let picked = |table: &Table, list: Vec<usize>| {
+            // A read of several indexes the gather took (`docs/sql-new-reads-plan.md`,
+            // section 11): what its parts answer leaves the filter.
+            if let Some(merged) = picks[w].as_ref().and_then(|p| p.instead.as_deref()) {
+                let left = (list.into_iter())
+                    .filter(|&i| !merged.answered.contains(&at_index[i]))
+                    .collect();
+                return index::Picked {
+                    access: merged.access.clone(),
+                    filter: kept(left),
+                    fixed: Vec::new(),
+                    reach: index::Reach::default(),
+                    read: estimate::Read::NONE,
+                    order: index::Order::Held,
+                };
+            }
             let (stay, rest): (Vec<usize>, Vec<usize>) =
                 list.into_iter().partition(|&i| !implied(i));
             let count = stay.len();
@@ -1237,6 +1360,7 @@ fn readings(
                             },
                             filter,
                             joining: None,
+                            keyed: None,
                         },
                         // A made read, read in its own index's order
                         // (`docs/sql-ordered-reads-plan.md`, section 9).
@@ -1254,11 +1378,13 @@ fn readings(
                             },
                             filter,
                             joining: None,
+                            keyed: None,
                         },
                         _ => Reading::Held {
                             access: Access::index(x.to_string(), vec![whole_range()], ids),
                             filter: kept(all()),
                             joining: None,
+                            keyed: None,
                         },
                     }
                 }
@@ -1268,12 +1394,14 @@ fn readings(
                         access: group::in_row_id_order(picked.access),
                         filter: picked.filter,
                         joining: None,
+                        keyed: None,
                     }
                 }
                 _ => Reading::Held {
                     access: Access::Scan,
                     filter: kept(all()),
                     joining: None,
+                    keyed: None,
                 },
             }
         } else {
@@ -1283,7 +1411,8 @@ fn readings(
             let take = link.map(|link| link.index.as_str());
             let looked = match table {
                 Some(table) if looked_up[w] => {
-                    index::look_up(table, start, collations, &bounds, take).filter(|l| l.outer)
+                    index::look_up(table, start, collations, &bounds, take, new_reads.values)
+                        .filter(|l| l.outer)
                 }
                 _ => None,
             };
@@ -1302,23 +1431,90 @@ fn readings(
                     let left = |own: bool| {
                         let mut list = of(own);
                         list.retain(|i| !looked.answered.contains(i));
-                        kept(list)
+                        list
                     };
                     let ids = match link {
                         Some(link) if link.index == looked.index => in_order_ids(link.descending),
                         _ => Ids::Sorted,
                     };
+                    // A value known from the outer row put in (`docs/sql-new-reads-plan.md`,
+                    // section 5): its expression, where its conjunct leaves the filter, else
+                    // its place among the joining conjuncts evaluated, which it stays in.
+                    let joining: Vec<usize> =
+                        (left(false).into_iter()).filter(|&i| !implied(i)).collect();
+                    let mut values = looked.templates;
+                    for template in &mut values {
+                        let (index::Form::Value {
+                            value: index::Operand::Known(known),
+                            ..
+                        }
+                        | index::Form::Stem {
+                            pattern: index::Operand::Known(known),
+                            ..
+                        }) = &mut template.form
+                        else {
+                            continue;
+                        };
+                        let index::Known::Pending(i, side) = **known else {
+                            continue;
+                        };
+                        **known = match joining.iter().position(|&j| j == i) {
+                            Some(k) => index::Known::Joining(k, side),
+                            None => index::Known::Own(Box::new(side.of(&at[i].bound).clone())),
+                        };
+                    }
                     Reading::Lookup {
-                        filter: left(true),
-                        joining: left(false),
+                        filter: kept(left(true)),
+                        joining: kept(joining),
                         index: looked.index,
-                        values: looked.templates,
+                        values,
                         ids,
+                        // Kept by its values, and its last key kept, but for a chain's link,
+                        // read as the loops ask, and a lookup of a set
+                        // (`docs/sql-new-reads-plan.md`, section 6).
+                        looking: {
+                            let keeps = new_reads.kept && link.is_none() && !looked.set;
+                            Looking {
+                                scan_held: new_reads.hold_scan,
+                                kept: keeps && kept_lookups[w],
+                                last: keeps,
+                                batch: false,
+                            }
+                        },
                     }
                 }
                 None => {
                     let own = of(true);
-                    let joining = kept(of(false));
+                    // The joining conjuncts evaluated, the key's equalities among them
+                    // (`docs/sql-new-reads-plan.md`, section 4): never under the reference.
+                    let joining_list: Vec<usize> =
+                        (of(false).into_iter()).filter(|&i| !implied(i)).collect();
+                    let width = sources[w].width();
+                    let parts: Vec<KeyPart> = match new_reads.keyed && !scanned {
+                        true => (joining_list.iter().enumerate())
+                            .filter(|(_, i)| at[**i].waits.is_empty())
+                            .filter_map(|(k, &i)| {
+                                let (column, value_left, collation) = key_part(
+                                    &at[i].bound,
+                                    start,
+                                    width,
+                                    collations,
+                                    new_reads.values,
+                                )?;
+                                Some(KeyPart {
+                                    column,
+                                    conjunct: k,
+                                    value_left,
+                                    collation,
+                                })
+                            })
+                            .collect(),
+                        false => Vec::new(),
+                    };
+                    let keyed = (!parts.is_empty()).then(|| Box::new(Keyed { parts }));
+                    let joining = and((joining_list.into_iter())
+                        .map(|i| at[i].bound.clone())
+                        .collect());
                     let (access, filter) = match table {
                         Some(table) if !own.is_empty() => {
                             let picked = picked(table, own);
@@ -1330,6 +1526,7 @@ fn readings(
                         access,
                         filter,
                         joining,
+                        keyed,
                     }
                 }
             }
@@ -1354,6 +1551,53 @@ fn readings(
         })
         .collect();
     (reads, fills)
+}
+
+/// Whether `bound`, a joining conjunct at the later table whose columns, `width` of them,
+/// start at `start` in the joined row, is an equality of a held table's key
+/// (`docs/sql-new-reads-plan.md`, section 4): `column = value`, the column a bare one of the
+/// table, the value reading none of its columns (with `values`, any such expression, a
+/// correlated scalar subquery among them, section 5; without, a bare column of a table
+/// before it), compared as an index orders them in one type, TEXT in a collation the handle
+/// has. Its column's place among the table's columns, whether the value is the left operand,
+/// and the collation.
+pub(in crate::sql) fn key_part(
+    bound: &Bound,
+    start: usize,
+    width: usize,
+    collations: &crate::model::tables::Collations,
+    values: bool,
+) -> Option<(usize, bool, Option<String>)> {
+    let Bound::Compare {
+        op: crate::sql::expr::CompareOp::Eq,
+        left,
+        right,
+        by: crate::sql::expr::By::Index(collation),
+        ..
+    } = bound
+    else {
+        return None;
+    };
+    if collation
+        .as_deref()
+        .is_some_and(|c| !collations.contains(c))
+    {
+        return None;
+    }
+    let held = |p: usize| (start..start + width).contains(&p);
+    let own = |b: &Bound| match b {
+        Bound::Column(p) if held(*p) => Some(*p - start),
+        _ => None,
+    };
+    let value = |b: &Bound| match b {
+        Bound::Column(p) => !held(*p),
+        _ => values && !b.columns().into_iter().any(held),
+    };
+    match (own(left), own(right)) {
+        (Some(c), None) if value(right) => Some((c, false, collation.clone())),
+        (None, Some(c)) if value(left) => Some((c, true, collation.clone())),
+        _ => None,
+    }
 }
 
 /// One range of an index, unbounded at both ends: the index read whole.

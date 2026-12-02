@@ -441,16 +441,24 @@ pub(super) struct Subquery {
     /// The form's span: a scalar's and an `EXISTS`'s, or the whole `IN`'s or quantified
     /// comparison's.
     pub(super) span: Span,
+    /// An uncorrelated quantified comparison's edges, read from an index in place of its rows
+    /// (`docs/sql-new-reads-plan.md`, section 9), set once its plan is finished: `None` for
+    /// its rows run.
+    pub(super) edges: Option<Box<crate::sql::plan::EdgesRead>>,
 }
 
 impl std::fmt::Debug for Subquery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Subquery")
-            .field("id", &self.id)
+        let mut s = f.debug_struct("Subquery");
+        s.field("id", &self.id)
             .field("node", &self.node)
             .field("captures", &self.captures)
-            .field("span", &self.span)
-            .finish()
+            .field("span", &self.span);
+        // Left out where there is none, so that a plan's form is as it was.
+        if let Some(edges) = &self.edges {
+            s.field("edges", edges);
+        }
+        s.finish()
     }
 }
 

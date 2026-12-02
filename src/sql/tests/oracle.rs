@@ -28,6 +28,11 @@
 //!   `Tuning::NONE` run as made at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`, each
 //!   by the two rules above in the scan's order: a scan, or `Any`, which reads its ids in
 //!   row id order at every factor.
+//! - **The new reads forced** (the margin off: `docs/sql-new-reads-plan.md`, section 18):
+//!   a read of several indexes and one past an index's first column, at factors of 0 and
+//!   `u64::MAX` and a skip under a budget of one hop; and in a test of its own, statements
+//!   drawn apart whose outputs and `WHERE` name one index's columns alone, read from the
+//!   index alone at three factors: each by the two rules above in the scan's order.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -42,7 +47,7 @@ use crate::sql::exec::{self, Factor, WALK_FACTOR};
 use crate::sql::expr::Bound;
 use crate::sql::expr::like::{Pattern, stem};
 use crate::sql::plan::index::conjuncts;
-use crate::sql::plan::{Access, Choices, Counts, Ids, Node, Pick, Plan, Tuning};
+use crate::sql::plan::{Access, Choices, Counts, Ids, NewReads, Node, Pick, Plan, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -556,6 +561,10 @@ type Read<'a> = (Ids, u64, &'a [&'a Vec<Vec<Value>>]);
 /// What the checks saw.
 #[derive(Debug, Default)]
 struct Seen {
+    /// Read through several indexes (`docs/sql-new-reads-plan.md`, section 11).
+    merged: usize,
+    /// Read past an index's first column (section 12).
+    skipped: usize,
     by_index: BTreeMap<String, usize>,
     scans: usize,
     scan_failed: usize,
@@ -594,6 +603,10 @@ struct Seen {
     /// of a plan as chosen at the factor of the table's length (its section 13).
     untuned: usize,
     measured: usize,
+    /// Read through several indexes, and past an index's first column, with the new reads
+    /// forced (the margin off: `docs/sql-new-reads-plan.md`, section 18).
+    forced_merged: usize,
+    forced_skipped: usize,
 }
 
 /// The plan of `prepared` under `Counts::Always`, its read picked by `pick` (by cost, every
@@ -641,6 +654,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
         tuning: Some(Tuning::NONE),
         ..Choices::default()
     };
+    let forced = forced();
     let mut seen = Seen::default();
     for _ in 0..1_000 {
         let mut g = Gen { rng: &mut rng };
@@ -719,6 +733,27 @@ fn an_index_plan_gives_what_the_scan_gives() {
             seen.untuned += usize::from(tuning.is_some());
             seen.measured += usize::from(factor == Factor::Measured);
         }
+        // The new reads forced (the margin off: `docs/sql-new-reads-plan.md`, section 18): a
+        // read of several indexes, or of one past its first column, in row id order by id and
+        // by a walk, and a skip under a budget of one hop, against the scan by section 9's
+        // rule (it may read no row whose `WHERE` fails).
+        let made = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+        super::support::check_text(&made);
+        if let Access::Merged(_) | Access::Skipped(_) = access_of(&made) {
+            let skip = matches!(access_of(&made), Access::Skipped(_));
+            seen.forced_merged += usize::from(!skip);
+            seen.forced_skipped += usize::from(skip);
+            for (factor, one_hop) in [(0, false), (u64::MAX, false), (0, skip)] {
+                let plan = Plan(made.0.clone(), crate::sql::plan::Explain::No);
+                let was = exec::order::budget::set(one_hop);
+                let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+                exec::order::budget::set(was);
+                assert!(
+                    fits(&got, &in_scan_order),
+                    "{on_index}, forced: at {factor}, one hop {one_hop}: {got:?}"
+                );
+            }
+        }
         let index = match access_of(&plan) {
             Access::Scan => None,
             Access::Index { index, ranges, .. } => {
@@ -736,6 +771,21 @@ fn an_index_plan_gives_what_the_scan_gives() {
                 )
             }
             Access::Made { .. } => unreachable!("a WHERE of constants is no made read"),
+            // Several indexes' ids, or one's past its first column, in row id order by id
+            // and by a walk: the scan's rows; and a skip under a budget of one hop.
+            Access::Merged(_) | Access::Skipped(_) => {
+                let skip = matches!(access_of(&plan), Access::Skipped(_));
+                seen.merged += usize::from(!skip);
+                seen.skipped += usize::from(skip);
+                for (factor, one_hop) in [(0, false), (u64::MAX, false), (0, skip)] {
+                    let plan = Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+                    let was = exec::order::budget::set(one_hop);
+                    let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+                    exec::order::budget::set(was);
+                    assert_eq!(got, scan, "{on_index}: at {factor}, one hop {one_hop}");
+                }
+                continue;
+            }
         };
         let Some(index) = index else {
             seen.scans += 1;
@@ -889,7 +939,137 @@ fn an_index_plan_gives_what_the_scan_gives() {
         "{seen:?}"
     );
     assert!(seen.untuned > 0 && seen.measured > 0, "{seen:?}");
+    assert!(
+        seen.forced_merged > 100 && seen.forced_skipped > 20,
+        "{seen:?}"
+    );
     facts.require("oracle", &["not null"]);
+}
+
+/// The new reads forced: the margin off (`docs/sql-new-reads-plan.md`, section 17), so that
+/// each is taken wherever it applies.
+fn forced() -> Choices {
+    Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    }
+}
+
+/// An index read alone, forced (`docs/sql-new-reads-plan.md`, sections 14 and 18), on the
+/// twins and rows of [`an_index_plan_gives_what_the_scan_gives`]: statements of their own,
+/// drawn by a generator apart, each on one index of `ix`, a `WHERE` of one or two of
+/// [`conjunct`]'s forms on its columns and outputs of one or two of its columns bare, so that
+/// the index's entries can answer it. The scan gives what `model`'s reference gives; the read
+/// alone (a read of several indexes and a skip off, so that the pick's index is read), at
+/// factors 0, `WALK_FACTOR` and `u64::MAX`, what the scan gives by section 9's rule, in the
+/// scan's order; and where its plan reads the index alone, some entries made rows. Every
+/// index is read alone.
+#[test]
+fn an_index_read_alone_gives_what_the_scan_gives() {
+    let (_c, _magoi, db) = setup_tables("sql_oracle_alone");
+    let mut rng = Rng::new(401);
+    let rows = model::rows(&mut rng, 40);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut drawn = Rng::new(0x0061_6c6f_6e65);
+    let indexes = indexes();
+    // A read of several indexes or past a first column off, so that each index is read as
+    // the pick has it.
+    let forced = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            merged: false,
+            skipped: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let (mut statements, mut alone, mut entries) = (0, 0, 0);
+    let mut by_index: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..800 {
+        let mut g = Gen { rng: &mut drawn };
+        let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+        let columns: Vec<usize> = (index.columns().iter())
+            .map(|c| COLUMNS.iter().position(|(n, ..)| n == c).expect("a column"))
+            .collect();
+        let pick = |g: &mut Gen| columns[g.rng.below(columns.len() as u64) as usize];
+        let mut conjuncts: Vec<E> = (0..1 + g.rng.below(2))
+            .map(|_| {
+                let c = pick(&mut g);
+                conjunct(&mut g, c)
+            })
+            .collect();
+        let mut filter = match conjuncts.len() {
+            1 => conjuncts.pop().expect("one"),
+            _ => e(K::Logic(true, conjuncts)),
+        };
+        let mut outputs: Vec<E> = (0..1 + g.rng.below(2))
+            .map(|_| e(K::Col(pick(&mut g))))
+            .collect();
+        let mut text = String::from("SELECT ");
+        for (i, o) in outputs.iter_mut().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            write(o, &mut text);
+        }
+        let from = text.len();
+        text.push_str(" FROM sc WHERE ");
+        write(&mut filter, &mut text);
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        statements += 1;
+        let prepared = sql::prepare(&text).unwrap();
+        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        // The reference's rows begin with `id`, which these statements do not name.
+        let want = model::reference(&rows, &filter, &outputs)
+            .map(|rows| rows.into_iter().map(|r| r[1..].to_vec()).collect());
+        assert_eq!(scan, want, "{text}");
+        let outcomes: Vec<Outcome> = rows.iter().map(|r| outcome(r, &filter, &outputs)).collect();
+        let kept: Vec<Vec<Value>> = (outcomes.iter())
+            .filter_map(|o| match o {
+                Outcome::Kept(row) => Some(row[1..].to_vec()),
+                _ => None,
+            })
+            .collect();
+        let prepared = sql::prepare(&on_index).unwrap();
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+        super::support::check_text(&plan);
+        let read_alone = (crate::sql::explain::lines(&plan.0, false).iter())
+            .any(|l| l.trim_start().starts_with("rows: "));
+        if read_alone {
+            alone += 1;
+            *by_index.entry(index.name().to_string()).or_default() += 1;
+        }
+        for factor in [0, WALK_FACTOR, u64::MAX] {
+            let made = Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+            note::entries();
+            let got = result(exec::run_with(&mut tx, made, factor), &on_index);
+            entries += usize::from(read_alone && note::entries() > 0);
+            let fits = match (&scan, &got) {
+                (Ok(_), Ok(rows)) => *rows == kept,
+                (Ok(_), Err(_)) => false,
+                (Err(_), Err(f)) => outcomes.contains(&Outcome::Fails(*f)),
+                (Err(_), Ok(rows)) => *rows == kept,
+            };
+            assert!(
+                fits,
+                "{on_index}, forced at {factor}: {got:?}, the scan {scan:?}"
+            );
+        }
+    }
+    eprintln!(
+        "oracle alone: {statements} statements, {alone} read alone ({entries} runs read \
+         entries), {by_index:?}"
+    );
+    assert!(
+        alone > 200 && entries > 400 && by_index.len() == indexes.len(),
+        "{alone} {entries} {by_index:?}"
+    );
 }
 
 /// For a plan of `filter` through an index whose first range starts at a BOOLEAN value,

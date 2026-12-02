@@ -1461,16 +1461,167 @@ fn in_order_statements() -> Vec<(&'static str, usize, String)> {
     out
 }
 
+/// The new-reads plan's shapes (`docs/sql-new-reads-plan.md`, section 17), on `ct`, each
+/// nested `n` deep (`SQL_DEPTH_NEST`, 15 by default) through the value it reads by, so that
+/// each level's plan holds the next in that value: a held table keyed by an equality whose
+/// value is a correlated scalar subquery, and a table looked up through a value known from
+/// the outer row, a correlated scalar subquery's; a grouping by hops nested in its `WHERE`
+/// (11 deep); a read of several indexes and a read past a first column, each nested in its
+/// `WHERE`; and a lookup read a batch at a time, nested in the `WHERE` of the table before it.
+fn new_reads_statements() -> Vec<(&'static str, usize, String)> {
+    let n = std::env::var("SQL_DEPTH_NEST")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(15);
+    let mut out = Vec::new();
+    let nested = |join: &str, value: &str, n: usize| {
+        let mut q = format!(
+            "SELECT a.id FROM ct a JOIN ct b ON {join} = (SELECT {value} FROM ct c \
+             WHERE c.i = a.i) WHERE a.id < 3"
+        );
+        for _ in 1..n {
+            q = format!(
+                "SELECT a.id FROM ct a JOIN ct b ON {join} = (SELECT {value} FROM ct c \
+                 WHERE c.i = a.i AND c.id + 0 IN ({q})) WHERE a.id < 3"
+            );
+        }
+        q
+    };
+    // As deep as the parser takes, each level a comparison in a chain of `AND`.
+    let deep = |join: &str, value: &str| {
+        (1..=n)
+            .rev()
+            .map(|m| (m, nested(join, value, m)))
+            .find(|(_, q)| sql::prepare(q).is_ok())
+            .expect("one level parses")
+    };
+    let (m, q) = deep("b.j", "max(c.j)");
+    out.push(("new reads: a keyed hold nested in its key's value", m, q));
+    let (m, q) = deep("b.i", "min(c.i)");
+    out.push(("new reads: a lookup nested in its known value", m, q));
+    // A grouping by hops (section 10), its keys after the `WHERE`'s point on `ct_ij`, run with
+    // its groups whole and, under the one-row budget, given up onto the map: no more than 11
+    // deep, since the map's 12 overflow the run on 448 KiB (stage 7's grouping, above).
+    let groups = n.min(11);
+    let mut q = "SELECT j FROM ct WHERE i = 0 GROUP BY j LIMIT 3".to_string();
+    for _ in 1..groups {
+        q = format!("SELECT j FROM ct WHERE i = 0 AND id + 0 IN ({q}) GROUP BY j LIMIT 3");
+    }
+    out.push(("new reads: a grouping by hops nested", groups, q));
+    // A read of several indexes (section 11), an `OR` over `ct_i` and `ct_t`, nested in its
+    // `WHERE`.
+    let mut q = "SELECT j FROM ct WHERE i = 0 OR t = 'a'".to_string();
+    for _ in 1..n {
+        q = format!("SELECT j FROM ct WHERE (i = 0 OR t = 'a') AND id + 0 IN ({q})");
+    }
+    out.push(("new reads: several indexes nested", n, q));
+    // A read past a first column (section 12), `ct_ij` past `i`, nested in its `WHERE`.
+    let mut q = "SELECT j FROM ct WHERE j = 1".to_string();
+    for _ in 1..n {
+        q = format!("SELECT j FROM ct WHERE j = 1 AND id + 0 IN ({q})");
+    }
+    out.push(("new reads: a skip nested", n, q));
+    // A lookup read a batch at a time (section 7), `b` looked up through `a.i`, nested in the
+    // `WHERE` of the table before it.
+    let mut q = "SELECT b.j FROM ct a JOIN ct b ON b.i = a.i WHERE a.id < 3".to_string();
+    for _ in 1..n {
+        q = format!(
+            "SELECT b.j FROM ct a JOIN ct b ON b.i = a.i WHERE a.id < 3 AND a.id + 0 IN ({q})"
+        );
+    }
+    out.push(("new reads: a batched lookup nested", n, q));
+    out
+}
+
+/// Plans each of `statements` in `tx` with the new reads forced, the loops as written and
+/// a later table looked up wherever an index answers (`docs/sql-new-reads-plan.md`, section
+/// 17), each asserted to read the way its shape says, writes it, runs it (a grouping by hops
+/// under the one-row budget too, given up onto the map), and plans it under `EXPLAIN ESTIMATE`.
+/// A pass of its own after [`in_order_all`].
+fn new_reads_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::plan::{Choices, LoopOrder, NewReads, Reads};
+    let choices = Choices {
+        order: LoopOrder::Written,
+        reads: Reads::Lookups,
+        new_reads: Some(NewReads {
+            margin: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    // A batch where the lookup is kept by nothing (section 6 would win).
+    let batched = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            kept: false,
+            ..NewReads::ALL
+        }),
+        ..choices.clone()
+    };
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE new reads");
+        }
+        let choices = match what.contains("batched") {
+            true => &batched,
+            false => &choices,
+        };
+        let prepared = sql::prepare(text).unwrap();
+        let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices)
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        let form = format!("{plan:?}");
+        let hops = what.contains("by hops");
+        let read = match what.contains("keyed") {
+            true => form.contains("keyed: Keyed"),
+            false if hops => form.contains("hops: Hops"),
+            false if what.contains("several indexes") => form.contains("Merged(Merged"),
+            false if what.contains("a skip") => form.contains("Skipped(Skipped"),
+            false if what.contains("batched") => form.contains("batch: true"),
+            false => form.contains("Known(Joining"),
+        };
+        assert!(read, "{what}: not read the new way");
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE new reads run");
+        }
+        // The groups by hops given up onto the map as well, under the one-row budget.
+        for one_row in [false, hops] {
+            let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices).unwrap();
+            let was = crate::sql::exec::order::budget::set(one_row);
+            let ran = crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX);
+            crate::sql::exec::order::budget::set(was);
+            ran.unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE new reads estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan_with(tx, &explained, &Params::new(), choices)
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Plans each of `statements` in `tx` with every read in order taken that the keys allow (the
 /// margin off: `docs/sql-ordered-reads-plan.md`, section 16), each asserted to read in an
 /// index's order, writes it, runs it under the one-row budget that reads every fallback,
 /// and plans it under `EXPLAIN ESTIMATE`. A pass of its own after [`tuned_all`].
 fn in_order_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
-    use crate::sql::plan::{Choices, InOrder};
+    use crate::sql::plan::{Choices, InOrder, NewReads};
+    // Stage 7's reads: a grouping by hops (`docs/sql-new-reads-plan.md`, section 10) off, which
+    // `new_reads_all` runs.
     let choices = Choices {
         in_order: Some(InOrder {
             margin: false,
             ..InOrder::ALL
+        }),
+        new_reads: Some(NewReads {
+            hops: false,
+            ..NewReads::ALL
         }),
         ..Choices::default()
     };
@@ -1645,6 +1796,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let forced = forced_statements();
     let tuned = tuned_statements();
     let in_order = in_order_statements();
+    let new_reads = new_reads_statements();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
     // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
@@ -1903,6 +2055,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 forced_all(&mut tx, &forced);
                 tuned_all(&mut tx, &tuned);
                 in_order_all(&mut tx, &in_order);
+                new_reads_all(&mut tx, &new_reads);
             })
             .unwrap()
             .join()

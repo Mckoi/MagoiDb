@@ -25,6 +25,9 @@
 //!   one-row budget (`exec::order::budget`), so that every fallback it meets is read
 //!   (counted, `fallbacks`, and those read, `fallbacks_read`); and the default plans at the
 //!   factor of the table's length.
+//! - **An index read alone under keys** (`docs/sql-new-reads-plan.md`, section 18), a test
+//!   of its own: statements drawn apart that name one index's columns alone, read from the
+//!   index alone and in its order where the keys allow, forced, by the rule of ties.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +39,7 @@ use super::support::{Facts, check_known};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
-use crate::sql::plan::{Choices, Counts, InOrder, Pick, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, NewReads, Pick, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -510,4 +513,228 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
     assert!(seen.fallbacks > 5 && seen.fallbacks_read > 5, "{seen:?}");
     assert!(seen.runs > 20, "{seen:?}");
     facts.require("order_oracle", &["not null", "one row"]);
+}
+
+/// An index read alone under keys, forced (`docs/sql-new-reads-plan.md`, sections 14 and 18):
+/// statements drawn by a generator apart, each on one index of `ix`: a `WHERE` of none to two
+/// of `oracle`'s conjuncts on its columns; keys of its first columns in one direction or, one
+/// time in three, one of its columns in either; outputs each key's column and, now and then,
+/// another of the index's; a window two times in three. Read alone, in its index's order where
+/// the keys allow (the new reads' and the ordered reads' margins off, a read of several indexes
+/// and a skip off, so that the pick's index is read), at factors 0, `WALK_FACTOR` and
+/// `u64::MAX` and under the one-row budget, it gives the scan's rows by the rule of ties: each
+/// row's keys, read from its outputs, the reference's place by place; each row the outputs of a
+/// row the `WHERE` keeps; and a row of the window that ties with no row outside it given. Where
+/// the scan fails, a failure some row gives, or the rows of the reference that passes over a
+/// row whose `WHERE` fails, by the same rule.
+#[test]
+fn an_index_read_alone_under_keys_gives_the_scans_rows() {
+    let (_c, _magoi, db) = setup_tables("sql_order_oracle_alone");
+    let mut rng = Rng::new(811);
+    let rows = model::rows(&mut rng, 60);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    let mut drawn = Rng::new(0x006f_7264_6572);
+    let indexes = indexes();
+    let forced = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            merged: false,
+            skipped: false,
+            ..NewReads::ALL
+        }),
+        in_order: Some(InOrder {
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    let (mut statements, mut alone, mut in_order) = (0, 0, 0);
+    let (mut ties, mut ran_where_failed) = (0, 0);
+    for _ in 0..600 {
+        let mut g = Gen { rng: &mut drawn };
+        let index = &indexes[g.rng.below(indexes.len() as u64) as usize];
+        let columns: Vec<usize> = (index.columns().iter())
+            .map(|c| COLUMNS.iter().position(|(n, ..)| n == c).expect("a column"))
+            .collect();
+        let pick = |g: &mut Gen| columns[g.rng.below(columns.len() as u64) as usize];
+        let mut conjuncts: Vec<E> = (0..g.rng.below(3))
+            .map(|_| {
+                let c = pick(&mut g);
+                super::oracle::conjunct(&mut g, c)
+            })
+            .collect();
+        let mut filter = match conjuncts.len() {
+            0 => None,
+            1 => conjuncts.pop(),
+            _ => Some(e(K::Logic(true, conjuncts))),
+        };
+        let key_columns: Vec<(usize, bool)> = match g.rng.one_in(3) {
+            true => vec![(pick(&mut g), g.rng.one_in(2))],
+            false => {
+                let n = 1 + g.rng.below(columns.len() as u64) as usize;
+                let descending = g.rng.one_in(2);
+                columns[..n].iter().map(|&c| (c, descending)).collect()
+            }
+        };
+        let mut keys: Vec<Key> = (key_columns.iter())
+            .map(|&(c, descending)| {
+                let x = e(K::Col(c));
+                Key {
+                    nocase: key_collation(&x) == "nocase",
+                    x,
+                    descending,
+                }
+            })
+            .collect();
+        let mut outputs: Vec<E> = key_columns.iter().map(|&(c, _)| e(K::Col(c))).collect();
+        if g.rng.one_in(2) {
+            outputs.push(e(K::Col(pick(&mut g))));
+        }
+        let window = (!g.rng.one_in(3)).then(|| (g.rng.below(4), g.rng.below(9)));
+        let mut text = String::from("SELECT ");
+        for (i, o) in outputs.iter_mut().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            write(o, &mut text);
+        }
+        let from = text.len();
+        text.push_str(" FROM sc");
+        if let Some(filter) = &mut filter {
+            text.push_str(" WHERE ");
+            write(filter, &mut text);
+        }
+        text.push_str(" ORDER BY ");
+        for (i, key) in keys.iter_mut().enumerate() {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            write(&mut key.x, &mut text);
+            if key.descending {
+                text.push_str(" DESC");
+            }
+        }
+        if let Some((offset, count)) = window {
+            text.push_str(&format!(" LIMIT {count} OFFSET {offset}"));
+        }
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        statements += 1;
+        // The scan, against the reference, its rows without the `id` it begins each with.
+        let prepared = sql::prepare(&text).unwrap();
+        let scan_plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let folded = format!("{scan_plan:?}").contains(", order: [], ");
+        let reading = |skip_failing| {
+            reference(
+                &rows,
+                filter.as_ref(),
+                &keys,
+                &outputs,
+                window,
+                folded,
+                skip_failing,
+            )
+        };
+        let without_id = |made: &[Vec<Value>]| -> Vec<Vec<Value>> {
+            made.iter().map(|r| r[1..].to_vec()).collect()
+        };
+        let want = reading(false);
+        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        match (&scan, &want) {
+            (Ok(got), Ok((made, _, _))) => assert_eq!(*got, without_id(made), "{text}"),
+            (Err(f), Err(g)) => assert_eq!(f, g, "{text}"),
+            other => panic!("{text}: {:?}", other.0),
+        }
+        let failures = every_failure(&rows, filter.as_ref(), &keys, &outputs);
+        let alternative = reading(true);
+        // The read alone, forced.
+        let prepared = sql::prepare(&on_index).unwrap();
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+        super::support::check_text(&plan);
+        let read_alone = (crate::sql::explain::lines(&plan.0, false).iter())
+            .any(|l| l.trim_start().starts_with("rows: "));
+        let debug = format!("{:?}", plan.0);
+        alone += usize::from(read_alone);
+        in_order += usize::from(
+            read_alone && (debug.contains("InIndexOrder") || debug.contains("InReverseOrder")),
+        );
+        for (factor, one_row) in [
+            (0, false),
+            (WALK_FACTOR, false),
+            (u64::MAX, false),
+            (0, true),
+        ] {
+            let made = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+            let was = exec::order::budget::set(one_row);
+            let got = result(
+                exec::run_with(&mut tx, made, Factor::Fixed(factor)),
+                &on_index,
+            );
+            exec::order::budget::set(was);
+            let context = format!("{on_index}, forced, at {factor}, one row {one_row}");
+            let got = match (&scan, got) {
+                (_, Err(f)) => {
+                    assert!(scan.is_err(), "{context}: failed where the scan ran: {f:?}");
+                    assert!(failures.contains(&f), "{context}: {f:?}");
+                    continue;
+                }
+                (Ok(_), Ok(got)) => got,
+                (Err(_), Ok(got)) => {
+                    ran_where_failed += 1;
+                    got
+                }
+            };
+            let reference = if scan.is_ok() { &want } else { &alternative };
+            let Ok((made, key_values, kept)) = reference else {
+                panic!("{context}: ran where every reading fails: {got:?}");
+            };
+            assert_eq!(got.len(), made.len(), "{context}: {got:?}");
+            // Each row's keys the reference's at its place, and its outputs a kept row's.
+            let mut left: Vec<Vec<Value>> = (kept.iter())
+                .map(|k| {
+                    outputs
+                        .iter()
+                        .map(|o| model::eval(o, k.row).unwrap())
+                        .collect()
+                })
+                .collect();
+            for (place, row) in got.iter().enumerate() {
+                assert_eq!(
+                    compare(&keys, &row[..keys.len()], &key_values[place]),
+                    Ordering::Equal,
+                    "{context}: {row:?} at {place}"
+                );
+                let at = (left.iter().position(|r| r == row))
+                    .unwrap_or_else(|| panic!("{context}: {row:?} is no row kept"));
+                left.swap_remove(at);
+            }
+            // A row of the window that ties with no row outside it is given.
+            let (offset, count) = window.unwrap_or((0, u64::MAX));
+            let outside: Vec<&Kept<'_>> = (kept.iter().enumerate())
+                .filter(|(i, _)| (*i as u64) < offset || *i as u64 >= offset.saturating_add(count))
+                .map(|(_, k)| k)
+                .collect();
+            for (row, values) in made.iter().zip(key_values) {
+                if outside
+                    .iter()
+                    .any(|o| compare(&keys, &o.keys, values).is_eq())
+                {
+                    ties += usize::from(factor == 0 && !one_row);
+                } else {
+                    assert!(
+                        got.contains(&row[1..].to_vec()),
+                        "{context}: {row:?} left out"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!(
+        "order_oracle alone: {statements} statements, {alone} read alone, {in_order} in order, \
+         {ties} ties at the edge, {ran_where_failed} ran where the scan failed"
+    );
+    assert!(
+        alone > 150 && in_order > 80 && ties > 100,
+        "{alone} {in_order} {ties}"
+    );
 }

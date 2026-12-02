@@ -196,7 +196,15 @@ fn unique_keys_by_the_length() {
 #[test]
 fn which_candidates_are_counted_by_price() {
     let (_c, _magoi, tx) = tables("sql_searches_counted");
-    let chosen = Choices::default();
+    // A read of one index, as section 5 weighs them: `p = 3 AND q = 7` met through both
+    // (`docs/sql-new-reads-plan.md`, section 11) off.
+    let chosen = Choices {
+        new_reads: Some(crate::sql::plan::NewReads {
+            merged: false,
+            ..crate::sql::plan::NewReads::ALL
+        }),
+        ..Choices::default()
+    };
     let ta = |m: u64| format!("SELECT id FROM ta{m} WHERE p = 3 AND q = 7");
     assert_eq!(counted(&tx, &ta(30), &chosen), (0, "ta30_p".to_string()));
     assert_eq!(counted(&tx, &ta(100), &chosen), (2, "ta100_q".to_string()));
@@ -384,7 +392,8 @@ fn the_key_columns_of_a_bound_a_row_and_a_set() {
         };
         let conjuncts: Vec<_> = block.conjuncts.iter().map(|c| &c.bound).collect();
         let collations = tx.db().collations();
-        let mut looked = index::look_up(handle, 0, collations, &conjuncts, None).expect("an index");
+        let mut looked =
+            index::look_up(handle, 0, collations, &conjuncts, None, true).expect("an index");
         assert_eq!(looked.columns, columns, "{text}");
         index::price_sets(&mut looked.templates, handle, &looked.index, 10.0);
         let set = (looked.templates.iter())

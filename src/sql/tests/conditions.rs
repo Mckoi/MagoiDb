@@ -412,13 +412,21 @@ fn conditions_on_one_column_are_met() {
             .collect();
         assert_eq!(at, points, "{w}");
         assert_eq!(filter.is_some(), filtered, "{w}: {filter:?}");
+        note::entries();
         let (rows, reads) = read(&mut tx, &text, &Choices::default());
         let want: Vec<Vec<Value>> = want
             .into_iter()
             .map(|id| vec![Value::Integer(id)])
             .collect();
         assert_eq!(sorted(rows), want, "{w}");
-        assert_eq!(reads, (in_ranges, 0), "{w}");
+        // Each id the ranges hold read once: its row by id, or, through the key, which gives
+        // `id`, its entry alone (`docs/sql-new-reads-plan.md`, section 14).
+        let alone = note::entries();
+        let want_reads = match index == "m3_pkey" {
+            true => ((0, 0), in_ranges),
+            false => ((in_ranges, 0), 0),
+        };
+        assert_eq!((reads, alone), want_reads, "{w}");
         let (reference, _) = read(&mut tx, &text, &held());
         assert_eq!(sorted(reference), want, "{w}");
     }
@@ -1484,11 +1492,12 @@ fn a_having_on_a_key() {
         read(&mut tx, text, &Choices::default()).0,
         Vec::<Vec<Value>>::new()
     );
-    // Its rows read: every row of the key's, the rows it refuses never read.
+    // Its rows: the key's entries alone (`docs/sql-new-reads-plan.md`, section 14), no row read,
+    // the rows it refuses never reached.
     let text = "SELECT k, count(*) FROM g GROUP BY k HAVING k = 2";
     let (rows, reads) = read(&mut tx, text, &Choices::default());
     assert_eq!(
         (rows, reads),
-        (vec![vec![Value::Integer(2), Value::Integer(2)]], (2, 0))
+        (vec![vec![Value::Integer(2), Value::Integer(2)]], (0, 0))
     );
 }

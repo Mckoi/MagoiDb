@@ -32,14 +32,16 @@ use std::collections::btree_map::Entry;
 use std::ops::ControlFlow;
 
 use super::order::{Held, key_values};
-use super::{Factor, Input, Limits, by_id, input_rows, keeps, outputs};
+use super::{Factor, Input, Limits, bounds, by_id, get, input_rows, keeps, no_row, outputs};
 use crate::magoi::Connector;
 use crate::model::tables::{Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
 use crate::sql::expr::aggregate::{Ordered, State};
 use crate::sql::expr::eval::{Env, eval};
-use crate::sql::plan::{Access, Group, Ids, Key, Node, Output, Source, Then, Window};
+use crate::sql::plan::{
+    Access, Answered, FromIndex, Group, Hopped, Hops, Ids, Key, Node, Output, Source, Then, Window,
+};
 
 /// Runs `node`, a [`Node::Query`] or a [`Node::Join`] with a grouping or a `DISTINCT`,
 /// whose rows `input` gives (`docs/sql-joins-plan.md`, section 13: a join's group row is
@@ -85,7 +87,7 @@ pub(super) fn query<C: Connector>(
     let stage = Stage { output, order, env };
     match group {
         Some(group) => {
-            for row in grouped(tx, input, env, limits, group, *window)? {
+            for row in grouped(tx, input, env, limits, group, *window, true)? {
                 tail.take(&stage, row)?;
             }
         }
@@ -102,10 +104,12 @@ pub(super) fn query<C: Connector>(
     Ok(())
 }
 
-/// The group rows of `group` its `HAVING` keeps, of `input`'s rows: read in its keys' order
+/// The group rows of `group` its `HAVING` keeps, of `input`'s rows: where `indexes`, answered
+/// from indexes or read by hops where the plan says ([`from_indexes`]); read in its keys' order
 /// where the plan reads so, else, or past its budget, the map's
 /// (`docs/sql-ordered-reads-plan.md`, section 12). Not inlined: a frame of its own, under a
-/// subquery's run at every level.
+/// subquery's run at every level, which hands the new reads on whole, so that it holds no slot
+/// of theirs.
 #[inline(never)]
 fn grouped<C: Connector>(
     tx: &Tx<C>,
@@ -114,7 +118,11 @@ fn grouped<C: Connector>(
     limits: Limits,
     group: &Group,
     window: Option<Window>,
+    indexes: bool,
 ) -> Result<Vec<Vec<Value>>, Error> {
+    if indexes && (group.from_index.is_some() || group.hops.is_some()) {
+        return from_indexes(tx, input, env, limits, group, window);
+    }
     let (Some(read), Some(window)) = (in_order(input), window) else {
         return mapped(tx, input, env, limits, group);
     };
@@ -133,6 +141,415 @@ fn grouped<C: Connector>(
         filter: then.filter.as_ref(),
     };
     mapped(tx, input, env, limits, group)
+}
+
+/// The group rows of `group` read from its indexes (`docs/sql-new-reads-plan.md`): its one
+/// group answered (section 9), or its groups by hops (section 10), past their budget the read
+/// the plan holds, as [`grouped`] reads it (stage 7's in its keys' order, or the map's). Not
+/// inlined.
+#[inline(never)]
+fn from_indexes<C: Connector>(
+    tx: &Tx<C>,
+    input: Input<'_>,
+    env: &Env<'_>,
+    limits: Limits,
+    group: &Group,
+    window: Option<Window>,
+) -> Result<Vec<Vec<Value>>, Error> {
+    if let Some(answered) = &group.from_index {
+        return answered_rows(tx, input, env, limits, group, answered);
+    }
+    if let Some(hops) = &group.hops
+        && let Some(rows) = hopped(tx, input, env, group, hops)?
+    {
+        return Ok(rows);
+    }
+    grouped(tx, input, env, limits, group, window, false)
+}
+
+/// The group row of `group`, `answered` from indexes (`docs/sql-new-reads-plan.md`, section
+/// 9), where its `HAVING` keeps it: a count of each range's entries; an end the first or last
+/// entry past the column's NULLs, its row read by id, a `max` that shows its row (or whose
+/// value is not exact) its value's run's first entry's row, the tied row of the lowest id, as
+/// the map's; with no value, NULL, and for the row shown the first of the NULL point's where the
+/// `WHERE`'s range admits the column's NULLs, else none. With a
+/// filter left, each of those the first entry whose row the filter keeps, within the end's
+/// budget, and past it every row read and grouped ([`mapped`]). The group row is the row
+/// shown's columns, NULLs where none is, then the aggregates. Not inlined.
+#[inline(never)]
+fn answered_rows<C: Connector>(
+    tx: &Tx<C>,
+    input: Input<'_>,
+    env: &Env<'_>,
+    limits: Limits,
+    group: &Group,
+    answered: &Answered,
+) -> Result<Vec<Vec<Value>>, Error> {
+    use std::ops::Bound::Included;
+    let Input::Table {
+        source: Source::Table(table, _),
+        filter,
+        ..
+    } = input
+    else {
+        unreachable!("a grouping answered from an index reads a table");
+    };
+    let mut shown: Option<Vec<Value>> = None;
+    let mut values = Vec::with_capacity(answered.aggregates.len());
+    for part in &answered.aggregates {
+        values.push(match part {
+            FromIndex::Count { index, ranges } => {
+                let mut n = 0u64;
+                for range in ranges {
+                    let (from, to) = bounds(range);
+                    n += tx.index_count(table, index, from, to)?;
+                }
+                Value::Integer(n as i64)
+            }
+            FromIndex::End {
+                index,
+                prefix,
+                range,
+                column,
+                max,
+                shows,
+                exact,
+                budget,
+                nulls,
+            } => {
+                // The entry's value, where nothing asks for the row (`docs/sql-new-reads-plan.md`,
+                // section 14).
+                let alone = (filter.is_none() && prefix.is_empty() && !*shows && *exact)
+                    && first_place(table, index) == Some(*column)
+                    && table.entry_value(index);
+                if alone {
+                    let (from, to) = bounds(range);
+                    let entry = match max {
+                        false => tx.index_entries(table, index, from, to)?.next(),
+                        true => tx.index_entries_rev(table, index, from, to)?.next(),
+                    };
+                    match entry.transpose()? {
+                        None => {
+                            values.push(Value::Null);
+                            continue;
+                        }
+                        Some((_, Some(value))) => {
+                            values.push(value);
+                            continue;
+                        }
+                        Some((_, None)) => {}
+                    }
+                }
+                let mut walk = Kept::new(tx, table, index, filter, env, limits, *budget)?;
+                let key_of = |value: Value| -> Vec<Value> {
+                    prefix.iter().cloned().chain([value]).collect()
+                };
+                let (from, to) = bounds(range);
+                let found = match max {
+                    false => walk.first(tx.index_range(table, index, from, to)?)?,
+                    true => walk.first(tx.index_range_rev(table, index, from, to)?)?,
+                };
+                match found {
+                    Walked::GaveUp => return mapped(tx, input, env, limits, group),
+                    Walked::Kept(mut row) => {
+                        if *max && (*shows || !*exact) {
+                            let key = key_of(row[*column].clone());
+                            let ids =
+                                tx.index_range(table, index, Included(&key), Included(&key))?;
+                            row = match walk.first(ids)? {
+                                Walked::Kept(row) => row,
+                                Walked::GaveUp => return mapped(tx, input, env, limits, group),
+                                Walked::None => return Err(no_row(table)),
+                            };
+                        }
+                        let value = row[*column].clone();
+                        if *shows {
+                            shown = Some(row);
+                        }
+                        value
+                    }
+                    // The row shown with no value: the first of the NULL point's, where the
+                    // range admits the column's NULLs; else no row.
+                    Walked::None => {
+                        if *shows && *nulls {
+                            let key = key_of(Value::Null);
+                            let ids =
+                                tx.index_range(table, index, Included(&key), Included(&key))?;
+                            match walk.first(ids)? {
+                                Walked::Kept(row) => shown = Some(row),
+                                Walked::GaveUp => return mapped(tx, input, env, limits, group),
+                                Walked::None => {}
+                            }
+                        }
+                        Value::Null
+                    }
+                }
+            }
+        });
+    }
+    let mut row = shown.unwrap_or_else(|| vec![Value::Null; input.width()]);
+    row.extend(values);
+    match keeps(group.having.as_ref(), &row, env)? {
+        true => Ok(vec![row]),
+        false => Ok(Vec::new()),
+    }
+}
+
+/// The group rows of `group` read by `hops` along an index (`docs/sql-new-reads-plan.md`,
+/// section 10), those its `HAVING` keeps, in the map's order (last to first where its groups
+/// are read backwards): a hop the first entry past the last group's point (the last before it),
+/// its row by id the group's keys; a count the point's entries; an end its first or last entry
+/// past the column's NULLs, as section 9's; the row shown the extreme's, or the point's first,
+/// the group's first by id. Read backwards with no stop, every group is read and the `HAVING`
+/// evaluated first to last, as the map does. `None` past the budget of hops, nothing given. Not
+/// inlined.
+#[inline(never)]
+fn hopped<C: Connector>(
+    tx: &Tx<C>,
+    input: Input<'_>,
+    env: &Env<'_>,
+    group: &Group,
+    hops: &Hops,
+) -> Result<Option<Vec<Vec<Value>>>, Error> {
+    use std::ops::Bound::{Excluded, Included};
+    let Input::Table {
+        source: Source::Table(table, _),
+        ..
+    } = input
+    else {
+        unreachable!("a grouping read by hops reads a table");
+    };
+    let index = hops.index.as_str();
+    let first = |from: std::ops::Bound<&[Value]>, to: std::ops::Bound<&[Value]>, last: bool| {
+        let id = match last {
+            false => tx.index_range(table, index, from, to)?.next(),
+            true => tx.index_range_rev(table, index, from, to)?.next(),
+        };
+        Ok::<_, Error>(id.transpose()?)
+    };
+    let entry = |from: std::ops::Bound<&[Value]>, to: std::ops::Bound<&[Value]>, last: bool| {
+        let entry = match last {
+            false => tx.index_entries(table, index, from, to)?.next(),
+            true => tx.index_entries_rev(table, index, from, to)?.next(),
+        };
+        Ok::<_, Error>(entry.transpose()?)
+    };
+    // A hop's key from its entry where the group's row is nothing but it
+    // (`docs/sql-new-reads-plan.md`, section 14), as the plan decided it (`Hops::keyed_alone`):
+    // one key, the index's first column, which its entries give, no row shown, and no other
+    // column named.
+    let keyed_alone = match hops.keys[..] {
+        [p] if hops.keyed_alone => Some(p),
+        _ => None,
+    };
+    debug_assert!(
+        keyed_alone.is_none_or(|p| {
+            hops.prefix.is_empty()
+                && !hops.first
+                && hops.shows.is_none()
+                && first_place(table, index) == Some(p)
+                && table.entry_value(index)
+        }),
+        "a hop keyed alone reads its key from the index's first column"
+    );
+    let (mut from, mut to) = (hops.range.from.clone(), hops.range.to.clone());
+    let mut kept: Vec<Vec<Value>> = Vec::new();
+    let budget = hops.budget;
+    // Under the tests' one-row budget, a grouping of more than one group gives up.
+    #[cfg(test)]
+    let budget = match super::order::budget::one_row() {
+        true => Some(1),
+        false => budget,
+    };
+    let in_map_order = group.backward && hops.stop.is_none();
+    let mut hopped = 0u64;
+    loop {
+        let (lower, upper) = (
+            from.as_ref().map(Vec::as_slice),
+            to.as_ref().map(Vec::as_slice),
+        );
+        let Some((id, given)) = entry(lower, upper, group.backward)? else {
+            break;
+        };
+        // The budget is of groups: the hop that finds none past the last is free.
+        if budget.is_some_and(|budget| hopped >= budget) {
+            return Ok(None);
+        }
+        hopped += 1;
+        let mut row = match (keyed_alone, given) {
+            (Some(p), Some(value)) => {
+                let mut row = vec![Value::Null; table.columns().len()];
+                row[p] = value;
+                row
+            }
+            _ => get(tx, table, id)?,
+        };
+        let point: Vec<Value> = (hops.prefix.iter().cloned())
+            .chain(hops.keys.iter().map(|&p| row[p].clone()))
+            .collect();
+        // Read backwards, the hop's entry is the point's last: where the plan says, its first by
+        // id is read for the row the group shows.
+        if hops.first {
+            let id =
+                first(Included(&point), Included(&point), false)?.ok_or_else(|| no_row(table))?;
+            row = get(tx, table, id)?;
+        }
+        let mut shown: Option<Vec<Value>> = None;
+        let mut values = Vec::with_capacity(hops.aggregates.len());
+        for (i, aggregate) in hops.aggregates.iter().enumerate() {
+            values.push(match aggregate {
+                Hopped::Count => {
+                    let n = tx.index_count(table, index, Included(&point), Included(&point))?;
+                    Value::Integer(n as i64)
+                }
+                Hopped::End { column, max, exact } => {
+                    let shows = hops.shows == Some(i);
+                    let nulls: Vec<Value> = point.iter().cloned().chain([Value::Null]).collect();
+                    match first(Excluded(&nulls), Included(&point), *max)? {
+                        Some(id) => {
+                            let mut end = get(tx, table, id)?;
+                            if *max && (shows || !*exact) {
+                                let key: Vec<Value> = point
+                                    .iter()
+                                    .cloned()
+                                    .chain([end[*column].clone()])
+                                    .collect();
+                                let id = first(Included(&key), Included(&key), false)?
+                                    .ok_or_else(|| no_row(table))?;
+                                end = get(tx, table, id)?;
+                            }
+                            let value = end[*column].clone();
+                            if shows {
+                                shown = Some(end);
+                            }
+                            value
+                        }
+                        None => {
+                            if shows
+                                && let Some(id) = first(Included(&nulls), Included(&nulls), false)?
+                            {
+                                shown = Some(get(tx, table, id)?);
+                            }
+                            Value::Null
+                        }
+                    }
+                }
+            });
+        }
+        let mut grouped = shown.unwrap_or(row);
+        grouped.extend(values);
+        if in_map_order {
+            kept.push(grouped);
+        } else if keeps(group.having.as_ref(), &grouped, env)? {
+            kept.push(grouped);
+            if hops.stop.is_some_and(|stop| kept.len() as u64 >= stop) {
+                break;
+            }
+        }
+        match group.backward {
+            false => from = Excluded(point),
+            true => to = Excluded(point),
+        }
+    }
+    // Read backwards with no stop, the `HAVING` in the map's order, first to last, so that a
+    // failure is the one the sort meets (`docs/sql-ordered-reads-plan.md`, section 15).
+    if in_map_order {
+        let mut having = Vec::with_capacity(kept.len());
+        for row in kept.into_iter().rev() {
+            if keeps(group.having.as_ref(), &row, env)? {
+                having.push(row);
+            }
+        }
+        having.reverse();
+        kept = having;
+    }
+    Ok(Some(kept))
+}
+
+/// The place in `table` of the first column of its index `index`.
+fn first_place(table: &Table, index: &str) -> Option<usize> {
+    let ix = table.indexes().find(|ix| ix.name() == index)?;
+    let name = ix.columns().first()?;
+    table
+        .columns()
+        .iter()
+        .position(|c| c.name() == name.as_str())
+}
+
+/// What [`Kept::first`] found.
+enum Walked {
+    /// The row of the first entry the filter keeps.
+    Kept(Vec<Value>),
+    /// No entry, or none the filter keeps.
+    None,
+    /// Past the budget: nothing found.
+    GaveUp,
+}
+
+/// An end's walk of an index's entries (`docs/sql-new-reads-plan.md`, section 9): each
+/// entry's row read by id and tried against the filter left, the rows read counted against a
+/// budget, the plan's or, where it is less, the rows a walk of the table reads as cheaply.
+struct Kept<'a, 'e, C: Connector> {
+    tx: &'a Tx<C>,
+    table: &'a Table,
+    filter: Option<&'a Bound>,
+    env: &'a Env<'e>,
+    /// The rows read, and the most it reads; with no filter the first entry is taken.
+    read: u64,
+    most: Option<u64>,
+}
+
+impl<'a, 'e, C: Connector> Kept<'a, 'e, C> {
+    fn new(
+        tx: &'a Tx<C>,
+        table: &'a Table,
+        index: &str,
+        filter: Option<&'a Bound>,
+        env: &'a Env<'e>,
+        limits: Limits,
+        budget: Option<u64>,
+    ) -> Result<Self, Error> {
+        let most = match (budget, filter) {
+            (Some(budget), Some(_)) => {
+                let rows = tx.index_len(table, index)?;
+                let factor = limits.factor.at(rows);
+                let walk = rows / factor.max(1);
+                #[cfg(test)]
+                let budget = match super::order::budget::one_row() {
+                    true => 1,
+                    false => budget,
+                };
+                Some(budget.min(walk.max(1)))
+            }
+            _ => None,
+        };
+        Ok(Kept {
+            tx,
+            table,
+            filter,
+            env,
+            read: 0,
+            most,
+        })
+    }
+
+    /// The row of the first of `ids` the filter keeps, each read by id, within the budget.
+    fn first(
+        &mut self,
+        ids: impl Iterator<Item = Result<u64, crate::magoi::Error>>,
+    ) -> Result<Walked, Error> {
+        for id in ids {
+            if self.most.is_some_and(|most| self.read >= most) {
+                return Ok(Walked::GaveUp);
+            }
+            self.read += 1;
+            let row = get(self.tx, self.table, id?)?;
+            if self.most.is_none() || keeps(self.filter, &row, self.env)? {
+                return Ok(Walked::Kept(row));
+            }
+        }
+        Ok(Walked::None)
+    }
 }
 
 /// The group rows of `group` the map gives, every row `input` gives gathered, those its

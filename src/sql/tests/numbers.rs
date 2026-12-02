@@ -10,7 +10,7 @@ use crate::model::tables::Tx;
 use crate::sql::exec::note;
 use crate::sql::plan::choose::{COUNTED_RANGES, COUNTED_ROWS};
 use crate::sql::plan::{
-    Access, Choices, Counts, Ids, LoopOrder, Node, Pick, Reading, Reads, Tuning,
+    Access, Choices, Counts, Ids, LoopOrder, NewReads, Node, Pick, Reading, Reads, Tuning,
 };
 
 /// `a` (20 rows, `x` = `id % 4`, `v` = `id`) with an index on `x` and one on `v`; `b` (12
@@ -339,7 +339,9 @@ fn a_joins_estimate_with_counts() {
 
 /// `EXPLAIN` writes no number, so a count changes nothing of it where the pick stays: the
 /// same lines under every count; and under the default choices the suite's short tables
-/// are not counted, their `estimate:` lines `guessed`.
+/// are not counted, their `estimate:` lines `guessed`. With lookups kept by their values
+/// (`docs/sql-new-reads-plan.md`, section 6) the same: they are kept only on values analysed
+/// (that plan's gate 1), and these tables are not.
 #[test]
 fn explain_is_as_it_was() {
     let (_c, _magoi, tx) = tables("sql_numbers_explain");
@@ -348,19 +350,28 @@ fn explain_is_as_it_was() {
         let plan = plan_with(&tx, &format!("{prefix} {text}"), choices);
         plan.to_string().lines().map(str::to_string).collect()
     };
+    let unkept = Choices {
+        new_reads: Some(NewReads {
+            kept: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
     let never = Choices {
         counts: Some(Counts::Never),
-        ..Choices::default()
+        ..unkept.clone()
     };
     let always = Choices {
         counts: Some(Counts::Always),
-        ..Choices::default()
+        ..unkept.clone()
     };
     assert_eq!(lines("EXPLAIN", &always), lines("EXPLAIN", &never));
-    assert_eq!(
-        lines("EXPLAIN", &Choices::default()),
-        lines("EXPLAIN", &never)
-    );
+    assert_eq!(lines("EXPLAIN", &unkept), lines("EXPLAIN", &never));
+    let kept_never = Choices {
+        counts: Some(Counts::Never),
+        ..Choices::default()
+    };
+    assert_eq!(lines("EXPLAIN", &kept_never), lines("EXPLAIN", &never));
     let estimated = lines("EXPLAIN ESTIMATE", &Choices::default());
     assert!(
         estimated.iter().any(|l| l.contains("(guessed)"))
@@ -482,12 +493,22 @@ fn one_table_picks_its_read_by_cost() {
         index_of("SELECT * FROM a WHERE x = 1 AND v = 5", &rule),
         "a_x"
     );
-    // At its own length of 20 rows, 5 rows by id cost the table, and so does 1: a tie.
-    let always = Choices {
+    // At its own length of 20 rows, 5 rows by id cost the table, and so does 1: a tie,
+    // with the slots read not priced. Priced (`docs/sql-new-reads-plan.md`, section 2), `a_v`
+    // reads 1 slot and `a_x` 5: the tie broken.
+    let priced = Choices {
         counts: Some(Counts::Always),
         ..Choices::default()
     };
     let tie = "SELECT * FROM a WHERE x = 1 AND v = 5";
+    assert_eq!(index_of(tie, &priced), "a_v");
+    let always = Choices {
+        new_reads: Some(NewReads {
+            slots: false,
+            ..NewReads::ALL
+        }),
+        ..priced.clone()
+    };
     assert_eq!(index_of(tie, &always), "a_x");
     // A correlated `EXISTS` left in the filter, run for each row gathered: 5 runs through
     // `a_x`, 1 through `a_v`.
@@ -567,7 +588,7 @@ fn the_index_that_holds_the_order() {
             "      gives up after: 14 rows, then:",
             "        index o_x: x > 40",
             "        ids: sorted",
-            "      estimate: 4 rows read (guessed), 2 kept, cost 228",
+            "      estimate: 4 rows read (guessed), 2 kept, cost 229",
             "output: id INTEGER = id, x INTEGER = x, v INTEGER = v",
         ]
     );
@@ -637,7 +658,7 @@ fn the_index_that_holds_the_order() {
             "      gives up after: 8 rows, then:",
             "        index o_xv: x = 5",
             "        ids: sorted",
-            "      estimate: 2 rows read (guessed), 2 kept, cost 139",
+            "      estimate: 2 rows read (guessed), 2 kept, cost 140",
             "output: id INTEGER = id, x INTEGER = x, v INTEGER = v",
         ]
     );
@@ -657,7 +678,7 @@ fn the_index_that_holds_the_order() {
             "      index o_x: x = 5",
             "      ids: sorted",
             "      filter: v > 0",
-            "      estimate: 10 rows read (counted), 3 kept, cost 651",
+            "      estimate: 10 rows read (counted), 3 kept, cost 652",
             "output: id INTEGER = id, x INTEGER = x, v INTEGER = v",
         ]
     );
@@ -675,7 +696,7 @@ fn the_index_that_holds_the_order() {
     let lines = explained(&tx, &wasted, &chosen);
     assert_eq!(
         lines[6],
-        "      estimate: 990 rows read (counted), 20 kept, cost 1011"
+        "      estimate: 990 rows read (counted), 20 kept, cost 1110"
     );
     assert_eq!(read_of(&tx, &wasted, &unmargined), sorted("o_x"));
     // No `WHERE` index: the index of the order read whole, as before, counted or not.

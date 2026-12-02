@@ -25,7 +25,7 @@ use crate::magoi::{LocalConfig, LocalConnector, Magoi, TreeCaps};
 use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
-use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, Pick, Reads, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, NewReads, Pick, Reads, Tuning};
 use crate::sql::{self, Params};
 
 /// The rounds each statement is run in.
@@ -1913,6 +1913,8 @@ struct WaySix {
     choices: Choices,
     factor: exec::Factor,
     expected: Option<f64>,
+    /// A batch's most outer rows in place of `BATCH_ROWS` (part eight B's sweep).
+    batch_rows: Option<usize>,
 }
 
 impl WaySix {
@@ -1923,6 +1925,7 @@ impl WaySix {
             choices,
             factor: exec::Factor::Measured,
             expected: None,
+            batch_rows: None,
         }
     }
 
@@ -1962,6 +1965,7 @@ impl WaySix {
 fn once_six(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> (Duration, usize, String) {
     let mut tx = db.begin().unwrap();
     let was = crate::sql::plan::order::EXPECTED_AT.with(|e| e.replace(way.expected));
+    let rows_was = crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.replace(way.batch_rows));
     let prepared = sql::prepare(text).unwrap();
     let started = Instant::now();
     let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
@@ -1971,7 +1975,144 @@ fn once_six(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> (Duration, usi
         exec::run_with(&mut tx, plan, way.factor).unwrap_or_else(|e| panic!("{text}: {e:?}"));
     let took = started.elapsed();
     crate::sql::plan::order::EXPECTED_AT.with(|e| e.set(was));
+    crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.set(rows_was));
     (took, result.len(), reads)
+}
+
+/// Whether `SQL_COSTS_SKIP` (texts split by `|`) names the case `label`, which holds one of
+/// them: its ways are planned and shown with their estimates, not run. Part eight A's
+/// lookups of 1,000,000 outer rows of 100 a row, estimated within the budget, would have run
+/// some 16 hours a way on the laptop server.
+fn skips(label: &str) -> bool {
+    std::env::var("SQL_COSTS_SKIP").is_ok_and(|s| s.split('|').any(|t| label.contains(t)))
+}
+
+/// What a way of part six gave.
+enum Outcome {
+    /// Its runs: the least and greatest time, its rows and its reads.
+    Ran {
+        least: Duration,
+        most: Duration,
+        rows: usize,
+        reads: String,
+    },
+    /// Stopped past the time it was given, its cap.
+    Stopped(Duration),
+    /// The same plan as the way named, which was run for both.
+    Same(String),
+}
+
+/// Whether the case `label` is run: with `SQL_COSTS_FROM` set, the cases before the first
+/// whose label holds it are left out, neither planned nor shown, so that a run stopped part
+/// way starts again where it stopped.
+fn reached(label: &str) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REACHED: AtomicBool = AtomicBool::new(false);
+    if !REACHED.load(Ordering::Relaxed)
+        && std::env::var("SQL_COSTS_FROM").is_ok_and(|from| !label.contains(&from))
+    {
+        return false;
+    }
+    REACHED.store(true, Ordering::Relaxed);
+    true
+}
+
+/// The cap of part six: a way stopped once it has run `SQL_COSTS_CAP` times as long as the
+/// fastest way of its statement (default 10; `none` for no cap), and never before the cutoff;
+/// [`measure_six_within`] finds the fastest first. Part eight A's first run spent 3.2 of its
+/// 7.8 hours measured on two lookups 730 and 790 times as slow as the keyed hold chosen, and
+/// with the cap counted from the ways before it alone, its rest spent 5.5 hours on a `chosen`
+/// run first, uncapped, 845 times as slow as the set, and again on `plan off`.
+fn cap_six() -> Option<f64> {
+    match std::env::var("SQL_COSTS_CAP") {
+        Ok(s) if s == "none" => None,
+        Ok(s) => Some(s.parse().unwrap_or_else(|_| panic!("SQL_COSTS_CAP: {s}"))),
+        Err(_) => Some(10.0),
+    }
+}
+
+/// The plan `way` makes of `text`, as its `Debug` form without its estimates
+/// ([`without_notes`]) and its `EXPLAIN` lines (which write a table's columns read and a read of
+/// an index alone, held on a source's `As`, which no `Debug` form shows: part eight B passed
+/// over `alone off` and `named off` as the same plans) beside the way's factor and batch: two
+/// ways of one form run alike, so the second is not run (four ways of one plan of a `LIKE`'s
+/// stem took 1.75 of part eight A's first 7.8 hours).
+fn form_six(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> String {
+    let tx = db.begin().unwrap();
+    let was = crate::sql::plan::order::EXPECTED_AT.with(|e| e.replace(way.expected));
+    let rows_was = crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.replace(way.batch_rows));
+    let prepared = sql::prepare(text).unwrap();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
+        .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    crate::sql::plan::order::EXPECTED_AT.with(|e| e.set(was));
+    crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.set(rows_was));
+    let form = without_notes(&format!("{:?}", plan.0));
+    let lines = crate::sql::explain::lines(&plan.0, false);
+    format!("{form} {lines:?} {:?} {:?}", way.factor, way.batch_rows)
+}
+
+/// `form`, a plan's `Debug` form, without its estimates (`estimate: Note(..)`), which the
+/// executor never reads: two plans whose estimates alone differ run alike (`plan off`'s
+/// estimate differs from `chosen`'s where the new reads change no read).
+fn without_notes(form: &str) -> String {
+    const NOTE: &str = "estimate: Note(";
+    let mut kept = String::with_capacity(form.len());
+    let mut rest = form;
+    while let Some(at) = rest.find(NOTE) {
+        kept.push_str(&rest[..at]);
+        let mut depth = 0usize;
+        let mut end = rest.len();
+        for (i, c) in rest[at..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = at + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// [`once_six`] stopped past `cap`, if one is given (`exec::note::stop_at`): `None` if it
+/// was.
+fn once_capped(
+    db: &Db<LocalConnector>,
+    text: &str,
+    way: &WaySix,
+    cap: Option<Duration>,
+) -> Option<(Duration, usize, String)> {
+    let Some(cap) = cap else {
+        return Some(once_six(db, text, way));
+    };
+    static QUIET: std::sync::Once = std::sync::Once::new();
+    QUIET.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !info.payload().is::<exec::note::Stopped>() {
+                before(info);
+            }
+        }));
+    });
+    exec::note::stop_at(Some(Instant::now() + cap));
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| once_six(db, text, way)));
+    exec::note::stop_at(None);
+    match run {
+        Ok(ran) => Some(ran),
+        Err(payload) if payload.is::<exec::note::Stopped>() => {
+            crate::sql::plan::order::EXPECTED_AT.with(|e| e.set(None));
+            crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.set(None));
+            None
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// The cutoff of part six: a way whose first run passes it is run once.
@@ -1984,10 +2125,52 @@ fn cutoff_six() -> Duration {
     )
 }
 
+/// `way`'s rounds of `text` within `cap`: `ROUNDS` of them, one past the cutoff; `None` if
+/// its first is stopped (a later round stopped ends its rounds).
+fn rounds_six(
+    db: &Db<LocalConnector>,
+    text: &str,
+    way: &WaySix,
+    cutoff: Duration,
+    cap: Option<Duration>,
+) -> Option<Outcome> {
+    let mut times = Vec::new();
+    let mut last = (0, String::new());
+    for _ in 0..ROUNDS {
+        let Some((took, rows, reads)) = once_capped(db, text, way, cap) else {
+            break;
+        };
+        times.push(took);
+        last = (rows, reads);
+        if took > cutoff {
+            break;
+        }
+    }
+    Some(Outcome::Ran {
+        least: *times.iter().min()?,
+        most: *times.iter().max()?,
+        rows: last.0,
+        reads: last.1,
+    })
+}
+
+/// The least time of the ways of `results` that ran.
+fn fastest_six(results: &[(String, Option<Outcome>)]) -> Option<Duration> {
+    (results.iter())
+        .filter_map(|(_, o)| match o {
+            Some(Outcome::Ran { least, .. }) => Some(*least),
+            _ => None,
+        })
+        .min()
+}
+
 /// Runs `text` each way of part six, `ROUNDS` rounds (one past the cutoff), and prints each
 /// way's least and greatest time in rows walked of `unit` and over the fastest way's least,
 /// its rows and its reads; then the numbers the chosen plan had, and whether the chosen
-/// plan was the fastest.
+/// plan was the fastest. A way of the same plan as one before it is not run, and a way past
+/// the cap ([`cap_six`]) is stopped: until a way has finished, each is run within a limit,
+/// the cutoff (a second at least), doubled after a round of the ways in which none finished,
+/// so that a slow way run first is stopped as a later one is.
 fn measure_six(db: &Db<LocalConnector>, label: &str, text: &str, ways: &[WaySix], unit: Duration) {
     measure_six_within(db, label, text, ways, unit, 1.0);
 }
@@ -2003,6 +2186,9 @@ fn measure_six_within(
     unit: Duration,
     kept: f64,
 ) {
+    if !reached(label) {
+        return;
+    }
     println!();
     println!("-- {label}: {text}");
     let cutoff = cutoff_six();
@@ -2010,8 +2196,13 @@ fn measure_six_within(
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3e9);
-    let mut results: Vec<(String, Duration, Duration, usize, String)> = Vec::new();
+    let times_cap = cap_six();
+    // Each way's outcome, `None` until it is run; the ways to run, each by its place there and
+    // the limit it was stopped past (none yet).
+    let mut results: Vec<(String, Option<Outcome>)> = Vec::new();
     let mut estimates: Vec<(String, f64)> = Vec::new();
+    let mut forms: Vec<(String, String)> = Vec::new();
+    let mut pending: Vec<(usize, &WaySix, Duration)> = Vec::new();
     for way in ways {
         let estimated = {
             let tx = db.begin().unwrap();
@@ -2020,6 +2211,18 @@ fn measure_six_within(
             crate::sql::plan::estimate::of(&plan.0).cost
         };
         estimates.push((way.name.clone(), estimated));
+        if skips(label) {
+            let tx = db.begin().unwrap();
+            let prepared = sql::prepare(text).unwrap();
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
+                .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            println!(
+                "   {:<22} not run: SQL_COSTS_SKIP, est {estimated:>12.0}  {}",
+                way.name,
+                reads_of(&plan)
+            );
+            continue;
+        }
         if estimated * kept > budget {
             println!(
                 "   {:<22} not run: estimated {estimated:.0} rows walked, past {budget:.0}",
@@ -2027,35 +2230,74 @@ fn measure_six_within(
             );
             continue;
         }
-        let mut times = Vec::new();
-        let mut last = (0, String::new());
-        for _ in 0..ROUNDS {
-            let (took, rows, reads) = once_six(db, text, way);
-            times.push(took);
-            last = (rows, reads);
-            if took > cutoff {
-                break;
+        let form = form_six(db, text, way);
+        if let Some((_, first)) = forms.iter().find(|(f, _)| *f == form) {
+            results.push((way.name.clone(), Some(Outcome::Same(first.clone()))));
+            continue;
+        }
+        forms.push((form, way.name.clone()));
+        pending.push((results.len(), way, Duration::ZERO));
+        results.push((way.name.clone(), None));
+    }
+    // The cap once a way has finished; before, each way within `limit`, doubled after a round
+    // of the ways in which none finished.
+    let cap_of = |results: &[(String, Option<Outcome>)]| {
+        (times_cap.zip(fastest_six(results)))
+            .map(|(times, fastest)| fastest.mul_f64(times).max(cutoff))
+    };
+    let mut limit = cutoff.max(Duration::from_secs(1));
+    while !pending.is_empty() {
+        let mut over = Vec::new();
+        for (at, way, passed) in pending {
+            let cap = cap_of(&results);
+            if let Some(cap) = cap.filter(|cap| *cap <= passed) {
+                results[at].1 = Some(Outcome::Stopped(passed.max(cap)));
+                continue;
+            }
+            let within = times_cap.map(|_| cap.unwrap_or(limit));
+            match (rounds_six(db, text, way, cutoff, within), cap) {
+                (Some(outcome), _) => results[at].1 = Some(outcome),
+                (None, Some(cap)) => results[at].1 = Some(Outcome::Stopped(cap)),
+                (None, None) => over.push((at, way, limit)),
             }
         }
-        let least = *times.iter().min().unwrap();
-        let most = *times.iter().max().unwrap();
-        results.push((way.name.clone(), least, most, last.0, last.1));
+        if cap_of(&results).is_none() {
+            limit *= 2;
+        }
+        pending = over;
     }
-    let Some(fastest) = results.iter().map(|r| r.1).min() else {
+    let Some(fastest) = fastest_six(&results) else {
         return;
     };
-    for (name, least, most, rows, reads) in &results {
-        let walked = |d: &Duration| d.as_secs_f64() / unit.as_secs_f64();
+    let walked = |d: &Duration| d.as_secs_f64() / unit.as_secs_f64();
+    for (name, outcome) in &results {
         let estimate = (estimates.iter())
             .find(|(n, _)| n == name)
             .map_or(f64::NAN, |(_, e)| *e);
-        println!(
-            "   {name:<22} {:>12.0} - {:>12.0} rows walked  x{:<6.2} {rows:>8} rows  est \
-             {estimate:>12.0}  {reads}",
-            walked(least),
-            walked(most),
-            least.as_secs_f64() / fastest.as_secs_f64(),
-        );
+        let outcome = outcome.as_ref().expect("every way is run");
+        match outcome {
+            Outcome::Ran {
+                least,
+                most,
+                rows,
+                reads,
+            } => println!(
+                "   {name:<22} {:>12.0} - {:>12.0} rows walked  x{:<6.2} {rows:>8} rows  est \
+                 {estimate:>12.0}  {reads}",
+                walked(least),
+                walked(most),
+                least.as_secs_f64() / fastest.as_secs_f64(),
+            ),
+            Outcome::Stopped(cap) => println!(
+                "   {name:<22} stopped past {:>12.0} rows walked  x{:.2} and more  est \
+                 {estimate:.0}",
+                walked(cap),
+                cap.as_secs_f64() / fastest.as_secs_f64(),
+            ),
+            Outcome::Same(first) => {
+                println!("   {name:<22} the same plan as {first}  est {estimate:.0}")
+            }
+        }
     }
     let tx = db.begin().unwrap();
     let prepared = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
@@ -2066,11 +2308,18 @@ fn measure_six_within(
         .map(str::to_string)
         .collect();
     println!("   numbers (chosen): {numbers:?}");
-    if let Some(first) = results.iter().find(|r| r.0 == ways[0].name) {
-        let chosen = first.1.as_secs_f64() / fastest.as_secs_f64();
-        if chosen > 1.1 {
-            println!("   NOT THE FASTEST: chosen x{chosen:.2}");
+    match results.iter().find(|r| r.0 == ways[0].name) {
+        Some((_, Some(Outcome::Ran { least, .. }))) => {
+            let chosen = least.as_secs_f64() / fastest.as_secs_f64();
+            if chosen > 1.1 {
+                println!("   NOT THE FASTEST: chosen x{chosen:.2}");
+            }
         }
+        Some((_, Some(Outcome::Stopped(cap)))) => println!(
+            "   NOT THE FASTEST: chosen stopped past x{:.2}",
+            cap.as_secs_f64() / fastest.as_secs_f64()
+        ),
+        _ => {}
     }
 }
 
@@ -3308,48 +3557,7 @@ fn seven_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
         for key in ["s", "u"] {
             for column in ["r", "q"] {
                 for limit in [1, 10, 1_000] {
-                    let forms = [
-                        (
-                            "EXISTS",
-                            format!(
-                                "SELECT o.id FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i \
-                                 WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
-                            ),
-                        ),
-                        (
-                            "NOT EXISTS",
-                            format!(
-                                "SELECT o.id FROM outer_t o WHERE NOT EXISTS (SELECT 1 FROM \
-                                 inner_t i WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
-                            ),
-                        ),
-                        (
-                            "IN",
-                            format!(
-                                "SELECT o.id FROM outer_t o WHERE o.v IN (SELECT i.w FROM inner_t i \
-                                 WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
-                            ),
-                        ),
-                        (
-                            "NOT IN",
-                            format!(
-                                "SELECT o.id FROM outer_t o WHERE o.v NOT IN (SELECT i.w FROM \
-                                 inner_t i WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
-                            ),
-                        ),
-                        (
-                            "scalar",
-                            format!(
-                                "SELECT o.id, (SELECT count(*) FROM inner_t i WHERE i.{column} = \
-                                 o.id) FROM outer_t o ORDER BY o.{key} LIMIT {limit}"
-                            ),
-                        ),
-                    ];
-                    let no_key = format!(
-                        "SELECT o.id FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i \
-                         WHERE i.{column} = o.k) ORDER BY o.{key} LIMIT {limit}"
-                    );
-                    for (form, text) in forms.into_iter().chain([("EXISTS, no key", no_key)]) {
+                    for (form, text) in rule14_forms(key, column, limit) {
                         if !wanted(form) {
                             continue;
                         }
@@ -3364,6 +3572,56 @@ fn seven_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
     drop(db);
     drop(magoi);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Section 13's five forms of rule 14 (`docs/sql-ordered-reads-plan.md`) and an `EXISTS` with no
+/// key, on `load_seven_b`'s `outer_t` and `inner_t`, sorted by `key` (`s` or `u`), correlated
+/// by `column` (`r` or `q`), under `LIMIT limit`.
+fn rule14_forms(key: &str, column: &str, limit: u64) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "EXISTS",
+            format!(
+                "SELECT o.id FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i \
+                 WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+            ),
+        ),
+        (
+            "NOT EXISTS",
+            format!(
+                "SELECT o.id FROM outer_t o WHERE NOT EXISTS (SELECT 1 FROM \
+                 inner_t i WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+            ),
+        ),
+        (
+            "IN",
+            format!(
+                "SELECT o.id FROM outer_t o WHERE o.v IN (SELECT i.w FROM inner_t i \
+                 WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+            ),
+        ),
+        (
+            "NOT IN",
+            format!(
+                "SELECT o.id FROM outer_t o WHERE o.v NOT IN (SELECT i.w FROM \
+                 inner_t i WHERE i.{column} = o.id) ORDER BY o.{key} LIMIT {limit}"
+            ),
+        ),
+        (
+            "scalar",
+            format!(
+                "SELECT o.id, (SELECT count(*) FROM inner_t i WHERE i.{column} = \
+                 o.id) FROM outer_t o ORDER BY o.{key} LIMIT {limit}"
+            ),
+        ),
+        (
+            "EXISTS, no key",
+            format!(
+                "SELECT o.id FROM outer_t o WHERE EXISTS (SELECT 1 FROM inner_t i \
+                 WHERE i.{column} = o.k) ORDER BY o.{key} LIMIT {limit}"
+            ),
+        ),
+    ]
 }
 
 /// Part seven (`docs/sql-ordered-reads-plan.md`, section 18), A before gate 1 and B before
@@ -3400,6 +3658,989 @@ fn sql_costs_part_seven() {
             }
             if part("b") {
                 seven_b(n, analysed, &b_runs);
+            }
+        }
+    }
+}
+
+// Part eight (`docs/sql-new-reads-plan.md`, section 19): the new reads' prices, and A, before
+// gate 1. Run by hand on the laptop server in a release build:
+//
+// ```text
+// SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_eight -- --ignored --nocapture
+// ```
+//
+// `SQL_COSTS_ROWS` the rows (default `100000,1000000`), `SQL_COSTS_ONLY` `analysed` or
+// `guessed` for one of the two, `SQL_COSTS_EIGHT` the groups (`prices`, `keyed`, `lookup`,
+// `values`, `kept`, `four`, `rule14`; every one by default), `SQL_COSTS_USERS` part four's users
+// (default `1000,100000`) and `SQL_COSTS_RATIOS` its ratios (default `10,100`),
+// `SQL_COSTS_SKIP` the cases planned and not run (texts their labels hold, split by `|`),
+// `SQL_COSTS_FROM` the case to start from (a text its label holds: the cases before it are left
+// out), `SQL_COSTS_CAP` the times the fastest way past which a way is stopped (default 10,
+// `none` for none).
+
+/// `NewReads::ALL` with `change` made.
+fn reads_but(change: impl FnOnce(&mut NewReads)) -> NewReads {
+    let mut reads = NewReads::ALL;
+    change(&mut reads);
+    reads
+}
+
+/// Part eight's ways of a statement: as chosen, with each read or heuristic named in `off`
+/// changed, and with the plan's reads off.
+fn ways_eight(off: &[(&str, NewReads)]) -> Vec<WaySix> {
+    let mut ways = vec![WaySix::chosen()];
+    for (name, new_reads) in off {
+        ways.push(WaySix::new(
+            name,
+            Choices {
+                new_reads: Some(*new_reads),
+                ..Choices::default()
+            },
+        ));
+    }
+    ways.push(WaySix::new(
+        "plan off",
+        Choices {
+            new_reads: Some(NewReads::NONE),
+            ..Choices::default()
+        },
+    ));
+    ways
+}
+
+/// The prices (section 19): `p` of `n` rows, an index on `k` (INTEGER, prefixed) and on `s`
+/// (TEXT, no prefix); `SLOT`, an index's entries read against the same rows walked; `KEY`, a
+/// held table's key of 100 to `n` rows made and searched, INTEGER and TEXT, each in rows walked
+/// a comparison; `KEPT`, a lookup answered from the rows kept, `q`'s `n` rows each looking up
+/// one row of `p` by one value.
+fn prices_eight(n: u64) {
+    let (dir, magoi, db) = system_six(&format!("eight-prices-{n}"));
+    let mut tx = db.begin().unwrap();
+    let columns = [int("id"), int("k"), Column::new("s", Type::Text).not_null()];
+    let indexes = [
+        Index::primary("p_pkey", &["id"]),
+        Index::new("p_k", &["k"]),
+        Index::new("p_s", &["s"]),
+    ];
+    let shuffled = |i: u64| i * 7_919 % n + 1;
+    let rows = (1..=n).map(|i| {
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer(shuffled(i) as i64),
+            Value::Text(format!("v{:010}", shuffled(i))),
+        ]
+    });
+    let def = TableDef {
+        name: "p",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    let columns = [int("id"), int("one")];
+    let indexes = [Index::primary("q_pkey", &["id"])];
+    let rows = (1..=n).map(|i| vec![Value::Integer(i as i64), Value::Integer(1)]);
+    let def = TableDef {
+        name: "q",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+    println!();
+    println!("== part eight, the prices, {n} rows");
+    let unit = unit_six(&db, "p", n);
+    let tx = db.begin().unwrap();
+    let p = tx.table("p").unwrap().unwrap();
+    for index in ["p_k", "p_s"] {
+        let entry = (0..3)
+            .map(|_| {
+                let started = Instant::now();
+                let ids = tx
+                    .index_range(&p, index, Bound::Unbounded, Bound::Unbounded)
+                    .unwrap()
+                    .count();
+                assert_eq!(ids as u64, n);
+                started.elapsed() / n as u32
+            })
+            .min()
+            .unwrap();
+        println!(
+            "   SLOT, {index}: an entry {entry:?}, {:.3} rows walked",
+            entry.as_secs_f64() / unit.as_secs_f64()
+        );
+    }
+    let collations = tx.db().collations();
+    let held: Vec<Vec<Value>> = tx.rows(&p, 0).unwrap().map(|r| r.unwrap().1).collect();
+    let mut m = 100;
+    while m <= n {
+        for (column, name) in [(1, "INTEGER"), (2, "TEXT")] {
+            let rows = &held[..m as usize];
+            let log = (m as f64).log2();
+            let started = Instant::now();
+            let mut places: Vec<usize> = (0..rows.len()).collect();
+            places.sort_by(|&a, &b| {
+                collations
+                    .compare(None, &rows[a][column], &rows[b][column])
+                    .unwrap()
+            });
+            let made = started.elapsed();
+            let started = Instant::now();
+            let mut found = 0;
+            for row in rows {
+                let value = &row[column];
+                let order = |&p: &usize| collations.compare(None, &rows[p][column], value).unwrap();
+                let from = places.partition_point(|p| order(p).is_lt());
+                let to = places.partition_point(|p| !order(p).is_gt());
+                found += to - from;
+            }
+            let probed = started.elapsed();
+            assert_eq!(found as u64, m);
+            let walked =
+                |d: Duration, comparisons: f64| d.as_secs_f64() / comparisons / unit.as_secs_f64();
+            println!(
+                "   KEY, {m} rows, {name}: made {:.3}, a probe {:.3} rows walked a comparison",
+                walked(made, m as f64 * log),
+                walked(probed, m as f64 * 2.0 * log),
+            );
+        }
+        m *= 10;
+    }
+    drop(tx);
+    let text = "SELECT count(*) FROM q JOIN p ON p.id = q.one";
+    // `p` looked up for each of `q`'s rows, the loops as written, kept and not.
+    let looked_up = |name: &str, new_reads: NewReads| {
+        WaySix::new(
+            name,
+            Choices {
+                order: LoopOrder::Written,
+                reads: Reads::Lookups,
+                new_reads: Some(new_reads),
+                ..Choices::default()
+            },
+        )
+    };
+    let ways = [
+        looked_up("kept forced", reads_but(|r| r.margin = false)),
+        looked_up("kept off", reads_but(|r| r.kept = false)),
+    ];
+    measure_six(&db, "KEPT: every lookup of one value", text, &ways, unit);
+    measure_six(
+        &db,
+        "KEPT: the outer rows alone",
+        "SELECT count(*) FROM q",
+        &[WaySix::chosen()],
+        unit,
+    );
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part eight A's tables at `n` rows: `t` (`u1` a shuffle of the ids, `u100` 100 rows a value,
+/// `s` `u1`'s text), an index on each; `tn`, the same rows and no index but its key's; and for
+/// each outer size `m` from 100 to `n` by tens, `o{m}` (`v1` a value of `u1`, `v100` of `u100`,
+/// `p` a pattern of `s` with its stem, `r1`, `r2`, `r10` and `r1000` taking each value of `u1`
+/// that many times).
+fn load_eight(db: &Db<LocalConnector>, n: u64) -> Vec<u64> {
+    let mut tx = db.begin().unwrap();
+    let shuffled = |i: u64, m: u64| i * 7_919 % m + 1;
+    let hundreds = (n / 100).max(1);
+    for (name, indexed) in [("t", true), ("tn", false)] {
+        let columns = [
+            int("id"),
+            int("u1"),
+            int("u100"),
+            Column::new("s", Type::Text).not_null(),
+        ];
+        let mut indexes = vec![Index::primary(format!("{name}_pkey"), &["id"])];
+        if indexed {
+            indexes.push(Index::new("t_u1", &["u1"]));
+            indexes.push(Index::new("t_u100", &["u100"]));
+            indexes.push(Index::new("t_s", &["s"]));
+        }
+        let rows = (1..=n).map(|i| {
+            vec![
+                Value::Integer(i as i64),
+                Value::Integer(shuffled(i, n) as i64),
+                Value::Integer((i % hundreds + 1) as i64),
+                Value::Text(format!("v{:010}", shuffled(i, n))),
+            ]
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    let mut sizes = Vec::new();
+    let mut m = 100;
+    while m <= n {
+        sizes.push(m);
+        let columns = [
+            int("id"),
+            int("v1"),
+            int("v100"),
+            Column::new("p", Type::Text).not_null(),
+            int("r1"),
+            int("r2"),
+            int("r10"),
+            int("r1000"),
+        ];
+        let indexes = [Index::primary(format!("o{m}_pkey"), &["id"])];
+        let rows = (1..=m).map(|i| {
+            let v = shuffled(i * 13, n);
+            let per = |times: u64| shuffled((i - 1) / times + 1, n);
+            vec![
+                Value::Integer(i as i64),
+                Value::Integer(v as i64),
+                Value::Integer((v % hundreds + 1) as i64),
+                Value::Text(format!("v{:010}%", v)),
+                Value::Integer(per(1) as i64),
+                Value::Integer(per(2) as i64),
+                Value::Integer(per(10) as i64),
+                Value::Integer(per(1_000) as i64),
+            ]
+        });
+        let name = format!("o{m}");
+        let def = TableDef {
+            name: &name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+        m *= 10;
+    }
+    tx.commit().unwrap();
+    sizes
+}
+
+/// Part eight A at `n` rows, analysed or not (`docs/sql-new-reads-plan.md`, section 19): a
+/// join on a column with no index (`tn`), 1 and 100 matches an outer row, keyed and not; the
+/// same against the lookup where an index is there (`t`), the outer rows from 100 to all of
+/// the table, where the keyed hold takes over; the three new values, each as a lookup and as
+/// a key; a lookup kept at 1, 2, 10 and 1,000 outer rows a value; and, at the end, part four's
+/// statements and part seven B's rule 14 forms again, with the key and without (section 15).
+fn eight_a(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
+    let label = if analysed { "analysed" } else { "not analysed" };
+    let (dir, magoi, db) = system_six(&format!("eight-a-{n}-{label}"));
+    let started = Instant::now();
+    let sizes = load_eight(&db, n);
+    if analysed {
+        analyze_six(&db);
+    }
+    println!();
+    println!(
+        "== part eight, A, {n} rows, {label}, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "t", n);
+    let keyed = || {
+        ways_eight(&[
+            ("keys off", reads_but(|r| r.keyed = false)),
+            (
+                "keys over lookups off",
+                reads_but(|r| r.keyed_over_lookup = false),
+            ),
+        ])
+    };
+    if runs("keyed") {
+        for &m in &sizes {
+            for column in ["1", "100"] {
+                let text =
+                    format!("SELECT count(*) FROM o{m} o JOIN tn t ON t.u{column} = o.v{column}");
+                let label = format!("keyed, {m} outer rows, {column} a row, no index");
+                measure_six(&db, &label, &text, &keyed(), unit);
+            }
+        }
+    }
+    if runs("lookup") {
+        for &m in &sizes {
+            for column in ["1", "100"] {
+                let text =
+                    format!("SELECT count(*) FROM o{m} o JOIN t ON t.u{column} = o.v{column}");
+                let label = format!("lookup or keyed, {m} outer rows, {column} a row");
+                measure_six(&db, &label, &text, &keyed(), unit);
+            }
+        }
+    }
+    if runs("values") {
+        let values = || {
+            ways_eight(&[
+                ("values off", reads_but(|r| r.values = false)),
+                ("scan held off", reads_but(|r| r.hold_scan = false)),
+            ])
+        };
+        for &m in sizes.iter().filter(|&&m| m <= 10_000) {
+            for table in ["t", "tn"] {
+                for (form, on) in [
+                    ("an expression", "t.u1 = o.v1 + 1".to_string()),
+                    (
+                        "a correlated scalar subquery",
+                        format!("t.u1 = (SELECT max(z.v1) FROM o{m} z WHERE z.id = o.id)"),
+                    ),
+                    ("a LIKE's stem", "t.s LIKE o.p".to_string()),
+                ] {
+                    let text = format!("SELECT count(*) FROM o{m} o JOIN {table} t ON {on}");
+                    let label = format!("value, {form}, {m} outer rows, {table}");
+                    measure_six(&db, &label, &text, &values(), unit);
+                }
+            }
+        }
+    }
+    if runs("kept") {
+        let kept = || {
+            ways_eight(&[
+                ("kept forced", reads_but(|r| r.margin = false)),
+                ("kept from off", reads_but(|r| r.kept_from = false)),
+                ("kept off", reads_but(|r| r.kept = false)),
+            ])
+        };
+        let m = *sizes.last().expect("a size");
+        for per in ["1", "2", "10", "1000"] {
+            let text = format!("SELECT count(*) FROM o{m} o JOIN t ON t.u1 = o.r{per}");
+            let label = format!("kept, {m} outer rows, {per} a value");
+            measure_six(&db, &label, &text, &kept(), unit);
+        }
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part four's statements again (`docs/sql-new-reads-plan.md`, section 15), on its tables of
+/// `n` users and `ratio` times as many orders, analysed: as chosen, with no set keyed, with
+/// the plan's reads off, each made a join (`Weigh::Always`) with the key and without, by the
+/// estimate (`Weigh::Chosen`), and as it is (`Weigh::Never`).
+fn eight_four(n: u64, ratio: u64) {
+    use crate::sql::plan::Weigh;
+    let (dir, magoi, db) = system_six(&format!("eight-four-{n}-{ratio}"));
+    let started = Instant::now();
+    load_four(&db, n, ratio);
+    let mut tx = db.begin().unwrap();
+    let oi = tx.table("oi").unwrap().unwrap();
+    tx.create_index(&oi, &Index::new("oi_v", &["v"])).unwrap();
+    tx.commit().unwrap();
+    analyze_six(&db);
+    println!();
+    println!(
+        "== part eight, part four's tables, u of {n} rows, o and oi of {} rows, in {:?}",
+        n * ratio,
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "o", n * ratio);
+    let weigh = |name: &str, weigh: Weigh, new_reads: NewReads| {
+        WaySix::new(
+            name,
+            Choices {
+                weigh: Some(weigh),
+                new_reads: Some(new_reads),
+                ..Choices::default()
+            },
+        )
+    };
+    let unkeyed = reads_but(|r| r.keyed = false);
+    let only = std::env::var("SQL_COSTS_FORMS").ok();
+    for (label, text) in statements_four() {
+        if only.as_ref().is_some_and(|o| !label.contains(o.as_str())) {
+            continue;
+        }
+        let mut ways = ways_eight(&[("keys off", unkeyed)]);
+        ways.push(weigh("set (Always)", Weigh::Always, NewReads::ALL));
+        ways.push(weigh("set (Always), keys off", Weigh::Always, unkeyed));
+        ways.push(weigh("estimate (Chosen)", Weigh::Chosen, NewReads::ALL));
+        ways.push(weigh("runs (Never)", Weigh::Never, NewReads::ALL));
+        let kept = match label.contains("few values") && !label.contains("one outer") {
+            true => 10.0 / n as f64,
+            false => 1.0,
+        };
+        measure_six_within(&db, &label, &text, &ways, unit, kept);
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part seven B's rule 14 forms again (`docs/sql-new-reads-plan.md`, section 15), on its
+/// tables of `n` rows, analysed or not: as chosen, with no set keyed, with the plan's reads off,
+/// with rule 14 as it was, and with a select item's subquery made a join wherever it can be
+/// (`InOrder::runs_expected` off).
+fn eight_rule14(n: u64, analysed: bool) {
+    let label = if analysed { "analysed" } else { "not analysed" };
+    let (dir, magoi, db) = system_six(&format!("eight-rule14-{n}-{label}"));
+    let started = Instant::now();
+    load_seven_b(&db, n);
+    if analysed {
+        analyze_six(&db);
+    }
+    println!();
+    println!(
+        "== part eight, rule 14 again, {n} rows, {label}, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "lines", n);
+    let wanted = std::env::var("SQL_COSTS_FORMS").ok();
+    let wanted = |form: &str| {
+        wanted
+            .as_deref()
+            .is_none_or(|w| w.split('|').any(|f| f == form))
+    };
+    let in_order = |name: &str, in_order: InOrder| {
+        WaySix::new(
+            name,
+            Choices {
+                in_order: Some(in_order),
+                ..Choices::default()
+            },
+        )
+    };
+    for key in ["s", "u"] {
+        for column in ["r", "q"] {
+            for limit in [1, 10, 1_000] {
+                for (form, text) in rule14_forms(key, column, limit) {
+                    if !wanted(form) {
+                        continue;
+                    }
+                    let mut ways = ways_eight(&[("keys off", reads_but(|r| r.keyed = false))]);
+                    ways.push(in_order(
+                        "rule as it was",
+                        all_but(|o| o.sorted_blocks = false),
+                    ));
+                    ways.push(in_order(
+                        "runs expected off",
+                        all_but(|o| o.runs_expected = false),
+                    ));
+                    let label = format!("rule 14, {form}, keys {key}, by {column}, LIMIT {limit}");
+                    measure_six(&db, &label, &text, &ways, unit);
+                }
+            }
+        }
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part eight (`docs/sql-new-reads-plan.md`, section 19): the prices and A, before gate 1.
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-new-reads-plan.md, section 19"]
+fn sql_costs_part_eight() {
+    let list = |name: &str, default: &str| -> Vec<u64> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_string())
+            .split(',')
+            .map(|s| s.trim().parse().unwrap())
+            .collect()
+    };
+    let sizes = list("SQL_COSTS_ROWS", "100000,1000000");
+    let users = list("SQL_COSTS_USERS", "1000,100000");
+    let ratios = list("SQL_COSTS_RATIOS", "10,100");
+    let named = |name: &str, group: &str| {
+        std::env::var(name)
+            .ok()
+            .is_none_or(|o| o.split(',').any(|g| g == group))
+    };
+    let only = |group: &str| named("SQL_COSTS_ONLY", group);
+    let runs = |group: &str| named("SQL_COSTS_EIGHT", group);
+    for &n in &sizes {
+        if runs("prices") {
+            prices_eight(n);
+        }
+        for (analysed, group) in [(false, "guessed"), (true, "analysed")] {
+            if !only(group) {
+                continue;
+            }
+            if ["keyed", "lookup", "values", "kept"]
+                .iter()
+                .any(|g| runs(g))
+            {
+                eight_a(n, analysed, &runs);
+            }
+            if runs("rule14") {
+                eight_rule14(n, analysed);
+            }
+        }
+    }
+    if runs("four") {
+        for &n in &users {
+            for &ratio in &ratios {
+                if n * ratio <= 10_000_000 {
+                    eight_four(n, ratio);
+                }
+            }
+        }
+    }
+}
+
+// Part eight B (`docs/sql-new-reads-plan.md`, section 19), before gate 2. Run by hand on the
+// laptop server in a release build, after part A and gate 1:
+//
+// ```text
+// SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_eight_b -- --ignored --nocapture
+// ```
+//
+// `SQL_COSTS_ROWS` the rows (default `100000,300000,1000000,3000000`; the batches at each, the
+// rest at 100,000 and 1,000,000), `SQL_COSTS_ONLY` `analysed` or `guessed` for one of the two,
+// `SQL_COSTS_EIGHT` the groups (`batched`, `kept`, `stems`, `hops`, `or`, `and`, `skip`,
+// `alone`, `named`; every one by default), `SQL_COSTS_BATCH_ROWS` the most outer rows of a batch swept beside
+// `BATCH_ROWS` (default `64,256,4096,16384`; `none` for no sweep).
+
+/// Part eight B's tables at `n` rows: `b`, its key `id`; `x` and `y` two shuffles of the ids,
+/// independent, and `z` going with `x` (`x` plus a little); `g5`, `g1k` and `g100k` of 5, 1,000
+/// and 100,000 values, each first in an index beside `k`, a shuffle of the ids; `h` the id over
+/// 100 (100 rows a value); `nul` NULL in every other row, else `x`; `w` a shuffle of the ids
+/// with no index; indexes on `x`, `y`, `z`, `h` and `nul`. `o_id` and `o_rand`, 10,000 outer rows each, their `r` the ids of `b` in id
+/// order and at random, and `r100` a value of `h`. `bl`, `n / 10` rows, a large TEXT `doc` in
+/// each, nothing indexed but its key and `x`. Gate 1's two (the user's decisions): `ok`, 10,000
+/// outer rows, and `oks`, 1,000, their `k{per}` a value of `b.x` each `per` times, not side by
+/// side (the row's id modulo the values), each indexed; and with `stems`, `bs`, `n` rows, `s`
+/// the text of a shuffle of the ids, indexed, and `ps{m}` of 100, 1,000 and 10,000 outer rows,
+/// `sel` a pattern of one row's `s` (its stem one row), `broad` its first eight characters
+/// (1,000 rows a stem), `none` its last four, no stem.
+fn load_eight_b(db: &Db<LocalConnector>, n: u64, stems: bool) {
+    let mut tx = db.begin().unwrap();
+    let shuffled = |i: u64, m: u64, by: u64| i * by % m + 1;
+    let columns = [
+        int("id"),
+        int("x"),
+        int("y"),
+        int("z"),
+        int("g5"),
+        int("g1k"),
+        int("g100k"),
+        int("k"),
+        int("h"),
+        Column::new("nul", Type::Integer),
+        int("w"),
+    ];
+    let indexes = [
+        Index::primary("b_pkey", &["id"]),
+        Index::new("b_x", &["x"]),
+        Index::new("b_y", &["y"]),
+        Index::new("b_z", &["z"]),
+        Index::new("b_g5", &["g5", "k"]),
+        Index::new("b_g1k", &["g1k", "k"]),
+        Index::new("b_g100k", &["g100k", "k"]),
+        Index::new("b_h", &["h"]),
+        Index::new("b_nul", &["nul"]),
+    ];
+    let rows = (1..=n).map(|i| {
+        let x = shuffled(i, n, 7_919);
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer(x as i64),
+            Value::Integer(shuffled(i, n, 104_729) as i64),
+            Value::Integer((x + i % 3) as i64),
+            Value::Integer((i % 5) as i64),
+            Value::Integer((i % 1_000) as i64),
+            Value::Integer((i % 100_000) as i64),
+            Value::Integer(shuffled(i, n, 15_485_863) as i64),
+            Value::Integer((i / 100) as i64),
+            match i % 2 {
+                0 => Value::Null,
+                _ => Value::Integer(x as i64),
+            },
+            Value::Integer(shuffled(i, n, 1_299_709) as i64),
+        ]
+    });
+    let def = TableDef {
+        name: "b",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    for (name, random) in [("o_id", false), ("o_rand", true)] {
+        let columns = [int("id"), int("r"), int("r100")];
+        let indexes = [Index::primary(format!("{name}_pkey"), &["id"])];
+        let rows = (1..=10_000u64).map(|i| {
+            let r = match random {
+                true => shuffled(i, n, 7_919),
+                false => i * (n / 10_000).max(1),
+            };
+            vec![
+                Value::Integer(i as i64),
+                Value::Integer(r as i64),
+                Value::Integer((r / 100) as i64),
+            ]
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    for (name, m, pers) in [
+        ("ok", 10_000u64, &[1u64, 2, 10, 1_000][..]),
+        ("oks", 1_000, &[1, 2, 3][..]),
+    ] {
+        let mut columns = vec![int("id")];
+        let mut indexes = vec![Index::primary(format!("{name}_pkey"), &["id"])];
+        for per in pers {
+            let column = format!("k{per}");
+            indexes.push(Index::new(format!("{name}_{column}"), &[column.as_str()]));
+            columns.push(int(&column));
+        }
+        let rows = (1..=m).map(|i| {
+            let mut row = vec![Value::Integer(i as i64)];
+            for per in pers {
+                let values = (m / per).max(1);
+                row.push(Value::Integer(shuffled(i % values + 1, n, 7_919) as i64));
+            }
+            row
+        });
+        let def = TableDef {
+            name,
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+    }
+    if stems {
+        let text = |i: u64| format!("v{:010}", shuffled(i, n, 7_919));
+        let columns = [int("id"), Column::new("s", Type::Text).not_null()];
+        let indexes = [
+            Index::primary("bs_pkey", &["id"]),
+            Index::new("bs_s", &["s"]),
+        ];
+        let rows = (1..=n).map(|i| vec![Value::Integer(i as i64), Value::Text(text(i))]);
+        let def = TableDef {
+            name: "bs",
+            columns: &columns,
+            indexes: &indexes,
+        };
+        tx.load_table(&def, rows).unwrap();
+        for m in [100u64, 1_000, 10_000] {
+            let name = format!("ps{m}");
+            let columns = [
+                int("id"),
+                Column::new("sel", Type::Text).not_null(),
+                Column::new("broad", Type::Text).not_null(),
+                Column::new("none", Type::Text).not_null(),
+            ];
+            let indexes = [Index::primary(format!("{name}_pkey"), &["id"])];
+            let rows = (1..=m).map(|i| {
+                let s = text(i * 13 % n + 1);
+                vec![
+                    Value::Integer(i as i64),
+                    Value::Text(format!("{s}%")),
+                    Value::Text(format!("{}%", &s[..8])),
+                    Value::Text(format!("%{}", &s[s.len() - 4..])),
+                ]
+            });
+            let def = TableDef {
+                name: &name,
+                columns: &columns,
+                indexes: &indexes,
+            };
+            tx.load_table(&def, rows).unwrap();
+        }
+    }
+    let columns = [
+        int("id"),
+        int("x"),
+        Column::new("doc", Type::Text).not_null(),
+    ];
+    let indexes = [
+        Index::primary("bl_pkey", &["id"]),
+        Index::new("bl_x", &["x"]),
+    ];
+    let m = (n / 10).max(1);
+    let rows = (1..=m).map(|i| {
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer(shuffled(i, m, 7_919) as i64),
+            Value::Text(format!("{i:0>300}")),
+        ]
+    });
+    let def = TableDef {
+        name: "bl",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+}
+
+/// The most outer rows of a batch part eight B sweeps beside `BATCH_ROWS`
+/// (`SQL_COSTS_BATCH_ROWS`, default 64, 256, 4,096 and 16,384; `none` for none).
+fn batch_rows_swept() -> Vec<usize> {
+    match std::env::var("SQL_COSTS_BATCH_ROWS") {
+        Ok(rows) if rows.trim() == "none" => Vec::new(),
+        Ok(rows) => (rows.split(','))
+            .map(|r| r.trim().parse().expect("a number of rows"))
+            .collect(),
+        Err(_) => vec![64, 256, 4_096, 16_384],
+    }
+}
+
+/// Part eight B at `n` rows, analysed or not (`docs/sql-new-reads-plan.md`, section 19): a
+/// lookup batched and not, its outer rows in id order and at random, 1 and 100 rows a lookup,
+/// batched with `BATCH_ROWS` and with each size of [`batch_rows_swept`];
+/// a grouping by hops at 5, 1,000 and 100,000 groups; an `OR` of two indexes, each arm 1 in 10
+/// to 1 in 10,000 of the table; an `AND` of two, independent and going together; a skip past a
+/// column of 5, 1,000 and 100,000 values; an index alone, a tenth and all of a table, with and
+/// without NULLs; a table with a large value nothing names, read and held. Each as chosen, with
+/// its read or heuristic off, forced (the margin off), and with the plan's reads off.
+fn eight_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
+    let label = if analysed { "analysed" } else { "not analysed" };
+    let (dir, magoi, db) = system_six(&format!("eight-b-{n}-{label}"));
+    let started = Instant::now();
+    // The batches at every size; the rest at 100,000 and 1,000,000 rows.
+    let all_but_last = n <= 1_000_000 && n != 300_000;
+    load_eight_b(&db, n, all_but_last && runs("stems"));
+    if analysed {
+        analyze_six(&db);
+    }
+    println!();
+    println!(
+        "== part eight, B, {n} rows, {label}, loaded in {:?}",
+        started.elapsed()
+    );
+    let unit = unit_six(&db, "b", n);
+    let forced = || reads_but(|r| r.margin = false);
+    if runs("batched") {
+        let mut ways = ways_eight(&[
+            ("forced", reads_but(|r| (r.margin, r.kept) = (false, false))),
+            ("batch length off", reads_but(|r| r.batch_length = false)),
+            ("batched off", reads_but(|r| r.batched = false)),
+        ]);
+        // The outer table first and `b` looked up, batched and not, whatever the estimate
+        // chooses; batched, with each of the batch's most outer rows swept in place of
+        // `BATCH_ROWS` (section 19). Past `BATCH_IDS` ids a batch grows no more, so at 100 rows
+        // a lookup the sweep stops telling sizes apart at 256 rows.
+        for (name, batched) in [("looked up, batched", true), ("looked up, not", false)] {
+            let choices = Choices {
+                order: crate::sql::plan::LoopOrder::Written,
+                reads: crate::sql::plan::Reads::Lookups,
+                new_reads: Some(reads_but(|r| {
+                    (r.margin, r.kept, r.batched) = (false, false, batched)
+                })),
+                ..Choices::default()
+            };
+            if batched {
+                for rows in batch_rows_swept() {
+                    ways.push(WaySix {
+                        batch_rows: Some(rows),
+                        ..WaySix::new(&format!("batched, {rows} rows"), choices.clone())
+                    });
+                }
+            }
+            ways.push(WaySix::new(name, choices));
+        }
+        for outer in ["o_id", "o_rand"] {
+            for (per, on) in [("1", "b.id = o.r"), ("100", "b.h = o.r100")] {
+                let text = format!("SELECT sum(b.y) FROM {outer} o JOIN b ON {on}");
+                let label = format!("batched, {outer}, {per} a lookup");
+                measure_six(&db, &label, &text, &ways, unit);
+            }
+        }
+    }
+    // Gate 1's (the user's decisions): lookups kept by values not side by side, indexed and
+    // analysed, against the last key alone and neither, each a lookup of `b` (no held table
+    // keyed, which the estimate would take; the order written, the statistics read, which a
+    // given order ignores; and with no batch), so that `KEPT_FROM` is tried at 1, 2 and 3 a
+    // value within `KEPT_LOOKUPS` and past it; as chosen, and looked up with the defaults
+    // (where it may be batched). A read forced would gather no lengths, and keep none.
+    if runs("kept") && all_but_last {
+        let looked_up = |name: &str, batched: bool, change: fn(&mut NewReads)| {
+            WaySix::new(
+                name,
+                Choices {
+                    order: crate::sql::plan::LoopOrder::Written,
+                    statistics: Some(crate::sql::plan::Analysed::Read),
+                    new_reads: Some(reads_but(move |r| {
+                        r.keyed = false;
+                        r.batched = batched;
+                        change(r);
+                    })),
+                    ..Choices::default()
+                },
+            )
+        };
+        let ways = [
+            WaySix::chosen(),
+            looked_up("lookups", true, |_| {}),
+            looked_up("lookups, kept forced", false, |r| r.margin = false),
+            looked_up("lookups, last key", false, |r| r.kept_from = false),
+            looked_up("lookups, kept off", false, |r| r.kept = false),
+            WaySix::new(
+                "plan off",
+                Choices {
+                    new_reads: Some(NewReads::NONE),
+                    ..Choices::default()
+                },
+            ),
+        ];
+        for (outer, pers) in [
+            ("ok", &["1", "2", "10", "1000"][..]),
+            ("oks", &["1", "2", "3"]),
+        ] {
+            for per in pers {
+                let text = format!("SELECT sum(b.y) FROM {outer} o JOIN b ON b.x = o.k{per}");
+                let label = format!("kept, {outer}, {per} a value, not side by side");
+                measure_six(&db, &label, &text, &ways, unit);
+            }
+        }
+    }
+    // Gate 1's: a `LIKE`'s stem looked up, forced, beside the hold the estimate takes: a stem
+    // of one row, a broad one of 1,000 rows, and none (its lookup a scan, held or walked for
+    // each outer row: `hold_scan`), the last two at 100 and 1,000 outer rows.
+    if runs("stems") && all_but_last {
+        let looked_up = |name: &str, change: fn(&mut NewReads)| {
+            WaySix::new(
+                name,
+                Choices {
+                    order: crate::sql::plan::LoopOrder::Written,
+                    reads: crate::sql::plan::Reads::Lookups,
+                    new_reads: Some(reads_but(change)),
+                    ..Choices::default()
+                },
+            )
+        };
+        let mut ways = ways_eight(&[("values off", reads_but(|r| r.values = false))]);
+        ways.push(looked_up("looked up", |_| {}));
+        ways.push(looked_up("looked up, scan held off", |r| {
+            r.hold_scan = false
+        }));
+        // The broad stem and none, every pair tried in every way, at 100 and 1,000 outer rows
+        // alone: at 10,000 against 1,000,000 rows, 10^10 tries a way.
+        for m in [100, 1_000, 10_000] {
+            for pattern in ["sel", "broad", "none"] {
+                if m > 1_000 && pattern != "sel" {
+                    continue;
+                }
+                let text =
+                    format!("SELECT count(*) FROM ps{m} o JOIN bs t ON t.s LIKE o.{pattern}");
+                let label = format!("stem, {pattern}, {m} outer rows");
+                measure_six(&db, &label, &text, &ways, unit);
+            }
+        }
+    }
+    if runs("hops") && all_but_last {
+        let ways = ways_eight(&[
+            ("forced", forced()),
+            ("on trial off", reads_but(|r| r.on_trial = false)),
+            ("hops off", reads_but(|r| r.hops = false)),
+        ]);
+        for groups in ["g5", "g1k", "g100k"] {
+            let text = format!("SELECT {groups}, count(*) FROM b GROUP BY {groups}");
+            measure_six(&db, &format!("hops, {groups}"), &text, &ways, unit);
+        }
+    }
+    if runs("or") && all_but_last {
+        let ways = ways_eight(&[
+            ("forced", forced()),
+            ("or by cost off", reads_but(|r| r.or_by_cost = false)),
+            ("merged off", reads_but(|r| r.merged = false)),
+        ]);
+        for share in [10, 100, 1_000, 10_000] {
+            let at = (n / share).max(1);
+            let text = format!("SELECT sum(id) FROM b WHERE x <= {at} OR y <= {at}");
+            measure_six(&db, &format!("or, 1 in {share}"), &text, &ways, unit);
+        }
+    }
+    if runs("and") && all_but_last {
+        let ways = ways_eight(&[
+            ("forced", forced()),
+            ("met share off", reads_but(|r| r.met_share = false)),
+            ("merged off", reads_but(|r| r.merged = false)),
+        ]);
+        for share in [10, 100] {
+            let at = (n / share).max(1);
+            for (how, other) in [("independent", "y"), ("together", "z")] {
+                let text = format!("SELECT sum(id) FROM b WHERE x <= {at} AND {other} <= {at}");
+                let label = format!("and, {how}, 1 in {share}");
+                measure_six(&db, &label, &text, &ways, unit);
+            }
+        }
+    }
+    if runs("skip") && all_but_last {
+        let ways = ways_eight(&[
+            ("forced", forced()),
+            ("on trial off", reads_but(|r| r.on_trial = false)),
+            ("skipped off", reads_but(|r| r.skipped = false)),
+        ]);
+        for (values, index) in [("5", "g5"), ("1000", "g1k"), ("100000", "g100k")] {
+            let text = format!("SELECT sum(id) FROM b WHERE k = 7 AND {index} >= 0");
+            measure_six(&db, &format!("skip, {values} values"), &text, &ways, unit);
+        }
+    }
+    if runs("alone") && all_but_last {
+        let ways = ways_eight(&[("alone off", reads_but(|r| r.alone = false))]);
+        let tenth = (n / 10).max(1);
+        for (what, text) in [
+            (
+                "a tenth",
+                format!("SELECT sum(x) FROM b WHERE x <= {tenth}"),
+            ),
+            ("all", "SELECT sum(x) FROM b WHERE x >= 1".to_string()),
+            (
+                // Half its slots NULL: passed over by the range's search, which starts past
+                // them.
+                "a tenth, half NULL",
+                format!("SELECT sum(nul) FROM b WHERE nul <= {tenth}"),
+            ),
+            (
+                // The NULL point: held to NULL by its range, no row read.
+                "the NULLs",
+                "SELECT count(*) FROM b WHERE nul IS NULL".to_string(),
+            ),
+            (
+                "in order",
+                format!("SELECT x FROM b WHERE x <= {tenth} ORDER BY x"),
+            ),
+        ] {
+            measure_six(&db, &format!("alone, {what}"), &text, &ways, unit);
+        }
+    }
+    if runs("named") && all_but_last {
+        let ways = ways_eight(&[
+            ("named bytes off", reads_but(|r| r.named_bytes = false)),
+            ("named off", reads_but(|r| r.named = false)),
+        ]);
+        for (what, text) in [
+            ("read", "SELECT sum(x) FROM bl WHERE id >= 1".to_string()),
+            (
+                "held",
+                "SELECT count(*) FROM o_rand o JOIN bl ON bl.x + 0 = o.r".to_string(),
+            ),
+            // `b` held and keyed by `w`, one of its eleven columns named: past 524,288 rows
+            // held only at `NAMED_BYTES` a row.
+            (
+                "held, one column of eleven",
+                "SELECT count(*) FROM o_rand o JOIN b ON b.w = o.r".to_string(),
+            ),
+        ] {
+            measure_six(&db, &format!("named, {what}"), &text, &ways, unit);
+        }
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part eight B (`docs/sql-new-reads-plan.md`, section 19), before gate 2.
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-new-reads-plan.md, section 19"]
+fn sql_costs_part_eight_b() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "100000,300000,1000000,3000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let named = |name: &str, group: &str| {
+        std::env::var(name)
+            .ok()
+            .is_none_or(|o| o.split(',').any(|g| g == group))
+    };
+    let only = |group: &str| named("SQL_COSTS_ONLY", group);
+    let runs = |group: &str| named("SQL_COSTS_EIGHT", group);
+    for &n in &sizes {
+        for (analysed, group) in [(false, "guessed"), (true, "analysed")] {
+            if only(group) {
+                eight_b(n, analysed, &runs);
             }
         }
     }

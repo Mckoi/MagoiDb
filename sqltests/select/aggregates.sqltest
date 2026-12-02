@@ -187,3 +187,73 @@ test an-aggregate-written-twice {
         2, 4, 'c', 2
     }
 }
+
+# Counts and ends read from an index (docs/sql-new-reads-plan.md, section 9): the rows the
+# rows read and grouped give, over ties, NULLs, nocase, no row and every value NULL; the
+# row a `min` or a `max` shows the tied row of the lowest id (an index that orders the ties by
+# a later column turned away), or with no value the first row by id; a filter left that drops
+# the first of the ties.
+setup ends {
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase, c INTEGER, r REAL);
+    CREATE INDEX e_a ON e (a);
+    CREATE INDEX e_b ON e (b);
+    CREATE INDEX e_ca ON e (c, a);
+    INSERT INTO e VALUES (1, 3, 'x', 1, 1.0), (2, NULL, 'X', 1, NULL), (3, 3, 'y', 2, 2.0), (4, 1, NULL, NULL, 3.0), (5, 1, 'Y', 2, NULL), (6, NULL, 'a', 1, 0.0);
+}
+
+@setup ends
+test counts-and-ends-from-an-index {
+    SELECT count(*), count(a), count(b), min(a), max(a) FROM e;
+    @rows {
+        6, 4, 5, 1, 3
+    }
+    SELECT max(a), id FROM e;
+    @rows {
+        3, 1
+    }
+    SELECT min(a), id FROM e;
+    @rows {
+        1, 4
+    }
+    SELECT max(b), id FROM e;
+    @rows {
+        'y', 3
+    }
+    SELECT min(b), id FROM e;
+    @rows {
+        'a', 6
+    }
+    SELECT count(*), min(a), max(a) FROM e WHERE a > 5;
+    @rows {
+        0, NULL, NULL
+    }
+    SELECT max(a), id FROM e WHERE a IS NULL;
+    @rows {
+        NULL, 2
+    }
+    SELECT max(a), id FROM e WHERE r > 1.0;
+    @rows {
+        3, 3
+    }
+    SELECT max(a), min(a) FROM e WHERE c = 1;
+    @rows {
+        3, 3
+    }
+    SELECT min(a), id FROM e WHERE c = 1;
+    @rows {
+        3, 1
+    }
+    SELECT count(*), count(a) FROM e WHERE c = 2;
+    @rows {
+        2, 2
+    }
+    # Ties of `c` in `e_ca` ordered by `a`, not by row id: the row of the lowest id shown.
+    SELECT min(c), id FROM e;
+    @rows {
+        1, 1
+    }
+    SELECT max(c), id FROM e;
+    @rows {
+        2, 3
+    }
+}

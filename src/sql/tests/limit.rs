@@ -209,12 +209,14 @@ fn the_read_stops_at_the_rows_wanted() {
     assert_eq!(counted("SELECT id FROM t LIMIT 3 OFFSET 2", 16), (0, 5));
     // `a = 0` keeps one row in four.
     assert_eq!(counted("SELECT id FROM t WHERE a = 0 LIMIT 2", 16), (0, 5));
+    // `a` named beside `id`, so that the key's read reads its rows, not its entries alone
+    // (`docs/sql-new-reads-plan.md`, section 14).
     assert_eq!(
-        counted("SELECT id FROM t WHERE id >= 10 LIMIT 3", 0),
+        counted("SELECT id, a FROM t WHERE id >= 10 LIMIT 3", 0),
         (3, 0)
     );
     assert_eq!(
-        counted("SELECT id FROM t WHERE id >= 10 LIMIT 3", u64::MAX),
+        counted("SELECT id, a FROM t WHERE id >= 10 LIMIT 3", u64::MAX),
         (0, 3)
     );
     assert_eq!(counted("SELECT id FROM t LIMIT 0", 16), (0, 0));

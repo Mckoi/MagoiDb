@@ -55,11 +55,13 @@ use super::expr::eval::{Env, eval, is_true};
 use super::names;
 use super::plan::index::{Made, Template, ranges_for};
 use super::plan::{
-    Access, Explain, Fill, Ids, Key, Node, Output, Plan, Range, Rows, Source, Step, Window,
+    Access, Alone, As, Explain, Fill, Ids, Key, Merged, Node, Output, Plan, Range, Rows, Skipped,
+    Source, Step, Target, Window,
 };
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
-use crate::model::tables::{self, Table, TableDef, Tx, Value};
+use crate::model::tables::{self, Chosen, Table, TableDef, Tx, Value};
+use std::sync::Arc;
 use subquery::Runner;
 
 /// How many times fewer than the rows a walk would pass the ids gathered must be for each
@@ -190,7 +192,7 @@ pub(super) fn run_held<C: Connector>(
                 order: &order,
                 window,
             };
-            update(tx, &table.0, &read, &set, limits)
+            update(tx, &table, &read, &set, limits)
         }
         Node::Delete {
             table,
@@ -207,7 +209,7 @@ pub(super) fn run_held<C: Connector>(
                 order: &order,
                 window,
             };
-            delete(tx, &table.0, &read, limits)
+            delete(tx, &table, &read, limits)
         }
         Node::Nothing => Ok(ResultSet::empty()),
     }
@@ -428,13 +430,13 @@ fn keeps_nested(conjunct: &Bound, row: &[Value], env: &Env<'_>) -> Result<bool, 
 /// against the row as read, every subquery run; then one `Tx::update_rows`.
 fn update<C: Connector>(
     tx: &mut Tx<C>,
-    table: &Table,
+    Target(table, named): &Target,
     read: &Read<'_>,
     set: &[(String, Bound)],
     limits: Limits,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
-    let source = Source::Table(table.clone(), None);
+    let source = Source::Table(table.clone(), named.clone());
     let runner = Runner::new(tx, limits);
     let env = runner.env();
     taken(tx, &source, read, &env, |id, row| {
@@ -458,12 +460,12 @@ fn update<C: Connector>(
 /// `Tx::delete_rows`.
 fn delete<C: Connector>(
     tx: &mut Tx<C>,
-    table: &Table,
+    Target(table, named): &Target,
     read: &Read<'_>,
     limits: Limits,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
-    let source = Source::Table(table.clone(), None);
+    let source = Source::Table(table.clone(), named.clone());
     let runner = Runner::new(tx, limits);
     taken(tx, &source, read, &runner.env(), |id, _row| {
         gathered.push(id.expect("a table's rows have ids"));
@@ -608,7 +610,7 @@ fn read<C: Connector>(
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     match (source, access) {
-        (Source::Table(table, _), Access::Scan) => scan(tx, table, each)?,
+        (Source::Table(table, alias), Access::Scan) => scan(tx, (table, alias), each)?,
         (Source::System(table, _), Access::Scan) => {
             let schemas = names::schemas(tx, *table)?;
             for row in table.rows(&schemas) {
@@ -626,28 +628,237 @@ fn read<C: Connector>(
             }
         }
         (
-            Source::Table(table, _),
+            Source::Table(table, alias),
             Access::Index {
                 index, ranges, ids, ..
             },
-        ) => read_index(tx, table, index, ranges, *ids, factor, None, each)?,
+        ) => read_index(tx, (table, alias), index, ranges, *ids, factor, None, each)?,
         (
-            Source::Table(table, _),
+            Source::Table(table, alias),
             Access::Made {
                 index, values, ids, ..
             },
         ) => match made(tx, table, index, values, &[], env)? {
             Made::Nothing => {}
-            Made::Scan => scan(tx, table, each)?,
+            Made::Scan => scan(tx, (table, alias), each)?,
             Made::Ranges(ranges) => {
-                read_index(tx, table, index, &ranges, *ids, factor, None, each)?
+                read_index(tx, (table, alias), index, &ranges, *ids, factor, None, each)?
             }
         },
-        (Source::System(..) | Source::Derived(_), Access::Index { .. } | Access::Made { .. }) => {
+        // Handed on whole, by reference, so that this frame holds no slot of it.
+        (Source::Table(table, alias), Access::Merged(merged)) => {
+            return read_merged(tx, (table, alias), merged, factor, &mut each);
+        }
+        (Source::Table(table, alias), Access::Skipped(skipped)) => {
+            return read_skipped(tx, (table, alias), skipped, factor, &mut each);
+        }
+        (
+            Source::System(..) | Source::Derived(_),
+            Access::Index { .. } | Access::Made { .. } | Access::Merged(_) | Access::Skipped(_),
+        ) => {
             unreachable!("a system table and a subquery in FROM have no index")
         }
     }
     Ok(())
+}
+
+/// The rows of a merged read of `table` (`docs/sql-new-reads-plan.md`, section 11): the ids
+/// [`merged_ids`] gives, read as [`read_index`] reads `Sorted` ids, by id or by a walk as
+/// [`by_id`] says of their span and the factor of the table's length. Not inlined, so that
+/// the frame of [`read`], under a subquery's run at every level, does not hold it.
+#[inline(never)]
+fn read_merged<C: Connector>(
+    tx: &Tx<C>,
+    (table, alias): (&Table, &As),
+    merged: &Merged,
+    factor: Factor,
+    each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    let (ids, span) = merged_ids(tx, table, merged)?;
+    let fetch = Fetch::of(table, alias);
+    read_sorted(
+        tx,
+        &fetch,
+        &merged.parts[0].index,
+        (ids, span),
+        factor,
+        each,
+    )
+}
+
+/// The rows of an index of `table` read past its first column (`docs/sql-new-reads-plan.md`,
+/// section 12): the ids [`skipped_ids`] gives, read as `Sorted` ids; past its budget, a scan.
+/// Not inlined.
+#[inline(never)]
+fn read_skipped<C: Connector>(
+    tx: &Tx<C>,
+    (table, alias): (&Table, &As),
+    skipped: &Skipped,
+    factor: Factor,
+    each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    match skipped_ids(tx, table, skipped)? {
+        Some(ids) => read_sorted(
+            tx,
+            &Fetch::of(table, alias),
+            &skipped.index,
+            ids,
+            factor,
+            each,
+        ),
+        None => scan(tx, (table, alias), each),
+    }
+}
+
+/// The ids of an index of `table` read past its first column (`docs/sql-new-reads-plan.md`,
+/// section 12): from the index's start, the first slot past the last value of its first
+/// column gives the next value (a hop; its entry's value, or where its prefix does not give it
+/// its row read by id; NULL a value), and the ranges of
+/// the later columns under that value their ids; in row id order, with their span. `None`
+/// where a hop is past the budget. Under the tests' one-row budget, the budget is one hop.
+/// Not inlined.
+#[inline(never)]
+pub(super) fn skipped_ids<C: Connector>(
+    tx: &Tx<C>,
+    table: &Table,
+    skipped: &Skipped,
+) -> Result<Option<(Vec<u64>, Span)>, Error> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let index = skipped.index.as_str();
+    let ix = (table.indexes())
+        .find(|ix| ix.name() == index)
+        .expect("the plan's index is the table's");
+    // Its first column alone, read for each hop.
+    let first =
+        (table.choose(&[ix.columns()[0].as_str()])).expect("an index's column is the table's");
+    let budget = skipped.budget;
+    #[cfg(test)]
+    let budget = match order::budget::one_row() {
+        true => Some(1),
+        false => budget,
+    };
+    // A bound of the later columns under `value`.
+    let under = |value: &Value, end: &ops::Bound<Vec<Value>>| match end {
+        Unbounded => Included(vec![value.clone()]),
+        Included(key) => Included([vec![value.clone()], key.clone()].concat()),
+        Excluded(key) => Excluded([vec![value.clone()], key.clone()].concat()),
+    };
+    let mut ids = Vec::new();
+    let mut from: ops::Bound<Vec<Value>> = Unbounded;
+    let mut hops = 0u64;
+    loop {
+        let lower = from.as_ref().map(Vec::as_slice);
+        let Some(entry) = tx.index_entries(table, index, lower, Unbounded)?.next() else {
+            break;
+        };
+        if budget.is_some_and(|budget| hops >= budget) {
+            return Ok(None);
+        }
+        hops += 1;
+        // The entry's value where its prefix gives it (`docs/sql-new-reads-plan.md`, section
+        // 14), else its row's.
+        let value = match entry? {
+            (_, Some(value)) => value,
+            (id, None) => {
+                note::by_id();
+                let row = tx.get_of(table, &first, id)?.ok_or_else(|| no_row(table))?;
+                row.into_iter().next().expect("one column chosen")
+            }
+        };
+        for range in &skipped.ranges {
+            let (lower, upper) = (under(&value, &range.from), under(&value, &range.to));
+            let lower = lower.as_ref().map(Vec::as_slice);
+            let upper = upper.as_ref().map(Vec::as_slice);
+            for id in tx.index_range(table, index, lower, upper)? {
+                ids.push(id?);
+            }
+        }
+        from = Excluded(vec![value]);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut span = Span::default();
+    for &id in &ids {
+        span.take(id);
+    }
+    Ok(Some((ids, span)))
+}
+
+/// The rows of `ids`, sorted, of `table`, gathered through `index`, `span` their span: read
+/// each by its id or by a walk, as [`by_id`] says of their span and the factor of the table's
+/// length.
+fn read_sorted<C: Connector>(
+    tx: &Tx<C>,
+    fetch: &Fetch<'_>,
+    index: &str,
+    (ids, span): (Vec<u64>, Span),
+    factor: Factor,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let table = fetch.table;
+    let length = tx.index_len(table, index)?;
+    let factor = factor.at(length);
+    if by_id(ids.len() as u64, span.walked(length, factor), factor) {
+        for id in ids {
+            if each(Some(id), fetch.get(tx, id)?)?.is_break() {
+                break;
+            }
+        }
+        Ok(())
+    } else {
+        walk(fetch.rows(tx, ids[0])?, &ids, table, each)
+    }
+}
+
+/// The ids of a merged read of `table` (`docs/sql-new-reads-plan.md`, section 11): each
+/// part's ranges' ids gathered and sorted, then met (those every part gives) or joined (those
+/// any part gives), an id that comes twice dropped; in row id order, with their span. Not
+/// inlined.
+#[inline(never)]
+pub(super) fn merged_ids<C: Connector>(
+    tx: &Tx<C>,
+    table: &Table,
+    merged: &Merged,
+) -> Result<(Vec<u64>, Span), Error> {
+    let mut lists: Vec<Vec<u64>> = Vec::with_capacity(merged.parts.len());
+    for part in &merged.parts {
+        let mut ids = Vec::new();
+        for range in &part.ranges {
+            let (from, to) = bounds(range);
+            for id in tx.index_range(table, &part.index, from, to)? {
+                ids.push(id?);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        // Met, one part that gives nothing gives nothing.
+        if merged.all && ids.is_empty() {
+            return Ok((Vec::new(), Span::default()));
+        }
+        lists.push(ids);
+    }
+    let ids = match merged.all {
+        true => {
+            lists.sort_by_key(Vec::len);
+            let (first, rest) = lists.split_first_mut().expect("a merged read has parts");
+            first.retain(|id| rest.iter().all(|list| list.binary_search(id).is_ok()));
+            std::mem::take(first)
+        }
+        false => {
+            let mut ids: Vec<u64> = lists.concat();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+    };
+    let mut span = Span::default();
+    for &id in &ids {
+        span.take(id);
+    }
+    Ok((ids, span))
 }
 
 /// The rows of `source`, a table of the partition, that `access`, a scan or an index's
@@ -664,28 +875,39 @@ pub(super) fn read_passing<C: Connector>(
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
     match (source, access) {
-        (Source::Table(table, _), Access::Scan) => scan(tx, table, |id, row| match id {
-            Some(id) if passed.contains(&id) => Ok(ControlFlow::Continue(())),
-            _ => each(id, row),
-        }),
+        (Source::Table(table, alias), Access::Scan) => {
+            scan(tx, (table, alias), |id, row| match id {
+                Some(id) if passed.contains(&id) => Ok(ControlFlow::Continue(())),
+                _ => each(id, row),
+            })
+        }
         (
-            Source::Table(table, _),
+            Source::Table(table, alias),
             Access::Index {
                 index, ranges, ids, ..
             },
-        ) => read_index(tx, table, index, ranges, *ids, factor, Some(passed), each),
+        ) => read_index(
+            tx,
+            (table, alias),
+            index,
+            ranges,
+            *ids,
+            factor,
+            Some(passed),
+            each,
+        ),
         _ => unreachable!("a read that carries on is a table's scan or an index's ranges"),
     }
 }
 
-/// Every row of `table` in row id order, each given to `each` until it answers
-/// [`ControlFlow::Break`].
+/// Every row of `table` in row id order, read as `alias` says ([`Fetch`]), each given to
+/// `each` until it answers [`ControlFlow::Break`].
 fn scan<C: Connector>(
     tx: &Tx<C>,
-    table: &Table,
+    (table, alias): (&Table, &As),
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
-    for item in tx.rows(table, 0)? {
+    for item in Fetch::of(table, alias).rows(tx, 0)? {
         let (id, values) = item?;
         note::walked();
         if each(Some(id), values)?.is_break() {
@@ -710,7 +932,7 @@ pub(super) fn made<C: Connector>(
         .find(|ix| ix.name() == index)
         .expect("the plan's index is the table's");
     let mut length = || Ok(tx.index_len(table, index)?);
-    ranges_for(ix, table.columns(), values, row, env, &mut length)
+    ranges_for(ix, table.columns(), values, row, env, &mut length, &[])
 }
 
 /// The rows of the ranges of `index`, which never overlap, so that no id comes twice:
@@ -727,7 +949,7 @@ pub(super) fn made<C: Connector>(
 #[allow(clippy::too_many_arguments)]
 fn read_index<C: Connector>(
     tx: &Tx<C>,
-    table: &Table,
+    (table, alias): (&Table, &As),
     index: &str,
     ranges: &[Range],
     ids: Ids,
@@ -735,6 +957,10 @@ fn read_index<C: Connector>(
     passed: Option<&std::collections::BTreeSet<u64>>,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
+    let fetch = Fetch::of(table, alias);
+    if let Some(alone) = fetch.alone(index) {
+        return read_alone(tx, (&fetch, alone), ranges, ids, passed, each);
+    }
     if let Ids::InIndexOrder | Ids::InReverseOrder = ids {
         let backward = ids == Ids::InReverseOrder;
         let mut in_turn: Vec<&Range> = ranges.iter().collect();
@@ -750,7 +976,7 @@ fn read_index<C: Connector>(
             };
             for id in ids {
                 let id = id?;
-                if each(Some(id), get(tx, table, id)?)?.is_break() {
+                if each(Some(id), fetch.get(tx, id)?)?.is_break() {
                     return Ok(());
                 }
             }
@@ -787,14 +1013,81 @@ fn read_index<C: Connector>(
     );
     if by_id {
         for id in gathered {
-            if each(Some(id), get(tx, table, id)?)?.is_break() {
+            if each(Some(id), fetch.get(tx, id)?)?.is_break() {
                 break;
             }
         }
         Ok(())
     } else {
-        walk(tx.rows(table, gathered[0])?, &gathered, table, each)
+        walk(fetch.rows(tx, gathered[0])?, &gathered, table, each)
     }
+}
+
+/// The rows of the ranges of an index read alone (`docs/sql-new-reads-plan.md`, section 14),
+/// each made from its entry and its range, its row read only where they do not give a column
+/// named ([`Fetch::entry_row`]): in the index's order, or its reverse, as `ids` says; else
+/// every entry gathered and sorted by its id, so that the rows come in row id order as an
+/// index's do read by id; those of `passed` passed over, where given. Not inlined, so that
+/// the frame of [`read_index`] does not hold it.
+#[inline(never)]
+fn read_alone<C: Connector>(
+    tx: &Tx<C>,
+    (fetch, alone): (&Fetch<'_>, &Alone),
+    ranges: &[Range],
+    ids: Ids,
+    passed: Option<&std::collections::BTreeSet<u64>>,
+    mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
+) -> Result<(), Error> {
+    let table = fetch.table;
+    let index = alone.index.as_str();
+    let passed = |id: u64| passed.is_some_and(|passed| passed.contains(&id));
+    if let Ids::InIndexOrder | Ids::InReverseOrder = ids {
+        let backward = ids == Ids::InReverseOrder;
+        let mut in_turn: Vec<&Range> = ranges.iter().collect();
+        if backward {
+            in_turn.reverse();
+        }
+        for range in in_turn {
+            let (from, to) = bounds(range);
+            let entries = match backward {
+                true => tx.index_entries_rev(table, index, from, to)?,
+                false => tx.index_entries(table, index, from, to)?,
+            };
+            for entry in entries {
+                let (id, first) = entry?;
+                if passed(id) {
+                    continue;
+                }
+                let row = fetch.entry_row(tx, alone, (id, first), range)?;
+                if each(Some(id), row)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut gathered: Vec<(u64, Option<Value>, usize)> = Vec::new();
+    for (r, range) in ranges.iter().enumerate() {
+        let (from, to) = bounds(range);
+        for entry in tx.index_entries(table, index, from, to)? {
+            let (id, first) = entry?;
+            if !passed(id) {
+                gathered.push((id, first, r));
+            }
+        }
+    }
+    gathered.sort_unstable_by_key(|(id, ..)| *id);
+    debug_assert!(
+        gathered.windows(2).all(|w| w[0].0 < w[1].0),
+        "the ranges of a plan overlap"
+    );
+    for (id, first, r) in gathered {
+        let row = fetch.entry_row(tx, alone, (id, first), &ranges[r])?;
+        if each(Some(id), row)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A range's two bounds, as `Tx::index_range` takes them.
@@ -808,6 +1101,137 @@ pub(super) fn bounds(range: &Range) -> (ops::Bound<&[Value]>, ops::Bound<&[Value
 pub(super) fn get<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Result<Vec<Value>, Error> {
     note::by_id();
     tx.get(table, id)?.ok_or_else(|| no_row(table))
+}
+
+/// A table's rows, each with its id, as a read gives them.
+pub(super) type RowsIter<'a> =
+    Box<dyn Iterator<Item = Result<(u64, Vec<Value>), magoi::Error>> + 'a>;
+
+/// How a table's rows are read (`docs/sql-new-reads-plan.md`, section 13): whole, or the
+/// columns its block names alone (`As::columns`), through `Tx::get_of` and `Tx::rows_of`, each
+/// placed at its column's place in a row of the table's width, NULL at the others, which no
+/// expression of the block names and none reads. Made once a read opens; cheap to clone.
+#[derive(Clone)]
+pub(super) struct Fetch<'a> {
+    pub(super) table: &'a Table,
+    named: Option<(Arc<Chosen>, &'a [usize])>,
+    alone: Option<&'a Alone>,
+}
+
+impl<'a> Fetch<'a> {
+    /// The reads of `table`, named by its block as `alias` says.
+    pub(super) fn of(table: &'a Table, alias: &'a As) -> Self {
+        let named = alias.columns().map(|columns| {
+            let names: Vec<&str> = (columns.iter())
+                .map(|&p| table.columns()[p].name())
+                .collect();
+            let chosen = table.choose(&names).expect("a block names live columns");
+            (Arc::new(chosen), columns)
+        });
+        Fetch {
+            table,
+            named,
+            alone: alias.alone(),
+        }
+    }
+
+    /// How a read of `index` is read alone (`docs/sql-new-reads-plan.md`, section 14), where
+    /// the block reads it so.
+    pub(super) fn alone(&self, index: &str) -> Option<&'a Alone> {
+        self.alone.filter(|alone| alone.index == index)
+    }
+
+    /// The row of the entry `(id, first)` of `range`, read alone (section 14): a row of the
+    /// table's width, each column the block names taken from the range where it holds the
+    /// column to one value, else the index's first column from the entry; the row `id` read
+    /// where the range holds no such value (a made read's), or the entry gives none (a prefix
+    /// of all zeros on INTEGER or REAL). The other places are NULL, as a row read of the columns
+    /// named alone has them.
+    pub(super) fn entry_row<C: Connector>(
+        &self,
+        tx: &Tx<C>,
+        alone: &Alone,
+        (id, first): (u64, Option<Value>),
+        range: &Range,
+    ) -> Result<Vec<Value>, Error> {
+        note::entry();
+        let mut row = vec![Value::Null; self.table.columns().len()];
+        if alone.fixed > 0 {
+            let n = alone.fixed;
+            match (key_of(&range.from), key_of(&range.to)) {
+                (Some(from), Some(to))
+                    if from.len() >= n && to.len() >= n && from[..n] == to[..n] =>
+                {
+                    for (value, &p) in from[..n].iter().zip(&alone.places) {
+                        row[p] = value.clone();
+                    }
+                    return Ok(row);
+                }
+                _ => return self.get(tx, id),
+            }
+        }
+        if alone.first {
+            match first {
+                Some(value) => row[alone.places[0]] = value,
+                None => return self.get(tx, id),
+            }
+        }
+        Ok(row)
+    }
+
+    /// The places of the columns read, where not every one.
+    pub(super) fn columns(&self) -> Option<&'a [usize]> {
+        self.named.as_ref().map(|(_, columns)| *columns)
+    }
+
+    /// `values`, those of the columns named or every one, as a row of the table's width.
+    fn place(&self, values: Vec<Value>) -> Vec<Value> {
+        let Some((_, columns)) = &self.named else {
+            return values;
+        };
+        let mut row = vec![Value::Null; self.table.columns().len()];
+        for (value, &p) in values.into_iter().zip(*columns) {
+            row[p] = value;
+        }
+        row
+    }
+
+    /// The row `id`, which an index gave.
+    pub(super) fn get<C: Connector>(&self, tx: &Tx<C>, id: u64) -> Result<Vec<Value>, Error> {
+        note::by_id();
+        let values = match &self.named {
+            None => tx.get(self.table, id)?,
+            Some((chosen, _)) => tx.get_of(self.table, chosen, id)?,
+        };
+        Ok(self.place(values.ok_or_else(|| no_row(self.table))?))
+    }
+
+    /// The rows from id `from` on, in row id order, each with its id.
+    pub(super) fn rows<'t, C: Connector>(
+        &self,
+        tx: &'t Tx<C>,
+        from: u64,
+    ) -> Result<RowsIter<'t>, Error>
+    where
+        'a: 't,
+    {
+        Ok(match &self.named {
+            None => Box::new(tx.rows(self.table, from)?),
+            Some((chosen, _)) => {
+                let fetch = self.clone();
+                let rows = tx.rows_of(self.table, chosen, from)?;
+                Box::new(rows.map(move |row| row.map(|(id, values)| (id, fetch.place(values)))))
+            }
+        })
+    }
+}
+
+/// The key of a range's end, where it is bounded.
+fn key_of(end: &ops::Bound<Vec<Value>>) -> Option<&Vec<Value>> {
+    match end {
+        ops::Bound::Included(key) | ops::Bound::Excluded(key) => Some(key),
+        ops::Bound::Unbounded => None,
+    }
 }
 
 /// Whether the rows of `ids` gathered ids are read each by its id rather than by a walk
@@ -980,19 +1404,60 @@ pub(super) mod note {
     /// A row read by its id.
     pub(super) fn by_id() {
         #[cfg(test)]
-        BY_ID.with(|n| n.set(n.get() + 1));
+        {
+            BY_ID.with(|n| n.set(n.get() + 1));
+            tick();
+        }
     }
 
     /// A row `Tx::rows` gave.
     pub(super) fn walked() {
         #[cfg(test)]
-        WALKED.with(|n| n.set(n.get() + 1));
+        {
+            WALKED.with(|n| n.set(n.get() + 1));
+            tick();
+        }
     }
 
     /// A run of a subquery (`docs/sql-subqueries-plan.md`, section 7).
     pub(super) fn run() {
         #[cfg(test)]
-        RUNS.with(|n| n.set(n.get() + 1));
+        {
+            RUNS.with(|n| n.set(n.get() + 1));
+            tick();
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+        static TICKS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// What a read past this thread's deadline panics with (`tests/costs.rs`' cap on a way).
+    #[cfg(test)]
+    pub(in crate::sql) struct Stopped;
+
+    /// Sets this thread's deadline, `None` for none: past it, a row read by id or walked, an
+    /// index's entry read alone or a subquery's run panics with [`Stopped`], the clock read
+    /// every 64 of them.
+    #[cfg(test)]
+    pub(in crate::sql) fn stop_at(deadline: Option<std::time::Instant>) {
+        DEADLINE.set(deadline);
+        TICKS.set(0);
+    }
+
+    #[cfg(test)]
+    fn tick() {
+        let Some(deadline) = DEADLINE.get() else {
+            return;
+        };
+        let ticks = TICKS.get().wrapping_add(1);
+        TICKS.set(ticks);
+        if ticks.is_multiple_of(64) && std::time::Instant::now() > deadline {
+            DEADLINE.set(None);
+            std::panic::panic_any(Stopped);
+        }
     }
 
     /// The runs of subqueries since the last call, on this thread.
@@ -1004,6 +1469,64 @@ pub(super) mod note {
     #[cfg(test)]
     thread_local! {
         static SAVED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static KEPT_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static ENTRIES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// An entry of an index read alone made a row (`docs/sql-new-reads-plan.md`, section 14),
+    /// whether or not its row was read by id as well: apart from the rows read by id and walked,
+    /// so that those mean what they did.
+    pub(super) fn entry() {
+        #[cfg(test)]
+        {
+            ENTRIES.with(|n| n.set(n.get() + 1));
+            tick();
+        }
+    }
+
+    /// The entries of indexes read alone made rows since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn entries() -> u64 {
+        ENTRIES.replace(0)
+    }
+
+    /// A lookup answered from the rows kept for its values (`docs/sql-new-reads-plan.md`,
+    /// section 6).
+    pub(super) fn kept_lookup() {
+        #[cfg(test)]
+        KEPT_LOOKUPS.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The lookups kept rows answered since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn kept_lookups() -> u64 {
+        KEPT_LOOKUPS.replace(0)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static KEYS_DROPPED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A held table's key dropped (`docs/sql-new-reads-plan.md`, section 4): past the budget,
+    /// or its values not of one type; every held row is then tried.
+    pub(super) fn key_dropped() {
+        #[cfg(test)]
+        KEYS_DROPPED.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The keys dropped since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn keys_dropped() -> u64 {
+        KEYS_DROPPED.replace(0)
     }
 
     /// A run of a correlated subquery a kept answer saved

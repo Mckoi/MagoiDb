@@ -36,6 +36,14 @@
 //!   a failure it may give, or rows, a group past the window never ended (its section
 //!   15's third exception). The groups read backwards against the sort, exactly; and the
 //!   scans with the proofs above meet them too.
+//! - **Counts, ends and hops** (`docs/sql-new-reads-plan.md`, sections 9, 10 and 18):
+//!   statements of their own, drawn by a generator apart, shaped to what those sections answer
+//!   (no key, keys of an index's first columns, keys after a point; one `min` or `max` beside a
+//!   column, so that an end shows its row among its ties, under a filter left now and then),
+//!   each forced (the margin off) at three factors, the table's and under the one-row budget,
+//!   against the map on the same table (counts, ends and hops off): its rows, in its order;
+//!   where the map fails, a failure it may give, or rows; where the map runs and the scan
+//!   fails, a failure some row gives (a fallback's scan meets rows the map's read does not).
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -1244,5 +1252,299 @@ fn a_grouping_in_its_keys_order_gives_what_the_map_gives() {
     assert!(
         statements > 200 && in_order > 100 && backward > 30,
         "{statements} {in_order} {backward}"
+    );
+}
+
+/// Sections 9 and 10 of `docs/sql-new-reads-plan.md` (its section 18), on `group_oracle`'s twins
+/// and rows: statements of `random_query`'s, drawn by a generator of their own, made the forms
+/// those sections answer. Each is on one index: one time in two no key (section 9), else keys of
+/// the index's first columns (section 10); two aggregates in three a `count(*)`, or a `count`, a
+/// `min` or a `max` of a bare column of the index (the one after the keys, or its first), the
+/// rest `random_query`'s (a form the sections turn away, read as the map reads it); its items,
+/// `HAVING`, sort keys and window as drawn, so that a group shows a row now and then. Each is
+/// planned with the new reads forced (the margin off) and against the map (counts, ends and hops
+/// off, the margin off too, so that both read the table the same way), at three factors, the
+/// table's, and under the one-row budget: the map's rows, in its order; where the map fails, a
+/// failure some row gives, or rows (an end or a hop evaluates only the rows it reads). Counted:
+/// those answered by a count, by an end, by hops; those showing a row, with a filter left, over
+/// no row, over all NULLs and in `nocase`.
+#[test]
+fn counts_ends_and_hops_give_what_the_map_gives() {
+    use crate::sql::plan::{NewReads, Node};
+    let (_c, _magoi, db) = setup_tables("sql_group_oracle_new_reads");
+    let mut rng = Rng::new(4242);
+    let rows = model::rows(&mut rng, 60);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    tx.commit().unwrap();
+    let mut tx = db.begin().unwrap();
+    let mut drawn = Rng::new(0x6e65_7752_6561_6473);
+    let all = indexes();
+    let forced = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let map = Choices {
+        new_reads: Some(NewReads {
+            margin: false,
+            counted: false,
+            ends: false,
+            hops: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let n_column = COLUMNS.iter().position(|(n, ..)| *n == "n").expect("n");
+    #[derive(Debug, Default)]
+    struct Met {
+        statements: u64,
+        counts: u64,
+        ends: u64,
+        hops: u64,
+        turned_away: u64,
+        shown: u64,
+        filtered: u64,
+        no_row: u64,
+        all_nulls: u64,
+        nocase: u64,
+        runs: u64,
+        ran_where_failed: u64,
+        failed_where_the_map_ran: u64,
+        /// Ends that show their row, and of those `max`s with a filter left.
+        ends_shown: u64,
+        max_filtered_shown: u64,
+    }
+    let mut met = Met::default();
+    for _ in 0..800 {
+        let mut g = Gen { rng: &mut drawn };
+        let mut q = random_query(&mut g);
+        if !q.grouped {
+            continue;
+        }
+        let ix = &all[g.rng.below(all.len() as u64) as usize];
+        let columns: Vec<usize> = (ix.columns().iter())
+            .map(|c| COLUMNS.iter().position(|(n, ..)| n == c).expect("a column"))
+            .collect();
+        // Three shapes: no key (section 9), its `WHERE` none, one of the first column's
+        // conjuncts (an end's points), its `IS NULL` (every value NULL), a BOOLEAN of `model`'s
+        // (a filter left) or the one drawn; keys of the index's first columns, no `WHERE` three
+        // times in four (section 10); and, on an index of several columns, a point of a row's
+        // value on its first and keys of the columns after it (a hop's points).
+        let shape = match columns.len() {
+            1 => g.rng.below(2),
+            _ => g.rng.below(3),
+        };
+        let (first, keys) = match shape {
+            0 => (0, 0),
+            1 => (0, 1 + g.rng.below(columns.len() as u64) as usize),
+            _ => (1, 1 + g.rng.below(columns.len() as u64 - 1) as usize),
+        };
+        // With no key, an aggregate among the items makes it an aggregate query.
+        if keys == 0 && !q.items.iter().any(|i| matches!(i, Item::Agg(_))) {
+            continue;
+        }
+        q.keys = (columns[first..first + keys].iter())
+            .map(|&c| e(K::Col(c)))
+            .collect();
+        let next = columns.get(first + keys).copied().unwrap_or(columns[0]);
+        q.filter = match shape {
+            0 => match g.rng.below(5) {
+                0 => None,
+                1 => Some(super::oracle::conjunct(&mut g, columns[0])),
+                2 => Some(e(K::IsNull(Box::new(e(K::Col(columns[0]))), false))),
+                3 => Some(g.of(Type::Boolean, 2)),
+                _ => q.filter.take(),
+            },
+            1 => q.filter.take().filter(|_| g.rng.one_in(4)),
+            _ => {
+                let c = columns[0];
+                match &rows[g.rng.below(rows.len() as u64) as usize][c] {
+                    Value::Real(r) if !r.is_finite() => Some(super::oracle::conjunct(&mut g, c)),
+                    value => Some(e(K::Cmp(
+                        "=",
+                        Box::new(e(K::Col(c))),
+                        Box::new(e(K::Lit(value.clone()))),
+                    ))),
+                }
+            }
+        };
+        // Three in four shaped whole: every aggregate made again, an item of an expression made
+        // a column, a `HAVING` of a column dropped, and one time in two no sort key. Else two
+        // aggregates in three made again, the rest as drawn.
+        let whole = !g.rng.one_in(4);
+        if whole {
+            // An item of a column one of the keys one time in two, so that the row shown is
+            // any row of its group.
+            for item in &mut q.items {
+                if let Item::Expr(_) | Item::Col(_) = item {
+                    let c = match keys > 0 && g.rng.one_in(2) {
+                        true => columns[first + g.rng.below(keys as u64) as usize],
+                        false => columns[g.rng.below(columns.len() as u64) as usize],
+                    };
+                    *item = Item::Col(c);
+                }
+            }
+            if let Some((Operand::Col(_) | Operand::Collated(..), ..)) = &q.having {
+                q.having = None;
+            }
+            if g.rng.one_in(2) {
+                let sort_aggs = (q.order.iter())
+                    .filter(|(k, _)| matches!(k, SortKey::Agg(_)))
+                    .count();
+                q.aggs.truncate(q.aggs.len() - sort_aggs);
+                q.order.clear();
+            }
+        }
+        for agg in &mut q.aggs {
+            if !whole && g.rng.one_in(3) {
+                continue;
+            }
+            let f = g.pick(&["count", "count", "min", "max"]);
+            // Under keys, a `count` of a column (all are nullable here) is turned away: one
+            // in four.
+            let star = match keys {
+                0 => g.rng.one_in(3),
+                _ => !g.rng.one_in(4),
+            };
+            let arg = match f == "count" && star {
+                true => None,
+                false => Some(e(K::Col(if g.rng.one_in(4) { columns[0] } else { next }))),
+            };
+            *agg = Agg {
+                f,
+                nocase: arg.as_ref().is_some_and(|x| key_collation(x) == "nocase"),
+                arg,
+                distinct: false,
+                span: (0, 0),
+            };
+        }
+        // A `HAVING` of an aggregate made again compares it with a constant of its type.
+        if let Some((Operand::Agg(a), _, value)) = &mut q.having {
+            *value = g.literal(agg_type(&q.aggs[*a]).unwrap_or(Type::Integer));
+        }
+        q.distinct = q.distinct && g.rng.one_in(2);
+        // One time in two with no key, one `min` or `max` of the index's first column beside a
+        // column, so that the row of the extreme is shown: its ties in row id order, or, on an
+        // index with a later column, in that column's order, which turns the end away; under
+        // the filters above, one left now and then.
+        if keys == 0 && g.rng.one_in(2) {
+            let arg = e(K::Col(columns[0]));
+            q.aggs = vec![Agg {
+                f: g.pick(&["min", "max"]),
+                nocase: key_collation(&arg) == "nocase",
+                arg: Some(arg),
+                distinct: false,
+                span: (0, 0),
+            }];
+            let c = g.rng.below(COLUMNS.len() as u64) as usize;
+            q.items = vec![Item::Agg(0), Item::Col(c)];
+            q.having = None;
+            q.order.clear();
+            q.distinct = false;
+            // One time in two a filter left that drops the rows of one value of another
+            // column, and may drop the first of the extreme's ties.
+            let other = g.rng.below(COLUMNS.len() as u64) as usize;
+            let value = &rows[g.rng.below(rows.len() as u64) as usize][other];
+            let finite = !matches!(value, Value::Real(r) if !r.is_finite());
+            if other != columns[0] && finite && g.rng.one_in(2) {
+                let equal = K::Cmp(
+                    "=",
+                    Box::new(e(K::Col(other))),
+                    Box::new(e(K::Lit(value.clone()))),
+                );
+                q.filter = Some(e(K::Not(Box::new(e(equal)))));
+            }
+        }
+        let text = text_of(&mut q);
+        let from = text.find(" FROM sc").unwrap();
+        let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
+        met.statements += 1;
+        let prepared = sql::prepare(&on_index).unwrap();
+        let mapped = sql::create_plan_with(&tx, &prepared, &Params::new(), &map).unwrap();
+        let mapped = result(exec::run_with(&mut tx, mapped, WALK_FACTOR), &on_index);
+        let failures = every_failure(&q, &rows);
+        let scan_fails = reference(&q, &rows, false, false).is_err();
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &forced).unwrap();
+        super::support::check_text(&plan);
+        let debug = format!("{:?}", plan.0);
+        let (counts, ends) = (
+            debug.contains("Count { index"),
+            debug.contains("End { index"),
+        );
+        let hops = debug.contains("hops: Hops");
+        met.counts += u64::from(counts);
+        met.ends += u64::from(ends);
+        met.hops += u64::from(hops);
+        let answered = counts || ends || hops;
+        met.turned_away += u64::from(!answered);
+        if answered {
+            met.shown += u64::from(q.items.iter().any(|i| matches!(i, Item::Col(_))));
+            let shows = debug.contains("shows: true");
+            met.ends_shown += u64::from(shows);
+            if let Node::Query { filter, .. } = &plan.0 {
+                met.filtered += u64::from(filter.is_some());
+                met.max_filtered_shown +=
+                    u64::from(shows && debug.contains("max: true") && filter.is_some());
+            }
+            let kept: Vec<&Vec<Value>> = (rows.iter())
+                .filter(|r| {
+                    q.filter.as_ref().is_none_or(|f| {
+                        model::keeps(&model::filter_conjuncts(f), r).unwrap_or(false)
+                    })
+                })
+                .collect();
+            met.no_row += u64::from(kept.is_empty());
+            let nulls = (q.aggs.iter()).any(|a| match a.arg.as_ref().map(|x| x.kind()) {
+                Some(K::Col(c)) => !kept.is_empty() && kept.iter().all(|r| r[*c] == Value::Null),
+                _ => false,
+            });
+            met.all_nulls += u64::from(nulls);
+            let on_n = |x: &E| matches!(x.kind(), K::Col(c) if *c == n_column);
+            met.nocase += u64::from(
+                q.keys.iter().any(on_n) || q.aggs.iter().any(|a| a.arg.as_ref().is_some_and(on_n)),
+            );
+        }
+        for (factor, one_row) in [
+            (Factor::Fixed(0), false),
+            (Factor::Fixed(WALK_FACTOR), false),
+            (Factor::Fixed(u64::MAX), false),
+            (Factor::Measured, false),
+            (Factor::Fixed(0), true),
+        ] {
+            let plan = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+            let was = exec::order::budget::set(one_row);
+            let got = result(exec::run_with(&mut tx, plan, factor), &on_index);
+            exec::order::budget::set(was);
+            met.runs += 1;
+            let context = format!("{on_index}, forced, {factor:?}, one row {one_row}");
+            match (&mapped, &got) {
+                (Ok(want), Ok(got)) => assert_eq!(got, want, "{context}"),
+                // Another read than the map's (a fallback's scan) may meet a row whose `WHERE`
+                // fails, where the scan fails too.
+                (Ok(_), Err(f)) => {
+                    assert!(scan_fails, "{context}: failed where the scan ran: {f:?}");
+                    assert!(failures.contains(f), "{context}: {f:?}");
+                    met.failed_where_the_map_ran += 1;
+                }
+                (Err(_), Err(f)) => assert!(failures.contains(f), "{context}: {f:?}"),
+                (Err(_), Ok(_)) => met.ran_where_failed += 1,
+            }
+        }
+    }
+    eprintln!("group_oracle new reads: {met:?}");
+    assert!(
+        met.counts > 5 && met.ends > 50 && met.hops > 50 && met.turned_away > 200,
+        "{met:?}"
+    );
+    assert!(
+        met.shown > 80 && met.filtered > 10 && met.no_row > 10 && met.all_nulls > 4,
+        "{met:?}"
+    );
+    assert!(
+        met.nocase > 6 && met.ends_shown > 40 && met.max_filtered_shown > 4,
+        "{met:?}"
     );
 }

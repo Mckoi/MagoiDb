@@ -920,6 +920,8 @@ fn grouped_of(mark: Mark, copy: Box<Block>, correlating: Vec<Correlating>) -> Op
             shown,
             having: None,
             backward: false,
+            from_index: None,
+            hops: None,
         }),
         order: Vec::new(),
         window: None,
@@ -1244,40 +1246,54 @@ fn answers_where(node: &Node, passed: &dyn Fn(usize) -> bool) -> bool {
 /// `IN` or a `NOT IN`, or only (3)'s key an `EXISTS` or a `NOT EXISTS`, it says so, for
 /// the heuristics plan's section 8 to weigh by statistics. Whether the plan `answers` (1)
 /// `block::read_marked` worked out, passing over the reads of the tables a merge into the
-/// subquery's block brought (`docs/sql-heuristics-plan.md`, section 9).
-fn rule_takes(block: &Block, made: &Made, facts: &known::Row, answers: bool) -> Says {
+/// subquery's block brought (`docs/sql-heuristics-plan.md`, section 9). Where the set is
+/// `keyed` (`NewReads::rule_keyed` and section 4 of `docs/sql-new-reads-plan.md`, its gate 1)
+/// and the block is under no `LIMIT` with no sort key, (1) weighs where it turned away: an
+/// aggregate, an `IN` or a `NOT IN` by [`indexed_takes`] with the set priced keyed, and an
+/// `EXISTS` or a `NOT EXISTS` so too where (3) keeps it, its key or past [`many_values`].
+fn rule_takes(block: &Block, made: &Made, facts: &known::Row, answers: bool, keyed: bool) -> Says {
     if facts.single {
         return Says::No;
     }
     if answers {
-        return match made.form {
-            Form::In | Form::NotIn | Form::Scalar => Says::Indexed,
-            Form::Exists | Form::NotExists => Says::No,
+        let weighed = keyed && !(block.window.is_some() && block.order.is_empty());
+        return match (made.form, weighed) {
+            (Form::In | Form::NotIn | Form::Scalar, false) => Says::Indexed,
+            (Form::In | Form::NotIn | Form::Scalar, true) => Says::Keyed { many: false },
+            (Form::Exists | Form::NotExists, false) => Says::No,
+            (Form::Exists | Form::NotExists, true) => match exists_takes(block, made, facts) {
+                Says::Yes => Says::Keyed { many: false },
+                Says::NoKey => Says::Keyed { many: true },
+                says => says,
+            },
         };
     }
     match made.form {
-        Form::Exists | Form::NotExists => {
-            if made.form == Form::Exists && block.window.is_some() && block.order.is_empty() {
-                return Says::No;
-            }
-            let outer: Vec<(usize, Option<String>)> = (made.equalities.iter())
-                .filter_map(|e| match e.outer {
-                    Bound::Column(p) => Some((p, collation_of(&e.by))),
-                    _ => None,
-                })
-                .collect();
-            let key = (facts.unique.iter()).any(|set| {
-                !set.is_empty()
-                    && (set.iter()).all(|(p, collation)| {
-                        (outer.iter()).any(|(q, by)| q == p && by == collation)
-                    })
-            });
-            match key {
-                true => Says::Yes,
-                false => Says::NoKey,
-            }
-        }
+        Form::Exists | Form::NotExists => exists_takes(block, made, facts),
         Form::In | Form::NotIn | Form::Scalar => Says::Yes,
+    }
+}
+
+/// [`rule_takes`]' check (3) of an `EXISTS` or a `NOT EXISTS`: `No` under a `LIMIT` with no
+/// sort key for an `EXISTS`, `Yes` where its outer columns are a key, else `NoKey`.
+fn exists_takes(block: &Block, made: &Made, facts: &known::Row) -> Says {
+    if made.form == Form::Exists && block.window.is_some() && block.order.is_empty() {
+        return Says::No;
+    }
+    let outer: Vec<(usize, Option<String>)> = (made.equalities.iter())
+        .filter_map(|e| match e.outer {
+            Bound::Column(p) => Some((p, collation_of(&e.by))),
+            _ => None,
+        })
+        .collect();
+    let key = (facts.unique.iter()).any(|set| {
+        !set.is_empty()
+            && (set.iter())
+                .all(|(p, collation)| (outer.iter()).any(|(q, by)| q == p && by == collation))
+    });
+    match key {
+        true => Says::Yes,
+        false => Says::NoKey,
     }
 }
 
@@ -1291,6 +1307,11 @@ enum Says {
     Indexed,
     /// Turned away by check (3)'s key alone: an `EXISTS` or a `NOT EXISTS` (section 8 (b)).
     NoKey,
+    /// Check (1) weighed with the set keyed (gate 1 of `docs/sql-new-reads-plan.md`):
+    /// [`indexed_takes`] priced keyed, and with `many` [`many_values`] besides.
+    Keyed {
+        many: bool,
+    },
 }
 
 /// How many values an `EXISTS`'s or a `NOT EXISTS`'s outer columns must have, by the
@@ -1386,12 +1407,16 @@ fn correlating_index(node: &Node) -> Option<&str> {
 /// `IN` and a `NOT IN` of its item, each by an index that starts with it, its equality in
 /// its column's collation; `L` where one has none. Each number of values grown with the
 /// table, `L / R` where it grew, and `S` no more than `L`. Not analysed, or of an index the
-/// analysis did not see, it takes nothing.
+/// analysis did not see, it takes nothing. `keyed` (gate 1 of `docs/sql-new-reads-plan.md`),
+/// the set is held keyed by its keys (section 4 of that plan), and so of an `EXISTS` and a
+/// `NOT EXISTS` too: a run's probe `KEY * log2 S` and its matches, `S` over the keys' values,
+/// each tried, `TRY`; and the key made once, `KEY * S * log2 S / n`, besides `2 L / n`.
 fn indexed_takes<C: Connector>(
     cx: &Cx<'_, C>,
     made: &Made,
     node: &Node,
     n: f64,
+    keyed: bool,
 ) -> Result<bool, Error> {
     let ([Source::Table(table, _)], Some(index)) =
         (made.set.sources.as_slice(), correlating_index(node))
@@ -1443,16 +1468,16 @@ fn indexed_takes<C: Connector>(
             .filter(|_| in_its_collation(p, by))
             .map(|v| v * grown)
     };
-    let mut factors: Vec<Option<f64>> = (made.keys.iter())
+    let factors: Vec<Option<f64>> = (made.keys.iter())
         .filter(|(p, by)| !(first.contains(&Some(*p)) && in_its_collation(*p, by)))
         .map(|(p, by)| own(*p, by))
         .collect();
-    if made.form != Form::Scalar {
-        factors.push(made.item_key.as_ref().and_then(|(p, by)| own(*p, by)));
+    let keys = (factors.into_iter()).try_fold(v * grown, |set, values| Some(set * values?));
+    let set = match made.form {
+        Form::In | Form::NotIn => keys.zip(made.item_key.as_ref().and_then(|(p, by)| own(*p, by))),
+        _ => keys.map(|keys| (keys, 1.0)),
     }
-    let set = (factors.into_iter())
-        .try_fold(v * grown, |set, values| Some(set * values?))
-        .map_or(length, |set| set.min(length));
+    .map_or(length, |(keys, item)| (keys * item).min(length));
     let collations = cx.tx.db().collations();
     let guess = Guess::new(
         &made.set.sources,
@@ -1463,8 +1488,24 @@ fn indexed_takes<C: Connector>(
         numbers.tuning,
     );
     let by_id = super::choose::by_id(numbers.tuning, length);
-    let run = guess.search(0, index, k) + (rows / v * by_id).min(length);
-    Ok(set * super::choose::TRY + SET_MAKING * length / n <= run)
+    let mut run = guess.search(0, index, k) + (rows / v * by_id).min(length);
+    let made_once = SET_MAKING * length / n;
+    if keyed {
+        // An `EXISTS`'s and a `NOT EXISTS`'s run stops at the first row it finds: of the rows
+        // of a value, as many as it reads to find one, the rows its plan's estimate finds a
+        // run, at least one (gate 1's check at 1,000 rows a value, where the set lost).
+        if matches!(made.form, Form::Exists | Form::NotExists) {
+            let finds = estimate::of(node).rows;
+            let finds = if finds.is_nan() { 1.0 } else { finds.max(1.0) };
+            let read = (rows / v / finds).max(1.0);
+            run = guess.search(0, index, k) + (read * by_id).min(length);
+        }
+        use super::choose::{KEY, TRY};
+        let log = set.max(1.0).log2();
+        let matched = set / keys.map_or(set, |keys| keys.min(set)).max(1.0);
+        return Ok(KEY * log + TRY * matched + made_once + KEY * set * log / n <= run);
+    }
+    Ok(set * super::choose::TRY + made_once <= run)
 }
 
 /// Section 8 (b) of the heuristics plan: whether the outer columns of `made`, an `EXISTS`
@@ -1568,9 +1609,9 @@ impl Asked {
 /// numbers gathered into `ruled` the first time. As `asked` says
 /// (`docs/sql-ordered-reads-plan.md`, section 13): where the block may read in its keys'
 /// order, with the rows that read may read, every case asked with them, one the rule keeps
-/// outright where they are at least `SET_MAKING`, or for an `EXISTS` and a `NOT EXISTS`
-/// `SET_MAKING` times the rows a run is estimated to find, at least one; without the
-/// heuristic, the rule's first case alone.
+/// outright where they are at least `SET_MAKING`, or for an `EXISTS` `SET_MAKING` times the
+/// rows a run is estimated to find, at least one; without the heuristic, the rule's first
+/// case alone.
 #[allow(clippy::too_many_arguments)]
 fn takes_with<C: Connector>(
     cx: &Cx<'_, C>,
@@ -1582,13 +1623,23 @@ fn takes_with<C: Connector>(
     ruled: &mut Option<Numbers>,
 ) -> Result<bool, Error> {
     let collations = cx.tx.db().collations();
-    let says = rule_takes(block, made, facts, answers);
+    let new_reads = cx.choices.new_reads();
+    let says = rule_takes(
+        block,
+        made,
+        facts,
+        answers,
+        new_reads.rule_keyed && new_reads.keyed,
+    );
     match says {
         Says::Yes => Ok(match asked {
             Asked::Runs | Asked::FirstCase => true,
             Asked::InOrder(n) => {
+                // An `EXISTS`'s run stops at its first row, so the set is weighed against
+                // `finds` of them; a row a `NOT EXISTS` keeps walks every row its run reads
+                // (gate 1 of `docs/sql-new-reads-plan.md`, the user's decision).
                 let finds = match made.form {
-                    Form::Exists | Form::NotExists => {
+                    Form::Exists => {
                         let rows = estimate::of(&subquery_at(block, at).0.node).rows;
                         if rows.is_nan() { 1.0 } else { rows.max(1.0) }
                     }
@@ -1601,7 +1652,7 @@ fn takes_with<C: Connector>(
         // The heuristics plan's section 8: weighed by statistics, the block's numbers
         // gathered only here.
         _ if !cx.choices.tuned().subjoins || asked == Asked::FirstCase => Ok(false),
-        Says::Indexed | Says::NoKey => {
+        Says::Indexed | Says::NoKey | Says::Keyed { .. } => {
             if ruled.is_none() {
                 *ruled = Some(numbers::gather(cx, &block.sources)?);
             }
@@ -1610,8 +1661,11 @@ fn takes_with<C: Connector>(
                 Asked::InOrder(n) => n,
                 _ => runs_for(block, at, numbers, collations),
             };
+            let node = &subquery_at(block, at).0.node;
             match says {
-                Says::Indexed => indexed_takes(cx, made, &subquery_at(block, at).0.node, n),
+                Says::Indexed => indexed_takes(cx, made, node, n, false),
+                Says::Keyed { many } => Ok((!many || many_values(block, made, numbers, n))
+                    && indexed_takes(cx, made, node, n, true)?),
                 _ => Ok(many_values(block, made, numbers, n)),
             }
         }

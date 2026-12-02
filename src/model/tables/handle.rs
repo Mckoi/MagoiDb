@@ -49,14 +49,14 @@ use std::fmt;
 use std::ops::{Bound, RangeInclusive};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::index::{IndexRows, Ix, Probes};
+use super::index::{IndexEntries, IndexRows, Ix, Probes};
 use super::lease::{self, Cache, LEASE_IDS};
 use super::schema::{Collations, Column, Index, Schema, TableDef};
 use super::stats::{self, Statistics};
 use super::store::{self, Shape, Stored};
 use super::value::Cell;
 use super::{
-    CATALOG, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value,
+    CATALOG, Chosen, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value,
     catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key, stats_key,
     stored, table_keys,
 };
@@ -1361,6 +1361,64 @@ impl<C: Connector> Tx<C> {
         rows_in(&self.tx, table, from)
     }
 
+    /// The row's values of the columns `chosen` ([`Table::choose`]), in the order chosen,
+    /// with this transaction's changes, or `None` if the table has no such row: a large
+    /// value of a column not chosen is not read, and an inline one is passed over. Refused
+    /// as [`get`](Self::get) is, and a `chosen` of another table or another schema as
+    /// [`Error::TableChanged`].
+    pub fn get_of(
+        &self,
+        table: &Table,
+        chosen: &Chosen,
+        row: u64,
+    ) -> Result<Option<Vec<Value>>, magoi::Error> {
+        self.open(table)?;
+        values_of(&self.tx, table, chosen, row)
+    }
+
+    /// [`rows`](Self::rows), each row the values of the columns `chosen` alone, as
+    /// [`get_of`](Self::get_of) reads them.
+    pub fn rows_of(
+        &self,
+        table: &Table,
+        chosen: &Chosen,
+        from: u64,
+    ) -> Result<Rows<'_, magoi::Tx<C>>, magoi::Error> {
+        self.open(table)?;
+        rows_of_in(&self.tx, table, chosen, from)
+    }
+
+    /// The row ids [`index_range`](Self::index_range) gives, each with the value of the
+    /// index's first column its slot gives where [`Table::entry_value`] says it can: `None`
+    /// in another index, and for a slot whose prefix is all zeros on INTEGER or REAL (a NULL,
+    /// the lowest INTEGER, one REAL), whose row says which; on BOOLEAN all zeros is NULL.
+    /// No row is read for an entry; the two searches of its bounds read rows as
+    /// [`index_count`](Self::index_count)'s do.
+    pub fn index_entries(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexEntries<'_>, magoi::Error> {
+        let shape = self.open(table)?;
+        let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
+        ix.entries(&self.tx, &shape, (from, to), false)
+    }
+
+    /// [`index_entries`](Self::index_entries), last to first.
+    pub fn index_entries_rev(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexEntries<'_>, magoi::Error> {
+        let shape = self.open(table)?;
+        let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
+        ix.entries(&self.tx, &shape, (from, to), true)
+    }
+
     /// A read-only handle on the record of a large value, at position 0: the value of
     /// the column named `column` in `row`. Empty if the value is not large.
     pub fn large(
@@ -1636,6 +1694,56 @@ impl<C: Connector> View<C> {
         rows_in(&self.view, table, from)
     }
 
+    /// The row's values of the columns `chosen`, as [`Tx::get_of`] reads them.
+    pub fn get_of(
+        &self,
+        table: &Table,
+        chosen: &Chosen,
+        row: u64,
+    ) -> Result<Option<Vec<Value>>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        values_of(&self.view, table, chosen, row)
+    }
+
+    /// The table's rows, each the values of the columns `chosen`, as [`Tx::rows_of`]
+    /// reads them.
+    pub fn rows_of(
+        &self,
+        table: &Table,
+        chosen: &Chosen,
+        from: u64,
+    ) -> Result<Rows<'_, magoi::View<C>>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        rows_of_in(&self.view, table, chosen, from)
+    }
+
+    /// The row ids of a range of an index, each with its first column's value where its
+    /// slot gives it, as [`Tx::index_entries`] reads them.
+    pub fn index_entries(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexEntries<'_>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
+        ix.entries(&self.view, &table.shape(), (from, to), false)
+    }
+
+    /// [`index_entries`](Self::index_entries), last to first.
+    pub fn index_entries_rev(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+    ) -> Result<IndexEntries<'_>, magoi::Error> {
+        self.checked.check(&self.view, table)?;
+        let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
+        ix.entries(&self.view, &table.shape(), (from, to), true)
+    }
+
     /// A read-only handle on the record of a large value, at position 0. Empty if the
     /// value is not large.
     pub fn large(
@@ -1871,6 +1979,64 @@ fn rows_in<'s, S: Snapshot>(
         s,
         shape,
         table: table.clone(),
+        chosen: None,
+    })
+}
+
+/// `chosen`, refused where it was chosen of another table or another schema.
+fn chosen_of<'c>(table: &Table, chosen: &'c Chosen) -> Result<&'c [usize], magoi::Error> {
+    match chosen.of(table) {
+        true => Ok(chosen.slots()),
+        false => Err(Error::TableChanged(table.name().to_string()).into()),
+    }
+}
+
+/// The values of the slots `chosen` of `row`, in the order chosen, each large value read
+/// whole, or `None` if the table has no such row (`docs/sql-new-reads-plan.md`, section 13).
+fn values_of<S: Snapshot>(
+    s: &S,
+    table: &Table,
+    chosen: &Chosen,
+    row: u64,
+) -> Result<Option<Vec<Value>>, magoi::Error> {
+    let slots = chosen_of(table, chosen)?;
+    let shape = table.shape();
+    let Some(stored) = shape.get_of(s, row, slots)? else {
+        return Ok(None);
+    };
+    chosen_values(s, &shape, row, slots, stored).map(Some)
+}
+
+/// `stored`'s cells, those of the slots `slots`, as values, each large value read whole.
+fn chosen_values<S: Snapshot>(
+    s: &S,
+    shape: &Shape,
+    row: u64,
+    slots: &[usize],
+    stored: Stored,
+) -> Result<Vec<Value>, magoi::Error> {
+    (stored.cells.into_iter().zip(slots))
+        .map(|(cell, &i)| match cell {
+            Cell::Value(value) => Ok(value),
+            Cell::Large => shape.load(s, row, i),
+        })
+        .collect()
+}
+
+fn rows_of_in<'s, S: Snapshot>(
+    s: &'s S,
+    table: &Table,
+    chosen: &Chosen,
+    from: u64,
+) -> Result<Rows<'s, S>, magoi::Error> {
+    let slots = chosen_of(table, chosen)?.to_vec();
+    let shape = table.shape();
+    Ok(Rows {
+        rows: shape.scan_of(s, from, Some(slots.clone()))?,
+        s,
+        shape,
+        table: table.clone(),
+        chosen: Some(slots),
     })
 }
 
@@ -1886,13 +2052,15 @@ fn large_in<'s, S: Snapshot>(
     table.shape().large(s, row, table.schema.id_of(i))
 }
 
-/// A table's rows in row id order, each with its id and its values, large values read
-/// whole. Each item is a `Result`; after an error it ends.
+/// A table's rows in row id order, each with its id and its values (those of the columns
+/// chosen, where [`Tx::rows_of`] made it), large values read whole. Each item is a `Result`;
+/// after an error it ends.
 pub struct Rows<'s, S: Snapshot> {
     rows: store::Rows<'s, S::Store>,
     s: &'s S,
     shape: Shape,
     table: Table,
+    chosen: Option<Vec<usize>>,
 }
 
 impl<S: Snapshot> Iterator for Rows<'_, S> {
@@ -1903,7 +2071,11 @@ impl<S: Snapshot> Iterator for Rows<'_, S> {
             Ok(item) => item,
             Err(err) => return Some(Err(err)),
         };
-        Some(live_values(self.s, &self.shape, &self.table, row, stored).map(|values| (row, values)))
+        let values = match &self.chosen {
+            None => live_values(self.s, &self.shape, &self.table, row, stored),
+            Some(slots) => chosen_values(self.s, &self.shape, row, slots, stored),
+        };
+        Some(values.map(|values| (row, values)))
     }
 }
 

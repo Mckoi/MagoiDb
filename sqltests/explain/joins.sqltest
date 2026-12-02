@@ -20,8 +20,11 @@ test the-plan-after-a-table-grows {
     @rows ordered {
         'join'
         '  scan q'
+        '    columns: id, n'
         '  hold p'
         '    index p_pkey: id = 1'
+        '    columns: id, k'
+        '    keyed by: q.id = p.k'
         '    joining: q.id = p.k'
         'output: id INTEGER = p.id, n TEXT = q.n'
     }
@@ -35,8 +38,10 @@ test the-plan-after-a-table-grows {
         '  search p'
         '    index p_pkey: id = 1'
         '    ids: sorted'
+        '    columns: id, k'
         '  lookup q'
         '    index q_pkey, for each outer row: id = p.k'
+        '    columns: n'
         'output: id INTEGER = p.id, n TEXT = q.n'
     }
 }
@@ -50,6 +55,7 @@ test held {
         '  scan q'
         '    filter: q.n COLLATE binary > ''a'''
         '  hold p'
+        '    columns: id, k'
         '    joining: q.k > p.k'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -58,7 +64,10 @@ test held {
     @rows ordered {
         'join'
         '  scan p AS a'
+        '    columns: id, r'
         '  hold p AS b'
+        '    columns: id, r'
+        '    keyed by: b.r = a.r'
         '    joining: b.r = a.r'
         'output: id INTEGER = a.id, id INTEGER = b.id'
     }
@@ -74,6 +83,8 @@ test a-fill {
         '  fill with NULLs'
         '    before: p.r > 1.0'
         '    hold q'
+        '      columns: id, k'
+        '      keyed by: q.k = p.k'
         '      joining: q.k = p.k'
         '    after: q.id IS NULL OR q.id > p.id'
         'output: id INTEGER = p.id, id INTEGER = q.id'
@@ -89,8 +100,10 @@ test a-right-join {
     @rows ordered {
         'join'
         '  scan q'
+        '    columns: k, n'
         '  fill with NULLs'
         '    hold p'
+        '      keyed by: q.k = p.k'
         '      joining: q.k = p.k'
         'output: id INTEGER = p.id, r REAL = p.r, n TEXT = q.n'
     }
@@ -103,14 +116,16 @@ test cross-join-keeps-its-place {
     @rows ordered {
         'join'
         '  scan q'
+        '    columns: id'
         '  hold p'
+        '    columns: id'
         'output: id INTEGER = q.id, id INTEGER = p.id'
     }
 }
 
 # Conditions inferred through an equality (docs/sql-conditions-plan.md, section 8): an
-# inner join's ON and the WHERE one scope, a copy read at the first table; a LEFT join's
-# ON its own scope, a copy read inside the group; the WHERE's condition on the table
+# inner join's ON and the WHERE one scope, a copy read through the other table's index; a
+# LEFT join's ON its own scope, a copy read inside the group; the WHERE's condition on the table
 # read before the group lent to its ON (docs/sql-proofs-plan.md, section 14); and a
 # copy no read takes, on a column with no index, a filter of the table read first (the
 # plan's "After the review").
@@ -123,8 +138,11 @@ test inferred-conditions {
         '  search q'
         '    index q_k: k = 2'
         '    ids: sorted'
+        '    columns: id, k'
         '  hold p'
         '    index p_k: k = 2'
+        '    columns: id, k'
+        '    keyed by: q.k = p.k'
         '    joining: q.k = p.k'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -133,10 +151,13 @@ test inferred-conditions {
     @rows ordered {
         'join'
         '  scan p'
+        '    columns: id, k'
         '  fill with NULLs'
         '    before: p.k = 1'
         '    hold q'
         '      index q_k: k = 1'
+        '      columns: id, k'
+        '      keyed by: q.k = p.k'
         '      joining: q.k = p.k'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -147,9 +168,12 @@ test inferred-conditions {
         '  search p'
         '    index p_k: k = 1'
         '    ids: sorted'
+        '    columns: id, k'
         '  fill with NULLs'
         '    hold q'
         '      index q_k: k = 1'
+        '      columns: id, k'
+        '      keyed by: q.k = p.k'
         '      joining: q.k = p.k'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -158,9 +182,12 @@ test inferred-conditions {
     @rows ordered {
         'join'
         '  scan p AS a'
+        '    columns: id, r'
         '    filter: a.r = 1.0'
         '  hold p AS b'
+        '    columns: id, r'
         '    filter: b.r = 1.0'
+        '    keyed by: b.r = a.r'
         '    joining: b.r = a.r'
         'output: id INTEGER = a.id, id INTEGER = b.id'
     }
@@ -175,6 +202,7 @@ test the-proofs {
     @columns plan TEXT
     @rows ordered {
         'scan p'
+        '  columns: id'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT p.id, q.n FROM p LEFT JOIN q ON q.k = p.k WHERE q.n = 'a';
@@ -182,8 +210,11 @@ test the-proofs {
     @rows ordered {
         'join'
         '  scan q'
+        '    columns: k, n'
         '    filter: q.n COLLATE binary = ''a'''
         '  hold p'
+        '    columns: id, k'
+        '    keyed by: q.k = p.k'
         '    joining: q.k = p.k'
         'output: id INTEGER = p.id, n TEXT = q.n'
     }
@@ -192,8 +223,11 @@ test the-proofs {
     @rows ordered {
         'join'
         '  scan q'
+        '    columns: id, k'
         '    filter: q.id <> 2'
         '  hold p'
+        '    columns: id, k'
+        '    keyed by: q.k = p.k'
         '    joining: q.k = p.k AND 10 / (q.id - 2) > 0'
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
@@ -226,12 +260,16 @@ test a-join-in-its-keys-order {
         '    join'
         '      gives up after: 12 rows of orders AS o, then:'
         '        scan orders AS o'
+        '          columns: user_id, at'
         '        hold users AS u'
+        '          keyed by: o.user_id = u.id'
         '          joining: o.user_id = u.id'
         '      search orders AS o'
         '        index orders_user: all'
         '        ids: index order'
+        '        columns: user_id, at'
         '      hold users AS u'
+        '        keyed by: o.user_id = u.id'
         '        joining: o.user_id = u.id'
         'output: name TEXT = u.name, at INTEGER = o.at'
     }
@@ -246,7 +284,9 @@ test a-join-in-its-keys-order {
         '      search orders AS o'
         '        index orders_user: all'
         '        ids: reverse index order'
+        '        columns: user_id, at, total'
         '      hold users AS u'
+        '        keyed by: o.user_id = u.id'
         '        joining: o.user_id = u.id AND (subquery 0) > 0'
         '          subquery 0, run for each row'
         '            group'
@@ -254,6 +294,7 @@ test a-join-in-its-keys-order {
         '              search orders AS p'
         '                index orders_user, made when the read opens: user_id = outer(u.id)'
         '                ids: sorted'
+        '                columns: total'
         '                filter: total = outer(o.total)'
         '            output: "count(*)" INTEGER = count(*)'
         'output: name TEXT = u.name, at INTEGER = o.at'
@@ -284,16 +325,12 @@ test a-chain-past-the-first-table {
         'limit 3'
         '  sort c.code, o.at'
         '    join'
-        '      gives up after: 4 rows of customers AS c, then:'
-        '        scan orders AS o'
-        '        hold customers AS c'
-        '          joining: o.user_id = c.id'
-        '      search customers AS c'
-        '        index customers_code: all'
-        '        ids: index order'
-        '      lookup orders AS o'
-        '        index orders_user, for each outer row: user_id = c.id'
-        '        ids: index order'
+        '      scan orders AS o'
+        '        columns: user_id, at'
+        '      hold customers AS c'
+        '        columns: id, code'
+        '        keyed by: o.user_id = c.id'
+        '        joining: o.user_id = c.id'
         'output: code INTEGER = c.code, at INTEGER = o.at'
     }
     EXPLAIN SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code DESC, o.at LIMIT 3;
@@ -302,16 +339,74 @@ test a-chain-past-the-first-table {
         'limit 3'
         '  sort c.code DESC, o.at'
         '    join'
-        '      gives up after: 4 rows of customers AS c, then:'
-        '        scan orders AS o'
-        '        hold customers AS c'
-        '          joining: o.user_id = c.id'
-        '      search customers AS c'
-        '        index customers_code: all'
-        '        ids: reverse index order'
-        '      lookup orders AS o'
-        '        index orders_user, for each outer row: user_id = c.id'
-        '        ids: index order'
+        '      scan orders AS o'
+        '        columns: user_id, at'
+        '      hold customers AS c'
+        '        columns: id, code'
+        '        keyed by: o.user_id = c.id'
+        '        joining: o.user_id = c.id'
         'output: code INTEGER = c.code, at INTEGER = o.at'
+    }
+}
+
+# The new reads of a later table (docs/sql-new-reads-plan.md, sections 4 and 5):
+# `joins/inner.sqltest`'s statements, as chosen, each table held and keyed (an INTEGER and a
+# REAL held unkeyed), a value an expression of the outer row.
+setup keys {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, n TEXT COLLATE nocase, r REAL);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER, n TEXT COLLATE nocase, r REAL, pid INTEGER);
+    CREATE INDEX q_pid ON q (pid);
+    INSERT INTO p VALUES (1, 1, 'a', 1.0), (2, 2, 'B', 2.5), (3, NULL, NULL, NULL), (4, 2, 'b', 2.0);
+    INSERT INTO q VALUES (1, 1, 'A', 1.0, 1), (2, 2, 'b', 2.0, 1), (3, NULL, 'x', NULL, 2), (4, 2, NULL, 3.0, 4), (5, 3, 'B', 1.0, 4), (6, 1, 'a', 2.5, NULL);
+}
+
+@setup keys
+test new-reads-of-a-later-table {
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.k = p.k;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan q'
+        '    columns: id, k'
+        '  hold p'
+        '    columns: id, k'
+        '    keyed by: q.k = p.k'
+        '    joining: q.k = p.k'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.r = p.k;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan q'
+        '    columns: id, r'
+        '  hold p'
+        '    columns: id, k'
+        '    joining: q.r = p.k'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.id = p.k + 1;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '    columns: id, k'
+        '  hold q'
+        '    columns: id'
+        '    keyed by: q.id = p.k + 1'
+        '    joining: q.id = p.k + 1'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT q.id, p.n FROM q JOIN p ON p.id = q.pid;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan q'
+        '    columns: id, pid'
+        '  hold p'
+        '    columns: id, n'
+        '    keyed by: p.id = q.pid'
+        '    joining: p.id = q.pid'
+        'output: id INTEGER = q.id, n TEXT = p.n'
     }
 }

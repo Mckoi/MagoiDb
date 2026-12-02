@@ -417,7 +417,7 @@ fn source<C: Connector>(
         ));
     }
     match names::table(tx, &name.name)? {
-        Some(table) => Ok(Source::Table(table, alias)),
+        Some(table) => Ok(Source::Table(table, super::As::alias_of(alias))),
         None => {
             let ident = &name.name;
             Err(Error::name(NameError::NoTable, &ident.name, ident.span))

@@ -5,14 +5,16 @@
 //! a grown table, a subquery of two tables, not analysed as before; (b) an `EXISTS` whose
 //! outer columns are no key but have `MANY_VALUES` values, at it and one below, a key, not
 //! analysed, a grown table's values as analysed; what a plan reads; each set's rows against
-//! the reference at three factors. The costs are worked out from the prices: a search of an
-//! INTEGER key 11 up to 1,000 rows, 17 at 3,000, a row by id 64, `TRY` 0.3.
+//! the reference at three factors; and gate 1 of `docs/sql-new-reads-plan.md`'s weighing with
+//! the set keyed (the rest pinned to the rule as it was). The costs are worked out from the
+//! prices: a search of an INTEGER key 11 up to 1,000 rows, 17 at 3,000, a row by id 64, `TRY`
+//! 0.3.
 
 use super::support::{Sim, check_text, plan_with, rows_with, run, setup_tables};
 use crate::model::tables::{Statistics, Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR};
-use crate::sql::plan::{Analysed, Choices, Reads, Tuning, Weigh};
+use crate::sql::plan::{Analysed, Choices, NewReads, Reads, Tuning, Weigh};
 
 /// `u` (100 rows: `id`, `g` = `id % 2`, NOT NULL); `o` (1,000 rows, `uid` = `i % 100 + 1`,
 /// 100 values, an index on it); `q` (1,000 rows, `uid` = `i`, every value, an index on it);
@@ -68,6 +70,19 @@ fn tables(name: &str, analysed: bool) -> (impl Sized, impl Sized, Tx<Sim>) {
     (c, magoi, tx)
 }
 
+/// The default choices, stage 6's rule as the heuristics plan left it: not weighed with the
+/// set keyed (`NewReads::rule_keyed`, gate 1 of `docs/sql-new-reads-plan.md`), whose prices
+/// these tests work out by hand.
+fn as_it_was() -> Choices {
+    Choices {
+        new_reads: Some(NewReads {
+            rule_keyed: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    }
+}
+
 /// Section 8 off, every other section on.
 fn off() -> Choices {
     Choices {
@@ -75,7 +90,7 @@ fn off() -> Choices {
             subjoins: false,
             ..Tuning::ALL
         }),
-        ..Choices::default()
+        ..as_it_was()
     }
 }
 
@@ -100,7 +115,7 @@ fn sorted(mut rows: Vec<Vec<Value>>) -> Vec<Vec<Value>> {
 fn same_rows(tx: &mut Tx<Sim>, text: &str, choices: &Choices) {
     let reference = Choices {
         reads: Reads::Held,
-        ..Choices::default()
+        ..as_it_was()
     };
     let want = sorted(rows_with(tx, text, &reference, WALK_FACTOR, HOLD_BYTES).unwrap());
     for factor in [0, WALK_FACTOR, u64::MAX] {
@@ -119,7 +134,7 @@ fn same_rows(tx: &mut Tx<Sim>, text: &str, choices: &Choices) {
 /// plan's section 4.)
 #[test]
 fn an_aggregate_where_an_index_answers() {
-    let chosen = Choices::default();
+    let chosen = as_it_was();
     let text = "SELECT u.id, (SELECT count(*) FROM o WHERE o.uid = u.id) FROM u";
     let (_c, _magoi, tx) = tables("sql_widened_plain", false);
     assert!(!made_set(&tx, text, &chosen));
@@ -147,7 +162,7 @@ fn an_aggregate_where_an_index_answers() {
 /// OFFSET 50`: the set), and a `SELECT DISTINCT`'s window cuts nothing (the set).
 #[test]
 fn an_in_bounded_by_its_items_values() {
-    let chosen = Choices::default();
+    let chosen = as_it_was();
     let (_c, _magoi, mut tx) = tables("sql_widened_in", true);
     for form in ["IN", "NOT IN"] {
         let text = |t: &str| {
@@ -175,7 +190,7 @@ fn an_in_bounded_by_its_items_values() {
 /// of the rows analysed, a run would read 20 rows a value and the set be taken.
 #[test]
 fn a_grown_table() {
-    let chosen = Choices::default();
+    let chosen = as_it_was();
     let (_c, _magoi, mut tx) = tables("sql_widened_grown", false);
     let rows: Vec<String> = (1..=1_000)
         .map(|i| format!("({i}, {})", i % 250 + 1))
@@ -226,7 +241,7 @@ fn exists_whose_outer_columns_have_many_values() {
             rows,
             &[("u_pkey", &[rows]), ("u_g", &[values])],
         ))])),
-        ..Choices::default()
+        ..as_it_was()
     };
     let with = |rows: u64, values: u64| grown(10_000, rows, values);
     for form in ["EXISTS", "NOT EXISTS"] {
@@ -271,7 +286,7 @@ fn exists_whose_outer_columns_have_many_values() {
 /// again, the runs.
 #[test]
 fn a_key_past_the_index_or_in_another_collation() {
-    let chosen = Choices::default();
+    let chosen = as_it_was();
     let (_c, _magoi, mut tx) = tables("sql_widened_keys", false);
     for text in [
         "CREATE TABLE us (id INTEGER PRIMARY KEY, s TEXT COLLATE nocase)".to_string(),
@@ -317,7 +332,7 @@ fn a_key_past_the_index_or_in_another_collation() {
 /// 800`, the runs).
 #[test]
 fn the_rows_a_run_is_made_for() {
-    let chosen = Choices::default();
+    let chosen = as_it_was();
     let (_c, _magoi, mut tx) = tables("sql_widened_runs", true);
     let item = "(SELECT count(*) FROM o WHERE o.uid = u.g)";
     let grouped = format!("SELECT DISTINCT {item} FROM u GROUP BY u.g");
@@ -358,7 +373,7 @@ fn exists_of_one_outer_column_twice() {
             statistics: Some(Analysed::Given(vec![Some(Statistics::given(
                 10_000, given,
             ))])),
-            ..Choices::default()
+            ..as_it_was()
         }
     };
     let text = "SELECT u.id FROM u WHERE EXISTS (SELECT 1 FROM nn WHERE nn.a = u.g AND nn.b = u.g)";
@@ -381,7 +396,7 @@ fn what_a_plan_reads() {
         plan_with(&tx, text, choices);
         (note::lengths(), note::statistics())
     };
-    let chosen = Choices::default();
+    let chosen = as_it_was();
     let aggregate = "SELECT u.id, (SELECT count(*) FROM o WHERE o.uid = u.id) FROM u";
     let (on, before) = (reads(aggregate, &chosen), reads(aggregate, &off()));
     assert!(
@@ -393,4 +408,27 @@ fn what_a_plan_reads() {
     assert!(on.0 > before.0 && on.1 > before.1, "{on:?} {before:?}");
     let indexed = "SELECT u.id FROM u WHERE EXISTS (SELECT 1 FROM o WHERE o.uid = u.id)";
     assert_eq!(reads(indexed, &chosen), reads(indexed, &off()));
+}
+
+/// Gate 1 of `docs/sql-new-reads-plan.md` (stage 6's rule widened, the set keyed): an `EXISTS`
+/// and a `NOT EXISTS` an index answers the correlation of, their outer column a key (`u.id`),
+/// weighed with the set priced keyed: `o`'s 100 values of `uid` a set of 100 rows, a probe
+/// `0.1 * log2 100` and its one match tried, 0.3, the read twice over 100 runs, 20, and the
+/// key made once, 0.7, some 22 against a run's 11 + 640: the set; as it was, the runs. Their
+/// outer column no key and of 2 values (`u.g` against `oa_v`): the runs (check (3),
+/// `MANY_VALUES`); under a `LIMIT` with no sort key: the runs.
+#[test]
+fn exists_an_index_answers_weighed_keyed() {
+    let (_c, _magoi, mut tx) = tables("sql_widened_keyed", true);
+    let keyed = Choices::default();
+    for form in ["EXISTS", "NOT EXISTS"] {
+        let text = format!("SELECT u.id FROM u WHERE {form} (SELECT 1 FROM o WHERE o.uid = u.id)");
+        assert!(made_set(&tx, &text, &keyed), "{form}");
+        assert!(!made_set(&tx, &text, &as_it_was()), "{form}");
+        same_rows(&mut tx, &text, &keyed);
+        let few = format!("SELECT u.id FROM u WHERE {form} (SELECT 1 FROM oa WHERE oa.v = u.g)");
+        assert!(!made_set(&tx, &few, &keyed), "{form}");
+        let limited = format!("{text} LIMIT 3");
+        assert!(!made_set(&tx, &limited, &keyed), "{form}");
+    }
 }

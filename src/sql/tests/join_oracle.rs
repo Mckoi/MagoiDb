@@ -2001,3 +2001,184 @@ fn a_join_in_its_keys_order_gives_what_its_reference_gives() {
         "{same} {ties} {other_ways} {chains} {ways:?}"
     );
 }
+
+/// The seventh check (`docs/sql-new-reads-plan.md`, section 18): a join whose later tables
+/// are held keyed, looked up through values known from the outer row, kept or batched, each
+/// read forced (the new reads on, the margin off) and with each off, its loops as written
+/// and its reads chosen or looked up wherever an index answers, at three factors and three
+/// budgets of bytes and under the one-row budget, against the reference (every table
+/// scanned and held, no key): the same rows in the same order wherever the reference runs.
+/// Its generator, its own, draws over four tables of its own, small domains so that keys
+/// match (one with an index on `i`, one on `(t, i)`, one with none, one empty): an equality
+/// on a column with no index, on TEXT in `binary` and in `nocase`, between an INTEGER and a
+/// REAL (no key), two at once, with NULLs on both sides; an expression and a correlated
+/// scalar subquery as a value, and a value that fails (`+` at the edge of INTEGER); a `LIKE`
+/// whose pattern is an outer column; and beside them conjuncts of one table, one that can
+/// fail, and outer joins.
+#[test]
+fn a_keyed_join_gives_what_its_reference_gives() {
+    use crate::sql::plan::NewReads;
+    let (_c, _magoi, db) = setup_tables("sql_join_oracle_keyed");
+    let mut rng = Rng::new(0x6b65_7965);
+    let mut tx = db.begin().unwrap();
+    let ints = ["NULL", "-1", "0", "1", "2", "9223372036854775807"];
+    let reals = ["NULL", "0.0", "-0.0", "1.0", "2.0", "1.5"];
+    let texts = ["NULL", "'a'", "'A'", "'b'", "'a%'", "''"];
+    for (name, index) in [
+        ("ka", Some("CREATE INDEX ka_i ON ka (i)")),
+        ("kb", None),
+        ("kc", Some("CREATE INDEX kc_t_i ON kc (t, i)")),
+        ("ke", None),
+    ] {
+        run_text(
+            &mut tx,
+            &format!(
+                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, i INTEGER, r REAL, t TEXT, \
+                 n TEXT COLLATE nocase)"
+            ),
+        );
+        if let Some(index) = index {
+            run_text(&mut tx, index);
+        }
+        if name == "ke" {
+            continue;
+        }
+        let rows: Vec<String> = (1..=10)
+            .map(|id| {
+                let mut pick = |list: &[&'static str]| list[rng.below(list.len() as u64) as usize];
+                let (i, r, t, n) = (pick(&ints), pick(&reals), pick(&texts), pick(&texts));
+                format!("({id}, {i}, {r}, {t}, {n})")
+            })
+            .collect();
+        run_text(
+            &mut tx,
+            &format!("INSERT INTO {name} VALUES {}", rows.join(", ")),
+        );
+    }
+    let tables = ["ka", "kb", "kc", "ke"];
+    // A joining conjunct of the source at `k` with one before it, `j`.
+    let joining = |rng: &mut Rng, j: usize, k: usize| -> String {
+        let (a, b) = (format!("s{j}"), format!("s{k}"));
+        match rng.below(12) {
+            0 | 1 => format!("{b}.i = {a}.i"),
+            2 => format!("{b}.t = {a}.t"),
+            3 => format!("{b}.n = {a}.n"),
+            4 => format!("{b}.i = {a}.r"),
+            5 => format!("{b}.i = {a}.i AND {b}.t = {a}.t"),
+            6 => format!("{b}.i = {a}.i + 1"),
+            7 => format!("{b}.i = {a}.i + 9223372036854775806"),
+            8 => format!("{b}.i = (SELECT max(x.i) FROM ka x WHERE x.i < {a}.i)"),
+            9 => format!("{b}.t LIKE {a}.t"),
+            10 => format!("{a}.i = {b}.i AND {b}.r > 0.5"),
+            _ => format!("{b}.n = {a}.t COLLATE nocase AND {b}.i IS NOT NULL"),
+        }
+    };
+    let off = |f: fn(&mut NewReads)| {
+        let mut reads = NewReads {
+            margin: false,
+            ..NewReads::ALL
+        };
+        f(&mut reads);
+        reads
+    };
+    let forced: [NewReads; 5] = [
+        off(|_| {}),
+        off(|r| r.keyed = false),
+        off(|r| r.values = false),
+        off(|r| r.kept = false),
+        off(|r| r.batched = false),
+    ];
+    let (mut ran, mut failed, mut keyed, mut compared) = (0, 0, 0, 0);
+    let mut batched = 0;
+    for _ in 0..300 {
+        let n = 2 + rng.below(2) as usize;
+        let items: Vec<String> = (0..n).map(|k| format!("s{k}.id, s{k}.i")).collect();
+        let first = tables[rng.below(3) as usize];
+        let mut text = format!("SELECT {} FROM {first} s0", items.join(", "));
+        for k in 1..n {
+            let table = tables[rng.below(4) as usize];
+            let kind = match rng.below(4) {
+                0 => "LEFT JOIN",
+                _ => "JOIN",
+            };
+            let j = rng.below(k as u64) as usize;
+            let mut on = joining(&mut rng, j, k);
+            if rng.one_in(4) {
+                on.push_str(&format!(" AND s{k}.r IS NOT NULL"));
+            }
+            text.push_str(&format!(" {kind} {table} s{k} ON {on}"));
+        }
+        match rng.below(4) {
+            0 => text.push_str(" WHERE s0.i IS NOT NULL"),
+            1 => text.push_str(&format!(" WHERE 10 / s{}.i > 0", n - 1)),
+            _ => {}
+        }
+        let prepared = sql::prepare(&text).unwrap();
+        let reference = Choices {
+            order: LoopOrder::Written,
+            reads: Reads::Held,
+            ..Choices::default()
+        };
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &reference).unwrap();
+        super::support::check_text(&plan);
+        let want = result(
+            exec::run_held(&mut tx, plan, WALK_FACTOR, HOLD_BYTES),
+            &text,
+        );
+        match &want {
+            Ok(_) => ran += 1,
+            Err(_) => failed += 1,
+        }
+        for reads in READS {
+            for new_reads in forced {
+                let choices = Choices {
+                    order: LoopOrder::Written,
+                    reads,
+                    new_reads: Some(new_reads),
+                    ..Choices::default()
+                };
+                let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+                super::support::check_text(&plan);
+                if let Node::Join { steps, .. } = &plan.0
+                    && (steps.iter())
+                        .any(|s| matches!(&s.read, Reading::Held { keyed: Some(_), .. }))
+                {
+                    keyed += 1;
+                }
+                if let Node::Join { steps, .. } = &plan.0
+                    && (steps.iter()).any(
+                        |s| matches!(&s.read, Reading::Lookup { looking, .. } if looking.batch),
+                    )
+                {
+                    batched += 1;
+                }
+                let runs = (FACTORS.iter().flat_map(|&f| BUDGETS.map(|b| (f, b, false))))
+                    .chain([(WALK_FACTOR, HOLD_BYTES, true)]);
+                for (factor, budget, one_row) in runs {
+                    let plan = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
+                    let was = exec::order::budget::set(one_row);
+                    let got = result(exec::run_held(&mut tx, plan, factor, budget), &text);
+                    exec::order::budget::set(was);
+                    if want.is_ok() {
+                        let what = format!("{reads:?} {new_reads:?} {factor} {budget} {one_row}");
+                        assert_eq!(got, want, "{text}\n{what}");
+                        compared += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "join_oracle, keyed: {ran} ran, {failed} failed, {keyed} keyed, {batched} batched, \
+         {compared} compared"
+    );
+    assert!(
+        ran > 150 && failed > 20 && keyed > 300 && batched > 0,
+        "{ran} {failed} {keyed} {batched}"
+    );
+}
+
+/// Runs `text`, a statement of the test's setup.
+fn run_text(tx: &mut Tx<Sim>, text: &str) {
+    super::support::run(tx, text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+}

@@ -41,6 +41,25 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**New reads**: `docs/sql-new-reads-plan.md`, written on 1 December 2026, stage 8 of section
+8's order and the last of its stages. Eleven reads in four parts, each behind a field of
+`Choices::new_reads`: a held table keyed by the columns an equality joins it on (a set made
+first among them), a value known from the outer row as a lookup's value and as a key (an
+expression, a correlated scalar subquery, a `LIKE`'s stem), lookups kept by their values and
+read a batch of outer rows at a time; `count(*)` from an index's length or a count, `min`
+and `max` and an uncorrelated quantified comparison's edges from a range's two ends, and a
+grouping by hops along an index; several indexes for one table (an `AND` met, an `OR`
+joined) and an index read past a first column it has no condition on; and, after two calls
+in `tables` (a row's chosen columns, an index's entries), a read and a hold of only the
+columns a block names and a read of an index alone. An index's slots hold a row id and the
+first column's prefix, so the read alone is of ids, counts and that one value: an index
+that holds its columns' values, and a join through the order of two indexes, are left (its
+section 22). Nine heuristics and eight new numbers, each starting unmeasured, set by part
+eight of `tests/costs.rs` at two gates; its gate 1 runs stage 6's and rule 14's
+measurements again with the set keyed, and decides the plan below with them. Of its
+twenty-two assumptions the four that set its reach are confirmed by the user (1 December
+2026) and eighteen are open (section 3).
+
 **A select item's subquery under rule 14, by the index that holds the keys**:
 `docs/sql-rule14-items-plan.md`, written on 1 December 2026 from stage 7's gate 2 and its
 rerun of the scalar cases. Gate 2 made no select item's subquery of rule 14's block a join
@@ -392,6 +411,21 @@ later (section 5 below).
   `src/bin/load/`. Not checked.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-new-reads-plan.md`** (stage 8). The plan was written on 1
+December 2026 with no question asked first, twenty-two assumptions, each with its other
+choice. The four that set its reach were put to the user the same day, each with its other
+choice, and **confirmed as written, all four**: one plan for the stage, not three as stage 5
+was (1); an index's slots as they are, a read alone giving ids, counts and the first
+column's value, with no index that holds its columns' values planned first in `tables`
+(2); lookups a batch at a time in the plan (11); and the row a `max` shows among its ties
+kept as today, where SQLite 3.50.4 shows the index's last (12). **The other eighteen are
+open.** Of them, the ones that decide most: the lookup giving way to a keyed hold by the
+estimate alone (5); a slot priced in every read of an index, which moves existing
+estimates a little (6); a lookup's value that can fail taken, its outer row read as today
+where it fails (7); a grouping by hops and a skip tried on a table not analysed, within an
+eighth of the read they stand in for (14); and `docs/sql-rule14-items-plan.md` left unbuilt
+until the plan's gate 1 (20).
 
 **The assumptions of `docs/sql-ordered-reads-plan.md`** (stage 7). The plan was written on
 30 November 2026 with no question asked first, twenty assumptions, each with its other
@@ -1714,6 +1748,11 @@ them.
    uncorrelated quantified comparison reads its whole subquery"); and "A correlated subquery
    is never a range's value", with an expression over outer columns as one and a `LIKE` whose
    pattern is an outer column.
+   Planned, not built: `docs/sql-new-reads-plan.md` (1 December 2026), which takes every
+   point above but a join through the order of two indexes, and reads an index alone only
+   as far as its slots go (a row id and the first column's prefix): an index that holds
+   its columns' values is `tables`' first, and left (its sections 3 and 22). Its
+   assumptions are in section 3.
 
 **Outside the order**, each to take up at any point, and none waited for:
 
@@ -2240,3 +2279,124 @@ under "Joins" and "One table" above.
 - **A read in order under `Block::ordered`**, where the tie does not reach the value.
 - **`Known::order` for a plain block**: the order its read gives, known only once the read
   is chosen, for a block around it to read.
+
+### What stage 8 leaves
+
+`docs/sql-new-reads-plan.md`, being built (1 December 2026); its step 16 gathers here what its
+steps and gates leave. From step 13, a read of an index alone (its section 14):
+
+- **A made read's and a lookup's column fixed by their points**: their ranges are made when
+  they open, so only their first column (where the entries give it) or none is read alone; a
+  lookup on a TEXT column in `binary` reads its rows.
+- **A read alone priced in a join and in a write**: a join's held steps and lookups, and a
+  write's read, are read alone where the index gives every column named, but `Problem` and a
+  write's pick price them reading rows by id.
+- **An index read whole alone in a scan's place where a slot's row may be read** (a first
+  column on INTEGER or REAL that may be NULL), with a by-id budget for a column found mostly
+  NULL (section 14): not taken; sorted as before.
+- **A merged read or a skip weighed against a single read alone** (left at gate 2):
+  `merged::read` and the skip weigh against the read of one index priced with its rows by id,
+  so a merged read can beat a single read that would run alone.
+
+From step 14, lookups batched (its section 7):
+
+- **`BATCH_IDS` past a walk's crossing** (gate 2 set `BATCH_ROWS` at 4,096 and kept
+  `BATCH_IDS`): a batch stops growing once its ids pass `BATCH_IDS` (16,384), above `length /
+  factor` at 300,000 rows (4,687) and 1,000,000 (11,111), where a batch's ids are read by a walk
+  of the table; so a batch of a lookup of many rows a value walks the whole table for each
+  batch. Part B's lookup of 100 rows a value (`b.h = i / 100`, its ids side by side, so that
+  unbatched each lookup is one short walk, `Stream::Walk`) was 2 to 3 times slower batched at
+  random; gate 2 batches only a lookup of one row a value (`BATCH_ONE_ROW`), which leaves it
+  unmeasured whether a batch of many rows a value bounded by the crossing would pay. With 10,000
+  outer rows doubling from 16, a batch of 4,096 and one of 16,384 ran the same batches (8,176
+  rows, then 1,824).
+- **The NULL share of a read alone** (step 13, kept as it is at gate 2):
+  `index::read_alone_rows` prices rows by id for a NULL's share on a nullable INTEGER or REAL
+  first column, where the planner's ranges never hold a NULL slot they do not fix.
+- **A batch's bytes against a later hold**: they come off the budget before a later step first
+  holds its table, so near the budget that table is read again for each outer row.
+
+From gate 1 (2 December 2026, the user's decisions):
+
+- **A set's distinct columns guessed a tenth** (gate 1 item (a)): `Guess::values` takes every
+  column of a `Source::Derived` as a tenth of its length, so a set made first (`SELECT DISTINCT
+  o.user_id ...`, a column unique in fact) is guessed to hold each value ten times, and a
+  lookup from it priced some ten times short; a set's distinct or grouped columns, or a unique
+  one, should count as unique. Part A's losses did not trace to it.
+- **`Weigh::Chosen`'s runs priced for every outer row**: the estimate prices a correlated
+  subquery's run for each outer row that reaches it, `Runner::answers` (the answers kept by
+  their captured values, `KEPT_RUNS`) not priced, so with few values it took the set where the
+  runs won by up to 7,583 times (part A's "EXISTS, few values, o", 100,000 runs priced, 1e11
+  rows walked, against 0.1 million); it stays a test's choice.
+- **A correlated `count` made a set at 1,000 rows a value** (left at gate 2): part four's "count,
+  many values, oi" at 1,000 users and 1,000,000 orders takes the set, keyed, 3.51 times the
+  runs (timed on the dev PC, one round), where the rule as it was took it unkeyed, 4.05 times;
+  `indexed_takes` prices a run as a search and its rows by id, where an index read alone
+  (section 14 of `docs/sql-new-reads-plan.md`) would count them from the index, unpriced there.
+- **`docs/sql-rule14-items-plan.md`**, a select item's subquery of rule 14's block made a join
+  where an index holds the keys past the executor's budget: left unbuilt. Part A ran its own
+  case (6.7 and 7.0 million rows walked) with every way one plan, so it does not decide it, and
+  the plan's review recommended skipping it.
+
+From gate 2 (2 December 2026, the user's decisions, after part eight B):
+
+- **An `OR` not numbered on a short table** (section 11's rule): it stands in for the scan
+  whatever it costs; on `u` of 30 rows, `k = 1 OR name = 'n3'` is estimated at 194 rows walked
+  against the scan's 30.
+- **No merged read or skip under a tail** (`merged::read`'s `tail`): it also turns one away under
+  `ORDER BY ... LIMIT` where no index holds the sort keys, so that the block scans and sorts; the
+  check could be narrowed to where an index read in the keys' order can serve the tail
+  (`order::access`'s `for_the_order`, or a candidate that holds the keys).
+- **Section 4's keyed hold against lookups priced on a guess**: not analysed, a lookup is priced
+  at `ROWS_A_VALUE` (10) rows a value, so the keyed hold of the outer rows is chosen where the
+  inner column has one. Against the plain lookups chosen before the plan (part B's `kept` group,
+  `plan off`): 4.6 to 4.9 times faster at 100,000 rows with 10,000 outer rows, 1.65 times slower
+  with 1,000, and 1.13 to 1.82 times slower at 1,000,000 rows; at 3,000,000 rows, analysed or
+  not, the hold is 2.06 to 2.11 times slower than lookups whose outer rows come in id order (1.28
+  to 1.37 at 100 a lookup), the lookups' order not seen.
+- **A lookup kept on guessed values** (gate 1's rule, known values only): not analysed, the hold
+  chosen in its place lost up to 12.6 times at 100,000 rows and 143 at 1,000,000 (`ok`, 1,000 a
+  value) to lookups kept; analysed, chosen right in all 14 cases.
+- **A lookup by id at random, unbatched, past the store's cache** (gate 1's item 8): about 1,100
+  to 1,270 rows walked at 1,000,000 rows, priced 220 (a search and `BY_LENGTH`'s 90); batched in
+  4,096 rows, about 250. A lookup no batch takes (kept, in a group, a chain's link, under
+  `BATCH_FIRST` outer rows, more than one row a value) is priced some five times short there.
+- **Hops not measured**: `HOP_SEARCH` was measured on a hop that reads no row with its `count(*)`
+  at 100,000 and 1,000,000 rows; a hop that reads its row, a `min` or `max` end (still priced a
+  fresh search and a row by id), and hops at 3,000,000 rows (a fresh search 750 there) were not.
+- **A stem from the outer row of a sixteenth of its table**: not measured (`OUTER_STEM` looks it
+  up; priced, about three times slower than the hold).
+- **A `LIKE` from the outer row with no stem**: `OUTER_STEM` cannot tell, at planning, a pattern
+  whose stem is empty, so it is looked up and walks the index whole for each outer row: 1.40 to
+  1.56 times slower than the hold at 100,000 and 1,000,000 rows (part B's `none`; gate 2's
+  check).
+- **A trial that gives up**: a skip or hops on trial past their budget cost the scan and the
+  `TRIAL_SHARE` spent first: 1.04 to 1.12 times the scan in gate 2's check (`g100k`, `g1k` at
+  100,000 rows not analysed, a skip of 1,000 values where the range read was 5). At 100,000
+  rows `g1k`'s hops are 1.6 times faster than the scan, but on trial the budget (about 198
+  groups) gives up before its 1,000 groups, and analysed they are priced past
+  `EXPECTED_TIMES`.
+
+From the review of steps 1 to 15 (2 December 2026), its findings not fixed:
+
+- **A lookup past `KEPT_LOOKUPS` values left neither kept nor batched**: `Problem::kept_cost`
+  does not keep a lookup whose values pass `KEPT_LOOKUPS` where `choose::batch_worth` says it
+  would be batched, but `join::batch_first` batches at most one lookup a join, and none in a
+  group of an outer join, read alone, under a join read in its keys' order or a chain's link.
+  Such a lookup is then looked up for every outer row: the estimate and the read agree (priced
+  unkept, read unkept), but keeping its first `KEPT_LOOKUPS` values would save `KEPT_LOOKUPS`
+  times `outer / values - 1` lookups (about half of them where the values are twice
+  `KEPT_LOOKUPS`). The
+  second lookup of `o JOIN u JOIN p` by two keys of large tables is the plain case. Whether it
+  is batched is known only once the loops are chosen (`alone` from `block::name_join`, the
+  first worth batching from the order), so `kept_cost` cannot ask it as it prices a step.
+- **A hop's row read for its key where the group shows an end's row**: section 10's hop of one
+  key takes the key from the index's entry (`Hops::keyed_alone`) only where no row is shown;
+  where the group shows its one `min` or `max`'s row (`SELECT k, max(v) FROM t GROUP BY k`), the
+  group row is the end's, and the hop's row by id serves only its key, which the entry gives as
+  well. Found fixing the review's item on `keyed_alone`; not built, since it moves the price of
+  every such grouping.
+- **`decode_body_of`'s allocations**: three vectors a row (the slots wanted, their cells, the
+  cells chosen) and each chosen cell cloned, a value read whole included, where a slot chosen
+  once could be moved out. Not measured; `tables/tests/codec.rs` holds it against
+  `decode_body`.

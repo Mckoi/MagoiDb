@@ -34,7 +34,8 @@ use super::block::{self, Done};
 use super::choose::Guess;
 use super::estimate::{self, Note};
 use super::{
-    Access, Cx, Key, Node, Planned, Rows, Source, Target, Window, conditions, numbers, order, query,
+    Access, As, Cx, Key, Node, Planned, Rows, Source, Target, Window, conditions, numbers, order,
+    query,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
@@ -117,7 +118,7 @@ pub(super) fn insert<C: Connector>(
         }
     };
     Ok(Node::Insert {
-        table: Target(table),
+        table: Target(table, super::As::default()),
         rows,
     })
 }
@@ -174,8 +175,9 @@ pub(super) fn update<C: Connector>(
     block::finish_exprs(cx, roots, &mut Done::new())?;
     let values: Vec<&Bound> = set.iter().map(|(_, value)| value).collect();
     let read = read(cx, &table, filter, (order, window), &values)?;
+    let reads = columns_read(cx, &table, &read, &values);
     Ok(Node::Update {
-        table: Target(table.clone()),
+        table: Target(table.clone(), reads),
         access: read.access,
         filter: read.filter,
         set,
@@ -183,6 +185,21 @@ pub(super) fn update<C: Connector>(
         window: read.window,
         estimate: read.estimate,
     })
+}
+
+/// The columns an `UPDATE` or a `DELETE` of `table` reads (`docs/sql-new-reads-plan.md`,
+/// section 13): those its read's filters and sort keys name, and an `UPDATE`'s assigned
+/// `values`; every one under the switch off.
+fn columns_read<C: Connector>(cx: &Cx<'_, C>, table: &Table, read: &Read, values: &[&Bound]) -> As {
+    let mut source = Source::Table(table.clone(), As::default());
+    let new_reads = cx.choices.new_reads();
+    let on = (new_reads.named, new_reads.alone);
+    let (access, filter) = (&read.access, read.filter.as_ref());
+    block::name_write(on, &mut source, (access, filter), (values, &read.order));
+    match source {
+        Source::Table(_, named) => named,
+        _ => unreachable!("a write's source is its table"),
+    }
 }
 
 /// Plans a `DELETE`, in `cx`.
@@ -208,8 +225,9 @@ pub(super) fn delete<C: Connector>(
     roots.extend(order.iter_mut().map(|k| &mut k.value));
     block::finish_exprs(cx, roots, &mut Done::new())?;
     let read = read(cx, &table, filter, (order, window), &[])?;
+    let reads = columns_read(cx, &table, &read, &[]);
     Ok(Node::Delete {
-        table: Target(table.clone()),
+        table: Target(table.clone(), reads),
         access: read.access,
         filter: read.filter,
         order: read.order,
@@ -305,7 +323,7 @@ fn read<C: Connector>(
     values: &[&Bound],
 ) -> Result<Read, Error> {
     let (choices, collations) = (cx.choices, cx.tx.db().collations());
-    let source = [Source::Table(table.clone(), None)];
+    let source = [Source::Table(table.clone(), super::As::default())];
     let gathered = match cx.estimate && choices.estimates() {
         false => None,
         true => Some(numbers::gather(cx, &source)?),
@@ -340,13 +358,30 @@ fn read<C: Connector>(
     // A write has no block, and so no scope's facts (`docs/sql-ordered-reads-plan.md`,
     // section 3).
     let facts = order::Facts::default();
-    let picked = conditions::picked(cx, picked, &source[0], filter, numbers, tail, &facts, None)?;
+    let picked = conditions::picked(
+        cx,
+        picked,
+        &source[0],
+        filter,
+        numbers,
+        tail,
+        (&facts, None),
+        None,
+    )?;
     let mut estimated = picked.read;
     let scanned = picked.access == Access::Scan;
     let in_order = cx.choices.in_order();
     let made = (in_order.made, in_order.carried);
-    let (access, filter, order) =
-        order::access(Some(table), collations, picked, keys, window, &facts, made);
+    let (access, filter, order) = order::access(
+        Some(table),
+        collations,
+        picked,
+        keys,
+        window,
+        &facts,
+        made,
+        None,
+    );
     if !estimated.is_none() && scanned && access != Access::Scan {
         estimated.through_whole_index(cx.choices.tuned());
     }

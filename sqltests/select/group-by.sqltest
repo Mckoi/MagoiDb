@@ -282,3 +282,50 @@ test a-grouping-in-its-keys-order {
         2046, 2, 4093
     }
 }
+
+# Groupings an index could read by hops (docs/sql-new-reads-plan.md, section 10), on a table
+# of 2,000 rows, 10 groups of `g`, the indexes `h_gs` and `h_n`: the groups the map gives,
+# their counts and ends, the row a `max` shows, groups after a point, read backwards, and a
+# key in `nocase`, its group showing its first row. As chosen, not analysed, the hops are on
+# trial and give up after a group or two onto the map; after a point the grouping is read in
+# its keys' order, and in `nocase` by the map (`explain/groups.sqltest`).
+setup hops {
+    CREATE TABLE d (v INTEGER);
+    INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+    CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, s INTEGER, n TEXT COLLATE nocase);
+    CREATE INDEX h_gs ON h (g, s);
+    CREATE INDEX h_n ON h (n);
+    INSERT INTO h SELECT a.v * 100 + b.v * 10 + c.v + 1, a.v, b.v, substr('aAbBcCdDeE', b.v + 1, 1) FROM d a CROSS JOIN d b CROSS JOIN d c;
+    INSERT INTO h SELECT id + 1000, g, s, n FROM h;
+}
+
+@setup hops
+test a-grouping-by-hops {
+    SELECT g, count(*), min(s), max(s) FROM h GROUP BY g ORDER BY g LIMIT 3;
+    @rows ordered {
+        0, 200, 0, 9
+        1, 200, 0, 9
+        2, 200, 0, 9
+    }
+    SELECT g, max(s), id FROM h GROUP BY g ORDER BY g LIMIT 2;
+    @rows ordered {
+        0, 9, 91
+        1, 9, 191
+    }
+    SELECT s, count(*) FROM h WHERE g = 3 GROUP BY s ORDER BY s LIMIT 3;
+    @rows ordered {
+        0, 20
+        1, 20
+        2, 20
+    }
+    SELECT g, count(*) FROM h GROUP BY g ORDER BY g DESC LIMIT 2;
+    @rows ordered {
+        9, 200
+        8, 200
+    }
+    SELECT n, count(*) FROM h GROUP BY n ORDER BY n LIMIT 2;
+    @rows ordered {
+        'a', 400
+        'b', 400
+    }
+}

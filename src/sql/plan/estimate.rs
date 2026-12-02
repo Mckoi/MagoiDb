@@ -267,6 +267,10 @@ pub(in crate::sql) struct Stepped {
     pub(in crate::sql) cost: f64,
     /// Read for each outer row: looked up, or held past the budget and read again.
     pub(in crate::sql) each: bool,
+    /// Held and keyed (`docs/sql-new-reads-plan.md`, section 4).
+    pub(in crate::sql) keyed: bool,
+    /// Looked up and kept by its values: the values it is expected to look up (section 6).
+    pub(in crate::sql) values: Option<f64>,
 }
 
 impl Stepped {
@@ -277,6 +281,8 @@ impl Stepped {
         kept: f64::NAN,
         cost: f64::NAN,
         each: false,
+        keyed: false,
+        values: None,
     };
 
     pub(in crate::sql) fn is_none(&self) -> bool {
@@ -290,6 +296,7 @@ impl Stepped {
             read: sound(self.read),
             kept: sound(self.kept),
             cost: sound(self.cost),
+            values: self.values.map(sound),
             ..self
         }
     }
@@ -306,14 +313,21 @@ impl fmt::Debug for Stepped {
         if self.is_none() {
             return f.write_str("NONE");
         }
-        (f.debug_struct("Stepped"))
-            .field("outer", &self.outer)
+        let mut s = f.debug_struct("Stepped");
+        s.field("outer", &self.outer)
             .field("read", &self.read)
             .field("word", &self.word)
             .field("kept", &self.kept)
             .field("cost", &self.cost)
-            .field("each", &self.each)
-            .finish()
+            .field("each", &self.each);
+        // Left out where it is not, so that a step's form is as it was.
+        if self.keyed {
+            s.field("keyed", &self.keyed);
+        }
+        if let Some(values) = self.values {
+            s.field("values", &values);
+        }
+        s.finish()
     }
 }
 

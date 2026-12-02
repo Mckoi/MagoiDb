@@ -9,7 +9,8 @@
 //! by `<`, an INTEGER `sum`, a block of one table with sort keys and a window. Each run as
 //! the reference (every table scanned and held, the loops as written), under
 //! `Rewrites::Merges` as written, and under `Weigh::Always` at a factor of 0, of `WALK_FACTOR` and of
-//! `u64::MAX`, with the loops as written and as chosen, weighed by the estimate
+//! `u64::MAX`, with the loops as written and as chosen, and as written with every set held
+//! keyed (`docs/sql-new-reads-plan.md`, section 18), weighed by the estimate
 //! (`Weigh::Chosen`) as chosen, and under the default (the rule) as chosen; and half the
 //! statements, drawn by a generator of their own (`support::TUNED_SEED`), since every one
 //! would make the test half again as long, under the default at the other two factors and
@@ -53,7 +54,7 @@ use super::support::{
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
-use crate::sql::plan::{Choices, InOrder, LoopOrder, Reads, Rewrites, Tuning, Weigh};
+use crate::sql::plan::{Choices, InOrder, LoopOrder, NewReads, Reads, Rewrites, Tuning, Weigh};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -481,6 +482,18 @@ fn subqueries_made_joins_give_the_references_rows() {
                 _ if got.is_err() => {}
                 _ => same(&got, &format!("Always as chosen at {factor}")),
             }
+            // Every set held keyed (`docs/sql-new-reads-plan.md`, section 18), the loops as
+            // written: as `Always` as written, which keys none, it fails only where the
+            // reference fails.
+            let keyed = Choices {
+                new_reads: Some(NewReads {
+                    margin: false,
+                    ..NewReads::ALL
+                }),
+                ..always(LoopOrder::Written)
+            };
+            let (got, _) = rows(&mut tx, text, &keyed, factor);
+            same(&got, &format!("Always as written, keyed, at {factor}"));
         }
         // Weighed by the estimate (section 10): the rows wherever both run.
         let weighed = Choices {

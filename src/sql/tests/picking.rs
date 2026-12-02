@@ -303,7 +303,6 @@ fn the_forms_that_are_not_usable() {
         "NOT (o IS TRUE)",
         "TRUE",
         "NULL",
-        "c IS NULL OR c = 1",
     ];
     for where_text in cases {
         let debug = plan_with(
@@ -314,6 +313,15 @@ fn the_forms_that_are_not_usable() {
         assert_eq!(access(&debug), "Scan", "{where_text}");
         assert!(filter(&debug).starts_with("Some("), "{where_text}: {debug}");
     }
+    // An `OR` whose arms an index takes each is read through its parts
+    // (`docs/sql-new-reads-plan.md`, section 11), the `OR` left in the filter whole.
+    let debug = plan_with(
+        &tx,
+        "SELECT * FROM t WHERE c IS NULL OR c = 1",
+        &Params::new(),
+    );
+    assert!(access(&debug).starts_with("Merged("), "{debug}");
+    assert!(filter(&debug).starts_with("Some("), "{debug}");
     // `c = 1 / 0` stays to fail where a row reaches it, and no row does.
     assert!(query(&mut db.begin().unwrap(), "SELECT * FROM t WHERE c = 1 / 0").is_empty());
 }
@@ -949,8 +957,10 @@ fn create_plan_opens_no_index() {
         matches!(err, tables::Error::NoCollation(ref name) if name == "nocase"),
         "{err:?}"
     );
+    // An `OR` an index takes no arm of is a scan, and runs. (One whose arms the index takes
+    // is read through it, `docs/sql-new-reads-plan.md`, section 11, and fails as `n = 'A'`.)
     assert_eq!(
-        query(&mut tx, "SELECT n FROM p WHERE n IS NOT NULL OR n IS NULL").len(),
+        query(&mut tx, "SELECT n FROM p WHERE n LIKE '%a' OR n IS NULL").len(),
         1
     );
 }
@@ -1115,13 +1125,17 @@ fn a_like_and_its_range() {
         "s LIKE 'a%' ESCAPE s",
         "lower(s) LIKE 'a%'",
         "'abc' LIKE s",
-        "s LIKE 'a%' OR s LIKE 'b%'",
     ];
     for w in scans {
         let debug = plan(w, &none);
         assert_eq!(access(&debug), "Scan", "{w}");
         assert!(filter(&debug).starts_with("Some("), "{w}: {debug}");
     }
+    // Two stems an `OR` holds are read through two parts (`docs/sql-new-reads-plan.md`,
+    // section 11), the `OR` left in the filter.
+    let debug = plan("s LIKE 'a%' OR s LIKE 'b%'", &none);
+    assert!(access(&debug).starts_with("Merged("), "{debug}");
+    assert!(filter(&debug).starts_with("Some("), "{debug}");
     let debug = plan("s LIKE ?", &Params::positional([Value::Null]));
     assert_eq!(access(&debug), "Scan");
     // No index holds a function of a column; a call of constants folds, and does.

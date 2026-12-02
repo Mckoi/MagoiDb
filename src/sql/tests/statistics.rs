@@ -350,27 +350,27 @@ fn a_read_of_constants_takes_the_rows_a_value() {
     let one = "SELECT * FROM t WHERE c = 1";
     assert_eq!(
         estimates(&tx, one, &analysed)[0],
-        "estimate: 50 rows read (statistics), 50 kept, cost 211"
+        "estimate: 50 rows read (statistics), 50 kept, cost 216"
     );
     assert_eq!(
         estimates(&tx, one, &none)[0],
-        "estimate: 10 rows read (guessed), 10 kept, cost 211"
+        "estimate: 10 rows read (guessed), 10 kept, cost 212"
     );
     // Two points, `(c, d)`: 200 / 20 = 10 rows (the guess: 200 / 20 / 20, a half).
     let two = "SELECT * FROM t WHERE c = 1 AND d = 1";
     assert_eq!(
         estimates(&tx, two, &analysed)[0],
-        "estimate: 10 rows read (statistics), 10 kept, cost 379"
+        "estimate: 10 rows read (statistics), 10 kept, cost 380"
     );
     assert_eq!(
         estimates(&tx, two, &none)[0],
-        "estimate: 1 rows read (guessed), 1 kept, cost 155"
+        "estimate: 1 rows read (guessed), 1 kept, cost 156"
     );
     // A bound on the next column: 50 rows a value of `c`, a quarter of them, 12.5.
     let bound = "SELECT * FROM t WHERE c = 1 AND d > 5";
     assert_eq!(
         estimates(&tx, bound, &analysed)[0],
-        "estimate: 13 rows read (statistics), 13 kept, cost 379"
+        "estimate: 13 rows read (statistics), 13 kept, cost 381"
     );
     // A bound on the column with points cuts the points met, 2 and 3, and is weighed no
     // more: two ranges of 50 rows, as `c IN (2, 3)` reads them. One on the next column
@@ -381,21 +381,21 @@ fn a_read_of_constants_takes_the_rows_a_value() {
     ] {
         assert_eq!(
             estimates(&tx, text, &analysed)[0],
-            "estimate: 100 rows read (statistics), 100 kept, cost 222",
+            "estimate: 100 rows read (statistics), 100 kept, cost 232",
             "{text}"
         );
     }
     let both = "SELECT * FROM t WHERE c IN (1, 2, 3) AND c > 1 AND d > 5";
     assert_eq!(
         estimates(&tx, both, &analysed)[0],
-        "estimate: 25 rows read (statistics), 25 kept, cost 558"
+        "estimate: 25 rows read (statistics), 25 kept, cost 561"
     );
     // Two points of `c`, each a range: 100 rows; and what the read leaves weighs as before,
     // a conjunct no index answers a half.
     let two_ranges = "SELECT * FROM t WHERE c IN (1, 2) AND id + 0 = 7";
     assert_eq!(
         estimates(&tx, two_ranges, &analysed)[0],
-        "estimate: 100 rows read (statistics), 50 kept, cost 222"
+        "estimate: 100 rows read (statistics), 50 kept, cost 232"
     );
 }
 
@@ -443,7 +443,7 @@ fn a_grown_table_keeps_its_rows_a_value() {
     );
     assert_eq!(
         estimates(&tx, "SELECT * FROM t WHERE c = 1", &grown)[0],
-        "estimate: 13 rows read (statistics), 13 kept, cost 211"
+        "estimate: 13 rows read (statistics), 13 kept, cost 213"
     );
 }
 
@@ -463,11 +463,11 @@ fn a_count_stands_beside_statistics() {
     let text = "SELECT * FROM t WHERE c = 1";
     assert_eq!(
         estimates(&tx, text, &counted)[0],
-        "estimate: 50 rows read (counted), 50 kept, cost 211"
+        "estimate: 50 rows read (counted), 50 kept, cost 216"
     );
     assert_eq!(
         estimates(&tx, text, &given(vec![Some(two)]))[0],
-        "estimate: 100 rows read (statistics), 100 kept, cost 211"
+        "estimate: 100 rows read (statistics), 100 kept, cost 221"
     );
 }
 
@@ -571,11 +571,11 @@ fn an_analysed_table_is_estimated_by_its_statistics() {
     let none = uncounted();
     assert_eq!(
         estimates(&tx, "SELECT * FROM t WHERE c = 1", &none)[0],
-        "estimate: 50 rows read (statistics), 50 kept, cost 211"
+        "estimate: 50 rows read (statistics), 50 kept, cost 216"
     );
     assert_eq!(
         estimates(&tx, "SELECT * FROM p WHERE c = 1", &none)[0],
-        "estimate: 10 rows read (guessed), 10 kept, cost 211"
+        "estimate: 10 rows read (guessed), 10 kept, cost 212"
     );
 }
 
@@ -600,16 +600,16 @@ fn a_made_read_takes_the_rows_a_value() {
     };
     assert_eq!(
         line(&analysed, made),
-        "estimate: 50 rows read (statistics), 50 kept, cost 1211"
+        "estimate: 50 rows read (statistics), 50 kept, cost 1216"
     );
     assert_eq!(
         line(&uncounted(), made),
-        "estimate: 10 rows read (guessed), 10 kept, cost 1211"
+        "estimate: 10 rows read (guessed), 10 kept, cost 1212"
     );
     let key = "SELECT * FROM t WHERE id = (SELECT max(k) FROM bare)";
     assert_eq!(
         line(&analysed, key),
-        "estimate: 1 rows read (unique), 1 kept, cost 1075"
+        "estimate: 1 rows read (unique), 1 kept, cost 1076"
     );
 }
 

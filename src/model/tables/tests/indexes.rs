@@ -1,8 +1,9 @@
 //! Indexes: the prefix rule for random values of every type under both collations;
 //! every type with both forms of slot, after random inserts, updates and deletes,
 //! single and in batches, against a sorted model, with each read; NULLs and the lowest INTEGER, whose
-//! prefixes are equal; uniqueness; what a definition refuses; and an index whose
-//! prefix decides reading no row.
+//! prefixes are equal; uniqueness; what a definition refuses; an index whose prefix
+//! decides reading no row; and each entry's first value where its prefix gives it
+//! (`docs/sql-new-reads-plan.md`, section 13).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -12,7 +13,7 @@ use super::support::{
     Sim, fifteen_columns, fifteen_indexes, model_err, pick, reference_cmp, setup_tables, transact,
 };
 use crate::magoi::RecordKey;
-use crate::model::tables::index::{compare_value, prefix};
+use crate::model::tables::index::{compare_value, prefix, value_of_prefix};
 use crate::model::tables::schema::Schema;
 use crate::model::tables::{
     Collations, Column, Db, Error, Index, Table, TableDef, Type, Value, index_key, large_key,
@@ -197,6 +198,32 @@ fn ids(iter: Result<crate::model::tables::IndexRows<'_>, crate::magoi::Error>) -
     iter.unwrap().map(Result::unwrap).collect()
 }
 
+/// An index's entries, each its row id and the first value it gives.
+type Entries = Vec<(u64, Option<Value>)>;
+
+fn entries(iter: Result<crate::model::tables::IndexEntries<'_>, crate::magoi::Error>) -> Entries {
+    iter.unwrap().map(Result::unwrap).collect()
+}
+
+/// The value of `row`'s first column of `index` that its entry gives, from the row alone:
+/// in an index with prefixes whose first column is BOOLEAN, the value (NULL too); INTEGER and
+/// REAL, the value but NULL, the lowest INTEGER and the REAL whose bits are all ones, whose
+/// prefixes are all zeros; any other, none.
+fn expected_entry(table: &Table, index: &Index, row: &[Value]) -> Option<Value> {
+    if index.has_prefix() != Some(true) {
+        return None;
+    }
+    let i = (table.columns().iter())
+        .position(|c| c.name() == index.columns()[0])
+        .unwrap();
+    match (table.columns()[i].ty(), &row[i]) {
+        (Type::Boolean, value) => Some(value.clone()),
+        (Type::Integer, Value::Integer(v)) if *v != i64::MIN => Some(Value::Integer(*v)),
+        (Type::Real, Value::Real(v)) if v.to_bits() != u64::MAX => Some(Value::Real(*v)),
+        _ => None,
+    }
+}
+
 /// Every read of every index against the model: the whole order, the length, a
 /// position, and a range from random bounds, forwards and backwards.
 fn check(reads: &impl Reads, table: &Table, rows: &Rows, rng: &mut Rng) {
@@ -261,6 +288,35 @@ fn check(reads: &impl Reads, table: &Table, rows: &Rows, rng: &mut Rng) {
             ),
             expected,
             "index {name} from {from:?} to {to:?}"
+        );
+        // The same ids with their first values where the slots give them, both ways.
+        let index_entries: Entries = (expected.iter())
+            .map(|id| (*id, expected_entry(table, index, &rows[id])))
+            .collect();
+        let (from_, to_) = (
+            from.as_ref().map(Vec::as_slice),
+            to.as_ref().map(Vec::as_slice),
+        );
+        assert_eq!(
+            reads.entries(table, name, from_, to_, false),
+            index_entries,
+            "index {name} entries from {from:?} to {to:?}"
+        );
+        let mut reversed_entries = index_entries;
+        reversed_entries.reverse();
+        assert_eq!(
+            reads.entries(table, name, from_, to_, true),
+            reversed_entries,
+            "index {name} entries backwards from {from:?} to {to:?}"
+        );
+        let first = (table.columns().iter())
+            .find(|c| c.name() == index.columns()[0])
+            .unwrap();
+        assert_eq!(
+            table.entry_value(name),
+            index.has_prefix() == Some(true)
+                && matches!(first.ty(), Type::Integer | Type::Real | Type::Boolean),
+            "index {name}"
         );
         let mut reversed = expected;
         reversed.reverse();
@@ -348,6 +404,14 @@ trait Reads {
         to: Bound<&[Value]>,
     ) -> Vec<u64>;
     fn count(&self, table: &Table, index: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> u64;
+    fn entries(
+        &self,
+        table: &Table,
+        index: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+        backward: bool,
+    ) -> Entries;
     fn len(&self, table: &Table, index: &str) -> u64;
     fn at(&self, table: &Table, index: &str, position: u64) -> Option<u64>;
 }
@@ -370,6 +434,19 @@ impl Reads for crate::model::tables::Tx<Sim> {
     }
     fn count(&self, t: &Table, i: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> u64 {
         self.index_count(t, i, from, to).unwrap()
+    }
+    fn entries(
+        &self,
+        t: &Table,
+        i: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+        backward: bool,
+    ) -> Entries {
+        match backward {
+            false => entries(self.index_entries(t, i, from, to)),
+            true => entries(self.index_entries_rev(t, i, from, to)),
+        }
     }
     fn len(&self, table: &Table, index: &str) -> u64 {
         self.index_len(table, index).unwrap()
@@ -397,6 +474,19 @@ impl Reads for crate::model::tables::View<Sim> {
     }
     fn count(&self, t: &Table, i: &str, from: Bound<&[Value]>, to: Bound<&[Value]>) -> u64 {
         self.index_count(t, i, from, to).unwrap()
+    }
+    fn entries(
+        &self,
+        t: &Table,
+        i: &str,
+        from: Bound<&[Value]>,
+        to: Bound<&[Value]>,
+        backward: bool,
+    ) -> Entries {
+        match backward {
+            false => entries(self.index_entries(t, i, from, to)),
+            true => entries(self.index_entries_rev(t, i, from, to)),
+        }
     }
     fn len(&self, table: &Table, index: &str) -> u64 {
         self.index_len(table, index).unwrap()
@@ -1268,4 +1358,65 @@ fn a_search_reads_rows_as_search_reads_says() {
     }
     assert_eq!(t.search_reads("nosuch", 1), None);
     tx.commit().unwrap();
+}
+
+/// A prefix gives back its value where it is the whole value
+/// (`docs/sql-new-reads-plan.md`, section 13): random INTEGERs and REALs of any bits, the
+/// edges, NaNs, both zeros and infinities, and BOOLEANs; all zeros is NULL's, the lowest
+/// INTEGER's and the REAL's of all ones, given back as NULL on BOOLEAN and as none on the
+/// others; a BOOLEAN prefix no value has gives none; TEXT and BLOB give none.
+#[test]
+fn a_prefix_gives_back_its_value() {
+    assert_eq!(prefix(&Value::Null, None), [0; 8]);
+    assert_eq!(prefix(&Value::Integer(i64::MIN), None), [0; 8]);
+    assert_eq!(prefix(&Value::Real(f64::from_bits(u64::MAX)), None), [0; 8]);
+    let mut rng = Rng::new(0x9e7);
+    let mut integers = vec![i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX];
+    integers.extend((0..2_000).map(|_| rng.next() as i64));
+    for v in integers {
+        let p = prefix(&Value::Integer(v), None);
+        let want = (v != i64::MIN).then_some(Value::Integer(v));
+        assert_eq!(value_of_prefix(Type::Integer, p), want, "{v}");
+    }
+    let mut reals = vec![
+        0.0,
+        -0.0,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -f64::NAN,
+        f64::MIN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from_bits(u64::MAX),
+        f64::from_bits(u64::MAX - 1),
+    ];
+    reals.extend((0..2_000).map(|_| f64::from_bits(rng.next())));
+    for v in reals {
+        let p = prefix(&Value::Real(v), None);
+        let want = (v.to_bits() != u64::MAX).then_some(Value::Real(v));
+        assert_eq!(
+            value_of_prefix(Type::Real, p),
+            want,
+            "{v:?} ({:x})",
+            v.to_bits()
+        );
+    }
+    for v in [Value::Null, Value::Boolean(false), Value::Boolean(true)] {
+        assert_eq!(value_of_prefix(Type::Boolean, prefix(&v, None)), Some(v));
+    }
+    assert_eq!(
+        value_of_prefix(Type::Boolean, [0, 0, 0, 0, 0, 0, 0, 3]),
+        None
+    );
+    assert_eq!(
+        value_of_prefix(Type::Boolean, [1, 0, 0, 0, 0, 0, 0, 1]),
+        None
+    );
+    for (ty, v) in [
+        (Type::Text, Value::text("abc")),
+        (Type::Blob, Value::blob(vec![1, 2])),
+    ] {
+        assert_eq!(value_of_prefix(ty, prefix(&v, None)), None);
+    }
 }

@@ -82,6 +82,8 @@ fn read_of(tx: &Tx<Sim>, text: &str, choices: &Choices) -> (String, Ids, Option<
         ),
         Access::Scan => ("scan".to_string(), Ids::Any, None),
         Access::Made { index, ids, .. } => (index.clone(), *ids, None),
+        Access::Merged(_) => ("merged".to_string(), Ids::Sorted, None),
+        Access::Skipped(_) => ("skipped".to_string(), Ids::Sorted, None),
     }
 }
 
@@ -137,6 +139,7 @@ fn the_far_end_gives_up_onto_the_cheapest_read_sorted() {
             "    search c",
             "      index c_w: all",
             "      ids: index order",
+            "      columns: id, z, w",
             "      filter: z = 1",
             "      gives up after: 14 rows, then:",
             "        index c_z: z = 1",
@@ -179,7 +182,9 @@ fn the_far_end_gives_up_onto_the_cheapest_read_sorted() {
 /// it: sorted, which the rule without the margin read in its order. On `p`, one candidate,
 /// `p_zw`, holds `w` under `z = 1`: `LIMIT 3` reads 3 of its 600 rows in its order, 12 at
 /// four times, 11 + 768, within its own read sorted, 11 + 1,000, and falls back onto itself;
-/// `LIMIT 4`, 11 + 1,024, is turned away and read sorted, though it holds the order.
+/// `LIMIT 5`, 11 + 1,280, is turned away and read sorted, though it holds the order. Each
+/// slot read is priced (`docs/sql-new-reads-plan.md`, section 2): the read sorted pays its
+/// 600, 60, so `LIMIT 4`, 11 + 1,024 and 16 slots, is within it since step 1 of that plan.
 #[test]
 fn the_margin() {
     let (_c, _magoi, mut tx) = tables("sql_ordered_margin");
@@ -202,7 +207,16 @@ fn the_margin() {
             Some(("p_zw".to_string(), 12))
         )
     );
-    let past = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 4";
+    let four = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 4";
+    assert_eq!(
+        read_of(&tx, four, &chosen),
+        (
+            "p_zw".to_string(),
+            Ids::InIndexOrder,
+            Some(("p_zw".to_string(), 16))
+        )
+    );
+    let past = "SELECT id FROM p WHERE z = 1 ORDER BY w LIMIT 5";
     assert_eq!(
         read_of(&tx, past, &chosen),
         ("p_zw".to_string(), Ids::Sorted, None)
@@ -262,15 +276,22 @@ fn a_filters_runs_and_the_lesser_budget() {
         vec![Value::Integer(403)],
     ];
     // Rows by id: at the length's factor 15 of `c`, then the fallback's 600 walked, each
-    // running the subquery, a row of `d` by id; at 0, 403 of `c` and the 3 runs of the rows
-    // with `z = 1`; at `u64::MAX` none.
-    for (factor, by_id) in [
-        (Factor::Measured, 15 + 600),
-        (Factor::Fixed(0), 403 + 3),
-        (Factor::Fixed(u64::MAX), 0),
+    // running the subquery, an entry of `d`'s index read alone (`docs/sql-new-reads-plan.md`,
+    // section 14), no row; at 0, 403 of `c` and the 3 runs of the rows with `z = 1`; at
+    // `u64::MAX` none of `c`, and the fallback's 600 runs.
+    for (factor, by_id, entries) in [
+        (Factor::Measured, 15, 600),
+        (Factor::Fixed(0), 403, 3),
+        (Factor::Fixed(u64::MAX), 0, 600),
     ] {
+        note::entries();
         let (rows, (got, _)) = rows_read(&mut tx, text, &chosen, factor);
-        assert_eq!((rows, got), (want.clone(), by_id), "{factor:?}");
+        let alone = note::entries();
+        assert_eq!(
+            (rows, got, alone),
+            (want.clone(), by_id, entries),
+            "{factor:?}"
+        );
     }
     // `EXPLAIN ESTIMATE` costs the read in order, its runs among it.
     let estimated = plan_with(&tx, &format!("EXPLAIN ESTIMATE {text}"), &chosen);

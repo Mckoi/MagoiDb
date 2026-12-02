@@ -90,6 +90,15 @@ pub(super) fn check_text(plan: &crate::sql::Plan) -> String {
             &rest[..rest.find([':', ',']).expect("an index line has a colon")]
         } else if let Some(rest) = line.strip_prefix("drop index ") {
             &rest[..rest.find(" on ").expect("a drop index line has its table")]
+        } else if let Some(at) = line.find(", by hops of index ") {
+            // A grouping by hops (`docs/sql-new-reads-plan.md`, section 10).
+            &line[at + ", by hops of index ".len()..]
+        } else if let Some(at) = line.find(" from: ")
+            && let Some(of) = line[at..].find("index ")
+        {
+            // An aggregate answered from an index (`docs/sql-new-reads-plan.md`, section 9).
+            let rest = &line[at + of + "index ".len()..];
+            &rest[..rest.find(':').unwrap_or(rest.len())]
         } else {
             continue;
         };

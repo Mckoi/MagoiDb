@@ -423,6 +423,93 @@ pub(crate) fn decode_body(
     Some((version, cells))
 }
 
+/// A row's version and the cells of the slots `chosen`, in the order chosen (a slot chosen
+/// twice given twice), from its unescaped body, read as [`decode_body`] reads it and refused
+/// where it refuses (a row of more slots, null bits past its last slot, a cell that does not
+/// read, bytes left over), a slot the row lacks its fill value or NULL. A cell not chosen is
+/// passed over by its length, a TEXT one's bytes checked as UTF-8, and made no `Value`
+/// (`docs/sql-new-reads-plan.md`, section 13).
+pub(crate) fn decode_body_of(
+    body: &[u8],
+    types: &[Type],
+    fills: &[Option<Value>],
+    chosen: &[usize],
+) -> Option<(u32, Vec<Cell>)> {
+    let version = decode_version(body)?;
+    let count = body.get(VERSION_BYTES..VERSION_BYTES + SLOTS_BYTES)?;
+    if count[0] >= 0x80 || count[1] >= 0x80 {
+        return None;
+    }
+    let slots = usize::from(count[0]) << 7 | usize::from(count[1]);
+    if slots > types.len() {
+        return None;
+    }
+    let start = VERSION_BYTES + SLOTS_BYTES;
+    let null_len = slots.div_ceil(8);
+    let nulls = body.get(start..start + null_len)?;
+    if !slots.is_multiple_of(8) && nulls.last()? >> (slots % 8) != 0 {
+        return None;
+    }
+    let mut wanted = vec![false; types.len()];
+    for &i in chosen {
+        *wanted.get_mut(i)? = true;
+    }
+    let mut cells: Vec<Option<Cell>> = vec![None; types.len()];
+    let mut rest = &body[start + null_len..];
+    for (i, &ty) in types[..slots].iter().enumerate() {
+        if nulls[i / 8] & (1 << (i % 8)) != 0 {
+            if wanted[i] {
+                cells[i] = Some(Cell::Value(Value::Null));
+            }
+        } else if wanted[i] {
+            cells[i] = Some(decode_cell(ty, &mut rest)?);
+        } else {
+            skip_cell(ty, &mut rest)?;
+        }
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    for i in (slots..types.len()).filter(|&i| wanted[i]) {
+        let fill = fills.get(i).cloned().flatten();
+        cells[i] = Some(Cell::Value(fill.unwrap_or(Value::Null)));
+    }
+    let cells = (chosen.iter())
+        .map(|&i| cells[i].clone().expect("a chosen slot's cell"))
+        .collect();
+    Some((version, cells))
+}
+
+/// Moves `rest` past the cell of type `ty` at its start, as [`decode_cell`] reads it,
+/// making no `Value`: `None` where it would not read.
+fn skip_cell(ty: Type, rest: &mut &[u8]) -> Option<()> {
+    match ty {
+        Type::Integer => {
+            get_varint(rest)?;
+        }
+        Type::Real => *rest = rest.get(8..)?,
+        Type::Boolean => {
+            let (&b, tail) = rest.split_first()?;
+            if b > 1 {
+                return None;
+            }
+            *rest = tail;
+        }
+        Type::Text | Type::Blob => {
+            let len = get_varint(rest)?;
+            if len > 0 {
+                let len = usize::try_from(len - 1).ok()?;
+                let bytes = rest.get(..len)?;
+                if ty == Type::Text {
+                    std::str::from_utf8(bytes).ok()?;
+                }
+                *rest = &rest[len..];
+            }
+        }
+    }
+    Some(())
+}
+
 /// A whole row entry, without its `0xFF`: the row id and the escaped body.
 pub(crate) fn encode_entry(row: u64, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ROW_ID_BYTES + escaped_len(body));

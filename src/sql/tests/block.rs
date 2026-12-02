@@ -208,11 +208,13 @@ fn halves(tx: &Tx<Sim>, text: &str) -> (Blocks, Node, Node) {
 
 /// Stage 1's rewrites alone: a plan as it was before the proofs, and before the heuristics
 /// plan (`docs/sql-heuristics-plan.md`, section 13), whose step 6 breaks a tie of the loops
-/// of `several_sources_bound`'s join that groups the other way.
+/// of `several_sources_bound`'s join that groups the other way, and before the new-reads plan
+/// (`docs/sql-new-reads-plan.md`), whose key makes the other loops of that join the cheaper.
 fn stage_1() -> Choices {
     Choices {
         rewrites: Rewrites::Conditions,
         tuning: Some(crate::sql::plan::Tuning::NONE),
+        new_reads: Some(crate::sql::plan::NewReads::NONE),
         ..Choices::default()
     }
 }

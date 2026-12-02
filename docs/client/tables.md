@@ -142,11 +142,13 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `update_rows(&table, &columns, &rows)` | Changes the columns named `columns` of each of `rows`, each `(row, values)` with a value for each of `columns`: one call, checked whole. `NoColumn`, `DuplicateColumn`; `NoRow`, `RowTwice`, and `ColumnCount` for a row of the wrong number of values. |
 | `delete_rows(&table, &rows)` | Deletes the rows of these ids: one call, checked whole. `NoRow` for a row the table lacks (where `delete` says `false`), `RowTwice`. |
 | `get(&table, row)`, `rows(&table, from)` | A row's values; the rows from id `from` on, in id order. |
+| `get_of(&table, &chosen, row)`, `rows_of(&table, &chosen, from)` | The same, each row the values of the columns `chosen` alone (`Table::choose`), in the order chosen: a large value of a column not chosen is not read (section 4). |
 | `large(&table, row, column)` | A `Record` on a large value, to read part of it. Empty if the value is not large. |
 | `index_from(&table, index, &key)` | Row ids in the index's order from the first row whose values are not below `key`. |
 | `index_range(&table, index, from, to)` | Row ids between two `Bound<&[Value]>`s (section 5). |
 | `index_range_rev(&table, index, from, to)` | The same row ids, last to first: the index's order reversed, read backward in pieces of up to 4,096 bytes, each the one that ends where the last began. |
 | `index_count(&table, index, from, to)` | How many row ids `index_range` gives for the same bounds, refused as it refuses: its two searches, and no slot read between them (section 5). |
+| `index_entries(&table, index, from, to)`, `index_entries_rev(..)` | The row ids `index_range` (or `index_range_rev`) gives, each with its first column's value where the slot's prefix is the whole value, and no row read for an entry (section 5). |
 | `index_len(&table, index)`, `index_at(&table, index, i)` | How many rows; the row id at position `i`. |
 | `analyze(&table)` | Reads every row once and keeps the table's statistics, which it returns (section 5): its rows, and for each index how many values its first column has, its first two, and so on. Writes no row and no index. Refused as a read is (`NoTable`, `TableChanged`). |
 | `statistics(&table)` | The table's `Statistics` as the last analysis left them, this transaction's among them; `None` for a table never analysed. |
@@ -174,9 +176,10 @@ leaves the transaction refusing to commit (`Interrupted`). Drop it and start aga
 
 ### A view: `tables::View`
 
-`table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `large`, `index_from`,
-`index_range`, `index_range_rev`, `index_count`, `index_len`, `index_at`, `statistics`
-and `head`, as on a transaction.
+`table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `get_of`, `rows_of`,
+`large`, `index_from`, `index_range`, `index_range_rev`, `index_entries`,
+`index_entries_rev`, `index_count`, `index_len`, `index_at`, `statistics` and `head`, as
+on a transaction.
 
 ### Definitions and values
 
@@ -189,7 +192,8 @@ and `head`, as on a transaction.
 | `Index::unique_key(name, &columns)` | A unique key: unique as `.unique()` makes an index, and marked a constraint's. |
 | `Type` | `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
 | `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. |
-| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`, and `search_reads(index, columns)`, what a search of an index reads of the rows (section 5). Cheap to clone. |
+| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`, `search_reads(index, columns)`, what a search of an index reads of the rows, and `entry_value(index)`, whether its entries give their first value (section 5); `choose(&columns)`, columns for `get_of` and `rows_of` (section 4). Cheap to clone. |
+| `Chosen` | Live columns of one table chosen by name (`Table::choose`): `NoColumn` for a name no live column has; a column named twice is read twice, and none chosen reads whether the row is there. A `Chosen` of another table or another schema is refused `TableChanged`. |
 | `SearchReads` | What `search_reads` answers: `None`, `AmongOneValue` or `Every` (section 5). |
 | `Statistics` | What an analysis found of a table: `rows()`, and `values(index)`, how many values the index's first column had, its first two together, and so on, one number a column (`None` for an index the analysis did not see). |
 
@@ -215,6 +219,21 @@ the rest compare it.
   895 NOT NULL BOOLEAN columns, for example.
 - **A large value is read whole** by `get` and `rows`, and in part through `large`, a
   `Record` that seeks and reads.
+- **Only the columns chosen.** `get_of` and `rows_of` read a row's values of the columns a
+  `Chosen` names, in that order. The row's entry is read whole, but a value of a column not
+  chosen is passed over, not made a `Value`, and a large one's record is not read:
+
+  ```rust
+  let names = users.choose(&["name", "id"])?;
+  assert_eq!(
+      view.get_of(&users, &names, ann)?,
+      Some(vec![Value::text("Anne"), Value::Integer(7)])
+  );
+  ```
+
+  A column added since a row was written reads its fill value, as `get` gives it. A
+  `Chosen` holds the schema it was made of: after a change of schema, choose again from
+  the new `Table`.
 - **NULL and the empty string are different values.**
 - **An INTEGER takes 1 to 10 bytes**, small magnitudes fewest; REAL takes 8 and BOOLEAN
   1.
@@ -276,6 +295,23 @@ prefix and a key that is not NULL; otherwise the rows its last turns compare wit
 past 8 bytes, a key of several columns, a NULL). With the cache of probed rows on, a
 read of the same range then finds those rows there. A count is a read: it writes
 nothing and the commit carries nothing of it.
+
+**An entry's first value.** `index_entries(t, i, from, to)` gives what `index_range`
+gives, each id with the value of the index's first column where its slot's prefix is the
+whole value, and reads no row for an entry (the searches of its bounds read rows as
+`index_count`'s do): in an index with a prefix whose first column is INTEGER, REAL or
+BOOLEAN (`t.entry_value(i)` says so). Three values share the prefix of all zeros
+with NULL: the lowest INTEGER and one REAL (a NaN), whose entries give `None`, so that
+the row says which; on BOOLEAN all zeros is always NULL. Any other index gives `None` for
+every entry. `index_entries_rev` gives the same last to first:
+
+```rust
+// The users whose `id` is 5 or more, each row id with its `id`, no row read for one.
+let ids: Vec<(u64, Option<Value>)> = view
+    .index_entries(&users, "pk", Bound::Included(&[Value::Integer(5)]), Bound::Unbounded)?
+    .collect::<Result<_, _>>()?;
+assert_eq!(ids, [(ann, Some(Value::Integer(7)))]);
+```
 
 **What a search reads.** `table.search_reads(index, columns)` says, from the index's
 stored definition, which rows a search of a key of its first `columns` columns reads, by

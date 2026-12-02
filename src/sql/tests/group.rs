@@ -476,13 +476,18 @@ fn the_tail() {
     assert!(q(&mut tx, "LIMIT 0").is_empty());
     assert!(query(&mut tx, "SELECT count(*) FROM users LIMIT 0").is_empty());
     assert_eq!(note::take(), (0, 0));
-    // A `LIMIT` does not stop the read.
+    // A `LIMIT` does not stop the read: a `sum`, which no index answers.
+    let all = query(&mut tx, "SELECT sum(joined) FROM users");
     note::take();
+    assert_eq!(query(&mut tx, "SELECT sum(joined) FROM users LIMIT 1"), all);
+    assert_eq!(note::take(), (0, 6));
+    // A count answered from an index's length reads no row (`docs/sql-new-reads-plan.md`,
+    // section 9).
     assert_eq!(
         query(&mut tx, "SELECT count(*) FROM users LIMIT 1"),
         vec![vec![int(6)]]
     );
-    assert_eq!(note::take(), (0, 6));
+    assert_eq!(note::take(), (0, 0));
 }
 
 /// `HAVING`: TRUE kept, FALSE and NULL dropped; with no `GROUP BY` one row or none; a

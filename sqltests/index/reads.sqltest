@@ -1,0 +1,86 @@
+# Reads of several indexes, past a first column and of an index alone
+# (docs/sql-new-reads-plan.md, sections 11, 12 and 14), by their rows alone: which a query
+# takes is pinned by its `EXPLAIN` in `explain/single.sqltest`.
+
+setup tables {
+    CREATE TABLE d (v INTEGER);
+    INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);
+    CREATE TABLE h (id INTEGER PRIMARY KEY, g INTEGER, s INTEGER);
+    CREATE INDEX h_gs ON h (g, s);
+    INSERT INTO h SELECT a.v * 100 + b.v * 10 + c.v + 1, a.v, b.v FROM d a CROSS JOIN d b CROSS JOIN d c;
+    INSERT INTO h SELECT id + 1000, g, s FROM h;
+    CREATE TABLE m (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, z INTEGER);
+    CREATE INDEX m_x ON m (x);
+    CREATE INDEX m_y ON m (y);
+    INSERT INTO m SELECT a.v * 100 + b.v * 10 + c.v + 1, a.v * 10 + b.v, b.v * 10 + c.v, c.v FROM d a CROSS JOIN d b CROSS JOIN d c;
+    CREATE TABLE e (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase);
+    CREATE INDEX e_a ON e (a);
+    CREATE INDEX e_b ON e (b);
+    INSERT INTO e VALUES (1, 3, 'x'), (2, NULL, 'X'), (3, 3, 'y'), (4, 1, NULL), (5, 1, 'Y'), (6, NULL, 'a');
+}
+
+# An `OR` of two indexes and an `AND` of two.
+@setup tables
+test several-indexes {
+    SELECT count(*), sum(z) FROM m WHERE x = 5 OR id < 4;
+    @rows {
+        13, 48
+    }
+    SELECT count(*), sum(z) FROM m WHERE x = 5 AND y < 55;
+    @rows {
+        5, 10
+    }
+}
+
+# A read past the first column of `h_gs`, 10 values of `g`.
+@setup tables
+test past-a-first-column {
+    SELECT count(*), sum(id) FROM h WHERE s = 3;
+    @rows {
+        200, 197100
+    }
+}
+
+# An index read alone: its first column from its entries, and from a range's key where a
+# point fixes it; a point of NULL; `nocase`, which reads its rows; a `DELETE` whose ranges
+# answer its `WHERE`.
+@setup tables
+test an-index-alone {
+    SELECT g FROM h WHERE g > 7 ORDER BY g LIMIT 3;
+    @rows ordered {
+        8
+        8
+        8
+    }
+    SELECT g, s FROM h WHERE g = 0 AND s = 2 ORDER BY s LIMIT 2;
+    @rows ordered {
+        0, 2
+        0, 2
+    }
+    SELECT a FROM e WHERE a >= 1 ORDER BY a;
+    @rows ordered {
+        1
+        1
+        3
+        3
+    }
+    SELECT a FROM e WHERE a IS NULL;
+    @rows {
+        NULL
+        NULL
+    }
+    SELECT b FROM e WHERE b = 'X';
+    @rows {
+        'x'
+        'X'
+    }
+    DELETE FROM e WHERE a = 3;
+    @changed 2
+    SELECT id FROM e;
+    @rows {
+        2
+        4
+        5
+        6
+    }
+}

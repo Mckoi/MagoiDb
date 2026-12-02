@@ -1862,6 +1862,7 @@ impl<'a> Binder<'a> {
             bound: Some(blocks),
             captures,
             span,
+            edges: None,
         })
     }
 

@@ -28,7 +28,11 @@
 //!    (assumption 6). So does the plan chosen at the factor of the table's length, and
 //!    the statement planned with the other sections of `docs/sql-heuristics-plan.md` at
 //!    the three factors (its section 13): with none (`Tuning::NONE`), or for a join, whose
-//!    loops as written are planned with none, with every one (`Tuning::ALL`).
+//!    loops as written are planned with none, with every one (`Tuning::ALL`). A share is
+//!    planned with every candidate made a join, and again with the loops as written and
+//!    the new reads forced, so that a table held is keyed wherever an equality allows, a
+//!    set made a join among them (`docs/sql-new-reads-plan.md`, section 18), each at the
+//!    three factors.
 //! 3. **Each correlated subquery of a select item**, run again as a statement with its
 //!    captured values written in as constants for each row of a statement that ran,
 //!    gives the same value.
@@ -57,7 +61,7 @@ use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::Factor;
 use crate::sql::exec::note::{self, Rule};
-use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, Pick, Reads, Tuning};
+use crate::sql::plan::{Choices, Counts, InOrder, LoopOrder, NewReads, Pick, Reads, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1394,6 +1398,9 @@ fn random_statements_against_a_reference() {
     // (`docs/sql-subquery-joins-plan.md`, section 18), and those a rule fired on.
     let mut joined_share = Rng::new(SUBJOINED_SEED);
     let (mut subjoined_ran, mut subjoined_met) = (0, 0);
+    // Those of the share whose plan, the new reads forced, made a subquery a join and held a
+    // table keyed.
+    let mut sets_keyed = 0;
     let mut extra = Rng::new(seed.unwrap_or(20_261_126) ^ 0x5eed);
     // Check 2's runs held against the first with the other sections of
     // `docs/sql-heuristics-plan.md`, and as chosen at the factor of the table's length (its
@@ -1626,6 +1633,28 @@ fn random_statements_against_a_reference() {
                 }
             }
             subjoined_ran += 1;
+            // Every set held keyed (`docs/sql-new-reads-plan.md`, section 18): the loops as
+            // written, the new reads forced (the margin off).
+            let keyed = Choices {
+                order: LoopOrder::Written,
+                new_reads: Some(NewReads {
+                    margin: false,
+                    ..NewReads::ALL
+                }),
+                ..joins.clone()
+            };
+            note::rules();
+            let plan =
+                sql::create_plan_with(&db.begin().unwrap(), &prepared, &Params::new(), &keyed)
+                    .unwrap();
+            super::support::check_text(&plan);
+            let made = made_joins(&note::rules());
+            sets_keyed += usize::from(made && format!("{:?}", plan.0).contains("keyed: Keyed"));
+            for factor in fixed {
+                for &budget in budgets {
+                    against_first(&keyed, factor, budget, false);
+                }
+            }
         }
         // Check 4: every other statement under `Counts::Always`, by cost and as each of its
         // first four candidates, at one factor and the budgets.
@@ -1705,10 +1734,13 @@ fn random_statements_against_a_reference() {
         "{counted} counted, {two_candidates} of two candidates"
     );
     eprintln!("sub_oracle: {analysed_ran} analysed, {analysed_met} reading statistics");
-    eprintln!("sub_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
+    eprintln!(
+        "sub_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one, \
+         {sets_keyed} made one and held a table keyed"
+    );
     assert!(
-        subjoined_ran > 50 && subjoined_met > 5,
-        "{subjoined_ran} planned with joins, {subjoined_met} made one"
+        subjoined_ran > 50 && subjoined_met > 5 && sets_keyed > 5,
+        "{subjoined_ran} planned with joins, {subjoined_met} made one, {sets_keyed} held keyed"
     );
     assert!(
         analysed_ran > 50 && analysed_met > 10,

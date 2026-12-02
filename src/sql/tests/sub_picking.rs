@@ -88,6 +88,8 @@ fn read(tx: &Tx<Sim>, text: &str) -> String {
             let forms: Vec<String> = values.iter().map(form).collect();
             format!("made {index} {ids:?} [{}]{kept}", forms.join(", "))
         }
+        Access::Merged(merged) => format!("merged {merged:?}{kept}"),
+        Access::Skipped(skipped) => format!("skipped {skipped:?}{kept}"),
     }
 }
 
@@ -98,6 +100,7 @@ fn form(t: &Template) -> String {
         Operand::Outer(_) => "outer",
         Operand::Captured(_) => "captured",
         Operand::Scalar(_) => "scalar",
+        Operand::Known(_) => "known",
     };
     match &t.form {
         Form::Gives(_) => "gives".into(),
@@ -113,6 +116,7 @@ fn form(t: &Template) -> String {
         Form::Quantified { op, all, .. } => {
             format!("{op:?} {}", if *all { "all" } else { "any" })
         }
+        Form::Stem { .. } => "stem".into(),
     }
 }
 
@@ -286,10 +290,11 @@ fn the_rule_of_the_set_at_its_edge() {
         .to_vec();
         (note::take(), rows)
     };
-    // One value: one row read by its id, and `v`'s four rows by the subquery's scan.
+    // One value: one entry of the key read alone, no row (`docs/sql-new-reads-plan.md`,
+    // section 14), and `v`'s four rows by the subquery's scan.
     let text = "SELECT id FROM t WHERE id IN (SELECT x FROM v WHERE x = 2)";
     let ((by_id, walked), rows) = reads(&mut tx, text);
-    assert_eq!((by_id, walked, rows.len()), (1, 4, 1));
+    assert_eq!((by_id, walked, rows.len()), (0, 4, 1));
     // Two values: `n * SEARCH` is the table's length, and it is scanned.
     let text = "SELECT id FROM t WHERE id IN (SELECT x FROM v)";
     let ((by_id, walked), rows) = reads(&mut tx, text);
@@ -360,7 +365,9 @@ fn the_rule_of_the_set_priced_by_its_search() {
         .to_vec();
         (note::take().1, rows.len())
     };
-    for (n, priced, unpriced) in [(18, 18 + 200, 200 + 200), (19, 200 + 200, 200 + 200)] {
+    // Read as ranges, `t`'s rows are its key's entries alone (`docs/sql-new-reads-plan.md`,
+    // section 14): `s`'s 200 walked alone.
+    for (n, priced, unpriced) in [(18, 200, 200 + 200), (19, 200 + 200, 200 + 200)] {
         let text = format!("SELECT id FROM t WHERE id IN (SELECT id FROM s WHERE id <= {n})");
         let plan = node(&tx, &text);
         let Node::Query {
@@ -539,6 +546,14 @@ fn at_each_step_of_a_join() {
                     assert_eq!(*ids, Ids::Sorted);
                     format!("made {index}")
                 }
+                Reading::Held {
+                    access: Access::Merged(merged),
+                    ..
+                } => format!("merged {merged:?}"),
+                Reading::Held {
+                    access: Access::Skipped(skipped),
+                    ..
+                } => format!("skipped {skipped:?}"),
                 Reading::Lookup { index, values, .. } => {
                     let forms: Vec<String> = values.iter().map(form).collect();
                     format!("lookup {index} [{}]", forms.join(", "))

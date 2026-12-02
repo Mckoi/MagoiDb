@@ -412,7 +412,10 @@ pub(super) fn expected(holds: f64, kept: f64, end: f64, length: f64, factor: f64
 /// made read is read in its index's order where `made` (the plan's section 9) and the index
 /// holds the keys under the columns its templates fix when it opens, unless the weighing
 /// picked it sorted, and then with the budget the weighing gave, where it gave one. A read in
-/// the index's order carries on past its budget where `carried` (section 10).
+/// the index's order carries on past its budget where `carried` (section 10). With keys and no
+/// `LIMIT`, where `alone` gives the columns the block's outputs name, an index read alone in its
+/// order, its keys then dropped ([`alone_in_order`]), so that a key nothing else names is not
+/// read.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn access(
     table: Option<&Table>,
@@ -422,6 +425,7 @@ pub(super) fn access(
     window: Option<Window>,
     facts: &Facts,
     (made, carried): (bool, bool),
+    alone: Option<&[usize]>,
 ) -> (Access, Option<Bound>, Vec<Key>) {
     let Picked {
         access,
@@ -432,6 +436,19 @@ pub(super) fn access(
     } = picked;
     if keys.is_empty() && window.is_none() {
         return (access, filter, keys);
+    }
+    if window.is_none()
+        && let (Some(table), Some(outside)) = (table, alone)
+        && let Some(ordered) = alone_in_order(
+            table,
+            collations,
+            (&access, filter.as_ref(), &fixed),
+            &keys,
+            facts,
+            outside,
+        )
+    {
+        return (ordered, filter, Vec::new());
     }
     let limited = window.is_some() && !keys.is_empty();
     let access = match (access, table) {
@@ -547,8 +564,61 @@ pub(super) fn access(
             budget,
         },
         Access::Scan => Access::Scan,
+        // Several indexes' ids, or one's past its first column, sorted
+        // (`docs/sql-new-reads-plan.md`, sections 11 and 12).
+        other @ (Access::Merged(_) | Access::Skipped(_)) => other,
     };
     (access, filter, keys)
+}
+
+/// A read of an index alone in its order, with no `LIMIT` (`docs/sql-new-reads-plan.md`, section
+/// 14): `access`'s index's ranges, where the index holds every key under the columns its ranges
+/// fix (`fixed`) and gives every column the block's outputs name (`outside`) and `filter`'s (the
+/// keys, dropped, are read nowhere else), read in its
+/// order or its reverse with no row and no sort; or, in place of a scan, an index read whole
+/// that holds them ([`for_the_order`]) where it gives them and no row is read for a slot (no
+/// first column on INTEGER or REAL that may be NULL taken from the entries), so that nothing
+/// needs weighing: it reads no more than the scan, and sorts nothing. `None` otherwise.
+fn alone_in_order(
+    table: &Table,
+    collations: &Collations,
+    (access, filter, fixed): (&Access, Option<&Bound>, &[usize]),
+    keys: &[Key],
+    facts: &Facts,
+    outside: &[usize],
+) -> Option<Access> {
+    let width = table.columns().len();
+    let mut named: Vec<usize> = (outside.iter().copied())
+        .chain(
+            filter
+                .into_iter()
+                .flat_map(|f| f.columns())
+                .filter(|&p| p < width),
+        )
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    match access {
+        Access::Index { index, ranges, .. } => {
+            let ix = table.indexes().find(|ix| ix.name() == index)?;
+            let ids = match held(ix, table.columns(), 0, fixed, keys, facts).every(keys)? {
+                Held::Forward => Ids::InIndexOrder,
+                Held::Backward => Ids::InReverseOrder,
+                Held::Ties => return None,
+            };
+            super::index::alone(table, index, Some(ranges), &named)?;
+            Some(Access::index(index.clone(), ranges.clone(), ids))
+        }
+        Access::Scan => {
+            let whole = for_the_order(table, collations, keys, facts)?;
+            let Access::Index { index, ranges, .. } = &whole else {
+                return None;
+            };
+            let alone = super::index::alone(table, index, Some(ranges), &named)?;
+            (super::index::read_alone_rows(table, &alone, 1.0) == 0.0).then_some(whole)
+        }
+        Access::Made { .. } | Access::Merged(_) | Access::Skipped(_) => None,
+    }
 }
 
 /// An index of `table` picked for the order of `keys` alone (section 11): of the

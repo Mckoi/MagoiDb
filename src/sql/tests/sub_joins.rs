@@ -9,7 +9,7 @@ use super::support::{Sim, check_text, plan_with, query, rows_with, run, setup_ta
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::WALK_FACTOR;
 use crate::sql::exec::note::{self, RULES, Rule};
-use crate::sql::plan::{Choices, InOrder, LoopOrder, Reads, Rewrites, Weigh};
+use crate::sql::plan::{Choices, InOrder, LoopOrder, NewReads, Reads, Rewrites, Weigh};
 
 /// The tables of the plan's section 22: `users`, `orders` and `notes`, a NULL in
 /// `notes.user_id` and in `users.age`, an index on `users.age` and on `orders (user_id,
@@ -236,11 +236,14 @@ fn each_form_made_a_join() {
             "SELECT u.name FROM users u WHERE EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id)",
             "join
   scan users AS u
+    columns: id, name
   hold (subquery 0) AS s0
     subquery 0, in FROM, run once and held
       distinct
         scan notes AS n
+          columns: user_id
       output: user_id INTEGER = user_id
+    keyed by: s0.user_id = u.id
     joining: s0.user_id = u.id
 output: name TEXT = u.name",
             [1, 0, 0],
@@ -250,12 +253,15 @@ output: name TEXT = u.name",
              WHERE n.user_id = u.id)",
             "join
   scan users AS u
+    columns: id, name
   fill with NULLs
     hold (subquery 0) AS s0
       subquery 0, in FROM, run once and held
         distinct
           scan notes AS n
+            columns: user_id
         output: user_id INTEGER = user_id
+      keyed by: s0.user_id = u.id
       joining: s0.user_id = u.id
     after: s0.user_id IS NULL
 output: name TEXT = u.name",
@@ -265,13 +271,16 @@ output: name TEXT = u.name",
             "SELECT u.name, (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM users u",
             "join
   scan users AS u
+    columns: id, name
   fill with NULLs
     hold (subquery 0) AS s0
       subquery 0, in FROM, run once and held
         group by user_id
           aggregates: count(*)
           scan notes AS n
+            columns: user_id
         output: user_id INTEGER = user_id, count INTEGER = count(*)
+      keyed by: s0.user_id = u.id
       joining: s0.user_id = u.id
 output: name TEXT = u.name, \"(SELECT count(*) FROM notes n WHERE n.user_id = u.id)\" INTEGER = coalesce(s0.count, 0)",
             [0, 0, 1],
@@ -284,7 +293,9 @@ output: name TEXT = u.name, \"(SELECT count(*) FROM notes n WHERE n.user_id = u.
   hold (subquery 0) AS s0
     subquery 0, in FROM, run once and held
       scan orders AS o
+        columns: id, at
       output: at INTEGER = at, id INTEGER = id
+    keyed by: s0.id = u.id AND s0.at = u.age
     joining: s0.id = u.id AND s0.at = u.age
 output: name TEXT = u.name",
             [1, 0, 0],
@@ -294,13 +305,16 @@ output: name TEXT = u.name",
              WHERE n.id = u.id AND n.user_id IS NOT NULL)",
             "join
   scan users AS u
+    columns: id, name
   fill with NULLs
     hold (subquery 0) AS s0
       subquery 0, in FROM, run once and held
         scan notes AS n
+          columns: id, user_id
           filter: user_id IS NOT NULL
         output: user_id INTEGER = user_id, id INTEGER = id
       filter: s0.id = s0.user_id
+      keyed by: s0.id = u.id AND s0.user_id = u.id
       joining: s0.id = u.id AND s0.user_id = u.id
     after: s0.id IS NULL
 output: name TEXT = u.name",
@@ -938,7 +952,9 @@ fn conditions_that_can_fail_wait() {
 /// block costs less with it, by its tables' own lengths; the four rows of section 10's
 /// table, 1,000 users and 10,000 orders, ten a user, with no index on the correlating
 /// column and with one; what the plan reads; and a block that runs for each row, whose
-/// set's whole cost is counted in the one run weighed.
+/// set's whole cost is counted in the one run weighed. With none of `docs/sql-new-reads-plan.md`'s
+/// reads (a set keyed, a lookup kept): the table as the plan measured it, which that plan's
+/// gate 1 measures again with them (its section 15).
 #[test]
 fn weighed_by_the_estimate() {
     use crate::sql::plan::sub::WEIGHED;
@@ -975,6 +991,7 @@ fn weighed_by_the_estimate() {
     }
     let chosen = Choices {
         weigh: Some(Weigh::Chosen),
+        new_reads: Some(NewReads::NONE),
         ..Choices::default()
     };
     let cases = [

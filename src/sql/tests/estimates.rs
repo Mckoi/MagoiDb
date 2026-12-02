@@ -9,7 +9,7 @@
 use super::support::{Sim, plan_with, query, run, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note;
-use crate::sql::plan::choose::{BY_ID, SEARCH, SEARCH_BY_LENGTH, gathered, read_cost};
+use crate::sql::plan::choose::{BY_ID, SEARCH, SEARCH_BY_LENGTH, SLOT, gathered, read_cost};
 use crate::sql::plan::estimate::{self, Estimate, Gathered, Word};
 use crate::sql::plan::{Choices, LoopOrder, Node, Reads, Tuning};
 use crate::sql::{self, Params};
@@ -78,15 +78,17 @@ fn assert_estimate(estimate: Estimate, rows: f64, cost: f64) {
 /// out.
 #[test]
 fn a_read_costs_one_function() {
-    for tuning in [Tuning::ALL, Tuning::NONE] {
+    // Each slot read priced `SLOT` where the new-reads plan's term is on
+    // (`docs/sql-new-reads-plan.md`, section 2).
+    for (tuning, slot) in [(Tuning::ALL, SLOT), (Tuning::NONE, 0.0)] {
         assert_eq!(read_cost(tuning, 1_000.0, None, 1_000.0, SEARCH), 1_000.0);
         assert_eq!(
             read_cost(tuning, 1_000.0, Some(2.0), 10.0, SEARCH),
-            2.0 * SEARCH + 10.0 * BY_ID
+            2.0 * SEARCH + 10.0 * slot + 10.0 * BY_ID
         );
         assert_eq!(
             read_cost(tuning, 100.0, Some(1.0), 50.0, SEARCH),
-            SEARCH + 100.0
+            SEARCH + 50.0 * slot + 100.0
         );
     }
     assert_eq!(gathered(1_000.0, 0.01, 3.0, false), 10.0);
@@ -270,7 +272,10 @@ fn compounds() {
         at("SELECT id FROM p WHERE id = 1 UNION ALL SELECT count(*) FROM q"),
         2.0,
         // A search priced by the table's length (`docs/sql-heuristics-plan.md`, section 5).
-        SEARCH_BY_LENGTH.at(4.0) + BY_ID.min(4.0) + 6.0,
+        // A slot read (`docs/sql-new-reads-plan.md`, section 2), no row by id (`id` from the
+        // key's entry alone, section 14), and the count of `q` from its index's length, 1
+        // (section 9).
+        SEARCH_BY_LENGTH.at(4.0) + SLOT + 1.0,
     );
 }
 
@@ -536,10 +541,12 @@ fn explain_estimate_lines() {
             "  union, arms 1 to 2 given once",
             "    arm 1",
             "      scan p",
+            "        columns: id",
             "        estimate: 4 rows read (guessed), 4 kept, cost 4",
             "      output: id INTEGER = id",
             "    arm 2",
             "      scan q",
+            "        columns: id",
             "        estimate: 6 rows read (guessed), 6 kept, cost 6",
             "      output: id INTEGER = id",
             "    estimate: 3 rows, cost 3",
@@ -556,16 +563,19 @@ fn explain_estimate_lines() {
         [
             "join",
             "  scan p",
+            "    columns: v",
             "    estimate: 4 rows read (guessed), 4 kept, cost 4",
             "  hold (subquery 0) AS t",
             "    subquery 0, in FROM, run once and held",
             "      group by v",
             "        aggregates: count(*)",
             "        scan q",
+            "          columns: v",
             "          estimate: 6 rows read (guessed), 1 kept, cost 6",
             "      output: v INTEGER = v, n INTEGER = count(*)",
+            "    keyed by: t.v = p.v",
             "    joining: t.v = p.v",
-            "    estimate: for 4 outer rows, 1 rows held (guessed), 1 kept, cost 3",
+            "    estimate: for 4 outer rows, 1 rows held and keyed (guessed), 1 kept, cost 3",
             // The loops' 7, and the subquery's run, its scan of `q`, once.
             "  estimate: 4 rows, cost 13",
             "output: v INTEGER = p.v, n INTEGER = t.n",
@@ -582,6 +592,7 @@ fn explain_estimate_lines() {
             "  filter: EXISTS (subquery 0)",
             "    subquery 0, run for each row",
             "      scan q",
+            "        columns: v",
             "        filter: v > outer(v)",
             "        estimate: 6 rows read (guessed), 2 kept, cost 4",
             "  estimate: 4 rows read (guessed), 2 kept, cost 20",
@@ -595,7 +606,8 @@ fn explain_estimate_lines() {
             "  set: v = v + 1",
             "  search q",
             "    index q_pkey: id > 2",
-            "    estimate: 2 rows read (guessed), 2 kept, cost 17",
+            "    columns: v",
+            "    estimate: 2 rows read (guessed), 2 kept, cost 18",
         ]
     );
     assert_eq!(
@@ -604,6 +616,7 @@ fn explain_estimate_lines() {
             "delete from q",
             "  limit 1",
             "    scan q",
+            "      columns: v",
             "      filter: v = 3",
             "      estimate: 6 rows read (guessed), 1 kept, cost 1",
         ]
@@ -989,9 +1002,11 @@ fn what_the_verification_found() {
         3.0,
         10.0 + 10.0 * 6.0,
     );
+    // The count of `q` answered from its index's length, 1 (`docs/sql-new-reads-plan.md`,
+    // section 9).
     let once = "SELECT id AS r FROM p UNION ALL SELECT id FROM q \
                 ORDER BY r + (SELECT count(*) FROM q q2)";
-    assert_estimate(at(once, &chosen), 10.0, 10.0 + 6.0);
+    assert_estimate(at(once, &chosen), 10.0, 10.0 + 1.0);
     // Under `EXISTS`, where stage 1's rewrites alone leave the keys to `existing`: none of
     // their runs, and the arms cut to the one row needed.
     let conditions = Choices {
@@ -1209,8 +1224,9 @@ fn a_subquery_in_from_costs_its_run_once() {
     assert_estimate(exists, 20.0, 200.0 + 1.0);
 
     let (_c, _magoi, tx) = tables("sql_estimates_once_whole");
-    // An uncorrelated subquery under `EXISTS`, a scan of `p`'s 4 rows, whole: `q`'s scan of
-    // 6 keeps a quarter, 1.5 rows, cut to the one needed, 4.
+    // An uncorrelated subquery under `EXISTS`, a count of `p`'s rows from its index's length,
+    // 1, whole (`docs/sql-new-reads-plan.md`, section 9): `q`'s scan of 6 keeps a quarter, 1.5
+    // rows, cut to the one needed, 4.
     let text =
         "SELECT * FROM p WHERE EXISTS (SELECT 1 FROM q WHERE q.v > (SELECT count(*) FROM p))";
     let Node::Query {
@@ -1221,14 +1237,14 @@ fn a_subquery_in_from_costs_its_run_once() {
         panic!("no filter");
     };
     let exists = estimate::of(&super::support::subquery_of(&filter).node);
-    assert_estimate(exists, 1.5, 4.0 + 4.0);
-    // A compound's `LIMIT`: the first arm's run of the scan of `q`, 6, whole, and the rest
-    // of its arms' cost, 10 for 7 rows, cut to the one row wanted.
+    assert_estimate(exists, 1.5, 4.0 + 1.0);
+    // A compound's `LIMIT`: the first arm's run of the count of `q`, from its index's length,
+    // 1, whole, and the rest of its arms' cost, 10 for 7 rows, cut to the one row wanted.
     let text = "SELECT id FROM p WHERE v > (SELECT count(*) FROM q) UNION ALL SELECT id FROM q \
                 LIMIT 1";
     let compound = estimate::of(&estimated(&tx, text, &chosen));
-    assert_estimate(compound, 1.0, 6.0 + 10.0 / 7.0);
-    assert_eq!(compound.once, 6.0);
+    assert_estimate(compound, 1.0, 1.0 + 10.0 / 7.0);
+    assert_eq!(compound.once, 1.0);
 }
 
 /// What the weighing of `docs/sql-subquery-joins-plan.md` costs a block (`sub::cost`,

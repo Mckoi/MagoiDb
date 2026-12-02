@@ -81,3 +81,28 @@ test a-grouping-with-no-key-over-no-row {
         4, 0
     }
 }
+
+# A correlated `IN`, and a correlated scalar subquery as the value of a later table's
+# equality, that table held keyed by it (docs/sql-new-reads-plan.md, sections 4 and 5).
+setup keys {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER, n TEXT COLLATE nocase, r REAL);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, k INTEGER, n TEXT COLLATE nocase, r REAL, pid INTEGER);
+    CREATE INDEX q_pid ON q (pid);
+    INSERT INTO p VALUES (1, 1, 'a', 1.0), (2, 2, 'B', 2.5), (3, NULL, NULL, NULL), (4, 2, 'b', 2.0);
+    INSERT INTO q VALUES (1, 1, 'A', 1.0, 1), (2, 2, 'b', 2.0, 1), (3, NULL, 'x', NULL, 2), (4, 2, NULL, 3.0, 4), (5, 3, 'B', 1.0, 4), (6, 1, 'a', 2.5, NULL);
+}
+
+@setup keys
+test a-value-from-a-subquery {
+    SELECT p.id FROM p WHERE p.k IN (SELECT q.k FROM q WHERE q.pid = p.id);
+    @rows {
+        1
+        4
+    }
+    SELECT p.id, q.id FROM p JOIN q ON q.id = (SELECT max(x.id) FROM q x WHERE x.pid = p.id);
+    @rows {
+        1, 2
+        2, 3
+        4, 5
+    }
+}

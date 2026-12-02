@@ -1136,14 +1136,14 @@ fn conditions_carried_in() {
         "SELECT u.id, t.one FROM users u LEFT JOIN (SELECT user_id, total, 1 AS one \
          FROM orders) t ON t.user_id = u.id AND t.total > 5",
         true,
-        "scan orders\n          filter: total > 5",
+        "scan orders\n          columns: user_id, total\n          filter: total > 5",
     );
     carried(
         &mut tx,
         "SELECT u.id, t.one FROM users u LEFT JOIN (SELECT user_id, total, 1 AS one \
          FROM orders) t ON t.user_id = u.id WHERE (t.total IS NULL OR t.total > 5)",
         false,
-        "scan orders\n        output:",
+        "scan orders\n          columns: user_id, total\n        output:",
     );
     // A `SELECT DISTINCT`, in its collation and not in another.
     carried(

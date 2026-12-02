@@ -24,6 +24,7 @@ test each-write {
         '  columns: id = #2, a = NULL, b = #1'
         '  search t'
         '    index t_a: a = 1'
+        '    columns: id, b'
         '  output: b TEXT = b, "id + 10" INTEGER = id + 10'
     }
     EXPLAIN UPDATE t SET a = a + 1, b = 'q' WHERE a = 2;
@@ -33,6 +34,7 @@ test each-write {
         '  set: a = a + 1, b = ''q'''
         '  search t'
         '    index t_a: a = 2'
+        '    rows: a from the index'
     }
     EXPLAIN DELETE FROM t WHERE b LIKE 'x%' ORDER BY a DESC LIMIT 1;
     @columns plan TEXT
@@ -43,6 +45,7 @@ test each-write {
         '      search t'
         '        index t_a: all'
         '        ids: reverse index order'
+        '        columns: a, b'
         '        filter: b LIKE ''x%'' COLLATE nocase'
     }
 }
@@ -88,6 +91,7 @@ test a-write-explained-changes-nothing {
     @rows ordered {
         'delete from t'
         '  scan t'
+        '    columns: none'
     }
     EXPLAIN INSERT INTO t VALUES (1, 1, 'x');
     @columns plan TEXT
@@ -123,6 +127,7 @@ test a-write-rewritten {
         'delete from t'
         '  search t'
         '    index t_pkey: id = 1 OR id = 2'
+        '    rows: none read'
     }
     EXPLAIN UPDATE t SET b = 'q' WHERE (a = 1 AND b = 'x') OR (a = 1 AND b = 'y');
     @columns plan TEXT
@@ -131,6 +136,7 @@ test a-write-rewritten {
         '  set: b = ''q'''
         '  search t'
         '    index t_a: a = 1'
+        '    columns: b'
         '    filter: b COLLATE nocase IN (''x'', ''y'')'
     }
 }

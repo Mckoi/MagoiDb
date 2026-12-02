@@ -21,11 +21,14 @@ test exists-and-in {
     @rows ordered {
         'join'
         '  scan users AS u'
+        '    columns: id, name'
         '  hold (subquery 0) AS s0'
         '    subquery 0, in FROM, run once and held'
         '      distinct'
         '        scan notes AS n'
+        '          columns: user_id'
         '      output: user_id INTEGER = user_id'
+        '    keyed by: s0.user_id = u.id'
         '    joining: s0.user_id = u.id'
         'output: name TEXT = u.name'
     }
@@ -37,7 +40,9 @@ test exists-and-in {
         '  hold (subquery 0) AS s0'
         '    subquery 0, in FROM, run once and held'
         '      scan notes AS n'
+        '        columns: id, user_id'
         '      output: id INTEGER = id, user_id INTEGER = user_id'
+        '    keyed by: s0.user_id = u.id AND s0.id = u.g'
         '    joining: s0.user_id = u.id AND s0.id = u.g'
         'output: name TEXT = u.name'
     }
@@ -50,12 +55,15 @@ test not-exists-and-not-in {
     @rows ordered {
         'join'
         '  scan users AS u'
+        '    columns: id, name'
         '  fill with NULLs'
         '    hold (subquery 0) AS s0'
         '      subquery 0, in FROM, run once and held'
         '        distinct'
         '          scan notes AS n'
+        '            columns: user_id'
         '        output: user_id INTEGER = user_id'
+        '      keyed by: s0.user_id = u.id'
         '      joining: s0.user_id = u.id'
         '    after: s0.user_id IS NULL'
         'output: name TEXT = u.name'
@@ -65,11 +73,14 @@ test not-exists-and-not-in {
     @rows ordered {
         'join'
         '  scan users AS u'
+        '    columns: id, name'
         '  fill with NULLs'
         '    hold (subquery 0) AS s0'
         '      subquery 0, in FROM, run once and held'
         '        scan notes AS n'
+        '          columns: id, body'
         '        output: id INTEGER = id, body TEXT = body'
+        '      keyed by: s0.body COLLATE binary = u.name AND s0.id = u.id'
         '      joining: s0.body COLLATE binary = u.name AND s0.id = u.id'
         '    after: s0.body IS NULL'
         'output: name TEXT = u.name'
@@ -83,13 +94,16 @@ test an-aggregate {
     @rows ordered {
         'join'
         '  scan users AS u'
+        '    columns: id, name'
         '  fill with NULLs'
         '    hold (subquery 0) AS s0'
         '      subquery 0, in FROM, run once and held'
         '        group by user_id'
         '          aggregates: count(*)'
         '          scan notes AS n'
+        '            columns: user_id'
         '        output: user_id INTEGER = user_id, count INTEGER = count(*)'
+        '      keyed by: s0.user_id = u.id'
         '      joining: s0.user_id = u.id'
         'output: name TEXT = u.name, "(SELECT count(*) FROM notes n WHERE n.user_id = u.id)" INTEGER = coalesce(s0.count, 0)'
     }
@@ -101,10 +115,12 @@ test left-as-it-is {
     @columns plan TEXT
     @rows ordered {
         'scan users AS u'
+        '  columns: id, name'
         '  filter: EXISTS (subquery 0)'
         '    subquery 0, run for each row'
         '      search orders AS o'
         '        index orders_user, made when the read opens: user_id = outer(id)'
+        '        rows: none read'
         'output: name TEXT = name'
     }
     EXPLAIN SELECT u.name FROM users u WHERE u.id = 3 AND EXISTS (SELECT 1 FROM notes n WHERE n.user_id = u.id);
@@ -112,9 +128,11 @@ test left-as-it-is {
     @rows ordered {
         'search users AS u'
         '  index users_pkey: id = 3'
+        '  columns: id, name'
         '  filter: EXISTS (subquery 0)'
         '    subquery 0, run for each row'
         '      scan notes AS n'
+        '        columns: user_id'
         '        filter: user_id = outer(id)'
         'output: name TEXT = name'
     }
@@ -122,9 +140,11 @@ test left-as-it-is {
     @columns plan TEXT
     @rows ordered {
         'scan users AS u'
+        '  columns: name, g'
         '  filter: EXISTS (subquery 0)'
         '    subquery 0, run for each row'
         '      scan notes AS n'
+        '        columns: user_id'
         '        filter: user_id = outer(g)'
         'output: name TEXT = name'
     }

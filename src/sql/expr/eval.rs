@@ -505,6 +505,13 @@ pub(in crate::sql) struct Edges {
 }
 
 impl Edges {
+    /// The edges of values as an index gives them (`docs/sql-new-reads-plan.md`, section
+    /// 9): whether there was a row, whether a NULL was among them, and the least and the
+    /// greatest that are not NULL.
+    pub(in crate::sql) fn of(rows: bool, null: bool, ends: Option<(Value, Value)>) -> Edges {
+        Edges { ends, null, rows }
+    }
+
     /// Takes one more value, compared with the two ends in hand by the order
     /// [`Set::of`] sorts by: the collation of `by` for TEXT, the values' own type's
     /// order otherwise.

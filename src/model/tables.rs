@@ -121,7 +121,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 pub use handle::{Db, Rows, Tx, View};
-pub use index::IndexRows;
+pub use index::{IndexEntries, IndexRows};
 pub use lease::LEASE_IDS;
 pub use merge::{
     CATCH_UP_LOG_BYTES, CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN, Rejection, Tables,
@@ -129,6 +129,10 @@ pub use merge::{
 };
 pub use schema::{Collations, Column, DEFAULT_COLLATION, Index, MAX_NAME, TableDef};
 pub use stats::Statistics;
+/// How many large values were read on this thread since the last call: for the SQL layer's
+/// tests of the columns a read names (`docs/sql-new-reads-plan.md`, section 13).
+#[cfg(test)]
+pub(crate) use store::loaded;
 pub use value::{Type, Value};
 
 use crate::block_store::BlockStore;
@@ -159,6 +163,30 @@ pub fn register_with<S: BlockStore + 'static>(registry: &mut Registry<S>, collat
 pub struct Table {
     id: u32,
     schema: Arc<Schema>,
+}
+
+/// Columns of a table chosen by name ([`Table::choose`]), for [`Tx::get_of`] and
+/// [`Tx::rows_of`] (and a [`View`]'s): their places among the table's stored slots, in the
+/// order chosen, with the table's id and schema, so that a read refuses it for another
+/// table or another schema ([`Error::TableChanged`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    table: u32,
+    schema: Arc<Schema>,
+    slots: Vec<usize>,
+}
+
+impl Chosen {
+    /// Whether it was chosen of `table` as it stands.
+    pub(crate) fn of(&self, table: &Table) -> bool {
+        self.table == table.id
+            && (Arc::ptr_eq(&self.schema, &table.schema) || *self.schema == *table.schema)
+    }
+
+    /// The stored slots chosen, in the order chosen.
+    pub(crate) fn slots(&self) -> &[usize] {
+        &self.slots
+    }
 }
 
 /// What a search of an index reads of its table's rows ([`Table::search_reads`]): the
@@ -200,6 +228,40 @@ impl Table {
     /// The id of the live column named `name`.
     pub fn column_id(&self, name: &str) -> Option<u16> {
         self.schema.position(name).map(|i| self.schema.id_of(i))
+    }
+
+    /// The live columns named `columns`, in that order, for [`Tx::get_of`] and
+    /// [`Tx::rows_of`]: [`Error::NoColumn`] for a name no live column has. Every name is
+    /// looked up as [`column_id`](Self::column_id) looks it up; a column named twice is
+    /// given twice, and none named reads no value (a row's existence, its id).
+    pub fn choose(&self, columns: &[&str]) -> Result<Chosen, Error> {
+        let slots = (columns.iter())
+            .map(|name| {
+                (self.schema.position(name)).ok_or_else(|| Error::NoColumn(name.to_string()))
+            })
+            .collect::<Result<Vec<usize>, Error>>()?;
+        Ok(Chosen {
+            table: self.id,
+            schema: Arc::clone(&self.schema),
+            slots,
+        })
+    }
+
+    /// Whether an entry of the index named `index` gives its first column's value with no
+    /// row read ([`Tx::index_entries`]): where the index has prefixes and its first column
+    /// is INTEGER, REAL or BOOLEAN, whose prefix is the whole value but where it is all zeros
+    /// (NULL, and on INTEGER the lowest value, on REAL one NaN), which reads as `None` but
+    /// on BOOLEAN; `false` for any other index, and where the table has no such index.
+    pub fn entry_value(&self, index: &str) -> bool {
+        let Some(ix) = self.indexes().find(|ix| ix.name() == index) else {
+            return false;
+        };
+        if ix.has_prefix() != Some(true) {
+            return false;
+        }
+        (self.columns().iter())
+            .find(|c| c.name() == ix.columns()[0])
+            .is_some_and(|c| matches!(c.ty(), Type::Integer | Type::Real | Type::Boolean))
     }
 
     /// What a search of the index named `index` reads of the table's rows, for a key of

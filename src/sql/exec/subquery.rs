@@ -46,7 +46,7 @@ use crate::sql::expr::eval::{
     Edges, Env, How, RowHow, RowSet, Set, Subqueries, compare_rows, eval, order,
 };
 use crate::sql::expr::{By, Capture, Fails, Subquery};
-use crate::sql::plan::{Derived, Node};
+use crate::sql::plan::{Derived, EdgesRead, Node, Source};
 
 /// What an uncorrelated subquery gave, kept for the statement.
 #[derive(Clone)]
@@ -90,7 +90,7 @@ enum Answer {
 /// the same value: `-0.0` is not `0.0`, a NaN is itself. `None` for a key no answer could be
 /// kept beside ([`KEPT_BYTES`] less the least an answer holds), measured before a byte is
 /// copied, so that a long TEXT or BLOB captured is not copied for nothing (the review's).
-fn key_of(outer: &[Value], operand: Option<&Value>) -> Option<Vec<u8>> {
+pub(super) fn key_of(outer: &[Value], operand: Option<&Value>) -> Option<Vec<u8>> {
     let mut bytes = 0;
     for value in outer.iter().chain(operand) {
         bytes += match value {
@@ -258,6 +258,52 @@ impl<'t, C: Connector> Runner<'t, C> {
             return union::rows(self.tx, compound, &env, self.limits, &mut each).map_err(Box::new);
         }
         query_each(self.tx, &subquery.node, &env, self.limits, each).map_err(Box::new)
+    }
+}
+
+impl<C: Connector> Runner<'_, C> {
+    /// The edges of `subquery`, an uncorrelated quantified comparison's, `read` from an index
+    /// (`docs/sql-new-reads-plan.md`, section 9): whether its range has an entry, whether its
+    /// NULL point has one where it admits NULLs, and its first and last entries past the NULLs,
+    /// each row read by its id. Not inlined.
+    #[inline(never)]
+    fn edges_read(&self, subquery: &Subquery, read: &EdgesRead) -> Result<Edges, Error> {
+        use std::ops::Bound::Included;
+        let Node::Query {
+            source: Source::Table(table, _),
+            ..
+        } = &subquery.node
+        else {
+            unreachable!("edges read of a table");
+        };
+        let (tx, index) = (self.tx, read.index.as_str());
+        let first = |range: &crate::sql::plan::Range, last: bool| -> Result<Option<u64>, Error> {
+            let (from, to) = super::bounds(range);
+            let id = match last {
+                false => tx.index_range(table, index, from, to)?.next(),
+                true => tx.index_range_rev(table, index, from, to)?.next(),
+            };
+            Ok(id.transpose()?)
+        };
+        if first(&read.all, false)?.is_none() {
+            return Ok(Edges::of(false, false, None));
+        }
+        let null = match read.nulls {
+            true => {
+                let key: Vec<Value> = (read.prefix.iter().cloned()).chain([Value::Null]).collect();
+                let mut ids = tx.index_range(table, index, Included(&key), Included(&key))?;
+                ids.next().transpose()?.is_some()
+            }
+            false => false,
+        };
+        let value = |id: u64| -> Result<Value, Error> {
+            Ok(super::get(tx, table, id)?.swap_remove(read.column))
+        };
+        let ends = match (first(&read.values, false)?, first(&read.values, true)?) {
+            (Some(least), Some(greatest)) => Some((value(least)?, value(greatest)?)),
+            _ => None,
+        };
+        Ok(Edges::of(true, null, ends))
     }
 }
 
@@ -447,6 +493,11 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
         env: &Env<'_>,
     ) -> Fails<Rc<Edges>> {
         if let Some(Kept::Edges(edges)) = self.kept(subquery.id) {
+            return Ok(edges);
+        }
+        if let Some(read) = &subquery.edges {
+            let edges = Rc::new(self.edges_read(subquery, read).map_err(Box::new)?);
+            self.keep(subquery.id, Kept::Edges(edges.clone()));
             return Ok(edges);
         }
         let mut edges = Edges::default();

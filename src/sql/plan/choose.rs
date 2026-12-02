@@ -23,7 +23,7 @@
 //!   the order of the loops, given the rows estimated to reach it.
 
 use super::estimate::{self, MOST, Word};
-use super::index::{self, Looked, Pointed};
+use super::index::{self, Form, Looked, Operand, Pointed};
 use super::join::{Conjunct, Layout, Place, Segment, places};
 use super::numbers::{Numbers, OwnRead};
 use super::{Source, Tuning};
@@ -217,6 +217,29 @@ pub(in crate::sql) const ROWS_A_VALUE: u64 = 10;
 /// The bytes a held row is predicted to take (assumption 24).
 pub(in crate::sql) const ROW_BYTES: u64 = 128;
 
+/// The bytes the held tables of a join may take, as the estimate prices them: `HOLD_BYTES`,
+/// or what a test sets for this thread.
+fn hold_bytes() -> f64 {
+    #[cfg(test)]
+    if let Some(bytes) = HOLD_LIMIT.get() {
+        return bytes as f64;
+    }
+    HOLD_BYTES as f64
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A bound on a join's held bytes in place of `HOLD_BYTES` for the estimate, for the
+    /// tests on this thread (`docs/sql-new-reads-plan.md`, section 13).
+    pub(in crate::sql) static HOLD_LIMIT: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The least bytes a held row of only the columns a join names of its table is priced at
+/// (`docs/sql-new-reads-plan.md`, section 13): `ROW_BYTES` times the share of its columns
+/// named, no fewer than this. To start, not measured.
+pub(in crate::sql) const NAMED_BYTES: f64 = 32.0;
+
 /// The length a table with no index is taken to have (assumption 21).
 pub(in crate::sql) const UNCOUNTED_ROWS: u64 = 1_000;
 
@@ -248,7 +271,144 @@ pub(in crate::sql) fn read_cost(
 ) -> f64 {
     match ranges {
         None => length,
-        Some(ranges) => search * ranges + (by_id(tuning, length) * rows).min(length),
+        Some(ranges) => {
+            search * ranges + slots(tuning, rows) + (by_id(tuning, length) * rows).min(length)
+        }
+    }
+}
+
+/// What a read of an index alone (`docs/sql-new-reads-plan.md`, section 14) of the `rows` its
+/// ranges gather saves against [`read_cost`]'s, with `tuning`, in a table of `length` rows:
+/// the rows by id it prices, but the share `read` of them whose rows are read all the same.
+pub(in crate::sql) fn alone_saving(tuning: Tuning, length: f64, rows: f64, read: f64) -> f64 {
+    (by_id(tuning, length) * rows).min(length) * (1.0 - read.clamp(0.0, 1.0))
+}
+
+/// What one comparison of a search of a held table's key costs, in rows walked
+/// (`docs/sql-new-reads-plan.md`, section 4): to start, not measured. A key of `n` rows costs
+/// `KEY * n * log2 n` to make, once, and `KEY * log2 n` a probe.
+pub(in crate::sql) const KEY: f64 = 0.1;
+
+/// The share of its table's rows a `LIKE` keeps whose pattern is known from the outer row
+/// (`docs/sql-new-reads-plan.md`, section 5), and so the rows its stem's lookup reads; a constant
+/// pattern's stem keeps a sixteenth. The user's decision at gate 2, 2 December 2026: priced, a
+/// lookup by a stem past about a three-hundredth of its table costs a whole read, so a share is
+/// a switch, and a thousandth looks it up. Part eight B on the laptop server, against the outer
+/// rows held: a stem of one row 24 to 44 times faster looked up, a broad one of 1,000 rows
+/// (scattered by id) 1.3 to 1.6, none 1.4 to 1.6 times slower (its scan held: `hold_scan`); a
+/// stem of a sixteenth of the table was not measured.
+pub(in crate::sql) const OUTER_STEM: f64 = 1.0 / 1_000.0;
+
+/// What a hop's search costs past its probes, in rows walked: a grouping by hops
+/// (`docs/sql-new-reads-plan.md`, section 10) searches in its keys' order, its blocks met cached,
+/// so not [`SEARCH_BY_LENGTH`]'s fresh search. The user's decision at gate 2, 2 December 2026:
+/// part eight B on the laptop server, a hop and its `count(*)` (an index's entries and its
+/// count, no row read) walked 55 to 64 rows at 100,000 and 1,000,000 rows (`g1k`, `g100k`),
+/// priced 199 and 324; a hop's search 35 and its count `COUNT_SHARE` of it, about 63.
+pub(in crate::sql) const HOP_SEARCH: f64 = 35.0;
+
+/// The share of a read as it is that a read on trial may spend before it gives up: a grouping
+/// by hops or a skip on a table not analysed (`docs/sql-new-reads-plan.md`, sections 10 and
+/// 12): to start, not measured.
+pub(in crate::sql) const TRIAL_SHARE: f64 = 0.125;
+
+/// The most indexes one table's merged read reads (`docs/sql-new-reads-plan.md`, section 11):
+/// an `OR` of more arms is not merged, and an `AND` takes no more parts. To start, not
+/// measured.
+pub(in crate::sql) const MERGED_INDEXES: usize = 4;
+
+/// The most a part added to an `AND`'s merged read may cost, a share of the cost of the best
+/// read of one index it is added to (`docs/sql-new-reads-plan.md`, section 11): what a wrong
+/// guess that the columns go apart can lose. To start, a quarter, not measured.
+pub(in crate::sql) const MET_SHARE: f64 = 0.25;
+
+/// What one lookup answered from the rows kept for its values costs, in rows walked
+/// (`docs/sql-new-reads-plan.md`, section 6): to start, not measured.
+pub(in crate::sql) const KEPT: f64 = 0.5;
+
+/// How many times the outer rows of a lookup are expected to hold each of its values for it
+/// to be kept by them (section 6): to start, not measured.
+pub(in crate::sql) const KEPT_FROM: f64 = 2.0;
+
+/// The most keys a lookup keeps rows for (section 6), none dropped once full: as
+/// `subquery::KEPT_RUNS`, not measured.
+pub(in crate::sql) const KEPT_LOOKUPS: usize = 1_024;
+
+/// The fewest rows of a lookup's table for its outer rows to be read a batch at a time
+/// (`docs/sql-new-reads-plan.md`, section 7): `BY_LENGTH`'s first point, where a row read at
+/// random first costs more than one in id order. To start, not measured.
+pub(in crate::sql) const BATCH_LENGTH: u64 = 300_000;
+
+/// The outer rows of a lookup's first batch, and the fewest expected to reach it for it to
+/// be batched (`docs/sql-new-reads-plan.md`, section 7), so that a `LIMIT` with no sort key
+/// reads little past its rows. To start, not measured.
+pub(in crate::sql) const BATCH_FIRST: usize = 16;
+
+/// The most outer rows of one batch, its size doubling from `BATCH_FIRST`
+/// (`docs/sql-new-reads-plan.md`, section 7): 4,096 by the user's decision at gate 2, 2 December
+/// 2026. Part eight B on the laptop server, a lookup by id at random at 1,000,000 rows: 1,024 a
+/// batch 1.70 to 1.73 times the fastest, 4,096 1.00 to 1.09; forced at 300,000 and 3,000,000
+/// rows 4,096 beat 1,024 by 15 to 25%. 16,384 ran the same batches there (10,000 outer rows
+/// doubling from 16: 8,176, then 1,824), and 4,096 stays under a batch's ids read by id rather
+/// than a walk at 300,000 rows (`length / factor`, 4,687).
+pub(in crate::sql) const BATCH_ROWS: usize = 4_096;
+
+/// The most rows a value of a lookup's pointed columns, by the statistics, for it to be read a
+/// batch at a time, where its index is not unique with a point on every column
+/// (`docs/sql-new-reads-plan.md`, section 7): the user's decision at gate 2, 2 December 2026.
+/// Part eight B: a lookup of 100 rows a value batched was 2 to 3 times slower at random than
+/// unbatched at 100,000 to 3,000,000 rows, and no faster in id order past 100,000.
+pub(in crate::sql) const BATCH_ONE_ROW: f64 = 2.0;
+
+/// Whether a lookup is read a batch at a time, the margin on (`docs/sql-new-reads-plan.md`,
+/// section 7): `NewReads::batched` and `batch_length` on, one row a value at most (`one_row`:
+/// [`BATCH_ONE_ROW`]), its table of `length` rows at least `BATCH_LENGTH` and `outer` rows at
+/// least `BATCH_FIRST`. The one rule `Problem::kept_cost` and `join::batch_first` share, so that
+/// a lookup past `KEPT_LOOKUPS` is priced unkept only where it is batched.
+pub(in crate::sql) fn batch_worth(
+    reads: super::NewReads,
+    length: f64,
+    outer: f64,
+    one_row: bool,
+) -> bool {
+    reads.batched
+        && reads.batch_length
+        && one_row
+        && length >= BATCH_LENGTH as f64
+        && outer >= BATCH_FIRST as f64
+}
+
+/// [`BATCH_ROWS`], or the number a test sets for this thread in its place (part eight B of
+/// `tests/costs.rs`, which sweeps it: `docs/sql-new-reads-plan.md`, section 19).
+pub(in crate::sql) fn batch_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = BATCH_ROWS_AT.get() {
+        return rows;
+    }
+    BATCH_ROWS
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A number in place of [`BATCH_ROWS`] for the statements run on this thread.
+    pub(in crate::sql) static BATCH_ROWS_AT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The ids of one batch past which it grows no more (`docs/sql-new-reads-plan.md`, section
+/// 7). To start, not measured.
+pub(in crate::sql) const BATCH_IDS: usize = 16_384;
+
+/// What one entry of an index read in a range costs, in rows walked
+/// (`docs/sql-new-reads-plan.md`, section 2): to start, not measured.
+pub(in crate::sql) const SLOT: f64 = 0.1;
+
+/// What reading `slots` entries of an index costs, with `tuning`: [`SLOT`] each where the
+/// term is on, else nothing, as before the new-reads plan.
+pub(in crate::sql) fn slots(tuning: Tuning, slots: f64) -> f64 {
+    match tuning.slots {
+        true => SLOT * slots,
+        false => 0.0,
     }
 }
 
@@ -286,6 +446,9 @@ pub(in crate::sql) struct Guess<'a> {
     collations: &'a Collations,
     /// Which of the heuristics plan's sections price the reads.
     tuning: Tuning,
+    /// Whether a value known from the outer row is weighed as a value
+    /// (`docs/sql-new-reads-plan.md`, section 5): a join's, where its read is on.
+    values: bool,
 }
 
 /// A join as the estimate sees it: its sources, where each one's columns start in the
@@ -316,6 +479,11 @@ pub(in crate::sql) struct Problem<'a> {
     /// table looked up through the index of this name, read in its order, priced by the
     /// table's length (`OUT_OF_ORDER`) where the flag says.
     chains: Vec<Option<(String, bool)>>,
+    /// Which of the new-reads plan's reads the estimate weighs (`docs/sql-new-reads-plan.md`,
+    /// section 17).
+    new_reads: super::NewReads,
+    /// The bytes a held row of each source is priced at (`Numbers::row_bytes`).
+    row_bytes: Vec<f64>,
 }
 
 /// What a row read by its id costs out of id order, times a row by id in id order, by the
@@ -347,6 +515,13 @@ pub(in crate::sql) struct Costed {
     pub(in crate::sql) each: bool,
     pub(in crate::sql) whole: f64,
     pub(in crate::sql) filter: f64,
+    /// Held and keyed (`docs/sql-new-reads-plan.md`, section 4).
+    pub(in crate::sql) keyed: bool,
+    /// Looked up and kept by its values (section 6): the values it is expected to look up.
+    pub(in crate::sql) kept: Option<f64>,
+    /// Looked up, one row a value at most (section 7, [`BATCH_ONE_ROW`]): its index unique with
+    /// a point on every column, or its pointed columns analysed at that many rows a value.
+    pub(in crate::sql) one_row: bool,
 }
 
 /// Loops read in their first table's order, as the estimate costs them
@@ -388,7 +563,25 @@ impl<'a> Guess<'a> {
             statistics,
             collations,
             tuning,
+            values: false,
         }
+    }
+
+    /// Whether the source at `s` holds the column at position `p` of the joined row.
+    fn holds(&self, s: usize, p: usize) -> bool {
+        p >= self.starts[s] && p < self.starts[s] + self.sources[s].width()
+    }
+
+    /// Whether `bound` is a value known from the outer row of the column at `p`, where such
+    /// values are weighed (`docs/sql-new-reads-plan.md`, section 5): it reads a column of
+    /// another source and none of the column's, and is no bare column or constant.
+    fn known_of(&self, p: usize, bound: &Bound) -> bool {
+        let s = self.source_of(p);
+        let columns = bound.columns();
+        self.values
+            && !matches!(bound, Bound::Column(_) | Bound::Const(_))
+            && !columns.is_empty()
+            && columns.iter().all(|&q| !self.holds(s, q))
     }
 
     /// Which of the heuristics plan's sections price the reads.
@@ -415,6 +608,14 @@ impl<'a> Guess<'a> {
     /// schema's order; else a tenth of the length; and at least 1.
     pub(in crate::sql) fn values(&self, p: usize) -> f64 {
         let s = self.source_of(p);
+        let guessed = self.lengths[s] / ROWS_A_VALUE as f64;
+        self.known_values(p).unwrap_or(guessed.max(1.0))
+    }
+
+    /// [`Guess::values`] where they are known, by a unique index of the column alone or by the
+    /// statistics of an index that starts with it; `None` where they would be guessed.
+    fn known_values(&self, p: usize) -> Option<f64> {
+        let s = self.source_of(p);
         let length = self.lengths[s];
         let (unique, analysed) = match &self.sources[s] {
             Source::Table(table, _) => {
@@ -439,9 +640,9 @@ impl<'a> Guess<'a> {
         let values = match (unique, analysed) {
             (true, _) => length,
             (false, Some(per)) => length / per,
-            (false, None) => length / ROWS_A_VALUE as f64,
+            (false, None) => return None,
         };
-        values.max(1.0)
+        Some(values.max(1.0))
     }
 
     /// The statistics of the source at `s`, where they were read.
@@ -532,7 +733,9 @@ impl<'a> Guess<'a> {
                     (Some(p), Some(q), ..) if self.source_of(p) != self.source_of(q) => {
                         Some(self.values(p).max(self.values(q)))
                     }
-                    (Some(p), None, _, v) | (None, Some(p), v, _) if value(v) => {
+                    (Some(p), None, _, v) | (None, Some(p), v, _)
+                        if value(v) || self.known_of(p, v) =>
+                    {
                         Some(self.values(p))
                     }
                     _ => None,
@@ -633,11 +836,20 @@ impl<'a> Guess<'a> {
                 pattern,
                 negated: false,
                 ..
-            } if column(value).is_some()
-                && matches!(&**pattern, Pattern::Read(parts) if !stem(parts).is_empty()) =>
-            {
-                1.0 / 16.0
-            }
+            } if column(value).is_some() => match &**pattern {
+                Pattern::Read(parts) if !stem(parts).is_empty() => 1.0 / 16.0,
+                Pattern::Read(_) => 0.5,
+                // A pattern known from the outer row, its stem's (section 5): `OUTER_STEM`.
+                Pattern::Operands { pattern, .. } => {
+                    let p = column(value).expect("a column");
+                    let s = self.source_of(p);
+                    let outer = matches!(**pattern, Bound::Column(q) if !self.holds(s, q));
+                    match self.values && (outer || self.known_of(p, pattern)) {
+                        true => OUTER_STEM,
+                        false => 0.5,
+                    }
+                }
+            },
             _ => 0.5,
         }
     }
@@ -692,7 +904,7 @@ impl<'a> Problem<'a> {
         picks: Vec<Option<OwnRead>>,
     ) -> Self {
         let at = at_tables(layout, conjuncts);
-        let guess = Guess::new(
+        let mut guess = Guess::new(
             sources,
             starts,
             &numbers.lengths,
@@ -700,6 +912,7 @@ impl<'a> Problem<'a> {
             collations,
             numbers.tuning,
         );
+        guess.values = numbers.new_reads.values;
         let shares = conjuncts.iter().map(|c| guess.share(&c.bound)).collect();
         let costs: Vec<f64> = (conjuncts.iter())
             .map(|c| estimate::conjunct_cost(&c.bound))
@@ -730,6 +943,8 @@ impl<'a> Problem<'a> {
             picks,
             classes,
             chains: vec![None; sources.len()],
+            new_reads: numbers.new_reads,
+            row_bytes: numbers.row_bytes.clone(),
         }
     }
 
@@ -779,6 +994,7 @@ impl<'a> Problem<'a> {
             self.guess.collations,
             &bounds,
             take,
+            self.new_reads.values,
         )
     }
 
@@ -934,7 +1150,9 @@ impl<'a> Problem<'a> {
         looked: &Looked,
         before: &[bool],
     ) -> (f64, f64, bool) {
-        let answered: Vec<usize> = looked.answered.iter().map(|&i| list[i]).collect();
+        // Weighed by the conjuncts it answers, and by those of values known from the outer
+        // row it takes, which stay (`docs/sql-new-reads-plan.md`, section 5).
+        let answered: Vec<usize> = looked.weighed.iter().map(|&i| list[i]).collect();
         let set = match looked.set {
             true => Some(estimate::set_of(&looked.templates).expect("a set's template")),
             false => None,
@@ -1041,14 +1259,20 @@ impl<'a> Problem<'a> {
         // statistics give (`docs/sql-statistics-plan.md`, section 8), which stand for the
         // conjuncts it answers as a count does.
         let pick = self.own_read(t);
-        let counted = pick.and_then(|p| match p.count {
-            Some(n) => Some((p, n.min(length), Word::Counted)),
-            None => (self.analysed_own(t, p, before)).map(|n| (p, n, Word::Statistics)),
-        });
+        // A read of several indexes taken in its place (`docs/sql-new-reads-plan.md`, section
+        // 11): its rows and cost as the gather weighed them, its rows passed on as guessed.
+        let merged = pick.and_then(|p| p.instead.as_deref());
+        let counted = pick
+            .filter(|_| merged.is_none())
+            .and_then(|p| match p.count {
+                Some(n) => Some((p, n.min(length), Word::Counted)),
+                None => (self.analysed_own(t, p, before)).map(|n| (p, n, Word::Statistics)),
+            });
         let mut rows = (counted.and_then(|(p, n, _)| self.counted_rows(t, &at, p, n, before)))
             .unwrap_or_else(|| length * share(&at));
         let word = |unique: bool| if unique { Word::Unique } else { Word::Guessed };
         let (read_once, once_gathered, once_word, once_answered) = match (pick, counted) {
+            (Some(_), _) if let Some(m) = merged => (m.cost, m.rows, m.word, m.answered.clone()),
             (Some(pick), Some((_, count, word))) => {
                 let ranges = Some(pick.ranges as f64);
                 let search = self.guess.search(t, &pick.index, pick.columns);
@@ -1109,6 +1333,9 @@ impl<'a> Problem<'a> {
                 each: false,
                 whole: 0.0,
                 filter: filtering,
+                keyed: false,
+                kept: None,
+                one_row: false,
             };
         }
         // A counted read holds its count, times what its own conjuncts it does not answer
@@ -1122,7 +1349,9 @@ impl<'a> Problem<'a> {
             }
             None => length * share(&own),
         };
-        let again = held_rows * ROW_BYTES as f64 > HOLD_BYTES as f64;
+        // A source the numbers were not gathered for, a set made of a subquery, at `ROW_BYTES`.
+        let row_bytes = (self.row_bytes.get(t).copied()).unwrap_or(ROW_BYTES as f64);
+        let again = held_rows * row_bytes > hold_bytes();
         let filtering = self.evaluated(&own_filter, t, before, once_gathered);
         let joined = self.evaluated(&joining, t, before, held_rows * outer);
         // Its rows tried against each outer row; with the heuristics plan's section 7,
@@ -1132,11 +1361,36 @@ impl<'a> Problem<'a> {
             true => (HOLD * held_rows, tries),
             false => (0.0, 0.0),
         };
-        let (held, whole) = if again {
+        let (unkeyed, whole) = if again {
             (outer * (read_once + filtering) + tried_again + joined, 0.0)
         } else {
             let whole = read_once + filtering + hold;
             (whole + tries + joined, whole)
+        };
+        // Held and keyed by the equalities that join it to the tables before
+        // (`docs/sql-new-reads-plan.md`, section 4): the key made once, in what a run always
+        // pays, a search of it for each outer row, and the rows it matches tried.
+        let key: Vec<usize> = match self.new_reads.keyed && !again {
+            true => (joining.iter().copied())
+                .filter(|&i| self.key_part(t, i))
+                .collect(),
+            false => Vec::new(),
+        };
+        let (held, whole) = match key.is_empty() {
+            true => (unkeyed, whole),
+            false => {
+                let log = held_rows.max(1.0).log2();
+                let matched = held_rows * self.weighed(&key, t, before);
+                let joined = self.evaluated(&joining, t, before, matched * outer);
+                let whole = whole + KEY * held_rows * log;
+                (whole + outer * (KEY * log + TRY * matched) + joined, whole)
+            }
+        };
+        // With the heuristic off, a lookup is weighed against the hold with no key, as
+        // before the plan (section 19).
+        let bar = match self.new_reads.keyed_over_lookup {
+            true => held,
+            false => unkeyed,
         };
         if force != Some(false)
             && let Some(looked) = self.looked(t, &at).filter(|l| l.outer)
@@ -1155,15 +1409,30 @@ impl<'a> Problem<'a> {
                     ranges *= size;
                 }
                 let search = self.guess.search(t, &looked.index, looked.columns);
-                per = search * ranges + by_id(self.guess.tuning, n) * OUT_OF_ORDER.at(n) * given;
+                per = search * ranges
+                    + slots(self.guess.tuning, given)
+                    + by_id(self.guess.tuning, n) * OUT_OF_ORDER.at(n) * given;
             }
             let answered: Vec<usize> = looked.answered.iter().map(|&i| at[i]).collect();
             let filter = left(&own, &answered);
             let filtered = given * self.weighed(&filter, t, before);
-            let evaluated = self.evaluated(&filter, t, before, given)
-                + self.evaluated(&left(&joining, &answered), t, before, filtered);
-            let cost = outer * (per + evaluated);
-            if cost <= held || force == Some(true) {
+            // A value known from the outer row is evaluated once an outer row for the
+            // lookup, its subqueries run, besides its conjunct's runs on the rows tried
+            // (`docs/sql-new-reads-plan.md`, section 5).
+            let known: f64 = (looked.weighed.iter())
+                .filter(|i| !looked.answered.contains(i))
+                .map(|&i| self.costs[at[i]])
+                .sum();
+            let looking = per + self.evaluated(&filter, t, before, given) + known;
+            let tried = self.evaluated(&left(&joining, &answered), t, before, filtered);
+            let unkept = outer * (looking + tried);
+            // Kept by its values where the outer rows repeat them (section 6).
+            let kept = match chained {
+                None => self.kept_cost((t, &at), &looked, outer, looking, tried),
+                Some(_) => None,
+            };
+            let cost = kept.map_or(unkept, |(cost, _)| cost);
+            if cost <= bar || force == Some(true) {
                 let rows = if looked.unique {
                     rows.min(looked.ranges as f64)
                 } else {
@@ -1183,6 +1452,9 @@ impl<'a> Problem<'a> {
                     each: true,
                     whole: 0.0,
                     filter: 0.0,
+                    keyed: false,
+                    kept: kept.map(|(_, values)| values),
+                    one_row: self.one_row(t, &looked),
                 };
             }
         }
@@ -1195,7 +1467,129 @@ impl<'a> Problem<'a> {
             each: again,
             whole,
             filter: 0.0,
+            keyed: !key.is_empty(),
+            kept: None,
+            one_row: false,
         }
+    }
+
+    /// Whether `looked`, a lookup of the table at `t`, gives one row a value at most
+    /// (`docs/sql-new-reads-plan.md`, section 7): its index unique with a point on every column,
+    /// or its pointed columns analysed at [`BATCH_ONE_ROW`] rows a value or fewer.
+    fn one_row(&self, t: usize, looked: &Looked) -> bool {
+        looked.unique
+            || (looked.pointed.as_ref())
+                .and_then(|p| self.guess.rows_a_value(t, &p.index, p.columns))
+                .is_some_and(|rows| rows <= BATCH_ONE_ROW)
+    }
+
+    /// What `looked`, a lookup of `outer` outer rows, each costing `looking` to look up and
+    /// `tried` to try its rows against the joining conjuncts, costs kept by its values
+    /// (`docs/sql-new-reads-plan.md`, section 6), where it is kept: no set among its
+    /// templates; with the margin, its outer rows expected to hold each value `KEPT_FROM`
+    /// times, the values the product of those of the outer columns its values read, each
+    /// once: a bare column's, and every column an expression known from the outer row reads
+    /// (`at`, the conjuncts it was looked at over, hold one still pending), whose values are no
+    /// more than theirs (capped at the outer rows; none where it reads none, or where one's
+    /// values are guessed: [`Guess::known_values`], gate 1's decision), and kept cheaper than
+    /// not. A value past
+    /// `KEPT_LOOKUPS` is looked up for each outer row, and where they pass it, a lookup that
+    /// would be batched ([`batch_worth`], section 7) is not kept but batched (gate 1, the
+    /// user's decision: its estimate, its read and `EXPLAIN` agree). With the values it is kept for; `None` where it is not kept: its last
+    /// key alone is.
+    fn kept_cost(
+        &self,
+        (t, at): (usize, &[usize]),
+        looked: &Looked,
+        outer: f64,
+        looking: f64,
+        tried: f64,
+    ) -> Option<(f64, f64)> {
+        let reads = self.new_reads;
+        if !reads.kept || looked.set {
+            return None;
+        }
+        // The outer columns the values read: a bare one, or those of an expression known from
+        // the outer row (the review of 2 December 2026: its values counted as none, a key of a
+        // bare column and an expression was priced by the column's values alone).
+        let mut columns: Vec<usize> = Vec::new();
+        let mut unpriced = false;
+        let mut operand = |o: &Operand, columns: &mut Vec<usize>| match o {
+            Operand::Outer(p) => columns.push(*p),
+            Operand::Known(known) => match &**known {
+                index::Known::Pending(i, side) => {
+                    columns.extend(side.of(&self.conjuncts[at[*i]].bound).columns());
+                }
+                index::Known::Own(bound) => columns.extend(bound.columns()),
+                index::Known::Joining(..) => unpriced = true,
+            },
+            Operand::Const(_) | Operand::Captured(_) | Operand::Scalar(_) => {}
+        };
+        for template in &looked.templates {
+            match &template.form {
+                Form::Compare { value, .. } => columns.push(*value),
+                Form::Between { low, high, .. } => {
+                    operand(low, &mut columns);
+                    operand(high, &mut columns);
+                }
+                Form::In(list) => list.iter().for_each(|(o, _)| operand(o, &mut columns)),
+                Form::Value { value, .. } | Form::Stem { pattern: value, .. } => {
+                    operand(value, &mut columns);
+                }
+                _ => {}
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        let kept_cost = |values: f64| {
+            let lookups = match values <= KEPT_LOOKUPS as f64 {
+                true => outer.min(values),
+                false => {
+                    outer.min(KEPT_LOOKUPS as f64 + outer * (1.0 - KEPT_LOOKUPS as f64 / values))
+                }
+            };
+            lookups * looking + outer * (KEPT + tried)
+        };
+        if !reads.margin {
+            let values = (columns.iter())
+                .map(|&p| self.guess.values(p))
+                .product::<f64>()
+                .min(outer.max(1.0));
+            return Some((kept_cost(values), values));
+        }
+        if !reads.kept_from || columns.is_empty() || unpriced {
+            return None;
+        }
+        // Known values alone (gate 1, the user's decision): on a guess it is neither priced
+        // kept nor kept, so that it may be batched; its last key is kept still.
+        let values = (columns.iter())
+            .map(|&p| self.guess.known_values(p))
+            .product::<Option<f64>>()?
+            .min(outer.max(1.0));
+        let batched = batch_worth(reads, self.guess.lengths[t], outer, self.one_row(t, looked));
+        if batched && values > KEPT_LOOKUPS as f64 {
+            return None;
+        }
+        let repeats = outer / outer.min(values).max(1.0);
+        let kept = kept_cost(values);
+        (repeats >= KEPT_FROM && kept < outer * (looking + tried)).then_some((kept, values))
+    }
+
+    /// Whether the conjunct at `i`, a joining one at the table at `t`, is an equality of the
+    /// table's key, as `join::readings` keys a held table (`docs/sql-new-reads-plan.md`,
+    /// section 4): it waits for nothing, and `join::key_part` takes it.
+    fn key_part(&self, t: usize, i: usize) -> bool {
+        let c = &self.conjuncts[i];
+        let source = &self.guess.sources[t];
+        c.waits.is_empty()
+            && super::join::key_part(
+                &c.bound,
+                self.guess.starts[t],
+                source.width(),
+                self.guess.collations,
+                self.new_reads.values,
+            )
+            .is_some()
     }
 
     /// The positions of each group's first and last tables in `order`.
@@ -1316,6 +1710,28 @@ impl<'a> Problem<'a> {
     /// Whether each source, in the order written, is looked up in the loops `order`.
     pub(in crate::sql) fn reads(&self, order: &[usize]) -> Vec<bool> {
         self.costed(order).1
+    }
+
+    /// The rows expected to reach each place of the loops `order`, `looked_up` saying which
+    /// tables are looked up, and whether its lookup gives one row a value at most
+    /// (`docs/sql-new-reads-plan.md`, section 7: [`Costed::one_row`]).
+    pub(in crate::sql) fn batching(&self, order: &[usize], looked_up: &[bool]) -> Vec<(f64, bool)> {
+        let costing = self.costed_as(order, Some(looked_up));
+        (costing.steps.iter())
+            .map(|(outer, step)| (*outer, step.one_row))
+            .collect()
+    }
+
+    /// Whether each source, in the order written, is a lookup kept by its values in the loops
+    /// of `order`, each source looked up where `looked_up` says (`docs/sql-new-reads-plan.md`,
+    /// section 6).
+    pub(in crate::sql) fn kept_lookups(&self, order: &[usize], looked_up: &[bool]) -> Vec<bool> {
+        let costing = self.costed_as(order, Some(looked_up));
+        let mut kept = vec![false; self.guess.sources.len()];
+        for (&t, (_, step)) in order.iter().zip(&costing.steps) {
+            kept[t] = step.lookup && step.kept.is_some();
+        }
+        kept
     }
 
     /// The order of the loops the estimate chooses: each run ordered for its own cost,
