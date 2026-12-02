@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 29 November 2026. Every item of the original request (the throughput,
+What is left to do, as of 2 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -33,7 +33,10 @@ estimate plan's two gates (steps 2 and 3: the plans its rules moved, two and non
 its Implementation notes, its rules kept as built by the user the same day. The proofs plan's two gates (steps 6 and 7: the join
 plans its rules moved) are listed in its Implementation notes, the rules built as written
 and kept by the user the same day; and so was the from-merge plan's gate (step 3), its
-rule kept as built. Section 8
+rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
+(`docs/sql-subquery-joins-plan.md`, `docs/sql-ordered-reads-plan.md` and
+`docs/sql-new-reads-plan.md`, 29 November to 2 December 2026), and so is
+`docs/sql-heuristics-plan.md` (section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing here is
 scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
@@ -55,10 +58,17 @@ columns a block names and a read of an index alone. An index's slots hold a row 
 first column's prefix, so the read alone is of ids, counts and that one value: an index
 that holds its columns' values, and a join through the order of two indexes, are left (its
 section 22). Nine heuristics and eight new numbers, each starting unmeasured, set by part
-eight of `tests/costs.rs` at two gates; its gate 1 runs stage 6's and rule 14's
-measurements again with the set keyed, and decides the plan below with them. Of its
-twenty-two assumptions the four that set its reach are confirmed by the user (1 December
-2026) and eighteen are open (section 3).
+eight of `tests/costs.rs` at two gates. **Built every step by 2 December 2026**, its
+twenty-two assumptions settled as written (section 3). Gate 1 (after part eight A, which ran
+stage 6's and rule 14's measurements again with the set keyed) kept sections 4 to 6 with
+`KEY`, `KEPT` and `KEPT_FROM`, kept a lookup only on known values (statistics or a unique
+index), widened stage 6's rule with the set priced keyed (`NewReads::rule_keyed`), and left the
+plan below unbuilt; gate 2 (after part eight B) kept sections 7 and 9 to 14 and `SLOT` in every
+read of an index, set `BATCH_ROWS` to 4,096 and batched only a lookup of one row a value
+(`BATCH_ONE_ROW`), priced a hop's search at `HOP_SEARCH`, offered a skip's trial where the read
+costs no less than the scan, and priced a `LIKE` from the outer row at `OUTER_STEM` (the
+user's decisions, its Implementation notes). What it leaves is section 8's "What stage 8
+leaves".
 
 **A select item's subquery under rule 14, by the index that holds the keys**:
 `docs/sql-rule14-items-plan.md`, written on 1 December 2026 from stage 7's gate 2 and its
@@ -68,7 +78,9 @@ lost a win of 4.7 times there (`ORDER BY s LIMIT 1000` over an index of `s`, the
 join read in order after all). The plan asks such an item with the window's rows wherever
 an index holds the keys, no item made where a conjunct is left holding a subquery, behind
 `InOrder::items_held`, measured at windows of 1 to 5,000 and kept or dropped at a gate. Its
-six assumptions are open.
+six assumptions are open. Left unbuilt at the new-reads plan's gate 1 (2 December 2026, the
+user's decision): part eight A ran its own case with every way one plan, so it does not decide
+it (section 8, "What stage 8 leaves").
 
 **An order read, not sorted**: `docs/sql-ordered-reads-plan.md`, written on 30 November
 2026, stage 7 of section 8's order, and built every step by 1 December 2026. Gate 1 (30
@@ -419,8 +431,10 @@ choice, and **confirmed as written, all four**: one plan for the stage, not thre
 was (1); an index's slots as they are, a read alone giving ids, counts and the first
 column's value, with no index that holds its columns' values planned first in `tables`
 (2); lookups a batch at a time in the plan (11); and the row a `max` shows among its ties
-kept as today, where SQLite 3.50.4 shows the index's last (12). **The other eighteen are
-open.** Of them, the ones that decide most: the lookup giving way to a keyed hold by the
+kept as today, where SQLite 3.50.4 shows the index's last (12). **The other eighteen were
+settled as written** the same day, at the user's request after a review against the source:
+**no assumption of the plan is open**, and the plan is built (2 December 2026), its gates'
+decisions in its Implementation notes. Of the eighteen, the ones that decide most: the lookup giving way to a keyed hold by the
 estimate alone (5); a slot priced in every read of an index, which moves existing
 estimates a little (6); a lookup's value that can fail taken, its outer row read as today
 where it fails (7); a grouping by hops and a skip tried on a table not analysed, within an
@@ -1106,7 +1120,10 @@ than one range), or when an index on `(a, b)` exists (one range lands on the row
 already takes it). The planner picks by rule and cannot tell these apart, so it needs **a count of
 a range** first: `Ix::range` finds the positions of a range's two ends before it reads a slot, so
 `tables` could give a range's size for two searches, and the planner would weigh the indexes by
-cost at the price of reading.
+cost at the price of reading. **Built** by `docs/sql-new-reads-plan.md` (stage 8, section 11, 2 December 2026): an
+`AND`'s parts met where each is numbered and costs no more than `MET_SHARE` of the best single
+read, the columns taken as independent; an `AND` weighed by a sample of where its parts meet is
+left (section 8, "What stage 8 leaves").
 
 **Aggregates answered from an index** (`docs/sql-aggregates-plan.md`, section 20 and assumption
 15; the user, 25 November 2026: not in that plan, and noted here). As built, every aggregate
@@ -1118,6 +1135,9 @@ the index's two ends, a row each by `index_range` and `index_range_rev` (`min`'s
 the NULLs); and a `GROUP BY` an index holds the order of, whose groups then come one after
 another, so that no map is held and a `LIMIT` stops the read. A read of chosen columns (the
 expressions plan, section 18) would spare `count(*)` the large values without any of the three.
+**Built** by `docs/sql-new-reads-plan.md` (stage 8, sections 9, 10 and 13, 2 December 2026): all three (the
+`GROUP BY` as a grouping by hops along the index, a group a search), and a read of chosen
+columns; stage 7 built the `GROUP BY` read in its keys' order under a `LIMIT`.
 
 **Statistics for the planner** (`docs/sql-joins-plan.md`, sections 10 and 20 and assumptions 17,
 21 and 22; the user, 25 November 2026: the join planner weighs orders by row counts, and
@@ -1748,11 +1768,12 @@ them.
    uncorrelated quantified comparison reads its whole subquery"); and "A correlated subquery
    is never a range's value", with an expression over outer columns as one and a `LIKE` whose
    pattern is an outer column.
-   Planned, not built: `docs/sql-new-reads-plan.md` (1 December 2026), which takes every
+   Built: `docs/sql-new-reads-plan.md` (1 and 2 December 2026, every step), which takes every
    point above but a join through the order of two indexes, and reads an index alone only
    as far as its slots go (a row id and the first column's prefix): an index that holds
-   its columns' values is `tables`' first, and left (its sections 3 and 22). Its
-   assumptions are in section 3.
+   its columns' values is `tables`' first, and left (its sections 3 and 22). What it leaves
+   is "What stage 8 leaves" below; its assumptions are in section 3. Every stage of the
+   order is built.
 
 **Outside the order**, each to take up at any point, and none waited for:
 
@@ -1864,7 +1885,10 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   (`docs/sql-from-merge-plan.md`, section 9), each arm's own item in place, under a plain
   `UNION` in its collation alone. The compound itself is never merged (its section 18).
 - **`OR` read as a `UNION` of two index reads** (index picking, section 14): with a compound's
-  node there is something to rewrite it to.
+  node there is something to rewrite it to. **Built** otherwise by `docs/sql-new-reads-plan.md` (stage 8, its section
+  11, 2 December 2026): an `OR` of up to four arms read through several indexes, their ids
+  joined, the `OR` left in the filter; an `OR` inside an arm, and one out of the filter, are left
+  (section 8, "What stage 8 leaves").
 - **A plain `UNION` that holds less**: its rows hashed, not compared in a `BTreeSet` of
   `Ordered` rows; the rows seen not cloned (each kept row is copied into the set today); one too
   large for memory. A `UNION` proved a `UNION ALL` where the arms cannot share a row (a key in
@@ -1895,7 +1919,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   measurement had win 2 to 16 times for `IN`, `NOT IN` and `count` of many values and lose
   where it is held, `n` values tried for each of `n` rows (1e10 tries at 100,000); **an index
   made for a held set** (section 21 of the plan; stage 8's "no index made for a statement"),
-  without which a large set beside a large table is tried row by row; **the estimate's size
+  without which a large set beside a large table is tried row by row (**built** by
+  `docs/sql-new-reads-plan.md`, section 4: a set held is keyed by its correlating equalities, and its gate 1
+  widened the rule with the set priced keyed, `NewReads::rule_keyed`); **the estimate's size
   of a set**, where an equality on a column no index starts with is taken to keep ten rows,
   which made `Weigh::Chosen` keep sets that lose, and a set's rows guessed past `HOLD_BYTES`
   undo it under the rule too (`IN` and `NOT IN` of few values at 100,000 rows, which the set
@@ -1964,14 +1990,19 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   a captured `user_id`) sorts the user's orders where an index on `(user_id, at)` could give one
   row. Section 20 and assumption 18.
 - **A correlated subquery is never a range's value** at a later table of a join (`b.k =
-  (SELECT max(k) FROM c WHERE c.a = a.id)`): the conjunct is a filter. Assumption 21.
+  (SELECT max(k) FROM c WHERE c.a = a.id)`): the conjunct is a filter. Assumption 21. **Built** by
+  `docs/sql-new-reads-plan.md` (section 5): a correlated scalar subquery over outer columns is a lookup's value,
+  and a held table's key's; one over captured values alone is still no value.
 - **An uncorrelated quantified comparison reads its whole subquery** (the quantified plan,
   section 6): every row, once, to keep the least and the greatest, even where its first value
   would decide every row. **Its edges from an index's two ends**, where the subquery is a bare
   column of a table with an index on it, would read two entries and whether the table has a row,
   with "Aggregates answered from an index" (section 5). A correlated one stops when decided, and
   is run for each row as any correlated subquery is; a correlated one's least and greatest are
-  never a range's value at a later table of a join. Its section 16.
+  never a range's value at a later table of a join. Its section 16. **Built** by
+  `docs/sql-new-reads-plan.md` (section 9): the edges from an index's ends, where the subquery's `WHERE` is
+  answered whole by an index's points and bounds and its next column is the item, with no
+  `LIMIT`; the two ends' rows are read whole ("What stage 8 leaves").
 - **What a subquery costs is not weighed**: built by `docs/sql-estimate-plan.md`, 28 November
   2026: a conjunct that runs a correlated subquery costs a run for each row that reaches it,
   so the order of the loops is chosen with it in mind; a set is sized by its subquery's
@@ -2012,7 +2043,14 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   the plan's promise would need an exception); the sort keys read in the first table's index
   order, with a `LIMIT` that stops the loops and the order of the loops chosen with the `ORDER
   BY` in mind; a held table of only the columns the query names; a read of an index alone; and
-  a join through the order of two indexes, merged, with no search for each row.
+  a join through the order of two indexes, merged, with no search for each row. **Built** by
+  `docs/sql-new-reads-plan.md` (stage 8): lookups kept by their values (its section 6, on known values only),
+  an expression over outer columns and a `LIKE` pattern from an outer column as a range's value
+  (section 5: a value that fails reads by the columns before it, so that the conjunct fails
+  only where a row reaches it, and no exception is needed), a held table of only the columns
+  named (section 13) and a read of an index alone (section 14, as far as its slots go); the
+  sort keys read in order are stage 7's. A join through the order of two indexes is left (its
+  section 22).
 - **Estimates from the tables' lengths alone**: a table not analysed has no statistics, and
   a range not counted is weighed by fixed shares (section 5, "Statistics for the planner"):
   `ANALYZE` and the counts give a table numbers (`docs/sql-statistics-plan.md`,
@@ -2041,7 +2079,10 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   user's decision) reversed it. Left: telling a lookup whose outer rows come in the index's
   order from one whose rows lie at random, and pricing the second as rows at random.
 - **No index made for a statement**: a join on a column with no index tries every held pair,
-  10,000 rows against 10,000 some 10^8 conditions (section 5).
+  10,000 rows against 10,000 some 10^8 conditions (section 5). **Built** by `docs/sql-new-reads-plan.md`
+  (section 4): a held table is keyed by the columns an equality joins it on, a sorted list of
+  its places searched for each outer row (17 to 1,467 times faster in part eight A). Left: a key
+  on a bound (`a.x < b.y`), and a key of a hash (its section 22).
 - **A held table past `HOLD_BYTES` is read again** for every outer row; nothing goes to disk.
 - **Past eight tables a run's order is chosen greedily** (`EXACT_TABLES`), not exactly.
 - **A join's sort keys are always sorted.** `FROM users u JOIN orders o ON o.user_id = u.id
@@ -2073,7 +2114,10 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   each id found is read by `Tx::get`, where a read of one table gathers its ids, sorts them
   and past `WALK_FACTOR` walks the rows once. Outer rows taken a batch at a time would let a
   join do the same; within a batch the joined rows then come in another order, unless they
-  are put back.
+  are put back. **Built** by `docs/sql-new-reads-plan.md` (section 7): the first lookup of a join whose table
+  has 300,000 rows, which finds one row a value, read a batch of outer rows at a time, its ids
+  in row id order and each outer row served its rows in the order it came; what gate 2 left of
+  it is in "What stage 8 leaves".
 - **No aggregate is taken below a join.** A grouping over a join joins every row and then
   groups. Where the keys and the aggregates' arguments allow, the side of many rows could be
   grouped first and its groups joined. Built for one case: a correlated scalar aggregate
@@ -2117,7 +2161,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   the margin's sort was 8 times faster. Its gate 2 kept `EXPECTED_TIMES` at 4 (30 November
   2026, the user's decision); telling the two apart is the estimate told how ids lie.
 - **One index a query**: no `OR` read as several ranges of different columns, and no two indexes
-  for one `AND` (section 5, "Index intersection").
+  for one `AND` (section 5, "Index intersection"). **Built** by `docs/sql-new-reads-plan.md` (section 11):
+  an `OR` joined and an `AND` met, up to four indexes (`MERGED_INDEXES`), an `AND`'s part only
+  within `MET_SHARE` of the best single read.
 - **`WALK_FACTOR` was not measured**: measured by the load tool's `sql-costs` and set at 64
   by the user at `docs/sql-counts-plan.md`'s step 2 gate, 28 November 2026 (it was 16).
   Reading ids spread evenly one by one crossed one walk at about 1 in 55 of a table's rows on
@@ -2138,7 +2184,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   skips between far runs of ids, and a probe of a NULL or of the lowest INTEGER, whose
   prefix is all zeros, priced as none.
 - **Every column of a row is read**, its large values with it: `tables` has no read of chosen
-  columns, and no read of an index alone where it holds every column a query names.
+  columns, and no read of an index alone where it holds every column a query names. **Built**
+  by `docs/sql-new-reads-plan.md` (sections 13 and 14, `tables::Tx::get_of`, `rows_of` and `index_entries`):
+  the columns a block names are read and held, and an index is read alone where its entries
+  give them (its first column of INTEGER, REAL or BOOLEAN, and the columns its points fix);
+  an index that holds its columns' values is left (its section 22).
 - **An index read in order that gives up starts again** as a sort over the same ranges, in place
   of carrying on; an index that holds only an `ORDER BY`'s first keys is not used with a sort
   inside each group; keys past a unique index's columns are not dropped. The order plan's
@@ -2146,13 +2196,16 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
 - **A `LIKE` stays in the filter** where its stem's range is exact, and one with no wildcard is
   not read as a point; a stem from a pattern that is not a constant makes no range, and no index
   is on a function of a column (the functions plan's section 16). Written out in section 5,
-  "`LIKE` exploits indexes when able".
+  "`LIKE` exploits indexes when able". A stem from a pattern of the outer row, in a join's
+  lookup, is built (`docs/sql-new-reads-plan.md`, section 5).
 - **No walk that skips** between far clusters of ids (index picking, section 14). A bare
   BOOLEAN column, `IS TRUE` and `IS FALSE` are points now (`docs/sql-conditions-plan.md`,
   section 7), weighed as a half in the estimate still. `c = ALL (...)` is not read as a
   point where the edges are one value and no NULL (the quantified plan, section 16).
 - **A `DELETE` reads every row it deletes**, large values too, even where no filter is left
-  after the ranges and the index's ids would be enough; with no `WHERE`, `tables` could empty a
+  after the ranges and the index's ids would be enough (**built** by `docs/sql-new-reads-plan.md`,
+  sections 13 and 14: it reads the columns it names, and the index's ids alone where its
+  ranges answer its `WHERE` whole); with no `WHERE`, `tables` could empty a
   table in one call (the writes plan, section 18).
 - **A result is held whole in memory**, not read as the caller asks, which is also what an
   index path without a `LIMIT` waits for (the expressions plan, section 18, and the order
@@ -2169,7 +2222,9 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   different columns is "One index a query", above.
 - **No index is read past a first column it has no condition on.** An index on `(a, b)` does
   nothing for `WHERE b = 5`; where `a` has few values it could be read once for each. Knowing
-  that `a` has few needs the statistics.
+  that `a` has few needs the statistics. **Built** by `docs/sql-new-reads-plan.md` (section 12): one column
+  passed over, by its statistics or on trial where the read costs no less than the scan; more
+  than one column, and a skip as a lookup, are left.
 
 ### Expressions
 
@@ -2188,12 +2243,17 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
 
 - **An aggregate reads every row its `WHERE` keeps**: `count(*)` from an index's length, `min`
   and `max` from an index's ends, and a `GROUP BY` an index holds the order of, read group by
-  group, are section 5's "Aggregates answered from an index".
+  group, are section 5's "Aggregates answered from an index". **Built** by `docs/sql-new-reads-plan.md`
+  (sections 9 and 10): `count`, `min` and `max` from an index with no `GROUP BY`, and a grouping
+  by hops; a grouping by hops with a filter left, with `sum` or `avg`, or of a `SELECT DISTINCT`
+  is left.
 - **Groups and `DISTINCT` rows are held in a `BTreeMap`**, compared value by value in their
   collations, with no hashing; a `GROUP BY` of many groups holds them all until the read ends.
   A hash of a key would be a function a collation gives, beside its comparison.
 - **Work a grouping does not need** (the aggregates plan's section 20): the shown row held
-  whole, even where no column of it is asked for; a `HAVING` over keys moved only where it
+  whole, even where no column of it is asked for (**built** by `docs/sql-new-reads-plan.md`, section 13: it
+  holds the columns named alone, but a row an aggregate answered from an index or a hop reads,
+  which is read whole); a `HAVING` over keys moved only where it
   compares one key with constants (`docs/sql-conditions-plan.md`, section 10), and not a
   join's; and a grouping proved away (a `GROUP BY` of a key). An aggregate written twice is
   computed once, and a `DISTINCT` whose rows differ already is proved away
@@ -2255,7 +2315,8 @@ under "Joins" and "One table" above.
   at 2 by the user from best against best (0.7 to 1.9 times). Rounds interleaved across the
   ways, or the block cache's size given, would settle it.
 - **An order read with no `LIMIT`**, which waits for a read of an index alone (stage 8,
-  "Every column of a row is read").
+  "Every column of a row is read"). **Built** by `docs/sql-new-reads-plan.md` (section 14) for an index
+  read alone; a read of rows by id in an index's order with no `LIMIT` is not taken.
 - **A compound's arms merged**: each arm read in its order and the least row taken, so that
   the compound reads `end` rows in all and holds none; and a plain `UNION`'s arms.
 - **A grouping in order** over a join; descending (a group's rows then come last first,
@@ -2282,8 +2343,39 @@ under "Joins" and "One table" above.
 
 ### What stage 8 leaves
 
-`docs/sql-new-reads-plan.md`, being built (1 December 2026); its step 16 gathers here what its
-steps and gates leave. From step 13, a read of an index alone (its section 14):
+`docs/sql-new-reads-plan.md`, built (1 and 2 December 2026): what its section 22 leaves for later,
+and what its steps, gates and review leave. From its section 22:
+
+- **An index that holds its columns' values**, in `tables`: a slot of every column's value needs
+  a list of slots whose width is known when the index is opened (the column layout of "The table
+  model", section 5), TEXT values of any length somewhere, and the merge's whole-table and
+  catch-up paths, `load_table` and `analyze` written for it. With it: a read alone of any column
+  of an index, an order with no `LIMIT` for them, and a held table read from an index.
+- **A join through the order of two indexes**: as the slots are, it spares a lookup's search an
+  outer row and still reads each row by id, so a keyed hold beats it wherever the table can be
+  held; it pays only past `HOLD_BYTES`, or with the index above.
+- **A key on a bound** (`a.x < b.y`), its matches then in the key's order and not the held
+  order; and **a key of a hash**, which needs a function a collation gives beside its comparison.
+- **A held table kept between a correlated subquery's runs**, its key with it: a correlated
+  subquery's join holds its tables, and makes its key, again at each run.
+- **A batch across a group's edge**, under a join read in its keys' order, and of a made read's
+  runs.
+- **Hops and skips past more than one column**; a grouping by hops with a filter left or with
+  `sum` and `avg`; a `SELECT DISTINCT` by hops; a skip as a lookup.
+- **An `AND` weighed by a sample**: the first slots of each part met, to see whether the columns
+  go together, before the rest is read.
+- **An `OR` inside an arm, and one that leaves the filter** where every arm is answered whole.
+- **Several indexes for a lookup and a made read.**
+- **A count's two positions handed to the read** (the counts plan's section 15), which an index
+  alone would use twice.
+- **A large value read in part**, and a row's mean size in the statistics, for `ROW_BYTES`.
+- **`SLOT` by the index's form** (8 or 16 bytes a slot), and by the block cache; and `SLOT` in
+  stage 6's run of a made read (`sub::indexed_takes`' run prices no slot, which step 1 left for
+  gate 1 and gate 1 did not take up).
+- **A semi-join's and an anti-join's group of the loops**, the quantified comparisons made
+  joins, and the rest the subquery joins plan leaves.
+
+From step 13, a read of an index alone (its section 14):
 
 - **A made read's and a lookup's column fixed by their points**: their ranges are made when
   they open, so only their first column (where the entries give it) or none is read alone; a
@@ -2400,3 +2492,15 @@ From the review of steps 1 to 15 (2 December 2026), its findings not fixed:
   cells chosen) and each chosen cell cloned, a value read whole included, where a slot chosen
   once could be moved out. Not measured; `tables/tests/codec.rs` holds it against
   `decode_body`.
+- **A quantified comparison's edges read whole rows** (section 9): the two ends' rows are read
+  by id, as step 13 chose, where an entry's value would serve an INTEGER, REAL or BOOLEAN item.
+- **The review's weighing not measured**: its fixes to the weighing (a join table's scan priced
+  with its filter, a kept lookup priced by every outer column its values read, a skip's hop and a
+  hop's row priced as they read) change what the planner picks after gate 2's measurements, and
+  were not run on the laptop server.
+
+From the review's second look (2 December 2026):
+
+- **No index weighed for an order with no `LIMIT`**: the pick weighs no index read alone that
+  holds the keys against the `WHERE`'s index, so `SELECT a FROM z WHERE a = 1 ORDER BY b` reads
+  `z_a`, which holds no `b`, and sorts, where an index of `(a, b)` read alone would not.

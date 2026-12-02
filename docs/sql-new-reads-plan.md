@@ -26,7 +26,8 @@ rows walked by the estimate                 rows walked by the estimate, by hand
 ```
 
 **Status:** written on 1 December 2026 against `58e428d`, and revised the same day after a
-review against the source. **Not built.** All twenty-two [assumptions](#assumptions) are
+review against the source. **Built**, every step, by 2 December 2026, both gates decided (its
+[Implementation notes](#implementation-notes)). All twenty-two [assumptions](#assumptions) are
 settled as written (1 December 2026: 1, 2, 11 and 12 confirmed directly by the user; the
 other eighteen settled as written at the user's request after the review). Section 23 says
 what was read, what was run and what was not checked.
@@ -2591,3 +2592,52 @@ Each new test fails with its fix taken out. `cargo test` (the whole workspace): 
 1,480 passed, 1 failed (`transport::sim`'s stopped thread, a timing test, which passed alone),
 8 ignored; the binaries, `sqlparse` and the doc tests passed; clippy and `cargo fmt --check`
 clean.
+
+**Step 16: the guide, the rules files and the tidy-up** (2 December 2026), section 20.
+`docs/client/sql.md`: the opening and section 1 (several indexes, a read past a first column,
+the columns named and an index alone; a held table keyed); section 3's `create_plan` (the
+lengths a block reads where several indexes, a skip or hops could be weighed, and an `OR`'s
+parts counted); in section 4, "Aggregate queries" (`count`, `min` and `max` from an index, the
+row a `max` shows, a grouping by hops and their numbers), "Joins" (a held table keyed, a value
+known from the outer row and what one that fails does, a lookup's scan held, lookups kept and
+batched, a held row's bytes by its columns named, the `Debug` form), "Subqueries" (a
+quantified comparison's edges, the rule widened with the set keyed, `takes_with`'s `finds`
+for an `EXISTS` alone, a set keyed), "Reading through an index" (several indexes, past a first
+column, the columns named, an index read alone and the order with no `LIMIT`, the `Debug`
+form, a join's values, the known limit reaching an `OR`), the writes' reads, and `EXPLAIN`'s
+and `EXPLAIN ESTIMATE`'s tables, what is decided when a statement runs, and the estimate's
+prices (`SLOT`, `KEY`, `KEPT`, `HOP_SEARCH`); section 5.6 (a key's pairs, a known value that
+fails, a batch's errors, an answer from an index), section 9 and section 10 (rule 16 changed,
+rules 33 and 34 new). `introduction.md` section 4's summary of `sql` and `tables.md` section
+10's line on it (no call of `sql` changed). `docs/client/tables.md` checked against
+`Table::choose`, `entry_value`, `get_of`, `rows_of`, `index_entries` and `index_entries_rev`:
+as they read. `.claude/rules/sql.md` (the status, the `Choices` paragraph,
+`explain.rs`, `plan/block.rs`, `numbers.rs`, `sub.rs`, `conditions.rs`, `group.rs`, `index.rs`,
+`join.rs`, `choose.rs`, the new `plan/merged.rs`, `order.rs`, `exec.rs` and its `note`
+counters, `exec/join.rs`, `exec/group.rs`, `exec/subquery.rs`, the tests, part eight of `costs`
+and its variables, the stack's shapes, "Adding a form of expression"),
+`.claude/rules/client-guide.md` (the `sql` and `tables` rows), `.claude/rules/sqltest.md`
+(`index/reads.sqltest` and step 15's cases, 606 tests), `AGENTS.md` ("Plans not built yet": one
+plan), and `docs/remaining_work.md` (its first line's date, section 1, section 3, section 8's
+stage 8 and each point it names marked built, and "What stage 8 leaves" checked against
+section 22, the gates and the review, section 22's items and three of the review's added).
+`docs/sql-rule14-items-plan.md` was current already.
+
+Found on the way: **five `EXPLAIN` asserts of two of the guide's snippets had been stale since
+steps 12 and 13** (the `columns:` and `rows: ... from the index` lines), and are fixed; every
+snippet of `sql.md` (19, one new, of the new reads' lines) was run as one throwaway example
+and passes, the example and its data deleted after. The `EXPLAIN ESTIMATE` example's numbers
+are its test's lengths priced as before the heuristics plan (a test's lengths take
+`Tuning::NONE` and `NewReads::NONE`); the guide now shows them priced by default (716, 858 and
+1,574), pinned by `estimates.rs`' `the_guides_example_priced_by_default` (added after a review
+of step 16, as were two more stale items of the guide's section 9: a join's `ORDER BY` read in
+an index's order, now "with no `LIMIT`", and a read in an index's order weighed for a join's
+first table, both stage 7's; and a skip's hop priced a row by id where the entries do not
+give the first column's value). The guide's section 9 still
+listed stage 7's grouping read in its keys' order and its groups read backwards as not done;
+both taken out.
+
+The checks: `cargo test` (the whole workspace): the library 1,482 passed (1,481 before the
+pinned example), 8 ignored; the
+binaries, `sqlparse` and the doc tests passed; `cargo clippy --all-targets -- -D warnings` and
+`cargo fmt --check` clean; every changed file CRLF.

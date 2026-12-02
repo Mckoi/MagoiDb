@@ -394,10 +394,15 @@ first edit. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed
 or a row of an index's columns (`(a, b) > (?, ?)`), with a constant, or matches it with a `LIKE` pattern that starts with literal text,
 reads through one index, picked by a rule from the schema after its conditions are
 rewritten (an `OR` of points of one column read as an `IN`, a condition inferred through
-an equality of two columns, a `HAVING` on a key moved to the `WHERE`), and one with a `LIMIT` whose
+an equality of two columns, a `HAVING` on a key moved to the `WHERE`), or by cost on the
+numbers the planner has, or through several indexes for an `OR` or an `AND`, or past an
+index's first column, and one with a `LIMIT` whose
 `ORDER BY` an index holds can read in its order and stop; any other reads its whole
-table. A join's later table is looked up through an index on the joined column for each
-row before it, or held in memory and tried row by row. Expressions are typed strictly when the plan is made, NULL is three-valued, a
+table. Each read takes only the columns the statement names, and an index alone where its
+entries give them; `count`, `min` and `max` can come from an index, and a `GROUP BY` from
+hops along one. A join's later table is looked up through an index on the joined column for each
+row before it, or held in memory and searched by a key of the columns an equality joins it
+on (else tried row by row). Expressions are typed strictly when the plan is made, NULL is three-valued, a
 comparison is the order an index of `tables` keeps, and seventeen scalar functions,
 `LIKE`, five aggregates and row values run. `EXPLAIN` before a statement gives its
 plan as text, a row a line, and runs nothing; `EXPLAIN ESTIMATE` gives it with the

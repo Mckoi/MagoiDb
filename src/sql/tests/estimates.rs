@@ -641,6 +641,41 @@ fn explain_estimate_lines() {
     );
 }
 
+/// The `EXPLAIN ESTIMATE` example of `docs/client/sql.md` section 4 ("`EXPLAIN ESTIMATE`"),
+/// on `explain_estimate_lines`' lengths but priced as by default: a test's lengths take
+/// `Tuning::NONE` and `NewReads::NONE`, so both are given here. A change of the default prices
+/// that moves these numbers updates the guide's example with them.
+#[test]
+fn the_guides_example_priced_by_default() {
+    use crate::sql::plan::NewReads;
+    let (_c, _magoi, tx) = tables("sql_estimates_guides_example");
+    let choices = Choices {
+        lengths: Some(vec![100_000, 50_000]),
+        tuning: Some(Tuning::ALL),
+        new_reads: Some(NewReads::ALL),
+        ..Choices::default()
+    };
+    let lines = explained(
+        &tx,
+        "SELECT * FROM users u JOIN orders o ON o.user_id = u.id WHERE u.age = 30",
+        &choices,
+    );
+    assert_eq!(
+        lines[..9],
+        [
+            "join",
+            "  search users AS u",
+            "    index users_age: age = 30",
+            "    ids: sorted",
+            "    estimate: 10 rows read (guessed), 10 kept, cost 716",
+            "  lookup orders AS o",
+            "    index orders_user, for each outer row: user_id = u.id",
+            "    estimate: for 10 outer rows, 1 rows read each (guessed), 1 kept, cost 858",
+            "  estimate: 5 rows, cost 1574",
+        ]
+    );
+}
+
 /// Section 8: `EXPLAIN ESTIMATE` through `execute` gives the lines as rows of `plan`,
 /// and runs nothing: no row read by id or walked, no subquery run, nothing written.
 #[test]

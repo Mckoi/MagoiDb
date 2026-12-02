@@ -669,8 +669,8 @@ to 0.31, trying one held row against another 0.19 to 0.29.
   `db::sql` runs the schema statements, writes on one table, and queries with
   expressions, joins of several tables (each later table looked up through an index or
   held), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` and `LIMIT`, each
-  table read through one index its planner picks by rule or by a scan
-  ([`sql.md`](sql.md)).
+  table read through an index its planner picks, several, or by a scan, the columns it
+  names alone ([`sql.md`](sql.md)).
 - Renaming a table, a column or an index; changing a column's type or collation;
   dropping a column with its indexes in one call.
 - Reclaiming a dropped column's space: its values stay until each row is written again.
