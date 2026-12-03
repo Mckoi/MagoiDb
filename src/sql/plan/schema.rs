@@ -1,18 +1,26 @@
-//! Planning the schema statements (`docs/sql-layer-plan.md`, section 6). Every refusal
-//! the planner can make with a span it makes itself, before `tables` is called; what it
-//! cannot (a name too long, too many columns, a row that does not fit) comes back from
-//! the call as [`Error::Db`].
+//! Planning the schema statements (`docs/sql-layer-plan.md`, section 6, and
+//! `docs/sql-alter-table-plan.md` for `ALTER TABLE`). Every refusal the planner can make
+//! with a span it makes itself, before `tables` is called; what it cannot (a name too
+//! long, too many columns, a row that does not fit) comes back from the call as
+//! [`Error::Db`].
 
 use sqlparse::Span;
 use sqlparse::ast::{
-    ColumnConstraintKind, ColumnDef, CreateIndex, CreateTable, DataType, DropIndex, DropTable,
-    Ident, IndexedColumn, QualifiedName, SortOrder, TableConstraintKind,
+    AlterAction, AlterTable, ColumnConstraintKind, ColumnDef, CreateIndex, CreateTable, DataType,
+    DropIndex, DropTable, Expr, Ident, IndexedColumn, QualifiedName, SortOrder,
+    TableConstraintKind,
 };
 
-use super::Node;
+use super::write::check_stored;
+use super::{Alter, Cx, Node};
 use crate::magoi::Connector;
-use crate::model::tables::{Column, DEFAULT_COLLATION, Index, MAX_NAME, Tx, Type};
+use crate::model::tables::{
+    Column, DEFAULT_COLLATION, INLINE_MAX, Index, MAX_NAME, Table, Tx, Type, Value,
+};
+use crate::sql::expr::bind::{Binder, Place, check_supported};
+use crate::sql::expr::eval::{Env, eval};
 use crate::sql::names;
+use crate::sql::params::Uses;
 use crate::sql::{Error, NameError};
 
 /// `CREATE TABLE [IF NOT EXISTS] name (column, ... [, constraint, ...])`. The
@@ -31,7 +39,15 @@ pub(super) fn create_table<C: Connector>(tx: &Tx<C>, create: &CreateTable) -> Re
                 def.name.span,
             ));
         }
-        let column = column(tx, def, columns.len(), &mut keys)?;
+        let at = columns.len();
+        let (column, _) = column(
+            tx,
+            def,
+            For::Create {
+                at,
+                keys: &mut keys,
+            },
+        )?;
         columns.push(column);
     }
     for constraint in &create.constraints {
@@ -85,21 +101,36 @@ struct Key<'a> {
     span: Span,
 }
 
-/// The column `def`, the `at`th of the statement, with its constraints; a key it
-/// declares is added to `keys`.
+/// The statement a column is planned for.
+enum For<'k, 'a> {
+    /// `CREATE TABLE`, whose `at`th column it is: a key it declares is added to `keys`,
+    /// and a `DEFAULT` is `Unsupported`.
+    Create {
+        at: usize,
+        keys: &'k mut Vec<Key<'a>>,
+    },
+    /// `ALTER TABLE ... ADD`: a key is `Unsupported`, and a `DEFAULT` is the fill value,
+    /// settled by the function given, for the column as it stands.
+    Add(&'k mut dyn FnMut(&Column, &Expr) -> Result<Value, Error>),
+}
+
+/// The column `def` with its constraints, each refused or taken in the order written, for
+/// the statement `plan` says; and for `ALTER TABLE ... ADD` its fill value, `Value::Null`
+/// for none (`docs/sql-alter-table-plan.md`, section 4).
 fn column<'a, C: Connector>(
     tx: &Tx<C>,
     def: &'a ColumnDef,
-    at: usize,
-    keys: &mut Vec<Key<'a>>,
-) -> Result<Column, Error> {
+    mut plan: For<'_, 'a>,
+) -> Result<(Column, Value), Error> {
     let ty = type_of(def.data_type);
     let mut column = Column::new(&*def.name.name, ty);
     let mut collated = false;
+    let mut fill: Option<Value> = None;
     for constraint in &def.constraints {
         let span = constraint.span;
         match &constraint.kind {
-            // A name given to `NOT NULL` or `COLLATE` has nowhere to be kept.
+            // A name given to `NOT NULL`, `COLLATE` or `ADD`'s `DEFAULT` has nowhere to
+            // be kept.
             ColumnConstraintKind::NotNull => column = column.not_null(),
             ColumnConstraintKind::Collate(name) => {
                 if ty != Type::Text {
@@ -117,21 +148,39 @@ fn column<'a, C: Connector>(
                 collated = true;
                 column = column.collate(names::collation(tx, name)?);
             }
-            ColumnConstraintKind::PrimaryKey | ColumnConstraintKind::Unique => add_key(
-                keys,
-                Key {
-                    primary: constraint.kind == ColumnConstraintKind::PrimaryKey,
-                    name: constraint.name.as_ref(),
-                    columns: vec![at],
-                    span,
-                },
-            )?,
+            ColumnConstraintKind::PrimaryKey | ColumnConstraintKind::Unique => match &mut plan {
+                For::Create { at, keys } => add_key(
+                    keys,
+                    Key {
+                        primary: constraint.kind == ColumnConstraintKind::PrimaryKey,
+                        name: constraint.name.as_ref(),
+                        columns: vec![*at],
+                        span,
+                    },
+                )?,
+                For::Add(_) => {
+                    return unsupported("a PRIMARY KEY or UNIQUE column added to a table", span);
+                }
+            },
             ColumnConstraintKind::Check(_) => return unsupported("CHECK", span),
-            ColumnConstraintKind::Default(_) => return unsupported("DEFAULT", span),
+            ColumnConstraintKind::Default(expr) => match &mut plan {
+                For::Create { .. } => return unsupported("DEFAULT", span),
+                For::Add(settle) => {
+                    // Refused before its expression is walked, as a second `COLLATE` is
+                    // before its collation is looked up.
+                    if fill.is_some() {
+                        return Err(Error::Invalid {
+                            what: "a second DEFAULT on a column",
+                            span,
+                        });
+                    }
+                    fill = Some(settle(&column, expr)?);
+                }
+            },
             ColumnConstraintKind::References(_) => return unsupported("REFERENCES", span),
         }
     }
-    Ok(column)
+    Ok((column, fill.unwrap_or(Value::Null)))
 }
 
 /// Adds `key`, refusing a second primary key.
@@ -310,6 +359,130 @@ pub(super) fn drop_index<C: Connector>(tx: &Tx<C>, drop: &DropIndex) -> Result<N
         });
     }
     Ok(Node::DropIndex { table, index: name })
+}
+
+/// `ALTER TABLE name ADD [COLUMN] column` or `ALTER TABLE name DROP [COLUMN] column`
+/// (`docs/sql-alter-table-plan.md`): the table found as `CREATE INDEX` finds its own, then
+/// the action's parts refused in the order written (section 6). Either `RENAME` is
+/// refused whole, before any name is looked up: `tables` has no call behind it.
+pub(super) fn alter_table<C: Connector>(
+    cx: &Cx<'_, C>,
+    alter: &AlterTable,
+    uses: &mut Uses,
+) -> Result<Node, Error> {
+    if let AlterAction::RenameTable(_) | AlterAction::RenameColumn { .. } = alter.action {
+        return Err(Error::Unsupported {
+            what: "ALTER TABLE ... RENAME",
+            span: None,
+        });
+    }
+    let ident = names::unqualified(&alter.name)?;
+    let Some(table) = names::table(cx.tx, ident)? else {
+        return Err(Error::name(NameError::NoTable, &ident.name, ident.span));
+    };
+    let action = match &alter.action {
+        AlterAction::AddColumn(def) => add_column(cx, &table, def, uses)?,
+        AlterAction::DropColumn(name) => drop_column(&table, name)?,
+        AlterAction::RenameTable(_) | AlterAction::RenameColumn { .. } => {
+            unreachable!("refused above")
+        }
+    };
+    Ok(Node::AlterTable(Box::new(super::AlterTable {
+        table,
+        action,
+    })))
+}
+
+/// `ADD [COLUMN] def` to `table` (section 4): its name new among the live columns by the
+/// rule of names, its constraints as `CREATE TABLE`'s are taken but a key, which is
+/// `Unsupported`, and a `DEFAULT`, the fill value; then, every constraint read, a NOT
+/// NULL column refused with no fill or a NULL one, whatever the rows, since a row another
+/// transaction writes meanwhile reads the fill.
+fn add_column<C: Connector>(
+    cx: &Cx<'_, C>,
+    table: &Table,
+    def: &ColumnDef,
+    uses: &mut Uses,
+) -> Result<Alter, Error> {
+    if names::taken(&def.name.name, table.columns().iter().map(Column::name)) {
+        return Err(Error::name(
+            NameError::DuplicateColumn,
+            &def.name.name,
+            def.name.span,
+        ));
+    }
+    let mut settle = |column: &Column, expr: &Expr| fill(cx, uses, column, expr);
+    let (column, fill) = column(cx.tx, def, For::Add(&mut settle))?;
+    if !column.is_nullable() && fill == Value::Null {
+        return Err(Error::Invalid {
+            what: "a NOT NULL column added with no DEFAULT, or a NULL one",
+            span: def.name.span,
+        });
+    }
+    Ok(Alter::Add { column, fill })
+}
+
+/// The fill value a `DEFAULT` gives `column` (section 4.1), settled now as a `LIMIT` is:
+/// its forms through the walk (a subquery, a parameter and an aggregate refused), bound
+/// with no sources (a bare column is [`NameError::NoColumn`], a qualified one
+/// [`NameError::NoTable`]), of the column's type or an
+/// untyped NULL, evaluated (its error, if it fails), and a TEXT or a BLOB of at most 255
+/// bytes, the longest `tables` keeps. Not inlined: the binder and the evaluator recurse
+/// below it.
+#[inline(never)]
+fn fill<C: Connector>(
+    cx: &Cx<'_, C>,
+    uses: &mut Uses,
+    column: &Column,
+    expr: &Expr,
+) -> Result<Value, Error> {
+    check_supported(expr, Place::Default)?;
+    let collations = cx.tx.db().collations();
+    let mut binder = Binder::joined(collations, &[], Vec::new(), cx.params, uses, cx);
+    let typed = binder.bind(expr).map_err(|e| *e)?;
+    check_stored(column, typed.ty, expr.span)?;
+    let value = eval(&typed.bound, &[], &Env::plain(collations))
+        .map_err(|e| *e)?
+        .into_owned();
+    let length = match &value {
+        Value::Text(text) => text.len(),
+        Value::Blob(bytes) => bytes.len(),
+        _ => 0,
+    };
+    if length > INLINE_MAX {
+        return Err(Error::Invalid {
+            what: "a DEFAULT over 255 bytes",
+            span: expr.span,
+        });
+    }
+    Ok(value)
+}
+
+/// `DROP [COLUMN] name` of `table` (section 5): a live column by the rule of names; not
+/// one an index names (a constraint's index asked first, since nothing in the dialect
+/// drops a constraint), nor the table's last column.
+fn drop_column(table: &Table, name: &Ident) -> Result<Alter, Error> {
+    let at = names::column(table.columns(), name)?;
+    let column = table.columns()[at].name();
+    let names_it = |index: &Index| index.columns().iter().any(|c| c == column);
+    let what = if table.indexes().any(|i| i.is_constraint() && names_it(i)) {
+        Some("a column of a PRIMARY KEY or UNIQUE constraint is dropped only with its table")
+    } else if table.indexes().any(names_it) {
+        Some("a column an index names: drop the index first")
+    } else if table.columns().len() == 1 {
+        Some("the last column of a table")
+    } else {
+        None
+    };
+    if let Some(what) = what {
+        return Err(Error::Invalid {
+            what,
+            span: name.span,
+        });
+    }
+    Ok(Alter::Drop {
+        column: column.to_string(),
+    })
 }
 
 /// `DROP TABLE [IF EXISTS] name`.

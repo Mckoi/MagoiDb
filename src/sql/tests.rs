@@ -3,6 +3,7 @@
 //! file of `sqltests/` can hold is written there, not here.
 
 mod aggregates;
+mod alter_table;
 mod atomic;
 mod block;
 mod cast;

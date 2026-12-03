@@ -52,8 +52,8 @@ test a-failed-statement-leaves-the-transaction-usable {
     SELECT name FROM system.indexes;
     @columns name TEXT
     @rows {}
-    ALTER TABLE u ADD b TEXT;
-    @error Unsupported "ALTER TABLE"
+    ALTER TABLE u RENAME TO v;
+    @error Unsupported "ALTER TABLE ... RENAME"
     @span none
     DROP TABLE nope;
                ^^^^

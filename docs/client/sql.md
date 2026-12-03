@@ -1,8 +1,8 @@
 # Client guide: SQL
 
 `db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)).
-It runs four schema statements, `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` and
-`DROP INDEX`; `ANALYZE`, which keeps statistics of a table for the planner (section 4);
+It runs five schema statements, `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` (`ADD` and
+`DROP` of a column), `CREATE INDEX` and `DROP INDEX`; `ANALYZE`, which keeps statistics of a table for the planner (section 4);
 queries, `SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>]
 [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET
 <offset>]]`, on tables of the partition and system tables, which read the schema as
@@ -68,7 +68,11 @@ was run again on 2 December 2026 with the new reads (`docs/sql-new-reads-plan.md
 the snippet of the new reads' `EXPLAIN` lines in section 4 with them; what they read past
 those lines, their weighing and their numbers were not run as snippets: the tests of
 `src/sql/tests/new_reads.rs` and `explain.rs`, the oracles, and the script files of
-`sqltests/index/reads.sqltest` and `sqltests/explain/` hold them.
+`sqltests/index/reads.sqltest` and `sqltests/explain/` hold them. The snippet of `ALTER
+TABLE` (section 4) was run as written on 3 December 2026, after the quick start's, with
+each refusal, the 4,024 slots and the rows of section 8's two-client table it adds; the
+tests of `src/sql/tests/alter_table.rs` and the script files of `sqltests/` hold them
+too.
 
 ## 1. The model
 
@@ -90,7 +94,7 @@ those lines, their weighing and their numbers were not run as snippets: the test
   failure inside `tables`' own edits (a block that could not be read) marks the
   transaction, as with the Rust API (section 8).
 - **A schema statement is one call on `tables`**: `create_table`, `drop_table`,
-  `create_index`, `drop_index`. Their costs, their limits and their conflicts are
+  `add_column`, `drop_column`, `create_index`, `drop_index`. Their costs, their limits and their conflicts are
   those of `tables.md`, sections 6 and 9. **A write is one batch call**, and writes
   what the same rows written one call at a time write: its conflicts and its rules
   (`BuildWithRows`, leases of row ids) are the Rust API's.
@@ -183,9 +187,9 @@ through the unique key's index, `users_name_key`.
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
 | `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own. |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `ANALYZE` of a system table, `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `ANALYZE` of a system table, `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL; of `ALTER TABLE`, a NOT NULL column added with no fill or a NULL one, a `DEFAULT` given twice or over 255 bytes, and a `DROP` of a column an index names or of a table's last column. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
-| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT` or an `OFFSET` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
+| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT`, an `OFFSET` or an `ALTER TABLE`'s `DEFAULT` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
 | `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read; and of a write, a NULL for a NOT NULL column (`NotNull`, naming the column), a key a row the statement leaves alone holds (`Duplicate`, naming that row's id), a key two rows of the statement would take (`DuplicateRows`, naming their positions among the rows the statement writes, counted from 0: for an `INSERT` its rows in order, for an `UPDATE` the rows in the order its read gave them, which is not promised and names no row), a row too long (`RowTooLong`), a lease of row ids in doubt (`LeaseInDoubt`). None has a span. `tables::Error::of(&err)` finds the model's own. |
 
@@ -2070,9 +2074,10 @@ INTO table [(column, ...)] query`**
 | `query` | A query as section 4's `SELECT` (a join, `DISTINCT`, a `WHERE`, a `GROUP BY` and a `HAVING`, an `ORDER BY` and a `LIMIT`, subqueries); its result columns go to the columns by position, never by name, and there must be one for each column (else `Invalid`, at the table's name). It can read the table itself, or a system table. |
 
 - **A column the list leaves out is NULL**, and one that is NOT NULL is refused when
-  the plan is made (`Invalid`, at the list), whatever the rows. There is no `DEFAULT`
-  yet. A column added with a fill value (`tables::Tx::add_column`) is NULL in a row
-  inserted after: the fill is what rows written before it read as, not a default.
+  the plan is made (`Invalid`, at the list), whatever the rows. There is no default. A
+  column added with a `DEFAULT` (`ALTER TABLE ... ADD`, or a fill value given to
+  `tables::Tx::add_column`) is NULL in a row inserted after: the `DEFAULT` is the fill,
+  what rows written before the column read as, not a default.
 - **Each value is of its column's type** (section 5.1), checked when the plan is made:
   a value of `VALUES` at its expression, a result column of a query at its select
   item, or at the table's name for a column of `*`.
@@ -2245,6 +2250,86 @@ name is unique in the database. **The index of a primary key, or of a `UNIQUE` o
 constraint, short of dropping its table. One that `CREATE UNIQUE INDEX` made is
 dropped like any other. The Rust API drops them all.
 
+**`ALTER TABLE name ADD [COLUMN] column`** and **`ALTER TABLE name DROP [COLUMN] column`**
+(`docs/sql-alter-table-plan.md`): one call each on `tables`, `add_column` and
+`drop_column` ([`tables.md`](tables.md), section 6). The table is found as `CREATE INDEX`
+finds its own, by the rule of names (`NoTable`); `system.` is `Invalid`, another
+qualifier `NoSchema`. One action a statement.
+
+| Syntax | What it does |
+| --- | --- |
+| `ADD [COLUMN] name TYPE`, with `NOT NULL` and `COLLATE name` | Adds the column, last, as `CREATE TABLE` takes a column. A name a live column has, without regard to ASCII case, is `DuplicateColumn` (`ADD A` beside `a`). |
+| `DEFAULT value`, after the type | The column's **fill value**: what every row written before it reads. A literal, `-` and a number, or an expression of constants and functions in parentheses (`DEFAULT (1 + 2)`, `DEFAULT (upper('a'))`), settled when the plan is made, as a `LIMIT` is. Of the column's type or an untyped NULL (`Type`, at the expression), a TEXT or a BLOB of at most 255 bytes (`Invalid`). None, or a NULL, and the rows before it read NULL. |
+| `DROP [COLUMN] name` | Drops the live column the name finds by the rule (`NoColumn`). |
+
+- **A `DEFAULT` is the fill, not a default.** An `INSERT` that leaves the column out gives
+  NULL, as for any column, and is refused for a NOT NULL one (`Invalid`, at the list); an
+  `INSERT` with no column list takes a value for it. A row written again (an `UPDATE`)
+  holds the fill as its own value. SQLite's `DEFAULT` is also what an `INSERT` that leaves
+  the column out takes: here it is not.
+- **A NOT NULL column needs a fill that is not NULL**, on an empty table too (`Invalid`,
+  `a NOT NULL column added with no DEFAULT, or a NULL one`, at the column's name, once
+  every constraint is read): a row another transaction inserts meanwhile merges, and
+  reads the fill.
+- **What a `DEFAULT` refuses**: a column, bare or qualified (`NoColumn`, `NoTable`); a
+  subquery of any form (`Unsupported`, `a subquery in DEFAULT`); a parameter
+  (`Unsupported`, `a parameter in DEFAULT`, whether or not a value is given); an
+  aggregate (`Invalid`); a second `DEFAULT` on the column (`Invalid`, before its
+  expression is read). One that fails is its own error: `DEFAULT (1 / 0)` is
+  `Evaluation`. Its type is checked before its value: `DEFAULT (1 / 0)` on a TEXT column
+  is `Type`.
+- **Refused on `ADD`**: `PRIMARY KEY` and `UNIQUE` (`Unsupported`, `a PRIMARY KEY or
+  UNIQUE column added to a table`: add the column, then `CREATE UNIQUE INDEX`), and
+  `CHECK` and `REFERENCES`, as in `CREATE TABLE`; each at the constraint.
+- **Refused on `DROP`** (`Invalid`, at the column's name): a column the index of a
+  primary key or of a `UNIQUE` of `CREATE TABLE` names, `a column of a PRIMARY KEY or
+  UNIQUE constraint is dropped only with its table`, whatever other index names it too;
+  a column another index names, `a column an index names: drop the index first`; and
+  the table's last column, `the last column of a table`.
+- **It reads and writes no row.** `ADD` writes the schema, and each row written before
+  it reads the fill. `DROP` writes the schema; the column's values, and its large
+  values, stay in each row until the row is next written. A dropped column keeps its
+  slot: a table takes 4,024 columns over its life, dropped ones counted, and the next is
+  `Db` (`BadDefinition`), as is a smallest row that no longer fits. Its name is free:
+  a column added with it later reads its own fill, not the dropped values.
+- **It gives no rows**, as a schema statement does: `rows_changed()` is 0. It runs in
+  the statement's transaction, committed or dropped with the rest. A statement after it
+  in the transaction plans against the new schema: `SELECT *` gives an added column last
+  and a dropped one not at all, and a row inserted before an `ADD` in the same
+  transaction reads the fill, as a row of the base does.
+- **It conflicts as every change of schema does** (section 8): with every other change
+  of schema committed since the transaction began, on any table, a serialization
+  failure of the catalog; and a transaction that wrote rows of a table altered since it
+  began is a serialization failure of that table. Rows of the table another transaction
+  wrote meanwhile merge beside it, and read the fill.
+- **`RENAME TO` and `RENAME [COLUMN]`** parse and are `Unsupported`, `ALTER TABLE ...
+  RENAME`, with no span, before any name is looked up: `tables` has no call behind them.
+- **The order of refusals**: the table (its qualifier, then its name); then for `ADD`
+  the column's name, its constraints in the order written (a `DEFAULT` settled where it
+  stands: its forms, its names, its type, its value, its length), then a NOT NULL column
+  with no fill; for `DROP` the column, an index that names it, the last column. A value
+  no parameter uses comes last.
+
+```rust
+let mut tx = db.begin()?;
+let run = |tx: &mut tables::Tx, text: &str| sql::execute(tx, &sql::prepare(text)?, &params);
+run(&mut tx, "ALTER TABLE users ADD COLUMN plan TEXT NOT NULL DEFAULT 'free'")?;
+run(&mut tx, "INSERT INTO users (id, name, plan) VALUES (3, 'Cy', 'paid')")?;
+let rows = run(&mut tx, "SELECT id, plan FROM users ORDER BY id")?;
+assert_eq!(
+    rows.rows(),
+    [
+        [Value::Integer(1), Value::text("free")],
+        [Value::Integer(2), Value::text("free")],
+        [Value::Integer(3), Value::text("paid")],
+    ]
+);
+// The fill is not a default: an INSERT still gives the column its value.
+assert!(run(&mut tx, "INSERT INTO users (id, name) VALUES (4, 'Di')").is_err());
+run(&mut tx, "ALTER TABLE users DROP COLUMN plan")?;
+tx.commit()?;
+```
+
 **`ANALYZE [table]`** (`docs/sql-statistics-plan.md`): reads every row of the table, or
 with no name of every table of the partition in the order of their names, and keeps its
 **statistics** (`tables::Tx::analyze`, [`tables.md`](tables.md) section 5): its rows, and
@@ -2337,6 +2422,7 @@ above it.
 | `update <table>`, `set: ...`; `delete from <table>` | A write, then its read as a query's, its `limit` and `sort` above it |
 | `insert into <table>`, `values: <n> rows`, `row: ...`; `columns: <column> = #<n>, ...` | The rows of `VALUES`, the first 8 shown; or, for a query, the result column each column takes, from 1, or `NULL`, and the query's block |
 | `create table`, `column:`, `index:`; `create [unique] index`; `drop index <name> on <table>`; `drop table`; `nothing` | What a schema statement would make, every name the stored one; `nothing` where `IF [NOT] EXISTS` leaves nothing to do |
+| `alter table <table>`, `add column: <column>`, `fill: <value>`; `drop column: <column>` | An `ALTER TABLE`: the column added as `create table`'s `column:` writes it, and its fill value, no `fill:` line where the rows before it read NULL; or the column dropped |
 
 **Expressions are written as SQL, with names.** A column is its name for one table and
 `<source>.<column>` in a join, the source by its alias, else its name; a source of a read
@@ -2515,8 +2601,8 @@ assert_eq!(run(&mut tx, "SELECT count(*) FROM orders")?.rows(), [[Value::Integer
 drop(tx);
 ```
 
-**Every other statement** is `Unsupported` with no span: `ALTER TABLE`, `CREATE VIEW`,
-`DROP VIEW`, `COMMIT` and `ROLLBACK`. A value given to a
+**Every other statement** is `Unsupported` with no span: `ALTER TABLE ... RENAME` (of a
+table or a column), `CREATE VIEW`, `DROP VIEW`, `COMMIT` and `ROLLBACK`. A value given to a
 statement with no parameters is `Parameter`, `Unused`, after anything else is refused.
 
 Each schema statement is checked whole before its name is: `IF NOT EXISTS` does
@@ -3221,7 +3307,8 @@ drop(tx);
 | `schema` | TEXT NOT NULL | `system` for a system table, the empty string for a table of the partition |
 | `name` | TEXT NOT NULL | The stored name |
 
-**`system.columns`**, a row a live column, by schema, table and position:
+**`system.columns`**, a row a live column, by schema, table and position, an added
+column last and the positions after a dropped one renumbered:
 
 | Column | Type | Holds |
 | --- | --- | --- |
@@ -3320,7 +3407,10 @@ drop(tx);
 - **Every schema statement conflicts with every other** committed since the
   transaction began, on any table: a serialization failure of the catalog
   (`tables::Rejection::Serialization { table: 0, .. }`). So an index's name checked
-  against the transaction's base holds on the head.
+  against the transaction's base holds on the head. An `ALTER TABLE` is one, and a
+  transaction that wrote rows of a table another commit altered since it began is a
+  serialization failure of that table: run again, its statements plan against the new
+  schema.
 - **A statement sees the statements before it** in the transaction, and the rows the
   transaction wrote through the Rust API, and nobody sees them until the commit.
 - **A query is not guarded at the commit**, as no read of `tables` is: a transaction
@@ -3347,6 +3437,10 @@ Both begin from the same head; A commits first, then B:
 | `CREATE INDEX i ON t (a)` | `CREATE INDEX j ON u (a)` | Serialization failure, the catalog. Run again: created |
 | `CREATE INDEX i ON t (a)` | Rows of `u` through the Rust API | Merged |
 | `CREATE INDEX i ON t (a)` | `SELECT * FROM system.indexes`, then rows of `u` through the Rust API | Merged: B read no `i`, and its read is not guarded |
+| `ALTER TABLE t ADD c INTEGER DEFAULT 5` | `INSERT INTO t VALUES (2)` | Serialization failure, table `t`. Run again: `Invalid`, the row has no value for `c` |
+| `INSERT INTO t VALUES (1, 'x')` | `ALTER TABLE t ADD c INTEGER DEFAULT 5` | Merged: A's row reads 5 |
+| `INSERT INTO t VALUES (2, 'y', 6)` | `ALTER TABLE t DROP b` | Merged |
+| `ALTER TABLE t ADD c INTEGER` | `ALTER TABLE u ADD c INTEGER` | Serialization failure, the catalog. Run again: added |
 
 And for writes, on a table `t (id INTEGER PRIMARY KEY, k TEXT UNIQUE, v INTEGER)` of
 rows 1, 2 and 3:
@@ -3365,7 +3459,9 @@ rows 1, 2 and 3:
 
 ## 9. What it does not do
 
-- `DEFAULT`; `RETURNING`; a column that numbers itself; `INSERT OR ...`, `ON CONFLICT` and
+- `DEFAULT` as a default: an `INSERT` that leaves a column out takes NULL, whatever fill
+  `ALTER TABLE ... ADD` gave it; and `CREATE TABLE`'s `DEFAULT`. `RETURNING`; a column
+  that numbers itself; `INSERT OR ...`, `ON CONFLICT` and
   `REPLACE`; `UPDATE ... FROM`. A key is the application's to make ("Making keys",
   section 4).
 - A write too large for memory: a statement holds every row it writes until it ends,
@@ -3465,7 +3561,11 @@ rows 1, 2 and 3:
   not hold the indexed columns in memory; the values of a column no index starts with; a
   row's mean size; a lookup's and a made read's index chosen by statistics; `ANALYZE` of
   an index or a schema, as SQLite takes.
-- `ALTER TABLE`, views, `CHECK`, `DEFAULT` and foreign keys.
+- More of `ALTER TABLE`: `RENAME TO` and `RENAME COLUMN`, `ADD CONSTRAINT`, `ALTER
+  COLUMN`, several actions in one statement and `IF [NOT] EXISTS`; a `UNIQUE` or
+  `PRIMARY KEY` column added with its index in one statement; a column's fill shown in
+  `system.columns`; a dropped column's space taken back before each row is written
+  again. Views, `CHECK` and foreign keys.
 - Dropping a constraint: nothing drops a primary key's or a unique key's index short of
   dropping the table, and so a column a key names cannot be dropped through SQL.
 - A plan made without values and kept across them: a parameter takes its value's
@@ -3559,3 +3659,6 @@ rows 1, 2 and 3:
     is kept by its values, and a grouping or a read past a first column is weighed, only
     on numbers the planner knows; on a table not analysed they are guessed or tried on
     trial.
+35. Give a column `ALTER TABLE ... ADD` adds a `DEFAULT` for the rows before it, and
+    still give it a value in each `INSERT` after: its `DEFAULT` fills the rows written
+    before it, and is not a default.

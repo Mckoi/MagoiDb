@@ -51,7 +51,8 @@ transaction of its own, committed when it succeeds.
   \\exit, \\bye           leave (also \\quit, \\q, and the end of input: Ctrl+Z then
                         Enter on Windows, Ctrl+D elsewhere)
 
-Statements: CREATE TABLE, DROP TABLE, CREATE INDEX, DROP INDEX, SELECT (joins,
+Statements: CREATE TABLE, DROP TABLE, ALTER TABLE (ADD COLUMN, whose DEFAULT is what the
+rows before it read, and DROP COLUMN), CREATE INDEX, DROP INDEX, SELECT (joins,
 subqueries, UNION, GROUP BY, ORDER BY, LIMIT), INSERT, UPDATE, DELETE, EXPLAIN and
 ANALYZE [table], which keeps statistics of a table (or of every table) for the planner.
 The schema `system` lists what there is: SELECT * FROM system.tables;

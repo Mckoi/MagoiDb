@@ -205,3 +205,88 @@ test a-rollback-and-a-name-begun-again {
         'i', 'u'
     }
 }
+
+# ALTER TABLE beside other work (docs/sql-alter-table-plan.md, section 9): an insert of
+# rows of a table altered since it began is a serialization failure of that table, and
+# run again it plans against the new schema.
+@setup t-u
+test rows-of-a-table-altered-meanwhile {
+    INSERT INTO t VALUES (1);
+    @commit
+    @begin a
+    @begin b
+    @in a
+    ALTER TABLE t ADD c INTEGER DEFAULT 5;
+    @in b
+    INSERT INTO t VALUES (2);
+    @commit a
+    @commit b rejected serialization t
+    INSERT INTO t VALUES (2);
+                          ^
+    @error Invalid "a row of VALUES does not have a value for each column"
+    INSERT INTO t VALUES (2, 6);
+    SELECT * FROM t;
+    @columns a INTEGER, c INTEGER
+    @rows {
+        1, 5
+        2, 6
+    }
+}
+
+# A's rows are merged beside B's ADD, and read its fill; beside B's DROP, they lose the
+# column.
+@setup t-u
+test an-alter-beside-rows {
+    ALTER TABLE t ADD b TEXT;
+    @commit
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO t VALUES (1, 'x');
+    @in b
+    ALTER TABLE t ADD c INTEGER DEFAULT 5;
+    @commit a
+    @commit b
+    SELECT * FROM t;
+    @columns a INTEGER, b TEXT, c INTEGER
+    @rows {
+        1, 'x', 5
+    }
+    @commit
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO t VALUES (2, 'y', 6);
+    @in b
+    ALTER TABLE t DROP b;
+    @commit a
+    @commit b
+    SELECT * FROM t;
+    @columns a INTEGER, c INTEGER
+    @rows {
+        1, 5
+        2, 6
+    }
+}
+
+# Every change of schema conflicts with every other, on any table: the catalog.
+@setup t-u
+test two-alters-of-two-tables {
+    @begin a
+    @begin b
+    @in a
+    ALTER TABLE t ADD c INTEGER;
+    @in b
+    ALTER TABLE u ADD c INTEGER;
+    @commit a
+    @commit b rejected serialization catalog
+    ALTER TABLE u ADD c INTEGER;
+    SELECT table_name, name FROM system.columns WHERE schema = '';
+    @columns table_name TEXT, name TEXT
+    @rows {
+        't', 'a'
+        't', 'c'
+        'u', 'a'
+        'u', 'c'
+    }
+}

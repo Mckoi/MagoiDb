@@ -44,6 +44,20 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**`ALTER TABLE ... ADD` and `DROP COLUMN`**: `docs/sql-alter-table-plan.md`, written on 2 December
+2026, **built, its three steps, by 3 December**. The two actions run through the SQL layer, a statement checked whole and then
+one call on `tables` (`Tx::add_column`, `Tx::drop_column`), every refusal the planner can make
+made with a span before it; a `DEFAULT` on `ADD` is the column's fill value, settled when the
+plan is made as a `LIMIT` is, for the rows written before it and not a default for later
+inserts (as decided for `tables` on 21 November 2026); `PRIMARY KEY` and `UNIQUE` on `ADD`, and
+the two `RENAME`s, refused. Its ten assumptions are confirmed as written (section 3); its
+Implementation notes give each step's report and the deliberate breaks.
+Left for later by its assumptions (2 December 2026): the two `RENAME`s, which need calls in
+`tables` first; a `DEFAULT` that is a default, an `INSERT` that leaves the column out taking it
+(SQLite's), and with it `CREATE TABLE`'s `DEFAULT`, both reversing the decision of 21 November
+2026 that a fill value is for existing rows only. Its section 15 lists the rest, entered in
+section 5, "The SQL schema and the grammar".
+
 **New reads**: `docs/sql-new-reads-plan.md`, written on 1 December 2026, stage 8 of section
 8's order and the last of its stages. Eleven reads in four parts, each behind a field of
 `Choices::new_reads`: a held table keyed by the columns an equality joins it on (a set made
@@ -418,11 +432,22 @@ later (section 5 below).
 
 ## 2. To do now
 
-- **Scripts on the second machine** that start `target/release/db` (as `~/db_work/step5-ab.sh` ran
-  the two binaries) now need `target/release/load`, since the load tool was split into
-  `src/bin/load/`. Not checked.
+None.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-alter-table-plan.md`**. Written on 2 December 2026 with no
+question asked first, ten assumptions, each with its other choice. The three that set its reach,
+**confirmed by the user as written the same day** with 8, each put with its other choices, and
+the other six together at the user's word: **no assumption of the plan is open**. The three:
+the two `RENAME`s left `Unsupported` (1); a `DEFAULT` on `ADD COLUMN` the fill value alone, not a
+default an `INSERT` that leaves the column out takes, a departure from SQLite that keeps the
+decision of 21 November 2026 (2); and `CREATE TABLE`'s `DEFAULT` left `Unsupported` (3). The
+others: a `DEFAULT` settled as a `LIMIT` is, with no parameter (4); `PRIMARY KEY` and `UNIQUE`
+on `ADD` refused, as SQLite refuses them (5); a `DROP` of an indexed column refused by the layer
+with a span (6); `EXPLAIN`'s lines and no fill in `system.columns` (7); script tests in the
+folders there are (8); a NOT NULL column's fill required on an empty table too (9); what is left
+(10). The plan is built (3 December 2026).
 
 **The assumptions of `docs/sql-new-reads-plan.md`** (stage 8). The plan was written on 1
 December 2026 with no question asked first, twenty-two assumptions, each with its other
@@ -1025,11 +1050,29 @@ defaults are under the SQL schema below.
 
 ### The SQL schema and the grammar
 
-- **Statements the layer refuses**: `ALTER TABLE` (add and drop column have calls in `tables`,
-  the renames none), views (`CREATE VIEW`, `DROP VIEW`), and `CHECK`, `DEFAULT`, foreign keys,
-  and an index with `DESC`, a `WHERE` or a `COLLATE` other than its column's, each of which
-  needs `tables` first (SQL schema, sections 10 and 15; layer, section 15; section 7, "Outside
-  the order").
+- **Statements the layer refuses**: `ALTER TABLE ... RENAME` (`ADD` and `DROP COLUMN` run since
+  `docs/sql-alter-table-plan.md`; the renames have no call in `tables`), views (`CREATE VIEW`,
+  `DROP VIEW`), and `CHECK`, `DEFAULT` as a default (and `CREATE TABLE`'s), foreign keys, and an
+  index with `DESC`, a `WHERE` or a `COLLATE` other than its column's, each of which needs
+  `tables` first (SQL schema, sections 10 and 15; layer, section 15; section 7, "Outside the
+  order").
+- **What `docs/sql-alter-table-plan.md` leaves** (its section 15, 2 December 2026):
+  - **`RENAME TO` and `RENAME COLUMN`** (its assumption 1's other choice): calls in `tables`
+    first, with the catalog's name, the record of index names (an invented key name keeps the
+    old table's name), statistics by id (unchanged), and the merge's conflicts.
+  - **`DEFAULT` as a default** (its assumption 2's other choice): an `INSERT` that leaves a
+    column out taking a value the schema keeps, as SQLite's does, which needs a public read of
+    the fill in `tables` and reverses the decision of 21 November 2026 for SQL; and
+    `CREATE TABLE`'s `DEFAULT` with it (its assumption 3).
+  - **`ADD COLUMN` with a key** (its assumption 5's other choice): a `UNIQUE` or `PRIMARY KEY`
+    column added with its index in one statement, `add_column` then `create_index`, with
+    `BuildWithRows` and the catch-up then applying to it.
+  - **`ADD CONSTRAINT`, `ALTER COLUMN`, several actions in one statement, `IF [NOT] EXISTS`**:
+    the grammar's first.
+  - **A column's fill in `system.columns`** (its assumption 7's other choice; `default` is a
+    reserved word, so a column `fill`).
+  - **Reclaiming a dropped column's space**: its values stay in each row until the row is
+    written again (section 5, "Reclaiming space").
 - **Not in the grammar** (SQL schema, section 15): other type names, `AUTOINCREMENT`, generated
   columns, `CREATE TABLE ... AS`, temporary tables, triggers, expressions as indexed columns,
   and `MATCH` and `DEFERRABLE` on a foreign key.
@@ -1070,8 +1113,9 @@ chosen columns in `tables` (a query reads every large value of its rows), a resu
 caller asks, a comparison resolved once in place of a collation found by name for each row, a
 filter taken into the read of a system table, a query on a `tables::View`, a parameter's type
 from where it stands with plans kept across values, and a scenario in the load tool. The layer's
-plan's section 15 lists the rest: `ALTER TABLE`,
-views, `CHECK`, `DEFAULT` and foreign keys, each needing something in `tables` first; running on a
+plan's section 15 lists the rest: `ALTER TABLE` (its `ADD` and `DROP COLUMN` since built,
+`docs/sql-alter-table-plan.md`), views, `CHECK`, `DEFAULT` and foreign keys, each needing
+something in `tables` first; running on a
 `tables::View`; a session that owns its transaction, runs `COMMIT` and `ROLLBACK`, and has a policy
 for a rejected commit, for a command line tool to sit on; dropping a constraint, and a column under
 one (the user, 23 November 2026: later work), which nothing in the dialect can do now; constraints
@@ -1609,7 +1653,7 @@ scope is better built on it.
 
 - `ALTER TABLE ... ADD COLUMN` and `DROP COLUMN` are the layer's alone (`Tx::add_column`, which
   takes a fill value, and `Tx::drop_column`) and could come at any point; the renames have no call
-  in `tables`.
+  in `tables`. Built: `docs/sql-alter-table-plan.md` (2 December 2026).
 - `DEFAULT`, `CHECK`, foreign keys, views, and indexes in descending order or with a `WHERE` each
   need something in `tables` first (the layer's plan, section 15). Dropping a constraint has no
   statement in the dialect, and dropping a column a key names no way through (the user, 23

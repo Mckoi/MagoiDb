@@ -382,7 +382,9 @@ on handle calls in a function that returns `Error`.
 ### SQL: `db::sql`
 
 A `tables` partition takes SQL too, on a `tables::Tx` the caller begins and commits
-([`sql.md`](sql.md)): `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`;
+([`sql.md`](sql.md)): `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ... ADD` and `DROP` of a
+column (a `DEFAULT` there the fill of the rows before the column, not a default),
+`CREATE INDEX`, `DROP INDEX`;
 `SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>] [GROUP BY <keys>]
 [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]` on tables of
 the partition and system tables, which read the schema as rows, joined by a comma,

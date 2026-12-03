@@ -81,6 +81,10 @@ pub(in crate::sql) enum Place {
     /// A `LIMIT` or an `OFFSET`, settled when the plan is made: no aggregate and no
     /// subquery (`docs/sql-subqueries-plan.md`, assumption 10).
     Window,
+    /// The `DEFAULT` of `ALTER TABLE ... ADD`, settled when the plan is made as a
+    /// `LIMIT` is (`docs/sql-alter-table-plan.md`, section 4.1): no aggregate, no
+    /// subquery and no parameter.
+    Default,
 }
 
 impl Place {
@@ -93,7 +97,16 @@ impl Place {
                 Some("an aggregate function in the `ORDER BY` of a query that groups nothing")
             }
             Place::CompoundOrder => Some("an aggregate function in the ORDER BY of a UNION"),
-            Place::Elsewhere | Place::Window => Some(OUTSIDE),
+            Place::Elsewhere | Place::Window | Place::Default => Some(OUTSIDE),
+        }
+    }
+
+    /// The refusal of a subquery here, where one may not stand.
+    fn no_subquery(self) -> Option<&'static str> {
+        match self {
+            Place::Window => Some("a subquery in LIMIT or OFFSET"),
+            Place::Default => Some("a subquery in DEFAULT"),
+            _ => None,
         }
     }
 }
@@ -187,7 +200,8 @@ fn is_row_comparison(expr: &Expr) -> bool {
 }
 
 /// Refuses the first form of expression in `expr` the layer does not run, in the
-/// order written: `REGEXP`, a subquery in a `LIMIT` or an `OFFSET`, and an aggregate
+/// order written: `REGEXP`, a subquery in a `LIMIT`, an `OFFSET` or a `DEFAULT`, a
+/// parameter in a `DEFAULT`, and an aggregate
 /// where `place` takes none, or inside another ([`Error::Invalid`], at the call). It
 /// goes into a call's arguments, an aggregate's included, and a `LIKE`'s operands, so
 /// that a form inside one is refused first, as inside any other form; and into a
@@ -236,9 +250,15 @@ pub(in crate::sql) fn check_supported<'e>(expr: &'e Expr, place: Place) -> Resul
             && matches!(&expr.kind, ExprKind::Binary { left, right, .. }
                 if matches!(left.kind, ExprKind::Subquery(_))
                     || matches!(right.kind, ExprKind::Subquery(_)));
-        if subquery && place == Place::Window {
+        if subquery && let Some(what) = place.no_subquery() {
             return Err(Error::Unsupported {
-                what: "a subquery in LIMIT or OFFSET",
+                what,
+                span: Some(expr.span),
+            });
+        }
+        if place == Place::Default && matches!(expr.kind, ExprKind::Parameter(_)) {
+            return Err(Error::Unsupported {
+                what: "a parameter in DEFAULT",
                 span: Some(expr.span),
             });
         }

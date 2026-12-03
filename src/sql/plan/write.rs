@@ -443,7 +443,7 @@ fn selection(binder: &mut Binder<'_>, selection: Option<&Expr>) -> Result<Option
 
 /// Refuses a value of type `ty` for `column`: a value is of its column's type, or an
 /// untyped NULL ([`Error::Type`], at `span`).
-fn check_stored(column: &Column, ty: Option<Type>, span: Span) -> Result<(), Error> {
+pub(super) fn check_stored(column: &Column, ty: Option<Type>, span: Span) -> Result<(), Error> {
     match ty {
         Some(ty) if ty != column.ty() => Err(Error::Type {
             what: value_for(column.ty()),

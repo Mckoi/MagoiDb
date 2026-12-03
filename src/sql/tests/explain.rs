@@ -199,8 +199,8 @@ fn explain_refuses_as_its_statement() {
         None,
     );
     assert_unsupported(
-        run(&mut tx, "EXPLAIN ALTER TABLE t ADD z TEXT"),
-        "ALTER TABLE",
+        run(&mut tx, "EXPLAIN ALTER TABLE t RENAME TO u"),
+        "ALTER TABLE ... RENAME",
         None,
     );
     assert!(matches!(
@@ -1367,7 +1367,7 @@ fn writes() {
 }
 
 /// The schema statements (assumption 25): a line for each thing each would make, every
-/// name the stored one, and `nothing`.
+/// name the stored one, and `nothing`; and `ALTER TABLE`'s.
 #[test]
 fn schema_statements() {
     let (_c, _magoi, db) = setup_tables("sql_explain_schema");
@@ -1410,6 +1410,32 @@ fn schema_statements() {
             ("CREATE TABLE IF NOT EXISTS w (a INTEGER)", &["nothing"]),
             ("DROP TABLE IF EXISTS nowhere", &["nothing"]),
             ("CREATE INDEX IF NOT EXISTS u_k ON u (n)", &["nothing"]),
+            // `ALTER TABLE` (`docs/sql-alter-table-plan.md`, section 8): no `fill:` line
+            // where the rows before the column read NULL.
+            (
+                "ALTER TABLE U ADD COLUMN z TEXT NOT NULL DEFAULT 'it''s'",
+                &[
+                    "alter table u",
+                    "  add column: z TEXT NOT NULL",
+                    "  fill: 'it''s'",
+                ],
+            ),
+            (
+                "ALTER TABLE t ADD f BOOLEAN DEFAULT (1 > 2)",
+                &["alter table t", "  add column: f BOOLEAN", "  fill: FALSE"],
+            ),
+            (
+                "ALTER TABLE \"my t\" ADD \"q r\" REAL",
+                &["alter table \"my t\"", "  add column: \"q r\" REAL"],
+            ),
+            (
+                "ALTER TABLE u ADD v2 INTEGER DEFAULT NULL",
+                &["alter table u", "  add column: v2 INTEGER"],
+            ),
+            (
+                "ALTER TABLE u DROP N",
+                &["alter table u", "  drop column: n"],
+            ),
         ],
     );
 }

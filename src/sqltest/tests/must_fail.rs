@@ -289,7 +289,7 @@ test span-none-on-an-error-with-a-span {
 }
 
 test a-span-on-an-error-with-none {
-    ALTER TABLE t ADD COLUMN b TEXT;
+    ALTER TABLE t RENAME TO u;
     @error Unsupported
     @span 0..6
 }

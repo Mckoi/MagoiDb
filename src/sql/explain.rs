@@ -41,8 +41,8 @@ use super::expr::{ArithmeticOp, Bound, By, Capture, CompareOp, RowForm, Subquery
 use super::plan::estimate::{Estimate, Gathered, Note, Stepped};
 use super::plan::index::{Form, Gives, Limit, Operand, RowBound, Template};
 use super::plan::{
-    Access, Answered, Derived, Fallback, Fill, FromIndex, Group, Ids, Key, KeysHeld, Node, Output,
-    Range, Reading, Rows, Source, Step, Target, Union, Window,
+    Access, Alter, Answered, Derived, Fallback, Fill, FromIndex, Group, Ids, Key, KeysHeld, Node,
+    Output, Range, Reading, Rows, Source, Step, Target, Union, Window,
 };
 use crate::model::tables::{Column, Index, Table, Type, Value};
 
@@ -495,6 +495,21 @@ impl Writer {
                 self.plain(depth, "analyze");
                 for table in tables {
                     self.plain(depth + 1, format!("table: {}", name(table.name())));
+                }
+            }
+            Node::AlterTable(alter) => {
+                self.plain(depth, format!("alter table {}", name(alter.table.name())));
+                match &alter.action {
+                    Alter::Add { column, fill } => {
+                        let line = format!("add column: {}", column_text(column));
+                        self.plain(depth + 1, line);
+                        if *fill != Value::Null {
+                            self.plain(depth + 1, format!("fill: {}", literal(fill)));
+                        }
+                    }
+                    Alter::Drop { column } => {
+                        self.plain(depth + 1, format!("drop column: {}", name(column)));
+                    }
                 }
             }
             Node::Nothing => self.plain(depth, "nothing"),
@@ -2052,7 +2067,8 @@ fn aggregate_name(function: AggregateFn) -> &'static str {
         .map_or("?", |(name, _)| name)
 }
 
-/// A column of `CREATE TABLE`: its name, its type, `NOT NULL`, its collation.
+/// A column of `CREATE TABLE` or of `ALTER TABLE ... ADD`: its name, its type, `NOT
+/// NULL`, its collation.
 fn column_text(column: &Column) -> String {
     let mut text = format!("{} {}", name(column.name()), type_name(Some(column.ty())));
     if !column.is_nullable() {

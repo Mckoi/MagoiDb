@@ -1,4 +1,5 @@
-# The parts of CREATE TABLE and CREATE INDEX the layer does not run.
+# The parts of CREATE TABLE, CREATE INDEX and ALTER TABLE the layer does not run, and what
+# ALTER TABLE refuses (docs/sql-alter-table-plan.md, sections 3 to 6).
 
 setup t {
     CREATE TABLE t (a INTEGER, b TEXT);
@@ -62,4 +63,134 @@ test a-part-explained {
     EXPLAIN CREATE INDEX i ON t (a DESC);
                                  ^
     @error Unsupported "DESC"
+}
+
+# The table of an ALTER TABLE, found as CREATE INDEX finds its own; either RENAME refused
+# whole, before any name is looked up.
+@setup t
+test the-table-of-alter-table {
+    ALTER TABLE system.tables ADD c INTEGER;
+                ^^^^^^
+    @error Invalid "the tables of the schema `system` cannot be changed"
+    ALTER TABLE other.t DROP a;
+                ^^^^^
+    @error Name NoSchema "other"
+    ALTER TABLE nope ADD c INTEGER PRIMARY KEY;
+                ^^^^
+    @error Name NoTable "nope"
+    ALTER TABLE nope RENAME TO u;
+    @error Unsupported "ALTER TABLE ... RENAME"
+    @span none
+    ALTER TABLE t RENAME COLUMN a TO c;
+    @error Unsupported "ALTER TABLE ... RENAME"
+    @span none
+}
+
+# ADD: the name among the live columns by the rule of names, then the constraints in the
+# order written, each as CREATE TABLE's but a key, and the DEFAULT, a fill value settled
+# where it stands; then, the constraints all read, NOT NULL with no fill or a NULL one.
+@setup t
+test parts-of-add-column {
+    ALTER TABLE t ADD A TEXT;
+                      ^
+    @error Name DuplicateColumn "A"
+    ALTER TABLE t ADD c INTEGER PRIMARY KEY;
+                                ^^^^^^^^^^^
+    @error Unsupported "a PRIMARY KEY or UNIQUE column added to a table"
+    ALTER TABLE t ADD c INTEGER UNIQUE;
+                                ^^^^^^
+    @error Unsupported "a PRIMARY KEY or UNIQUE column added to a table"
+    ALTER TABLE t ADD c INTEGER CHECK (c > 0) COLLATE nope;
+                                ^^^^^^^^^^^^^
+    @error Unsupported "CHECK"
+    ALTER TABLE t ADD c INTEGER REFERENCES t (a);
+                                ^^^^^^^^^^^^^^^^
+    @error Unsupported "REFERENCES"
+    ALTER TABLE t ADD c INTEGER COLLATE nocase;
+                                ^^^^^^^^^^^^^^
+    @error Invalid "a COLLATE on a column that is not TEXT"
+    ALTER TABLE t ADD c INTEGER DEFAULT 1 DEFAULT (1 / 0);
+                                          ^^^^^^^^^^^^^^^
+    @error Invalid "a second DEFAULT on a column"
+    ALTER TABLE t ADD c INTEGER DEFAULT ((SELECT a FROM t));
+                                         ^^^^^^^^^^^^^^^^^
+    @error Unsupported "a subquery in DEFAULT"
+    ALTER TABLE t ADD c INTEGER DEFAULT (1 + ?);
+                                             ^
+    @error Unsupported "a parameter in DEFAULT"
+    ALTER TABLE t ADD c INTEGER DEFAULT (count(*));
+                                         ^^^^^^^^
+    @error Invalid "an aggregate function outside a select item, `HAVING` and `ORDER BY`"
+    ALTER TABLE t ADD c INTEGER DEFAULT (a + 1);
+                                         ^
+    @error Name NoColumn "a"
+    ALTER TABLE t ADD c REAL DEFAULT 1;
+                                     ^
+    @error Type "a value for a REAL column" INTEGER
+    ALTER TABLE t ADD c INTEGER DEFAULT (1 / 0);
+                                         ^^^^^
+    @error Evaluation "division by zero"
+    ALTER TABLE t ADD c BLOB DEFAULT x'00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000';
+    @error Invalid "a DEFAULT over 255 bytes"
+    @span 37..552
+    ALTER TABLE t ADD c INTEGER NOT NULL;
+                      ^
+    @error Invalid "a NOT NULL column added with no DEFAULT, or a NULL one"
+    ALTER TABLE t ADD c INTEGER DEFAULT NULL NOT NULL;
+                      ^
+    @error Invalid "a NOT NULL column added with no DEFAULT, or a NULL one"
+    SELECT * FROM t;
+    @columns a INTEGER, b TEXT
+    @rows {}
+}
+
+# DROP: the column by the rule of names, then an index that names it (a constraint's
+# asked first), then the last column of a table.
+setup keyed {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, u INTEGER UNIQUE, b TEXT);
+    CREATE INDEX t_a ON t (a);
+    CREATE INDEX t_ua ON t (u, a);
+    CREATE TABLE one (x INTEGER);
+}
+
+@setup keyed
+test parts-of-drop-column {
+    ALTER TABLE t DROP nope;
+                       ^^^^
+    @error Name NoColumn "nope"
+    ALTER TABLE t DROP ID;
+                       ^^
+    @error Invalid "a column of a PRIMARY KEY or UNIQUE constraint is dropped only with its table"
+    ALTER TABLE t DROP COLUMN u;
+                              ^
+    @error Invalid "a column of a PRIMARY KEY or UNIQUE constraint is dropped only with its table"
+    ALTER TABLE t DROP a;
+                       ^
+    @error Invalid "a column an index names: drop the index first"
+    ALTER TABLE one DROP x;
+                         ^
+    @error Invalid "the last column of a table"
+    @params 1
+    ALTER TABLE t DROP b;
+    @error Parameter Unused ?1
+    @span none
+    SELECT name FROM system.columns WHERE table_name = 't';
+    @columns name TEXT
+    @rows {
+        'a'
+        'b'
+        'id'
+        'u'
+    }
+}
+
+# Under EXPLAIN, a part refused as without it.
+@setup t
+test alter-table-explained {
+    EXPLAIN ALTER TABLE t ADD c INTEGER UNIQUE;
+                                        ^^^^^^
+    @error Unsupported "a PRIMARY KEY or UNIQUE column added to a table"
+    EXPLAIN ALTER TABLE t DROP nope;
+                               ^^^^
+    @error Name NoColumn "nope"
 }

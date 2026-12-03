@@ -61,6 +61,25 @@ use index::Template;
 /// block estimated, its text with the numbers (`docs/sql-estimate-plan.md`, section 8).
 pub struct Plan(pub(super) Node, pub(super) Explain);
 
+/// What an `ALTER TABLE` changes (`docs/sql-alter-table-plan.md`): the table's handle, read
+/// when the plan was made, and the action.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct AlterTable {
+    pub(super) table: Table,
+    pub(super) action: Alter,
+}
+
+/// An action of `ALTER TABLE` the layer runs.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Alter {
+    /// `ADD [COLUMN]`: the column, its name as written and its collation the stored one,
+    /// and its fill value, what the rows written before it read (`Value::Null` for none):
+    /// not a default.
+    Add { column: Column, fill: Value },
+    /// `DROP [COLUMN]` of the column of this stored name.
+    Drop { column: String },
+}
+
 /// Whether a plan is an `EXPLAIN`'s, and which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Explain {
@@ -90,6 +109,10 @@ pub(super) enum Node {
     /// `ANALYZE` (`docs/sql-statistics-plan.md`, section 6): each table analysed in
     /// turn, the one named or every table of the partition in the order of their names.
     Analyze { tables: Vec<Table> },
+    /// `ALTER TABLE ... ADD` or `DROP` (`docs/sql-alter-table-plan.md`): one call on
+    /// `tables`. Boxed: a column and a value inline would widen every node, whose every
+    /// variant sits in the frames of the derived traits under every level of subqueries.
+    AlterTable(Box<AlterTable>),
     /// A query on one source: its rows read by `access`, those whose filter is TRUE
     /// kept, sorted by `order` and cut to `window`, and the outputs of each made a
     /// result row.
@@ -1703,7 +1726,7 @@ pub(super) fn plan_with<C: Connector>(
         Statement::Insert(insert) => write::insert(&cx, insert, &mut uses),
         Statement::Update(update) => write::update(&cx, update, &mut uses),
         Statement::Delete(delete) => write::delete(&cx, delete, &mut uses),
-        Statement::AlterTable(_) => unsupported("ALTER TABLE"),
+        Statement::AlterTable(alter) => schema::alter_table(&cx, alter, &mut uses),
         Statement::CreateView(_) => unsupported("CREATE VIEW"),
         Statement::DropView(_) => unsupported("DROP VIEW"),
         Statement::Commit => unsupported(

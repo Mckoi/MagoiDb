@@ -16,8 +16,10 @@
 //! its rows, through its subqueries in `FROM`, and each of its block's expressions moved,
 //! the grouping's too. The proofs' shapes (`docs/sql-proofs-plan.md`, section 18), on `k`,
 //! a table with a key, among them; and the merges' (`docs/sql-from-merge-plan.md`, section
-//! 14). Last, the counts plan's shapes, counted, and again with every table analysed
-//! (`docs/sql-statistics-plan.md`, section 11).
+//! 14). Then the counts plan's shapes, counted, and again with every table analysed
+//! (`docs/sql-statistics-plan.md`, section 11), and the later plans' own. Last, an
+//! `ALTER TABLE ... ADD` whose `DEFAULT` is the deepest constant expression the parser
+//! takes (`docs/sql-alter-table-plan.md`, section 11), under `EXPLAIN` and then run.
 //!
 //! The margin, as measured (the plan's Implementation notes, step 7), is in
 //! `.claude/rules/sql.md`.
@@ -934,6 +936,33 @@ fn tails() -> Vec<(&'static str, usize, String)> {
     out
 }
 
+/// The `DEFAULT` of `ALTER TABLE ... ADD` (`docs/sql-alter-table-plan.md`, section 11): the
+/// deepest constant expressions the parser takes there, bound and evaluated once when the
+/// plan is made, as a `LIMIT`'s are. Each adds a column of its own to `t`, so they run
+/// last, in [`alter_all`].
+fn alters() -> Vec<(&'static str, usize, String)> {
+    let mut out = Vec::new();
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "ALTER TABLE t ADD d1 INTEGER DEFAULT (0{})",
+            " + 0".repeat(n)
+        )
+    });
+    out.push(("an ADD's DEFAULT: a chain of `+`", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!("ALTER TABLE t ADD d2 INTEGER DEFAULT ({}0)", "- ".repeat(n))
+    });
+    out.push(("an ADD's DEFAULT: unary `-` nested", n, text));
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "ALTER TABLE t ADD d3 BOOLEAN DEFAULT (TRUE{})",
+            " BETWEEN TRUE AND TRUE".repeat(n)
+        )
+    });
+    out.push(("an ADD's DEFAULT: a chain of BETWEEN", n, text));
+    out
+}
+
 /// The writes (`docs/sql-writes-plan.md`, section 15): the tallest expressions as a
 /// value of `VALUES`, as an assignment, as a write's `WHERE`, and in the source query of
 /// an `INSERT`, which the parser reaches below the statement. Run after the queries,
@@ -1724,6 +1753,43 @@ fn moved(value: &crate::sql::expr::Bound) {
     assert_eq!(got, want);
 }
 
+/// Each `ADD` of [`alters`] in `tx`, under `EXPLAIN` and `EXPLAIN ESTIMATE` first, since a
+/// run adds its column; then planned, formatted, written, cloned, compared, dropped and
+/// run. A phase of its own, the last, not inlined, so that [`run_all`]'s frame holds none
+/// of it.
+#[inline(never)]
+fn alter_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    let trace = std::env::var("SQL_DEPTH_TRACE").is_ok();
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if trace {
+            trace_shape(what, *n);
+        }
+        for explain in ["EXPLAIN", "EXPLAIN ESTIMATE"] {
+            let explained = sql::prepare(&format!("{explain} {text}")).unwrap();
+            let result = sql::execute(tx, &explained, &Params::new())
+                .unwrap_or_else(|err| panic!("{explain} {what} ({n}): {err:?}"));
+            assert!(!result.is_empty() && result.rows_changed() == 0, "{what}");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        let plan = sql::create_plan(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        let short = format!("{plan:?}");
+        let pretty = format!("{plan:#?}");
+        written(&plan, what);
+        // The `DEFAULT` folds to one value.
+        assert!(pretty.len() > short.len(), "{what}");
+        let copy = plan.0.clone();
+        assert!(copy == plan.0, "{what}");
+        drop(copy);
+        drop(plan);
+        sql::execute(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+    }
+}
+
 /// Prints a shape's name, under `SQL_DEPTH_TRACE`: a function of its own, not inlined, so
 /// that [`run_all`]'s frame, under every phase, does not hold the format's arguments.
 #[inline(never)]
@@ -1797,7 +1863,19 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let tuned = tuned_statements();
     let in_order = in_order_statements();
     let new_reads = new_reads_statements();
+    let alters = alters();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
+    // A `DEFAULT`'s expression is parsed as any other, inside the constraint's
+    // parentheses.
+    let alter_shapes: Vec<(&str, usize)> = alters.iter().map(|(w, n, _)| (*w, *n)).collect();
+    assert_eq!(
+        alter_shapes,
+        [
+            ("an ADD's DEFAULT: a chain of `+`", 127),
+            ("an ADD's DEFAULT: unary `-` nested", 63),
+            ("an ADD's DEFAULT: a chain of BETWEEN", 127),
+        ]
+    );
     // The parser's limits, as `.claude/rules/sqlparse.md` gives them: a chain of 127
     // binary or keyword operators, 63 nested prefixes, and 31 calls nested; a `LIKE` or
     // a call around a chain takes one level of it. Each chain goes through
@@ -2056,6 +2134,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 tuned_all(&mut tx, &tuned);
                 in_order_all(&mut tx, &in_order);
                 new_reads_all(&mut tx, &new_reads);
+                alter_all(&mut tx, &alters);
             })
             .unwrap()
             .join()

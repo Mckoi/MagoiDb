@@ -147,10 +147,10 @@ fn values_given_to_a_statement_with_no_parameters_are_refused() {
     // Nothing was dropped, and a statement the layer does not run is refused as that
     // first, values or not.
     assert_eq!(tx.tables().unwrap(), ["t"]);
-    let alter = sql::prepare("ALTER TABLE t ADD COLUMN b INTEGER").unwrap();
+    let alter = sql::prepare("ALTER TABLE t RENAME TO u").unwrap();
     assert_unsupported(
         sql::execute(&mut tx, &alter, &positional),
-        "ALTER TABLE",
+        "ALTER TABLE ... RENAME",
         None,
     );
     sql::execute(&mut tx, &prepared, &Params::new()).unwrap();
@@ -163,8 +163,11 @@ fn statements_the_layer_does_not_run_are_refused() {
     let (_c, _magoi, db) = setup_tables("sql_pipeline_unsupported");
     make_tables(&db, &["t"]);
     let cases = [
-        ("ALTER TABLE t ADD COLUMN b TEXT", "ALTER TABLE"),
-        ("ALTER TABLE t DROP COLUMN a", "ALTER TABLE"),
+        ("ALTER TABLE t RENAME TO u", "ALTER TABLE ... RENAME"),
+        (
+            "ALTER TABLE t RENAME COLUMN a TO b",
+            "ALTER TABLE ... RENAME",
+        ),
         ("CREATE VIEW v AS SELECT * FROM t", "CREATE VIEW"),
         ("DROP VIEW v", "DROP VIEW"),
         (

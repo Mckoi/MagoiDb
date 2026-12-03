@@ -412,6 +412,10 @@ let users = tx.drop_column(&users, "photo")?;
 tx.commit()?;
 ```
 
+Through SQL, `ALTER TABLE ... ADD [COLUMN]` runs `add_column`, its `DEFAULT` the fill
+value, and `ALTER TABLE ... DROP [COLUMN]` runs `drop_column` ([`sql.md`](sql.md),
+section 4).
+
 - **No row is written.** Each row says how many columns it was written with. A column
   added later reads, in a row written before it, its **fill value**: what
   `add_column` was given, kept in the schema and never changed. `Value::Null` gives

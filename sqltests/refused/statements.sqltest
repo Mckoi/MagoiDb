@@ -6,8 +6,8 @@ setup t {
 
 @setup t
 test statements {
-    ALTER TABLE t ADD b TEXT;
-    @error Unsupported "ALTER TABLE"
+    ALTER TABLE t RENAME TO u;
+    @error Unsupported "ALTER TABLE ... RENAME"
     @span none
     CREATE VIEW v AS SELECT a FROM t;
     @error Unsupported "CREATE VIEW"
@@ -27,8 +27,8 @@ test statements {
 # (docs/sql-explain-plan.md, section 7).
 @setup t
 test statements-explained {
-    EXPLAIN ALTER TABLE t ADD b TEXT;
-    @error Unsupported "ALTER TABLE"
+    EXPLAIN ALTER TABLE t RENAME TO u;
+    @error Unsupported "ALTER TABLE ... RENAME"
     @span none
     EXPLAIN CREATE VIEW v AS SELECT a FROM t;
     @error Unsupported "CREATE VIEW"
@@ -44,8 +44,8 @@ test statements-explained {
 @setup t
 test unsupported-comes-before-parameters {
     @params 1
-    ALTER TABLE t ADD b TEXT;
-    @error Unsupported "ALTER TABLE"
+    ALTER TABLE t RENAME TO u;
+    @error Unsupported "ALTER TABLE ... RENAME"
     @span none
     @params 1, :a = 2
     SELECT * FROM system.tables;
@@ -63,7 +63,7 @@ test unsupported-comes-before-parameters {
 
 @setup t
 test a-refused-statement-leaves-the-transaction-usable {
-    ALTER TABLE t ADD b TEXT;
+    ALTER TABLE t RENAME TO u;
     @error Unsupported
     DROP TABLE t;
     SELECT * FROM system.tables;

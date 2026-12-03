@@ -82,6 +82,38 @@ test each-schema-statement {
     @rows ordered {
         'nothing'
     }
+    EXPLAIN ALTER TABLE t ADD COLUMN plan TEXT NOT NULL DEFAULT 'free';
+    @columns plan TEXT
+    @rows ordered {
+        'alter table t'
+        '  add column: plan TEXT NOT NULL'
+        '  fill: ''free'''
+    }
+    EXPLAIN ALTER TABLE T ADD note TEXT COLLATE nocase;
+    @columns plan TEXT
+    @rows ordered {
+        'alter table t'
+        '  add column: note TEXT COLLATE nocase'
+    }
+    EXPLAIN ESTIMATE ALTER TABLE t ADD r REAL DEFAULT (CAST(2 AS REAL) / 4);
+    @columns plan TEXT
+    @rows ordered {
+        'alter table t'
+        '  add column: r REAL'
+        '  fill: 0.5'
+    }
+    EXPLAIN ALTER TABLE t DROP COLUMN B;
+    @columns plan TEXT
+    @rows ordered {
+        'alter table t'
+        '  drop column: b'
+    }
+    SELECT * FROM t;
+    @columns id INTEGER, a INTEGER, b TEXT
+    @rows {
+        1, 1, 'x'
+        2, 2, 'y'
+    }
 }
 
 @setup t

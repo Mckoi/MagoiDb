@@ -55,8 +55,8 @@ use super::expr::eval::{Env, eval, is_true};
 use super::names;
 use super::plan::index::{Made, Template, ranges_for};
 use super::plan::{
-    Access, Alone, As, Explain, Fill, Ids, Key, Merged, Node, Output, Plan, Range, Rows, Skipped,
-    Source, Step, Target, Window,
+    Access, Alone, Alter, As, Explain, Fill, Ids, Key, Merged, Node, Output, Plan, Range, Rows,
+    Skipped, Source, Step, Target, Window,
 };
 use super::{Error, ResultSet};
 use crate::magoi::{self, Connector, RecordKey};
@@ -169,6 +169,13 @@ pub(super) fn run_held<C: Connector>(
             for table in &tables {
                 tx.analyze(table)?;
             }
+            Ok(ResultSet::empty())
+        }
+        Node::AlterTable(alter) => {
+            match &alter.action {
+                Alter::Add { column, fill } => tx.add_column(&alter.table, column, fill)?,
+                Alter::Drop { column } => tx.drop_column(&alter.table, column)?,
+            };
             Ok(ResultSet::empty())
         }
         node @ (Node::Query { .. } | Node::Join { .. } | Node::Union(_)) => {

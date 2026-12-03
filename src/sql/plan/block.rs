@@ -1000,6 +1000,7 @@ pub(super) fn node_parts<'a>(
         | Node::CreateIndex { .. }
         | Node::DropIndex { .. }
         | Node::Analyze { .. }
+        | Node::AlterTable(_)
         | Node::Nothing => true,
     }
 }

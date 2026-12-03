@@ -175,10 +175,12 @@
 //! [`ResultSet::rows_changed`] counts the rows written. An `UPDATE` and a `DELETE` take
 //! a query's `ORDER BY` and `LIMIT`, and write the window's rows.
 //!
-//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX`, `DROP INDEX`, a query on
-//! one table or a join, with subqueries, `INSERT`, `UPDATE`, `DELETE` and `ANALYZE`, and
-//! `EXPLAIN` and `EXPLAIN ESTIMATE` of any of them but `ANALYZE`. Every other statement
-//! parses and is refused ([`Error::Unsupported`]).
+//! **What runs**: `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`'s `ADD` and `DROP` of a
+//! column (a `DEFAULT` there the fill of the rows before the column, not a default),
+//! `CREATE INDEX`, `DROP INDEX`, a query on one table or a join, with subqueries, `INSERT`,
+//! `UPDATE`, `DELETE` and `ANALYZE`, and `EXPLAIN` and `EXPLAIN ESTIMATE` of any of them
+//! but `ANALYZE`. Every other statement parses and is refused ([`Error::Unsupported`]),
+//! `ALTER TABLE ... RENAME` among them.
 
 mod error;
 mod exec;

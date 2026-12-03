@@ -1,0 +1,127 @@
+# ALTER TABLE ... ADD and DROP (docs/sql-alter-table-plan.md): the rows after each
+# action, the fill of each type, what an INSERT gives a column it leaves out, and the
+# columns system.columns shows. The refusals are in refused/schema-parts.sqltest.
+
+setup t {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+}
+
+# A DEFAULT is the fill value, what the rows written before the column read: of each
+# type, a literal, a negative number or an expression of constants settled when the plan
+# is made; none, or NULL, reads NULL.
+@setup t
+test the-fill-of-each-type {
+    ALTER TABLE t ADD COLUMN i INTEGER DEFAULT 7;
+    ALTER TABLE t ADD n INTEGER NOT NULL DEFAULT -3;
+    ALTER TABLE t ADD p INTEGER DEFAULT (1 + 2);
+    ALTER TABLE t ADD r REAL DEFAULT (CAST(1 AS REAL));
+    ALTER TABLE t ADD s TEXT COLLATE nocase DEFAULT (upper('a'));
+    ALTER TABLE t ADD f BOOLEAN DEFAULT TRUE;
+    ALTER TABLE t ADD x BLOB DEFAULT x'00ff';
+    ALTER TABLE t ADD z TEXT;
+    ALTER TABLE t ADD q TEXT DEFAULT NULL;
+    SELECT * FROM t;
+    @columns a INTEGER, b TEXT, i INTEGER, n INTEGER, p INTEGER, r REAL, s TEXT, f BOOLEAN, x BLOB, z TEXT, q TEXT
+    @rows {
+        1, 'x', 7, -3, 3, 1.0, 'A', TRUE, x'00ff', NULL, NULL
+        2, 'y', 7, -3, 3, 1.0, 'A', TRUE, x'00ff', NULL, NULL
+    }
+    SELECT a FROM t WHERE s = 'a';
+    @columns a INTEGER
+    @rows {
+        1
+        2
+    }
+}
+
+# The fill is not a default: an INSERT that leaves the column out gives NULL, and is
+# refused where the column is NOT NULL; a row inserted after gives its own value.
+@setup t
+test the-fill-is-not-a-default {
+    ALTER TABLE t ADD c INTEGER DEFAULT 5;
+    INSERT INTO t (a, b) VALUES (3, 'z');
+    INSERT INTO t VALUES (4, 'w', 40);
+    SELECT * FROM t;
+    @columns a INTEGER, b TEXT, c INTEGER
+    @rows {
+        1, 'x', 5
+        2, 'y', 5
+        3, 'z', NULL
+        4, 'w', 40
+    }
+    ALTER TABLE t ADD d TEXT NOT NULL DEFAULT 'free';
+    INSERT INTO t (a, b) VALUES (5, 'v');
+                   ^^^^
+    @error Invalid "the column list leaves out a column that is NOT NULL"
+    SELECT a, d FROM t;
+    @columns a INTEGER, d TEXT
+    @rows {
+        1, 'free'
+        2, 'free'
+        3, 'free'
+        4, 'free'
+    }
+}
+
+# DROP: the column is in no read and no `*`; its name is free, and a column added with
+# it reads its own fill, not the dropped values.
+@setup t
+test drop-and-add-again {
+    ALTER TABLE t ADD c INTEGER DEFAULT 1;
+    ALTER TABLE t DROP COLUMN c;
+    ALTER TABLE t DROP B;
+    SELECT * FROM t;
+    @columns a INTEGER
+    @rows {
+        1
+        2
+    }
+    SELECT b FROM t;
+           ^
+    @error Name NoColumn "b"
+    ALTER TABLE t ADD c TEXT;
+    ALTER TABLE t ADD b INTEGER DEFAULT 9;
+    SELECT * FROM t;
+    @columns a INTEGER, c TEXT, b INTEGER
+    @rows {
+        1, NULL, 9
+        2, NULL, 9
+    }
+}
+
+# system.columns shows an added column last, and a drop renumbers the columns after it.
+@setup t
+test system-columns {
+    ALTER TABLE t ADD c BOOLEAN NOT NULL DEFAULT FALSE;
+    SELECT position, name, type, nullable, collation FROM system.columns WHERE schema = '';
+    @columns position INTEGER, name TEXT, type TEXT, nullable BOOLEAN, collation TEXT
+    @rows {
+        1, 'a', 'INTEGER', TRUE, NULL
+        2, 'b', 'TEXT', TRUE, 'binary'
+        3, 'c', 'BOOLEAN', FALSE, NULL
+    }
+    ALTER TABLE t DROP a;
+    SELECT position, name, type, nullable, collation FROM system.columns WHERE schema = '';
+    @columns position INTEGER, name TEXT, type TEXT, nullable BOOLEAN, collation TEXT
+    @rows {
+        1, 'b', 'TEXT', TRUE, 'binary'
+        2, 'c', 'BOOLEAN', FALSE, NULL
+    }
+}
+
+# Committed, the change and the rows before it read the same from a new transaction; an
+# index built after reads the fill.
+@setup t
+test committed-and-indexed {
+    ALTER TABLE t ADD c INTEGER DEFAULT 5;
+    @commit
+    CREATE INDEX t_c ON t (c);
+    @commit
+    SELECT a FROM t WHERE c = 5;
+    @columns a INTEGER
+    @rows {
+        1
+        2
+    }
+}

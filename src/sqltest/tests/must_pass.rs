@@ -90,8 +90,8 @@ test an-error-by-its-kind {
 }
 
 test an-error-with-no-span {
-    ALTER TABLE t ADD COLUMN b TEXT;
-    @error Unsupported "ALTER TABLE"
+    ALTER TABLE t RENAME TO u;
+    @error Unsupported "ALTER TABLE ... RENAME"
     @span none
 }
 
