@@ -1,0 +1,565 @@
+# A TCP server for SQL clients: implementation plan
+
+`db::sql` runs SQL for code in the same process as the system. This plan adds a server that
+runs it for clients over TCP: a client logs in, begins transactions, runs SQL in them, and
+commits or rolls back, with a failed commit reported. Several transactions can be open on one
+connection, their requests interleaved, and each connection has its own profile.
+
+```text
+client                                        server
+Hello, Login ann                       -->
+                                       <--    Welcome, Ok
+Begin    r1 t1 "shop"                  -->    two transactions, each on a thread of its own
+Begin    r2 t2 "shop"                  -->
+Execute  r3 t1 UPDATE stock ...        -->
+Execute  r4 t2 SELECT ... (slow)       -->
+Commit   r5 t1                         -->
+                                       <--    Began r1, Began r2
+                                       <--    Done r3 (1 row changed)
+                                       <--    Committed r5        t1 ends while t2 still runs
+                                       <--    Columns r4, Rows r4, Done r4
+
+  r: the request's number; t: the transaction's. The client chooses both.
+```
+
+**Status:** written on 3 December 2026 against `8cf4da9`. Not built. You settled three points
+before it was written, marked **(decided)**, and confirmed all sixteen
+[assumptions](#assumptions) as written the same day, the last four with section 7, large values,
+which was added at your request. None is open.
+
+In short:
+
+1. **The server hosts the system** in its own process, in any shape. It is generic over
+   `magoi::Connector`, so it can join a distributed cluster once the block, partition and
+   lookup services can be reached over a network, which is a plan of its own **(decided)**.
+2. **A crate of its own**, `server/`, above `db::sql`. It takes `rustls` for encryption
+   **(decided)**; `db` and `sqlparse` keep no dependencies.
+3. **A small binary protocol** (section 4), written down with test vectors, as the only thing
+   a language library needs.
+4. **A thread for each open transaction** (section 5). `tables::Tx` is `Send` and every call
+   on it blocks, so transactions on one connection run side by side.
+5. **Commit outcomes are distinct** (section 6): a conflict worth running again, a broken
+   unique key, a commit in doubt. The server never runs a transaction again.
+6. **Profiles in the database** **(decided)**, in a reserved partition (section 8). Permission
+   groups are not built, but every request passes the one check they will need (section 9).
+7. **A file larger than memory can be stored and read back** (section 7), streamed both ways.
+8. **Small changes below the server** (section 10): `db::sql` can stop a running statement and
+   cap its result, and a value can be stored without being held in memory.
+
+Ten things are easy to miss:
+
+- **A running statement cannot be stopped today.** The only hook (`note::stop_at`) is for the
+  tests, and panics. A cross join of 1,300 rows with itself took 0.48 s (run), so one of
+  100,000 rows would hold a thread for about 45 minutes after its client had gone.
+- **The profiles sit in the system the clients query.** Without a rule, any client could begin
+  on their partition and read the hashes or make itself an administrator.
+- **Transactions past the pool use up addresses.** `Magoi` keeps 8 idle client sets by default.
+  Each transaction beyond them makes a set on two new addresses, never reused; at 1,000 such
+  transactions a second the 4.28 billion run out in about 25 days, and `LocalConnector` panics.
+  So the server sets `max_idle_sets` to its cap on open transactions.
+- **On Windows, a read cannot be woken or timed safely.** `shutdown` from another thread left a
+  blocked `read` waiting 120 s, and a `read` with a timeout failed with OS error 997 in 2 runs
+  of 4. `peek` with a timeout, then `read`, lost nothing.
+- **`rustls` has one state for both directions**, behind `&mut`. Reading and writing at once
+  needs a lock that is never held across a socket call (section 5).
+- **A statement that names a large column loads the value whole.** `SELECT data` of a 300 MiB
+  value took 2.0 s and held it in memory; a count, an `UPDATE` of another column and a `DELETE`
+  of that row took a millisecond or less (run). So the cap on a result is checked against a
+  value's length before it is read.
+- **`BEGIN`, `COMMIT` and `ROLLBACK` are messages, not SQL.** `BEGIN` does not parse and the
+  other two are `Unsupported`, in a text that names a Rust call.
+- **A refused statement does not end its transaction**, unlike PostgreSQL. A client that sends
+  `INSERT`, `INSERT`, `Commit` without waiting could commit half, so `Commit` has a flag for it.
+- **A span counts bytes of UTF-8**, and a JavaScript string is UTF-16. The protocol document
+  says so, or carets land in the wrong place.
+- **A directory has one owner.** While the server runs, the `sql` shell, `admin reshape` and a
+  plain copy need it stopped, so anything an operator does live goes through the server.
+
+## 1. Terms
+
+- **Profile**: a name and password a connection logs in with.
+- **Database**: a partition of type `tables`, as clients see it. A transaction has one, since
+  no transaction spans partitions.
+- **Request**: a message from the client that gets an answer.
+- **Worker**: the thread that runs one open transaction's requests.
+
+## 2. What exists
+
+- `Magoi::local(dir, config)` is the only public way into a system, and runs all of it in one
+  process. `Connector` is public; a `Magoi` over another connector can be made only inside
+  `db` (`with_connector`), and only the tests do.
+- `tables::Db` is cheap to clone and shared by threads. `tables::Tx`, `sql::Prepared`,
+  `sql::ResultSet` and `sql::Error` are `Send` (compiled).
+- `sql::execute` holds a whole result in memory.
+- Commits: `magoi::Error::{Rejected, InDoubt}`, `tables::Rejection::of`, and
+  `tables::worth_another_attempt`.
+
+Sockets between the system's own services stay unbuilt (`docs/remaining_work.md`,
+"Networking"). Nothing here decides how nodes find or trust each other.
+
+## 3. The crate
+
+```text
+server/
+  Cargo.toml        package `dbserver`: db, rustls, ring
+  src/lib.rs        Server<C: Connector>, Config
+  src/protocol.rs   frames, messages, values, error codes; no I/O
+  src/stream.rs     a socket, plain or TLS: one reader, one writer
+  src/session.rs    one connection: login, and each request to its transaction
+  src/worker.rs     one transaction: its queue, statements and end
+  src/profiles.rs   the reserved partition, hashing, the cache
+  src/client.rs     a blocking Rust client, for the tests and the command line
+  src/main.rs       the binary `dbserver`
+  vectors/          frames as hex, for the tests and for language libraries
+```
+
+- It is a workspace member but not a default one, so `cargo test` and `cargo clippy` at the
+  root build what they build today. Its own: `cargo test -p dbserver`.
+- `rustls` 0.23 without its default features, with `std` and `ring`, TLS 1.3 only. `ring`
+  is also named directly, for PBKDF2 and secure random bytes, so it adds nothing to the tree.
+- The server is an application, not a `Service`, so the rule that services never block or read
+  a clock does not bind it. It names `db::sql`, `db::model` and `db::magoi` alone.
+
+```text
+dbserver DIR [--listen 127.0.0.1:5480] [--cert cert.pem --key key.pem]
+dbserver profile DIR NAME                                  the first administrator; system stopped
+dbserver admin ADDRESS --as NAME [--ca ca.pem] COMMAND     profiles, databases, stop
+```
+
+It opens a system in the shape its directory records, and makes a missing one single, as the
+`sql` shell does. Passwords are read from standard input, never from the command line. The
+administrator's `stop` waits up to 10 s for open transactions and stops the system cleanly.
+Ctrl+C ends the process at once, which loses no acknowledged commit, since each is synced
+first.
+
+## 4. The protocol
+
+`docs/sql-protocol.md` (step 3) is the full reference. Integers are little-endian, as in
+`db::wire`.
+
+```text
+[length u32] [kind u8] [request u32] [transaction u32] [body]
+```
+
+`length` counts what follows it. `text` and `bytes` are a `u32` length and their bytes.
+
+| From the client | Body | Answer |
+| --- | --- | --- |
+| `Hello` | `DBSQ`, version `u16`, client's name | `Welcome` (the server's limits) |
+| `Login` | profile, password | `Ok` |
+| `Ping` | | `Ok` |
+| `Begin` | database | `Began` |
+| `Execute` | SQL, parameters, `window u32`, `timeout_ms u32` | `Columns`, `Rows`..., then `Done` or `Paused` |
+| `Fetch` | the `Execute`'s request, `window` | `Rows`..., then `Done` or `Paused` |
+| `Discard` | an `Execute`'s or an `Upload`'s request | `Ok` |
+| `Upload`, then `Data`..., then `Finish` | database; bytes | `More`..., then `Uploaded`, with a length `u64` (section 7) |
+| `Read` | a reference, offset `u64`, length `u32` | `Data` (section 7) |
+| `Commit` | flags: 1, only if no statement failed | `Committed` (the log index) |
+| `Rollback` | | `Ok` |
+| `Resume` | | as `Commit`, for one in doubt |
+| `Cancel` | a request | none; the request it names answers |
+| `CreateDatabase`, `PutProfile`, `DropProfile`, `ListProfiles`, `Stop` | | administrators only |
+
+Any of them can be answered `Error`. Two messages come unasked, as request 0: `Ended` (the
+server ended a transaction) and `Goodbye` (it is closing the connection).
+
+- **Version**: one, checked by `Hello` and refused if another. Nothing is negotiated, since no
+  compatibility is kept.
+- **Numbers**: a request's number must not be one still waiting. Transactions' numbers must
+  rise, so a late request can never reach a newer transaction.
+- **Order**: requests of one transaction run in the order sent; those of different
+  transactions in no order. So `Begin`, `Execute` and `Commit` can go out in one packet.
+- **Values**: a tag, then the content: NULL, INTEGER (`i64`), REAL (its bits), TEXT, BLOB,
+  FALSE, TRUE; a parameter can also be an upload, and a result a reference (section 7). Types are
+  strict in this dialect, so a JavaScript library must choose between INTEGER and REAL for a
+  number, and read an `i64` as a `BigInt`.
+- **Windows**: `window` is how many bytes of rows to send before `Paused`; 0 is all of them. A
+  client reading one result slowly therefore holds up no other transaction.
+- **Frames**: rows come in frames of about 64 KiB, so that results interleave. A frame is at
+  most 64 MiB, and 4 KiB before login; a row that would not fit in one is `ResultTooLong`.
+
+**`Error`** holds a code, a text, a span where the statement has one, named details (`table`,
+`index`, `column`, the types found), and two flags: **ended**, the transaction is over; and
+**retry**, the same transaction run again from `Begin` may succeed.
+
+| Codes | What |
+| --- | --- |
+| 1xx | The connection: a malformed frame, the version, a number misused |
+| 2xx | Access: a failed login, not allowed |
+| 3xx | The statement: one code for each `sql::Error` variant, `NameError` and `ParameterError`, and each `tables::Error` a statement can give |
+| 4xx | The commit (section 6) |
+| 5xx | Limits: stopped, timed out, a result too long, too many transactions |
+| 6xx | The server: unavailable, internal |
+
+## 5. Connections and threads
+
+```text
+            reader thread --> session --> worker of t1 --> db::sql on its Tx
+socket <-->                          \--> worker of t2 --> db::sql on its Tx
+            writer thread <-- outgoing queue <-- both workers, and the session
+```
+
+- **The reader** decodes frames and hands each to its transaction's queue. It never runs SQL
+  and never waits for a queue: past 64 requests waiting, a transaction's next is refused. So
+  `Cancel` always gets through.
+- **A worker** owns its `Tx` from `Begin` to the end, and its results not yet fetched. Workers
+  come from a pool of threads that are kept: starting one took 84 us at the median and 32 ms at
+  the 99th percentile, against 36 us for a transaction with a point query (run). Their stack is
+  2 MiB; the `depth` tests hold the deepest statement to 1 MiB.
+- **The writer** alone writes to the socket. A worker waits while more than 1 MiB is queued,
+  which slows only the transactions sending. The session's own answers do not wait; past 4 MiB
+  queued, the connection is closed.
+- **TLS**: the reader takes bytes from the socket first, then the lock, and decrypts. The
+  writer encrypts under the lock into a buffer, lets go, and sends. What TLS itself wants to
+  send (an alert, say) goes through the writer too, so records leave in order.
+- **Ending a read**: the socket has a 250 ms read timeout, used by `peek` alone; after each the
+  reader looks at the connection's closing flag. Every read goes this way, the TLS handshake's
+  too, which is how the login limit is kept.
+- **A client that stops reading**: a write that waits 30 s ends the connection. After a
+  timeout the socket is not used again.
+- **A lost connection** stops its running statements and drops its transactions, which rolls
+  them back. A commit already started runs to its end.
+- **A panic** in a worker is caught, answered 6xx, and ends that transaction alone.
+
+| Limit | Default |
+| --- | --- |
+| Connections; open transactions on one; on the server | 256; 32; 64 |
+| Login after connecting | 10 s |
+| A transaction with no request | 5 minutes, then `Ended` |
+| A connection with no frame and nothing running | 10 minutes |
+| A statement | none, but `timeout_ms` |
+| A transaction's results held | 64 MiB |
+| Uploads: at once on one connection; bytes ahead of `More`; length | 4; 1 MiB; 16 GiB |
+
+At 64 transactions the server's worst case is about 9 GiB: 64 MiB of tree edits, 64 MiB of
+results and a 16 MiB block cache for each. Past the cap `Begin` is refused at once, with
+**retry**.
+
+## 6. Commit
+
+| `Tx::commit` gives | The client gets | Retry |
+| --- | --- | --- |
+| `Ok(head)` | `Committed` | |
+| `Rejected`, a serialization failure, `Stale` or `BaseTooOld` | `Conflict`, with the table | yes |
+| `Rejected`, a constraint | `UniqueViolation`, with the table and the index | no |
+| `Rejected`, anything else | `CommitRefused` | no |
+| `InDoubt`, and again after one `resume` | `InDoubt` | **no**: it may be committed |
+| `Partition` | `Unavailable`: nothing was committed | yes |
+| `Tree`, `Interrupted` and the model's other errors | `CommitFailed`: nothing was committed | no |
+
+- An `INSERT` that could not lease row ids (`LeaseInDoubt`) is a 3xx error with neither flag: the
+  transaction goes on, and the statement can be sent again.
+- Every answer to a `Commit` ends the transaction. For a rejection, **retry** is what
+  `tables::worth_another_attempt` says.
+- **The server never runs a transaction again**: only the client knows what it did between
+  statements. A language library can offer a loop on the **retry** flag.
+- **In doubt**: the server keeps the `PendingCommit` for the connection, under the
+  transaction's number, and `Resume` asks again until there is an answer. After a rejection it
+  is dropped, since it must never be resumed again.
+- **A connection lost during a commit** leaves the client not knowing, as with most databases.
+  The protocol document gives the remedy: write a row with an id of the client's own in the
+  same transaction, and look for it after reconnecting.
+- **The flag "only if no statement failed"** rolls back instead, and answers
+  `StatementFailed`.
+
+## 7. Large values
+
+A BLOB can be larger than the memory of the client and of the server.
+
+```text
+Upload  r7 "shop"                      -->                no transaction open
+Data    r7, 1 MiB; Data r7, 1 MiB ...  -->                written to disk as it comes
+                                       <--  More r7       room for more
+Finish  r7                             -->
+                                       <--  Uploaded r7, 4294967296 bytes
+Begin   t3 "shop"; Execute t3 INSERT INTO files VALUES (?, ?)  with 'a.iso' and upload r7
+Commit  t3                             -->                a second or so: no byte is copied
+```
+
+**Storing.**
+
+- **An upload needs no transaction.** Its bytes go to a tree of its own, which the statement
+  then adopts by pointing the row's value at the stored blocks. So a slow upload holds no
+  transaction open, and cannot fail its commit for being out of date (a base older than an hour
+  can). A transaction run again after a `Conflict` uses the same upload, with nothing sent twice.
+- **An upload is a parameter**, for as long as its connection lives: a whole value of a `VALUES`
+  row or of a `SET`, into a BLOB column that no index names. Anywhere else it is refused, since
+  the value would have to be in memory. One upload can fill several rows, all in the database it
+  was made for: its blocks are shaped by that partition's caps.
+- **Flow control**: a client may send 1 MiB ahead of the last `More`. The reader never waits, and
+  the other transactions of the connection go on.
+- **Rolled back or never used**, an upload is invisible. Its blocks stay on disk, as a rejected
+  commit's do, until something reclaims space; whatever does must spare an upload not yet used.
+
+**Reading.**
+
+- `Execute` has a flag, **references**. With it, a query on one table gives a reference and a
+  length (`u64`) in place of each large value of a plain BLOB column in its result, and `Read`
+  gives any part of it while the transaction is open.
+- Without the flag, in a join, a subquery or a compound, and where the statement does more with
+  the column (a function, a sort key, a `WHERE`, `DISTINCT`, a grouping), the value is loaded
+  whole if it is under 64 MiB, and `ResultTooLong` if not.
+- A reference reads the row as it is in the transaction. After the transaction changes the row,
+  it is refused.
+
+**What it costs**, for 4 GiB on the development PC (run, with a prototype): the whole system, the
+upload and the commit peaked at 298 MiB of memory; adopting it took 0.5 to 0.7 s and the commit
+0.5 s, or 1.4 s where another commit had come first. Other commits to the database wait that
+long. A merge may take 30 s at most, and one that takes longer is sent again until the commit
+ends **in doubt**, where `Resume` would meet the same end. Some 60 GiB would reach that (worked
+out, not run), so an upload is at most 16 GiB until step 6's gate sets the number. The limit also
+bounds the disk an abandoned upload leaves behind.
+
+An upload counts as an open transaction against the server's 64, and 4 may run on one
+connection. One with no data for 5 minutes is ended.
+
+**Indexes.** Nothing that reads an index's values may meet a huge one: `tables` loads an indexed
+value whole, in an insert's and a build's comparisons, in `ANALYZE` and in the merge, which the
+server's own limit does not reach. So an index holds no value over 64 MiB. An upload into an
+indexed column is refused, and so is an index on a column that already holds a longer value, both
+from the length alone. A build that merges beside such a value, stored meanwhile by another
+client, is rejected as a serialization failure, and refused by the first rule when run again.
+
+## 8. Profiles
+
+They are rows in a partition named `_server`, which `Begin` and `CreateDatabase` refuse for
+every profile, administrators included:
+
+```sql
+CREATE TABLE profiles (name TEXT PRIMARY KEY, salt BLOB NOT NULL,
+  iterations INTEGER NOT NULL, hash BLOB NOT NULL,
+  admin BOOLEAN NOT NULL, enabled BOOLEAN NOT NULL)
+```
+
+- **Passwords** are kept as PBKDF2-HMAC-SHA256 of 600,000 iterations and a 16-byte random
+  salt, the count in the row so that it can rise. An unknown name is hashed too, and answered
+  as a wrong password is. At most 4 hashes run at once, so that logins cannot starve queries.
+- **The password crosses the wire inside TLS.** A listener off the loopback address is refused
+  without `--cert` and `--key`. A client sends `Login` only after `Welcome`, so one that speaks
+  plain text to a TLS port fails before it gives its password away.
+- **Changes apply at the next `Begin`.** Each login and `Begin` reads the partition's head, and
+  the rows again only if it moved. Open transactions run to their end.
+- **Several servers** on one cluster will share profiles with nothing more to build.
+
+## 9. Permission groups, later
+
+Not built here. What this plan leaves ready:
+
+- **One check.** Every request becomes an `Action` (`Begin(database)`, `Upload(database)`,
+  `Execute(statement)`,
+  `CreateDatabase`, `Administer`) and passes `Profile::allows(&Action)` before anything runs.
+  In this plan it refuses the reserved partition, and `Administer` without `admin`.
+- **The store.** Groups, their members and their rules are new tables of `_server`; `profiles`
+  does not change.
+- **Tables.** `db::sql` finds every table, index and system table through `names.rs`, while it
+  binds and before the planner rewrites anything. A check there sees each table a statement
+  names, also one the plan then drops. It would come in through `execute_with`'s `Limits`
+  (section 10). A lookup does not know whether its table is read, written or altered, so each
+  statement's planning function has to say.
+
+For that plan to settle: whether deny wins over allow, what no rule means, and what system
+tables, `EXPLAIN` and the error for a missing table may show of tables a profile cannot read.
+
+## 10. Changes below the server
+
+1. **`sql::execute_with(tx, prepared, params, &Limits)`**, with a stop flag (`AtomicBool`) and
+   the most bytes of result; `execute` is the same with neither. `exec::keeps`, which the
+   executor's loops call for the rows they try, looks at the flag first, through `Env`'s
+   `subqueries`, so that `Env` does not grow; a write looks once more before its batch call.
+   New variants `Error::Stopped` and `Error::ResultTooLong`. Either leaves the transaction as it
+   was. Not stopped: planning, gathering an index's row ids, a sort, an index build, `ANALYZE` and
+   a write's batch call.
+2. **`tables::Table::index_by_id(id)`**. A `Rejection` gives ids, and an index's id is private.
+   The worker finds the table on a view of the head by `Table::id()`, reading each table's
+   schema, on this path alone; one dropped meanwhile goes unnamed.
+3. **`LocalConfig::of_shape(shape)`**, moved from the `sql` shell's `config_of`.
+4. The refusals of `COMMIT` and `ROLLBACK` reworded to name no Rust call, and the three files
+   that pin them (`explain`, `pipeline` and `refused/statements.sqltest`).
+5. **For large values**, the first two tried in a scratch copy:
+   - `BTree::clone_record_as(from, source, key)`: `clone_record` with the source under another key.
+   - `magoi::Partition::upload()`, a tree written apart (`append`, `finish`), and `Tx::adopt(key,
+     &uploaded)`, which refuses an upload of another partition.
+   - `tables::Value::Stored`, a BLOB whose bytes are not in memory, boxed so that `Value` keeps its
+     size. `insert_rows` and `update_rows` adopt it, and refuse it for a column an index names,
+     before any edit. It is a new variant of a public enum, so every exhaustive `match` on a
+     `Value` in `db` is a compile error until it says what it does.
+   - In `tables`, reads that give a reference for chosen columns (`Table::choose`), `Tx::open_stored`
+     to read one, the most length a read loads, and the index rule above, the last two refused from
+     the record's length in one place, `store::Shape::load`.
+   - In `db::sql`, the rule that an upload is only ever stored, and references. One place decides
+     a reference: `name_one` (`plan/block.rs`), which already works out the columns a block names. It
+     takes a column by reference where the statement's outermost block reads one table, has no
+     `DISTINCT`, grouping or compound, and names the column in plain items alone. So a `Stored`
+     reaches no sort key, held table, subquery or `INSERT ... SELECT`, and needs no form of its own.
+   - `Bound` stays at 64 bytes (`tests/subqueries.rs` asserts it) and `depth` is run on 448 KiB.
+
+## 11. Tests
+
+On real sockets and `LocalConfig::single()` with syncing off, in the server's crate.
+
+- **Protocol**: every message there and back; the vectors; every frame cut at each byte,
+  lengths that lie, random bytes: refused, with no panic and no large allocation.
+- **Interleaving**: a statement in `t2` that only `Cancel` ends while `t1` commits; the order
+  within a transaction; `Begin` to `Commit` in one packet, with a failed statement, with the
+  flag and without; two large results at once, one never fetched.
+- **Commits**: each row of section 6 a client can cause, its names and its flags. The mapping
+  of the others (`InDoubt`, `Unavailable`, `CommitFailed`) tested as a function.
+- **Endings**: a connection dropped idle, in a statement and in a commit; each limit of
+  section 5; a client that never reads; `Stop` with work open; a kill and a restart.
+- **Profiles**: a wrong password, an unknown name, one disabled while connected, two profiles
+  at once, `_server` refused to all, each administrator's request refused to others.
+- **Large values**: 512 MiB uploaded and read back, with the process's memory checked; two at once
+  beside a transaction that commits; one used in two rows, and again after a `Conflict`; a client
+  that sends past its credit; a connection dropped part way; a reference after its row changed;
+  each refusal of section 7; an upload used in another database. In `db`, on the simulator: an
+  upload adopted, then a power loss; an index built beside a long value, in either order.
+- **TLS**: data both ways at once for longer than the 64 KiB buffer; a certificate the client
+  does not trust; plain text to a TLS port, with no `Login` sent.
+- **Soak**: 16 clients moving amounts between rows, running again on **retry**, connections cut
+  at random: the total never changes.
+- **In `db`**: a scan, a held join, a grouping and a subquery each stopped, and an `UPDATE`
+  stopped with nothing written; `depth` on 448 KiB.
+
+**Deliberate breaks**, each seen to fail a named test: the lock held across a socket write;
+transactions' numbers reused; `_server` allowed; **retry** set on a constraint; a dropped
+connection's statement left running; the flag on `Commit` ignored; an upload's credit not
+counted; a large value loaded before its length is looked at; an upload of another partition
+adopted.
+
+## 12. Build order
+
+Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt
+--check` (the first two also with `-p dbserver`) and a report. No step makes a commit.
+
+1. **The crate and its dependencies.** `stream.rs`, plain and TLS, echoing data both ways.
+   - The socket checks of section 15, run on the laptop server.
+   - *Gate, yours:* the dependency tree, what it needs to build on the PC and the laptop server,
+     and whether the root's `cargo test` still works offline. If not, the crate gets a workspace
+     and a lock file of its own.
+2. **The changes in `db`** (section 10, items 1 to 4), with their tests and the client guide.
+   - Done when a scan and a held join are no more than 2% slower, else the flag is read every
+     64 rows.
+3. **The protocol**: `protocol.rs`, `docs/sql-protocol.md`, the vectors.
+4. **Transactions over plain TCP**: sessions, workers, commits, the Rust client.
+5. **Profiles and the administrator's requests.**
+6. **Large values below the server** (section 10, item 5), with their tests, the client guide and
+   the rules files.
+   - *Gate, yours:* 4 GiB and 16 GiB on the laptop server: the commit's time, what other commits
+     wait, and the memory; and the longest upload allowed.
+7. **Large values in the server** (section 7): the messages, uploads and references.
+8. **Limits, endings and the soak.**
+9. **Measuring on the laptop server**: a point query and a one-row commit, in process and
+   through the server, by 1, 8 and 32 clients, plain and TLS.
+   - *Gate, yours:* whether any default moves.
+10. **Documentation and tidy-up.**
+
+## 13. Documentation
+
+- `docs/sql-protocol.md`, new. `docs/operations.md`: running the server, certificates,
+  profiles, stopping it for a backup.
+- `docs/client/`: section 10's calls and errors in `sql.md`, `tables.md` and `introduction.md`.
+  `docs/sqltest.md` and the script runner: the two new error variants.
+- `.claude/rules/`: `server.md`, new; `sql.md`, `tables.md`, `magoi.md`, `btree.md` and
+  `sqltest.md` for section 10. `docs/client/tables.md` says a large value is written from bytes in
+  memory, which is then no longer so.
+- `AGENTS.md`: `server.md`'s line, the dependency rule's exception, the commands and this plan's
+  entry. `docs/remaining_work.md`: its entries for this plan.
+
+## 14. Later
+
+Entered in `docs/remaining_work.md`, section 5, "The SQL server".
+
+- **Joining a remote cluster**, once its services have sockets: a public way to make a `Magoi`
+  over another connector. The server does not change.
+- **Permission groups** (section 9), and a profile changing its own password.
+- **Language libraries**, and the `sql` shell as a client of a server.
+- **Asking after a commit whose connection was lost**, by a token the client chose.
+- **Rows sent as they are read**, in place of a whole result in memory.
+- **Large values, further**: TEXT, whose bytes would be checked as UTF-8 as they come; an upload
+  taken up again after a lost connection; larger leaves for them (a 4 GiB value is about a million
+  of 4 KiB); `INSERT ... SELECT` of one without loading it; references from a join (assumption
+  16); an index on a value's first bytes (15).
+- **Statements prepared on the server.** Planning needs the parameters' values, so it would
+  save the parse alone.
+- **Listing databases**, which the system cannot do yet.
+- **The assumptions' other choices** that could be added to what is built: SCRAM (5), a
+  transaction of one statement run again by the server (7), a list of databases for each
+  profile (12).
+
+## 15. What I checked
+
+**Read:** `sql.rs`, `error.rs`, `result.rs`, `names.rs` and the reads of `exec.rs`; `magoi`'s
+pool, `local.rs` and errors; `tables`' errors, commit and `Rejection`; the `sql` and `admin`
+binaries; `transport.rs`, `wire.rs`; the client guide on transactions; `docs/operations.md`.
+
+**Run** on the development PC (Windows 11, Rust 1.100, release, single shape):
+
+| What | Result |
+| --- | --- |
+| `Tx`, `View`, `Prepared`, `ResultSet`, `sql::Error` are `Send`; `Db`, `Magoi` also `Sync` | compiles |
+| A `Tx` run on another thread, then committed | works |
+| A second commit of one unique key, from one head | `Rejection::Constraint`, by ids |
+| `begin`; with a point query; a one-row insert and commit | 2.6 us; 36 us; 763 us (medians) |
+| A round trip of 100 bytes on loopback | 17.5 us |
+| A blocked `read` whose socket another thread shuts down, the peer still open | ended after 120 s, twice |
+| `read` with a 5 ms timeout | failed with OS error 997 in 2 runs of 4, each 20 s |
+| `peek` with a 5 ms timeout, then `read` | 7,441 messages over two runs, none lost |
+| A write to a client that never reads, 500 ms timeout | ended after 517 ms |
+| Section 8's table made, written and read | works |
+| 4 GiB appended to one record, committed off the head, read back | 36 s, 2.0 s, 27 s; the same bytes; 291 MiB of memory at the peak |
+| The prototype: 4 GiB uploaded with no transaction, adopted under two keys, restarted | both the same bytes, 4.2 GB on disk in all; a transaction rolled back left nothing |
+| Statements on a row with a 300 MiB value | loaded only where the column is named |
+
+**From documentation:** PostgreSQL's protocol has one transaction block for a session (most of
+the page read), and OWASP gives 600,000 iterations for PBKDF2-HMAC-SHA256. Of `rustls` 0.23.48
+and `ring` 0.17.14, neither built: the features, the providers, `&mut self`, the 64 KiB buffer,
+PBKDF2 and secure random bytes.
+
+**Not checked:** what `ring` needs to build on either machine, and whether the workspace still
+builds offline (step 1); any of the socket behaviour on Linux; the cost of the stop flag
+(step 2); memory at 64 transactions, which is worked out from the settings; a power loss between
+an upload and its commit; `tables`' part of section 10's item 5, and a value over 4 GiB.
+
+## Assumptions
+
+**Decided by you, 3 December 2026:** the SQL server alone, with no networking between nodes;
+`rustls` allowed as a dependency; profiles kept in the database.
+
+**The first twelve confirmed by you as written**, 3 December 2026, each with its other choice:
+
+1. **A protocol of our own.** *Other choice:* PostgreSQL's, whose drivers exist, but which has
+   one transaction at a time on a connection.
+2. **The server in a crate of its own**, so that `db` keeps no dependencies. *Other choice:* a
+   module of `db`.
+3. **`ring` behind `rustls`.** *Other choice:* `aws-lc-rs`, its default, which needs CMake.
+4. **No unencrypted listener but on loopback.** *Other choice:* a flag that allows one.
+5. **The password sent inside TLS.** *Other choice:* SCRAM as well, so that the server never
+   sees it; more for each language library to build.
+6. **Each `Begin` names its database.** *Other choice:* one for the connection, at login.
+7. **The server never runs a transaction again.** *Other choice:* it does for a transaction of
+   one statement, where that is safe.
+8. **A thread for each open transaction, 64 at most.** *Other choice:* fewer threads shared by
+   more transactions, where slow statements and commits hold up the others.
+9. **Results whole in memory, 64 MiB a transaction.** *Other choice:* rows sent as they are
+   read, a larger change to the executor.
+10. **A commit whose connection is lost stays unknown to the client.** *Other choice:* section
+    14's token, kept in the server's memory for some minutes.
+11. **A disabled profile's open transactions run to their end.** *Other choice:* its connections
+    are closed at once.
+12. **Administrators are a flag until there are groups**, and every other profile can use every
+    database. *Other choice:* a list of databases for each profile now.
+
+**Added with section 7, and confirmed by you as written**, 3 December 2026:
+
+13. **An upload goes ahead of its transaction**, which then adopts it. *Other choice:* inside the
+    transaction, as I first described it: one mechanism fewer, but it is held open for the whole
+    upload, and a conflict means sending the file again.
+14. **BLOB columns alone.** *Other choice:* TEXT too.
+15. **No index over a value of more than 64 MiB**, and no upload into an indexed column, since a
+    comparison reads the value whole. *Other choice:* an index on a value's first bytes.
+16. **References only when the client asks, from a query on one table.** A plain `SELECT` gives
+    values as today. *Other choice:* joins too.
+
+## Implementation notes
+
+None yet.

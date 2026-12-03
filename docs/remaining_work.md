@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 2 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 3 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -38,11 +38,19 @@ rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
 `docs/sql-new-reads-plan.md`, 29 November to 2 December 2026), and so is
 `docs/sql-heuristics-plan.md` (section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
-in. Nothing here is
-scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
+in. Section 2 is
+what comes next; nothing else here is scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
+
+**A TCP server for SQL clients**: `docs/sql-server-plan.md`, written on 3 December 2026, not
+built. A crate of its own, `server/`, that hosts a system and runs `db::sql` for clients over a
+binary protocol: log in, begin, execute, commit or roll back, several transactions side by side
+on one connection. The user decided its reach the same day: no networking between nodes (section
+5, "Networking", stays), `rustls` allowed as a dependency of that crate, and profiles kept in the
+database. Permission groups and the language libraries are later plans. A file larger than memory is
+streamed in and out (its section 7, added at the user's request). Ten steps, three gates.
 
 **`ALTER TABLE ... ADD` and `DROP COLUMN`**: `docs/sql-alter-table-plan.md`, written on 2 December
 2026, **built, its three steps, by 3 December**. The two actions run through the SQL layer, a statement checked whole and then
@@ -432,9 +440,23 @@ later (section 5 below).
 
 ## 2. To do now
 
-None.
+**Build the TCP server for SQL clients**, `docs/sql-server-plan.md`: a near-term plan (the user,
+3 December 2026). Its sixteen assumptions are confirmed, and nothing has to be built before it.
+It starts with step 1, the crate `server/` and its TLS dependencies, which ends at a gate of the
+user's. Section 1 says what it is.
+
+**Fix the gaps in the SQL tests**, `docs/sql-test-gaps.md` (the user, 3 December 2026): a report of
+what neither the script files (`sqltests/`) nor the Rust tests (`src/sql/tests/`) cover, 47 gaps in
+its part 1, and in part 2 what only the Rust tests cover, with script cases that no longer test what
+they say (a chain-ordered join, and hops and skips on tables never analysed). Not yet a plan: one is
+to be written from it, which checks the report's expected results first. Which of the two comes
+first is the user's to say.
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of `docs/sql-server-plan.md`**, written on 3 December 2026: sixteen, each with its
+other choice, **all confirmed by the user as written the same day**. Its three decided points are in
+section 1, and what it leaves for later in section 5, "The SQL server".
 
 **The assumptions of `docs/sql-alter-table-plan.md`**. Written on 2 December 2026 with no
 question asked first, ten assumptions, each with its other choice. The three that set its reach,
@@ -920,7 +942,7 @@ section it comes from. An item several plans list is written once.
   large values' records.
 - **Removing a range of keys** in the tree, which `drop_table` and the reclaiming of a dropped
   column would use, and **streaming a large value in**, which `tables` now writes from bytes in
-  memory (table model, section 16).
+  memory (table model, section 16; planned by `docs/sql-server-plan.md`, section 7).
 - **Cloning a range of a record, `clone_range`** (partition, sections 7 and 18): the ends of
   the range fall inside leaves, so their bytes are rewritten and may need merging with their
   neighbours. **Merging inserts in the middle of a record** rests on it (append, section 12).
@@ -1004,6 +1026,25 @@ section it comes from. An item several plans list is written once.
   **servers on other machines** (single-server, section 14: a promoted system's directories are
   already one for each server), and a reconsidering of **an async runtime**, which is not
   planned (throughput, section 12).
+
+### The SQL server
+
+Left for later by `docs/sql-server-plan.md` (its section 14), which is not built yet:
+
+- **Joining a remote cluster**, once its services have sockets ("Networking", above): a public way
+  to make a `Magoi` over another connector.
+- **Permission allow and deny groups** (its section 9), and a profile changing its own password.
+- **Language libraries**, JavaScript first, and the `sql` shell as a client of a server.
+- **Asking after a commit whose connection was lost**, by a token the client chose (its assumption
+  10).
+- **Rows sent as they are read**, in place of a whole result in memory (9).
+- **Large values, further** (its section 7): TEXT, an upload taken up again after a lost connection,
+  larger leaves for them, `INSERT ... SELECT` of one without loading it, references from a join (16),
+  and an index on a value's first bytes (15).
+- **Statements prepared on the server**, which would save the parse alone.
+- **Listing databases**, which needs a list of partitions first.
+- **SCRAM** beside TLS (5), **a transaction of one statement run again by the server** (7), and **a
+  list of databases for each profile** (12).
 
 ### Client API, collections and data models
 
