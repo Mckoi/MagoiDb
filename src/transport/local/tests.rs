@@ -95,17 +95,19 @@ fn a_measured_runner_counts_frames_ticks_and_messages() {
 
 /// Answers a ping of an odd token at once, and with a second, held pong of the
 /// token plus 1000. Answers a ping of an even token after the sync point. A ping of
-/// 99 makes the next sync fail, and one of 98 makes the next sync wait until `gate`
-/// says to go on.
+/// 99 makes the next sync fail, and one of 98 makes the next sync say so on `at_gate`
+/// and wait until `gate` says to go on.
 struct Gated {
+    at_gate: mpsc::Sender<()>,
     gate: mpsc::Receiver<()>,
     fail_next: bool,
     wait_next: bool,
 }
 
 impl Gated {
-    fn new(gate: mpsc::Receiver<()>) -> Self {
+    fn new(at_gate: mpsc::Sender<()>, gate: mpsc::Receiver<()>) -> Self {
         Self {
+            at_gate,
             gate,
             fail_next: false,
             wait_next: false,
@@ -137,6 +139,7 @@ impl Service for Gated {
 
     fn sync(&mut self) -> io::Result<()> {
         if std::mem::take(&mut self.wait_next) {
+            let _ = self.at_gate.send(());
             let _ = self.gate.recv_timeout(Duration::from_secs(10));
         }
         if std::mem::take(&mut self.fail_next) {
@@ -150,8 +153,10 @@ impl Service for Gated {
 fn immediate_messages_leave_at_once_and_a_failed_sync_drops_the_held_ones() {
     let network = LocalNetwork::new();
     let server = NodeId(1);
+    let (at_gate, _) = mpsc::channel();
     let (_go, gate) = mpsc::channel();
-    let handle = network.spawn(server, Gated::new(gate), Duration::from_millis(5));
+    let service = Gated::new(at_gate, gate);
+    let handle = network.spawn(server, service, Duration::from_millis(5));
     let client = network.endpoint(NodeId(2));
 
     ping(&client, server, 1);
@@ -175,16 +180,18 @@ fn batched(settings: RunSettings) -> RunCounters {
     let network = LocalNetwork::new();
     let server = NodeId(1);
     let stats = RunStats::new();
+    let (at_gate, held) = mpsc::channel();
     let (go, gate) = mpsc::channel();
     let settings = RunSettings {
         stats: Some(stats.clone()),
         ..settings
     };
-    let handle = network.spawn_with(server, Gated::new(gate), settings);
+    let handle = network.spawn_with(server, Gated::new(at_gate, gate), settings);
     let client = network.endpoint(NodeId(2));
     ping(&client, server, 98);
-    // Long enough for the batch of 98 to reach its sync before the others come.
-    std::thread::sleep(Duration::from_millis(50));
+    // The batch of 98 is in its sync before the others come, so it holds none of them.
+    held.recv_timeout(Duration::from_secs(10))
+        .expect("the sync after 98 begins");
     for token in 0..20 {
         ping(&client, server, 2 * token);
     }

@@ -520,15 +520,33 @@ fn a_thread_blocked_outside_the_simulator_fails_the_test() {
     drop(held);
 }
 
+/// Looks at the simulation, when dropped, as a thread waiting for the turn does once a
+/// suspected thread has called nothing for long enough to count as blocked.
+struct LastLook(SimNetwork);
+
+impl Drop for LastLook {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        if state.stood_still(STALL_LOOKS + 1) {
+            state.wake();
+        }
+    }
+}
+
 /// A stopped thread in a loop that only simulated time ends, which no longer
 /// passes for it, fails the test with a report and its stack, where it would hang.
+/// That report is the one raised, however long the thread takes to panic with it.
 #[test]
 #[should_panic(expected = "it loops, calling the simulator without waiting")]
 fn a_stopped_thread_that_loops_fails_the_test() {
     let network = SimNetwork::new(SimConfig::default());
-    // Long enough that the thread makes its calls well within one look.
-    network.set_stall_limit(Duration::from_secs(1));
-    let id = network.start_thread(|a, _| {
+    network.set_stall_limit(Duration::from_millis(200));
+    // A busy machine can keep the thread from making its calls for longer than a quarter
+    // of that, and it is not blocked.
+    network.lock().blocked_limit = STALL_LIMIT;
+    let last_look = LastLook(network.clone());
+    let id = network.start_thread(move |a, _| {
+        let _last_look = last_look;
         let until = a.now().after(Duration::from_secs(3600));
         while a.now() < until {
             a.recv(Duration::from_secs(1));

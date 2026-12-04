@@ -111,7 +111,7 @@ fn a_job_reports_each_file_and_its_first_failure() {
 #[test]
 fn a_file_synced_through_its_second_handle_can_be_appended_renamed_and_replaced() {
     use std::io::Write;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
 
     let dir = crate::test_support::TempDir::new("second_handle");
     let path = dir.path().join("f.open");
@@ -123,18 +123,24 @@ fn a_file_synced_through_its_second_handle_can_be_appended_renamed_and_replaced(
         .unwrap();
     let mut sync = FileSync::open(&path, 0, true).unwrap();
     let handle = sync.handle().expect("opened with syncing on");
-    let stop = Arc::new(AtomicBool::new(false));
-    let syncer = {
-        let stop = stop.clone();
-        std::thread::spawn(move || {
-            let mut syncs = 0u64;
-            while !stop.load(Ordering::Relaxed) {
-                handle.sync_data().unwrap();
-                syncs += 1;
+    // Syncs until the test drops `ended`, and reports each sync as it ends.
+    let (report, ended) = mpsc::channel();
+    let syncer = std::thread::spawn(move || {
+        loop {
+            handle.sync_data().unwrap();
+            if report.send(()).is_err() {
+                break;
             }
-            syncs
-        })
+        }
+    });
+    // Waits for a whole sync from now on: the next to end may have begun before.
+    let synced_again = || {
+        while ended.try_recv().is_ok() {}
+        for _ in 0..2 {
+            ended.recv().expect("the syncs go on");
+        }
     };
+    synced_again();
     let mut want = Vec::new();
     for i in 0..200u32 {
         let entry = [i as u8; 300];
@@ -143,6 +149,7 @@ fn a_file_synced_through_its_second_handle_can_be_appended_renamed_and_replaced(
         sync.set_len(want.len() as u64);
         if i == 100 {
             std::fs::rename(&path, dir.path().join("f.renamed")).unwrap();
+            synced_again();
         }
     }
     assert!(sync.begin());
@@ -154,8 +161,8 @@ fn a_file_synced_through_its_second_handle_can_be_appended_renamed_and_replaced(
     drop(file);
     std::fs::remove_file(dir.path().join("f.renamed")).unwrap();
     std::fs::write(&path, b"a new file").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    stop.store(true, Ordering::Relaxed);
-    assert!(syncer.join().unwrap() > 0);
+    synced_again();
+    drop(ended);
+    syncer.join().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"a new file");
 }

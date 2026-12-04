@@ -267,9 +267,15 @@ struct State {
     /// changes hands or a thread ends. The threads waiting for the turn watch it.
     progress: u64,
     stall_limit: Duration,
+    /// How much longer a suspected thread has to call the simulator before it counts as
+    /// blocked outside it: a quarter of the stall limit, unless a test changes it.
+    blocked_limit: Duration,
     /// The thread that held the turn while the simulation stood still for the stall
     /// limit, with the calls it has made since without waiting.
     suspect: Option<(u64, u32)>,
+    /// The thread with the turn is panicking with a stall's report, which moves the
+    /// simulation on once it ends.
+    reporting: bool,
     /// The report of a stall, to raise on the test's thread.
     stall: Option<String>,
     /// The service that ran last, which a thread started through a [`SimHost`] is
@@ -340,7 +346,9 @@ impl SimNetwork {
                 planned: BTreeMap::new(),
                 progress: 0,
                 stall_limit: STALL_LIMIT,
+                blocked_limit: STALL_LIMIT / STALL_LOOKS,
                 suspect: None,
+                reporting: false,
                 stall: None,
                 acting: None,
             }),
@@ -446,7 +454,9 @@ impl SimNetwork {
     /// Sets how long, in real time, the simulation may stand still with the turn held
     /// before the run counts as stalled (see the module's documentation).
     pub(crate) fn set_stall_limit(&self, limit: Duration) {
-        self.lock().stall_limit = limit;
+        let mut state = self.lock();
+        state.stall_limit = limit;
+        state.blocked_limit = limit / STALL_LOOKS;
     }
 
     pub(crate) fn stats(&self) -> SimStats {
@@ -678,9 +688,13 @@ impl SimNetwork {
         let mut still = 0;
         let waker = state.wakers.entry(me).or_default().clone();
         while state.turn != me {
-            let look = (state.stall_limit / STALL_LOOKS).max(Duration::from_millis(1));
+            let look = if still < STALL_LOOKS {
+                state.stall_limit / STALL_LOOKS
+            } else {
+                state.blocked_limit
+            };
             let (guard, timeout) = waker
-                .wait_timeout(state, look)
+                .wait_timeout(state, look.max(Duration::from_millis(1)))
                 .unwrap_or_else(|e| e.into_inner());
             state = guard;
             if !timeout.timed_out() {
@@ -714,9 +728,11 @@ impl SimNetwork {
             return state;
         }
         let report = state.stall_report(key);
-        // The panic ends this thread, which moves the simulation on: the threads
-        // watching must not report the stall as well while the stack is taken.
+        // The panic ends this thread, which moves the simulation on. Until it does, the
+        // threads watching must not report the stall as well: naming the stack's frames
+        // can outlast a stall limit on a busy machine.
         state.moved();
+        state.reporting = true;
         drop(state);
         panic!(
             "{report}it loops, calling the simulator without waiting, at:\n{}",
@@ -910,6 +926,7 @@ impl State {
     fn moved(&mut self) {
         self.progress += 1;
         self.suspect = None;
+        self.reporting = false;
     }
 
     /// Called by a thread waiting for the turn that has looked `still` times in a row
@@ -920,7 +937,7 @@ impl State {
     /// is given the turn. True if the turn changed.
     fn stood_still(&mut self, still: u32) -> bool {
         let holder = self.turn;
-        if still < STALL_LOOKS {
+        if still < STALL_LOOKS || self.reporting {
             return false;
         }
         if still == STALL_LOOKS {
