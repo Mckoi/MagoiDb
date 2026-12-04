@@ -23,6 +23,7 @@ use super::func::AggregateFn;
 use super::{Bound, Fails};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
+use crate::sql::exec::join::held_bytes;
 
 /// A call of an aggregate, bound: what it computes, its argument over the source row
 /// (`None` for `count(*)`), whether `DISTINCT` was written inside, the collation its
@@ -108,6 +109,8 @@ pub(in crate::sql) struct State<'a> {
     real: Option<f64>,
     /// The least or the greatest value so far, for `min` and `max`.
     extreme: Option<Value>,
+    /// The bytes of the values it keeps, a `DISTINCT`'s or the extreme.
+    held: u64,
 }
 
 impl<'a> State<'a> {
@@ -124,7 +127,13 @@ impl<'a> State<'a> {
             integer: 0,
             real: None,
             extreme: None,
+            held: 0,
         }
+    }
+
+    /// The bytes of the values it keeps, as a held row's are counted.
+    pub(in crate::sql) fn held(&self) -> u64 {
+        self.held
     }
 
     /// A row of the group, for `count(*)`.
@@ -138,10 +147,11 @@ impl<'a> State<'a> {
         if value.is_null() {
             return false;
         }
-        if let Some(seen) = &mut self.seen
-            && !seen.insert(Ordered::new(vec![value.clone()], self.by, self.collations))
-        {
-            return false;
+        if let Some(seen) = &mut self.seen {
+            if !seen.insert(Ordered::new(vec![value.clone()], self.by, self.collations)) {
+                return false;
+            }
+            self.held += held_bytes(std::slice::from_ref(value));
         }
         self.count += 1;
         match (self.function, value) {
@@ -172,6 +182,7 @@ impl<'a> State<'a> {
                 };
                 if better {
                     self.extreme = Some(value.clone());
+                    self.held = held_bytes(std::slice::from_ref(value));
                 }
                 better
             }

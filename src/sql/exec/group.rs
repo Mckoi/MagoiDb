@@ -31,6 +31,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::ControlFlow;
 
+use super::join::held_bytes;
+use super::memory::Charge;
 use super::order::{Held, key_values};
 use super::{Factor, Input, Limits, bounds, by_id, get, input_rows, keeps, no_row, outputs};
 use crate::magoi::Connector;
@@ -81,8 +83,9 @@ pub(super) fn query<C: Connector>(
         Some(by) => Tail::Distinct {
             by,
             found: BTreeMap::new(),
+            charge: Charge::new(env),
         },
-        None => Tail::Sort(Held::new(order, env.collations, *window)),
+        None => Tail::Sort(Held::new(order, env, *window)),
     };
     let stage = Stage { output, order, env };
     match group {
@@ -354,6 +357,7 @@ fn hopped<C: Connector>(
     );
     let (mut from, mut to) = (hops.range.from.clone(), hops.range.to.clone());
     let mut kept: Vec<Vec<Value>> = Vec::new();
+    let mut charge = Charge::new(env);
     let budget = hops.budget;
     // Under the tests' one-row budget, a grouping of more than one group gives up.
     #[cfg(test)]
@@ -439,8 +443,10 @@ fn hopped<C: Connector>(
         let mut grouped = shown.unwrap_or(row);
         grouped.extend(values);
         if in_map_order {
+            charge.take_row(&grouped);
             kept.push(grouped);
         } else if keeps(group.having.as_ref(), &grouped, env)? {
+            charge.take_row(&grouped);
             kept.push(grouped);
             if hops.stop.is_some_and(|stop| kept.len() as u64 >= stop) {
                 break;
@@ -649,6 +655,7 @@ fn groups_in_order<'a, C: Connector>(
     let by: Vec<Option<String>> = group.keys.iter().map(|k| k.collation.clone()).collect();
     let mut current: Option<(Ordered<'_>, Gathered<'a>)> = None;
     let mut kept: Vec<Vec<Value>> = Vec::new();
+    let mut charge = Charge::new(env);
     let (mut seen, mut gave_up, mut full) = (0u64, false, false);
     super::read(
         tx,
@@ -666,6 +673,7 @@ fn groups_in_order<'a, C: Connector>(
                 {
                     let ended = ended.ended()?;
                     if keeps(group.having.as_ref(), &ended, env)? {
+                        charge.take_row(&ended);
                         kept.push(ended);
                         if kept.len() as u64 == wanted {
                             full = true;
@@ -680,7 +688,7 @@ fn groups_in_order<'a, C: Connector>(
                 match &mut current {
                     Some((_, gathered)) => gathered.take(group, &args, row, false),
                     None => {
-                        let mut gathered = Gathered::begun(group, collations);
+                        let mut gathered = Gathered::begun(group, &keys.values, env);
                         gathered.take(group, &args, row, true);
                         current = Some((keys, gathered));
                     }
@@ -724,6 +732,7 @@ enum Tail<'a> {
     Distinct {
         by: &'a [Option<String>],
         found: BTreeMap<Ordered<'a>, Vec<Value>>,
+        charge: Charge<'a>,
     },
 }
 
@@ -731,12 +740,21 @@ impl<'a> Tail<'a> {
     /// Takes `row`, a source row or a group row.
     fn take(&mut self, stage: &Stage<'a>, row: Vec<Value>) -> Result<(), Error> {
         match self {
-            Tail::Sort(held) => held.push(key_values(stage.order, &row, stage.env)?, row),
-            Tail::Distinct { by, found } => {
+            Tail::Sort(held) => {
+                // The groups are all made before the first is taken.
+                if stage.env.subqueries.stopped() {
+                    return super::stopped();
+                }
+                held.push(key_values(stage.order, &row, stage.env)?, row);
+            }
+            Tail::Distinct { by, found, charge } => {
                 let made = outputs(stage.output, &row, stage.env)?;
                 let collations = stage.env.collations;
                 if let Entry::Vacant(slot) = found.entry(Ordered::new(made, by, collations)) {
-                    slot.insert(key_values(stage.order, &row, stage.env)?);
+                    let keys = key_values(stage.order, &row, stage.env)?;
+                    charge.take_row(&slot.key().values);
+                    charge.take_row(&keys);
+                    slot.insert(keys);
                 }
             }
         }
@@ -747,17 +765,26 @@ impl<'a> Tail<'a> {
     /// the order of the result's columns), cut to `window`.
     fn finish(self, stage: &Stage<'a>, window: Option<Window>) -> Result<Vec<Vec<Value>>, Error> {
         match self {
-            Tail::Sort(held) => held
-                .into_window()
-                .iter()
-                .map(|row| outputs(stage.output, row, stage.env))
-                .collect(),
-            Tail::Distinct { found, .. } => {
-                let mut held = Held::new(stage.order, stage.env.collations, window);
+            Tail::Sort(held) => {
+                // Every result row is made before the first is given: each group row is let go
+                // of as its own is made, and those made are counted.
+                let mut charge = Charge::new(stage.env);
+                (held.window_rows(stage.env)?.into_iter())
+                    .map(|row| {
+                        let made = outputs(stage.output, &row, stage.env)?;
+                        charge.take_row(&made);
+                        Ok(made)
+                    })
+                    .collect()
+            }
+            Tail::Distinct { found, charge, .. } => {
+                // The sort counts each row as it takes it.
+                drop(charge);
+                let mut held = Held::new(stage.order, stage.env, window);
                 for (result, keys) in found {
                     held.push(keys, result.values);
                 }
-                Ok(held.into_window())
+                held.window_rows(stage.env)
             }
         }
     }
@@ -767,16 +794,22 @@ impl<'a> Tail<'a> {
 struct Gathered<'a> {
     row: Vec<Value>,
     states: Vec<State<'a>>,
+    /// The bytes of the group's keys, its row and its states, and of what those keep.
+    charge: Charge<'a>,
 }
 
 impl<'a> Gathered<'a> {
-    /// A group of `group` begun, of no row yet.
-    fn begun(group: &'a Group, collations: &'a crate::model::tables::Collations) -> Self {
+    /// A group of `group` begun, of no row yet, its keys' values `keys`.
+    fn begun(group: &'a Group, keys: &[Value], env: &Env<'a>) -> Self {
+        let states: Vec<State<'a>> = (group.aggregates.iter())
+            .map(|aggregate| State::new(aggregate, env.collations))
+            .collect();
+        let mut charge = Charge::new(env);
+        charge.take(|| held_bytes(keys) + size_of_val(&states[..]) as u64);
         Gathered {
             row: Vec::new(),
-            states: (group.aggregates.iter())
-                .map(|aggregate| State::new(aggregate, collations))
-                .collect(),
+            states,
+            charge,
         }
     }
 
@@ -787,7 +820,15 @@ impl<'a> Gathered<'a> {
         let mut shown = first;
         for (i, (state, arg)) in self.states.iter_mut().zip(args).enumerate() {
             let extreme = match arg {
-                Some(value) => state.take(value),
+                Some(value) => {
+                    let held = state.held();
+                    let extreme = state.take(value);
+                    if state.held() != held {
+                        self.charge.give(|| held);
+                        self.charge.take(|| state.held());
+                    }
+                    extreme
+                }
                 None => {
                     state.take_row();
                     false
@@ -798,6 +839,8 @@ impl<'a> Gathered<'a> {
             }
         }
         if shown {
+            self.charge.give(|| held_bytes(&self.row));
+            self.charge.take_row(&row);
             self.row = row;
         }
     }
@@ -841,7 +884,10 @@ fn groups<'a, C: Connector>(
         let keys = key_values(&group.keys, &row, env)?;
         let args = arguments(group, &row, env)?;
         let (gathered, first) = match found.entry(Ordered::new(keys, &by, collations)) {
-            Entry::Vacant(slot) => (slot.insert(Gathered::begun(group, collations)), true),
+            Entry::Vacant(slot) => {
+                let begun = Gathered::begun(group, &slot.key().values, env);
+                (slot.insert(begun), true)
+            }
             Entry::Occupied(slot) => (slot.into_mut(), false),
         };
         gathered.take(group, &args, row, first);
@@ -849,7 +895,7 @@ fn groups<'a, C: Connector>(
     })?;
     if found.is_empty() && group.keys.is_empty() {
         // With no `GROUP BY`, one group even of no rows: it shows no row.
-        let mut gathered = Gathered::begun(group, collations);
+        let mut gathered = Gathered::begun(group, &[], env);
         gathered.row = vec![Value::Null; input.width()];
         found.insert(Ordered::new(Vec::new(), &by, collations), gathered);
     }

@@ -11,7 +11,8 @@
 //! - **The matcher** goes through the value once, keeping the place of the last `%` and
 //!   where the value stood then, and goes back there when a later part fails: it does
 //!   not recurse, and its work is bounded by the length of the value times the length of
-//!   the pattern.
+//!   the pattern. One `LIKE` can run for hours so, and no row passes meanwhile: every
+//!   [`STEPS`] it asks whether it is to stop (`docs/sql-stop-plan.md`, section 4).
 //! - **The stem** is the pattern's literals before its first wildcard: what an index
 //!   reads (`plan/index.rs`).
 
@@ -19,9 +20,14 @@ use std::cmp::Ordering;
 
 use sqlparse::Span;
 
+use super::eval::Env;
 use super::{Bound, Fails};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
+
+/// How many steps the matcher takes between two looks at whether it is to stop, and so the
+/// most a `LIKE` of constants takes while a plan is made.
+pub(in crate::sql) const STEPS: u64 = 65_536;
 
 /// A part of a pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,27 +116,39 @@ pub(in crate::sql) fn stem(parts: &[Part]) -> String {
 
 /// Whether `value` matches the pattern `parts`, a literal compared with a character of
 /// the value in the collation named `collation`: two equal code points match without
-/// the collation being asked. `None` if the set has no collation of that name.
-pub(in crate::sql) fn matches(
+/// the collation being asked. `Err` with the evaluation error's `what` if the set has no
+/// collation of that name, and for a match that `stopped` ends.
+fn matches(
     value: &str,
     parts: &[Part],
     collation: &str,
     collations: &Collations,
-) -> Option<bool> {
+    stopped: impl Fn() -> bool,
+) -> Result<bool, &'static str> {
     let value: Vec<char> = value.chars().collect();
-    let equal = |p: char, v: char| -> Option<bool> {
+    let equal = |p: char, v: char| -> Result<bool, &'static str> {
         if p == v {
-            return Some(true);
+            return Ok(true);
         }
         let (mut a, mut b) = ([0; 4], [0; 4]);
         let (a, b) = (&*p.encode_utf8(&mut a), &*v.encode_utf8(&mut b));
-        Some(collations.compare_text(collation, a, b)? == Ordering::Equal)
+        match collations.compare_text(collation, a, b) {
+            Some(o) => Ok(o == Ordering::Equal),
+            None => Err("values that do not compare"),
+        }
     };
     // `i` the place in the value, `p` in the pattern; `back`, after a `%`, the part
     // after it and the place in the value it now stands for.
     let (mut i, mut p) = (0, 0);
     let mut back: Option<(usize, usize)> = None;
+    let mut steps = 0u64;
     while i < value.len() {
+        steps += 1;
+        if steps.is_multiple_of(STEPS) && stopped() {
+            // Under a flag the statement's error is `Error::Stopped`, whatever this says: it
+            // is read where a plan is made, of a `LIMIT` or a `DEFAULT`.
+            return Err("a `LIKE` too long to evaluate while the statement is planned");
+        }
         let step = match parts.get(p) {
             Some(Part::Any) => {
                 back = Some((p + 1, i));
@@ -148,13 +166,13 @@ pub(in crate::sql) fn matches(
         }
         // Go back to the last `%`, which now takes one more character.
         let Some((after, at)) = back else {
-            return Some(false);
+            return Ok(false);
         };
         p = after;
         i = at + 1;
         back = Some((after, at + 1));
     }
-    Some(parts[p..].iter().all(|part| *part == Part::Any))
+    Ok(parts[p..].iter().all(|part| *part == Part::Any))
 }
 
 /// What a `LIKE` gives for `value` and a pattern read into `parts`: `None` for a NULL
@@ -163,15 +181,17 @@ pub(in crate::sql) fn run(
     value: &Value,
     parts: &[Part],
     collation: &str,
-    collations: &Collations,
+    env: &Env<'_>,
     span: Span,
 ) -> Fails<Option<bool>> {
     let Some(value) = text(value, span)? else {
         return Ok(None);
     };
-    match matches(value, parts, collation, collations) {
-        Some(m) => Ok(Some(m)),
-        None => Err(evaluation("values that do not compare", span)),
+    match matches(value, parts, collation, env.collations, || {
+        env.subqueries.stopped()
+    }) {
+        Ok(m) => Ok(Some(m)),
+        Err(what) => Err(evaluation(what, span)),
     }
 }
 
@@ -184,7 +204,7 @@ pub(in crate::sql) fn read_and_run(
     pattern: &Value,
     escape: Option<&Value>,
     collation: &str,
-    collations: &Collations,
+    env: &Env<'_>,
     span: Span,
 ) -> Fails<Option<bool>> {
     let (Some(_), Some(p)) = (text(value, span)?, text(pattern, span)?) else {
@@ -198,7 +218,7 @@ pub(in crate::sql) fn read_and_run(
         None => None,
     };
     let parts = read(p, e).map_err(|what| evaluation(what, span))?;
-    run(value, &parts, collation, collations, span)
+    run(value, &parts, collation, env, span)
 }
 
 /// The text of a TEXT value, `None` for NULL.

@@ -34,6 +34,12 @@
 //! arm run here in turn, in the compound's environment, a plain `UNION`'s rows given
 //! once, then its tail.
 //!
+//! **Stopping** (`docs/sql-stop-plan.md`, section 4). A statement's flag is looked at by the
+//! tree, at every block read and edit, and here where rows pass that read none: each row a
+//! filter tries ([`keeps`]), every 64 a join tries, each result row made ([`outputs`]), and
+//! the end of a sort. What ends early is an error like any other; `sql::execute_with` gives it as
+//! `Error::Stopped`.
+//!
 //! **Subqueries** (`docs/sql-subqueries-plan.md`, section 15) are run by the [`Runner`]
 //! of [`subquery`], one a statement, made before its first read and dropped before a
 //! write's batch call; every evaluation here takes its [`Env`]. A read whose ranges are
@@ -42,6 +48,7 @@
 
 mod group;
 pub(super) mod join;
+pub(super) mod memory;
 pub(super) mod order;
 pub(super) mod subquery;
 mod union;
@@ -59,8 +66,10 @@ use super::plan::{
     Skipped, Source, Step, Target, Window,
 };
 use super::{Error, ResultSet};
-use crate::magoi::{self, Connector, RecordKey};
+use crate::magoi::{self, BTreeError, Connector, RecordKey, StopReason};
 use crate::model::tables::{self, Chosen, Table, TableDef, Tx, Value};
+use join::held_bytes;
+use memory::{Charge, Memory, Most};
 use std::sync::Arc;
 use subquery::Runner;
 
@@ -109,7 +118,21 @@ impl From<u64> for Factor {
 /// read again for each outer row in place of held.
 pub(super) const HOLD_BYTES: u64 = 64 << 20;
 
-/// Runs `plan` on `tx`.
+/// Runs `plan` on `tx`, its rows and its result within `most`.
+pub(super) fn run_within<C: Connector>(
+    tx: &mut Tx<C>,
+    plan: Plan,
+    most: Most,
+) -> Result<ResultSet, Error> {
+    let limits = Limits {
+        factor: Factor::Measured,
+        budget: HOLD_BYTES,
+    };
+    run_in(tx, plan, limits, most)
+}
+
+/// Runs `plan` on `tx`, for the tests.
+#[cfg(test)]
 pub(super) fn run<C: Connector>(tx: &mut Tx<C>, plan: Plan) -> Result<ResultSet, Error> {
     run_with(tx, plan, Factor::Measured)
 }
@@ -117,6 +140,7 @@ pub(super) fn run<C: Connector>(tx: &mut Tx<C>, plan: Plan) -> Result<ResultSet,
 /// Runs `plan` on `tx`, with `factor` in place of the table's length's: for the tests,
 /// which read by id always with 0 and by a walk always with `u64::MAX`, and as before the
 /// heuristics plan with [`WALK_FACTOR`].
+#[cfg(test)]
 pub(super) fn run_with<C: Connector>(
     tx: &mut Tx<C>,
     plan: Plan,
@@ -127,6 +151,7 @@ pub(super) fn run_with<C: Connector>(
 
 /// [`run_with`], with `budget` in place of [`HOLD_BYTES`]: for the tests, which read
 /// every later table of a join again with 0 and hold every one with `u64::MAX`.
+#[cfg(test)]
 pub(super) fn run_held<C: Connector>(
     tx: &mut Tx<C>,
     plan: Plan,
@@ -134,12 +159,21 @@ pub(super) fn run_held<C: Connector>(
     budget: u64,
 ) -> Result<ResultSet, Error> {
     let factor = factor.into();
+    run_in(tx, plan, Limits { factor, budget }, Most::ANY)
+}
+
+fn run_in<C: Connector>(
+    tx: &mut Tx<C>,
+    plan: Plan,
+    limits: Limits,
+    most: Most,
+) -> Result<ResultSet, Error> {
+    let factor = limits.factor;
     if plan.1 != Explain::No {
         // `EXPLAIN` or `EXPLAIN ESTIMATE`: the text of the plan, and nothing run.
         let estimates = plan.1 == Explain::Estimate;
         return Ok(super::explain::result(&plan.0, estimates));
     }
-    let limits = Limits { factor, budget };
     match plan.0 {
         Node::CreateTable {
             name,
@@ -166,9 +200,7 @@ pub(super) fn run_held<C: Connector>(
             Ok(ResultSet::empty())
         }
         Node::Analyze { tables } => {
-            for table in &tables {
-                tx.analyze(table)?;
-            }
+            tx.analyze_all(&tables)?;
             Ok(ResultSet::empty())
         }
         Node::AlterTable(alter) => {
@@ -179,10 +211,10 @@ pub(super) fn run_held<C: Connector>(
             Ok(ResultSet::empty())
         }
         node @ (Node::Query { .. } | Node::Join { .. } | Node::Union(_)) => {
-            let runner = Runner::new(tx, limits);
-            query(tx, &node, &runner.env(), limits)
+            let runner = Runner::new(tx, limits, most.memory);
+            query(tx, &node, &runner.env(), limits, most.result)
         }
-        Node::Insert { table, rows } => insert(tx, &table.0, rows, limits),
+        Node::Insert { table, rows } => insert(tx, &table.0, rows, limits, most.memory),
         Node::Update {
             table,
             access,
@@ -199,7 +231,7 @@ pub(super) fn run_held<C: Connector>(
                 order: &order,
                 window,
             };
-            update(tx, &table, &read, &set, limits)
+            update(tx, &table, &read, &set, limits, most.memory)
         }
         Node::Delete {
             table,
@@ -216,61 +248,76 @@ pub(super) fn run_held<C: Connector>(
                 order: &order,
                 window,
             };
-            delete(tx, &table, &read, limits)
+            delete(tx, &table, &read, limits, most.memory)
         }
         Node::Nothing => Ok(ResultSet::empty()),
     }
 }
 
 /// An `INSERT`: every row gathered, each value evaluated or the source query run
-/// whole, every subquery of either run, and then one `Tx::insert_rows`.
+/// whole, every subquery of either run, and then one `Tx::insert_rows`; `most` the most
+/// bytes its rows may take while they are gathered.
 fn insert<C: Connector>(
     tx: &mut Tx<C>,
     table: &Table,
     rows: Rows,
     limits: Limits,
+    most: u64,
 ) -> Result<ResultSet, Error> {
-    let runner = Runner::new(tx, limits);
+    let runner = Runner::new(tx, limits, most);
     let env = runner.env();
+    let mut held = Charge::new(&env);
+    // A row counted, and a look at the flag: making a row need read nothing that looks.
+    let mut counted = |row: Vec<Value>| {
+        held.take_row(&row);
+        match env.subqueries.stopped() {
+            true => stopped(),
+            false => Ok(row),
+        }
+    };
     let gathered: Vec<Vec<Value>> = match rows {
         Rows::Values(rows) => rows
             .iter()
             .map(|row| {
-                row.iter()
+                let row = row
+                    .iter()
                     .map(|value| match eval(value, &[], &env) {
                         Ok(value) => Ok(value.into_owned()),
                         Err(err) => Err(*err),
                     })
-                    .collect::<Result<_, _>>()
+                    .collect::<Result<Vec<Value>, Error>>()?;
+                counted(row)
             })
-            .collect::<Result<_, _>>()?,
+            .collect::<Result<_, Error>>()?,
         Rows::Query {
             query: node,
             places,
         } => {
-            let result = query(tx, &node, &env, limits)?;
+            let result = query(tx, &node, &env, limits, u64::MAX)?;
             result
                 .into_rows()
                 .into_iter()
                 .map(|mut row| {
-                    places
+                    let row = places
                         .iter()
                         .map(|place| match place {
                             Some(i) => std::mem::replace(&mut row[*i], Value::Null),
                             None => Value::Null,
                         })
-                        .collect()
+                        .collect();
+                    counted(row)
                 })
-                .collect()
+                .collect::<Result<_, Error>>()?
         }
     };
+    drop(held);
     drop(runner);
     tx.insert_rows(table, &gathered)?;
     Ok(ResultSet::changed(gathered.len() as u64))
 }
 
 /// What a run is given in place of the defaults: the factor of the two reads, and the
-/// bytes a join's held tables may take.
+/// bytes a join's held tables may take. The caller's `sql::Limits` come as [`Most`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
     pub(super) factor: Factor,
@@ -386,8 +433,17 @@ fn taken<C: Connector>(
 /// beside another conjunct. Under any other form an `AND` goes on past a NULL (`NULL AND
 /// FALSE` is FALSE); a filter asks only whether it is TRUE. Every filter of the executor
 /// is tested here: a `WHERE`, a step's `filter` and `joining`, a fill's `before` and
-/// `after`, a `HAVING`.
+/// `after`, a `HAVING`. It looks at the statement's flag, with no filter too.
 fn keeps(filter: Option<&Bound>, row: &[Value], env: &Env<'_>) -> Result<bool, Error> {
+    if env.subqueries.stopped() {
+        return stopped();
+    }
+    passes(filter, row, env)
+}
+
+/// [`keeps`] without its look at the flag: for a join's rows, which look at it themselves,
+/// every so many ([`join::LOOK_ROWS`]).
+fn passes(filter: Option<&Bound>, row: &[Value], env: &Env<'_>) -> Result<bool, Error> {
     match filter {
         Some(Bound::Logical {
             op: LogicalOp::And,
@@ -409,6 +465,14 @@ fn keeps(filter: Option<&Bound>, row: &[Value], env: &Env<'_>) -> Result<bool, E
         Some(filter) => is_true(filter, row, env).map_err(|e| *e),
         None => Ok(true),
     }
+}
+
+/// What a statement whose flag is set fails with here, as the tree does: `sql::execute_with`
+/// gives it, with the reason, as `Error::Stopped`. A whole result, so that the frames that
+/// return it, some of them under every level of subqueries, hold no slot for an error.
+#[cold]
+fn stopped<T>() -> Result<T, Error> {
+    Err(Error::Db(magoi::Error::Tree(BTreeError::Stopped)))
 }
 
 /// [`keeps`] of a conjunct that is an `AND`: its operands in turn, each `AND` among them
@@ -434,29 +498,38 @@ fn keeps_nested(conjunct: &Bound, row: &[Value], env: &Env<'_>) -> Result<bool, 
 }
 
 /// An `UPDATE`: for each row it takes, its id and each assignment's value, evaluated
-/// against the row as read, every subquery run; then one `Tx::update_rows`.
+/// against the row as read, every subquery run; then one `Tx::update_rows`; `most` the most
+/// bytes its values may take while they are gathered.
 fn update<C: Connector>(
     tx: &mut Tx<C>,
     Target(table, named): &Target,
     read: &Read<'_>,
     set: &[(String, Bound)],
     limits: Limits,
+    most: u64,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
     let source = Source::Table(table.clone(), named.clone());
-    let runner = Runner::new(tx, limits);
+    let runner = Runner::new(tx, limits, most);
     let env = runner.env();
+    let mut held = Charge::new(&env);
     taken(tx, &source, read, &env, |id, row| {
-        let values = set
+        let values: Vec<Value> = set
             .iter()
             .map(|(_, value)| match eval(value, &row, &env) {
                 Ok(value) => Ok(value.into_owned()),
                 Err(err) => Err(*err),
             })
             .collect::<Result<_, Error>>()?;
+        held.take_row(&values);
+        // The rows of a tail are read before the first is updated.
+        if env.subqueries.stopped() {
+            return stopped();
+        }
         gathered.push((id.expect("a table's rows have ids"), values));
         Ok(ControlFlow::Continue(()))
     })?;
+    drop(held);
     drop(runner);
     let columns: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
     tx.update_rows(table, &columns, &gathered)?;
@@ -464,16 +537,18 @@ fn update<C: Connector>(
 }
 
 /// A `DELETE`: the id of each row it takes, every subquery run; then one
-/// `Tx::delete_rows`.
+/// `Tx::delete_rows`; `most` the most bytes the rows its tail and its subqueries hold may
+/// take.
 fn delete<C: Connector>(
     tx: &mut Tx<C>,
     Target(table, named): &Target,
     read: &Read<'_>,
     limits: Limits,
+    most: u64,
 ) -> Result<ResultSet, Error> {
     let mut gathered = Vec::new();
     let source = Source::Table(table.clone(), named.clone());
-    let runner = Runner::new(tx, limits);
+    let runner = Runner::new(tx, limits, most);
     taken(tx, &source, read, &runner.env(), |id, _row| {
         gathered.push(id.expect("a table's rows have ids"));
         Ok(ControlFlow::Continue(()))
@@ -484,20 +559,31 @@ fn delete<C: Connector>(
 }
 
 /// A query, `node`, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`]: the rows
-/// of its source it takes, each made from its outputs, in `env`. A query that fails gives no rows: the
-/// error is the result.
+/// of its source it takes, each made from its outputs, in `env`, no more than `most` bytes of
+/// them. A query that fails gives no rows: the error is the result.
 fn query<C: Connector>(
     tx: &Tx<C>,
     node: &Node,
     env: &Env<'_>,
     limits: Limits,
+    most: u64,
 ) -> Result<ResultSet, Error> {
     let mut rows = Vec::new();
+    let mut held = Charge::new(env);
+    let length = Memory::of(tx.stop_flag(), most, StopReason::ResultTooLong);
     query_each(tx, node, env, limits, |row| {
+        held.take_row(&row);
+        if let Some(length) = &length {
+            length.take(held_bytes(&row));
+        }
         rows.push(row);
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(result_of(node.output(), rows))
+    // The row past a limit can be the last, with nothing after it that looks at the flag.
+    match env.subqueries.stopped() {
+        true => stopped(),
+        false => Ok(result_of(node.output(), rows)),
+    }
 }
 
 /// The result rows of `node`, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`],
@@ -582,6 +668,10 @@ pub(super) fn query_each<C: Connector>(
 
 /// The outputs of `row`, a result row.
 fn outputs(output: &[Output], row: &[Value], env: &Env<'_>) -> Result<Vec<Value>, Error> {
+    // The window's rows are made after the last is read.
+    if env.subqueries.stopped() {
+        return stopped();
+    }
     output
         .iter()
         .map(|o| match eval(&o.value, row, env) {
@@ -639,7 +729,17 @@ fn read<C: Connector>(
             Access::Index {
                 index, ranges, ids, ..
             },
-        ) => read_index(tx, (table, alias), index, ranges, *ids, factor, None, each)?,
+        ) => read_index(
+            tx,
+            env,
+            (table, alias),
+            index,
+            ranges,
+            *ids,
+            factor,
+            None,
+            each,
+        )?,
         (
             Source::Table(table, alias),
             Access::Made {
@@ -648,9 +748,17 @@ fn read<C: Connector>(
         ) => match made(tx, table, index, values, &[], env)? {
             Made::Nothing => {}
             Made::Scan => scan(tx, (table, alias), each)?,
-            Made::Ranges(ranges) => {
-                read_index(tx, (table, alias), index, &ranges, *ids, factor, None, each)?
-            }
+            Made::Ranges(ranges) => read_index(
+                tx,
+                env,
+                (table, alias),
+                index,
+                &ranges,
+                *ids,
+                factor,
+                None,
+                each,
+            )?,
         },
         // Handed on whole, by reference, so that this frame holds no slot of it.
         (Source::Table(table, alias), Access::Merged(merged)) => {
@@ -875,6 +983,7 @@ pub(super) fn merged_ids<C: Connector>(
 /// before anything is done with them.
 pub(super) fn read_passing<C: Connector>(
     tx: &Tx<C>,
+    env: &Env<'_>,
     source: &Source,
     access: &Access,
     factor: Factor,
@@ -895,6 +1004,7 @@ pub(super) fn read_passing<C: Connector>(
             },
         ) => read_index(
             tx,
+            env,
             (table, alias),
             index,
             ranges,
@@ -956,6 +1066,7 @@ pub(super) fn made<C: Connector>(
 #[allow(clippy::too_many_arguments)]
 fn read_index<C: Connector>(
     tx: &Tx<C>,
+    env: &Env<'_>,
     (table, alias): (&Table, &As),
     index: &str,
     ranges: &[Range],
@@ -966,7 +1077,7 @@ fn read_index<C: Connector>(
 ) -> Result<(), Error> {
     let fetch = Fetch::of(table, alias);
     if let Some(alone) = fetch.alone(index) {
-        return read_alone(tx, (&fetch, alone), ranges, ids, passed, each);
+        return read_alone(tx, env, (&fetch, alone), ranges, ids, passed, each);
     }
     if let Ids::InIndexOrder | Ids::InReverseOrder = ids {
         let backward = ids == Ids::InReverseOrder;
@@ -1030,6 +1141,10 @@ fn read_index<C: Connector>(
     }
 }
 
+/// An entry of an index read alone, held to be sorted: its row's id, its first column's value
+/// where its slot gives it, and its range.
+pub(super) type Entry = (u64, Option<Value>, usize);
+
 /// The rows of the ranges of an index read alone (`docs/sql-new-reads-plan.md`, section 14),
 /// each made from its entry and its range, its row read only where they do not give a column
 /// named ([`Fetch::entry_row`]): in the index's order, or its reverse, as `ids` says; else
@@ -1039,6 +1154,7 @@ fn read_index<C: Connector>(
 #[inline(never)]
 fn read_alone<C: Connector>(
     tx: &Tx<C>,
+    env: &Env<'_>,
     (fetch, alone): (&Fetch<'_>, &Alone),
     ranges: &[Range],
     ids: Ids,
@@ -1073,12 +1189,14 @@ fn read_alone<C: Connector>(
         }
         return Ok(());
     }
-    let mut gathered: Vec<(u64, Option<Value>, usize)> = Vec::new();
+    let mut gathered: Vec<Entry> = Vec::new();
+    let mut charge = Charge::new(env);
     for (r, range) in ranges.iter().enumerate() {
         let (from, to) = bounds(range);
         for entry in tx.index_entries(table, index, from, to)? {
             let (id, first) = entry?;
             if !passed(id) {
+                charge.take(|| size_of::<Entry>() as u64);
                 gathered.push((id, first, r));
             }
         }
@@ -1411,60 +1529,19 @@ pub(super) mod note {
     /// A row read by its id.
     pub(super) fn by_id() {
         #[cfg(test)]
-        {
-            BY_ID.with(|n| n.set(n.get() + 1));
-            tick();
-        }
+        BY_ID.with(|n| n.set(n.get() + 1));
     }
 
     /// A row `Tx::rows` gave.
     pub(super) fn walked() {
         #[cfg(test)]
-        {
-            WALKED.with(|n| n.set(n.get() + 1));
-            tick();
-        }
+        WALKED.with(|n| n.set(n.get() + 1));
     }
 
     /// A run of a subquery (`docs/sql-subqueries-plan.md`, section 7).
     pub(super) fn run() {
         #[cfg(test)]
-        {
-            RUNS.with(|n| n.set(n.get() + 1));
-            tick();
-        }
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
-        static TICKS: Cell<u32> = const { Cell::new(0) };
-    }
-
-    /// What a read past this thread's deadline panics with (`tests/costs.rs`' cap on a way).
-    #[cfg(test)]
-    pub(in crate::sql) struct Stopped;
-
-    /// Sets this thread's deadline, `None` for none: past it, a row read by id or walked, an
-    /// index's entry read alone or a subquery's run panics with [`Stopped`], the clock read
-    /// every 64 of them.
-    #[cfg(test)]
-    pub(in crate::sql) fn stop_at(deadline: Option<std::time::Instant>) {
-        DEADLINE.set(deadline);
-        TICKS.set(0);
-    }
-
-    #[cfg(test)]
-    fn tick() {
-        let Some(deadline) = DEADLINE.get() else {
-            return;
-        };
-        let ticks = TICKS.get().wrapping_add(1);
-        TICKS.set(ticks);
-        if ticks.is_multiple_of(64) && std::time::Instant::now() > deadline {
-            DEADLINE.set(None);
-            std::panic::panic_any(Stopped);
-        }
+        RUNS.with(|n| n.set(n.get() + 1));
     }
 
     /// The runs of subqueries since the last call, on this thread.
@@ -1493,10 +1570,7 @@ pub(super) mod note {
     /// so that those mean what they did.
     pub(super) fn entry() {
         #[cfg(test)]
-        {
-            ENTRIES.with(|n| n.set(n.get() + 1));
-            tick();
-        }
+        ENTRIES.with(|n| n.set(n.get() + 1));
     }
 
     /// The entries of indexes read alone made rows since the last call, on this thread.

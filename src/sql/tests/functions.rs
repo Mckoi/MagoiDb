@@ -820,3 +820,27 @@ fn a_call_in_every_place() {
         err => panic!("{err:?}"),
     }
 }
+
+/// A long set of characters trims as a short one does, and in time that grows with the two
+/// lengths' sum: nothing stops a call part way (`docs/sql-stop-plan.md`, section 7).
+#[test]
+fn trim_of_a_long_set_of_characters() {
+    let (_c, _magoi, db) = setup("functions_long_trim");
+    let mut tx = db.begin().unwrap();
+    let long = "b".repeat(400_000);
+    let params = Params::positional([
+        Value::text(format!("{long}é€ab{long}")),
+        Value::text("a".repeat(400_000) + "éb"),
+    ]);
+    for (function, left) in [
+        ("trim", "€".to_string()),
+        ("ltrim", format!("€ab{long}")),
+        ("rtrim", format!("{long}é€")),
+    ] {
+        let text = format!("SELECT {function}(?, ?) FROM one");
+        assert!(
+            query_with(&mut tx, &text, &params) == [[Value::text(left)]],
+            "{function}"
+        );
+    }
+}

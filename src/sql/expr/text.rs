@@ -122,7 +122,17 @@ pub(super) fn trim(
         Some(chars) => text(chars, span)?,
         None => " ",
     };
-    let gone = |c: char| chars.contains(c);
+    // A long `chars` is searched sorted: asked of each character of a long `s` as it is, the
+    // two would take the product of their lengths, hours that nothing stops.
+    let mut sorted = Vec::new();
+    if chars.len() > 64 {
+        sorted.extend(chars.chars());
+        sorted.sort_unstable();
+    }
+    let gone = |c: char| match sorted.is_empty() {
+        true => chars.contains(c),
+        false => sorted.binary_search(&c).is_ok(),
+    };
     let mut out = s;
     if start {
         out = out.trim_start_matches(gone);

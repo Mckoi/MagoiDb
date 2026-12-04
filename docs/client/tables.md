@@ -13,7 +13,7 @@ The rustdoc in `src/model/tables.rs` and `src/model/tables/` is the reference fo
 call. `docs/table-model-plan.md` is the design, with the measurements.
 
 Every snippet here was compiled and run as written on a local system, on 21 November
-2026 and, for section 6's, on 22 November 2026. The rows of the two-client tables in
+2026, section 6's on 22 November, and that of `stoppable` on 4 December. The rows of the two-client tables in
 sections 6 and 8 are run by the tests in `src/model/tables/tests/`, on a simulated
 cluster. Not run: a lease that ends in doubt, a merge that passes its time limit, and
 loading a million rows by inserts (the "hours" in section 7 is worked out from the
@@ -118,7 +118,7 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `DuplicateRows { index, first, second }` | Two rows of a batch would hold one key of the unique index, at these positions in the batch, counted from 0: `second` is the first row whose key an earlier row would hold, and `first` the earliest of those. |
 | `NoRow`, `RowTwice`, `LastVersion` | No such row; a batch that names a row twice; a row written 4 billion times. |
 | `LeaseInDoubt` | A lease of row ids still in doubt at its last attempt. |
-| `Interrupted` | `commit` after a call failed part way. |
+| `Interrupted` | Any call on a transaction that has ended, `commit` among them: an earlier call failed, or was stopped, part way through its edits (below). |
 | `Uncovered` | `commit` found an edit its log does not cover: a bug in the handle. |
 | `Malformed`, `Stored` | A record does not read as the model stores it. |
 
@@ -151,8 +151,11 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `index_entries(&table, index, from, to)`, `index_entries_rev(..)` | The row ids `index_range` (or `index_range_rev`) gives, each with its first column's value where the slot's prefix is the whole value, and no row read for an entry (section 5). |
 | `index_len(&table, index)`, `index_at(&table, index, i)` | How many rows; the row id at position `i`. |
 | `analyze(&table)` | Reads every row once and keeps the table's statistics, which it returns (section 5): its rows, and for each index how many values its first column has, its first two, and so on. Writes no row and no index. Refused as a read is (`NoTable`, `TableChanged`). |
+| `analyze_all(&tables)` | `analyze` of each table, in order, every one read before any statistics are written. |
 | `statistics(&table)` | The table's `Statistics` as the last analysis left them, this transaction's among them; `None` for a table never analysed. |
-| `commit()` | Writes the log and commits. A transaction that changed nothing sends nothing. |
+| `stoppable(&flag, f)`, `stop_flag()` | Runs `f` on the transaction, which the `magoi::StopFlag` `flag` can stop from another thread while `f` runs; the flag the transaction has, inside `f` (below). |
+| `is_ended()` | Whether a call failed, or was stopped, part way through its edits: every later call is refused (`Interrupted`). |
+| `commit()` | Writes the log and commits. A transaction that changed nothing sends nothing. It is never stopped. |
 | `base()`, `db()` | The entry the transaction began from, and its handle. |
 
 `insert` and `update` check the values against the schema (`ColumnCount`, `WrongValue`,
@@ -171,8 +174,31 @@ positions in the batch. A batch writes what the same rows written one call at a 
 write, record for record, and an empty batch checks the handle and edits nothing. The
 batch is held in memory until the call ends.
 
-A call that fails part way, after it began to edit (a block could not be read, say),
-leaves the transaction refusing to commit (`Interrupted`). Drop it and start again.
+**A call that fails part way ends the transaction**: one that failed after it began to edit
+(a block could not be read, say) may have left part of itself, so every later call on the
+transaction is refused, reads and `commit` too (`Interrupted`), and `is_ended()` is true.
+Drop it and start again.
+
+**Stopping a call.** A call in `stoppable` fails with
+`magoi::Error::Tree(BTreeError::Stopped)` once another thread sets the flag. If it had not
+begun to edit, it changed nothing and took no row id, and the transaction goes on;
+otherwise the transaction has ended, as after any failure part way. A lease of row ids
+(section 7) and a commit are not stopped.
+
+```rust
+use db::magoi::{BTreeError, StopFlag, StopReason};
+
+let mut tx = db.begin()?;
+let users = tx.table("users")?.expect("made above");
+let flag = StopFlag::new();
+flag.stop(StopReason::Cancelled); // From any thread, at any time.
+match tx.stoppable(&flag, |tx| tx.analyze(&users)) {
+    Err(Error::Tree(BTreeError::Stopped)) if tx.is_ended() => { /* begin again */ }
+    Err(Error::Tree(BTreeError::Stopped)) => { /* tx can go on */ }
+    other => drop(other?),
+}
+assert!(!tx.is_ended());
+```
 
 ### A view: `tables::View`
 

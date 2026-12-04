@@ -37,8 +37,10 @@ use std::rc::Rc;
 
 use sqlparse::Span;
 
+use super::join::held_bytes;
+use super::memory::{Charge, Memory};
 use super::{Limits, note, query_each, union};
-use crate::magoi::Connector;
+use crate::magoi::{Connector, StopFlag, StopReason};
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::CompareOp;
@@ -148,6 +150,12 @@ fn answer_bytes(answer: &Answer) -> usize {
 /// each uncorrelated subquery gave, by its number.
 pub(super) struct Runner<'t, C: Connector> {
     tx: &'t Tx<C>,
+    /// The flag that stops the statement: the transaction's, held here, and not by reference,
+    /// since every row asks.
+    stop: Option<StopFlag>,
+    /// The bytes of the rows the statement holds, where they have a limit
+    /// (`docs/sql-stop-plan.md`, section 6).
+    memory: Option<Memory<'t>>,
     limits: Limits,
     kept: RefCell<HashMap<usize, Kept>>,
     /// A correlated row subquery's last row, by its number, with the captured values it
@@ -158,9 +166,13 @@ pub(super) struct Runner<'t, C: Connector> {
 }
 
 impl<'t, C: Connector> Runner<'t, C> {
-    pub(super) fn new(tx: &'t Tx<C>, limits: Limits) -> Self {
+    /// `most` is the most bytes the rows the statement holds may take.
+    pub(super) fn new(tx: &'t Tx<C>, limits: Limits, most: u64) -> Self {
+        let stop = tx.stop_flag();
         Self {
             tx,
+            stop: stop.cloned(),
+            memory: Memory::of(stop, most, StopReason::Memory),
             limits,
             kept: RefCell::new(HashMap::new()),
             last: RefCell::new(HashMap::new()),
@@ -205,6 +217,15 @@ impl<'t, C: Connector> Runner<'t, C> {
     }
 
     fn keep(&self, id: usize, kept: Kept) {
+        if let Some(memory) = &self.memory {
+            // Kept to the statement's end, and so never given back.
+            memory.take(match &kept {
+                Kept::Set(set) => held_bytes(set.values()),
+                Kept::Rows(rows) => rows.iter().map(|row| held_bytes(row)).sum(),
+                Kept::RowSet(set) => set.rows().map(|row| held_bytes(row)).sum(),
+                _ => 0,
+            });
+        }
         self.kept.borrow_mut().insert(id, kept);
     }
 
@@ -308,6 +329,14 @@ impl<C: Connector> Runner<'_, C> {
 }
 
 impl<C: Connector> Subqueries for Runner<'_, C> {
+    fn stopped(&self) -> bool {
+        (self.stop.as_ref()).is_some_and(|flag| flag.reason().is_some())
+    }
+
+    fn memory(&self) -> Option<&Memory<'_>> {
+        self.memory.as_ref()
+    }
+
     fn row(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Rc<Vec<Value>>> {
         let correlated = subquery.is_correlated();
         if !correlated && let Some(Kept::Row(values)) = self.kept(subquery.id) {
@@ -359,11 +388,14 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             return Ok(set);
         }
         let mut rows = Vec::new();
+        let mut gathered = Charge::new(env);
         self.run(subquery, row, env, |result| {
+            gathered.take_row(&result);
             rows.push(result);
             Ok(ControlFlow::Continue(()))
         })?;
         let set = Rc::new(RowSet::of(rows, by, env.collations));
+        drop(gathered);
         self.keep(subquery.id, Kept::RowSet(set.clone()));
         Ok(set)
     }
@@ -462,10 +494,13 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             subqueries: self,
         };
         let mut rows = Vec::new();
+        let mut gathered = Charge::new(&env);
         query_each(self.tx, &derived.node, &env, self.limits, |row| {
+            gathered.take_row(&row);
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
+        drop(gathered);
         let rows = Rc::new(rows);
         self.keep(derived.id, Kept::Rows(rows.clone()));
         Ok(rows)
@@ -476,11 +511,14 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             return Ok(set);
         }
         let mut values = Vec::new();
+        let mut gathered = Charge::new(env);
         self.run(subquery, row, env, |mut result| {
+            gathered.take_row(&result);
             values.push(result.pop().expect("an IN's subquery has one column"));
             Ok(ControlFlow::Continue(()))
         })?;
         let set = Rc::new(Set::of(values, by, env.collations));
+        drop(gathered);
         self.keep(subquery.id, Kept::Set(set.clone()));
         Ok(set)
     }

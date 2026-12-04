@@ -72,7 +72,8 @@ those lines, their weighing and their numbers were not run as snippets: the test
 TABLE` (section 4) was run as written on 3 December 2026, after the quick start's, with
 each refusal, the 4,024 slots and the rows of section 8's two-client table it adds; the
 tests of `src/sql/tests/alter_table.rs` and the script files of `sqltests/` hold them
-too.
+too. That of `execute_with` (section 3) was run on 4 December 2026, and what it says is
+counted is held by the tests of `src/sql/tests/memory.rs`.
 
 ## 1. The model
 
@@ -91,8 +92,8 @@ too.
   evaluates every expression, editing nothing; then it makes one batch call on
   `tables` (`insert_rows`, `update_rows`, `delete_rows`), which checks every row, and
   each unique key as the statement leaves the table, before its first edit. Only a
-  failure inside `tables`' own edits (a block that could not be read) marks the
-  transaction, as with the Rust API (section 8).
+  failure inside `tables`' own edits (a block that could not be read, a write stopped part
+  way) ends the transaction, as with the Rust API (section 8).
 - **A schema statement is one call on `tables`**: `create_table`, `drop_table`,
   `add_column`, `drop_column`, `create_index`, `drop_index`. Their costs, their limits and their conflicts are
   those of `tables.md`, sections 6 and 9. **A write is one batch call**, and writes
@@ -175,10 +176,11 @@ through the unique key's index, `users_name_key`.
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run; for `EXPLAIN ESTIMATE <statement>`, the same with the planner's numbers (section 4, "`EXPLAIN`"). |
+| `sql::execute_with(&mut tx, &prepared, &params, &limits)` | `execute`, which another thread can stop, and which stops itself past a limit on what it holds ("Stopping a statement", below). |
 | `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another, or one that could and holds them, weighed in its order against itself sorted), of the tables of a query with a correlated subquery that an index answers or whose outer columns are no key (`docs/sql-heuristics-plan.md`, section 8), of a table read by a read made when it opens whose index holds an `ORDER BY` under a `LIMIT`, and of one whose `WHERE` no index takes where an index holds the first of its sort keys (`docs/sql-ordered-reads-plan.md`, sections 8 and 9), of a table whose `WHERE` several indexes or an index read past its first column could read where nothing above read its length, and of one whose `GROUP BY` an index could answer by hops (`docs/sql-new-reads-plan.md`, sections 10 to 12), and under `EXPLAIN ESTIMATE` of every table; beside each length, the table's statistics (`Tx::statistics`, one record read whole, `None` for a table never analysed; section 4, "`ANALYZE`"); and, where a count costs a quarter of the table's length or less and the table is picked by cost or estimated, counts of the ranges an index would read, or each arm of an `OR` read through several indexes (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it, nor holding them itself, no `OR` that several indexes could read, no index it could read past its first column, and no grouping an index could answer by hops) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
 | `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
-`execute` and `create_plan` are generic over the connector, as `tables::Tx` is.
+`execute`, `execute_with` and `create_plan` are generic over the connector, as `tables::Tx` is.
 
 **`sql::Error`:**
 
@@ -189,9 +191,10 @@ through the unique key's index, `users_name_key`.
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
 | `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `ANALYZE` of a system table, `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL; of `ALTER TABLE`, a NOT NULL column added with no fill or a NULL one, a `DEFAULT` given twice or over 255 bytes, and a `DROP` of a column an index names or of a table's last column. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
-| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT`, an `OFFSET` or an `ALTER TABLE`'s `DEFAULT` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`). The span is the form's: a call's, a `LIKE`'s. |
+| `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT`, an `OFFSET` or an `ALTER TABLE`'s `DEFAULT` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`), and a `LIKE` of constants too long to evaluate in a `LIMIT`, an `OFFSET` or a `DEFAULT` (section 5.8). The span is the form's: a call's, a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
 | `Db(magoi::Error)` | What `tables` or the layers below returned: a name over 255 bytes, too many columns, a unique key the rows break, `BuildWithRows`, a block that could not be read; and of a write, a NULL for a NOT NULL column (`NotNull`, naming the column), a key a row the statement leaves alone holds (`Duplicate`, naming that row's id), a key two rows of the statement would take (`DuplicateRows`, naming their positions among the rows the statement writes, counted from 0: for an `INSERT` its rows in order, for an `UPDATE` the rows in the order its read gave them, which is not promised and names no row), a row too long (`RowTooLong`), a lease of row ids in doubt (`LeaseInDoubt`). None has a span. `tables::Error::of(&err)` finds the model's own. |
+| `Stopped(StopReason)` | The statement's flag was set (below): `Cancelled`, `TimedOut`, `Closing`, `Memory` or `ResultTooLong`. From `execute_with`, or from `execute` inside `tables::Tx::stoppable`. |
 
 A span is a byte range of the text (`sql::Span`, the parser's). An error prints as the
 parser's do, with the byte it starts at. `sql::ParseError` and `sql::Span` are the
@@ -220,6 +223,56 @@ match sql::execute(&mut tx, &sql::prepare("SELECT 10 / (id - 1) FROM users")?, &
     other => panic!("{other:?}"),
 }
 ```
+
+### Stopping a statement
+
+A statement run by `execute` runs to its end, however long that takes. `execute_with` takes
+a `Limits`: `stop`, a `StopFlag` that any thread may set at any time; `memory`, the most
+bytes of rows the statement may hold at a time; and `result`, the most bytes a query's
+result may take. `Limits::default()` has a flag of its own and no limit.
+
+```rust
+use db::magoi::StopReason;
+use db::sql::Limits;
+
+let mut tx = db.begin()?;
+let limits = Limits { memory: 256 << 20, result: 64 << 20, ..Limits::default() };
+let stop = limits.stop.clone();
+let other = std::thread::spawn(move || stop.stop(StopReason::Cancelled));
+let query = sql::prepare("SELECT count(*) FROM users a, users b, users c")?;
+match sql::execute_with(&mut tx, &query, &params, &limits) {
+    Err(Error::Stopped(why)) => {
+        assert_eq!(why, StopReason::Cancelled);
+        assert!(!tx.is_ended()); // A query changes nothing, so `tx` can go on.
+    }
+    result => assert_eq!(result?.len(), 1), // It finished first.
+}
+other.join().unwrap();
+```
+
+- **A stopped statement changed nothing, or its transaction is over.** A query, and a
+  write stopped before it wrote anything, leave the transaction as it was, and the same
+  statement can be run again in it. A write stopped part way through its writes ends the
+  transaction: `tx.is_ended()` is true, and every later statement and call on it, its
+  commit among them, is refused (`tables::Error::Interrupted`, inside `Error::Db`). Drop it
+  and begin again.
+- **A flag is one statement's.** It is never cleared, and the first reason given is kept.
+  Set before the statement starts, it stops it at once; set after it has ended, it does
+  nothing. Any error met while it is set is `Stopped`.
+- **A time limit is yours**: nothing here reads a clock. Set `TimedOut` from another thread
+  when the time is up.
+- **Counted in `memory`**: the rows of a result, of a sort, of a `LIMIT`, of groups and of
+  what their `DISTINCT` aggregates keep, of a `SELECT DISTINCT`, of a plain `UNION`, of a
+  subquery in `FROM` (and a join's copy of them), of an `IN`'s set, and those a write
+  gathers, each value at a fixed size and a TEXT's and a BLOB's bytes; and the entries of an
+  index read in place of its table's rows. Not counted: a join's held tables, which have the
+  64 MiB of section 4; the transaction's own edits; the row ids an index gives; and what a
+  write, an index build and `ANALYZE` copy of rows inside `tables`.
+- **How soon**: usually within a tenth of a second; a sort of a million rows took up to 0.6 s
+  to end, on the laptop server. What does not look at the flag: a commit, the sort inside an
+  index build (a second or more for a million rows of TEXT), a read of a block whose servers do
+  not answer (30 s by the settings, not run), a lease of row ids, and a sort of rows already
+  held, such as an `IN`'s set.
 
 ## 4. The statements
 
@@ -3052,6 +3105,10 @@ then the collation is found: a BLOB is refused, `CAST` it. The result is a BOOLE
   when a row reaches it, so a table with no rows gives no error. A pattern from a column
   or a call is read for each row; either gives the same answer and the same error. The
   match costs at most the value's length times the pattern's, however many `%` it has.
+- **A long `LIKE` of constants waits for a row.** One whose match takes more than 65,536
+  steps is not evaluated when the plan is made, but when a row reaches it, where it can be
+  stopped. In a `LIMIT`, an `OFFSET` or a `DEFAULT`, which are settled when the plan is made,
+  it is an `Evaluation` error, at the `LIKE`.
 - **Through an index**: a pattern with a stem reads the stem's range, and the `LIKE`
   stays in the filter (section 4, "Reading through an index").
 - `REGEXP` is refused.
@@ -3424,8 +3481,9 @@ drop(tx);
   match it is not written, and the commit merges all the same; a row another commit
   made fail it was still written by this one, so its commit is a serialization failure
   of the row. The source query of an `INSERT` is not guarded either.
-- **A failure inside `tables`' own edits** (a block that could not be read) marks the
-  transaction, and its commit is refused `Interrupted`, as with the Rust API.
+- **A failure inside `tables`' own edits** (a block that could not be read, a write stopped
+  part way) ends the transaction: every later statement on it, and its commit, is refused
+  `Interrupted`, as with the Rust API (section 3, "Stopping a statement").
 
 Both begin from the same head; A commits first, then B:
 
@@ -3581,6 +3639,9 @@ rows 1, 2 and 3:
 - Running on a `tables::View`, a session that owns its transaction, or a result read as
   you go: a result is held whole in memory.
 - Choosing an index's form of slots.
+- More of stopping: a commit stopped, and the sort inside an index build; a limit on the
+  memory a write, an index build and `ANALYZE` take inside `tables`; a savepoint, so that a
+  write stopped part way need not end its transaction.
 
 ## 10. Rules to keep
 
@@ -3663,3 +3724,6 @@ rows 1, 2 and 3:
 35. Give a column `ALTER TABLE ... ADD` adds a `DEFAULT` for the rows before it, and
     still give it a value in each `INSERT` after: its `DEFAULT` fills the rows written
     before it, and is not a default.
+36. Run a statement someone waits for with `execute_with`, so that it can be stopped; and
+    after `Error::Stopped`, or any other error of a write, ask `tx.is_ended()` before going
+    on with the transaction.

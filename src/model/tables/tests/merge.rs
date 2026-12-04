@@ -214,7 +214,7 @@ fn a_key_the_log_does_not_cover_is_refused() {
 }
 
 #[test]
-fn a_call_that_fails_part_way_leaves_a_transaction_that_cannot_commit() {
+fn a_call_that_fails_part_way_ends_its_transaction() {
     let (_c, _magoi, db) = setup_tables("tables_merge_interrupted");
     let cols = columns();
     let mut tx = db.begin().unwrap();
@@ -233,10 +233,8 @@ fn a_call_that_fails_part_way_leaves_a_transaction_that_cannot_commit() {
         model_err(tx.insert(&t, &[Value::Integer(2), Value::Null])),
         Error::Stored(_)
     ));
-    assert_eq!(
-        tx.get(&t, 2).unwrap().unwrap(),
-        [Value::Integer(2), Value::Null]
-    );
+    // The row may be there without its index's entry: not even a read goes on.
+    assert!(matches!(model_err(tx.get(&t, 2)), Error::Interrupted));
     assert!(matches!(model_err(tx.commit()), Error::Interrupted));
 }
 

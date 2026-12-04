@@ -340,6 +340,14 @@ model's commit: `edits()` (each key edited, with its kind), `has_pending()` and
 `base_len(key)`. It writes no model's metadata. It is for code that writes a data
 model.
 
+Another thread can stop it, for a model whose calls run long: `set_stop(Some(flag))` gives it
+a `StopFlag`, and once any thread calls `flag.stop(reason)`, every read and edit fails with
+`Error::Tree(BTreeError::Stopped)`, until `set_stop(None)`. `stop_flag()` gives the flag it
+has, and `check_stop()` fails if it is set. A `magoi::View` has `set_stop` and `check_stop`
+too. `flag.reason()` is the first `StopReason` given. What a model does with it is in
+[`merge-functions.md`](merge-functions.md), section 4; `tables` and `db::sql` have it built
+in, and `named`, whose calls are short, does not.
+
 **Do not use it on a `named` partition.** It writes no metadata of its own, and its tree
 still holds the base entry's write set and log, which the merge would take as this
 commit's. So `named` refuses its commit, on the head and off it, as a `Conflict` with no
@@ -352,7 +360,7 @@ detail: the handle stamps each commit with the index of the entry it was built o
 | --- | --- |
 | `Rejected { reason, head }` | The commit was not added. The changes are lost. |
 | `InDoubt(pending)` | No answer in time. The commit may or may not have been added. |
-| `Tree(_)` | A block could not be read or written, or an edit was out of bounds. From `commit`, the error of the transaction's first failed edit, or of its flush. |
+| `Tree(_)` | A block could not be read or written, an edit was out of bounds, or the transaction was stopped (`BTreeError::Stopped`). From `commit`, the error of the transaction's first failed edit, or of its flush. |
 | `Partition(_)` | The partition service could not be reached, or refused: `NotFound`, `Exists`, `NoServers`, `InvalidName`, `InvalidCaps`, `Unavailable`. |
 | `Model(_)` | A data model's own refusal. For `named`, a `named::Error`, below. |
 | `Io(_)` | Starting the system failed, or a foreign `io::Error` came through a handle. |
@@ -417,6 +425,7 @@ next `ANALYZE`. Every other statement is refused.
 | `sql::prepare(text)` | Parses one statement into a `Prepared`, which runs in any transaction any number of times. |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of the parameters, `?`, `?N` and `:name`; each parameter takes its value's type. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there; a `ResultSet` (`columns`, `types`, `rows`, and `rows_changed` for a write). A refused statement changes nothing, however many rows it writes. |
+| `sql::execute_with(&mut tx, &prepared, &params, &limits)` | `execute`, which another thread can stop, and which stops itself past a limit on the memory its rows take or on its result: `sql::Error::Stopped`. It changed nothing, or `tx.is_ended()`. |
 | `sql::create_plan(&tx, &prepared, &params)` | The plan `execute` would run, made and not run; `plan.to_string()` is its text, the lines `EXPLAIN` gives. |
 
 Its errors are a `sql::Error`: among them `Type`, an expression of the wrong type,

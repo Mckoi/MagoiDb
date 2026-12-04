@@ -87,6 +87,7 @@ impl Cursor {
         source: Source,
         key: RecordKey,
     ) -> Result<Self, BTreeError> {
+        tree.access.check_stop()?;
         let mut cursor = Self {
             key,
             source,
@@ -178,6 +179,7 @@ impl Cursor {
         &mut self,
         tree: &'t BTree<S>,
     ) -> Result<Vec<Step<'t>>, BTreeError> {
+        tree.access.check_stop()?;
         let current = match self.source {
             Source::Working => self.found == Some(tree.state),
             Source::Stored(_) => self.found.is_some(),

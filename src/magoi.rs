@@ -51,7 +51,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub use crate::block_store::{BlockStore, ClientConfig};
-pub use crate::btree::{BTreeError, RecordKey};
+pub use crate::btree::{BTreeError, RecordKey, StopFlag, StopReason};
 pub use crate::partition::{
     CommitRejection, Head, PartitionClientConfig, PartitionError, PendingCommit, Registry, TreeCaps,
 };

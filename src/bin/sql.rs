@@ -428,7 +428,7 @@ fn span_of(err: &sql::Error) -> Option<Span> {
         | sql::Error::Invalid { span, .. }
         | sql::Error::Type { span, .. }
         | sql::Error::Evaluation { span, .. } => Some(*span),
-        sql::Error::Db(_) => None,
+        sql::Error::Db(_) | sql::Error::Stopped(_) => None,
     }
 }
 

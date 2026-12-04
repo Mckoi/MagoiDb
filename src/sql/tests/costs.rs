@@ -19,9 +19,10 @@
 //! test that prints, as the joins plan's step 8 was measured.
 
 use std::ops::Bound;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::magoi::{LocalConfig, LocalConnector, Magoi, TreeCaps};
+use crate::magoi::{LocalConfig, LocalConnector, Magoi, StopFlag, StopReason, TreeCaps};
 use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
@@ -1962,21 +1963,31 @@ impl WaySix {
 
 /// [`once`] of a way of part six: planned, timed from the plan to its last row, at its
 /// factor and `EXPECTED_TIMES`.
-fn once_six(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> (Duration, usize, String) {
+fn once_six(
+    db: &Db<LocalConnector>,
+    text: &str,
+    way: &WaySix,
+    stop: &StopFlag,
+) -> Option<(Duration, usize, String)> {
     let mut tx = db.begin().unwrap();
     let was = crate::sql::plan::order::EXPECTED_AT.with(|e| e.replace(way.expected));
     let rows_was = crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.replace(way.batch_rows));
     let prepared = sql::prepare(text).unwrap();
     let started = Instant::now();
-    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
-        .unwrap_or_else(|e| panic!("{text}: {e:?}"));
-    let reads = reads_of(&plan);
-    let result =
-        exec::run_with(&mut tx, plan, way.factor).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    let result = tx.stoppable(stop, |tx| {
+        let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &way.choices)?;
+        let reads = reads_of(&plan);
+        let result = exec::run_with(tx, plan, way.factor)?;
+        Ok::<_, sql::Error>((result.len(), reads))
+    });
     let took = started.elapsed();
     crate::sql::plan::order::EXPECTED_AT.with(|e| e.set(was));
     crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.set(rows_was));
-    (took, result.len(), reads)
+    match result {
+        Ok((rows, reads)) => Some((took, rows, reads)),
+        Err(_) if stop.reason().is_some() => None,
+        Err(err) => panic!("{text}: {err:?}"),
+    }
 }
 
 /// Whether `SQL_COSTS_SKIP` (texts split by `|`) names the case `label`, which holds one of
@@ -2081,38 +2092,30 @@ fn without_notes(form: &str) -> String {
     kept
 }
 
-/// [`once_six`] stopped past `cap`, if one is given (`exec::note::stop_at`): `None` if it
-/// was.
+/// [`once_six`] stopped past `cap`, if one is given: `None` if it was. Nothing in `db` reads
+/// a clock, so a thread of its own waits for the cap and sets the flag.
 fn once_capped(
     db: &Db<LocalConnector>,
     text: &str,
     way: &WaySix,
     cap: Option<Duration>,
 ) -> Option<(Duration, usize, String)> {
+    let stop = StopFlag::new();
     let Some(cap) = cap else {
-        return Some(once_six(db, text, way));
+        return once_six(db, text, way, &stop);
     };
-    static QUIET: std::sync::Once = std::sync::Once::new();
-    QUIET.call_once(|| {
-        let before = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            if !info.payload().is::<exec::note::Stopped>() {
-                before(info);
+    std::thread::scope(|s| {
+        let (ended, end) = mpsc::channel::<()>();
+        let timer = stop.clone();
+        s.spawn(move || {
+            if end.recv_timeout(cap) == Err(mpsc::RecvTimeoutError::Timeout) {
+                timer.stop(StopReason::TimedOut);
             }
-        }));
-    });
-    exec::note::stop_at(Some(Instant::now() + cap));
-    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| once_six(db, text, way)));
-    exec::note::stop_at(None);
-    match run {
-        Ok(ran) => Some(ran),
-        Err(payload) if payload.is::<exec::note::Stopped>() => {
-            crate::sql::plan::order::EXPECTED_AT.with(|e| e.set(None));
-            crate::sql::plan::choose::BATCH_ROWS_AT.with(|r| r.set(None));
-            None
-        }
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
+        });
+        let ran = once_six(db, text, way, &stop);
+        drop(ended);
+        ran
+    })
 }
 
 /// The cutoff of part six: a way whose first run passes it is run once.

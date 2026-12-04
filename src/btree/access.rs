@@ -3,21 +3,32 @@
 use crate::block_store::{BlockKey, BlockStore, LinkedBlock};
 
 use super::node::{Branch, Entry, decode_branch};
-use super::{BTreeConfig, BTreeError};
+use super::{BTreeConfig, BTreeError, StopFlag};
 
 /// Reads and writes the tree's blocks, decoding and encoding branches on the way.
 #[derive(Debug)]
 pub(crate) struct Access<S> {
     store: S,
+    /// The flag that stops the tree's reads and edits, while it has one.
+    pub(crate) stop: Option<StopFlag>,
 }
 
 impl<S: BlockStore> Access<S> {
     pub(crate) fn new(store: S) -> Self {
-        Self { store }
+        Self { store, stop: None }
+    }
+
+    /// Fails with [`BTreeError::Stopped`] if the tree's flag is set.
+    pub(crate) fn check_stop(&self) -> Result<(), BTreeError> {
+        match &self.stop {
+            Some(flag) if flag.reason().is_some() => Err(BTreeError::Stopped),
+            _ => Ok(()),
+        }
     }
 
     /// Reads and decodes a branch block.
     pub(crate) fn read_branch(&self, block: BlockKey) -> Result<Branch, BTreeError> {
+        self.check_stop()?;
         let bytes = self.store.read(block)?;
         decode_branch(block, &bytes)
     }
@@ -45,6 +56,7 @@ impl<S: BlockStore> Access<S> {
 
     /// Reads a leaf block, which must be `size` bytes long.
     pub(crate) fn read_leaf(&self, block: BlockKey, size: u64) -> Result<Vec<u8>, BTreeError> {
+        self.check_stop()?;
         let bytes = self.store.read(block)?;
         if bytes.len() as u64 != size {
             return Err(BTreeError::Corrupt(

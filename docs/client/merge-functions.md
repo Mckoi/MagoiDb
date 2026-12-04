@@ -277,7 +277,8 @@ model, and a model of records by key whose handle declares its changes with `cha
 and `encode_write_set` and whose merge function uses `check`, `apply`, `Landed` and
 `take` (two appends merged, with the merged write set's `from` where the bytes landed;
 two `put`s of one record a `Conflict` with its key), and `push` refusing an entry over
-`MAX_LOG_ENTRY`. `unchanged`, `graft`, `check_one` and `tree` were compiled only.
+`MAX_LOG_ENTRY`; and, on 4 December 2026, the model of notes whose search is stopped.
+`unchanged`, `graft`, `check_one` and `tree` were compiled only.
 `Replayed::Replace` and `Drop`, a detail over 1,024 bytes, and a replay past
 `evaluate_timeout` were not run for this guide: they are as the rustdoc and the
 crate's own tests have them.
@@ -469,6 +470,62 @@ every time is a violation.
 The function may keep state between commits (`&mut self`), such as a parsed schema.
 Each partition gets its own instance, made by the factory in the registry. It must be
 `Send`, and generic over the store (`S: BlockStore`).
+
+### Stopping a call
+
+A model whose calls can run long can let another thread stop one, with the flag of the tree
+transaction its handle holds ([`introduction.md`](introduction.md), section 4). The tree looks
+at it at every block read and every edit, and the call fails as it would for a block that
+cannot be read:
+
+```rust
+use db::magoi::{BTreeError, Error, RecordKey, StopFlag, StopReason, Tx};
+
+/// A transaction of a model of notes, each a record.
+struct Notes {
+    tx: Tx,
+}
+
+impl Notes {
+    /// The first note that holds `text`, which is not empty, unless another thread sets
+    /// `stop` first.
+    fn search(&mut self, text: &[u8], stop: &StopFlag) -> Result<Option<RecordKey>, Error> {
+        self.tx.set_stop(Some(stop.clone()));
+        let found = self.find(text); // Every read in it looks at the flag.
+        self.tx.set_stop(None);
+        found
+    }
+
+    fn find(&self, text: &[u8]) -> Result<Option<RecordKey>, Error> {
+        for key in self.tx.keys(..) {
+            let key = key?;
+            if self.tx.get(key)?.windows(text.len()).any(|w| w == text) {
+                return Ok(Some(key));
+            }
+        }
+        Ok(None)
+    }
+}
+
+let mut notes = Notes { tx: partition.begin()? };
+notes.tx.put(RecordKey::from_u128(1), b"buy milk")?;
+let stop = StopFlag::new();
+assert_eq!(notes.search(b"milk", &stop)?, Some(RecordKey::from_u128(1)));
+stop.stop(StopReason::Cancelled); // From any thread, at any time.
+let stopped = notes.search(b"milk", &stop);
+assert!(matches!(stopped, Err(Error::Tree(BTreeError::Stopped))));
+```
+
+The rest is the model's, which `tables` is the worked example of:
+
+- **Call `check_stop` before the first edit of a write**, so that a stop up to then changes
+  nothing: no edit was tried, and the transaction can still commit.
+- **End the transaction when a write of several edits stops part way.** `magoi::Tx` refuses to
+  commit after an edit that failed, but not after a read that failed between two edits.
+- **Call `check_stop` in long work that reads nothing**, such as a sort.
+- **Count your own memory**, and stop the flag with `StopReason::Memory` past what you allow.
+
+A commit is not stopped: `commit` takes the flag out first.
 
 ### A model, and the registry
 

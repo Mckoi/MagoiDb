@@ -22,7 +22,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::ops::ControlFlow;
 
-use super::join::{self, View};
+use super::join::{self, View, held_bytes};
+use super::memory::{Charge, Row};
 use super::{Factor, Input, Limits, Read, by_id, input_rows, keeps};
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Table, Tx, Value};
@@ -254,15 +255,26 @@ fn carried_on<C: Connector>(
     if left.count == 0 {
         return Ok(taken);
     }
+    // The rows taken stay beside the sort's: counted again, the read that took them over.
+    let mut charge = Charge::new(env);
+    charge.take(|| taken.iter().map(Row::bytes).sum());
     let passed: BTreeSet<u64> = ids.into_iter().collect();
-    let mut held = Held::new(read.order, env.collations, Some(left));
-    super::read_passing(tx, source, read.access, read.factor, &passed, |id, row| {
-        if keeps(read.filter, &row, env)? {
-            held.push(key_values(read.order, &row, env)?, (id, row));
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    taken.extend(held.into_window());
+    let mut held = Held::new(read.order, env, Some(left));
+    super::read_passing(
+        tx,
+        env,
+        source,
+        read.access,
+        read.factor,
+        &passed,
+        |id, row| {
+            if keeps(read.filter, &row, env)? {
+                held.push(key_values(read.order, &row, env)?, (id, row));
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    taken.extend(held.window_rows(env)?);
     Ok(taken)
 }
 
@@ -283,6 +295,7 @@ fn in_order<C: Connector>(
     let wanted = window.wanted();
     let (mut kept, mut seen) = (0u64, 0u64);
     let mut taken = Vec::new();
+    let mut charge = Charge::new(env);
     let mut ids = Vec::new();
     let mut gave_up = false;
     super::read(tx, source, read.access, env, read.factor, |id, row| {
@@ -291,6 +304,7 @@ fn in_order<C: Connector>(
         if keeps(read.filter, &row, env)? {
             kept += 1;
             if kept > window.offset {
+                charge.take_row(&row);
                 taken.push((id, row));
             }
             if kept == wanted {
@@ -327,7 +341,7 @@ fn in_runs<C: Connector>(
     (window, held): (Window, usize),
     (rows, factor, most): (u64, u64, Option<u64>),
 ) -> Result<Result<Vec<Taken>, GaveUp>, Error> {
-    let mut runs = Runs::new(read.order, env.collations, held, window);
+    let mut runs = Runs::new(read.order, env, held, window);
     let mut seen = 0u64;
     let mut ids = Vec::new();
     let mut run_began = 0;
@@ -373,7 +387,7 @@ fn in_runs<C: Connector>(
 /// window, in that order, when the next run begins or the read ends.
 struct Runs<'a, T> {
     keys: &'a [Key],
-    collations: &'a Collations,
+    env: Env<'a>,
     held: usize,
     window: Window,
     /// The run in hand: its values of the keys held, and its rows.
@@ -381,18 +395,20 @@ struct Runs<'a, T> {
     /// The rows given to the window, those before its offset with them.
     given: u64,
     taken: Vec<T>,
+    charge: Charge<'a>,
 }
 
-impl<'a, T> Runs<'a, T> {
-    fn new(keys: &'a [Key], collations: &'a Collations, held: usize, window: Window) -> Self {
+impl<'a, T: Row> Runs<'a, T> {
+    fn new(keys: &'a [Key], env: &Env<'a>, held: usize, window: Window) -> Self {
         Runs {
             keys,
-            collations,
+            env: *env,
             held,
             window,
             run: None,
             given: 0,
             taken: Vec::new(),
+            charge: Charge::new(env),
         }
     }
 
@@ -401,7 +417,7 @@ impl<'a, T> Runs<'a, T> {
     fn begins(&self, values: &[Value]) -> bool {
         let order = Order {
             keys: &self.keys[..self.held],
-            collations: self.collations,
+            collations: self.env.collations,
         };
         (self.run.as_ref())
             .is_none_or(|(first, _)| !order.compare(first, &values[..self.held]).is_eq())
@@ -429,7 +445,7 @@ impl<'a, T> Runs<'a, T> {
                 offset: 0,
                 count: self.window.wanted() - self.given,
             };
-            let held = Held::new(self.keys, self.collations, Some(wanted));
+            let held = Held::new(self.keys, &self.env, Some(wanted));
             self.run = Some((values[..self.held].to_vec(), held));
         }
         let (_, run) = self.run.as_mut().expect("a run in hand");
@@ -445,6 +461,7 @@ impl<'a, T> Runs<'a, T> {
         for row in run.into_window() {
             self.given += 1;
             if self.given > self.window.offset {
+                self.charge.take(|| row.bytes());
                 self.taken.push(row);
             }
             if self.given == self.window.wanted() {
@@ -473,12 +490,14 @@ fn first<C: Connector>(
     let wanted = window.wanted();
     let mut kept = 0u64;
     let mut taken = Vec::new();
+    let mut charge = Charge::new(env);
     super::read(tx, source, read.access, env, read.factor, |id, row| {
         if !keeps(read.filter, &row, env)? {
             return Ok(ControlFlow::Continue(()));
         }
         kept += 1;
         if kept > window.offset {
+            charge.take_row(&row);
             taken.push((id, row));
         }
         Ok(if kept == wanted {
@@ -497,14 +516,14 @@ fn sorted<C: Connector>(
     read: &Read<'_>,
     env: &Env<'_>,
 ) -> Result<Vec<Taken>, Error> {
-    let mut held = Held::new(read.order, env.collations, read.window);
+    let mut held = Held::new(read.order, env, read.window);
     super::read(tx, source, read.access, env, read.factor, |id, row| {
         if keeps(read.filter, &row, env)? {
             held.push(key_values(read.order, &row, env)?, (id, row));
         }
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(held.into_window())
+    held.window_rows(env)
 }
 
 /// The rows of a join with no grouping and no `DISTINCT` (`docs/sql-joins-plan.md`,
@@ -531,12 +550,14 @@ pub(super) fn joined<C: Connector>(
     }
     if keys.is_empty() {
         let mut taken = Vec::new();
+        let mut charge = Charge::new(env);
         let mut kept = 0u64;
         input_rows(tx, input, env, limits, |row| {
             kept += 1;
             match window {
                 Some(w) => {
                     if kept > w.offset {
+                        charge.take_row(&row);
                         taken.push(row);
                     }
                     Ok(if kept == w.wanted() {
@@ -546,6 +567,7 @@ pub(super) fn joined<C: Connector>(
                     })
                 }
                 None => {
+                    charge.take_row(&row);
                     taken.push(row);
                     Ok(ControlFlow::Continue(()))
                 }
@@ -553,12 +575,12 @@ pub(super) fn joined<C: Connector>(
         })?;
         return Ok(taken);
     }
-    let mut held = Held::new(keys, env.collations, window);
+    let mut held = Held::new(keys, env, window);
     input_rows(tx, input, env, limits, |row| {
         held.push(key_values(keys, &row, env)?, row);
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(held.into_window())
+    held.window_rows(env)
 }
 
 /// The rows of a join whose loops are read in their keys' order
@@ -581,11 +603,11 @@ fn loops_in_order<C: Connector>(
     let wanted = window.wanted();
     let mut kept = 0u64;
     let mut taken = Vec::new();
+    let mut charge = Charge::new(env);
     let views: Vec<View<'_>> = steps.iter().map(View::of).collect();
     let (factor, budget) = (limits.factor, limits.budget);
     // Where the loops hold only the first keys, each run sorted by the rest (section 8).
-    let mut runs =
-        (held.count < keys.len()).then(|| Runs::new(keys, env.collations, held.count, window));
+    let mut runs = (held.count < keys.len()).then(|| Runs::new(keys, env, held.count, window));
     let gave_up = join::rows_viewed(tx, views, fills, *env, factor, budget, Some(most), |row| {
         if let Some(runs) = &mut runs {
             let full = runs.push(key_values(keys, &row, env)?, row);
@@ -596,6 +618,7 @@ fn loops_in_order<C: Connector>(
         }
         kept += 1;
         if kept > window.offset {
+            charge.take_row(&row);
             taken.push(row);
         }
         Ok(match kept == wanted {
@@ -610,6 +633,7 @@ fn loops_in_order<C: Connector>(
         });
     }
     drop(taken);
+    drop(charge);
     drop(runs);
     let (views, fills): (Vec<View<'_>>, &[Fill]) = match &held.fallback {
         Fallback::Loops {
@@ -638,12 +662,12 @@ fn loops_in_order<C: Connector>(
             (views, fills)
         }
     };
-    let mut sorted = Held::new(keys, env.collations, Some(window));
+    let mut sorted = Held::new(keys, env, Some(window));
     join::rows_viewed(tx, views, fills, *env, factor, budget, None, |row| {
         sorted.push(key_values(keys, &row, env)?, row);
         Ok(ControlFlow::Continue(()))
     })?;
-    Ok(sorted.into_window())
+    sorted.window_rows(env)
 }
 
 /// How many rows the first step of loops read in their keys' order, `first`, may read
@@ -722,6 +746,12 @@ struct Entry<'a, T> {
     order: Order<'a>,
 }
 
+impl<T: Row> Entry<'_, T> {
+    fn bytes(&self) -> u64 {
+        held_bytes(&self.keys) + self.row.bytes()
+    }
+}
+
 impl<T> Ord for Entry<'_, T> {
     /// By the keys, then by the order of arrival: a total order, so that ties come as
     /// a stable sort leaves them.
@@ -746,6 +776,10 @@ impl<T> PartialEq for Entry<'_, T> {
 
 impl<T> Eq for Entry<'_, T> {}
 
+/// How many rows the end of a sort gives between two looks at the statement's flag
+/// (`docs/sql-stop-plan.md`, section 4).
+const SORT_ROWS: usize = 1_024;
+
 /// The rows held for a sort by `keys`, each with its keys' values: every row with no
 /// `LIMIT`; with one, at most the rows wanted, the last in the order dropped as each
 /// row past them comes. What it gives is what a stable sort of every row, cut to the
@@ -755,15 +789,22 @@ pub(super) struct Held<'a, T> {
     window: Option<Window>,
     heap: BinaryHeap<Entry<'a, T>>,
     arrived: u64,
+    /// The bytes of its rows and their keys, given back once the rows are handed on.
+    charge: Charge<'a>,
 }
 
-impl<'a, T> Held<'a, T> {
-    pub(super) fn new(keys: &'a [Key], collations: &'a Collations, window: Option<Window>) -> Self {
+impl<'a, T: Row> Held<'a, T> {
+    /// No row held yet, for a sort by `keys` of rows read in `env`.
+    pub(super) fn new(keys: &'a [Key], env: &Env<'a>, window: Option<Window>) -> Self {
         Self {
-            order: Order { keys, collations },
+            order: Order {
+                keys,
+                collations: env.collations,
+            },
             window,
             heap: BinaryHeap::new(),
             arrived: 0,
+            charge: Charge::new(env),
         }
     }
 
@@ -776,23 +817,48 @@ impl<'a, T> Held<'a, T> {
             order: self.order,
         };
         self.arrived += 1;
+        self.charge.take(|| entry.bytes());
         self.heap.push(entry);
         let most = self.window.map(Window::wanted);
         if most.is_some_and(|most| self.heap.len() as u64 > most) {
             // The greatest is last in the order: no row after it can be in the window.
-            self.heap.pop();
+            let dropped = self.heap.pop();
+            self.charge
+                .give(|| dropped.map_or(0, |entry| entry.bytes()));
         }
     }
 
-    /// The rows of the window, in the order of the keys, ties in the order they
-    /// arrived.
-    pub(super) fn into_window(self) -> Vec<T> {
+    /// How many of the rows held are before the window.
+    fn before(&self) -> usize {
         let offset = self.window.map_or(0, |w| w.offset);
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        usize::try_from(offset).unwrap_or(usize::MAX)
+    }
+
+    /// The rows of the window, in the order of the keys, ties in the order they arrived.
+    /// Sorting many rows takes long and reads none, so it looks at the statement's flag
+    /// every [`SORT_ROWS`] of them.
+    pub(super) fn window_rows(mut self, env: &Env<'_>) -> Result<Vec<T>, Error> {
+        let before = self.before();
+        let mut rows = Vec::with_capacity(self.heap.len().saturating_sub(before));
+        // The greatest comes first.
+        while self.heap.len() > before {
+            if rows.len().is_multiple_of(SORT_ROWS) && env.subqueries.stopped() {
+                return super::stopped();
+            }
+            rows.extend(self.heap.pop().map(|entry| entry.row));
+        }
+        rows.reverse();
+        Ok(rows)
+    }
+
+    /// [`window_rows`](Self::window_rows) of a run sorted inside a read in an index's order,
+    /// which is no longer than the `LIMIT`.
+    fn into_window(self) -> Vec<T> {
+        let before = self.before();
         self.heap
             .into_sorted_vec()
             .into_iter()
-            .skip(skip)
+            .skip(before)
             .map(|entry| entry.row)
             .collect()
     }

@@ -30,7 +30,10 @@
 
 use std::ops::ControlFlow;
 
-use super::{Factor, Fetch, RowsIter, Span, bounds, by_id, keeps, made, no_row, note};
+use super::memory::Charge;
+use super::{
+    Entry, Factor, Fetch, RowsIter, Span, bounds, by_id, keeps, made, no_row, note, passes,
+};
 use crate::magoi::{self, Connector};
 use crate::model::tables::{Collations, Table, Tx, Value};
 use crate::sql::Error;
@@ -261,8 +264,12 @@ enum Stream<'a> {
     Empty,
     /// A scan: every row.
     Scan(RowsIter<'a>),
-    /// A system table's rows, made from the schemas.
-    Made(std::vec::IntoIter<Vec<Value>>),
+    /// Rows made whole: a system table's, a subquery's in `FROM`, an index's read alone, a
+    /// batch's for one outer row.
+    Made {
+        rows: std::vec::IntoIter<Vec<Value>>,
+        _charge: Charge<'a>,
+    },
     /// The rows of sorted ids, each read by its id.
     ById {
         fetch: Fetch<'a>,
@@ -361,7 +368,7 @@ impl<'a> Stream<'a> {
                     Ok(Some(values))
                 }
             },
-            Stream::Made(rows) => Ok(rows.next()),
+            Stream::Made { rows, .. } => Ok(rows.next()),
             Stream::ById { fetch, ids } => match ids.next() {
                 None => Ok(None),
                 Some(id) => Ok(Some(fetch.get(tx, id)?)),
@@ -411,6 +418,11 @@ enum Key {
     /// tried.
     Dropped,
 }
+
+/// How many rows the loops try between two looks at the statement's flag
+/// (`docs/sql-stop-plan.md`, section 4): held rows are tried in some 80 ns each, where a look
+/// for each cost a join of 3,000 with 3,000 some 2% on the laptop server (step 2's gate).
+pub(in crate::sql) const LOOK_ROWS: u32 = 64;
 
 /// The bytes a key is counted as taking for each place it holds.
 const KEY_PLACE_BYTES: u64 = 8;
@@ -494,6 +506,8 @@ struct Loops<'a, C: Connector> {
     read: u64,
     /// Whether the loops gave up at the first step's budget.
     gave_up: bool,
+    /// How many rows the steps have tried, for [`LOOK_ROWS`].
+    tried: u32,
     /// The lookup read a batch at a time, where the plan batches one
     /// (`docs/sql-new-reads-plan.md`, section 7). Boxed: the loops sit under a subquery's run
     /// at every level.
@@ -607,6 +621,7 @@ impl<'a, C: Connector> Loops<'a, C> {
             first,
             read: 0,
             gave_up: false,
+            tried: 0,
             batch,
         }
     }
@@ -922,7 +937,7 @@ impl<'a, C: Connector> Loops<'a, C> {
             (Outcome::Nothing, _) => Cursor::Empty,
             (Outcome::Scan, _) if looking.scan_held => self.scan_held(q, filter.as_ref())?,
             (Outcome::Scan, _) => Cursor::Stream(self.scan_of(q)?),
-            (Outcome::Ids(_), Some(rows)) => Cursor::Stream(Stream::Made(rows.into_iter())),
+            (Outcome::Ids(_), Some(rows)) => Cursor::Stream(self.made_whole(rows)),
             // Not every row of the batch kept: its own ids, gathered when the batch was made,
             // read as any lookup's are (a batched lookup is never read alone).
             (Outcome::Ids(ids), None) => {
@@ -1284,12 +1299,12 @@ impl<'a, C: Connector> Loops<'a, C> {
             (Source::Table(..), Access::Scan) => self.scan_of(q),
             (Source::System(system, _), Access::Scan) => {
                 let schemas = names::schemas(tx, *system)?;
-                Ok(Stream::Made(system.rows(&schemas).into_iter()))
+                Ok(self.made_whole(system.rows(&schemas)))
             }
             // Its rows, made at most once a statement, read again from those kept.
             (Source::Derived(derived), Access::Scan) => {
                 let rows = self.env.subqueries.derived(derived)?;
-                Ok(Stream::Made(Vec::clone(&rows).into_iter()))
+                Ok(self.made_whole(Vec::clone(&rows)))
             }
             (Source::Table(table, _), Access::Index { index, ranges, .. }) => {
                 self.ids(q, table, index, ranges)
@@ -1506,20 +1521,42 @@ impl<'a, C: Connector> Loops<'a, C> {
     ) -> Result<Stream<'a>, Error> {
         let tx = self.tx;
         let fetch = self.fetch(q);
-        let mut gathered: Vec<(u64, Option<Value>, usize)> = Vec::new();
+        let mut gathered: Vec<Entry> = Vec::new();
+        let mut entries = Charge::new(&self.env);
         for (r, range) in ranges.iter().enumerate() {
             let (from, to) = bounds(range);
             for entry in tx.index_entries(fetch.table, &alone.index, from, to)? {
                 let (id, first) = entry?;
+                entries.take(|| size_of::<Entry>() as u64);
                 gathered.push((id, first, r));
             }
         }
         gathered.sort_unstable_by_key(|(id, ..)| *id);
         let mut rows = Vec::with_capacity(gathered.len());
+        let mut charge = Charge::new(&self.env);
         for (id, first, r) in gathered {
-            rows.push(fetch.entry_row(tx, alone, (id, first), &ranges[r])?);
+            // An entry's row is made from no block.
+            if self.env.subqueries.stopped() {
+                return super::stopped();
+            }
+            let row = fetch.entry_row(tx, alone, (id, first), &ranges[r])?;
+            charge.take_row(&row);
+            rows.push(row);
         }
-        Ok(Stream::Made(rows.into_iter()))
+        Ok(Stream::Made {
+            rows: rows.into_iter(),
+            _charge: charge,
+        })
+    }
+
+    /// The stream of `rows`, their bytes counted among the statement's until it ends.
+    fn made_whole(&self, rows: Vec<Vec<Value>>) -> Stream<'a> {
+        let mut charge = Charge::new(&self.env);
+        charge.take(|| rows.iter().map(|row| held_bytes(row)).sum());
+        Stream::Made {
+            rows: rows.into_iter(),
+            _charge: charge,
+        }
     }
 
     /// How step `q`'s table's rows are read.
@@ -1580,6 +1617,10 @@ impl<'a, C: Connector> Loops<'a, C> {
             } => (filter.as_ref(), joining.as_ref()),
         };
         'rows: loop {
+            self.tried = self.tried.wrapping_add(1);
+            if self.tried.is_multiple_of(LOOK_ROWS) && self.env.subqueries.stopped() {
+                return super::stopped();
+            }
             if q == 0 {
                 if self.read >= self.first {
                     self.gave_up = true;
@@ -1623,14 +1664,14 @@ impl<'a, C: Connector> Loops<'a, C> {
                 true => self.place_held(q, values),
                 false => self.place(q, values),
             }
-            if !filtered && !keeps(filter, &self.row, &self.env)? {
+            if !filtered && !passes(filter, &self.row, &self.env)? {
                 continue;
             }
             // A lookup's row its own filter keeps, gathered for its values' key.
             if self.states[q].lookups.gathering.is_some() {
                 self.gather(q);
             }
-            if !keeps(joining, &self.row, &self.env)? {
+            if !passes(joining, &self.row, &self.env)? {
                 continue;
             }
             for &g in &self.ending[q] {

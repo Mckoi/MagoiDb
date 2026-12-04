@@ -450,9 +450,9 @@ pub enum Error {
     /// ids ended in doubt. Nothing of the caller's transaction was sent; it may be
     /// committed later, once a lease goes through.
     LeaseInDoubt,
-    /// `commit`: a call of this transaction failed part way, and may have left a record
-    /// edited without its log entry, so the transaction cannot be committed. The call
-    /// itself returned what failed.
+    /// Any call on a transaction that has ended ([`Tx::is_ended`]), `commit` among them: an
+    /// earlier call failed, or was stopped, part way through its edits, so the transaction
+    /// may hold part of it. That call returned what failed. Begin again.
     Interrupted,
     /// `commit`: the transaction edited a key its log does not cover, which the merge
     /// would drop without a word. A bug in the handle.

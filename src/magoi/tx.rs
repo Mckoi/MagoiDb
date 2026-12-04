@@ -7,7 +7,7 @@ use std::ops::RangeBounds;
 
 use super::pool::Lease;
 use super::{Appender, Connector, Error, Keys, LocalConnector, Partition, Record, Store};
-use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
+use crate::btree::{BTree, BTreeError, RecordKey, Snapshot, StopFlag};
 use crate::partition::Head;
 
 /// What a transaction has done to one record, as its edit log
@@ -98,6 +98,26 @@ impl<C: Connector> Tx<C> {
         Ok(self
             .tree()
             .record_len_at(Snapshot::at(self.base.root), key)?)
+    }
+
+    /// Gives the transaction a flag that another thread may set to stop it, or takes the
+    /// flag out (`docs/sql-stop-plan.md`). Once it is set, every read and edit fails with
+    /// [`BTreeError::Stopped`]; an edit that failed so fails the commit, as any other
+    /// does. [`commit`](Self::commit) takes the flag out, so no commit is stopped.
+    pub fn set_stop(&mut self, flag: Option<StopFlag>) {
+        self.tree_mut().set_stop(flag);
+    }
+
+    /// The flag the transaction has.
+    pub fn stop_flag(&self) -> Option<&StopFlag> {
+        self.tree().stop_flag()
+    }
+
+    /// Fails with [`BTreeError::Stopped`] if the transaction's flag is set. A model calls
+    /// it before the first edit of a write, so that a stop up to then changes nothing, and
+    /// in long work that reads nothing.
+    pub fn check_stop(&self) -> Result<(), Error> {
+        Ok(self.tree().check_stop()?)
     }
 
     /// Whether the transaction has changed anything: whether its commit would send
@@ -227,7 +247,8 @@ impl<C: Connector> Tx<C> {
     /// A transaction with a failed edit returns that edit's error, the first if there
     /// were several, and sends nothing. A transaction that changed nothing returns its
     /// base and sends nothing. A rejection or a failed flush loses the changes; a commit
-    /// in doubt must be resumed with [`Partition::resume`], never redone.
+    /// in doubt must be resumed with [`Partition::resume`], never redone. A commit is not
+    /// stopped: the transaction's flag, if it has one, is taken out first.
     pub fn commit(self) -> Result<Head, Error> {
         self.commit_keeping_set().1
     }
@@ -250,6 +271,7 @@ impl<C: Connector> Tx<C> {
             return Err(err);
         }
         let tree = self.tree.as_mut().expect(HELD);
+        tree.set_stop(None);
         if !tree.has_pending() {
             return Ok(self.base);
         }

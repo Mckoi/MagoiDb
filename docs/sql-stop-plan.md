@@ -18,8 +18,8 @@ then its transaction is over.
                                                               and its commit, is refused
 ```
 
-**Status:** written on 4 December 2026 against `48d52d1`. Not built. You settled one point before
-it was written: writes can be stopped, and a stopped write ends its transaction **(decided)**. You
+**Status:** written on 4 December 2026 against `48d52d1`, and **built the same day, all four steps**
+([Implementation notes](#implementation-notes)). You settled one point before it was written: writes can be stopped, and a stopped write ends its transaction **(decided)**. You
 confirmed all nine [assumptions](#assumptions) as written the same day, so none is open. Most of the
 design was built in a scratch copy and measured (section 12). The calls that let any data model use
 the flag (section 5) were added later, at your request.
@@ -331,4 +331,118 @@ ended transaction; the flag on a model other than `tables`, with the three `BTre
 
 ## Implementation notes
 
-None yet.
+Built on 4 December 2026, all four steps, the tests of section 8 among them. `cargo test`, clippy and
+`cargo fmt --check` pass, and `depth` passes 10 runs on 448 KiB but for its one known shape. They were run
+whole after step 1, and then after step 3: steps 2 and 3 were closed together, with one report, this one.
+
+### Where the code departs from the plan
+
+- **A join's loops look at the flag every 64 rows** (`join::LOOK_ROWS`), not at every row (section 4).
+  That is the gate's own fallback, taken for the join alone; its measurements are below. Every other
+  row is looked at.
+- **More holders are counted** than section 6 lists: the rows a `LIMIT` keeps with no sort, those read
+  in an index's order or by hops, and the copy a join reads of a subquery in `FROM` or of an index read
+  alone. Without them a `LIMIT` of a billion rows had no limit on its memory.
+- **Three more places look at the flag** (a second review, with the next item): each row a write gathers, each
+  group handed to a sort, which section 7 has as not stopped, and each row a join makes of an index read alone. A
+  write past its memory limit otherwise went on to gather every row. One look a group was not measured again.
+- **The stack.** Built, this plan took some 4.6 KB more of it in "a keyed hold nested in its key's value", the
+  shape nearest the edge on 448 KiB after the known one. The second review's 256 bytes more overflowed it in 26 runs
+  of 400, which 10 runs do not show. `exec::stopped()` now gives a whole result, which took 921 bytes off: 400 runs
+  of the shape and 60 of every shape pass.
+- **The entries of an index read alone are counted too**, some 48 bytes each. Row ids gathered are not, as
+  section 6 has it.
+- **`trim` changed.** Section 4 took `LIKE` for the one expression that runs for hours on one row. `trim`,
+  `ltrim` and `rtrim` with a long set of characters took the product of two lengths too. They now search
+  the set sorted, so there is nothing to stop.
+- **A grouping's result rows are counted as they are made** (found by the review): it makes every one before
+  it gives the first, so wide ones could all be in memory before any was counted.
+- **A sort's and a grouping's rows are not counted while they are handed on**, one at a time, to what makes
+  the result of them. Each is let go of as it is taken, so they are never all held twice, but what is left of
+  them adds to what the result has come to.
+- **One more look after a query's last row**, which can be the one that passes a limit.
+- **`Limits` has a `Default`**: a flag of its own and no limit.
+- **`tables::Tx::stoppable` puts back the flag that was there before**, so that one call in it can be
+  inside another.
+- **`execute` inside `stoppable`** gives `Error::Stopped` as `execute_with` does.
+
+### The gate of step 2
+
+On the laptop server, against `f6fdef5`, the mean of several rounds, each the best of five.
+
+**The held join failed the gate as first built**, with a look at every row it tries: 3.6% and 4.2% slower with
+a flag given, in two runs, and 2.8% once the look was inlined. So I took the gate's own fallback, for the
+join's loops alone: they look every 64 rows. **You kept it** (4 December 2026), and said how soon a statement has to
+stop: 2 seconds is fine, and about 5 the most.
+
+| | Before | No flag | A flag | A flag and limits |
+| --- | --- | --- | --- | --- |
+| A join of 3,000 held rows with 3,000 (10 rounds) | 739 ms | +1.1% | +1.7% | +1.7% |
+| A grouping of a million rows (10 rounds) | 1,111 ms | -0.8% | -1.0% | +0.0% |
+| A scan of a million rows (6) | 702 ms | +0.0% | +0.1% | +0.1% |
+| A sort of a million rows (6) | 5,241 ms | -2.6% | -3.3% | -2.8% |
+
+**The grouping's noise is as wide as the gate's 2%**: with a flag given it was 2.3% faster, then 2.0% slower,
+then 1.0% faster, in three runs, and the same old build took 1,131 ms, 1,082 ms and 1,111 ms. The scan and the
+sort were measured before the join's loops changed, which they do not run.
+
+### How soon a statement stops
+
+On the laptop server, the flag set at 20, 50, 70 and 90% of the statement's time, on a table of a million
+rows. These were measured before the join's loops changed.
+
+| Stopped while running | Ended after | Transaction |
+| --- | --- | --- |
+| A cross join of a million rows with themselves | 2 to 4 ms | goes on |
+| A grouping of a million rows | under 1 ms | goes on |
+| `ANALYZE` of a million rows | under 1 ms | goes on |
+| A query with an `IN`'s set of a million rows | 17 to 81 ms | goes on |
+| A sort of a million rows | 370 to 620 ms | goes on |
+| An index build on text, a million rows | 48 ms to 1.2 s | goes on |
+| An `UPDATE` of 200,000 rows | 15 to 65 ms | over from 70% |
+| An `INSERT ... SELECT` of 200,000 rows | 71 to 77 ms | over from 20% |
+| A `DELETE` of 100,000 rows | 3 to 24 ms | over from 70% |
+
+The sort's time was not taken apart. Freeing the rows it holds is the likely cause, which section 7 put at 20 to
+90 ms on the development PC.
+
+### Deliberate breaks
+
+Each was made on the final code, and each fails a test. The first eight are section 8's. A break that fails
+several tests is given one.
+
+| Break | Fails, in the module's `tests` |
+| --- | --- |
+| The check before the first edit left out | `tables`: `a_stop_before_the_first_edit_does_not_end_the_transaction` |
+| The check in `Cursor::begin` left out | `btree`: `a_cursor_looks_at_the_flag_when_it_is_made_and_at_each_call` |
+| The flag left in the transaction after the statement | `sql`: `a_flag_stops_its_own_statement_alone` |
+| `commit` leaving a flag in: `magoi`'s | `magoi`: `a_commit_is_not_stopped` |
+| `alive` left out of `table` | `tables`: `a_damaged_record_ends_a_transaction_as_a_stop_does` |
+| `ANALYZE` writing table by table | `sql`: `a_statement_stopped_at_any_look_changed_nothing_or_its_transaction_is_over` |
+| A `Charge` that gives nothing back | `sql`: `what_a_run_of_a_subquery_held_is_given_back` |
+| `stopped` answering no while planning | `sql`: `a_long_like_of_constants_waits_for_a_row_or_is_refused` |
+| `commit` leaving a flag in: `tables`' | `tables`: `a_flag_stops_what_runs_under_it_and_nothing_else` |
+| Row ids not given back | `tables`: `a_call_stopped_at_any_look_changed_nothing_or_its_transaction_is_over` |
+| `keeps`, `outputs` or the end of a sort not looking | `sql`: `each_row_filtered_and_given_and_the_end_of_a_sort_look_at_the_flag` |
+| A join's loops not looking | `sql`: `the_rows_a_join_of_held_tables_tries_look_at_the_flag` |
+| The look after a query's last row left out | `sql`: `a_result_has_a_limit_of_its_own` |
+| `splice` not looking | `btree`: `every_edit_looks_at_the_flag` |
+| A grouping's result rows not counted | `sql`: `the_result_rows_of_a_grouping_are_counted_as_they_are_made` |
+| A row an `INSERT` or an `UPDATE` gathers not looking | `sql`: `a_write_stops_at_the_row_that_passes_the_limit` |
+| A row a join makes of an index read alone not looking | `sql`: `what_an_index_gives_is_counted` |
+| A group handed to a sort not looking | `sql`: `each_row_filtered_and_given_and_the_end_of_a_sort_look_at_the_flag` |
+| The columns an `INSERT ... SELECT` leaves out not counted | `sql`: `each_holder_of_rows_is_counted` |
+| What an index read alone gathers, or a read in order that gave up kept, not counted | `sql`: `what_an_index_gives_is_counted` |
+| A lease made for an insert already stopped | `tables`: `a_stopped_insert_leases_no_row_ids` |
+| `record_len_at` not looking | `btree`: `a_length_a_record_read_whole_and_a_list_of_keys_look_at_the_flag` |
+
+Two of section 8's needed a better test first. The check before the first edit was held only by a test of the
+limits, and `magoi`'s commit leaving a flag in failed nothing until the test's flush had a block to read.
+
+### Tests
+
+`src/btree/tests/stop.rs`, `src/magoi/tests/stop.rs`, `src/model/tables/tests/stop.rs`,
+`src/sql/tests/stop.rs` and `src/sql/tests/memory.rs`, which holds each holder of rows to the byte.
+`a_call_that_fails_part_way_leaves_a_transaction_that_cannot_commit` is now
+`a_call_that_fails_part_way_ends_its_transaction`. Every snippet added to the client guide was compiled
+and run from outside the crate.

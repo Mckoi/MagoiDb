@@ -20,5 +20,6 @@ mod rows;
 mod rows_merge;
 mod schema;
 mod stats;
+mod stop;
 mod store;
 mod support;

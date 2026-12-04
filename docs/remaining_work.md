@@ -44,11 +44,12 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
-**Stopping a running statement**: `docs/sql-stop-plan.md`, written on 4 December 2026, not built.
-Another thread sets a flag and the statement ends with an error: for a client that cancels or goes
-away, a time limit, or too much memory held. A write can be stopped too, and then its transaction is
-over (the user, the same day). Four steps. The TCP server, below, needs it before its step 4. Its
-nine assumptions are confirmed (section 3).
+**Stopping a running statement**: `docs/sql-stop-plan.md`, written on 4 December 2026, **built the
+same day, its four steps**. Another thread sets a flag and the statement ends with an error
+(`sql::execute_with`): for a client that cancels or goes away, a time limit, or too much memory
+held. A write can be stopped too, and then its transaction is over (the user, the same day). The TCP
+server, below, needed it before its step 4. Its nine assumptions are confirmed (section 3); what it
+leaves is in section 5, "Stopping a statement".
 
 **A TCP server for SQL clients**: `docs/sql-server-plan.md`, written on 3 December 2026, not
 built. A crate of its own, `server/`, that hosts a system and runs `db::sql` for clients over a
@@ -448,8 +449,8 @@ later (section 5 below).
 ## 2. To do now
 
 **Build the TCP server for SQL clients**, `docs/sql-server-plan.md`: a near-term plan (the user, 3
-December 2026). Its twenty-two assumptions are settled (section 3). `docs/sql-stop-plan.md` has to
-be built before its step 4, and nothing before its first three steps. It starts with step 1, the
+December 2026). Its twenty-two assumptions are settled (section 3). `docs/sql-stop-plan.md`,
+which its step 4 needs, is built. It starts with step 1, the
 crate `server/` and its TLS dependencies, which ends at a gate of the user's. Section 1 says what
 it is.
 
@@ -1057,7 +1058,10 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is not built
 
 ### Stopping a statement
 
-Left for later by `docs/sql-stop-plan.md` (its section 11), which is not built yet:
+Left for later by `docs/sql-stop-plan.md` (its section 11), which is built. A statement may take 2
+seconds to stop, and about 5 at the most (the user, 4 December 2026). A wait for
+block servers that do not answer does not count against that (the user, the same day). The sort in
+an index build took 1.2 s for a million rows of text, and grows with the table:
 
 - **Stopping a wait for a block server**, by waiting in short slices.
 - **A limit on the memory `tables` takes**: a write's copies, an index build and `ANALYZE`.

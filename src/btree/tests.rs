@@ -6,5 +6,6 @@ mod failure;
 mod graft;
 mod memory;
 mod model;
+mod stop;
 mod support;
 mod targeted;

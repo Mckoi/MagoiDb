@@ -7,9 +7,10 @@
 //! `docs/sql-conditions-plan.md`, `docs/sql-planner-form-plan.md`,
 //! `docs/sql-proofs-plan.md`, `docs/sql-from-merge-plan.md`, `docs/sql-estimate-plan.md`,
 //! `docs/sql-counts-plan.md`, `docs/sql-statistics-plan.md`,
-//! `docs/sql-subquery-joins-plan.md`, `docs/sql-heuristics-plan.md`): a statement is
-//! parsed by [`prepare`], planned against a transaction of a `tables`
-//! partition, and run on it by [`execute`].
+//! `docs/sql-subquery-joins-plan.md`, `docs/sql-heuristics-plan.md`,
+//! `docs/sql-stop-plan.md`): a statement is parsed by [`prepare`], planned against a
+//! transaction of a `tables` partition, and run on it by [`execute`], or by
+//! [`execute_with`] where another thread may stop it.
 //!
 //! ```no_run
 //! use db::magoi::{LocalConfig, Magoi, TreeCaps};
@@ -57,6 +58,11 @@
 //! statements, and calls of the Rust API, can run in one transaction, and all of it
 //! commits together or not at all. `COMMIT` and `ROLLBACK` are refused; a rejected
 //! commit is the caller's to run again, from `begin`, as with the Rust API.
+//!
+//! **Stopping.** [`execute_with`] runs a statement with a flag that any thread may set, and
+//! with limits on what it holds: it then ends with [`Error::Stopped`]. It changed nothing,
+//! and the transaction can go on; or it was part way through its writes, and the
+//! transaction is over ([`Tx::is_ended`]).
 //!
 //! **Names.** A quoted name matches exactly; an unquoted one without regard to ASCII
 //! case, the name spelled exactly as written first. A new name may not equal a stored
@@ -204,8 +210,9 @@ pub use sqlparse::{ParseError, Span};
 
 use sqlparse::ast::Statement;
 
-use crate::magoi::Connector;
+use crate::magoi::{Connector, StopFlag};
 use crate::model::tables::Tx;
+use exec::memory::Most;
 
 /// A parsed statement, and its text. It holds no reference to a database: it can run
 /// in any transaction of any `tables` partition, any number of times.
@@ -260,14 +267,71 @@ pub(in crate::sql) fn create_plan_with<C: Connector>(
     plan::plan_with(tx, &prepared.sql, &prepared.statement, params, choices)
 }
 
+/// What stops a statement run by [`execute_with`] before its end. The default stops none:
+/// a flag of its own, and no limit.
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Set by any thread, at any time, it stops the statement. The statement's own: it is
+    /// never cleared, and the limits below set it too.
+    pub stop: StopFlag,
+    /// The most bytes of rows the statement may hold at a time: past it, it is stopped with
+    /// [`StopReason::Memory`](crate::magoi::StopReason::Memory).
+    pub memory: u64,
+    /// The most bytes a query's result may take: past it, the query is stopped with
+    /// [`StopReason::ResultTooLong`](crate::magoi::StopReason::ResultTooLong).
+    pub result: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            stop: StopFlag::new(),
+            memory: u64::MAX,
+            result: u64::MAX,
+        }
+    }
+}
+
 /// Plans `prepared` against `tx` and runs it there with `params`. A statement that is
-/// refused leaves the transaction as it was, but for a failure inside the
-/// transaction's own edits, which marks it so that its commit is refused.
+/// refused leaves the transaction as it was, but for a failure inside the transaction's
+/// own edits, which ends it ([`Tx::is_ended`]).
 pub fn execute<C: Connector>(
     tx: &mut Tx<C>,
     prepared: &Prepared,
     params: &Params,
 ) -> Result<ResultSet, Error> {
-    let plan = create_plan(tx, prepared, params)?;
-    exec::run(tx, plan)
+    run(tx, prepared, params, Most::ANY)
+}
+
+/// [`execute`], which `limits` can stop: planning and running both. A statement whose flag is
+/// set ends with [`Error::Stopped`] at its next look at it, whatever else went wrong
+/// meanwhile; one that finished first gives its result. It changed nothing, or it ended the
+/// transaction ([`Tx::is_ended`]).
+pub fn execute_with<C: Connector>(
+    tx: &mut Tx<C>,
+    prepared: &Prepared,
+    params: &Params,
+    limits: &Limits,
+) -> Result<ResultSet, Error> {
+    let most = Most {
+        memory: limits.memory,
+        result: limits.result,
+    };
+    tx.stoppable(&limits.stop, |tx| run(tx, prepared, params, most))
+}
+
+/// Plans and runs `prepared`, an error met while the transaction's flag is set given as
+/// [`Error::Stopped`].
+fn run<C: Connector>(
+    tx: &mut Tx<C>,
+    prepared: &Prepared,
+    params: &Params,
+    most: Most,
+) -> Result<ResultSet, Error> {
+    let result =
+        create_plan(tx, prepared, params).and_then(|plan| exec::run_within(tx, plan, most));
+    result.map_err(|err| match tx.stop_flag().and_then(StopFlag::reason) {
+        Some(why) => Error::Stopped(why),
+        None => err,
+    })
 }

@@ -7,5 +7,6 @@ mod handles;
 mod local;
 mod reshape;
 mod shapes;
+mod stop;
 mod support;
 mod views;

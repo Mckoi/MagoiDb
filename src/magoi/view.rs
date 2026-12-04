@@ -6,7 +6,7 @@ use std::ops::{Bound, RangeBounds};
 
 use super::pool::Lease;
 use super::{BlockStore, Connector, Error, LocalConnector, Partition, Record, Store, Tx};
-use crate::btree::{self, BTree, RecordKey};
+use crate::btree::{self, BTree, RecordKey, StopFlag};
 use crate::partition::Head;
 
 /// A read-only tree at one committed entry. It never changes, since blocks never
@@ -45,6 +45,18 @@ impl<C: Connector> View<C> {
 
     pub fn partition(&self) -> &Partition<C> {
         &self.partition
+    }
+
+    /// Gives the view a flag that another thread may set to stop its reads, or takes the
+    /// flag out, as [`Tx::set_stop`] does.
+    pub fn set_stop(&mut self, flag: Option<StopFlag>) {
+        (self.tree.as_mut().expect(HELD)).set_stop(flag);
+    }
+
+    /// Fails with [`BTreeError::Stopped`](super::BTreeError::Stopped) if the view's flag is
+    /// set.
+    pub fn check_stop(&self) -> Result<(), Error> {
+        Ok(self.tree().check_stop()?)
     }
 
     /// The record's length. 0 for a missing record.
@@ -144,6 +156,8 @@ pub struct Keys<'a, S: BlockStore> {
     after: Option<RecordKey>,
     end: Bound<RecordKey>,
     done: bool,
+    /// What the next item is, in place of a key.
+    refused: Option<Error>,
 }
 
 impl<'a, S: BlockStore> Keys<'a, S> {
@@ -168,6 +182,16 @@ impl<'a, S: BlockStore> Keys<'a, S> {
             after,
             end: range.end_bound().cloned(),
             done,
+            refused: None,
+        }
+    }
+
+    /// The same, but `err` is its one item: for a model whose handle refuses every read.
+    pub(crate) fn refused(self, err: Error) -> Self {
+        Self {
+            refused: Some(err),
+            done: true,
+            ..self
         }
     }
 
@@ -185,7 +209,7 @@ impl<S: BlockStore> Iterator for Keys<'_, S> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
-            return None;
+            return self.refused.take().map(Err);
         }
         let next = match self.at {
             Some(at) => self.tree.next_key_after_at(at, self.after),

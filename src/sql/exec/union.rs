@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+use super::memory::Charge;
 use super::order::{Held, key_values};
 use super::{Limits, query_each};
 use crate::magoi::Connector;
@@ -91,11 +92,11 @@ fn sorted<C: Connector>(
     limits: Limits,
     each: &mut Each<'_>,
 ) -> Result<(), Error> {
-    let mut held = Held::new(&union.order, env.collations, union.window);
-    let mut seen: BTreeSet<Ordered<'_>> = BTreeSet::new();
+    let mut held = Held::new(&union.order, env, union.window);
+    let mut seen = Seen::new(env);
     for (a, arm) in union.arms.iter().enumerate() {
         if a == union.once {
-            seen.clear();
+            seen = Seen::new(env);
         }
         let once = a < union.once;
         query_each(tx, arm, env, limits, |row| match once {
@@ -106,7 +107,7 @@ fn sorted<C: Connector>(
             false => keyed(&mut held, union, row, env),
         })?;
     }
-    window(held, each)
+    window(held, env, each)
 }
 
 /// `row` held with its sort keys' values, which may run subqueries: apart from
@@ -125,8 +126,8 @@ fn keyed(
 
 /// The window's rows of `held`, in order, each given to `each`, which can stop them.
 #[inline(never)]
-fn window(held: Held<'_, Vec<Value>>, each: &mut Each<'_>) -> Result<(), Error> {
-    for row in held.into_window() {
+fn window(held: Held<'_, Vec<Value>>, env: &Env<'_>, each: &mut Each<'_>) -> Result<(), Error> {
+    for row in held.window_rows(env)? {
         if each(row)?.is_break() {
             break;
         }
@@ -145,11 +146,11 @@ fn arms<C: Connector>(
     limits: Limits,
     each: &mut Each<'_>,
 ) -> Result<(), Error> {
-    let mut seen: BTreeSet<Ordered<'_>> = BTreeSet::new();
+    let mut seen = Seen::new(env);
     for (a, arm) in union.arms.iter().enumerate() {
         if a == union.once {
             // No row of an appended arm is compared: the rows seen are dropped.
-            seen.clear();
+            seen = Seen::new(env);
         }
         let once = a < union.once;
         let mut stopped = false;
@@ -172,21 +173,37 @@ fn arms<C: Connector>(
     Ok(())
 }
 
+/// The rows seen of the arms given once.
+struct Seen<'a> {
+    rows: BTreeSet<Ordered<'a>>,
+    charge: Charge<'a>,
+}
+
+impl<'a> Seen<'a> {
+    fn new(env: &Env<'a>) -> Self {
+        Seen {
+            rows: BTreeSet::new(),
+            charge: Charge::new(env),
+        }
+    }
+}
+
 /// `row`, of an arm given once, if `seen` holds no row equal to it, and then cloned into
 /// it; else `None`. Not inlined, so that the closure in [`arms`], which sits under the
 /// rest of the run of each row, holds none of it.
 #[inline(never)]
 fn fresh<'a>(
-    seen: &mut BTreeSet<Ordered<'a>>,
+    seen: &mut Seen<'a>,
     row: Vec<Value>,
     union: &'a Union,
     env: &Env<'a>,
 ) -> Option<Vec<Value>> {
     let row = Ordered::new(row, &union.by, env.collations);
-    if seen.contains(&row) {
+    if seen.rows.contains(&row) {
         return None;
     }
     let given = row.values.clone();
-    seen.insert(row);
+    seen.charge.take_row(&given);
+    seen.rows.insert(row);
     Some(given)
 }

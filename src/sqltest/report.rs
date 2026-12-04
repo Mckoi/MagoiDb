@@ -391,6 +391,7 @@ pub(super) fn variant_of(err: &sql::Error) -> Variant {
         sql::Error::Evaluation { .. } => Variant::Evaluation,
         sql::Error::Parameter { .. } => Variant::Parameter,
         sql::Error::Db(_) => Variant::Db,
+        sql::Error::Stopped(_) => unreachable!("no script gives a flag"),
     }
 }
 
@@ -408,6 +409,7 @@ pub(super) fn detail_of(err: &sql::Error) -> Detail {
         },
         sql::Error::Parameter { kind, name, .. } => Detail::Parameter(*kind, Some(name.clone())),
         sql::Error::Db(err) => Detail::Db(db_detail(err)),
+        sql::Error::Stopped(_) => unreachable!("no script gives a flag"),
     }
 }
 
@@ -421,7 +423,7 @@ pub(super) fn span_of(err: &sql::Error) -> Option<Span> {
         | sql::Error::Invalid { span, .. }
         | sql::Error::Type { span, .. }
         | sql::Error::Evaluation { span, .. } => Some(*span),
-        sql::Error::Db(_) => None,
+        sql::Error::Db(_) | sql::Error::Stopped(_) => None,
     }
 }
 

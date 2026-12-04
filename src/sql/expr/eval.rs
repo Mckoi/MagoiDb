@@ -32,6 +32,7 @@ use super::text;
 use super::{ArithmeticOp, Bound, By, CompareOp, Fails, RowForm, Subquery, cast};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
+use crate::sql::exec::memory::Memory;
 use crate::sql::plan::Derived;
 
 type Evaluated<'a> = Fails<Cow<'a, Value>>;
@@ -71,6 +72,14 @@ impl<'a> Env<'a> {
 /// What runs the subqueries of the expressions evaluated: the executor's, which holds
 /// the transaction and the results kept for the statement.
 pub(in crate::sql) trait Subqueries {
+    /// Whether what is evaluated is to end (`docs/sql-stop-plan.md`, section 4): the
+    /// statement's flag is set. While a plan is made there is no statement to stop, and the
+    /// answer is yes, so that a long evaluation of constants is left for a row to reach.
+    fn stopped(&self) -> bool;
+
+    /// What the bytes of the rows held are counted in (section 6), where they have a limit.
+    fn memory(&self) -> Option<&Memory<'_>>;
+
     /// A scalar subquery's value for `row`, the row in hand: its one column's value for
     /// its one row, NULL for none, an error for more than one.
     fn scalar(&self, subquery: &Subquery, row: &[Value], env: &Env<'_>) -> Fails<Value>;
@@ -268,6 +277,11 @@ impl RowSet {
     /// Whether the subquery gave no row.
     pub(in crate::sql) fn is_empty(&self) -> bool {
         self.complete.is_empty() && self.partial.is_empty()
+    }
+
+    /// Every row it holds.
+    pub(in crate::sql) fn rows(&self) -> impl Iterator<Item = &Vec<Value>> {
+        self.complete.iter().chain(&self.partial)
     }
 
     /// The rows with no NULL, sorted, each once: a read made from the set reads them as
@@ -609,6 +623,14 @@ impl Edges {
 struct NoSubqueries;
 
 impl Subqueries for NoSubqueries {
+    fn stopped(&self) -> bool {
+        true
+    }
+
+    fn memory(&self) -> Option<&Memory<'_>> {
+        None
+    }
+
     fn scalar(&self, _: &Subquery, _: &[Value], _: &Env<'_>) -> Fails<Value> {
         unreachable!("nothing evaluated when the plan is made holds a subquery")
     }
@@ -1120,14 +1142,14 @@ fn like<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> 
     };
     let v = eval(value, row, env)?;
     let matched = match &**pattern {
-        Pattern::Read(parts) => like::run(&v, parts, collation, env.collations, *span)?,
+        Pattern::Read(parts) => like::run(&v, parts, collation, env, *span)?,
         Pattern::Operands { pattern, escape } => {
             let p = eval(pattern, row, env)?;
             let e = match escape {
                 Some(escape) => Some(eval(escape, row, env)?),
                 None => None,
             };
-            like::read_and_run(&v, &p, e.as_deref(), collation, env.collations, *span)?
+            like::read_and_run(&v, &p, e.as_deref(), collation, env, *span)?
         }
     };
     boolean(matched.map(|m| m != *negated))

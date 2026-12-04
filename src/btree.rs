@@ -59,12 +59,14 @@ mod flush;
 mod locate;
 mod node;
 mod pressure;
+mod stop;
 mod verify;
 
 #[cfg(test)]
 mod tests;
 
 pub use cursor::Cursor;
+pub use stop::{StopFlag, StopReason};
 
 use access::{Access, Ctx};
 use edit::{Insert, Splice};
@@ -239,6 +241,9 @@ pub enum BTreeError {
     TooLarge,
     /// A block does not decode, or a limit of the tree is broken.
     Corrupt(&'static str),
+    /// The tree's flag is set ([`BTree::set_stop`]), and says why. An edit of several
+    /// pieces can be stopped between two of them, as it can fail there.
+    Stopped,
 }
 
 impl fmt::Display for BTreeError {
@@ -257,6 +262,7 @@ impl fmt::Display for BTreeError {
             ),
             BTreeError::TooLarge => write!(f, "too large"),
             BTreeError::Corrupt(what) => write!(f, "corrupt tree: {what}"),
+            BTreeError::Stopped => write!(f, "stopped"),
         }
     }
 }
@@ -332,6 +338,24 @@ impl<S: BlockStore> BTree<S> {
     /// The root of the last flushed version, `None` for an empty tree.
     pub fn root(&self) -> Option<BlockKey> {
         self.flushed
+    }
+
+    /// Gives the tree a flag that stops its reads and its edits, a flush's reads among
+    /// them, or takes the flag out. Once it is set, they fail with
+    /// [`BTreeError::Stopped`].
+    pub fn set_stop(&mut self, flag: Option<StopFlag>) {
+        self.access.stop = flag;
+    }
+
+    /// The flag the tree has.
+    pub fn stop_flag(&self) -> Option<&StopFlag> {
+        self.access.stop.as_ref()
+    }
+
+    /// Fails with [`BTreeError::Stopped`] if the tree's flag is set: for long work of the
+    /// caller's that reads nothing and edits nothing.
+    pub fn check_stop(&self) -> Result<(), BTreeError> {
+        self.access.check_stop()
     }
 
     /// Inserts `bytes` at `offset`. The record grows by `bytes.len()`. `offset` may
@@ -716,6 +740,7 @@ impl<S: BlockStore> BTree<S> {
 
     /// The record's length as of `at`.
     pub fn record_len_at(&self, at: Snapshot, key: RecordKey) -> Result<u64, BTreeError> {
+        self.access.check_stop()?;
         let root = locate::stored_root(&self.access, at.root)?;
         let (start, end) = locate::record_bounds(&self.access, root.as_deref(), key.0)?;
         Ok(end - start)
@@ -825,6 +850,7 @@ impl<S: BlockStore> BTree<S> {
         root: Option<View<'_>>,
         after: Option<RecordKey>,
     ) -> Result<Option<RecordKey>, BTreeError> {
+        self.access.check_stop()?;
         let Some(root) = root else {
             return Ok(None);
         };
@@ -834,6 +860,7 @@ impl<S: BlockStore> BTree<S> {
 
     /// The record's start as an absolute position, and its length, in the working tree.
     fn bounds(&self, key: RecordKey) -> Result<(u64, u64), BTreeError> {
+        self.access.check_stop()?;
         let root = locate::working_root(&self.access, self.root.as_ref())?;
         let (start, end) = locate::record_bounds(&self.access, root.as_deref(), key.0)?;
         Ok((start, end - start))
@@ -855,6 +882,7 @@ impl<S: BlockStore> BTree<S> {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, BTreeError> {
+        self.access.check_stop()?;
         let (start, end) = locate::record_bounds(&self.access, root.as_deref(), key.0)?;
         let len = end - start;
         if offset.checked_add(length).is_none_or(|end| end > len) {
@@ -912,6 +940,7 @@ impl<S: BlockStore> BTree<S> {
 
     /// Relieves memory pressure, then applies one splice.
     fn splice(&mut self, sp: Splice<'_>) -> Result<(), BTreeError> {
+        self.access.check_stop()?;
         self.state = new_state();
         self.clock += 1;
         let mut ctx = Ctx {

@@ -65,7 +65,9 @@ use super::{
 const LOAD_PIECE: usize = 1 << 20;
 use crate::btree::RecordKey;
 use crate::collections::Sequence;
-use crate::magoi::{self, Connector, Head, LocalConnector, Partition, Record, Snapshot, Store};
+use crate::magoi::{
+    self, Connector, Head, LocalConnector, Partition, Record, Snapshot, StopFlag, Store,
+};
 use crate::model::{Entry, Log};
 
 /// An entry of the log.
@@ -474,6 +476,13 @@ impl<C: Connector> Db<C> {
 
 /// A transaction of the table model: a tree transaction whose every edit is made by a
 /// call of this handle, so that its log covers it. Dropping it discards it.
+///
+/// **A call that fails part way through its edits ends the transaction**
+/// ([`is_ended`](Self::is_ended)): it may hold part of the call, so every later call on it,
+/// its commit among them, is refused ([`Error::Interrupted`]). A block that cannot be read
+/// is one cause, and a flag set by another thread ([`stoppable`](Self::stoppable)) another.
+/// A call refused, or stopped, before its first edit changes nothing, and the transaction
+/// goes on.
 pub struct Tx<C: Connector = LocalConnector> {
     db: Db<C>,
     tx: magoi::Tx<C>,
@@ -497,7 +506,7 @@ pub struct Tx<C: Connector = LocalConnector> {
     touched: BTreeMap<(u32, u64), Option<u32>>,
     /// Each large value's record written or removed: table, column, row.
     large: BTreeSet<(u32, u16, u64)>,
-    /// Whether a call failed part way: `commit` refuses the transaction.
+    /// Whether a call failed part way through its edits: every later call is refused.
     interrupted: bool,
     /// The cache of probed rows, if the handle keeps one.
     probes: Option<Arc<Probes>>,
@@ -525,11 +534,46 @@ impl<C: Connector> Tx<C> {
         &self.db
     }
 
+    /// Runs `f` on the transaction, whose reads and edits `flag` stops, from any thread,
+    /// while `f` runs (`docs/sql-stop-plan.md`): once it is set, the call in hand fails
+    /// with [`BTreeError::Stopped`](magoi::BTreeError::Stopped). A write stopped before its
+    /// first edit changed nothing and took no row id; one stopped after it has ended the
+    /// transaction ([`is_ended`](Self::is_ended)). A lease of row ids is not stopped once it
+    /// is begun, nor is a commit.
+    pub fn stoppable<T>(&mut self, flag: &StopFlag, f: impl FnOnce(&mut Self) -> T) -> T {
+        let around = self.tx.stop_flag().cloned();
+        self.tx.set_stop(Some(flag.clone()));
+        let result = f(self);
+        self.tx.set_stop(around);
+        result
+    }
+
+    /// The flag that stops the transaction, inside [`stoppable`](Self::stoppable).
+    pub fn stop_flag(&self) -> Option<&StopFlag> {
+        self.tx.stop_flag()
+    }
+
+    /// Whether a call failed, or was stopped, part way through its edits: every later call
+    /// is refused ([`Error::Interrupted`]), and the transaction is to be dropped.
+    pub fn is_ended(&self) -> bool {
+        self.interrupted
+    }
+
+    /// Refuses a transaction that has ended ([`is_ended`](Self::is_ended)). Every read and
+    /// write asks it: those given a [`Table`] through `open`.
+    fn alive(&self) -> Result<(), magoi::Error> {
+        match self.interrupted {
+            true => Err(Error::Interrupted.into()),
+            false => Ok(()),
+        }
+    }
+
     /// Creates a table, and returns its handle. Refused if the name exists
     /// ([`Error::TableExists`]), an index's name is one any table's index has
     /// ([`Error::IndexExists`]), or the definition is not one
     /// ([`Error::BadDefinition`], [`Error::DuplicateColumn`], [`Error::NoCollation`]).
     pub fn create_table(&mut self, def: &TableDef<'_>) -> Result<Table, magoi::Error> {
+        self.alive()?;
         let schema = Schema::define(def, &self.db.shared.collations)?;
         if catalog::TABLES.lookup(&self.tx, def.name)?.is_some() {
             return Err(Error::TableExists(def.name.to_string()).into());
@@ -563,6 +607,7 @@ impl<C: Connector> Tx<C> {
         def: &TableDef<'_>,
         rows: impl IntoIterator<Item = Vec<Value>>,
     ) -> Result<Table, magoi::Error> {
+        self.alive()?;
         let collations = &self.db.shared.collations;
         let schema = Schema::define(def, collations)?;
         if catalog::TABLES.lookup(&self.tx, def.name)?.is_some() {
@@ -628,6 +673,7 @@ impl<C: Connector> Tx<C> {
     /// Drops the table named `name`, with every row and record it has, and its
     /// indexes' names. Refused if there is none ([`Error::NoTable`]).
     pub fn drop_table(&mut self, name: &str) -> Result<(), magoi::Error> {
+        self.alive()?;
         let Some(id) = catalog::TABLES.lookup(&self.tx, name)? else {
             return Err(Error::NoTable(name.to_string()).into());
         };
@@ -834,14 +880,31 @@ impl<C: Connector> Tx<C> {
     /// the merge takes the record unless the head changed it or dropped the table, and
     /// never refuses over it.
     pub fn analyze(&mut self, table: &Table) -> Result<Statistics, magoi::Error> {
-        let shape = self.open(table)?;
-        let (kept, statistics) =
-            stats::analyze(&self.tx, table, &shape, &self.db.shared.collations)?;
-        let bytes = kept.encode();
-        let key = stats_key(table.id);
-        self.steps(|tx| tx.put(key, &bytes))?;
-        self.analysed.insert(table.id);
-        Ok(statistics)
+        let mut found = self.analyze_all(std::slice::from_ref(table))?;
+        Ok(found.pop().expect("one table's statistics"))
+    }
+
+    /// [`analyze`](Self::analyze) of each of `tables`, in order: every table is read before
+    /// any record is written, so that a call refused or stopped while it reads writes none.
+    pub fn analyze_all(&mut self, tables: &[Table]) -> Result<Vec<Statistics>, magoi::Error> {
+        self.alive()?;
+        let mut found = Vec::with_capacity(tables.len());
+        let mut records = Vec::with_capacity(tables.len());
+        for table in tables {
+            let shape = self.open(table)?;
+            let (kept, statistics) =
+                stats::analyze(&self.tx, table, &shape, &self.db.shared.collations)?;
+            records.push((stats_key(table.id), kept.encode()));
+            found.push(statistics);
+        }
+        self.steps(|tx| {
+            for (key, bytes) in &records {
+                tx.put(*key, bytes)?;
+            }
+            Ok(())
+        })?;
+        self.analysed.extend(tables.iter().map(|table| table.id));
+        Ok(found)
     }
 
     /// The table's statistics as the last analysis left them, this transaction's
@@ -853,22 +916,26 @@ impl<C: Connector> Tx<C> {
 
     /// The table named `name`.
     pub fn table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+        self.alive()?;
         catalog::table(&self.tx, name)
     }
 
     /// Every table's name, in byte order.
     pub fn tables(&self) -> Result<Vec<String>, magoi::Error> {
+        self.alive()?;
         catalog::TABLES.names(&self.tx)
     }
 
     /// The table that has the index named `name`, in any table of the partition: one
     /// search of the record of index names, then the table's schema record.
     pub fn index_table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+        self.alive()?;
         catalog::index_table(&self.tx, name)
     }
 
     /// Every index's name, in byte order: one read of the record of index names.
     pub fn index_names(&self) -> Result<Vec<String>, magoi::Error> {
+        self.alive()?;
         catalog::INDEXES.names(&self.tx)
     }
 
@@ -900,8 +967,8 @@ impl<C: Connector> Tx<C> {
     /// cache runs out, one lease of the larger of the lease size and the ids still
     /// lacking fills it, so a batch makes one lease commit at most, unless another user
     /// of the cache takes ids meanwhile. A refused batch takes no id, `LeaseInDoubt`
-    /// included: the ids it took before the lease go back. An empty batch checks the handle and edits
-    /// nothing.
+    /// included: the ids it took before the lease go back; nor does one stopped before its
+    /// first edit. An empty batch checks the handle and edits nothing.
     pub fn insert_rows(
         &mut self,
         table: &Table,
@@ -949,6 +1016,8 @@ impl<C: Connector> Tx<C> {
         let ids = if self.is_created(table.id) {
             None
         } else {
+            // A lease is a commit: none is made for an insert already stopped.
+            self.tx.check_stop()?;
             Some(self.db.take_ids(table, news.len())?)
         };
         let mut written = Vec::with_capacity(news.len());
@@ -969,6 +1038,10 @@ impl<C: Connector> Tx<C> {
             }
             Ok(large)
         });
+        // Stopped before the first edit: the ids taken go back, for the next insert.
+        if let (Err(_), Some(ids), false) = (&result, &ids, self.interrupted) {
+            self.db.shared.cache.give_back(table.id, ids);
+        }
         self.forget_rows(table, &written);
         for (&row, large) in written.iter().zip(result?) {
             self.touched.insert((table.id, row), None);
@@ -1436,14 +1509,14 @@ impl<C: Connector> Tx<C> {
     /// A transaction that changed nothing returns its base and sends nothing.
     /// Otherwise it writes the log and the stamp, checks that the log covers every key
     /// edited ([`Error::Uncovered`]), and commits. A rejection loses the changes; a
-    /// commit in doubt must be resumed, never redone. A transaction in which a call
-    /// failed part way is refused ([`Error::Interrupted`]), and nothing is sent.
+    /// commit in doubt must be resumed, never redone. A transaction that has ended is
+    /// refused ([`Error::Interrupted`]), and nothing is sent. A commit is not stopped.
     pub fn commit(self) -> Result<Head, magoi::Error> {
-        if self.interrupted {
-            return Err(Error::Interrupted.into());
-        }
+        self.alive()?;
         let entries = self.entries();
         let mut tx = self.tx;
+        // Before the log is written, not only before the tree transaction's own commit.
+        tx.set_stop(None);
         if !tx.has_pending() {
             return tx.commit();
         }
@@ -1522,8 +1595,11 @@ impl<C: Connector> Tx<C> {
 
     /// The table's shape, once its schema is checked against this transaction's tree:
     /// the table must be there as `table` has it ([`Error::NoTable`],
-    /// [`Error::TableChanged`]). A table this transaction dropped is not.
+    /// [`Error::TableChanged`]). A table this transaction dropped is not. Every call given a
+    /// table comes through here, so a transaction that has ended refuses each
+    /// ([`alive`](Self::alive)).
     fn open(&self, table: &Table) -> Result<Shape, magoi::Error> {
+        self.alive()?;
         self.opened.check(&self.tx, table)?;
         Ok(table.shape())
     }
@@ -1537,17 +1613,18 @@ impl<C: Connector> Tx<C> {
             .extend(columns.into_iter().map(|column| (table, column, row)));
     }
 
-    /// Runs the steps of a call that edit the transaction. If one fails, the
-    /// transaction may hold part of the call, so its commit is refused from then on. A
-    /// call checks everything it can refuse before its steps.
+    /// Runs the steps of a call that edit the transaction. If one fails, the transaction
+    /// may hold part of the call, so it has ended ([`is_ended`](Self::is_ended)). A call
+    /// checks everything it can refuse before its steps. The transaction's flag is looked at
+    /// just before them, so that a stop up to then, during a sort among others, changes
+    /// nothing, and does not end it.
     fn steps<T>(
         &mut self,
         f: impl FnOnce(&mut magoi::Tx<C>) -> Result<T, magoi::Error>,
     ) -> Result<T, magoi::Error> {
+        self.tx.check_stop()?;
         let result = f(&mut self.tx);
-        if result.is_err() {
-            self.interrupted = true;
-        }
+        self.interrupted |= result.is_err();
         result
     }
 
@@ -1612,6 +1689,7 @@ impl<C: Connector> Snapshot for Tx<C> {
     type Store = Store<C>;
 
     fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+        self.alive()?;
         self.tx.record(key)
     }
 
@@ -1619,7 +1697,11 @@ impl<C: Connector> Snapshot for Tx<C> {
         &self,
         range: impl std::ops::RangeBounds<RecordKey>,
     ) -> crate::magoi::Keys<'_, Store<C>> {
-        self.tx.keys(range)
+        let keys = self.tx.keys(range);
+        match self.alive() {
+            Ok(()) => keys,
+            Err(err) => keys.refused(err),
+        }
     }
 }
 

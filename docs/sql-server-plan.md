@@ -58,7 +58,7 @@ In short:
 
 Ten things are easy to miss:
 
-- **A running statement cannot be stopped today**, so `docs/sql-stop-plan.md` comes first. A cross
+- **A running statement has to be stopped**: `docs/sql-stop-plan.md`, built on 4 December 2026. A cross
   join of 1,300 rows with itself took 0.48 s (run), so one of 100,000 rows would hold a thread for
   about 45 minutes after its client had gone.
 - **The profiles sit in the system the clients query.** Without a rule, any client could begin
@@ -436,7 +436,7 @@ tables, `EXPLAIN` and the error for a missing table may show of tables a profile
 ## 10. Changes below the server
 
 1. **`sql::execute_with(tx, prepared, params, &Limits)`**, with a flag that stops the statement and
-   limits on its memory and its result: now `docs/sql-stop-plan.md`, to be built before step 4. A
+   limits on its memory and its result: `docs/sql-stop-plan.md`, built. A
    result past its limit is `Stopped(ResultTooLong)` there, and `ResultTooLong` to the client.
 2. **`tables::Table::index_by_id(id)`**. A `Rejection` gives ids, and an index's id is private.
    The worker finds the table on a view of the head by `Table::id()`, reading each table's
@@ -514,7 +514,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `
      and whether the root's `cargo test` still works offline. If not, the crate gets a workspace
      and a lock file of its own.
 2. **The changes in `db`** (section 10, items 2 to 4), with their tests and the client guide.
-   `docs/sql-stop-plan.md`, a plan of four steps, can be built now, and must be before step 4.
+   `docs/sql-stop-plan.md`, which step 4 needs, is built.
 3. **The protocol**: `protocol.rs`, `docs/sql-protocol.md`, the vectors.
 4. **Transactions over plain TCP**: sessions, workers, commits, batches, stopping, the Rust client.
 5. **Profiles and the administrator's requests.**
