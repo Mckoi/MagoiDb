@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 3 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 4 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -44,12 +44,19 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**Stopping a running statement**: `docs/sql-stop-plan.md`, written on 4 December 2026, not built.
+Another thread sets a flag and the statement ends with an error: for a client that cancels or goes
+away, a time limit, or too much memory held. A write can be stopped too, and then its transaction is
+over (the user, the same day). Four steps. The TCP server, below, needs it before its step 4. Its
+nine assumptions are confirmed (section 3).
+
 **A TCP server for SQL clients**: `docs/sql-server-plan.md`, written on 3 December 2026, not
 built. A crate of its own, `server/`, that hosts a system and runs `db::sql` for clients over a
 binary protocol: log in, begin, execute, commit or roll back, several transactions side by side
-on one connection. The user decided its reach the same day: no networking between nodes (section
-5, "Networking", stays), `rustls` allowed as a dependency of that crate, and profiles kept in the
-database. Permission groups and the language libraries are later plans. A file larger than memory is
+on one connection. Several statements, with their begin and commit, can go as one request, and a
+running statement can be stopped (both added on 4 December 2026). The user decided its reach on 3
+December: no networking between nodes (section 5, "Networking", stays), `rustls` allowed as a
+dependency of that crate, and profiles kept in the database. Permission groups and the language libraries are later plans. A file larger than memory is
 streamed in and out (its section 7, added at the user's request). Ten steps, three gates.
 
 **`ALTER TABLE ... ADD` and `DROP COLUMN`**: `docs/sql-alter-table-plan.md`, written on 2 December
@@ -440,23 +447,23 @@ later (section 5 below).
 
 ## 2. To do now
 
-**Build the TCP server for SQL clients**, `docs/sql-server-plan.md`: a near-term plan (the user,
-3 December 2026). Its sixteen assumptions are confirmed, and nothing has to be built before it.
-It starts with step 1, the crate `server/` and its TLS dependencies, which ends at a gate of the
-user's. Section 1 says what it is.
-
-**Fix the gaps in the SQL tests**, `docs/sql-test-gaps.md` (the user, 3 December 2026): a report of
-what neither the script files (`sqltests/`) nor the Rust tests (`src/sql/tests/`) cover, 47 gaps in
-its part 1, and in part 2 what only the Rust tests cover, with script cases that no longer test what
-they say (a chain-ordered join, and hops and skips on tables never analysed). Not yet a plan: one is
-to be written from it, which checks the report's expected results first. Which of the two comes
-first is the user's to say.
+**Build the TCP server for SQL clients**, `docs/sql-server-plan.md`: a near-term plan (the user, 3
+December 2026). Its twenty-two assumptions are settled (section 3). `docs/sql-stop-plan.md` has to
+be built before its step 4, and nothing before its first three steps. It starts with step 1, the
+crate `server/` and its TLS dependencies, which ends at a gate of the user's. Section 1 says what
+it is.
 
 ## 3. Waiting for the user's decision
 
+**The assumptions of `docs/sql-stop-plan.md`**, written on 4 December 2026: nine, each with its
+other choice, **all confirmed by the user as written the same day**. One point was decided before it
+was written: a write can be stopped, and its transaction is then over.
+
 **The assumptions of `docs/sql-server-plan.md`**, written on 3 December 2026: sixteen, each with its
 other choice, **all confirmed by the user as written the same day**. Its three decided points are in
-section 1, and what it leaves for later in section 5, "The SQL server".
+section 1, and what it leaves for later in section 5, "The SQL server". Six more, 17 to 22, came with
+batches and stopping on 4 December 2026: five **confirmed as written the same day**, and one decided
+otherwise (18: a batch that fails leaves its transaction open, as SQLite does).
 
 **The assumptions of `docs/sql-alter-table-plan.md`**. Written on 2 December 2026 with no
 question asked first, ten assumptions, each with its other choice. The three that set its reach,
@@ -1043,8 +1050,20 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is not built
   and an index on a value's first bytes (15).
 - **Statements prepared on the server**, which would save the parse alone.
 - **Listing databases**, which needs a list of partitions first.
+- **One statement with many sets of parameters**, in place of a batch's part for each; and **a batch run
+  again by the server** after a conflict (21).
 - **SCRAM** beside TLS (5), **a transaction of one statement run again by the server** (7), and **a
   list of databases for each profile** (12).
+
+### Stopping a statement
+
+Left for later by `docs/sql-stop-plan.md` (its section 11), which is not built yet:
+
+- **Stopping a wait for a block server**, by waiting in short slices.
+- **A limit on the memory `tables` takes**: a write's copies, an index build and `ANALYZE`.
+- **A stop in an index build's sort.**
+- **Savepoints**, so that a stopped write need not end its transaction ("SQL writes", below).
+- **A time limit and Ctrl+C in the `sql` shell.**
 
 ### Client API, collections and data models
 

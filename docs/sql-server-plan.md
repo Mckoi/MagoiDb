@@ -3,7 +3,8 @@
 `db::sql` runs SQL for code in the same process as the system. This plan adds a server that
 runs it for clients over TCP: a client logs in, begins transactions, runs SQL in them, and
 commits or rolls back, with a failed commit reported. Several transactions can be open on one
-connection, their requests interleaved, and each connection has its own profile.
+connection, their requests interleaved, and each connection has its own profile. A running
+statement can be stopped, and several statements, with their begin and commit, can go as one request.
 
 ```text
 client                                        server
@@ -23,9 +24,13 @@ Commit   r5 t1                         -->
 ```
 
 **Status:** written on 3 December 2026 against `8cf4da9`. Not built. You settled three points
-before it was written, marked **(decided)**, and confirmed all sixteen
+before it was written, marked **(decided)**, and confirmed the first sixteen
 [assumptions](#assumptions) as written the same day, the last four with section 7, large values,
-which was added at your request. None is open.
+which was added at your request. On 4 December 2026 stopping a statement became a
+plan of its own, `docs/sql-stop-plan.md`, where a write that is stopped ends its transaction. The
+same day this plan took in what it gives (section 5) and batches (section 4), both at your request.
+Of the six assumptions they brought (17 to 22) you confirmed five as written and decided one
+otherwise (18). None is open.
 
 In short:
 
@@ -38,19 +43,24 @@ In short:
    a language library needs.
 4. **A thread for each open transaction** (section 5). `tables::Tx` is `Send` and every call
    on it blocks, so transactions on one connection run side by side.
-5. **Commit outcomes are distinct** (section 6): a conflict worth running again, a broken
+5. **A running statement can be stopped** (section 5): by its client, by a time limit, by a limit on
+   its memory, or because its client has gone.
+6. **A batch is one request** (section 4) that can begin a transaction, run statements in it and
+   commit it. It stops at the first that fails, and then never commits.
+7. **Commit outcomes are distinct** (section 6): a conflict worth running again, a broken
    unique key, a commit in doubt. The server never runs a transaction again.
-6. **Profiles in the database** **(decided)**, in a reserved partition (section 8). Permission
+8. **Profiles in the database** **(decided)**, in a reserved partition (section 8). Permission
    groups are not built, but every request passes the one check they will need (section 9).
-7. **A file larger than memory can be stored and read back** (section 7), streamed both ways.
-8. **Small changes below the server** (section 10): `db::sql` can stop a running statement and
-   cap its result, and a value can be stored without being held in memory.
+9. **A file larger than memory can be stored and read back** (section 7), streamed both ways.
+10. **Small changes below the server** (section 10), one of them that a value can be stored without
+    being held in memory. How a statement stops is a plan of its own, `docs/sql-stop-plan.md`, built
+    first.
 
 Ten things are easy to miss:
 
-- **A running statement cannot be stopped today.** The only hook (`note::stop_at`) is for the
-  tests, and panics. A cross join of 1,300 rows with itself took 0.48 s (run), so one of
-  100,000 rows would hold a thread for about 45 minutes after its client had gone.
+- **A running statement cannot be stopped today**, so `docs/sql-stop-plan.md` comes first. A cross
+  join of 1,300 rows with itself took 0.48 s (run), so one of 100,000 rows would hold a thread for
+  about 45 minutes after its client had gone.
 - **The profiles sit in the system the clients query.** Without a rule, any client could begin
   on their partition and read the hashes or make itself an administrator.
 - **Transactions past the pool use up addresses.** `Magoi` keeps 8 idle client sets by default.
@@ -66,10 +76,11 @@ Ten things are easy to miss:
   value took 2.0 s and held it in memory; a count, an `UPDATE` of another column and a `DELETE`
   of that row took a millisecond or less (run). So the cap on a result is checked against a
   value's length before it is read.
-- **`BEGIN`, `COMMIT` and `ROLLBACK` are messages, not SQL.** `BEGIN` does not parse and the
-  other two are `Unsupported`, in a text that names a Rust call.
+- **`BEGIN`, `COMMIT` and `ROLLBACK` are messages, not SQL**, in a batch too. `BEGIN` does not parse,
+  the other two are `Unsupported`, in a text that names a Rust call, and a text holds one statement.
 - **A refused statement does not end its transaction**, unlike PostgreSQL. A client that sends
-  `INSERT`, `INSERT`, `Commit` without waiting could commit half, so `Commit` has a flag for it.
+  `INSERT`, `INSERT`, `Commit` without waiting could commit half, so `Commit` has a flag for it. A batch
+  never does, but one that fails leaves its transaction open, and the client has to end it.
 - **A span counts bytes of UTF-8**, and a JavaScript string is UTF-16. The protocol document
   says so, or carets land in the wrong place.
 - **A directory has one owner.** While the server runs, the `sql` shell, `admin reshape` and a
@@ -157,7 +168,8 @@ first.
 | `Commit` | flags: 1, only if no statement failed | `Committed` (the log index) |
 | `Rollback` | | `Ok` |
 | `Resume` | | as `Commit`, for one in doubt |
-| `Cancel` | a request | none; the request it names answers |
+| `Batch` | parts: `Begin`, `Execute`..., `Commit` or `Rollback` | each part's answer, in order |
+| `Cancel` | an `Execute`'s or a `Batch`'s request | none; the request it names answers |
 | `CreateDatabase`, `PutProfile`, `DropProfile`, `ListProfiles`, `Stop` | | administrators only |
 
 Any of them can be answered `Error`. Two messages come unasked, as request 0: `Ended` (the
@@ -168,7 +180,7 @@ server ended a transaction) and `Goodbye` (it is closing the connection).
 - **Numbers**: a request's number must not be one still waiting. Transactions' numbers must
   rise, so a late request can never reach a newer transaction.
 - **Order**: requests of one transaction run in the order sent; those of different
-  transactions in no order. So `Begin`, `Execute` and `Commit` can go out in one packet.
+  transactions in no order. So requests can be sent without waiting for the answers before them.
 - **Values**: a tag, then the content: NULL, INTEGER (`i64`), REAL (its bits), TEXT, BLOB,
   FALSE, TRUE; a parameter can also be an upload, and a result a reference (section 7). Types are
   strict in this dialect, so a JavaScript library must choose between INTEGER and REAL for a
@@ -188,8 +200,40 @@ server ended a transaction) and `Goodbye` (it is closing the connection).
 | 2xx | Access: a failed login, not allowed |
 | 3xx | The statement: one code for each `sql::Error` variant, `NameError` and `ParameterError`, and each `tables::Error` a statement can give |
 | 4xx | The commit (section 6) |
-| 5xx | Limits: stopped, timed out, a result too long, too many transactions |
+| 5xx | Limits: cancelled, timed out, too much memory, a result too long, closing, too many transactions |
 | 6xx | The server: unavailable, internal |
+
+### Batches
+
+```text
+Batch r1 t1                                                          one frame, one request
+  Begin   "shop"
+  Execute UPDATE stock SET n = n - 1 WHERE id = ?      with 7
+  Execute INSERT INTO orders (id, item) VALUES (?, ?)  with 90, 7
+  Commit
+                                       <--    Began, Done (1 row), Done (1 row), Committed
+```
+
+A part is a message's kind and the body it has when sent alone.
+
+- **`Begin` can only be the first part, and `Commit` or `Rollback` only the last.** Each can be left
+  out: a batch can run in a transaction already open, and can leave its own open.
+- **It stops at the first part that fails**, and runs none after it. So it never commits after a
+  failure. The client gets the answers of the parts that ran, then an `Error` that says which part.
+- **A failure leaves the transaction open**, with what the earlier parts did, whether or not the batch
+  began it (18). The client mends it and goes on, or sends `Rollback`. Only a write that failed part way,
+  or the commit itself failing, ends it, with **ended** set.
+- **A batch refused before it runs** (its syntax, a misplaced part, not allowed) still uses up the
+  number of the transaction it would have begun.
+- **Each statement's `timeout_ms` is its own**, and its time starts with its part.
+- **Every text is parsed before the first part runs**, so a mistake in the syntax of any of them
+  changes nothing.
+- **The answers are sent when the batch has ended.** Its results are whole in memory anyway, and a
+  client that reads slowly then delays no commit. So its `window` is 0.
+- **After a `Conflict`**, a batch with its own `Begin` and `Commit` can be sent again as it is, under a
+  new transaction number.
+- **Limits**: 1,000 parts, in a frame of 64 MiB. Its results count together against the transaction's.
+  References (section 7) are refused in a batch that ends its transaction, since they end with it.
 
 ## 5. Connections and threads
 
@@ -227,13 +271,40 @@ socket <-->                          \--> worker of t2 --> db::sql on its Tx
 | Login after connecting | 10 s |
 | A transaction with no request | 5 minutes, then `Ended` |
 | A connection with no frame and nothing running | 10 minutes |
-| A statement | none, but `timeout_ms` |
+| A statement's time; the rows it holds in memory | none, but `timeout_ms`; 128 MiB |
 | A transaction's results held | 64 MiB |
 | Uploads: at once on one connection; bytes ahead of `More`; length | 4; 1 MiB; 16 GiB |
 
-At 64 transactions the server's worst case is about 9 GiB: 64 MiB of tree edits, 64 MiB of
-results and a 16 MiB block cache for each. Past the cap `Begin` is refused at once, with
-**retry**.
+At 64 transactions the memory that is counted can reach about 21 GiB. Each can have 64 MiB of tree
+edits, 64 MiB of results not fetched, 128 MiB of rows held by a statement, 64 MiB of tables held by a
+join, and a 16 MiB block cache. What `tables` copies for a large write, an index build or `ANALYZE` is
+not counted. Past the cap `Begin` is refused at once, with **retry**.
+
+### Stopping a statement
+
+Every `Execute` and every `Batch` gets a `StopFlag` of its own when the reader takes it in, and the
+session keeps the flag until the request is answered. The worker runs the statement with it
+(`sql::execute_with`).
+
+| What | Who sets the flag | The client gets |
+| --- | --- | --- |
+| `Cancel` | the reader, at once | `Cancelled` |
+| `timeout_ms` has passed since the statement started | the reader, which looks at least every 250 ms | `TimedOut` |
+| The connection is lost, or closed by a limit | the session | nothing |
+| The administrator's `stop`, after its 10 s | the server | `Closing`, then `Goodbye` |
+| More rows in memory than the limit | the statement itself | `TooMuchMemory` |
+| A result past what is left of the transaction's 64 MiB | the statement itself | `ResultTooLong` |
+
+- **A query that is stopped** leaves its transaction as it was, and the client can go on with it.
+- **A write that fails part way ends its transaction**, whether it was stopped or a block could not be
+  read (`Tx::is_ended`): **ended** is set, and the worker drops it. Requests still waiting for that
+  transaction, a `Commit` among them, are each answered `NoTransaction`.
+- **A request still waiting can be cancelled.** It stops at its first check, when its turn comes.
+- **A batch has one flag for all its parts.** Found set between two parts, or just before the commit, it
+  fails the part that would have come next, as any failure does. A commit that has started gives its
+  real outcome.
+- **A `Cancel` that comes too late** does nothing, since the request's flag has gone with its answer.
+- **What cannot be stopped** is in `docs/sql-stop-plan.md`, section 7.
 
 ## 6. Commit
 
@@ -245,7 +316,7 @@ results and a 16 MiB block cache for each. Past the cap `Begin` is refused at on
 | `Rejected`, anything else | `CommitRefused` | no |
 | `InDoubt`, and again after one `resume` | `InDoubt` | **no**: it may be committed |
 | `Partition` | `Unavailable`: nothing was committed | yes |
-| `Tree`, `Interrupted` and the model's other errors | `CommitFailed`: nothing was committed | no |
+| `Tree` and the model's other errors | `CommitFailed`: nothing was committed | no |
 
 - An `INSERT` that could not lease row ids (`LeaseInDoubt`) is a 3xx error with neither flag: the
   transaction goes on, and the statement can be sent again.
@@ -261,6 +332,7 @@ results and a 16 MiB block cache for each. Past the cap `Begin` is refused at on
   same transaction, and look for it after reconnecting.
 - **The flag "only if no statement failed"** rolls back instead, and answers
   `StatementFailed`.
+- **A `Commit` in a batch** has the same outcomes.
 
 ## 7. Large values
 
@@ -347,7 +419,8 @@ Not built here. What this plan leaves ready:
 
 - **One check.** Every request becomes an `Action` (`Begin(database)`, `Upload(database)`,
   `Execute(statement)`,
-  `CreateDatabase`, `Administer`) and passes `Profile::allows(&Action)` before anything runs.
+  `CreateDatabase`, `Administer`) and passes `Profile::allows(&Action)` before anything runs, a
+  batch as the actions of all its parts.
   In this plan it refuses the reserved partition, and `Administer` without `admin`.
 - **The store.** Groups, their members and their rules are new tables of `_server`; `profiles`
   does not change.
@@ -362,13 +435,9 @@ tables, `EXPLAIN` and the error for a missing table may show of tables a profile
 
 ## 10. Changes below the server
 
-1. **`sql::execute_with(tx, prepared, params, &Limits)`**, with a stop flag (`AtomicBool`) and
-   the most bytes of result; `execute` is the same with neither. `exec::keeps`, which the
-   executor's loops call for the rows they try, looks at the flag first, through `Env`'s
-   `subqueries`, so that `Env` does not grow; a write looks once more before its batch call.
-   New variants `Error::Stopped` and `Error::ResultTooLong`. Either leaves the transaction as it
-   was. Not stopped: planning, gathering an index's row ids, a sort, an index build, `ANALYZE` and
-   a write's batch call.
+1. **`sql::execute_with(tx, prepared, params, &Limits)`**, with a flag that stops the statement and
+   limits on its memory and its result: now `docs/sql-stop-plan.md`, to be built before step 4. A
+   result past its limit is `Stopped(ResultTooLong)` there, and `ResultTooLong` to the client.
 2. **`tables::Table::index_by_id(id)`**. A `Rejection` gives ids, and an index's id is private.
    The worker finds the table on a view of the head by `Table::id()`, reading each table's
    schema, on this path alone; one dropped meanwhile goes unnamed.
@@ -400,8 +469,16 @@ On real sockets and `LocalConfig::single()` with syncing off, in the server's cr
 - **Protocol**: every message there and back; the vectors; every frame cut at each byte,
   lengths that lie, random bytes: refused, with no panic and no large allocation.
 - **Interleaving**: a statement in `t2` that only `Cancel` ends while `t1` commits; the order
-  within a transaction; `Begin` to `Commit` in one packet, with a failed statement, with the
-  flag and without; two large results at once, one never fetched.
+  within a transaction; `Begin` to `Commit` sent without waiting, with a
+  failed statement, with the flag and without; two large results at once, one
+  never fetched.
+- **Batches**: each of the four shapes (with and without `Begin`, with and without an end); a failure
+  at the first, a middle and the last statement, in a transaction of its own and in one already open,
+  and what each leaves; a syntax error in the last part, with nothing run; each misplaced part
+  refused; a `Conflict`, then the same batch again; a client that reads slowly, while another commits.
+- **Stopping**: each row of section 5's table; a request cancelled while it waits, while it runs and
+  after its answer; a batch cancelled between two parts and before its commit; a query stopped and the
+  transaction then committed; a write stopped, with two more requests waiting.
 - **Commits**: each row of section 6 a client can cause, its names and its flags. The mapping
   of the others (`InDoubt`, `Unavailable`, `CommitFailed`) tested as a function.
 - **Endings**: a connection dropped idle, in a statement and in a commit; each limit of
@@ -417,14 +494,14 @@ On real sockets and `LocalConfig::single()` with syncing off, in the server's cr
   does not trust; plain text to a TLS port, with no `Login` sent.
 - **Soak**: 16 clients moving amounts between rows, running again on **retry**, connections cut
   at random: the total never changes.
-- **In `db`**: a scan, a held join, a grouping and a subquery each stopped, and an `UPDATE`
-  stopped with nothing written; `depth` on 448 KiB.
+- **In `db`**: `depth` on 448 KiB. Stopping a statement is tested by `docs/sql-stop-plan.md`.
 
 **Deliberate breaks**, each seen to fail a named test: the lock held across a socket write;
 transactions' numbers reused; `_server` allowed; **retry** set on a constraint; a dropped
-connection's statement left running; the flag on `Commit` ignored; an upload's credit not
-counted; a large value loaded before its length is looked at; an upload of another partition
-adopted.
+connection's statement left running; the flag on `Commit` ignored; a batch's `Commit` run after a
+failed part; one flag for two requests; a deadline counted from the request's arrival; an upload's
+credit not counted; a large value loaded before its length is looked at; an upload of another
+partition adopted.
 
 ## 12. Build order
 
@@ -436,11 +513,10 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `
    - *Gate, yours:* the dependency tree, what it needs to build on the PC and the laptop server,
      and whether the root's `cargo test` still works offline. If not, the crate gets a workspace
      and a lock file of its own.
-2. **The changes in `db`** (section 10, items 1 to 4), with their tests and the client guide.
-   - Done when a scan and a held join are no more than 2% slower, else the flag is read every
-     64 rows.
+2. **The changes in `db`** (section 10, items 2 to 4), with their tests and the client guide.
+   `docs/sql-stop-plan.md`, a plan of four steps, can be built now, and must be before step 4.
 3. **The protocol**: `protocol.rs`, `docs/sql-protocol.md`, the vectors.
-4. **Transactions over plain TCP**: sessions, workers, commits, the Rust client.
+4. **Transactions over plain TCP**: sessions, workers, commits, batches, stopping, the Rust client.
 5. **Profiles and the administrator's requests.**
 6. **Large values below the server** (section 10, item 5), with their tests, the client guide and
    the rules files.
@@ -449,7 +525,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `
 7. **Large values in the server** (section 7): the messages, uploads and references.
 8. **Limits, endings and the soak.**
 9. **Measuring on the laptop server**: a point query and a one-row commit, in process and
-   through the server, by 1, 8 and 32 clients, plain and TLS.
+   through the server, by 1, 8 and 32 clients, plain and TLS; and 100 one-row inserts as a batch.
    - *Gate, yours:* whether any default moves.
 10. **Documentation and tidy-up.**
 
@@ -458,7 +534,6 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `
 - `docs/sql-protocol.md`, new. `docs/operations.md`: running the server, certificates,
   profiles, stopping it for a backup.
 - `docs/client/`: section 10's calls and errors in `sql.md`, `tables.md` and `introduction.md`.
-  `docs/sqltest.md` and the script runner: the two new error variants.
 - `.claude/rules/`: `server.md`, new; `sql.md`, `tables.md`, `magoi.md`, `btree.md` and
   `sqltest.md` for section 10. `docs/client/tables.md` says a large value is written from bytes in
   memory, which is then no longer so.
@@ -482,9 +557,11 @@ Entered in `docs/remaining_work.md`, section 5, "The SQL server".
 - **Statements prepared on the server.** Planning needs the parameters' values, so it would
   save the parse alone.
 - **Listing databases**, which the system cannot do yet.
+- **One statement with many sets of parameters**, in place of a part for each. Parsing the text again
+  is about 3% of an insert's time (run).
 - **The assumptions' other choices** that could be added to what is built: SCRAM (5), a
-  transaction of one statement run again by the server (7), a list of databases for each
-  profile (12).
+  transaction of one statement, or a batch, run again by the server (7 and 21), a list of databases
+  for each profile (12).
 
 ## 15. What I checked
 
@@ -509,6 +586,10 @@ binaries; `transport.rs`, `wire.rs`; the client guide on transactions; `docs/ope
 | 4 GiB appended to one record, committed off the head, read back | 36 s, 2.0 s, 27 s; the same bytes; 291 MiB of memory at the peak |
 | The prototype: 4 GiB uploaded with no transaction, adopted under two keys, restarted | both the same bytes, 4.2 GB on disk in all; a transaction rolled back left nothing |
 | Statements on a row with a 300 MiB value | loaded only where the column is named |
+| 1, 10, 100 and 1,000 one-row inserts in one transaction, with its commit | 0.75, 0.88, 2.4 and 22 ms (medians of 40) |
+| 100 one-row inserts, a transaction each | 93 ms |
+| A table made, filled, indexed and read in one transaction | works |
+| Two statements in one text; `BEGIN` | neither parses |
 
 **From documentation:** PostgreSQL's protocol has one transaction block for a session (most of
 the page read), and OWASP gives 600,000 iterations for PBKDF2-HMAC-SHA256. Of `rustls` 0.23.48
@@ -516,9 +597,9 @@ and `ring` 0.17.14, neither built: the features, the providers, `&mut self`, the
 PBKDF2 and secure random bytes.
 
 **Not checked:** what `ring` needs to build on either machine, and whether the workspace still
-builds offline (step 1); any of the socket behaviour on Linux; the cost of the stop flag
-(step 2); memory at 64 transactions, which is worked out from the settings; a power loss between
-an upload and its commit; `tables`' part of section 10's item 5, and a value over 4 GiB.
+builds offline (step 1); any of the socket behaviour on Linux; memory at 64 transactions, which is
+worked out from the settings; batches and stopping over a socket; a power loss between an upload and
+its commit; `tables`' part of section 10's item 5, and a value over 4 GiB.
 
 ## Assumptions
 
@@ -559,6 +640,23 @@ an upload and its commit; `tables`' part of section 10's item 5, and a value ove
     comparison reads the value whole. *Other choice:* an index on a value's first bytes.
 16. **References only when the client asks, from a query on one table.** A plain `SELECT` gives
     values as today. *Other choice:* joins too.
+
+**Added with batches and stopping**, 4 December 2026. You confirmed five as written the same day and
+decided 18 otherwise:
+
+17. **A batch is a list of messages.** *Other choice:* one SQL text, `BEGIN; ...; COMMIT`, which the
+    grammar would have to take, with parameters numbered across its statements.
+18. **A batch stops at its first failure and leaves its transaction open (decided)**, as SQLite 3.50.4
+    does with a script (run). *As first written:* a transaction the batch began was rolled back.
+19. **A batch's answers are sent when it has ended.** *Other choice:* as each part ends, which shows the
+    first rows sooner, but a client that reads slowly then delays the commit.
+20. **`Commit` keeps its flag, "only if no statement failed"**, for requests sent without waiting.
+    *Other choice:* it goes, since a batch does the same.
+21. **The server does not run a batch again after a conflict**, as it runs no transaction again (7).
+    *Other choice:* it does, up to a number the client gives. For a batch that begins and commits its
+    own transaction that is safe, since the client does nothing between its parts.
+22. **A statement may hold 128 MiB of rows in memory**, a setting of the server. *Other choice:* no limit
+    unless the operator sets one.
 
 ## Implementation notes
 
