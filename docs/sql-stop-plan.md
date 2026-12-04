@@ -21,12 +21,13 @@ then its transaction is over.
 **Status:** written on 4 December 2026 against `48d52d1`. Not built. You settled one point before
 it was written: writes can be stopped, and a stopped write ends its transaction **(decided)**. You
 confirmed all nine [assumptions](#assumptions) as written the same day, so none is open. Most of the
-design was built in a scratch copy and measured (section 12).
+design was built in a scratch copy and measured (section 12). The calls that let any data model use
+the flag (section 5) were added later, at your request.
 
 In short:
 
 1. **A flag, given to one statement** (section 3). `sql::execute_with` takes it. Setting it from any
-   thread stops that statement and no other.
+   thread stops that statement and no other. Any other data model can use it too (section 5).
 2. **Checked in two places** (section 4): the executor's row loop, and the tree's reads and edits.
    Between them they cover scans, joins, groupings, planning, `ANALYZE`, index builds and writes.
 3. **A stopped statement changed nothing, or its transaction is over** (section 5). There is no third
@@ -75,6 +76,7 @@ match sql::execute_with(&mut tx, &prepared, &params, &limits) {
 | New | Where |
 | --- | --- |
 | `StopFlag` (`new`, `stop`, `reason`), `StopReason` (`Cancelled`, `TimedOut`, `Closing`, `Memory`, `ResultTooLong`) | `magoi`, defined in `btree` |
+| `Tx::set_stop`, `Tx::check_stop`, `Tx::stop_flag`; `View::set_stop`, `View::check_stop` | `magoi` |
 | `Tx::stoppable(&flag, f)`, `Tx::stop_flag`, `Tx::is_ended`, `Tx::analyze_all` | `tables` |
 | `execute_with`, `Limits`, `Error::Stopped(StopReason)` | `sql` |
 
@@ -89,9 +91,10 @@ match sql::execute_with(&mut tx, &prepared, &params, &limits) {
 
 ## 3. The flag
 
-`StopFlag` is an `Arc<AtomicU8>`: 0, or the reason. `Tx::stoppable` puts it in the transaction's tree
-(`btree::Access`), runs the closure it is given, and takes it out again, so a commit never sees it.
-`execute_with` is `stoppable` around planning and running.
+`StopFlag` is an `Arc<AtomicU8>`: 0, or the reason. `magoi::Tx::set_stop` puts it in the transaction's
+tree (`btree::Access`). `tables::Tx::stoppable` does that, runs the closure it is given, and takes the
+flag out again, and `execute_with` is `stoppable` around planning and running. `magoi::Tx::commit`
+takes out any flag still there before it starts, so no commit can be stopped.
 
 A lease of row ids, which an `INSERT` may commit on its way, has a tree of its own and is not stopped.
 
@@ -102,6 +105,7 @@ A lease of row ids, which an `INSERT` may commit on its way, has a tree of its o
 | `Access::read_branch`, `Access::read_leaf` | every block read: scans, planning, `ANALYZE`, index builds, a write's own checks |
 | `Cursor::new`, `Cursor::begin` | the same over rows the transaction has not committed, which read no block |
 | `BTree::splice` | every edit |
+| `BTree::bounds`, `BTree::read_in`, `BTree::next_key_in` | a record's length, a record read whole and a list of keys, where nothing is read from a block: `tables` hardly uses them, and other models may |
 | `exec::keeps` | every row a filter or a join tries, held rows included |
 | `exec::outputs` | every result row, which can be made after the last read |
 | `Held::window_rows` | the end of a sort, every 1,024 rows |
@@ -133,6 +137,29 @@ A lease of row ids, which an `INSERT` may commit on its way, has a tree of its o
 - **`ANALYZE` reads every table before it writes any** (`Tx::analyze_all`), so it follows the rule.
 - **Nothing has to be undone.** A transaction's edits are its own until it commits, and dropping it
   discards them.
+
+### Other data models
+
+The flag is below `tables` and SQL, so any data model can use it, also one written outside this crate:
+its transaction holds a `magoi::Tx`.
+
+```rust
+self.tx.set_stop(Some(stop.clone()));
+let result = self.search(query);    // every tree read and edit in it looks at the flag
+self.tx.set_stop(None);             // a stop is magoi::Error::Tree(BTreeError::Stopped)
+```
+
+The tree's checks come with it. The rest is the model's:
+
+- **It calls `check_stop` before the first edit of a write**, so that a stop up to then changes nothing.
+- **It ends its transaction when a write of several edits stops part way**, as `tables` does.
+  `magoi::Tx` refuses to commit after an edit that failed, but not after a read that failed between two
+  edits.
+- **It calls `check_stop` in long work that reads nothing**, such as a sort.
+- **It counts its own memory.** Section 6's limits are the SQL layer's.
+
+`named` does not change: its calls are short, and its transaction already refuses to commit after a name
+call that failed part way.
 
 ## 6. Limits on memory and results
 
@@ -183,19 +210,23 @@ On the simulated cluster, unless said otherwise.
 - **An ended transaction**: each public call of `tables::Tx`, after a stop and after a damaged record.
 - **Each holder of section 6**, just under the limit and just over; a sort for each outer row, under a
   limit that one sort fits in and all of them together do not.
+- **Any model**, on a bare `magoi::Tx` and a `magoi::View`: a scan, a list of keys and an edit stopped,
+  over committed records and over the transaction's own; and a commit with a flag left set, which
+  goes through.
 - **`depth`** on 448 KiB, and **two threads** on a `Magoi::local` system, one stopping the other.
 
-**Deliberate breaks**, each seen to fail a named test: the check before the first edit left out; the
-check in `Cursor::begin` left out; the flag left in the transaction after the statement; `alive` left
-out of `table`; `ANALYZE` writing table by table; a `Charge` that gives nothing back; `stopped`
-answering no while planning.
+**Deliberate breaks**, each seen to fail a named test: the check before the first edit left out;
+the check in `Cursor::begin` left out; the flag left in the transaction after the statement;
+`commit` leaving a flag in; `alive` left out of `table`; `ANALYZE` writing table by table; a
+`Charge` that gives nothing back; `stopped` answering no while planning.
 
 ## 9. Build order
 
 Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`
 and a report. No step makes a commit.
 
-1. **Below SQL**: the flag, the tree's checks, and `tables::Tx` (sections 3 and 5), with their tests.
+1. **Below SQL**: the flag, the tree's checks, `magoi`'s calls and `tables::Tx` (sections 3 and 5), with
+   their tests.
 2. **The SQL layer**: `execute_with`, the executor's checks and `LIKE` (section 4), and the test that
    stops at every check.
    - `src/bin/sql.rs` and `src/sqltest/report.rs` match every `sql::Error`, and take the new one.
@@ -213,9 +244,10 @@ and a report. No step makes a commit.
 
 - `docs/client/sql.md`: `execute_with`, `Limits`, `Error::Stopped`, what can be stopped, and an ended
   transaction. `docs/client/tables.md`: the four new calls, and `Interrupted`, now given by every
-  call. `docs/client/introduction.md`, section 4: the new calls.
-- `.claude/rules/`: `btree.md`, `magoi.md`, `tables.md` and `sql.md`, the last two also for what a new
-  statement or a new holder of rows must do (one call on `tables`; a `Charge`).
+  call. `docs/client/introduction.md`, section 4: the new calls. `docs/client/merge-functions.md`, section
+  4: what section 5 here says of other data models, its snippet compiled from outside the crate.
+- `.claude/rules/`: `btree.md`, `magoi.md`, `model.md`, `tables.md` and `sql.md`, the last two also
+  for what a new statement or a new holder of rows must do (one call on `tables`; a `Charge`).
 - `AGENTS.md` and `docs/remaining_work.md`.
 
 ## 11. Later
@@ -270,7 +302,7 @@ against 99,998 characters took 4.8 s.
 **Not checked:** the cost with a flag given, or on the laptop server (step 2); the holders of section 6
 that the prototype did not count; `Limits::result`, which it did not have; a `Charge` giving back what
 a finished sort held; row ids given back; how much memory a write's copies take; `Snapshot::keys` on an
-ended transaction.
+ended transaction; the flag on a model other than `tables`, with the three `BTree` checks it adds.
 
 ## Assumptions
 
