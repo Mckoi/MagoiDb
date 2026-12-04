@@ -341,3 +341,139 @@ test a-tail-carried-into-the-arms {
         1, 1
     }
 }
+
+# An arm with a HAVING, on a key and on an aggregate; arms of no row, first, last and all of
+# them; and a chain whose plain UNION is in its middle.
+setup arms {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, b INTEGER);
+    CREATE INDEX p_a ON p (a);
+    INSERT INTO p VALUES (1, 1), (2, 1), (3, 2), (4, 3), (5, 3), (6, 3);
+    INSERT INTO q VALUES (1, 1), (2, 2), (3, 5), (4, 5);
+}
+
+@setup arms
+test a-having-in-an-arm {
+    SELECT a, count(*) FROM p GROUP BY a HAVING a > 1 UNION ALL SELECT b, count(*) FROM q GROUP BY b HAVING count(*) > 1;
+    @rows {
+        2, 1
+        3, 3
+        5, 2
+    }
+    SELECT a FROM p GROUP BY a HAVING count(*) > 1 UNION SELECT b FROM q GROUP BY b HAVING b < 3 ORDER BY a DESC LIMIT 2;
+    @rows ordered {
+        3
+        2
+    }
+}
+
+@setup arms
+test arms-of-no-row {
+    SELECT a FROM p WHERE a > 9 UNION ALL SELECT b FROM q WHERE b = 5;
+    @rows {
+        5
+        5
+    }
+    SELECT a FROM p WHERE a > 9 UNION SELECT b FROM q ORDER BY a LIMIT 2;
+    @rows ordered {
+        1
+        2
+    }
+    SELECT b FROM q UNION SELECT a FROM p WHERE FALSE;
+    @rows {
+        1
+        2
+        5
+    }
+    SELECT a FROM p WHERE a > 9 UNION ALL SELECT b FROM q WHERE b > 9;
+    @rows {}
+    SELECT a FROM p WHERE a > 9 UNION SELECT b FROM q WHERE b > 9 ORDER BY a DESC LIMIT 3 OFFSET 1;
+    @rows {}
+    SELECT count(*) FROM p WHERE FALSE UNION SELECT count(*) FROM q WHERE FALSE;
+    @rows {
+        0
+    }
+}
+
+@setup arms
+test a-chain-with-a-plain-union-in-it {
+    SELECT a FROM p UNION ALL SELECT b FROM q UNION SELECT a FROM p UNION ALL SELECT b FROM q ORDER BY a;
+    @rows ordered {
+        1
+        1
+        2
+        2
+        3
+        5
+        5
+        5
+    }
+    SELECT a FROM p UNION ALL SELECT b FROM q UNION SELECT a FROM p UNION ALL SELECT b FROM q ORDER BY a DESC LIMIT 3 OFFSET 2;
+    @rows ordered {
+        5
+        3
+        2
+    }
+}
+
+# A tail under an arm that groups, one that is a DISTINCT, a collation of the tail's own, and
+# one whose item holds a subquery: the rows of the compound sorted whole.
+@setup arms
+test a-tail-over-each-kind-of-arm {
+    CREATE TABLE n (s TEXT);
+    INSERT INTO n VALUES ('b'), ('A'), ('c'), ('D');
+    SELECT a, count(*) AS c FROM p GROUP BY a UNION ALL SELECT DISTINCT b, 0 FROM q ORDER BY a DESC, c LIMIT 3 OFFSET 1;
+    @rows ordered {
+        3, 3
+        2, 0
+        2, 1
+    }
+    SELECT s FROM n UNION ALL SELECT s FROM n WHERE s > 'C' ORDER BY s COLLATE nocase LIMIT 4;
+    @rows ordered {
+        'A'
+        'b'
+        'b'
+        'c'
+    }
+    SELECT s FROM n UNION ALL SELECT s FROM n WHERE s > 'C' ORDER BY s LIMIT 4;
+    @rows ordered {
+        'A'
+        'D'
+        'D'
+        'b'
+    }
+    SELECT (SELECT count(*) FROM q WHERE q.b = p.a) AS k, id FROM p UNION ALL SELECT b, id FROM q ORDER BY k DESC, id LIMIT 3;
+    @rows ordered {
+        5, 3
+        5, 4
+        2, 2
+    }
+    # Arms whose rows can repeat are read whole under a plain UNION: cut to two rows each, 1
+    # and 1, 3 and 3, the second row would be 3.
+    SELECT a FROM p UNION SELECT a FROM p WHERE id > 3 ORDER BY a LIMIT 2;
+    @rows ordered {
+        1
+        2
+    }
+}
+
+# A later arm is not begun once the window is full; the types and the zeros of a column.
+@setup arms
+test a-later-arm-and-the-types {
+    SELECT a FROM p WHERE id < 3 UNION ALL SELECT 1 / 0 FROM q LIMIT 2;
+    @rows {
+        1
+        1
+    }
+    SELECT a FROM p WHERE id < 3 UNION ALL SELECT 1 / 0 FROM q LIMIT 3;
+                                                  ^^^^^
+    @error Evaluation "division by zero"
+    SELECT 0.0 FROM p UNION SELECT -0.0 FROM q;
+    @rows {
+        0.0
+        -0.0
+    }
+    SELECT a FROM p UNION SELECT 'x' FROM q;
+                                 ^^^
+    @error Type "the SELECTs of a UNION give a column values of one type" INTEGER, TEXT
+}

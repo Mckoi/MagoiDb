@@ -223,3 +223,19 @@ test in-each-clause {
         3, 8
     }
 }
+
+# Where a row may stand, beside a COLLATE and a subquery.
+test rows-refused {
+    CREATE TABLE t (a INTEGER, s TEXT);
+    SELECT (a, s) COLLATE nocase = (1, 'x') FROM t;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Invalid "a row value compared with one value"
+    SELECT (a, s) COLLATE nocase FROM t;
+           ^^^^^^
+    @error Invalid "a row value where one value stands"
+    SELECT (SELECT a, s FROM t) = (1, 'x') FROM t;
+    @rows {}
+    SELECT (SELECT a, s FROM t) IN ((1, 'x')) FROM t;
+                                    ^^^^^^^^
+    @error Invalid "a row value where one value stands"
+}

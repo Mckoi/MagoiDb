@@ -185,3 +185,16 @@ test the-types-of-an-argument {
         NULL, NULL
     }
 }
+
+# Positions at the ends of an INTEGER's range, and a letter and its accent two characters.
+@setup words
+test substr-at-the-ends {
+    SELECT substr(w, -9223372036854775808), substr(w, -9223372036854775808, 9223372036854775807), substr(w, 9223372036854775807, 9223372036854775807), substr(w, 5, 9223372036854775807) FROM words WHERE id = 1;
+    @rows {
+        'héllo', '', '', 'o'
+    }
+    SELECT length('é'), length('é'), substr('éa', 2), upper('é') FROM words WHERE id = 1;
+    @rows {
+        1, 2, '́a', 'É'
+    }
+}

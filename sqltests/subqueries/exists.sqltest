@@ -108,3 +108,32 @@ test what-exists-does-not-read {
     @columns id INTEGER
     @rows {}
 }
+
+# With a GROUP BY no row makes no group, where with none the one group is a row.
+@setup shop
+test a-grouping-over-no-row {
+    SELECT EXISTS (SELECT count(*) FROM e), EXISTS (SELECT v FROM e GROUP BY v), NOT EXISTS (SELECT v FROM e GROUP BY v), EXISTS (SELECT count(*) FROM e GROUP BY 'x') FROM a WHERE id = 1;
+    @rows {
+        TRUE, FALSE, TRUE, FALSE
+    }
+    SELECT id FROM a WHERE NOT EXISTS (SELECT b.y FROM b WHERE b.a_id = a.id GROUP BY b.y);
+    @rows {
+        3
+    }
+}
+
+# A DISTINCT or a plain UNION beside an offset counts its equal rows once, so that its items are
+# made; with no offset, or one of 0, they are not.
+@setup shop
+test the-items-beside-an-offset {
+    SELECT EXISTS (SELECT DISTINCT 1 / 0 FROM b LIMIT 1 OFFSET 0), EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b LIMIT 1), EXISTS (SELECT 1 / 0 FROM b LIMIT 1 OFFSET 1) FROM a WHERE id = 1;
+    @rows {
+        TRUE, TRUE, TRUE
+    }
+    SELECT EXISTS (SELECT DISTINCT 1 / 0 FROM b LIMIT 1 OFFSET 1) FROM a WHERE id = 1;
+                                   ^^^^^
+    @error Evaluation "division by zero"
+    SELECT EXISTS (SELECT 1 / 0 FROM b UNION SELECT y FROM b LIMIT 1 OFFSET 1) FROM a WHERE id = 1;
+                          ^^^^^
+    @error Evaluation "division by zero"
+}

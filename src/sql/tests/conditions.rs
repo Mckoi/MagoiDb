@@ -199,6 +199,36 @@ fn forms_that_differ_are_not_the_same() {
             "(a, b) BETWEEN (1, 2) AND (3, 4)",
             "(a, b) BETWEEN (1, 2) AND (3, 5)",
         ),
+        (
+            "(a, b) BETWEEN (1, 2) AND (3, 4)",
+            "(a, b) NOT BETWEEN (1, 2) AND (3, 4)",
+        ),
+        // The collation of one comparison of several.
+        (
+            "s BETWEEN 'a' AND 'b'",
+            "s BETWEEN 'a' COLLATE nocase AND 'b'",
+        ),
+        (
+            "s BETWEEN 'a' AND 'b'",
+            "s BETWEEN 'a' AND 'b' COLLATE nocase",
+        ),
+        ("s IN ('a', 'b')", "s IN ('a', 'b' COLLATE nocase)"),
+        ("(a, s) < (1, 'x')", "(a, s) < (1, 'x' COLLATE nocase)"),
+        (
+            "(a, s) BETWEEN (1, 'x') AND (2, 'y')",
+            "(a, s) BETWEEN (1, 'x') AND (2, 'y' COLLATE nocase)",
+        ),
+        (
+            "(a, s) IN ((1, 'x'), (2, 'y'))",
+            "(a, s) IN ((1, 'x'), (2, 'y' COLLATE nocase))",
+        ),
+        // Rows of another length.
+        ("(a, b) < (1, 2)", "(a, b, c) < (1, 2, 3)"),
+        (
+            "(a, b) BETWEEN (1, 2) AND (3, 4)",
+            "(a, b, c) BETWEEN (1, 2, 3) AND (3, 4, 5)",
+        ),
+        ("(a, b) IN ((1, 2))", "(a, b, c) IN ((1, 2, 3))"),
         // Two forms.
         ("a IN (1)", "a = 1"),
         ("NOT o", "o IS FALSE"),
@@ -613,6 +643,30 @@ fn each_form_of_an_or() {
             "(a / b = 1 AND c = 1) OR (c = 2 AND a / b = 1)",
             "(a / b = 1 AND c = 1) OR (c = 2 AND a / b = 1)",
         ),
+        // Not first in one arm of three.
+        (
+            "(a / b = 1 AND o) OR (a / b = 1 AND p) OR (q AND a / b = 1)",
+            "(a / b = 1 AND o) OR (a / b = 1 AND p) OR (q AND a / b = 1)",
+        ),
+        // An operand written twice in one arm and once in another is a factor once; twice in
+        // each, twice.
+        (
+            "(a = 1 AND a = 1 AND o) OR (a = 1 AND p)",
+            "a = 1 AND ((a = 1 AND o) OR p)",
+        ),
+        (
+            "(a = 1 AND a = 1 AND o) OR (a = 1 AND a = 1 AND p)",
+            "a = 1 AND a = 1 AND (o OR p)",
+        ),
+        // The same factor in one collation, and not in two.
+        (
+            "(s = 'x' COLLATE nocase AND o) OR (s = 'x' COLLATE nocase AND p)",
+            "s = 'x' COLLATE nocase AND (o OR p)",
+        ),
+        (
+            "(s = 'x' COLLATE nocase AND o) OR (s = 'x' AND p)",
+            "(s = 'x' COLLATE nocase AND o) OR (s = 'x' AND p)",
+        ),
         // The same form written the other way round is not the same.
         (
             "(a = b AND c = 1) OR (b = a AND c = 2)",
@@ -622,6 +676,18 @@ fn each_form_of_an_or() {
     for (written, becomes) in cases {
         assert_becomes(&tx, written, becomes);
     }
+    // An arm that holds an `OR`: no operand of it is a factor, and it stays whole, where the
+    // text of the same form parses as one `OR` of three.
+    let nested = "(o AND a = 1) OR (o AND (b = 2 OR o))";
+    let got = filter_of(&tx, "w", nested, &Choices::default());
+    let [Bound::Column(6), Bound::Logical { operands, .. }] = got.as_slice() else {
+        panic!("{got:?}");
+    };
+    assert!(
+        matches!(operands.as_slice(), [Bound::Compare { .. }, Bound::Logical { operands, .. }]
+            if operands.len() == 2),
+        "{got:?}"
+    );
     // A subquery is never the same as anything: no factor, and the `OR` left whole.
     let subquery = "(a = (SELECT b FROM w WHERE id = 1) AND c = 1) \
                     OR (a = (SELECT b FROM w WHERE id = 1) AND c = 2)";
@@ -827,6 +893,10 @@ fn which_forms_can_fail() {
         "a > ANY (SELECT b FROM w)",
         "(a, b) < (1, 2)",
         "(a, b) IN ((1, 2))",
+        "(a, b) BETWEEN (1, 2) AND (3, 4)",
+        "(a / b = 1) IS TRUE",
+        // It evaluates nothing, and is not told apart.
+        "(a / b) IN ()",
         "NOT (a + 1 = 2)",
         "o AND a / b = 1",
         "a IN (1, b + 1)",
@@ -836,6 +906,22 @@ fn which_forms_can_fail() {
     for form in can {
         let bound = items(&tx, "w", &[form]);
         assert!(bound[0].fails(), "{form}");
+    }
+    // A captured value cannot fail: an inner `WHERE` as its subquery holds it.
+    for (form, fails) in [("x.a = w.b", false), ("x.a = w.b + 1", true)] {
+        let text = format!("SELECT (SELECT x.b FROM w x WHERE {form} LIMIT 1) FROM w");
+        let Node::Query { output, .. } = plan_with(&tx, &text, &held()).0 else {
+            panic!("{text}: not a query of one source");
+        };
+        let Node::Query {
+            filter: Some(filter),
+            ..
+        } = &super::support::subquery_of(&output[0].value).node
+        else {
+            panic!("{text}: a subquery with a filter");
+        };
+        assert!(format!("{filter:?}").contains("Outer("), "{filter:?}");
+        assert_eq!(filter.fails(), fails, "{form}");
     }
 }
 
@@ -952,6 +1038,25 @@ fn what_an_equality_carries() {
     );
     let (got, _) = collated("s = s2 AND s = 'x'");
     assert_eq!(got.len(), 1, "{got:?}");
+    // A condition of several comparisons is carried where every one is in the collation.
+    for (written, carried) in [
+        ("s = s2 AND s IN ('x', 'y')", 1),
+        ("s = s2 AND s IN ('x', 'y' COLLATE nocase)", 0),
+        ("s = s2 AND s BETWEEN 'a' AND 'b'", 1),
+        ("s = s2 AND s BETWEEN 'a' AND 'b' COLLATE nocase", 0),
+        ("s = s2 AND s BETWEEN 'a' COLLATE nocase AND 'b'", 0),
+        (
+            "s = s2 COLLATE nocase AND s IN ('x' COLLATE nocase, 'y' COLLATE nocase)",
+            1,
+        ),
+        (
+            "s = s2 COLLATE nocase AND s IN ('x' COLLATE nocase, 'y')",
+            0,
+        ),
+    ] {
+        let (got, _) = collated(written);
+        assert_eq!(got.len(), carried, "{written}: {got:?}");
+    }
     let (got, _) = collated("s = n COLLATE binary AND n = 'x'");
     assert!(
         got.is_empty(),
@@ -1078,6 +1183,20 @@ fn inferred_conditions_on_one_table() {
     assert_eq!(
         rows(&mut tx, &Choices::default()),
         [[Value::Integer(1)], [Value::Integer(2)]]
+    );
+    // A bound of a captured value as a point of one: `f.a < x.id`.
+    let text = "SELECT x.id, (SELECT count(*) FROM f WHERE f.a = f.b AND f.b < x.id) FROM f x";
+    let shown = format!("{:?}", plan_with(&tx, text, &Choices::default()));
+    assert!(shown.contains("Made { index: \"f_a\""), "{shown}");
+    let rows = |tx: &mut Tx<Sim>, choices: &Choices| {
+        let plan = plan_with(tx, text, choices);
+        sorted(exec::run_with(tx, plan, 0).unwrap().rows().to_vec())
+    };
+    let pair = |id: i64, n: i64| vec![Value::Integer(id), Value::Integer(n)];
+    assert_eq!(rows(&mut tx, &Choices::default()), rows(&mut tx, &held()));
+    assert_eq!(
+        rows(&mut tx, &Choices::default()),
+        [pair(1, 0), pair(2, 1), pair(3, 3), pair(4, 3)]
     );
     // Off, the reads chosen: no inference, `f` scanned.
     let off = Choices {
@@ -1394,16 +1513,28 @@ fn a_having_on_a_key() {
     make(
         &db,
         &[
-            "CREATE TABLE g (id INTEGER PRIMARY KEY, k INTEGER, s TEXT COLLATE nocase, v INTEGER)",
+            "CREATE TABLE g (id INTEGER PRIMARY KEY, k INTEGER, s TEXT COLLATE nocase, \
+             v INTEGER, o BOOLEAN)",
             "CREATE INDEX g_k ON g (k)",
             "CREATE INDEX g_s ON g (s)",
-            "INSERT INTO g VALUES (1, 1, 'A', 10), (2, 1, 'a', 20), (3, 2, 'b', 30), \
-             (4, NULL, 'B', 40), (5, 2, NULL, 50)",
+            "INSERT INTO g VALUES (1, 1, 'A', 10, TRUE), (2, 1, 'a', 20, FALSE), \
+             (3, 2, 'b', 30, NULL), (4, NULL, 'B', 40, TRUE), (5, 2, NULL, 50, FALSE)",
         ],
     );
     let mut tx = db.begin().unwrap();
     // Moved: the `HAVING` left, and the read through the key's index.
-    let moves: [(&str, Option<&str>, &str); 7] = [
+    let moves: [(&str, Option<&str>, &str); 9] = [
+        // Negated, and through an alias of the bare column.
+        (
+            "SELECT k, count(*) FROM g GROUP BY k HAVING k NOT BETWEEN 2 AND 5",
+            None,
+            "scan",
+        ),
+        (
+            "SELECT k AS key, count(*) FROM g GROUP BY key HAVING key = 1",
+            None,
+            "g_k",
+        ),
         (
             "SELECT k, count(*) FROM g GROUP BY k HAVING k = 1",
             None,
@@ -1465,6 +1596,12 @@ fn a_having_on_a_key() {
         "SELECT s, count(*) FROM g GROUP BY s HAVING s = 'a' COLLATE binary",
         "SELECT s, count(*) FROM g GROUP BY s COLLATE binary HAVING s = 'a'",
         "SELECT count(*) FROM g HAVING k IS NULL",
+        // An alias of an expression; one comparison of several in another collation than the
+        // key's; a BOOLEAN key bare.
+        "SELECT k + 0 AS e, count(*) FROM g GROUP BY k HAVING e = 1",
+        "SELECT s, count(*) FROM g GROUP BY s HAVING s IN ('a', 'b' COLLATE binary)",
+        "SELECT s, count(*) FROM g GROUP BY s HAVING s BETWEEN 'a' AND 'b' COLLATE binary",
+        "SELECT o, count(*) FROM g GROUP BY o HAVING o",
     ];
     for text in stays {
         let (access, filter, having) = grouped(&tx, text, &Choices::default());
@@ -1500,4 +1637,50 @@ fn a_having_on_a_key() {
         (rows, reads),
         (vec![vec![Value::Integer(2), Value::Integer(2)]], (0, 0))
     );
+}
+
+/// A `HAVING` on a key compared with a captured value, in a subquery run for each row, moves as
+/// one of constants does: the subquery's read is made from the value. One of a list that holds
+/// the captured value, and one between it and a constant, too.
+#[test]
+fn a_having_on_a_key_of_a_captured_value() {
+    let (_c, _magoi, db) = setup_tables("sql_conditions_having_captured");
+    make(
+        &db,
+        &[
+            "CREATE TABLE u (id INTEGER PRIMARY KEY)",
+            "INSERT INTO u VALUES (1), (2), (3)",
+            "CREATE TABLE o (id INTEGER PRIMARY KEY, user_id INTEGER, v INTEGER)",
+            "CREATE INDEX o_user ON o (user_id)",
+            "INSERT INTO o VALUES (1, 1, 5), (2, 1, 6), (3, 2, 7), (4, NULL, 8)",
+        ],
+    );
+    let mut tx = db.begin().unwrap();
+    for (having, counts) in [
+        ("o.user_id = u.id", [Some(2), Some(1), None]),
+        ("u.id = o.user_id AND count(*) > 1", [Some(2), None, None]),
+        ("o.user_id BETWEEN u.id AND u.id", [Some(2), Some(1), None]),
+        ("o.user_id IN (u.id, 9)", [Some(2), Some(1), None]),
+    ] {
+        let text = format!(
+            "SELECT u.id, (SELECT count(*) FROM o GROUP BY o.user_id HAVING {having}) FROM u"
+        );
+        // Run for each row: the subquery no join.
+        let merges = Choices {
+            rewrites: Rewrites::Merges,
+            ..Choices::default()
+        };
+        let plan = plan_with(&tx, &format!("EXPLAIN {text}"), &merges).to_string();
+        assert!(
+            plan.contains("index o_user, made when the read opens"),
+            "{plan}"
+        );
+        let want: Vec<Vec<Value>> = (1..=3)
+            .zip(counts)
+            .map(|(id, n)| vec![Value::Integer(id), n.map_or(Value::Null, Value::Integer)])
+            .collect();
+        for choices in [merges, Choices::default(), held()] {
+            assert_eq!(read(&mut tx, &text, &choices).0, want, "{text}");
+        }
+    }
 }

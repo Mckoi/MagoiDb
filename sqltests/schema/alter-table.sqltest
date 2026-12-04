@@ -125,3 +125,329 @@ test committed-and-indexed {
         2
     }
 }
+
+# A table altered and then read, grouped, joined and written as any other: `dead` dropped
+# before `v`, and two columns added, each constraint with a name, which is not kept.
+setup altered {
+    CREATE TABLE r (id INTEGER PRIMARY KEY, dead TEXT, v INTEGER);
+    INSERT INTO r VALUES (1, 'x', 10), (2, 'y', 20);
+    CREATE TABLE names (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase);
+    INSERT INTO names VALUES (1, 'INIT'), (2, 'new'), (3, 'gone');
+}
+
+setup and-then {
+    ALTER TABLE r DROP dead;
+    ALTER TABLE r ADD tag TEXT CONSTRAINT cc COLLATE nocase CONSTRAINT nn NOT NULL CONSTRAINT df DEFAULT 'Init';
+    ALTER TABLE r ADD opt INTEGER;
+}
+
+setup and-rows {
+    INSERT INTO r VALUES (3, 30, 'new', 3), (4, 40, 'INIT', NULL), (5, 50, 'NEW', 5);
+}
+
+@setup altered
+@setup and-then
+@setup and-rows
+test grouped-and-counted {
+    SELECT * FROM r;
+    @columns id INTEGER, v INTEGER, tag TEXT, opt INTEGER
+    @rows {
+        1, 10, 'Init', NULL
+        2, 20, 'Init', NULL
+        3, 30, 'new', 3
+        4, 40, 'INIT', NULL
+        5, 50, 'NEW', 5
+    }
+    SELECT tag, count(*), count(opt), sum(v) FROM r GROUP BY tag ORDER BY tag;
+    @rows ordered {
+        'Init', 3, 0, 70
+        'new', 2, 2, 80
+    }
+    SELECT tag FROM r GROUP BY tag HAVING count(opt) > 0;
+    @rows {
+        'new'
+    }
+    SELECT DISTINCT opt FROM r;
+    @rows {
+        NULL
+        3
+        5
+    }
+    SELECT min(opt), max(opt), count(opt), count(tag), min(tag) FROM r;
+    @rows {
+        3, 5, 2, 5, 'Init'
+    }
+    SELECT tag FROM r UNION SELECT name FROM names ORDER BY tag;
+    @rows ordered {
+        'gone'
+        'Init'
+        'new'
+    }
+}
+
+@setup altered
+@setup and-then
+@setup and-rows
+test joined-and-in-subqueries {
+    SELECT r.id, names.id FROM r JOIN names ON names.name = r.tag;
+    @rows {
+        1, 1
+        2, 1
+        4, 1
+        3, 2
+        5, 2
+    }
+    SELECT names.id, r.id FROM names LEFT JOIN r ON r.tag = names.name AND r.opt IS NULL;
+    @rows {
+        1, 1
+        1, 2
+        1, 4
+        2, NULL
+        3, NULL
+    }
+    SELECT * FROM r JOIN names ON names.id = r.opt;
+    @columns id INTEGER, v INTEGER, tag TEXT, opt INTEGER, id INTEGER, name TEXT
+    @rows {
+        3, 30, 'new', 3, 3, 'gone'
+    }
+    SELECT id FROM r WHERE EXISTS (SELECT 1 FROM r x WHERE x.tag = r.tag AND x.id <> r.id AND x.opt IS NOT NULL);
+    @rows {
+        3
+        5
+    }
+    SELECT name FROM names WHERE name IN (SELECT tag FROM r);
+    @rows {
+        'INIT'
+        'new'
+    }
+    SELECT id, (SELECT sum(r.v) FROM r WHERE r.tag = names.name) FROM names;
+    @rows {
+        1, 70
+        2, 80
+        3, NULL
+    }
+    SELECT d.tag, d.n FROM (SELECT tag, count(*) AS n FROM r GROUP BY tag) d WHERE d.n > 2;
+    @rows {
+        'Init', 3
+    }
+}
+
+# A unique index on an added column reads the fill of the rows before it: two rows of one
+# fill are duplicates, two NULLs are not.
+@setup altered
+@setup and-then
+test a-unique-index-on-an-added-column {
+    CREATE UNIQUE INDEX r_tag ON r (tag);
+    @error Db Duplicate { index: "r_tag", row: 1 }
+    CREATE UNIQUE INDEX r_opt ON r (opt);
+    @commit
+    INSERT INTO r VALUES (3, 30, 'a', NULL), (4, 40, 'b', 4);
+    INSERT INTO r VALUES (5, 50, 'c', 4);
+    @error Db Duplicate { index: "r_opt", row: 4 }
+}
+
+# An index built in the transaction that adds its column, on a table made before: neither
+# writes a row.
+@setup altered
+test a-column-added-and-indexed-in-one-transaction {
+    ALTER TABLE r ADD c INTEGER DEFAULT 7;
+    CREATE INDEX r_c ON r (c);
+    SELECT id FROM r WHERE c = 7;
+    @rows {
+        1
+        2
+    }
+    @commit
+    INSERT INTO r VALUES (3, 'z', 30, 8);
+    SELECT id FROM r WHERE c > 6 ORDER BY c DESC, id;
+    @rows ordered {
+        3
+        1
+        2
+    }
+}
+
+@setup altered
+@setup and-then
+@setup and-rows
+test an-indexed-added-column-written {
+    CREATE INDEX r_tag ON r (tag);
+    CREATE INDEX r_opt ON r (opt);
+    @commit
+    UPDATE r SET opt = v WHERE opt IS NULL;
+    @changed 3
+    SELECT id FROM r WHERE opt IS NULL OR opt >= 10;
+    @rows {
+        1
+        2
+        4
+    }
+    UPDATE r SET tag = 'old' WHERE tag = 'iNIT' AND opt < 30;
+    @changed 2
+    DELETE FROM r WHERE tag = 'nEW';
+    @changed 2
+    SELECT id, tag, opt FROM r ORDER BY tag, id;
+    @rows ordered {
+        4, 'INIT', 40
+        1, 'old', 10
+        2, 'old', 20
+    }
+    SELECT id FROM r WHERE tag = 'OLD';
+    @rows {
+        1
+        2
+    }
+}
+
+# Its name dropped and taken again by a column of another type; and a column dropped before
+# an indexed one, which the index still finds.
+@setup altered
+@setup and-then
+@setup and-rows
+test an-indexed-column-of-another-type-and-place {
+    CREATE INDEX r_opt ON r (opt);
+    CREATE INDEX r_tag ON r (tag);
+    @commit
+    ALTER TABLE r DROP opt;
+                       ^^^
+    @error Invalid "a column an index names: drop the index first"
+    DROP INDEX r_opt;
+    ALTER TABLE r DROP opt;
+    ALTER TABLE r DROP v;
+    ALTER TABLE r ADD opt TEXT DEFAULT 'none';
+    CREATE INDEX r_opt ON r (opt);
+    @commit
+    UPDATE r SET opt = 'some' WHERE opt = 'none' AND tag = 'new';
+    @changed 2
+    DELETE FROM r WHERE opt = 'none' AND id = 1;
+    @changed 1
+    SELECT * FROM r WHERE tag >= 'init' ORDER BY id;
+    @columns id INTEGER, tag TEXT, opt TEXT
+    @rows ordered {
+        2, 'Init', 'none'
+        3, 'new', 'some'
+        4, 'INIT', 'none'
+        5, 'NEW', 'some'
+    }
+    SELECT id FROM r WHERE opt = 'some';
+    @rows {
+        3
+        5
+    }
+    SELECT id FROM r WHERE tag = 'INIT';
+    @rows {
+        2
+        4
+    }
+}
+
+# An analysis after an ADD and after a DROP counts the rows as they read.
+@setup altered
+@setup and-then
+@setup and-rows
+test analysed-after {
+    CREATE INDEX r_tag_opt ON r (tag, opt);
+    @commit
+    ANALYZE r;
+    SELECT index_name, column_count, row_count, value_count FROM system.statistics WHERE column_count IS NOT NULL;
+    @rows {
+        'r_pkey', 1, 5, 5
+        'r_tag_opt', 1, 5, 2
+        'r_tag_opt', 2, 5, 3
+    }
+    ALTER TABLE r DROP v;
+    @commit
+    UPDATE r SET opt = id;
+    ANALYZE r;
+    SELECT index_name, column_count, row_count, value_count FROM system.statistics WHERE column_count IS NOT NULL;
+    @rows {
+        'r_pkey', 1, 5, 5
+        'r_tag_opt', 1, 5, 2
+        'r_tag_opt', 2, 5, 5
+    }
+    SELECT id FROM r WHERE tag = 'new' AND opt = 5;
+    @rows {
+        5
+    }
+}
+
+# Values too long to sit in their rows (over 255 bytes): a column of them dropped, its name
+# taken again, and an added column given some.
+test long-values {
+    CREATE TABLE b (id INTEGER PRIMARY KEY, big TEXT, v INTEGER);
+    INSERT INTO b VALUES (1, replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij'), 10), (2, 'short', 20);
+    @commit
+    ALTER TABLE b DROP big;
+    @commit
+    ALTER TABLE b ADD big TEXT;
+    INSERT INTO b VALUES (3, 30, replace('xxxxxxxxxx', 'x', 'klmnopqrstklmnopqrstklmnopqrst'));
+    SELECT id, v, length(big), substr(big, 1, 3) FROM b;
+    @rows {
+        1, 10, NULL, NULL
+        2, 20, NULL, NULL
+        3, 30, 300, 'klm'
+    }
+    UPDATE b SET big = (SELECT x.big FROM b x WHERE x.id = 3) WHERE id = 1;
+    @changed 1
+    DELETE FROM b WHERE id = 3;
+    @commit
+    SELECT id, v, length(big) FROM b;
+    @rows {
+        1, 10, 300
+        2, 20, NULL
+    }
+}
+
+test a-table-of-no-rows {
+    CREATE TABLE e (a INTEGER);
+    @commit
+    ALTER TABLE e ADD b TEXT NOT NULL DEFAULT 'x';
+    ALTER TABLE e DROP a;
+    SELECT * FROM e;
+    @columns b TEXT
+    @rows {}
+    INSERT INTO e VALUES ('y');
+    SELECT * FROM e;
+    @rows {
+        'y'
+    }
+}
+
+@setup t
+test rolled-back {
+    ALTER TABLE t ADD c INTEGER DEFAULT 5;
+    ALTER TABLE t DROP b;
+    SELECT * FROM t;
+    @columns a INTEGER, c INTEGER
+    @rows {
+        1, 5
+        2, 5
+    }
+    @rollback
+    SELECT * FROM t;
+    @columns a INTEGER, b TEXT
+    @rows {
+        1, 'x'
+        2, 'y'
+    }
+}
+
+# A fill of 255 bytes is the longest; the statistics of a table are kept through a change of its
+# columns.
+@setup t
+test the-longest-fill-and-the-statistics {
+    ANALYZE t;
+    @commit
+    ALTER TABLE t ADD a255 TEXT COLLATE nocase DEFAULT (replace('xxxxx', 'x', 'aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeef'));
+    SELECT length(a255) FROM t WHERE a = 1;
+    @rows {
+        255
+    }
+    ALTER TABLE t ADD a256 TEXT DEFAULT (concat('!', replace('xxxxx', 'x', 'aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeef')));
+    @error Invalid "a DEFAULT over 255 bytes"
+    ALTER TABLE t DROP b;
+    SELECT * FROM system.statistics;
+    @rows {
+        '', 't', NULL, NULL, 2, NULL
+    }
+}

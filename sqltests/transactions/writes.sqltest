@@ -210,3 +210,103 @@ test a-refused-write-leaves-the-transaction-usable {
         3, 31
     }
 }
+
+# The source query of an INSERT is a read, which no commit guards.
+@setup t
+test an-insert-of-rows-changed-meanwhile {
+    CREATE TABLE u (id INTEGER, v INTEGER);
+    @commit
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 99 WHERE id = 1;
+    @in a
+    DELETE FROM t WHERE id = 2;
+    @in b
+    INSERT INTO u SELECT id, v FROM t WHERE v < 30;
+    @changed 2
+    @commit a
+    @commit b
+    SELECT * FROM u;
+    @rows {
+        1, 10
+        2, 20
+    }
+}
+
+# A unique key is held to its column's collation, and two NULLs are no key taken twice.
+@setup t
+test unique-keys-written-by-two {
+    CREATE TABLE n (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase UNIQUE);
+    INSERT INTO n VALUES (1, 'x'), (2, 'y');
+    @commit
+    @begin a
+    @begin b
+    @begin c
+    @begin d
+    @in a
+    UPDATE t SET k = 'z' WHERE id = 1;
+    @in b
+    UPDATE t SET k = 'z' WHERE id = 2;
+    @in c
+    INSERT INTO n VALUES (3, 'Ann'), (4, NULL);
+    @in d
+    INSERT INTO n VALUES (5, 'ANN');
+    @commit a
+    @commit b rejected constraint t index 2 row 2
+    @commit c
+    @commit d rejected constraint n index 2 row 5
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO n VALUES (6, NULL);
+    @in b
+    UPDATE n SET name = NULL WHERE id = 1;
+    @commit a
+    @commit b
+    SELECT * FROM n;
+    @rows {
+        1, NULL
+        2, 'y'
+        3, 'Ann'
+        4, NULL
+        6, NULL
+    }
+}
+
+# A transaction reads its base and its own work, whatever another commits: the rows
+# inserted, updated and deleted meanwhile are as they were.
+@setup t
+test a-transaction-reads-its-base {
+    @begin b
+    @in b
+    SELECT count(*) FROM t;
+    @rows {
+        3
+    }
+    INSERT INTO t VALUES (4, 'd', 40);
+    UPDATE t SET v = 11 WHERE id = 1;
+    DELETE FROM t WHERE id = 2;
+    @commit
+    @in b
+    UPDATE t SET v = v + 1 WHERE id = 3;
+    @in b
+    SELECT * FROM t;
+    @rows {
+        1, 'a', 10
+        2, 'b', 20
+        3, 'c', 31
+    }
+    @in b
+    SELECT id FROM t WHERE k = 'b' OR k = 'd';
+    @rows {
+        2
+    }
+    @commit b
+    SELECT * FROM t;
+    @rows {
+        1, 'a', 11
+        3, 'c', 31
+        4, 'd', 40
+    }
+}

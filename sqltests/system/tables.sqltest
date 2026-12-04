@@ -149,3 +149,67 @@ test statistics {
         'u', 0
     }
 }
+
+# system.statistics in each kind of query: the one system table with columns that can be
+# NULL.
+test statistics-in-each-kind-of-query {
+    CREATE TABLE a (x INTEGER PRIMARY KEY, y INTEGER);
+    CREATE INDEX a_y ON a (y);
+    CREATE TABLE b (x INTEGER);
+    CREATE TABLE c (x INTEGER);
+    INSERT INTO a VALUES (1, 1), (2, 1), (3, 2);
+    INSERT INTO b VALUES (1);
+    ANALYZE a;
+    ANALYZE b;
+    SELECT t.name, s.row_count FROM system.tables t LEFT JOIN system.statistics s ON s.table_name = t.name AND s.index_name IS NULL WHERE t.schema = '' ORDER BY t.name;
+    @rows ordered {
+        'a', 3
+        'b', 1
+        'c', NULL
+    }
+    SELECT table_name, count(*), count(index_name), max(value_count) FROM system.statistics GROUP BY table_name ORDER BY table_name;
+    @rows ordered {
+        'a', 3, 2, 3
+        'b', 1, 0, NULL
+    }
+    SELECT index_name, value_count FROM system.statistics ORDER BY value_count DESC, table_name LIMIT 3;
+    @rows ordered {
+        'a_pkey', 3
+        'a_y', 2
+        NULL, NULL
+    }
+    SELECT DISTINCT column_count FROM system.statistics;
+    @rows {
+        NULL
+        1
+    }
+    SELECT index_name FROM system.statistics UNION SELECT name FROM system.indexes;
+    @rows {
+        NULL
+        'a_pkey'
+        'a_y'
+    }
+    SELECT name FROM system.indexes WHERE name IN (SELECT index_name FROM system.statistics WHERE value_count < row_count);
+    @rows {
+        'a_y'
+    }
+    SELECT name FROM system.tables t WHERE schema = '' AND NOT EXISTS (SELECT 1 FROM system.statistics s WHERE s.table_name = t.name);
+    @rows {
+        'c'
+    }
+    SELECT name FROM system.tables WHERE name NOT IN (SELECT index_name FROM system.statistics);
+    @rows {}
+}
+
+# An ANALYZE finds a schema and its table by the rule of names, as a query does.
+test names-an-analyze-finds {
+    ANALYZE system.nosuch;
+                   ^^^^^^
+    @error Name NoTable "nosuch"
+    ANALYZE other.users;
+            ^^^^^
+    @error Name NoSchema "other"
+    ANALYZE System.Tables;
+            ^^^^^^^^^^^^^
+    @error Invalid "ANALYZE of a system table"
+}

@@ -149,3 +149,33 @@ test only-where-a-row-reaches-it {
         30
     }
 }
+
+# Behind each form that stops when it is decided: an OR, a BETWEEN's high bound, an IN's list;
+# and a correlated one only for the rows that reach it.
+@setup shop
+test behind-each-form-that-stops {
+    SELECT id FROM a WHERE id = 1 AND (x = 10 OR x = (SELECT y FROM b));
+    @rows {
+        1
+    }
+    SELECT id FROM a WHERE x BETWEEN 100 AND (SELECT y FROM b);
+    @rows {}
+    SELECT id FROM a WHERE id = 1 AND x IN (10, (SELECT y FROM b));
+    @rows {
+        1
+    }
+    SELECT NULL IN ((SELECT y FROM b), 1) FROM a WHERE id = 1;
+    @rows {
+        NULL
+    }
+    SELECT id FROM a WHERE id = 2 AND (SELECT y FROM b WHERE b.a_id = a.id) = 300;
+    @rows {
+        2
+    }
+    SELECT id FROM a WHERE x IN (10, (SELECT y FROM b));
+                                     ^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a value stands"
+    SELECT id FROM a WHERE (SELECT y FROM b WHERE b.a_id = a.id) = 300;
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a value stands"
+}

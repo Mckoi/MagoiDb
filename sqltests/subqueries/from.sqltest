@@ -203,3 +203,37 @@ test carried-in {
         'Ann', 12
     }
 }
+
+# Where a merge would change a value or an error: an item over the one group of no row, an item
+# of a RIGHT join's filled row, a subquery run for each row, and a filter that guards a division;
+# the rows as if the subquery were made first.
+test merged-at-the-edges {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER);
+    CREATE TABLE u (id INTEGER PRIMARY KEY, name TEXT);
+    INSERT INTO t VALUES (1, 5), (2, 0), (3, NULL);
+    INSERT INTO u VALUES (1, 'a'), (3, 'c'), (4, 'd');
+    SELECT count(*), d.k FROM (SELECT coalesce(x, 7) AS k FROM t WHERE id > 9) d;
+    @rows {
+        0, NULL
+    }
+    SELECT count(*), max(d.k) FROM (SELECT coalesce(x, 7) AS k FROM t) d;
+    @rows {
+        3, 7
+    }
+    SELECT u.id, d.k FROM (SELECT id, coalesce(x, 7) AS k FROM t) d RIGHT JOIN u ON u.id = d.id;
+    @rows {
+        1, 5
+        3, 7
+        4, NULL
+    }
+    SELECT u.id, (SELECT max(d.k) FROM (SELECT id AS i, x + 1 AS k FROM t WHERE x > 1) d WHERE d.i = u.id) FROM u;
+    @rows {
+        1, 6
+        3, NULL
+        4, NULL
+    }
+    SELECT d.id FROM (SELECT id, x FROM t WHERE x <> 0) d WHERE 10 / d.x > 1;
+    @rows {
+        1
+    }
+}

@@ -125,3 +125,48 @@ test what-a-commit-made-is-there-to-change {
         '', 't', 'i', 2, 'b'
     }
 }
+
+@setup t
+test a-rollback-of-each-change {
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    @commit
+    CREATE INDEX t_b ON t (b);
+    @commit
+    UPDATE t SET b = 'z' WHERE a = 1;
+    DELETE FROM t WHERE a = 2;
+    SELECT * FROM t;
+    @rows {
+        1, 'z'
+    }
+    @rollback
+    SELECT a FROM t WHERE b >= 'x' ORDER BY b;
+    @rows ordered {
+        1
+        2
+    }
+    DROP INDEX t_b;
+    @rollback
+    SELECT name FROM system.indexes;
+    @rows {
+        't_pkey'
+        't_b'
+    }
+    SELECT a FROM t WHERE b = 'y';
+    @rows {
+        2
+    }
+    ALTER TABLE t ADD c INTEGER DEFAULT 1;
+    @rollback
+    DROP TABLE t;
+    SELECT name FROM system.tables WHERE schema = '';
+    @rows {}
+    @rollback
+    SELECT * FROM t;
+    @columns a INTEGER, b TEXT
+    @rows {
+        1, 'x'
+        2, 'y'
+    }
+    INSERT INTO t VALUES (1, 'again');
+    @error Db Duplicate { index: "t_pkey", row: 1 }
+}

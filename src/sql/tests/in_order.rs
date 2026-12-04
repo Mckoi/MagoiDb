@@ -2107,3 +2107,240 @@ fn a_grouping_in_order_stops_before_the_next_groups_arguments() {
     let (want, _) = rows_read(&mut tx, text, &none_on(), Factor::Measured, false);
     assert_eq!(rows, want);
 }
+
+/// Sections 8 to 10 and 12 on runs of each kind: `rr`, 240 rows, `a` NULL for the first six ids
+/// and then in runs of four, `n` a TEXT in `nocase` of runs of eight spelled two ways, `c` the id
+/// modulo 5, so in runs of 48, longer than any window; `k` the id modulo 2. Every read is taken,
+/// nothing weighed, and gives the sort's rows whether it reads to its window's end, gives up
+/// before its first row, or gives up part of the way with runs finished and rows taken, and
+/// carries on.
+#[test]
+fn runs_of_each_kind_and_a_made_read_carry_on() {
+    let (_c, _magoi, db) = setup_tables("sql_in_order_each_run");
+    let mut tx = db.begin().unwrap();
+    let rows: Vec<String> = (1..=240)
+        .map(|i: i64| {
+            let a = match i {
+                1..=6 => "NULL".to_string(),
+                _ => ((i + 1) / 4).to_string(),
+            };
+            let letter = char::from(b'a' + u8::try_from((i - 1) / 8 % 26).unwrap());
+            let n = match i % 2 {
+                0 => format!("{letter}{}", (i - 1) / 8),
+                _ => format!("{}{}", letter.to_ascii_uppercase(), (i - 1) / 8),
+            };
+            format!("({i}, {a}, {}, {}, '{n}', {})", i * 7 % 241, i % 5, i % 2)
+        })
+        .collect();
+    for text in [
+        "CREATE TABLE rr (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, \
+         n TEXT COLLATE nocase, k INTEGER)",
+        "CREATE INDEX rr_a ON rr (a)",
+        "CREATE INDEX rr_c ON rr (c)",
+        "CREATE INDEX rr_n ON rr (n)",
+        "CREATE INDEX rr_kb ON rr (k, b)",
+        "CREATE TABLE one (x INTEGER)",
+        "INSERT INTO one VALUES (1)",
+        &format!("INSERT INTO rr VALUES {}", rows.join(", ")),
+    ] {
+        run(&mut tx, text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+    }
+    let forced = |carried: bool| Choices {
+        in_order: Some(InOrder {
+            carried,
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..Choices::default()
+    };
+    let first_of_two = "in order: the first 1 of 2 keys";
+    let mut fewer = Vec::new();
+    for (text, line) in [
+        (
+            "SELECT id, a, b FROM rr ORDER BY a, b LIMIT 6 OFFSET 2",
+            first_of_two,
+        ),
+        (
+            "SELECT id, a, b FROM rr ORDER BY a DESC, b LIMIT 7",
+            first_of_two,
+        ),
+        (
+            "SELECT id, n, b FROM rr WHERE c <> 1 ORDER BY n, b LIMIT 8 OFFSET 1",
+            first_of_two,
+        ),
+        (
+            "SELECT id, n, b FROM rr WHERE c = 1 ORDER BY n DESC, b LIMIT 5 OFFSET 1",
+            first_of_two,
+        ),
+        (
+            "SELECT id, c, b FROM rr ORDER BY c DESC, b LIMIT 3",
+            first_of_two,
+        ),
+        (
+            "SELECT id, a, b FROM rr WHERE c = 1 ORDER BY a, b LIMIT 5 OFFSET 1",
+            first_of_two,
+        ),
+        // A made read: 120 rows of `k = 1` in `b`'s order, one in five kept.
+        (
+            "SELECT id, b FROM rr WHERE k = (SELECT x FROM one) AND mod(id, 5) = 1 ORDER BY b \
+             LIMIT 2 OFFSET 1",
+            "ids: index order",
+        ),
+        (
+            "SELECT id, b FROM rr WHERE k = (SELECT x FROM one) AND mod(id, 5) = 1 ORDER BY b DESC \
+             LIMIT 3 OFFSET 2",
+            "ids: reverse index order",
+        ),
+    ] {
+        let plan = trimmed(&tx, text, &forced(true));
+        assert!(plan.iter().any(|l| l == line), "{text}: {plan:#?}");
+        let (want, _) = rows_read(&mut tx, text, &none_on(), Factor::Measured, false);
+        for (factor, one_row) in [
+            (Factor::Fixed(0), false),
+            (Factor::Fixed(0), true),
+            // Given up after 23, 15 and 11 rows.
+            (Factor::Fixed(10), false),
+            (Factor::Fixed(15), false),
+            (Factor::Fixed(20), false),
+            (Factor::Fixed(u64::MAX), false),
+        ] {
+            let [on, off] = [true, false].map(|carried| {
+                let (rows, read) = rows_read(&mut tx, text, &forced(carried), factor, one_row);
+                assert_eq!(
+                    rows, want,
+                    "{text} {factor:?} {one_row}, carried on {carried}"
+                );
+                read.0 + read.1
+            });
+            assert!(on <= off, "{text} {factor:?} {one_row}: {on} {off}");
+            if on < off {
+                fewer.push(text);
+            }
+        }
+    }
+    // Carried on, the fallback passes over the rows done with: fewer are read where those stand
+    // at an end of what it walks, as one index's finished runs and both made reads' rows do.
+    fewer.dedup();
+    assert_eq!(fewer.len(), 3, "{fewer:#?}");
+    // A grouping read in its keys' order, a constant among them and a NULL group first.
+    let groups = Choices {
+        new_reads: Some(NewReads {
+            hops: false,
+            ..NewReads::ALL
+        }),
+        ..forced(true)
+    };
+    for text in [
+        "SELECT a, count(*), sum(b) FROM rr GROUP BY a LIMIT 3",
+        "SELECT a, count(*), sum(b) FROM rr WHERE c < 4 GROUP BY a HAVING count(*) > 2 LIMIT 4",
+        "SELECT n, count(*), sum(b) FROM rr GROUP BY n LIMIT 2 OFFSET 1",
+        "SELECT a, count(*), sum(b) FROM rr GROUP BY 'x', a LIMIT 3",
+    ] {
+        let plan = trimmed(&tx, text, &groups);
+        assert!(
+            plan.iter().any(|l| l == "ids: index order"),
+            "{text}: {plan:#?}"
+        );
+        let (want, _) = rows_read(&mut tx, text, &none_on(), Factor::Measured, false);
+        for factor in [0, 10, 15, 20, u64::MAX] {
+            let (rows, _) = rows_read(&mut tx, text, &groups, Factor::Fixed(factor), false);
+            assert_eq!(rows, want, "{text} {factor}");
+        }
+    }
+    let text = "SELECT a, count(*) FROM rr GROUP BY 'x', a LIMIT 1";
+    let (rows, _) = rows_read(&mut tx, text, &groups, Factor::Fixed(0), false);
+    assert_eq!(rows, [[Value::Null, Value::Integer(6)]]);
+}
+
+/// Sections 4 to 7's layouts and fallbacks, each deterministic: a first table read across a
+/// `LEFT` join it is written after (`Layout::crossed`); a `RIGHT` join's table, read first by its
+/// segment; a `CROSS JOIN` that keeps a chain's first table after the other, so that there is no
+/// chain, and, the other way round, one; and a fallback that is the same loops, sorted, where a
+/// conjunct is past `MERGE_NODES` or `MERGE_HEIGHT`, which no second list copies. The rows are
+/// the sort's at each budget.
+#[test]
+fn ordered_joins_by_their_layouts() {
+    let (_c, _magoi, mut tx) = customers("sql_in_order_layouts");
+    let forced = Choices {
+        in_order: Some(InOrder {
+            margin: false,
+            ..InOrder::ALL
+        }),
+        ..unkeyed()
+    };
+    let join = "SELECT u.id, o.at FROM users u JOIN orders o ON o.user_id = u.id";
+    let list: Vec<String> = (0..1_100).map(|i| i.to_string()).collect();
+    let wide = format!(
+        "{join} WHERE o.total IN ({}) ORDER BY o.at DESC LIMIT 3",
+        list.join(", ")
+    );
+    let ones = " + 1".repeat(80);
+    let tall = format!(
+        "SELECT u.id{ones} AS k, o.at FROM users u JOIN orders o ON o.user_id = u.id \
+         WHERE k{ones} > o.total - 200 ORDER BY o.at DESC LIMIT 3"
+    );
+    let same = "the same loops, sorted";
+    for (text, has, lacks) in [
+        (
+            "SELECT u.id, v.name, o.at FROM users u LEFT JOIN users v ON v.name = u.name \
+             AND v.id > u.id JOIN orders o ON o.user_id = u.id ORDER BY o.at LIMIT 3",
+            "index orders_at: all",
+            Some(same),
+        ),
+        (
+            "SELECT u.id, o.at FROM users u RIGHT JOIN orders o ON o.user_id = u.id \
+             AND u.id > 100 ORDER BY o.at LIMIT 3",
+            "index orders_at: all",
+            Some(same),
+        ),
+        (
+            "SELECT c.code, o.at FROM customers c CROSS JOIN orders o WHERE o.user_id = c.id \
+             ORDER BY c.code, o.at LIMIT 5",
+            "index customers_code: all",
+            Some(same),
+        ),
+        (
+            "SELECT c.code, o.at FROM orders o CROSS JOIN customers c WHERE o.user_id = c.id \
+             ORDER BY c.code, o.at LIMIT 5",
+            "sort c.code, o.at",
+            Some("gives up after"),
+        ),
+        (
+            &format!("{join} ORDER BY o.at DESC LIMIT 3"),
+            "ids: reverse index order",
+            Some(same),
+        ),
+        (&wide, same, None),
+        (&tall, same, None),
+    ] {
+        let got = trimmed(&tx, text, &forced);
+        assert!(got.iter().any(|l| l == has), "{text}\nno {has}: {got:#?}");
+        assert!(
+            !(got.iter()).any(|l| lacks.is_some_and(|lacks| l.contains(lacks))),
+            "{text}\na {lacks:?}: {got:#?}"
+        );
+        // `customers` in its order, and `orders` in its own for each: a chain.
+        assert_eq!(
+            a_link(&got),
+            has == "index customers_code: all",
+            "{text}: {got:#?}"
+        );
+        // Read across the `LEFT` join: `orders`, written after it, before its fill.
+        if text.contains("LEFT JOIN") {
+            let at = |line: &str| got.iter().rposition(|l| l == line).unwrap();
+            assert!(at(has) < at("fill with NULLs"), "{text}: {got:#?}");
+            assert!(at(has) < at("lookup users AS u"), "{text}: {got:#?}");
+        }
+        let (want, _) = rows_read(&mut tx, text, &none_on(), Factor::Measured, false);
+        assert!(!want.is_empty(), "{text}");
+        for (factor, one_row) in [
+            (Factor::Measured, false),
+            (Factor::Fixed(0), true),
+            (Factor::Fixed(0), false),
+            (Factor::Fixed(u64::MAX), false),
+        ] {
+            let (rows, _) = rows_read(&mut tx, text, &forced, factor, one_row);
+            assert_eq!(rows, want, "{text} {factor:?} {one_row}");
+        }
+    }
+}

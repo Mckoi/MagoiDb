@@ -366,3 +366,115 @@ test the-collation-of-a-column-of-a-union {
         'a'
     }
 }
+
+# A text function reads its arguments as they are written, whatever their columns'
+# collations, and its result has none; two columns of one collation give none either.
+test a-function-takes-no-collation-from-its-arguments {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, n TEXT COLLATE nocase, m TEXT COLLATE nocase);
+    INSERT INTO f VALUES (1, 'Ann', 'x'), (2, 'ann', 'x'), (3, NULL, 'A'), (4, 'a', 'x');
+    SELECT id, trim(n, 'a'), ltrim(n, 'a'), rtrim(n, 'N'), replace(n, 'a', 'X'), instr(n, 'a') FROM f WHERE id <= 2;
+    @rows {
+        1, 'Ann', 'Ann', 'Ann', 'Ann', 0
+        2, 'nn', 'nn', 'ann', 'Xnn', 1
+    }
+    SELECT id FROM f WHERE coalesce(n, m) = 'a';
+    @rows {
+        4
+    }
+    SELECT id FROM f WHERE coalesce(n, m) COLLATE nocase = 'a';
+    @rows {
+        3
+        4
+    }
+    SELECT id FROM f WHERE nullif(n, 'z') = 'ANN';
+    @rows {}
+    SELECT id FROM f WHERE nullif(n, 'ANN') IS NULL;
+    @rows {
+        1
+        2
+        3
+    }
+}
+
+# `COLLATE` gives an untyped NULL the type TEXT; its operand's type is looked at before
+# its name, and the name is found by the rule of names.
+@setup c
+test what-collate-takes {
+    SELECT NULL COLLATE nocase = 1 FROM c;
+           ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`=` takes two values of one type" TEXT, INTEGER
+    SELECT NULL COLLATE nocase = 'a' COLLATE binary FROM c;
+                                             ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT 1 COLLATE nope FROM c;
+           ^
+    @error Type "`COLLATE` takes TEXT" INTEGER
+    SELECT b FROM c WHERE b COLLATE "nocase" = 'A';
+    @rows {
+        'a'
+    }
+    SELECT b FROM c WHERE b COLLATE "NOCASE" = 'A';
+                                    ^^^^^^^^
+    @error Name NoCollation "NOCASE"
+}
+
+# An alias takes its item's `COLLATE` with it, wherever it is named.
+@setup c
+test a-collation-through-an-alias {
+    INSERT INTO c VALUES ('A', 'q', 'q');
+    SELECT b COLLATE nocase AS k FROM c WHERE k = 'A';
+    @rows {
+        'a'
+        'A'
+    }
+    SELECT b COLLATE nocase AS k, count(*) FROM c GROUP BY k;
+    @rows {
+        'a', 2
+        'B', 1
+        'c', 1
+    }
+    SELECT b COLLATE nocase AS k, count(*) FROM c GROUP BY k HAVING k = 'A' OR k = 'C';
+    @rows {
+        'a', 2
+        'c', 1
+    }
+    SELECT x.b COLLATE nocase AS k, y.b FROM c x JOIN c y ON k = y.n;
+    @rows {
+        'a', 'a'
+        'B', 'B'
+        'A', 'a'
+    }
+}
+
+# Each comparison of a BETWEEN, an IN and a row takes its own collation.
+@setup c
+test a-collation-a-comparison {
+    INSERT INTO c VALUES ('b', 'q', 'q');
+    SELECT b FROM c WHERE b BETWEEN 'A' COLLATE nocase AND 'B' COLLATE binary;
+    @rows {
+        'B'
+    }
+    SELECT b FROM c WHERE b IN ('A' COLLATE nocase, 'B' COLLATE binary);
+    @rows {
+        'a'
+        'B'
+    }
+    SELECT b FROM c WHERE (b COLLATE nocase, n COLLATE binary) = ('A', 'A');
+    @rows {
+        'a'
+    }
+    SELECT b FROM c WHERE (b COLLATE nocase, n COLLATE binary) = ('A', 'a');
+    @rows {}
+    SELECT b FROM c WHERE b COLLATE binary BETWEEN 'A' COLLATE nocase AND 'B';
+                                                               ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT b FROM c WHERE b COLLATE binary BETWEEN 'A' AND 'B' COLLATE nocase;
+                                                                       ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT b FROM c WHERE b COLLATE binary IN ('A', 'B' COLLATE nocase);
+                                                                ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT b FROM c WHERE (b COLLATE nocase, n) = (b COLLATE binary, 'a');
+                                                             ^^^^^^
+    @error Invalid "two collations written in one comparison"
+}

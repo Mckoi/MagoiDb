@@ -462,3 +462,71 @@ test under-explain {
     @error Parameter Unused ?3
     @span none
 }
+
+# A named parameter is its name exactly, case included.
+@setup one
+test the-case-of-a-named-parameter {
+    @params :a = 1, :A = 2
+    SELECT :a, :A FROM one;
+    @rows {
+        1, 2
+    }
+    @params :a = 1
+    SELECT :A FROM one;
+           ^^
+    @error Parameter NoValue :A
+}
+
+@setup one
+test a-parameter-cast {
+    @params NULL
+    SELECT CAST(? AS INTEGER) FROM one;
+    @columns "CAST(? AS INTEGER)" INTEGER
+    @rows {
+        NULL
+    }
+    @params '12'
+    SELECT CAST(? AS INTEGER) + 1 FROM one;
+    @rows {
+        13
+    }
+    @params x'00'
+    SELECT CAST(? AS INTEGER) FROM one;
+                ^
+    @error Type "a cast of BLOB to INTEGER" BLOB
+    @params 'abc'
+    SELECT CAST(? AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+}
+
+@setup one
+test a-parameter-as-an-escape {
+    @params '50!%', '!'
+    SELECT x FROM one WHERE '50%' LIKE ? ESCAPE ?;
+    @rows {
+        1
+    }
+    @params '50!%', '!'
+    SELECT x FROM one WHERE '50!x' LIKE ? ESCAPE ?;
+    @rows {}
+    @params '50!%', NULL
+    SELECT '50%' LIKE ? ESCAPE ? FROM one;
+    @rows {
+        NULL
+    }
+}
+
+# A subquery in FROM is planned before the items written before it: the numbers are the
+# text's all the same.
+@setup one
+test bare-and-numbered-across-a-subquery-in-from {
+    @params 10, 20, 1, 100
+    SELECT u.x + ?, ?2 FROM (SELECT x FROM one WHERE x = ?3) u WHERE u.x < ?;
+    @rows {
+        11, 20
+    }
+    @params 10, 20, 1, 0
+    SELECT u.x + ?, ?2 FROM (SELECT x FROM one WHERE x = ?3) u WHERE u.x < ?;
+    @rows {}
+}

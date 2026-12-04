@@ -231,6 +231,11 @@ fn the_plan_of_analyze() {
             .to_string()
     };
     assert_eq!(text("ANALYZE users"), "analyze\n  table: users");
+    // Of a partition with no table.
+    let (_c, _magoi, none) = setup_tables("sql_statistics_plan_none");
+    let prepared = sql::prepare("ANALYZE").unwrap();
+    let plan = sql::create_plan(&none.begin().unwrap(), &prepared, &Params::new()).unwrap();
+    assert_eq!(plan.to_string(), "analyze");
     assert_eq!(text("ANALYZE"), "analyze\n  table: empty\n  table: users");
 }
 

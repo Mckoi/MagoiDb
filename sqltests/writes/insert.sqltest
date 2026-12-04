@@ -447,3 +447,69 @@ test from-a-union {
                                                                     ^^^
     @error Type "a value for a REAL column" TEXT
 }
+
+# A grouped source query and its HAVING; and one of no rows, which writes none and is a write
+# all the same beside a build.
+test a-grouped-source-and-one-of-no-rows {
+    CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER);
+    INSERT INTO items VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5), (4, 3, 7), (5, 3, 8);
+    CREATE TABLE totals (grp INTEGER, total INTEGER, n INTEGER);
+    INSERT INTO totals SELECT grp, sum(val), count(*) FROM items GROUP BY grp HAVING count(*) > 1 AND sum(val) < 20;
+    @changed 1
+    SELECT * FROM totals;
+    @rows {
+        3, 15, 2
+    }
+    @commit
+    INSERT INTO totals SELECT grp, val, id FROM items WHERE FALSE;
+    @changed 0
+    CREATE INDEX totals_grp ON totals (grp);
+    INSERT INTO totals SELECT grp, val, id FROM items WHERE FALSE;
+    @error Db BuildWithRows("totals")
+    INSERT INTO totals SELECT grp, val, id FROM items LIMIT 0;
+    @error Db BuildWithRows("totals")
+}
+
+# Subqueries among the values: of no row, NULL; a BOOLEAN's; and none can name the target's
+# columns, which no row stands for.
+test subqueries-among-the-values {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER, o BOOLEAN, p BOOLEAN);
+    CREATE TABLE s (k INTEGER, v INTEGER);
+    INSERT INTO s VALUES (1, 10), (2, 20);
+    INSERT INTO t VALUES (1, (SELECT v FROM s WHERE k = 1), (SELECT v FROM s WHERE k = 9), EXISTS (SELECT 1 FROM s WHERE k = 9), 20 IN (SELECT v FROM s));
+    @changed 1
+    SELECT * FROM t;
+    @rows {
+        1, 10, NULL, FALSE, TRUE
+    }
+    INSERT INTO t VALUES (2, (SELECT v FROM s WHERE k = 9), 0, TRUE, TRUE);
+    @error Db NotNull("a")
+    INSERT INTO t VALUES (2, (SELECT v FROM s WHERE k = t.id), 0, TRUE, TRUE);
+                                                          ^^
+    @error Name NoColumn "id"
+    INSERT INTO t VALUES (2, (SELECT v FROM s WHERE k = id), 0, TRUE, TRUE);
+                                                        ^^
+    @error Name NoColumn "id"
+}
+
+# Long values, and TEXT outside ASCII, read back as written; a row that fails last writes
+# none of those before it.
+test long-values-and-a-row-that-fails-last {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT UNIQUE, x BLOB);
+    INSERT INTO t VALUES (1, replace('éééééééééé', 'é', 'naïve façade 😀 été ----------'), CAST(replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij') AS BLOB));
+    INSERT INTO t VALUES (2, 'größe 😀', x'00ff');
+    SELECT id, length(s), length(CAST(s AS BLOB)), length(x), substr(s, 14, 5) FROM t;
+    @rows {
+        1, 290, 360, 300, '😀 été'
+        2, 7, 12, 2, ''
+    }
+    INSERT INTO t VALUES (3, 'a', NULL), (4, 'b', NULL), (5, 'größe 😀', NULL);
+    @error Db Duplicate { index: "t_s_key", row: 2 }
+    INSERT INTO t VALUES (3, 'a', NULL), (4, 'b', CAST(CAST(1 / 0 AS TEXT) AS BLOB));
+                                                            ^^^^^
+    @error Evaluation "division by zero"
+    SELECT count(*) FROM t;
+    @rows {
+        2
+    }
+}

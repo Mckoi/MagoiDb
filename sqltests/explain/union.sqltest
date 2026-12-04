@@ -153,3 +153,103 @@ test a-tail-carried-into-the-arms {
         'output: g INTEGER, a INTEGER'
     }
 }
+
+# A tail carried into an arm that groups and into a SELECT DISTINCT, in the collation of the
+# tail; into a UNION proved a UNION ALL; and not where a key's item holds a subquery.
+@setup t
+test a-tail-over-each-kind-of-arm {
+    EXPLAIN SELECT a, count(*) FROM t GROUP BY a UNION ALL SELECT DISTINCT k, 0 FROM u ORDER BY a DESC LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  sort a DESC'
+        '    union all'
+        '      arm 1'
+        '        limit 3'
+        '          group by a, last first'
+        '            aggregates: count(*)'
+        '            scan t'
+        '              columns: a'
+        '        output: a INTEGER = a, "count(*)" INTEGER = count(*)'
+        '      arm 2'
+        '        limit 3'
+        '          sort k DESC'
+        '            distinct'
+        '              scan u'
+        '                columns: k'
+        '        output: k INTEGER = k, "0" INTEGER = 0'
+        'output: a INTEGER, "count(*)" INTEGER'
+    }
+    EXPLAIN SELECT n FROM u UNION ALL SELECT n FROM u WHERE k > 1 ORDER BY n COLLATE nocase LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort n COLLATE nocase'
+        '    union all'
+        '      arm 1'
+        '        limit 2'
+        '          sort n COLLATE nocase'
+        '            scan u'
+        '              columns: n'
+        '        output: n TEXT = n'
+        '      arm 2'
+        '        limit 2'
+        '          sort n COLLATE nocase'
+        '            scan u'
+        '              columns: k, n'
+        '              filter: k > 1'
+        '        output: n TEXT = n'
+        'output: n TEXT'
+    }
+    EXPLAIN SELECT id FROM t WHERE id < 2 UNION SELECT id FROM t WHERE id >= 2 ORDER BY id DESC LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort id DESC'
+        '    union all'
+        '      arm 1'
+        '        limit 2'
+        '          sort id DESC'
+        '            search t'
+        '              index t_pkey: id > NULL AND id < 2'
+        '              ids: reverse index order'
+        '              rows: id from the index'
+        '        output: id INTEGER = id'
+        '      arm 2'
+        '        limit 2'
+        '          sort id DESC'
+        '            search t'
+        '              index t_pkey: id >= 2'
+        '              ids: reverse index order'
+        '              rows: id from the index'
+        '        output: id INTEGER = id'
+        'output: id INTEGER'
+    }
+    EXPLAIN SELECT (SELECT count(*) FROM u WHERE u.k = t.a) AS c FROM t UNION ALL SELECT k FROM u ORDER BY c LIMIT 2;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 2'
+        '  sort c'
+        '    union all'
+        '      arm 1'
+        '        join'
+        '          scan t'
+        '            columns: a'
+        '          fill with NULLs'
+        '            hold (subquery 0) AS s0'
+        '              subquery 0, in FROM, run once and held'
+        '                group by k'
+        '                  aggregates: count(*)'
+        '                  scan u'
+        '                    columns: k'
+        '                output: k INTEGER = k, count INTEGER = count(*)'
+        '              keyed by: s0.k = t.a'
+        '              joining: s0.k = t.a'
+        '        output: c INTEGER = coalesce(s0.count, 0)'
+        '      arm 2'
+        '        scan u'
+        '          columns: k'
+        '        output: k INTEGER = k'
+        'output: c INTEGER'
+    }
+}

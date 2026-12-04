@@ -433,3 +433,50 @@ fn many_percents_end() {
     let elapsed = started.elapsed();
     assert!(elapsed.as_secs() < 30, "{elapsed:?}");
 }
+
+/// A collation of the handle's own, of a column and written: two characters it calls equal
+/// match, a wildcard is a wildcard, and it has no stem to read an index by.
+#[test]
+fn a_collation_of_the_handles_own() {
+    let (_c, _magoi, db) = setup_tables("sql_like_own_collation");
+    // Every vowel one letter, the rest as their bytes.
+    let vowels = |a: &str, b: &str| {
+        let one = |s: &str| s.replace(['a', 'e', 'i', 'o', 'u'], "a");
+        one(a).cmp(&one(b))
+    };
+    let own = Collations::new().with("vowels", vowels);
+    let own = Db::with_collations(db.partition(), own).unwrap();
+    let mut tx = own.begin().unwrap();
+    for text in [
+        "CREATE TABLE w (id INTEGER PRIMARY KEY, v TEXT COLLATE vowels UNIQUE, b TEXT)",
+        "INSERT INTO w VALUES (1, 'tin', 'tin'), (2, 'bat', 'bat'), (3, 'Tan', 'Tan'), \
+         (4, 'tiny', 'tiny'), (5, 'thin', 'thin')",
+    ] {
+        run(&mut tx, text).unwrap_or_else(|err| panic!("{text}: {err:?}"));
+    }
+    let mut ids = |condition: &str| {
+        let text = format!("SELECT id FROM w WHERE {condition} ORDER BY id");
+        (query(&mut tx, &text).into_iter())
+            .map(|row| match row[0] {
+                Value::Integer(i) => i,
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids("v LIKE 'ton'"), [1]);
+    assert_eq!(ids("v LIKE 'to%'"), [1, 4]);
+    assert_eq!(ids("v LIKE '_u_'"), [1, 2, 3]);
+    assert_eq!(ids("v NOT LIKE '%on%'"), [2]);
+    assert_eq!(ids("v LIKE 'tin' COLLATE binary"), [1]);
+    assert_eq!(ids("v LIKE 'ton' COLLATE nocase"), []);
+    assert_eq!(ids("b LIKE 'ton'"), []);
+    assert_eq!(ids("b LIKE 'ton' COLLATE vowels"), [1]);
+    // A vowel as the escape is found exactly.
+    assert_eq!(ids("v LIKE 'ta%' ESCAPE 'e'"), [1, 4]);
+    assert_eq!(ids("v LIKE 'te%' ESCAPE 'e'"), []);
+    // Read by a stem, up to `'ti'`, the column's index would give nothing: `'ti'` is `'ta'` here,
+    // before `'th'`.
+    assert_eq!(ids("v LIKE 'th%'"), [5]);
+    let plan = query(&mut tx, "EXPLAIN SELECT id FROM w WHERE v LIKE 'th%'");
+    assert_eq!(plan[0], [Value::text("scan w")], "{plan:?}");
+}

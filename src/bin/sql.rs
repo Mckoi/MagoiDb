@@ -452,7 +452,8 @@ fn caret(text: &str, span: Span) -> String {
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let before = text[line_start..start].chars().count();
-    let width = text[start..end].chars().count().max(1);
+    let part = text[start..end].trim_end_matches('\r');
+    let width = part.chars().count().max(1);
     format!(
         "  {}\n  {}{}\n",
         shown.trim_end(),

@@ -53,3 +53,38 @@ test a-quoted-name-matches-exactly {
     @error Name NoTable "T"
     DROP TABLE "t";
 }
+
+# Dropped and made again in one transaction, of other columns: none of its rows nor its
+# indexes are left.
+test dropped-and-made-again {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT);
+    CREATE INDEX t_b ON t (b);
+    INSERT INTO t VALUES (1, 'x'), (2, 'y');
+    ANALYZE t;
+    @commit
+    DROP TABLE t;
+    CREATE TABLE t (b INTEGER, c TEXT UNIQUE, d REAL);
+    INSERT INTO t VALUES (1, 'new', 1.5);
+    SELECT * FROM t;
+    @columns b INTEGER, c TEXT, d REAL
+    @rows {
+        1, 'new', 1.5
+    }
+    CREATE INDEX t_b ON t (b);
+    @commit
+    SELECT name FROM system.indexes;
+    @rows {
+        't_c_key'
+        't_b'
+    }
+    SELECT count(*) FROM system.statistics;
+    @rows {
+        0
+    }
+    SELECT d FROM t WHERE b = 1;
+    @rows {
+        1.5
+    }
+    SELECT d FROM t WHERE b = 2;
+    @rows {}
+}

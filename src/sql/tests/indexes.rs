@@ -218,6 +218,14 @@ fn what_tables_refuses_comes_back_as_db() {
         model_err(run(&mut tx, "CREATE INDEX i ON t (a)")),
         TablesError::BuildWithRows(name) if name == "t"
     ));
+    // A name too long for `tables`, and the longest there is.
+    let long = format!("CREATE INDEX {} ON t (a)", "i".repeat(256));
+    let mut other = db.begin().unwrap();
+    run(&mut other, &long.replacen('i', "", 1)).unwrap();
+    assert!(matches!(
+        model_err(run(&mut other, &long)),
+        TablesError::BadDefinition("an index's name is 1 to 255 bytes")
+    ));
     // The transaction goes on.
     tx.commit().unwrap();
     assert_eq!(read(&db, "t").indexes().count(), 0);

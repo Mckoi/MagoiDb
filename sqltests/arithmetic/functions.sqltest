@@ -135,3 +135,77 @@ test sum-at-its-edges {
            ^^^^^^
     @error Evaluation "integer overflow"
 }
+
+# The aggregates of numbers at their edges: equal values counted once keep a `sum` within its
+# type; the zeros and the NaNs told apart as a group tells them; and a `sum` too large fails
+# though the HAVING would let its group go.
+test aggregates-of-numbers {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, g INTEGER, i INTEGER, r REAL);
+    @insert f {
+        1, 1, 9223372036854775807, -0.0
+        2, 1, 9223372036854775807, -0.0
+        3, 2, 1, -0.0
+        4, 2, 2, 0.0
+        5, 3, 3, NaN
+        6, 3, 3, NaN
+        7, 3, 4, 1.0
+        8, 3, 0, -NaN
+    }
+    SELECT sum(DISTINCT i) FROM f WHERE g = 1;
+    @rows {
+        9223372036854775807
+    }
+    SELECT g, sum(r), count(DISTINCT r) FROM f WHERE g < 3 GROUP BY g;
+    @rows {
+        1, -0.0, 1
+        2, 0.0, 2
+    }
+    SELECT count(DISTINCT r), CAST(sum(DISTINCT r) AS TEXT), CAST(sum(r) AS TEXT) FROM f WHERE g = 3;
+    @rows {
+        3, 'NaN', 'NaN'
+    }
+    SELECT g, sum(i) FROM f GROUP BY g HAVING g + 0 > 1;
+              ^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT g, sum(i) FROM f GROUP BY g HAVING g > 1;
+    @rows {
+        2, 3
+        3, 10
+    }
+}
+
+# The infinities and the NaNs through the functions of one number, and a zero that keeps its
+# sign.
+test reals-through-the-functions {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, r REAL);
+    @insert f {
+        1, inf
+        2, -inf
+        3, NaN
+        4, -NaN
+        5, -0.4
+        6, -0.0
+    }
+    SELECT id, abs(r), round(r), floor(r), ceil(r) FROM f;
+    @rows {
+        1, inf, inf, inf, inf
+        2, inf, -inf, -inf, -inf
+        3, NaN, NaN, NaN, NaN
+        4, NaN, -NaN, -NaN, -NaN
+        5, 0.4, -0.0, -1.0, -0.0
+        6, 0.0, -0.0, -0.0, -0.0
+    }
+}
+
+# An average is of REALs, so that a sum past an INTEGER's range is no error in it.
+test an-average-past-an-integers-range {
+    CREATE TABLE f (i INTEGER, r REAL);
+    INSERT INTO f VALUES (9223372036854775807, 1e308 * 10), (9223372036854775807, 1.0);
+    SELECT avg(i), avg(r), sum(r), max(r) FROM f;
+    @rows {
+        9.223372036854776e18, inf, inf, inf
+    }
+    SELECT sum(i) FROM f;
+           ^^^^^^
+    @error Evaluation "integer overflow"
+}

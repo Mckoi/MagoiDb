@@ -281,6 +281,33 @@ test a-grouping-in-its-keys-order {
         2047, 2, 4095
         2046, 2, 4093
     }
+    # A group past the window is not made, whatever it would fail of.
+    SELECT a, sum(10 / (a - 2)) FROM g GROUP BY a LIMIT 2;
+    @rows {
+        0, -10
+        1, -20
+    }
+    SELECT a, sum(10 / (a - 2)) FROM g GROUP BY a LIMIT 3;
+                  ^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    # Past its budget the read gives up onto the map, which makes every group.
+    SELECT a, count(*) FROM g GROUP BY a HAVING a + 0 > 1500 LIMIT 2;
+    @rows {
+        1501, 2
+        1502, 2
+    }
+    # No grouping: an index that holds the first of two keys, each run sorted by the second.
+    SELECT id, a, b FROM g ORDER BY a, b LIMIT 3;
+    @rows ordered {
+        2, 0, 3
+        1, 0, 5
+        4, 1, 2
+    }
+    SELECT id, a, b FROM g WHERE b > 8 ORDER BY a DESC, b LIMIT 2;
+    @rows ordered {
+        4093, 2046, 9
+        4085, 2042, 9
+    }
 }
 
 # Groupings an index could read by hops (docs/sql-new-reads-plan.md, section 10), on a table
@@ -327,5 +354,96 @@ test a-grouping-by-hops {
     @rows ordered {
         'a', 400
         'b', 400
+    }
+}
+
+# The row a group shows is its one `min` or `max`'s, though only a sort key or the HAVING
+# names it; of two, its first.
+test the-row-of-an-aggregate-not-selected {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, city TEXT, name TEXT, joined INTEGER);
+    INSERT INTO p VALUES (1, 'Leeds', 'ann', 300), (2, 'Leeds', 'bob', 400), (3, 'York', 'cy', 200), (4, 'York', 'di', 100), (5, 'Leeds', 'ed', 100);
+    SELECT city, name FROM p GROUP BY city ORDER BY max(joined);
+    @rows ordered {
+        'York', 'cy'
+        'Leeds', 'bob'
+    }
+    SELECT city, name FROM p GROUP BY city HAVING min(joined) = 100 ORDER BY city;
+    @rows ordered {
+        'Leeds', 'ed'
+        'York', 'di'
+    }
+    SELECT city, name FROM p GROUP BY city ORDER BY max(joined), min(joined), city DESC;
+    @rows ordered {
+        'York', 'cy'
+        'Leeds', 'ann'
+    }
+}
+
+# Keys in the order the groups come in, and not: every key descending, one of two, a constant
+# among them, a NULL group first and last.
+test groups-sorted-by-their-keys {
+    CREATE TABLE k (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER);
+    CREATE INDEX k_ab ON k (a, b);
+    INSERT INTO k VALUES (1, 1, 1), (2, 2, 1), (3, NULL, 2), (4, 1, 2), (5, 1, 1), (6, 2, NULL), (7, NULL, 2);
+    SELECT a, b, count(*) FROM k GROUP BY a, b ORDER BY a DESC, b DESC;
+    @rows ordered {
+        2, 1, 1
+        2, NULL, 1
+        1, 2, 1
+        1, 1, 2
+        NULL, 2, 2
+    }
+    SELECT a, b, count(*) FROM k GROUP BY a, b ORDER BY a DESC, b;
+    @rows ordered {
+        2, NULL, 1
+        2, 1, 1
+        1, 1, 2
+        1, 2, 1
+        NULL, 2, 2
+    }
+    SELECT a, count(*) FROM k GROUP BY 'x', a ORDER BY a LIMIT 2;
+    @rows ordered {
+        NULL, 2
+        1, 3
+    }
+    SELECT a, count(*) FROM k GROUP BY a, 'x' ORDER BY a DESC LIMIT 2 OFFSET 1;
+    @rows ordered {
+        1, 3
+        NULL, 2
+    }
+}
+
+# An index hopped along to the last group (docs/sql-new-reads-plan.md, section 10): analysed,
+# two groups of some 500 rows are within the margin, where an unanalysed table's hops are on
+# trial and give up after a group or two.
+setup few-groups {
+    CREATE TABLE w (id INTEGER PRIMARY KEY, g INTEGER, s INTEGER);
+    CREATE INDEX w_gs ON w (g, s);
+    INSERT INTO w VALUES (1, 1, 5), (2, 0, 6), (3, 1, 7), (4, 0, 8), (5, 1, 9), (6, 0, 1), (7, 1, 2), (8, 0, 3);
+    INSERT INTO w SELECT id + 8, g, s FROM w;
+    INSERT INTO w SELECT id + 16, g, s FROM w;
+    INSERT INTO w SELECT id + 32, g, s FROM w;
+    INSERT INTO w SELECT id + 64, g, s FROM w;
+    INSERT INTO w SELECT id + 128, g, s FROM w;
+    INSERT INTO w SELECT id + 256, g, s FROM w;
+    INSERT INTO w SELECT id + 512, 1, s FROM w WHERE id < 10;
+    ANALYZE w;
+}
+
+@setup few-groups
+test a-grouping-by-hops-to-its-end {
+    SELECT g, count(*) FROM w GROUP BY g;
+    @rows {
+        0, 256
+        1, 265
+    }
+    SELECT g, count(*) FROM w GROUP BY g ORDER BY g DESC;
+    @rows ordered {
+        1, 265
+        0, 256
+    }
+    SELECT g, count(*) FROM w GROUP BY g HAVING count(*) > 256;
+    @rows {
+        1, 265
     }
 }

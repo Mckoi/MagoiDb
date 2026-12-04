@@ -166,3 +166,27 @@ test arithmetic-takes-numbers {
                              ^^^^^
     @error Type "`WHERE` takes a BOOLEAN" INTEGER
 }
+
+# IEEE 754's zeros, infinities and NaNs, by the operators alone. The sign of a NaN an
+# operation makes is the processor's, so it is read as TEXT; unary `-` flips a NaN's.
+test zeros-infinities-and-nans {
+    CREATE TABLE f (id INTEGER PRIMARY KEY, r REAL);
+    @insert f {
+        1, NaN
+        2, -NaN
+        3, inf
+    }
+    SELECT 1.0 / -0.0, -(-0.0), -0.0 + -0.0, -0.0 + 0.0, 0.0 - 0.0, -0.0 * 2 FROM f WHERE id = 1;
+    @rows {
+        -inf, 0.0, -0.0, 0.0, 0.0, -0.0
+    }
+    SELECT CAST(r - r AS TEXT), CAST(0.0 * r AS TEXT), CAST(r / r AS TEXT), r + r, -r FROM f WHERE id = 3;
+    @rows {
+        'NaN', 'NaN', 'NaN', inf, -inf
+    }
+    SELECT id, -r FROM f WHERE id < 3;
+    @rows {
+        1, -NaN
+        2, NaN
+    }
+}

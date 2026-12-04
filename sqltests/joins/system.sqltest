@@ -63,3 +63,26 @@ test a-system-table-and-a-table {
         3
     }
 }
+
+# A system table joined to itself, and on the right of a RIGHT join.
+@setup shop
+test a-system-table-twice-and-in-a-right-join {
+    SELECT a.table_name, b.table_name, a.name FROM system.columns a JOIN system.columns b ON b.schema = a.schema AND b.name = a.name AND b.table_name > a.table_name WHERE a.schema = '';
+    @rows {
+        'orders', 'users', 'id'
+    }
+    INSERT INTO users VALUES (1, 'orders'), (2, 'nobody');
+    SELECT u.id, s.name FROM users u RIGHT JOIN system.tables s ON s.name = u.name WHERE s.schema = '';
+    @rows {
+        1, 'orders'
+        NULL, 'users'
+    }
+    SELECT s.name, count(u.id) FROM users u RIGHT JOIN system.tables s ON s.name = u.name GROUP BY s.name ORDER BY s.name LIMIT 5 OFFSET 2;
+    @rows ordered {
+        'indexes', 0
+        'orders', 1
+        'statistics', 0
+        'tables', 0
+        'users', 0
+    }
+}

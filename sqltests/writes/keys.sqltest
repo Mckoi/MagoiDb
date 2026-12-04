@@ -1,0 +1,99 @@
+# A key of several columns, written to (the keys themselves are in
+# schema/create-table.sqltest): a PRIMARY KEY's columns are NOT NULL; a UNIQUE key with a
+# NULL in it is a duplicate of none; each column compared by its type and its collation; and
+# a statement's keys are checked as it leaves them.
+
+setup keys {
+    CREATE TABLE pk (a INTEGER, b TEXT COLLATE nocase, c INTEGER, PRIMARY KEY (a, b));
+    INSERT INTO pk VALUES (1, 'x', 10), (1, 'y', 20), (2, 'x', 30);
+    CREATE TABLE uq (id INTEGER PRIMARY KEY, a INTEGER, b TEXT COLLATE nocase, UNIQUE (a, b));
+    INSERT INTO uq VALUES (1, 1, NULL), (2, NULL, NULL), (3, 1, 'x');
+}
+
+setup pairs {
+    CREATE TABLE p (a INTEGER, b INTEGER, PRIMARY KEY (a, b));
+    INSERT INTO p VALUES (1, 2), (2, 1), (3, 3);
+}
+
+@setup keys
+test every-column-of-a-primary-key-is-not-null {
+    INSERT INTO pk VALUES (NULL, 'z', 1);
+    @error Db NotNull("a")
+    INSERT INTO pk VALUES (3, NULL, 1);
+    @error Db NotNull("b")
+    INSERT INTO pk (a, c) VALUES (3, 1);
+                    ^^^^
+    @error Invalid "the column list leaves out a column that is NOT NULL"
+    UPDATE pk SET b = NULL WHERE c = 10;
+    @error Db NotNull("b")
+    INSERT INTO pk VALUES (3, 'z', NULL);
+    @changed 1
+}
+
+@setup keys
+test one-key-of-two-columns {
+    INSERT INTO pk VALUES (2, 'y', 40), (3, 'X', 50);
+    @changed 2
+    INSERT INTO pk VALUES (1, 'X', 0);
+    @error Db Duplicate { index: "pk_pkey", row: 1 }
+    INSERT INTO pk VALUES (5, 'a', 0), (5, 'b', 0), (5, 'A', 0);
+    @error Db DuplicateRows { index: "pk_pkey", first: 0, second: 2 }
+    UPDATE pk SET a = 1 WHERE a = 2 AND b = 'x';
+    @error Db Duplicate { index: "pk_pkey", row: 1 }
+    UPDATE pk SET b = 'X' WHERE a = 1 AND b = 'x';
+    @changed 1
+    SELECT a, b FROM pk WHERE a = 1 ORDER BY b;
+    @rows ordered {
+        1, 'X'
+        1, 'y'
+    }
+}
+
+@setup keys
+test a-null-in-a-unique-key {
+    INSERT INTO uq VALUES (4, 1, NULL), (5, NULL, NULL), (6, NULL, 'x'), (7, NULL, 'x');
+    @changed 4
+    INSERT INTO uq VALUES (8, 1, 'X');
+    @error Db Duplicate { index: "uq_a_b_key", row: 3 }
+    UPDATE uq SET b = 'x' WHERE id = 1;
+    @error Db Duplicate { index: "uq_a_b_key", row: 3 }
+    UPDATE uq SET a = 1 WHERE id = 2;
+    @changed 1
+    UPDATE uq SET a = 2 WHERE b = 'x';
+    @error Db DuplicateRows { index: "uq_a_b_key", first: 0, second: 1 }
+    SELECT count(*), count(a), count(b) FROM uq;
+    @rows {
+        7, 4, 3
+    }
+}
+
+@setup pairs
+test keys-swapped-and-shifted {
+    UPDATE p SET (a, b) = (b, a);
+    @changed 3
+    SELECT a, b FROM p;
+    @rows {
+        2, 1
+        1, 2
+        3, 3
+    }
+    INSERT INTO p VALUES (3, 4), (3, 5);
+    UPDATE p SET b = b + 1 WHERE a = 3;
+    @changed 3
+    UPDATE p SET (a, b) = (a + 1, b - 1);
+    @changed 5
+    SELECT a, b FROM p;
+    @rows {
+        3, 0
+        2, 1
+        4, 3
+        4, 4
+        4, 5
+    }
+    UPDATE p SET a = 4 WHERE a = 3 OR b = 5;
+    @changed 2
+    UPDATE p SET b = 4 WHERE b = 5;
+    @error Db Duplicate { index: "p_pkey", row: 4 }
+    UPDATE p SET (a, b) = (1, 1);
+    @error Db DuplicateRows { index: "p_pkey", first: 0, second: 1 }
+}

@@ -6,9 +6,12 @@
 //! `ADD` run twice, and a value no parameter uses.
 
 use super::support::{
-    Sim, assert_invalid, assert_name, assert_unsupported, at, first, query, run, setup_tables,
+    Sim, assert_invalid, assert_name, assert_unsupported, at, first, model_err, plan_with, query,
+    rows_with, run, setup_tables,
 };
-use crate::model::tables::{Db, Table, Tx, Type, Value};
+use crate::model::tables::{self, Db, Table, Tx, Type, Value};
+use crate::sql::exec::{HOLD_BYTES, WALK_FACTOR};
+use crate::sql::plan::{Choices, LoopOrder, NewReads, Reads};
 use crate::sql::{self, Error, NameError, ParameterError, Params, Span};
 
 /// The table `name` as `tx` has it.
@@ -924,5 +927,202 @@ impl Moved for Span {
 
     fn cut(self, n: usize) -> Span {
         Span::new(self.start, self.start + n)
+    }
+}
+
+/// What `tables` refuses of an `ADD`: a name past 255 bytes, and a column past the 4,024 of
+/// the table's life, the dropped ones counted.
+#[test]
+fn what_tables_refuses_of_an_add() {
+    let (_keep, db) = two_rows("sql_alter_tables_refuses");
+    let mut tx = db.begin().unwrap();
+    let text = format!("ALTER TABLE t ADD {} INTEGER", "c".repeat(256));
+    assert!(matches!(
+        model_err(run(&mut tx, &text)),
+        tables::Error::BadDefinition("a column's name is 1 to 255 bytes")
+    ));
+    run(
+        &mut tx,
+        &format!("ALTER TABLE t ADD {} INTEGER", "c".repeat(255)),
+    )
+    .unwrap();
+    let columns: Vec<String> = (0..4022).map(|i| format!("c{i} BOOLEAN")).collect();
+    run(
+        &mut tx,
+        &format!("CREATE TABLE wide ({})", columns.join(", ")),
+    )
+    .unwrap();
+    for text in [
+        "ALTER TABLE wide ADD a BOOLEAN",
+        "ALTER TABLE wide DROP c0",
+        "ALTER TABLE wide ADD b BOOLEAN",
+    ] {
+        run(&mut tx, text).unwrap_or_else(|err| panic!("{text}: {err:?}"));
+    }
+    let text = "ALTER TABLE wide ADD c BOOLEAN";
+    assert!(matches!(
+        model_err(run(&mut tx, text)),
+        tables::Error::BadDefinition("no slot left in the table")
+    ));
+    // A drop gives no slot back.
+    run(&mut tx, "ALTER TABLE wide DROP b").unwrap();
+    assert!(matches!(
+        model_err(run(&mut tx, text)),
+        tables::Error::BadDefinition("no slot left in the table")
+    ));
+    run(&mut tx, "ALTER TABLE t ADD c BOOLEAN").unwrap();
+}
+
+/// An altered table read each way a join, a subquery and an aggregate read one: held, keyed,
+/// looked up through an index of an added column, and its index alone. The rows are the
+/// same, the fill of the rows before the column among them.
+#[test]
+fn an_altered_table_read_each_way() {
+    let (_c, _magoi, db) = setup_tables("sql_alter_each_way");
+    let mut tx = db.begin().unwrap();
+    for text in [
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, dead TEXT, v INTEGER)",
+        "INSERT INTO r VALUES (1, 'x', 10), (2, 'y', 20)",
+        "CREATE TABLE names (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase)",
+        "INSERT INTO names VALUES (1, 'INIT'), (2, 'new'), (3, 'gone')",
+        "ALTER TABLE r DROP dead",
+        "ALTER TABLE r ADD tag TEXT COLLATE nocase NOT NULL DEFAULT 'Init'",
+        "ALTER TABLE r ADD opt INTEGER",
+        "ALTER TABLE r ADD n INTEGER NOT NULL DEFAULT 7",
+        "INSERT INTO r VALUES (3, 30, 'new', 3, 8), (4, 40, 'INIT', NULL, 7), \
+         (5, 50, 'NEW', 5, 9)",
+    ] {
+        run(&mut tx, text).unwrap_or_else(|err| panic!("{text}: {err:?}"));
+    }
+    let forced = Choices {
+        order: LoopOrder::Written,
+        new_reads: Some(NewReads {
+            margin: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
+    };
+    let ways = [
+        ("chosen", Choices::default()),
+        (
+            "held",
+            Choices {
+                order: LoopOrder::Written,
+                reads: Reads::Held,
+                ..Choices::default()
+            },
+        ),
+        (
+            "looked up",
+            Choices {
+                order: LoopOrder::Written,
+                reads: Reads::Lookups,
+                ..Choices::default()
+            },
+        ),
+        ("forced", forced),
+    ];
+    let pairs = |pairs: &[(i64, Option<i64>)]| -> Vec<Vec<Value>> {
+        (pairs.iter())
+            .map(|(a, b)| vec![int(*a), b.map_or(Value::Null, int)])
+            .collect()
+    };
+    let cases = [
+        (
+            "SELECT names.id, r.id FROM names JOIN r ON r.tag = names.name ORDER BY 1 + r.id",
+            pairs(&[
+                (1, Some(1)),
+                (1, Some(2)),
+                (2, Some(3)),
+                (1, Some(4)),
+                (2, Some(5)),
+            ]),
+        ),
+        (
+            "SELECT names.id, r.id FROM names LEFT JOIN r ON r.tag = names.name AND r.n > 7 \
+             ORDER BY names.id, r.id",
+            pairs(&[(1, None), (2, Some(3)), (2, Some(5)), (3, None)]),
+        ),
+        (
+            "SELECT names.id, (SELECT sum(r.n) FROM r WHERE r.tag = names.name) FROM names \
+             ORDER BY names.id",
+            pairs(&[(1, Some(21)), (2, Some(17)), (3, None)]),
+        ),
+        (
+            "SELECT names.id, r.id FROM names JOIN r ON r.n = names.id + 6 ORDER BY r.id",
+            pairs(&[
+                (1, Some(1)),
+                (1, Some(2)),
+                (2, Some(3)),
+                (1, Some(4)),
+                (3, Some(5)),
+            ]),
+        ),
+        (
+            "SELECT count(*), min(n) FROM r WHERE n >= 7",
+            pairs(&[(5, Some(7))]),
+        ),
+        (
+            "SELECT count(*), opt FROM r GROUP BY opt ORDER BY opt",
+            pairs(&[(3, None), (1, Some(3)), (1, Some(5))]),
+        ),
+        (
+            "SELECT n, n + 1 FROM r WHERE n >= 7 ORDER BY n",
+            pairs(&[
+                (7, Some(8)),
+                (7, Some(8)),
+                (7, Some(8)),
+                (8, Some(9)),
+                (9, Some(10)),
+            ]),
+        ),
+    ];
+    // With no index of the added columns, then with one of each.
+    for indexed in [false, true] {
+        if indexed {
+            tx.commit().unwrap();
+            tx = db.begin().unwrap();
+            for text in [
+                "CREATE INDEX r_tag ON r (tag)",
+                "CREATE INDEX r_opt ON r (opt)",
+                "CREATE INDEX r_n ON r (n)",
+            ] {
+                run(&mut tx, text).unwrap();
+            }
+        }
+        for (text, want) in &cases {
+            for (way, choices) in &ways {
+                let rows = rows_with(&mut tx, text, choices, WALK_FACTOR, HOLD_BYTES);
+                assert_eq!(&rows.unwrap(), want, "{text}, {way}, indexed {indexed}");
+            }
+        }
+        // The reads meant: `(case, way, what its plan holds)`.
+        let reads: &[(usize, usize, &str)] = if indexed {
+            &[
+                (
+                    0,
+                    2,
+                    "index r_tag, for each outer row: tag COLLATE nocase = names.name",
+                ),
+                (
+                    1,
+                    2,
+                    "index r_tag, for each outer row: tag COLLATE nocase = names.name",
+                ),
+                (4, 3, "from: index r_n"),
+                (5, 3, "by hops of index r_opt"),
+                (6, 3, "rows: n from the index"),
+            ]
+        } else {
+            &[
+                (0, 3, "keyed by: r.tag COLLATE nocase = names.name"),
+                (3, 3, "keyed by: r.n = names.id + 6"),
+            ]
+        };
+        for (case, way, read) in reads {
+            let text = format!("EXPLAIN {}", cases[*case].0);
+            let plan = plan_with(&tx, &text, &ways[*way].1).to_string();
+            assert!(plan.contains(read), "{read} in {plan}");
+        }
     }
 }

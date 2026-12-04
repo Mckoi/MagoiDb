@@ -142,3 +142,40 @@ test zeros-and-nans-as-groups {
         -NaN, NaN, 3
     }
 }
+
+# The least REALs either side of zero, and an INTEGER made a REAL by arithmetic, where a
+# comparison is exact.
+@setup pairs
+test the-least-reals-and-an-integer-made-a-real {
+    SELECT 0 < 5e-324, 0 > -5e-324, 0 = 5e-324, -0.0 > -5e-324, 1 > 5e-324 FROM p WHERE i = 2;
+    @rows {
+        TRUE, TRUE, FALSE, TRUE, TRUE
+    }
+    SELECT 9007199254740993 + 0.0 = 9007199254740992.0, 9007199254740993 = 9007199254740992.0 FROM p WHERE i = 2;
+    @rows {
+        TRUE, FALSE
+    }
+}
+
+# `nullif` compares as `=` does: an INTEGER with a REAL exactly, the zeros apart, a NaN
+# equal to a NaN of its sign; what it gives has its first argument's type.
+@setup pairs
+test nullif-of-numbers {
+    SELECT nullif(1.0, 1), nullif(-0.0, 0), nullif(-0.0, 0.0), nullif(9007199254740992.0, 9007199254740993), nullif(1, 1.0), nullif(2, 1.5) FROM p WHERE i = 2;
+    @columns "nullif(1.0, 1)" REAL, "nullif(-0.0, 0)" REAL, "nullif(-0.0, 0.0)" REAL, "nullif(9007199254740992.0, 9007199254740993)" REAL, "nullif(1, 1.0)" INTEGER, "nullif(2, 1.5)" INTEGER
+    @rows {
+        NULL, -0.0, -0.0, 9007199254740992.0, NULL, 2
+    }
+    SELECT nullif(a.r, b.r) FROM p a CROSS JOIN p b WHERE a.i = 1 AND b.i = 1 AND a.r > 1e308 AND b.r > 1e308;
+    @rows {
+        NULL
+        NaN
+        inf
+        NULL
+    }
+    SELECT nullif(r, -r) FROM p WHERE i = 1 AND r > 1e308;
+    @rows {
+        NaN
+        inf
+    }
+}

@@ -241,7 +241,7 @@ fn a_key_gives_the_rows_every_held_row_gives() {
 /// `u` of 30 users (`k` the id modulo 7, `name` `n` and the id modulo 10) and `o` of 300
 /// orders, 10 a user (`note` the user's name and the order's id modulo 3), an index on
 /// `o.user_id` and one on `o.note`; `e`, as `o`, empty.
-fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
+pub(super) fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     let (c, magoi, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
@@ -277,7 +277,7 @@ fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
 }
 
 /// The plan's lines of `text` under `choices`, trimmed.
-fn lines(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<String> {
+pub(super) fn lines(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<String> {
     let plan = plan_with(tx, &format!("EXPLAIN {text}"), choices);
     check_text(&plan);
     (plan.to_string().lines())
@@ -286,11 +286,11 @@ fn lines(tx: &Tx<Sim>, text: &str, choices: &Choices) -> Vec<String> {
 }
 
 /// A statement's rows, or its error's `Debug` form.
-type Ran = Result<Vec<Vec<Value>>, String>;
+pub(super) type Ran = Result<Vec<Vec<Value>>, String>;
 
 /// The rows of `text` under `choices`, every row by id read so (a factor of 0), with what was
 /// read by id and walked.
-fn rows_read(tx: &mut Tx<Sim>, text: &str, choices: &Choices) -> (Ran, (u64, u64)) {
+pub(super) fn rows_read(tx: &mut Tx<Sim>, text: &str, choices: &Choices) -> (Ran, (u64, u64)) {
     let prepared = sql::prepare(text).unwrap();
     let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices).unwrap();
     check_text(&plan);
@@ -304,7 +304,7 @@ fn rows_read(tx: &mut Tx<Sim>, text: &str, choices: &Choices) -> (Ran, (u64, u64
 }
 
 /// The reference: the loops as written, every table scanned and held.
-fn reference() -> Choices {
+pub(super) fn reference() -> Choices {
     Choices {
         order: LoopOrder::Written,
         reads: Reads::Held,
@@ -313,7 +313,7 @@ fn reference() -> Choices {
 }
 
 /// The loops as written, lookups wherever an index answers, with `new_reads`.
-fn lookups(new_reads: NewReads) -> Choices {
+pub(super) fn lookups(new_reads: NewReads) -> Choices {
     Choices {
         order: LoopOrder::Written,
         reads: Reads::Lookups,
@@ -696,7 +696,11 @@ fn aggregates_answered_from_an_index_give_the_maps() {
 }
 
 /// The rows of `text` planned by `choices`.
-fn query_with_choices(tx: &mut Tx<Sim>, text: &str, choices: &Choices) -> Vec<Vec<Value>> {
+pub(super) fn query_with_choices(
+    tx: &mut Tx<Sim>,
+    text: &str,
+    choices: &Choices,
+) -> Vec<Vec<Value>> {
     let prepared = sql::prepare(text).unwrap();
     let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices).unwrap();
     let ran = exec::run_held(tx, plan, Factor::Fixed(WALK_FACTOR), HOLD_BYTES);
@@ -944,7 +948,7 @@ fn a_quantified_comparisons_edges_from_an_index() {
 }
 
 /// The margin off: every new read taken wherever it applies.
-fn forced() -> Choices {
+pub(super) fn forced() -> Choices {
     Choices {
         new_reads: Some(NewReads {
             margin: false,
@@ -1374,7 +1378,7 @@ fn several_indexes_give_the_scans_rows() {
 }
 
 /// The cost of `text`'s plan of one table, as its `EXPLAIN ESTIMATE` writes it, and its lines.
-fn cost_of(tx: &Tx<Sim>, text: &str, choices: &Choices) -> (f64, Vec<String>) {
+pub(super) fn cost_of(tx: &Tx<Sim>, text: &str, choices: &Choices) -> (f64, Vec<String>) {
     let got = lines(tx, &format!("ESTIMATE {text}"), choices);
     let cost = (got.iter())
         .find_map(|l| l.strip_prefix("estimate: ")?.split(", cost ").nth(1))
@@ -2114,7 +2118,7 @@ fn a_held_row_priced_by_its_columns_named() {
 /// A table for section 14: `z`, 40 rows, `a` INTEGER with NULLs and the lowest INTEGER (a
 /// prefix of all zeros), `b` INTEGER NOT NULL, `n` TEXT in `binary`, `m` TEXT in `nocase`;
 /// indexes on `a`, `(a, b)`, `n` and `m`.
-fn alone_table(tx: &mut Tx<Sim>) {
+pub(super) fn alone_table(tx: &mut Tx<Sim>) {
     run(
         tx,
         "CREATE TABLE z (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER NOT NULL, n TEXT, \
@@ -2451,7 +2455,7 @@ fn a_hop_reads_no_row_as_priced() {
 }
 
 /// Section 7's batch: the margin off, a lookup kept by nothing, read a batch at a time.
-fn batched(on: bool) -> Choices {
+pub(super) fn batched(on: bool) -> Choices {
     lookups(NewReads {
         margin: false,
         kept: false,

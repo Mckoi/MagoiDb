@@ -110,3 +110,79 @@ test after-a-change-of-schema {
         0
     }
 }
+
+# What an index's values are: NULLs one, the zeros two, a NaN equal to a NaN of its sign
+# alone, long values told apart past their first 255 bytes.
+test the-values-of-a-column {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, r REAL, s TEXT, a INTEGER, b INTEGER, c INTEGER);
+    CREATE INDEX t_n ON t (n);
+    CREATE INDEX t_r ON t (r);
+    CREATE INDEX t_s ON t (s);
+    CREATE INDEX t_abc ON t (a, b, c);
+    @insert t {
+        1, NULL, -0.0, NULL, 1, 1, 1
+        2, NULL, 0.0, NULL, 1, 1, 2
+        3, NULL, NaN, NULL, 1, 2, 2
+        4, NULL, NaN, NULL, 2, 2, 2
+        5, NULL, -NaN, NULL, 2, 2, 2
+    }
+    UPDATE t SET s = concat(replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij'), CAST(a AS TEXT));
+    ANALYZE t;
+    SELECT index_name, column_count, value_count FROM system.statistics WHERE column_count IS NOT NULL;
+    @rows {
+        't_pkey', 1, 5
+        't_n', 1, 1
+        't_r', 1, 4
+        't_s', 1, 2
+        't_abc', 1, 2
+        't_abc', 2, 3
+        't_abc', 3, 4
+    }
+}
+
+# A table with no index has its rows alone; and rows changed, or all deleted, are counted as
+# they are by the next analysis.
+test no-index-an-update-and-no-rows {
+    CREATE TABLE p (a INTEGER, b INTEGER);
+    INSERT INTO p VALUES (1, 1), (2, 2), (3, 3);
+    ANALYZE p;
+    SELECT * FROM system.statistics;
+    @rows {
+        '', 'p', NULL, NULL, 3, NULL
+    }
+    @commit
+    CREATE INDEX p_a ON p (a);
+    ANALYZE p;
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 'p_a';
+    @rows {
+        3, 3
+    }
+    @commit
+    UPDATE p SET a = 7;
+    ANALYZE p;
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 'p_a';
+    @rows {
+        3, 1
+    }
+    DELETE FROM p;
+    ANALYZE p;
+    SELECT index_name, row_count, value_count FROM system.statistics;
+    @rows {
+        NULL, 0, NULL
+        'p_a', 0, 0
+    }
+}
+
+# `analyze` is no reserved word, so a table can have it for a name.
+test a-table-named-analyze {
+    CREATE TABLE analyze (a INTEGER);
+    CREATE TABLE "My Table" (a INTEGER);
+    INSERT INTO analyze VALUES (1);
+    ANALYZE analyze;
+    ANALYZE "My Table";
+    SELECT table_name, row_count FROM system.statistics;
+    @rows {
+        'analyze', 1
+        'My Table', 0
+    }
+}

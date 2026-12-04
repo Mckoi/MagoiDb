@@ -1,0 +1,263 @@
+# A change of schema beside writes of the same table, and two of one table, by two
+# transactions from one head, A committed first and then B (docs/client/tables.md, section
+# 6): a build and an ALTER merge beside rows committed before them, and rows written on the
+# schema before a change are refused after it.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, k TEXT COLLATE nocase, v INTEGER);
+    INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30);
+}
+
+setup indexed {
+    CREATE INDEX t_v ON t (v);
+}
+
+# The index is brought in line with the rows committed while it was built.
+@setup t
+test an-index-built-beside-writes {
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO t VALUES (4, 'd', 20);
+    @in a
+    UPDATE t SET v = 20 WHERE id = 1;
+    @in a
+    DELETE FROM t WHERE id = 2;
+    @in b
+    CREATE INDEX t_v ON t (v);
+    @commit a
+    @commit b
+    EXPLAIN SELECT id FROM t WHERE v = 20;
+    @rows ordered {
+        'search t'
+        '  index t_v: v = 20'
+        '  columns: id'
+        'output: id INTEGER = id'
+    }
+    SELECT id FROM t WHERE v = 20;
+    @rows {
+        1
+        4
+    }
+    SELECT v FROM t WHERE v > 0 ORDER BY v;
+    @rows ordered {
+        20
+        20
+        30
+    }
+}
+
+@setup t
+test a-unique-index-built-beside-a-duplicate {
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO t VALUES (4, 'A', 40);
+    @in b
+    CREATE UNIQUE INDEX t_k ON t (k);
+    @commit a
+    @commit b rejected constraint t index 2 row 4
+    CREATE UNIQUE INDEX t_k ON t (k);
+    @error Db Duplicate { index: "t_k", row: 1 }
+    SELECT name FROM system.indexes;
+    @rows {
+        't_pkey'
+    }
+}
+
+@setup t
+test writes-beside-an-index-built {
+    @begin a
+    @begin b
+    @begin c
+    @begin d
+    @in a
+    CREATE INDEX t_v ON t (v);
+    @in b
+    INSERT INTO t VALUES (4, 'd', 40);
+    @in c
+    UPDATE t SET v = 11 WHERE id = 1;
+    @in d
+    DELETE FROM t WHERE id = 1;
+    @commit a
+    @commit b rejected serialization t row 0
+    @commit c rejected serialization t row 0
+    @commit d rejected serialization t row 0
+    INSERT INTO t VALUES (4, 'd', 40);
+    SELECT id FROM t WHERE v >= 30;
+    @rows {
+        3
+        4
+    }
+}
+
+@setup t
+@setup indexed
+test an-index-dropped-beside-writes {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 31 WHERE id = 1;
+    @in b
+    DROP INDEX t_v;
+    @commit a
+    @commit b
+    SELECT id FROM t WHERE v > 25;
+    @rows {
+        1
+        3
+    }
+    CREATE INDEX t_v ON t (v);
+    SELECT id FROM t WHERE v > 25;
+    @rows {
+        1
+        3
+    }
+}
+
+@setup t
+@setup indexed
+test writes-beside-an-index-dropped {
+    @begin a
+    @begin b
+    @in a
+    DROP INDEX t_v;
+    @in b
+    UPDATE t SET v = 31 WHERE id = 1;
+    @commit a
+    @commit b rejected serialization t row 0
+    UPDATE t SET v = 31 WHERE id = 1;
+    @changed 1
+}
+
+@setup t
+test writes-beside-an-alter {
+    @begin a
+    @begin b
+    @begin c
+    @in a
+    ALTER TABLE t ADD w INTEGER DEFAULT 5;
+    @in b
+    UPDATE t SET v = 11 WHERE id = 1;
+    @in c
+    DELETE FROM t WHERE id = 1;
+    @commit a
+    @commit b rejected serialization t row 0
+    @commit c rejected serialization t row 0
+    UPDATE t SET v = w WHERE id = 1;
+    SELECT * FROM t;
+    @rows {
+        1, 'a', 5, 5
+        2, 'b', 20, 5
+        3, 'c', 30, 5
+    }
+}
+
+@setup t
+test an-alter-beside-an-update-and-a-delete {
+    @begin a
+    @begin b
+    @in a
+    UPDATE t SET v = 11 WHERE id = 1;
+    @in a
+    DELETE FROM t WHERE id = 2;
+    @in b
+    ALTER TABLE t ADD w INTEGER DEFAULT 5;
+    @commit a
+    @commit b
+    SELECT * FROM t;
+    @columns id INTEGER, k TEXT, v INTEGER, w INTEGER
+    @rows {
+        1, 'a', 11, 5
+        3, 'c', 30, 5
+    }
+}
+
+# Two changes of one table's schema: the catalog, or the table where the second drops it;
+# and run again they see the other.
+@setup t
+test two-changes-of-one-table {
+    @begin a
+    @begin b
+    @begin c
+    @begin d
+    @in a
+    ALTER TABLE t DROP v;
+    @in b
+    CREATE INDEX t_v ON t (v);
+    @in c
+    ALTER TABLE t ADD w INTEGER;
+    @in d
+    DROP TABLE t;
+    @commit a
+    @commit b rejected serialization catalog
+    @commit c rejected serialization catalog
+    @commit d rejected serialization t row 0
+    CREATE INDEX t_v ON t (v);
+                           ^
+    @error Name NoColumn "v"
+    ALTER TABLE t ADD w INTEGER;
+    DROP TABLE t;
+}
+
+@setup t
+test an-alter-beside-an-index-and-a-drop {
+    @begin a
+    @begin b
+    @in a
+    CREATE INDEX t_v ON t (v);
+    @in b
+    ALTER TABLE t ADD w INTEGER;
+    @commit a
+    @commit b rejected serialization catalog
+    @begin a
+    @begin b
+    @begin c
+    @in a
+    DROP TABLE t;
+    @in b
+    ALTER TABLE t ADD w INTEGER;
+    @in c
+    DROP TABLE t;
+    @commit a
+    @commit b rejected serialization catalog
+    @commit c rejected serialization t row 0
+    ALTER TABLE t ADD w INTEGER;
+                ^
+    @error Name NoTable "t"
+    DROP TABLE t;
+               ^
+    @error Name NoTable "t"
+}
+
+# A table is dropped only as it was seen: rows committed meanwhile refuse it.
+@setup t
+test a-drop-beside-writes {
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO t VALUES (4, 'd', 40);
+    @in b
+    DROP TABLE t;
+    @commit a
+    @commit b rejected serialization t row 0
+    SELECT count(*) FROM t;
+    @rows {
+        4
+    }
+    @commit
+    @begin a
+    @begin b
+    @begin c
+    @in a
+    DROP TABLE t;
+    @in b
+    UPDATE t SET v = 11 WHERE id = 1;
+    @in c
+    DELETE FROM t WHERE id = 1;
+    @commit a
+    @commit b rejected serialization t row 0
+    @commit c rejected serialization t row 0
+    SELECT name FROM system.tables WHERE schema = '';
+    @rows {}
+}

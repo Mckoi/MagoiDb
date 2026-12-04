@@ -201,3 +201,19 @@ test a-like-in-the-where {
         5
     }
 }
+
+# A row value in the WHERE, and a DELETE's rows all or none.
+@setup people
+test row-values-and-a-row-that-fails-last {
+    DELETE FROM p WHERE 12 / (id - 4) < 100;
+                        ^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    DELETE FROM p WHERE (id, city) IN ((1, 'Oslo'), (2, 'Oslo')) OR (id, name) > (4, 'x');
+    @changed 2
+    SELECT id FROM p;
+    @rows {
+        2
+        3
+        4
+    }
+}

@@ -149,3 +149,124 @@ test left-as-it-is {
         'output: name TEXT = name'
     }
 }
+
+# `subqueries/joins.sqltest`'s `analysed`, where an index answers the correlation.
+setup analysed {
+    CREATE TABLE c (id INTEGER PRIMARY KEY, code INTEGER);
+    CREATE TABLE o (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER, r REAL);
+    CREATE INDEX o_user ON o (user_id);
+    INSERT INTO c VALUES (1, 5), (2, 4), (3, 3), (4, 2), (5, 1), (6, 8), (7, 7), (8, 6);
+    INSERT INTO c SELECT id + 8, code + 8 FROM c;
+    INSERT INTO c SELECT id + 16, code + 16 FROM c;
+    INSERT INTO c SELECT id + 32, code + 32 FROM c;
+    INSERT INTO o SELECT a.id * 10 + b.id, a.id, b.id, 0.5 FROM c a, c b WHERE b.id < 4 AND a.id < 61;
+    ANALYZE;
+}
+
+@setup analysed
+test each-aggregate-and-an-exists-analysed {
+    EXPLAIN SELECT id, (SELECT avg(o.at) FROM o WHERE o.user_id = c.id), (SELECT sum(o.r) FROM o WHERE o.user_id = c.id), (SELECT min(o.at) FROM o WHERE o.user_id = c.id), (SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id), (SELECT sum(o.at) FROM o WHERE o.user_id = c.id) FROM c WHERE id > 59 AND id < 62;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search c'
+        '    index c_pkey: id > 59 AND id < 62'
+        '    ids: sorted'
+        '    rows: id from the index'
+        '  fill with NULLs'
+        '    hold (subquery 0) AS s0'
+        '      subquery 0, in FROM, run once and held'
+        '        group by user_id'
+        '          aggregates: avg(at)'
+        '          search o'
+        '            index o_user: user_id > 59 AND user_id < 62'
+        '            ids: sorted'
+        '            columns: user_id, at'
+        '        output: user_id INTEGER = user_id, avg REAL = avg(at)'
+        '      keyed by: s0.user_id = c.id'
+        '      joining: s0.user_id = c.id'
+        '  fill with NULLs'
+        '    hold (subquery 1) AS s1'
+        '      subquery 1, in FROM, run once and held'
+        '        group by user_id'
+        '          aggregates: sum(r)'
+        '          search o'
+        '            index o_user: user_id > 59 AND user_id < 62'
+        '            ids: sorted'
+        '            columns: user_id, r'
+        '        output: user_id INTEGER = user_id, sum REAL = sum(r)'
+        '      keyed by: s1.user_id = c.id'
+        '      joining: s1.user_id = c.id'
+        '  fill with NULLs'
+        '    hold (subquery 2) AS s2'
+        '      subquery 2, in FROM, run once and held'
+        '        group by user_id'
+        '          aggregates: min(at)'
+        '          shows: the row of min(at)'
+        '          search o'
+        '            index o_user: user_id > 59 AND user_id < 62'
+        '            ids: sorted'
+        '            columns: user_id, at'
+        '        output: user_id INTEGER = user_id, min INTEGER = min(at)'
+        '      keyed by: s2.user_id = c.id'
+        '      joining: s2.user_id = c.id'
+        '  fill with NULLs'
+        '    hold (subquery 3) AS s3'
+        '      subquery 3, in FROM, run once and held'
+        '        group by user_id'
+        '          aggregates: count(DISTINCT r)'
+        '          search o'
+        '            index o_user: user_id > 59 AND user_id < 62'
+        '            ids: sorted'
+        '            columns: user_id, r'
+        '        output: user_id INTEGER = user_id, count INTEGER = count(DISTINCT r)'
+        '      keyed by: s3.user_id = c.id'
+        '      joining: s3.user_id = c.id'
+        'output: id INTEGER = c.id, "(SELECT avg(o.at) FROM o WHERE o.user_id = c.id)" REAL = s0.avg, "(SELECT sum(o.r) FROM o WHERE o.user_id = c.id)" REAL = s1.sum, "(SELECT min(o.at) FROM o WHERE o.user_id = c.id)" INTEGER = s2.min, "(SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id)" INTEGER = coalesce(s3.count, 0), "(SELECT sum(o.at) FROM o WHERE o.user_id = c.id)" INTEGER = (subquery 4)'
+        '  subquery 4, run for each row'
+        '    group'
+        '      aggregates: sum(at)'
+        '      search o'
+        '        index o_user, made when the read opens: user_id = outer(c.id)'
+        '        ids: sorted'
+        '        columns: at'
+        '    output: "sum(o.at)" INTEGER = sum(at)'
+    }
+    EXPLAIN SELECT count(*), min(id), max(id) FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.user_id = c.id AND o.at > 2);
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), min(c.id), max(c.id)'
+        '  join'
+        '    scan c'
+        '      columns: id'
+        '    hold (subquery 0) AS s0'
+        '      subquery 0, in FROM, run once and held'
+        '        distinct'
+        '          scan o'
+        '            columns: user_id, at'
+        '            filter: at > 2'
+        '        output: user_id INTEGER = user_id'
+        '      keyed by: s0.user_id = c.id'
+        '      joining: s0.user_id = c.id'
+        'output: "count(*)" INTEGER = count(*), "min(id)" INTEGER = min(c.id), "max(id)" INTEGER = max(c.id)'
+    }
+    EXPLAIN SELECT id FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.user_id = c.id AND o.at > 2) ORDER BY code LIMIT 3;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 3'
+        '  sort c.code'
+        '    join'
+        '      scan c'
+        '      hold (subquery 0) AS s0'
+        '        subquery 0, in FROM, run once and held'
+        '          distinct'
+        '            scan o'
+        '              columns: user_id, at'
+        '              filter: at > 2'
+        '          output: user_id INTEGER = user_id'
+        '        keyed by: s0.user_id = c.id'
+        '        joining: s0.user_id = c.id'
+        'output: id INTEGER = c.id'
+    }
+}

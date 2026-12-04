@@ -203,3 +203,63 @@ test the-types-and-the-collations {
                                ^^^^^^^^^^^^
     @error Unsupported "REGEXP"
 }
+
+# An escape is one character, of any length in bytes; it is looked for before the wildcards,
+# so `_` and `%` can be one.
+@setup names
+test which-characters-an-escape-may-be {
+    SELECT '50%' LIKE '50é%' ESCAPE 'é', 'a_' LIKE 'a😀_' ESCAPE '😀', 'ab' LIKE 'a😀_' ESCAPE '😀' FROM names WHERE id = 1;
+    @rows {
+        TRUE, TRUE, FALSE
+    }
+    SELECT 'a_' LIKE 'a__' ESCAPE '_', 'ab' LIKE 'a__' ESCAPE '_', 'a%b' LIKE 'a%%_' ESCAPE '%', 'axb' LIKE 'a%%_' ESCAPE '%' FROM names WHERE id = 1;
+    @rows {
+        TRUE, FALSE, TRUE, FALSE
+    }
+    SELECT 'a' LIKE 'a' ESCAPE 'é' FROM names;
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a LIKE escape that is not one character"
+}
+
+# Its three operands are evaluated, a NULL among them or not.
+@setup names
+test a-null-and-an-operand-that-fails {
+    SELECT NULL LIKE CAST(1 / 0 AS TEXT) FROM names;
+                          ^^^^^
+    @error Evaluation "division by zero"
+    SELECT NULL LIKE 'a' ESCAPE CAST(1 / 0 AS TEXT) FROM names;
+                                     ^^^^^
+    @error Evaluation "division by zero"
+    SELECT 'a' LIKE NULL ESCAPE CAST(1 / 0 AS TEXT) FROM names;
+                                     ^^^^^
+    @error Evaluation "division by zero"
+}
+
+# A `COLLATE` on the escape has to name a collation, and has no part in the match.
+@setup names
+test a-collation-on-the-escape {
+    SELECT id FROM names WHERE b COLLATE binary LIKE 'A%' ESCAPE '!' COLLATE nocase;
+    @rows {
+        1
+    }
+    SELECT id FROM names WHERE b LIKE 'a%' ESCAPE '!' COLLATE nocase;
+    @rows {
+        2
+    }
+    SELECT id FROM names WHERE b LIKE 'a' ESCAPE '!' COLLATE nope;
+                                                             ^^^^
+    @error Name NoCollation "nope"
+}
+
+# A `%` tried again further on, and a letter as the escape, found exactly under `nocase`.
+@setup names
+test a-wildcard-tried-again-and-a-letter-as-the-escape {
+    SELECT 'aab' LIKE '%ab', 'ababac' LIKE '%abac', 'abcabd' LIKE 'a%bd', 'abcabd' LIKE 'a%b_d', 'aaa' LIKE '%a%a%a%a' FROM names WHERE id = 1;
+    @rows {
+        TRUE, TRUE, TRUE, FALSE, FALSE
+    }
+    SELECT 'a%' LIKE 'AX%' COLLATE nocase ESCAPE 'X', 'ax%' LIKE 'Ax%' COLLATE nocase ESCAPE 'X', 'a%' LIKE 'Ax%' COLLATE nocase ESCAPE 'X' FROM names WHERE id = 1;
+    @rows {
+        TRUE, TRUE, FALSE
+    }
+}

@@ -11,7 +11,7 @@ use crate::sql::expr::Bound;
 use crate::sql::plan::choose::{EXACT_TABLES, share_of};
 use crate::sql::plan::join::{Group, Joined, Layout, Segment};
 use crate::sql::plan::query::flat;
-use crate::sql::plan::{Choices, LoopOrder, Node, Reading, Reads, Rewrites, Source};
+use crate::sql::plan::{Choices, InOrder, LoopOrder, Node, Reading, Reads, Rewrites, Source};
 
 /// How the sources of `text` are joined, in the order written.
 fn joined(text: &str) -> Vec<Joined> {
@@ -649,4 +649,85 @@ fn a_held_rows_cost() {
         loops(&tx, text, &with(&lengths, false)),
         [held("rates"), held("orders")]
     );
+}
+
+/// A run past `EXACT_TABLES`, ordered a table at a time: nine tables of 40 rows down to 1, each
+/// joined to the one written before it, with the lengths as they are. The order is not the one
+/// written, nor the longest table first, and it gives the rows the loops as written give; a
+/// `CROSS JOIN` in its middle keeps its table after those before it; and ten tables under an
+/// `ORDER BY` and a `LIMIT`, sorted, and with the longest, whose key it is, read in its order and
+/// the rest ordered behind it.
+#[test]
+fn a_run_past_the_exact_tables_reordered() {
+    let (_c, _magoi, db) = setup_tables("sql_join_order_greedy");
+    let mut tx = db.begin().unwrap();
+    let n = EXACT_TABLES + 2;
+    for t in 0..n {
+        let length = (40 >> t).max(1);
+        let rows: Vec<String> = (1..=length).map(|i| format!("({i}, {i})")).collect();
+        for text in [
+            format!("CREATE TABLE t{t} (id INTEGER PRIMARY KEY, k INTEGER)"),
+            format!("INSERT INTO t{t} VALUES {}", rows.join(", ")),
+        ] {
+            run(&mut tx, &text).unwrap();
+        }
+    }
+    let from = |tables: usize, cross: Option<usize>| -> String {
+        let mut from = "t0".to_string();
+        for t in 1..tables {
+            match cross {
+                Some(c) if c == t => from += &format!(" CROSS JOIN t{t}"),
+                _ => from += &format!(" JOIN t{t} ON t{t}.k = t{}.id", t - 1),
+            }
+        }
+        from
+    };
+    let written = Choices {
+        order: LoopOrder::Written,
+        ..Choices::default()
+    };
+    let place = |order: &[String], table: &str| order.iter().position(|n| n == table).unwrap();
+    for (from, cross, tail) in [
+        (from(EXACT_TABLES + 1, None), None, ""),
+        (from(EXACT_TABLES + 1, Some(4)), Some(4), ""),
+        (from(n, None), None, " ORDER BY t0.id DESC LIMIT 1"),
+        (
+            from(n, Some(5)),
+            Some(5),
+            " ORDER BY t0.id DESC, t5.id LIMIT 2",
+        ),
+    ] {
+        let text = format!("SELECT t0.id, t3.k, t8.id FROM {from}{tail}");
+        let order = names(&loops(&tx, &text, &Choices::default()));
+        let as_written: Vec<String> = (0..order.len()).map(|t| format!("t{t}")).collect();
+        assert_ne!(order, as_written, "{text}");
+        assert!(place(&order, "t0") > 0, "{text}: {order:?}");
+        if let Some(c) = cross {
+            let after = place(&order, &format!("t{c}"));
+            assert!(
+                (0..c).all(|t| place(&order, &format!("t{t}")) < after),
+                "{text}: {order:?}"
+            );
+        }
+        let rows = |tx: &mut Tx<Sim>, choices: &Choices| {
+            let mut rows = super::support::rows_with(tx, &text, choices, 64, u64::MAX).unwrap();
+            rows.sort_by_key(|r| format!("{r:?}"));
+            rows
+        };
+        let want = rows(&mut tx, &written);
+        assert!(!want.is_empty(), "{text}");
+        assert_eq!(rows(&mut tx, &Choices::default()), want, "{text}");
+        if !tail.is_empty() {
+            let in_order = Choices {
+                in_order: Some(InOrder {
+                    margin: false,
+                    ..InOrder::ALL
+                }),
+                ..Choices::default()
+            };
+            let order = names(&loops(&tx, &text, &in_order));
+            assert_eq!(place(&order, "t0"), 0, "{text}: {order:?}");
+            assert_eq!(rows(&mut tx, &in_order), want, "{text}");
+        }
+    }
 }

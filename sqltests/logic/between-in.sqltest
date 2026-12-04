@@ -156,3 +156,77 @@ test in-a-list-of-rows {
         3
     }
 }
+
+# What is evaluated, and when: `x BETWEEN low AND high` leaves `high` alone only where
+# `x >= low` is FALSE, a NULL `x` or `low` deciding nothing.
+@setup xs
+test what-between-evaluates {
+    SELECT 1 BETWEEN 2 AND 1 / 0, 1 NOT BETWEEN 2 AND 1 / 0 FROM xs WHERE x = 1;
+    @rows {
+        FALSE, TRUE
+    }
+    SELECT x BETWEEN 2 AND x / 0 FROM xs WHERE x = 1;
+    @rows {
+        FALSE
+    }
+    SELECT x BETWEEN 2 AND x / 0 FROM xs WHERE x = 3;
+                           ^^^^^
+    @error Evaluation "division by zero"
+    SELECT NULL BETWEEN 1 AND 1 / 0 FROM xs;
+                              ^^^^^
+    @error Evaluation "division by zero"
+    SELECT 1 BETWEEN NULL AND 1 / 0 FROM xs;
+                              ^^^^^
+    @error Evaluation "division by zero"
+    SELECT 5 BETWEEN 1 / 0 AND 2 FROM xs;
+                     ^^^^^
+    @error Evaluation "division by zero"
+}
+
+# `x IN (list)` evaluates nothing of an empty list, `x` included; no element where `x` is
+# NULL; and the elements in turn until one equals it, a NULL among them passed.
+@setup xs
+test what-in-evaluates {
+    SELECT (1 / 0) IN (), (1 / 0) NOT IN () FROM xs WHERE x = 1;
+    @rows {
+        FALSE, TRUE
+    }
+    SELECT NULL IN (1 / 0), NULL NOT IN (1 / 0) FROM xs WHERE x = 1;
+    @rows {
+        NULL, NULL
+    }
+    SELECT x IN (1 / 0) FROM xs WHERE x IS NULL;
+    @rows {
+        NULL
+    }
+    SELECT 1 IN (1, 1 / 0), 1 NOT IN (1, 1 / 0), 1 IN (NULL, 1, 1 / 0) FROM xs WHERE x = 1;
+    @rows {
+        TRUE, FALSE, TRUE
+    }
+    SELECT 2 IN (NULL, 1 / 0) FROM xs;
+                       ^^^^^
+    @error Evaluation "division by zero"
+    SELECT x IN (1, x / 0) FROM xs WHERE x = 3;
+                    ^^^^^
+    @error Evaluation "division by zero"
+}
+
+# Rows: an element of a BETWEEN's operand is evaluated when a pair that needs it is reached,
+# and a NULL against the low bound leaves the high one to decide; an IN goes on past a NULL
+# pair of a row to the pairs after it.
+@setup xs
+test what-the-forms-over-rows-evaluate {
+    SELECT (2, 1 / 0) BETWEEN (1, 2) AND (3, 4), (1, NULL) BETWEEN (1, 2) AND (0, 1 / 0) FROM xs WHERE x = 1;
+    @rows {
+        TRUE, FALSE
+    }
+    SELECT (1, 1 / 0) BETWEEN (1, 2) AND (3, 4) FROM xs;
+               ^^^^^
+    @error Evaluation "division by zero"
+    SELECT (1, 2) IN ((NULL, 1 / 0)) FROM xs;
+                             ^^^^^
+    @error Evaluation "division by zero"
+    SELECT (NULL, NULL) IN ((1 / 0, 1)) FROM xs;
+                             ^^^^^
+    @error Evaluation "division by zero"
+}

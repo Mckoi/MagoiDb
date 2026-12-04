@@ -143,3 +143,69 @@ test the-form-of-an-indexs-slots {
         '', 't_e', 't', FALSE, FALSE, FALSE, TRUE
     }
 }
+
+# Values too long for a row (over 255 bytes) that differ past their first 255: the index
+# compares the whole of each.
+test an-index-over-long-values-of-one-beginning {
+    CREATE TABLE b (id INTEGER PRIMARY KEY, s TEXT, x BLOB);
+    INSERT INTO b VALUES
+        (1, concat(replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij'), 'b'), x'01'),
+        (2, concat(replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij'), 'a'), x'02'),
+        (3, concat(replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij'), 'B'), x'03');
+    UPDATE b SET x = CAST(s AS BLOB);
+    @commit
+    CREATE UNIQUE INDEX b_s ON b (s);
+    CREATE INDEX b_x ON b (x);
+    @commit
+    SELECT id FROM b ORDER BY s;
+    @rows ordered {
+        3
+        2
+        1
+    }
+    SELECT id FROM b WHERE s = (SELECT y.s FROM b y WHERE y.id = 2);
+    @rows {
+        2
+    }
+    SELECT id FROM b WHERE x > (SELECT y.x FROM b y WHERE y.id = 2);
+    @rows {
+        1
+    }
+    INSERT INTO b VALUES (4, concat(replace('xxxxxxxxxx', 'x', 'abcdefghijabcdefghijabcdefghij'), 'a'), NULL);
+    @error Db Duplicate { index: "b_s", row: 2 }
+    UPDATE b SET s = concat(substr(s, 1, 300), 'c') WHERE id > 1;
+    @error Db DuplicateRows { index: "b_s", first: 0, second: 1 }
+    @commit
+    ALTER TABLE b ADD n TEXT COLLATE nocase;
+    @commit
+    UPDATE b SET n = s;
+    @commit
+    CREATE UNIQUE INDEX b_n ON b (n);
+    @error Db Duplicate { index: "b_n", row: 1 }
+}
+
+# An index built and dropped again in a transaction leaves the table to be written. Rows
+# deleted before a build refuse it, a delete of no row does not; after one, every write is
+# refused, whatever its rows.
+@setup t
+test a-build-undone-and-a-delete-before-one {
+    INSERT INTO u VALUES (1), (2);
+    @commit
+    CREATE INDEX i ON u (a);
+    INSERT INTO u VALUES (3);
+    @error Db BuildWithRows("u")
+    DROP INDEX i;
+    INSERT INTO u VALUES (3);
+    @changed 1
+    @commit
+    DELETE FROM u WHERE a = 3;
+    @changed 1
+    CREATE INDEX i ON u (a);
+    @error Db BuildWithRows("u")
+    @commit
+    DELETE FROM u WHERE a = 99;
+    @changed 0
+    CREATE INDEX i ON u (a);
+    DELETE FROM u WHERE a = 99;
+    @error Db BuildWithRows("u")
+}

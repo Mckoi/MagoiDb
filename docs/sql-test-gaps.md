@@ -367,3 +367,37 @@ These behaviors are tested in Rust (`src/sql/tests/`), or have a `sqltests/` cas
 - **Single-Table Queries, Ordering, Grouping & `UNION`**: 3-column equivalence classes, `HAVING` pushdown with `BETWEEN`/`NOT IN`/`IS NOT NULL`/`<>`; `Access::Merged` with NULLs/`nocase`/`LIKE`/`UPDATE`/`DELETE`; `As::alone` on `REAL`/`BOOLEAN`/`BLOB`/`i64::MIN`/whole-index `ORDER BY`/`UPDATE`; filtered `min`/`max` fallback; partial-key index order (`Runs`) and carry-on fallback (`carried_on`); `groups_in_order` stopping before an error past `LIMIT` and falling back past budget; `SELECT DISTINCT` sort-key elimination, `-0.0`/`0.0`, `BLOB`, `BOOLEAN`, non-selected `ORDER BY`; `GROUP BY` with `NULL` keys, `-0.0` vs `0.0`, `nocase` first-row spelling; `sum` integer overflow, `avg` over overflowing `i64` sum, `REAL` special values in aggregates; `UNION` collation resolution/errors, type mismatch errors, `-0.0` vs `0.0`, 4-arm mixed chains, short-circuiting later-arm error under `LIMIT`.
 - **Joins & Proofs**: Multi-column keyed holds; `Operand::Known` lookups (tiny script tables currently hold instead of looking up), `kept by:` lookups, `Access::Merged`/`Access::Skipped` inside a join step, partial-key ordered joins; `RIGHT JOIN` with `GROUP BY`/`HAVING`/`DISTINCT`/`ORDER BY ... LIMIT`, `RIGHT JOIN` converted to `INNER JOIN`, and `WHERE` lent to `RIGHT JOIN`'s `ON`; `Layout::crossed` in `explain/joins.sqltest`; `SELECT DISTINCT` proved away over a join; `EXPLAIN ESTIMATE` with outer joins, lookups, `(counted)`, and `ANALYZE`d joins.
 - **Subqueries & `EXPLAIN`**: Correlated subqueries in `GROUP BY` and `ORDER BY`; correlated subquery caching; derived-table merge/carry edge cases (no-`GROUP BY` aggregate with non-bare item, `RIGHT JOIN`, correlated merge, error-guarding filter order); Stage 7 rule 14 lifted and Stage 8 `rule_keyed` (after `ANALYZE`); scalar aggregate subquery joins (`sum(REAL)`, `avg`, `min`, `count(DISTINCT)`, `sum(INTEGER)` unrewritten); `EXPLAIN` of `in order: the first K of M keys`, parameters, complex expressions, `INSERT ... VALUES` >8-row truncation, and `IF EXISTS`/`IF NOT EXISTS` -> `nothing`.
+
+---
+
+## Status
+
+Tests written on 3 December 2026 for all of it but what is listed last. The report above is left as it was written. Where each part's tests are:
+
+| Items | Tests |
+|---|---|
+| 1 to 10 | `sqltests/`: `logic/between-in`, `logic/null`, `logic/truth`, `compare/` (each file but `types`), `cast/cast`, `arithmetic/` (each file), `params/params`, `select/query`, `select/aggregates`; a collation of the handle's own in `src/sql/tests/like.rs`, one it lacks in `functions.rs` |
+| 11, 12 | `functions.rs`, `conditions.rs`, `proofs.rs` |
+| 13 to 17 | `sqltests/`: `schema/` (each file but `names`), `writes/keys`, `system/tables`, `transactions/schema-and-rows`, `transactions/analyze`, `transactions/writes`, `transactions/one-client`; `alter_table.rs`, `indexes.rs` |
+| 18 | `tests/sql_shell.rs`, the binary run as a process |
+| 19 to 23 | `sqltests/`: `writes/` (each file), `subqueries/writes`; `write_reads.rs` |
+| 24 to 29 | `conditions.rs`, `read_forms.rs`, `in_order.rs`; `sqltests/`: `select/`, `index/reads`, `arithmetic/functions`, `explain/groups`, `explain/single`, `explain/union` |
+| 30 to 39 | `join_reads.rs`, `join_order.rs`, `proofs.rs`, `in_order.rs`; `sqltests/`: `joins/`, `explain/joins` |
+| 40 to 47 | `sqltests/`: `subqueries/`, `explain/estimates`, `explain/subjoins`, `explain/writes`; `kept.rs`, `read_forms.rs`, `join_reads.rs`, `statistics.rs` |
+| Part 2 | `sqltests/`, in the files above; the stale chain, the hops and the skip have analysed setups that take their reads, pinned in `explain/` |
+
+Where the report and the code differ, the tests hold what the code and the guide say:
+
+- **Two `ANALYZE`s at once** (item 17): the one committed first stays, whichever saw the later rows.
+- **A write of no rows before a build** (items 15 and 23) does not refuse the build; after a build, every write is refused.
+- **`DROP TABLE` beside another change of its table** (item 17) is a serialization failure of the table, not of the catalog. The guide said the catalog, and is corrected.
+- **`WHERE a <= 1 OR a IS NULL`** (item 21) is a read of two ranges joined, not an index read alone; each half is tested alone.
+- **A `SELECT DISTINCT` that reads an index alone** (item 27) reads no NULL's row: a range that holds NULLs is the point `IS NULL`, which gives the value itself.
+- **A `LIMIT` inside a kept lookup** (item 33) ends the join, and what it kept goes with it: no later row can find half a lookup's rows.
+- **`MERGE_NODES` and `MERGE_HEIGHT`** (item 39) are 1,024 and 128.
+- **A made read's template of mixed collations** (item 47) cannot be made, since a template takes only its column's own; bounds of two number types take the same path.
+
+Not covered:
+
+- **The `sql` shell at a terminal** (item 18): its prompt, and a failure that does not end the session. The tests run it from a pipe and from its command line.
+- **In scripts, covered in Rust alone** (Part 2): a join read in the order of its first keys and a batched lookup, which need longer tables than a script's, a read past a first column of several values, whose table would be twice as long, and the answers kept of a correlated subquery, which a script cannot see.

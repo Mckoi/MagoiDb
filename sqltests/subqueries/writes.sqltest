@@ -40,6 +40,15 @@ test each-place {
         2, 300
         4, 400
     }
+    UPDATE a SET x = 0 ORDER BY (SELECT count(*) FROM b WHERE b.a_id = a.id) DESC LIMIT 1;
+    @changed 1
+    DELETE FROM a ORDER BY (SELECT count(*) FROM a o WHERE o.x > a.x) LIMIT 1;
+    @changed 1
+    SELECT * FROM a;
+    @rows {
+        1, 0
+        2, 300
+    }
 }
 
 @setup shop
@@ -175,5 +184,64 @@ test a-union-in-a-write {
     @rows {
         11, 10
         12, 20
+    }
+}
+
+# A correlated EXISTS over the table being written, with an index on what it compares and
+# with none: each row is judged by the rows the statement found.
+setup items {
+    CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER);
+    INSERT INTO items VALUES (1, 1, 10), (2, 1, 20), (3, 2, 5), (4, 3, 7), (5, 3, 7), (6, NULL, 1);
+}
+
+setup items-indexed {
+    CREATE INDEX items_grp ON items (grp, val);
+}
+
+@setup items
+test an-exists-over-the-table-written {
+    UPDATE items SET val = 0 WHERE NOT EXISTS (SELECT 1 FROM items o WHERE o.grp = items.grp AND o.val > items.val);
+    @changed 5
+    SELECT id, val FROM items;
+    @rows {
+        1, 10
+        2, 0
+        3, 0
+        4, 0
+        5, 0
+        6, 0
+    }
+    DELETE FROM items WHERE EXISTS (SELECT 1 FROM items o WHERE o.grp = items.grp AND o.id <> items.id);
+    @changed 4
+    SELECT id FROM items;
+    @rows {
+        3
+        6
+    }
+}
+
+@setup items
+@setup items-indexed
+test an-exists-over-the-table-written-through-an-index {
+    UPDATE items SET val = val + 100 WHERE EXISTS (SELECT 1 FROM items o WHERE o.grp = items.grp AND o.val > items.val);
+    @changed 1
+    UPDATE items SET grp = 2 WHERE NOT EXISTS (SELECT 1 FROM items o WHERE o.grp = items.grp AND o.id <> items.id);
+    @changed 2
+    SELECT id, grp, val FROM items;
+    @rows {
+        1, 1, 110
+        2, 1, 20
+        3, 2, 5
+        4, 3, 7
+        5, 3, 7
+        6, 2, 1
+    }
+    DELETE FROM items WHERE EXISTS (SELECT 1 FROM items o WHERE o.grp = items.grp AND o.id < items.id);
+    @changed 3
+    SELECT id FROM items;
+    @rows {
+        1
+        3
+        4
     }
 }

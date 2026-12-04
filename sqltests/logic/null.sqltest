@@ -314,3 +314,16 @@ test the-nulls-of-a-union {
         NULL
     }
 }
+
+# Two collations written in a `nullif` are refused as in a comparison.
+test nullif-of-two-collations {
+    CREATE TABLE v (s TEXT);
+    INSERT INTO v VALUES ('a');
+    SELECT nullif(s COLLATE nocase, s COLLATE binary) FROM v;
+                                              ^^^^^^
+    @error Invalid "two collations written in one comparison"
+    SELECT nullif(s COLLATE nocase, 'A' COLLATE nocase), nullif('A', s COLLATE nocase), nullif(s, NULL) FROM v;
+    @rows {
+        NULL, NULL, 'a'
+    }
+}

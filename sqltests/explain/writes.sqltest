@@ -172,3 +172,73 @@ test a-write-rewritten {
         '    filter: b COLLATE nocase IN (''x'', ''y'')'
     }
 }
+
+# An assignment from a row subquery, each column its own of the one run; a search by a LIKE's
+# stem and its escape.
+test what-a-write-reads {
+    CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, v REAL, s TEXT);
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, r REAL);
+    CREATE INDEX u_s ON u (s);
+    EXPLAIN UPDATE u SET (k, v) = (SELECT a, r FROM t WHERE t.id = u.id);
+    @columns plan TEXT
+    @rows ordered {
+        'update u'
+        '  set: k = (subquery 0).1, v = (subquery 0).2'
+        '    subquery 0, run for each row'
+        '      search t'
+        '        index t_pkey, made when the read opens: id = outer(id)'
+        '        columns: a, r'
+        '      output: a INTEGER = a, r REAL = r'
+        '  scan u'
+        '    columns: id'
+    }
+    EXPLAIN DELETE FROM u WHERE s LIKE '50!%%' ESCAPE '!';
+    @columns plan TEXT
+    @rows ordered {
+        'delete from u'
+        '  search u'
+        '    index u_s: s >= ''50%'' AND s < ''50&'''
+        '    columns: s'
+        '    filter: s LIKE ''50\%%'' COLLATE binary ESCAPE ''\'''
+    }
+}
+
+# More rows than are shown; and a statement that does nothing where the name is there, or is not.
+test rows-past-the-eighth-and-nothing {
+    CREATE TABLE v (id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE INDEX v_k ON v (k);
+    EXPLAIN INSERT INTO v VALUES (100, 1), (101, 1), (102, 1), (103, 1), (104, 1), (105, 1), (106, 1), (107, 1), (108, 1), (109, 1);
+    @columns plan TEXT
+    @rows ordered {
+        'insert into v'
+        '  values: 10 rows'
+        '  row: 100, 1'
+        '  row: 101, 1'
+        '  row: 102, 1'
+        '  row: 103, 1'
+        '  row: 104, 1'
+        '  row: 105, 1'
+        '  row: 106, 1'
+        '  row: 107, 1'
+    }
+    EXPLAIN DROP TABLE IF EXISTS nope;
+    @columns plan TEXT
+    @rows ordered {
+        'nothing'
+    }
+    EXPLAIN CREATE TABLE IF NOT EXISTS v (a INTEGER);
+    @columns plan TEXT
+    @rows ordered {
+        'nothing'
+    }
+    EXPLAIN CREATE INDEX IF NOT EXISTS v_k ON v (id);
+    @columns plan TEXT
+    @rows ordered {
+        'nothing'
+    }
+    EXPLAIN DROP INDEX IF EXISTS nope;
+    @columns plan TEXT
+    @rows ordered {
+        'nothing'
+    }
+}

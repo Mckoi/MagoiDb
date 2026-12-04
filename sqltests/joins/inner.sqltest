@@ -313,3 +313,17 @@ test repeated-outer-values {
         6, NULL
     }
 }
+
+# A table held and keyed by two columns, a NULL in either matching nothing.
+test a-held-table-keyed-by-two-columns {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, n TEXT COLLATE nocase);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, a INTEGER, n TEXT COLLATE nocase);
+    INSERT INTO p VALUES (1, 1, 'x'), (2, 1, 'Y'), (3, 2, 'x'), (4, NULL, 'x'), (5, 1, NULL);
+    INSERT INTO q VALUES (1, 1, 'X'), (2, 1, 'y'), (3, 1, 'z'), (4, NULL, 'x'), (5, 2, NULL), (6, 1, 'x');
+    SELECT p.id, q.id FROM p JOIN q ON q.a = p.a AND q.n = p.n;
+    @rows {
+        1, 1
+        1, 6
+        2, 2
+    }
+}

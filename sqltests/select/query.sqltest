@@ -214,3 +214,78 @@ test where-an-alias-is-found {
                                      ^
     @error Name NoColumn "n"
 }
+
+# Quoted names: a reserved word, a space, a quote doubled.
+test quoted-names-read {
+    CREATE TABLE "order" ("select" INTEGER, "a""b" TEXT, "my col" INTEGER);
+    INSERT INTO "order" ("my col", "select", "a""b") VALUES (3, 1, 'x');
+    SELECT "order"."select", "a""b", "order"."my col" AS "from" FROM "order" WHERE "select" = 1 AND "from" = 3;
+    @columns select INTEGER, "a""b" TEXT, from INTEGER
+    @rows {
+        1, 'x', 3
+    }
+    SELECT o."select" FROM "order" AS o ORDER BY o."a""b";
+    @rows {
+        1
+    }
+}
+
+# A bare name matches without regard to the case of ASCII letters alone.
+test names-outside-ascii {
+    CREATE TABLE größe (id INTEGER, naïve TEXT);
+    INSERT INTO größe VALUES (1, 'x');
+    SELECT ID, NAïVE AS été FROM GRößE WHERE ÉTÉ = 'x';
+                                             ^^^
+    @error Name NoColumn "ÉTÉ"
+    SELECT ID, NAïVE AS été FROM GRößE WHERE éTé = 'x';
+    @columns id INTEGER, "été" TEXT
+    @rows {
+        1, 'x'
+    }
+    SELECT id FROM GRÖßE;
+                   ^^^^^
+    @error Name NoTable "GRÖßE"
+    SELECT NAÏVE FROM größe;
+           ^^^^^
+    @error Name NoColumn "NAÏVE"
+}
+
+# An alias is no column of its table, and one spelled as written is found before one that
+# matches without regard to case.
+@setup people
+test an-alias-in-a-where-by-its-spelling {
+    SELECT id AS x FROM people WHERE people.x = 1;
+                                            ^
+    @error Name NoColumn "x"
+    SELECT id AS n, age AS "N" FROM people WHERE n = 1;
+    @rows {
+        1, 31
+    }
+    SELECT id AS n, age AS "N" FROM people WHERE N = 17;
+    @rows {
+        3, 17
+    }
+    SELECT id AS n, age AS "N" FROM people WHERE "N" = 1;
+    @rows {}
+}
+
+# A form's operands are bound from the left, and each type is looked at before the next
+# operand is bound.
+@setup people
+test a-type-before-the-names-after-it {
+    SELECT 'a' + nope FROM people;
+           ^^^
+    @error Type "`+` takes two numbers" TEXT
+    SELECT nope + 'a' FROM people;
+           ^^^^
+    @error Name NoColumn "nope"
+    SELECT 1 BETWEEN 'a' AND nope FROM people;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Type "`BETWEEN` takes values of one type" INTEGER, TEXT
+    SELECT 1 IN ('a', nope) FROM people;
+           ^^^^^^^^^^^^^^^^
+    @error Type "`IN` takes values of one type" INTEGER, TEXT
+    SELECT 1 IN (nope, 'a') FROM people;
+                 ^^^^
+    @error Name NoColumn "nope"
+}

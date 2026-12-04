@@ -181,18 +181,26 @@ test a-join-in-its-keys-order {
 
 # A chain (docs/sql-ordered-reads-plan.md, section 7): keys past the first table, each
 # later table looked up in its index's order, where the keys held before it are a key of
-# the rows read; each link its own direction.
+# the rows read; each link its own direction. The tables are analysed, and long enough that
+# the chain costs less than the loops sorted over a table held and keyed.
 
 setup chain {
-    CREATE TABLE customers (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, name TEXT);
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, code INTEGER NOT NULL);
     CREATE UNIQUE INDEX customers_code ON customers (code);
-    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER, total INTEGER);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER);
     CREATE INDEX orders_user ON orders (user_id, at);
-    INSERT INTO customers VALUES (1, 37, 'a'), (2, 74, 'b'), (3, 111, 'c'), (4, 148, 'd'), (5, 185, 'e'), (6, 11, 'f'), (7, 48, 'g'), (8, 85, 'h');
-    INSERT INTO customers SELECT id + 8, mod((id + 8) * 37, 211), name FROM customers;
-    INSERT INTO customers SELECT id + 16, mod((id + 16) * 37, 211), name FROM customers;
-    INSERT INTO customers SELECT id + 32, mod((id + 32) * 37, 211), name FROM customers;
-    INSERT INTO orders SELECT c.id * 100 + k.id, c.id, k.id * 10, mod(c.id + k.id, 7) FROM customers c, customers k WHERE k.id <= 10;
+    CREATE TABLE v (id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE INDEX v_k ON v (k);
+    INSERT INTO customers VALUES (1, 37), (2, 74), (3, 111), (4, 148), (5, 185), (6, 222), (7, 259), (8, 296);
+    INSERT INTO customers SELECT id + 8, mod((id + 8) * 37, 521) FROM customers;
+    INSERT INTO customers SELECT id + 16, mod((id + 16) * 37, 521) FROM customers;
+    INSERT INTO v SELECT id, mod(id, 2) + 1 FROM customers;
+    INSERT INTO customers SELECT id + 32, mod((id + 32) * 37, 521) FROM customers;
+    INSERT INTO customers SELECT id + 64, mod((id + 64) * 37, 521) FROM customers;
+    INSERT INTO customers SELECT id + 128, mod((id + 128) * 37, 521) FROM customers;
+    INSERT INTO orders SELECT id, id, id * 10 FROM customers;
+    INSERT INTO orders SELECT id + 1000, id, id FROM customers;
+    ANALYZE;
 }
 
 @setup chain
@@ -200,14 +208,42 @@ test a-chain-past-the-first-table {
     SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code, o.at LIMIT 3;
     @columns code, at
     @rows ordered {
-        3, 10
-        3, 20
-        3, 30
+        1, 169
+        1, 1690
+        4, 155
     }
-    SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code DESC, o.at LIMIT 2 OFFSET 9;
+    SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code DESC, o.at LIMIT 2 OFFSET 1;
     @columns code, at
     @rows ordered {
-        210, 100
-        207, 10
+        519, 1830
+        518, 14
+    }
+    # A later table's reads (docs/sql-new-reads-plan.md): looked up by a value known from the
+    # outer row, and by one of few values kept; held, behind a table read through two indexes;
+    # and read before an outer join it is written after.
+    SELECT o.id, c.code FROM orders o JOIN customers c ON c.id = o.user_id + 1 WHERE o.id < 5;
+    @rows {
+        1, 74
+        2, 111
+        3, 148
+        4, 185
+    }
+    SELECT count(*), sum(c.code) FROM v JOIN customers c ON c.id = v.k;
+    @rows {
+        32, 1776
+    }
+    SELECT v.id, o.id FROM v JOIN orders o ON o.id > v.id AND v.id < 3 WHERE o.id = 1007 OR o.user_id = 9;
+    @rows {
+        1, 9
+        2, 9
+        1, 1007
+        2, 1007
+        1, 1009
+        2, 1009
+    }
+    SELECT u.id, w.k, o.at FROM customers u LEFT JOIN v w ON w.k = u.id AND w.id < 3 JOIN orders o ON o.user_id = u.id WHERE o.id IN (1, 5);
+    @rows {
+        1, 1, 10
+        5, NULL, 50
     }
 }

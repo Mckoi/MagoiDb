@@ -106,3 +106,37 @@ test a-value-from-a-subquery {
         4, 5
     }
 }
+
+# Where an index answers the correlation and the tables are analysed
+# (`explain/subjoins.sqltest`): each aggregate that can be made a join, and a `sum` of INTEGERs,
+# which can fail, run for each row; an EXISTS made a set, under a window too.
+setup analysed {
+    CREATE TABLE c (id INTEGER PRIMARY KEY, code INTEGER);
+    CREATE TABLE o (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER, r REAL);
+    CREATE INDEX o_user ON o (user_id);
+    INSERT INTO c VALUES (1, 5), (2, 4), (3, 3), (4, 2), (5, 1), (6, 8), (7, 7), (8, 6);
+    INSERT INTO c SELECT id + 8, code + 8 FROM c;
+    INSERT INTO c SELECT id + 16, code + 16 FROM c;
+    INSERT INTO c SELECT id + 32, code + 32 FROM c;
+    INSERT INTO o SELECT a.id * 10 + b.id, a.id, b.id, 0.5 FROM c a, c b WHERE b.id < 4 AND a.id < 61;
+    ANALYZE;
+}
+
+@setup analysed
+test each-aggregate-and-an-exists-analysed {
+    SELECT id, (SELECT avg(o.at) FROM o WHERE o.user_id = c.id), (SELECT sum(o.r) FROM o WHERE o.user_id = c.id), (SELECT min(o.at) FROM o WHERE o.user_id = c.id), (SELECT count(DISTINCT o.r) FROM o WHERE o.user_id = c.id), (SELECT sum(o.at) FROM o WHERE o.user_id = c.id) FROM c WHERE id > 59 AND id < 62;
+    @rows {
+        60, 2.0, 1.5, 1, 1, 6
+        61, NULL, NULL, NULL, 0, NULL
+    }
+    SELECT count(*), min(id), max(id) FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.user_id = c.id AND o.at > 2);
+    @rows {
+        60, 1, 60
+    }
+    SELECT id FROM c WHERE EXISTS (SELECT 1 FROM o WHERE o.user_id = c.id AND o.at > 2) ORDER BY code LIMIT 3;
+    @rows ordered {
+        5
+        4
+        3
+    }
+}

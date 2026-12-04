@@ -215,3 +215,85 @@ test casts-in-comparisons {
         TRUE
     }
 }
+
+@setup one
+test text-at-the-edges-of-a-number {
+    SELECT CAST('-0' AS INTEGER), CAST('-0' AS REAL), CAST('-1e-400' AS REAL), CAST('5e-324' AS REAL), CAST('1e-324' AS REAL), CAST('1.7976931348623157e308' AS REAL) FROM one;
+    @rows {
+        0, -0.0, -0.0, 5e-324, 0.0, 1.7976931348623157e308
+    }
+    SELECT CAST('-9223372036854775809' AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+    SELECT CAST('1.2.3' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('1e2e3' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('1 ' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('-1e999' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+    SELECT CAST('-inf' AS REAL) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a REAL"
+}
+
+@setup one
+test reals-at-their-edges {
+    CREATE TABLE f (r REAL);
+    @insert f {
+        -NaN
+    }
+    SELECT CAST(-0.0 AS INTEGER), CAST(5e-324 AS BOOLEAN), CAST(-5e-324 AS BOOLEAN), CAST(5e-324 AS INTEGER), CAST(5e-324 AS TEXT) FROM one;
+    @rows {
+        0, TRUE, TRUE, 0, '5e-324'
+    }
+    SELECT CAST(r AS TEXT), CAST(r AS BOOLEAN), CAST(r AS REAL) FROM f;
+    @rows {
+        'NaN', TRUE, -NaN
+    }
+    SELECT CAST(r AS INTEGER) FROM f;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+    SELECT CAST(-1.0 / 0.0 AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+    SELECT CAST(-9223372036854777856.0 AS INTEGER) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a REAL outside the range of INTEGER"
+}
+
+# A BLOB is TEXT where it is UTF-8: no character cut short, none of a surrogate and none
+# written longer than it need be.
+@setup one
+test a-blob-of-utf-8 {
+    SELECT CAST(x'c3a9' AS TEXT), CAST(x'f09f9880' AS TEXT), CAST(x'00' AS TEXT) = '' FROM one;
+    @rows {
+        'é', '😀', FALSE
+    }
+    SELECT CAST(x'c3' AS TEXT) FROM one;
+           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a BLOB that is not UTF-8"
+    SELECT CAST(x'eda080' AS TEXT) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a BLOB that is not UTF-8"
+    SELECT CAST(x'c080' AS TEXT) FROM one;
+           ^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a BLOB that is not UTF-8"
+}
+
+# A cast of constants that fails is left to fail at a row, and an empty table has none.
+test a-cast-that-fails-where-no-row-reaches-it {
+    CREATE TABLE empty (a INTEGER);
+    SELECT CAST('abc' AS INTEGER) FROM empty;
+    @rows {}
+    SELECT a FROM empty WHERE CAST('abc' AS INTEGER) = 1;
+    @rows {}
+    SELECT CAST('abc' AS INTEGER) + count(*) FROM empty;
+           ^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not an INTEGER"
+}

@@ -303,18 +303,26 @@ test a-join-in-its-keys-order {
 
 # A chain (docs/sql-ordered-reads-plan.md, section 7): keys past the first table, each
 # later table looked up in its index's order, where the keys held before it are a key of
-# the rows read; each link its own direction.
+# the rows read; each link its own direction. The tables are analysed, and long enough that
+# the chain costs less than the loops sorted over a table held and keyed.
 
 setup chain {
-    CREATE TABLE customers (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, name TEXT);
+    CREATE TABLE customers (id INTEGER PRIMARY KEY, code INTEGER NOT NULL);
     CREATE UNIQUE INDEX customers_code ON customers (code);
-    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER, total INTEGER);
+    CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER, at INTEGER);
     CREATE INDEX orders_user ON orders (user_id, at);
-    INSERT INTO customers VALUES (1, 37, 'a'), (2, 74, 'b'), (3, 111, 'c'), (4, 148, 'd'), (5, 185, 'e'), (6, 11, 'f'), (7, 48, 'g'), (8, 85, 'h');
-    INSERT INTO customers SELECT id + 8, mod((id + 8) * 37, 211), name FROM customers;
-    INSERT INTO customers SELECT id + 16, mod((id + 16) * 37, 211), name FROM customers;
-    INSERT INTO customers SELECT id + 32, mod((id + 32) * 37, 211), name FROM customers;
-    INSERT INTO orders SELECT c.id * 100 + k.id, c.id, k.id * 10, mod(c.id + k.id, 7) FROM customers c, customers k WHERE k.id <= 10;
+    CREATE TABLE v (id INTEGER PRIMARY KEY, k INTEGER);
+    CREATE INDEX v_k ON v (k);
+    INSERT INTO customers VALUES (1, 37), (2, 74), (3, 111), (4, 148), (5, 185), (6, 222), (7, 259), (8, 296);
+    INSERT INTO customers SELECT id + 8, mod((id + 8) * 37, 521) FROM customers;
+    INSERT INTO customers SELECT id + 16, mod((id + 16) * 37, 521) FROM customers;
+    INSERT INTO v SELECT id, mod(id, 2) + 1 FROM customers;
+    INSERT INTO customers SELECT id + 32, mod((id + 32) * 37, 521) FROM customers;
+    INSERT INTO customers SELECT id + 64, mod((id + 64) * 37, 521) FROM customers;
+    INSERT INTO customers SELECT id + 128, mod((id + 128) * 37, 521) FROM customers;
+    INSERT INTO orders SELECT id, id, id * 10 FROM customers;
+    INSERT INTO orders SELECT id + 1000, id, id FROM customers;
+    ANALYZE;
 }
 
 @setup chain
@@ -325,27 +333,120 @@ test a-chain-past-the-first-table {
         'limit 3'
         '  sort c.code, o.at'
         '    join'
-        '      scan orders AS o'
+        '      gives up after: 6 rows of customers AS c, then:'
+        '        scan orders AS o'
+        '          columns: user_id, at'
+        '        hold customers AS c'
+        '          keyed by: o.user_id = c.id'
+        '          joining: o.user_id = c.id'
+        '      search customers AS c'
+        '        index customers_code: all'
+        '        ids: index order'
+        '      lookup orders AS o'
+        '        index orders_user, for each outer row: user_id = c.id'
+        '        ids: index order'
         '        columns: user_id, at'
-        '      hold customers AS c'
-        '        columns: id, code'
-        '        keyed by: o.user_id = c.id'
-        '        joining: o.user_id = c.id'
         'output: code INTEGER = c.code, at INTEGER = o.at'
     }
-    EXPLAIN SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code DESC, o.at LIMIT 3;
+    EXPLAIN SELECT c.code, o.at FROM customers c JOIN orders o ON o.user_id = c.id ORDER BY c.code DESC, o.at LIMIT 2 OFFSET 1;
     @columns plan TEXT
     @rows ordered {
-        'limit 3'
+        'limit 2 offset 1'
         '  sort c.code DESC, o.at'
         '    join'
-        '      scan orders AS o'
+        '      gives up after: 6 rows of customers AS c, then:'
+        '        scan orders AS o'
+        '          columns: user_id, at'
+        '        hold customers AS c'
+        '          keyed by: o.user_id = c.id'
+        '          joining: o.user_id = c.id'
+        '      search customers AS c'
+        '        index customers_code: all'
+        '        ids: reverse index order'
+        '      lookup orders AS o'
+        '        index orders_user, for each outer row: user_id = c.id'
+        '        ids: index order'
         '        columns: user_id, at'
-        '      hold customers AS c'
-        '        columns: id, code'
-        '        keyed by: o.user_id = c.id'
-        '        joining: o.user_id = c.id'
         'output: code INTEGER = c.code, at INTEGER = o.at'
+    }
+    # A later table's reads.
+    EXPLAIN SELECT o.id, c.code FROM orders o JOIN customers c ON c.id = o.user_id + 1 WHERE o.id < 5;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search orders AS o'
+        '    index orders_pkey: id > NULL AND id < 5'
+        '    ids: sorted'
+        '    columns: id, user_id'
+        '  lookup customers AS c'
+        '    index customers_pkey, for each outer row: id = o.user_id + 1'
+        '    joining: c.id = o.user_id + 1'
+        'output: id INTEGER = o.id, code INTEGER = c.code'
+    }
+    EXPLAIN SELECT count(*), sum(c.code) FROM v JOIN customers c ON c.id = v.k;
+    @columns plan TEXT
+    @rows ordered {
+        'group'
+        '  aggregates: count(*), sum(c.code)'
+        '  join'
+        '    scan v'
+        '      columns: k'
+        '    lookup customers AS c'
+        '      index customers_pkey, for each outer row: id = v.k'
+        '      kept by: v.k'
+        '      columns: code'
+        'output: "count(*)" INTEGER = count(*), "sum(c.code)" INTEGER = sum(c.code)'
+    }
+    EXPLAIN SELECT v.id, o.id FROM v JOIN orders o ON o.id > v.id AND v.id < 3 WHERE o.id = 1007 OR o.user_id = 9;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search orders AS o'
+        '    any of:'
+        '      index orders_pkey: id = 1007'
+        '      index orders_user: user_id = 9'
+        '    ids: sorted'
+        '    columns: id, user_id'
+        '    filter: o.id = 1007 OR o.user_id = 9'
+        '  hold v'
+        '    index v_pkey: id > NULL AND id < 3'
+        '    rows: id from the index'
+        '    joining: o.id > v.id'
+        'output: id INTEGER = v.id, id INTEGER = o.id'
+    }
+    EXPLAIN SELECT u.id, w.k, o.at FROM customers u LEFT JOIN v w ON w.k = u.id AND w.id < 3 JOIN orders o ON o.user_id = u.id WHERE o.id IN (1, 5);
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search orders AS o'
+        '    index orders_pkey: id = 1 OR id = 5'
+        '    ids: sorted'
+        '    columns: user_id, at'
+        '  lookup customers AS u'
+        '    index customers_pkey, for each outer row: id = o.user_id'
+        '    rows: id from the index'
+        '  fill with NULLs'
+        '    lookup v AS w'
+        '      index v_k, for each outer row: k = u.id'
+        '      filter: w.id < 3'
+        'output: id INTEGER = u.id, k INTEGER = w.k, at INTEGER = o.at'
+    }
+    EXPLAIN ESTIMATE SELECT c.id, w.id FROM customers c LEFT JOIN v w ON w.k = c.id WHERE c.id < 4;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  search customers AS c'
+        '    index customers_pkey: id > NULL AND id < 4'
+        '    ids: sorted'
+        '    rows: id from the index'
+        '    estimate: 3 rows read (counted), 3 kept, cost 204'
+        '  fill with NULLs'
+        '    lookup v AS w'
+        '      index v_k, for each outer row: k = c.id'
+        '      columns: id'
+        '      estimate: for 3 outer rows, 1 rows read each (guessed), 1 kept, cost 58'
+        '  estimate: 3 rows, cost 261'
+        'output: id INTEGER = c.id, id INTEGER = w.id'
     }
 }
 
@@ -408,5 +509,87 @@ test new-reads-of-a-later-table {
         '    keyed by: p.id = q.pid'
         '    joining: p.id = q.pid'
         'output: id INTEGER = q.id, n TEXT = p.n'
+    }
+}
+
+# `joins/tail.sqltest`'s `bills`: a HAVING on a key left over a join; a RIGHT join whose NULLs
+# the WHERE refuses made an inner one, and one lent the WHERE's condition; and a DISTINCT of a
+# key over a join proved away.
+setup bills {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase);
+    CREATE TABLE bills (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);
+    INSERT INTO users VALUES (1, 'ann'), (2, 'bob'), (3, 'cy');
+    INSERT INTO bills VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 9, 40), (5, NULL, 50), (6, 1, 20);
+}
+
+@setup bills
+test what-is-rewritten-over-a-join {
+    EXPLAIN SELECT u.id, count(*), sum(b.total) FROM users u JOIN bills b ON b.user_id = u.id GROUP BY u.id HAVING u.id = 1;
+    @columns plan TEXT
+    @rows ordered {
+        'having u.id = 1'
+        '  group by u.id'
+        '    aggregates: count(*), sum(b.total)'
+        '    join'
+        '      scan bills AS b'
+        '        columns: user_id, total'
+        '      hold users AS u'
+        '        columns: id'
+        '        keyed by: b.user_id = u.id'
+        '        joining: b.user_id = u.id'
+        'output: id INTEGER = u.id, "count(*)" INTEGER = count(*), "sum(b.total)" INTEGER = sum(b.total)'
+    }
+    EXPLAIN SELECT u.name, b.total FROM users u RIGHT JOIN bills b ON b.user_id = u.id WHERE u.name = 'ANN';
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan bills AS b'
+        '    columns: user_id, total'
+        '  hold users AS u'
+        '    filter: u.name COLLATE nocase = ''ANN'''
+        '    keyed by: b.user_id = u.id'
+        '    joining: b.user_id = u.id'
+        'output: name TEXT = u.name, total INTEGER = b.total'
+    }
+    EXPLAIN SELECT u.name, b.total FROM users u RIGHT JOIN bills b ON b.user_id = u.id WHERE b.user_id = 2;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan bills AS b'
+        '    columns: user_id, total'
+        '    filter: b.user_id = 2'
+        '  fill with NULLs'
+        '    hold users AS u'
+        '      index users_pkey: id = 2'
+        '      keyed by: b.user_id = u.id'
+        '      joining: b.user_id = u.id'
+        'output: name TEXT = u.name, total INTEGER = b.total'
+    }
+    EXPLAIN SELECT DISTINCT b.id, u.name FROM bills b JOIN users u ON u.id = b.user_id;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan bills AS b'
+        '    columns: id, user_id'
+        '  hold users AS u'
+        '    keyed by: u.id = b.user_id'
+        '    joining: u.id = b.user_id'
+        'output: id INTEGER = b.id, name TEXT = u.name'
+    }
+}
+
+# `joins/inner.sqltest`'s table held and keyed by two columns, each in its collation.
+test a-held-table-keyed-by-two-columns {
+    CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, n TEXT COLLATE nocase);
+    CREATE TABLE q (id INTEGER PRIMARY KEY, a INTEGER, n TEXT COLLATE nocase);
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON q.a = p.a AND q.n = p.n;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  hold q'
+        '    keyed by: q.a = p.a AND q.n COLLATE nocase = p.n'
+        '    joining: q.a = p.a AND q.n COLLATE nocase = p.n'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
     }
 }

@@ -218,3 +218,17 @@ test a-name-over-255-bytes {
     CREATE TABLE t (a_table_name_of_two_hundred_and_fifty_six_bytes_nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn INTEGER);
     @error Db BadDefinition("a column's name is 1 to 255 bytes")
 }
+
+# A table that is there is found before its keys are named, so that two of one name are
+# refused only where the table would be made.
+test if-not-exists-and-two-keys-of-one-name {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE IF NOT EXISTS t (a INTEGER CONSTRAINT k UNIQUE, b INTEGER CONSTRAINT k UNIQUE);
+    CREATE TABLE IF NOT EXISTS u (a INTEGER CONSTRAINT k UNIQUE, b INTEGER CONSTRAINT k UNIQUE);
+                                                                                      ^
+    @error Name IndexExists "k"
+    SELECT name FROM system.tables WHERE schema = '';
+    @rows {
+        't'
+    }
+}

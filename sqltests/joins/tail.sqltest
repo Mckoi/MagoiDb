@@ -126,3 +126,77 @@ test order-by-limit-and-offset {
     @columns id INTEGER, id INTEGER
     @rows {}
 }
+
+# A HAVING on a key stays one over a join, where over one table it is moved to the WHERE: the
+# groups it refuses are made all the same, and one that fails fails the statement.
+setup bills {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase);
+    CREATE TABLE bills (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);
+    INSERT INTO users VALUES (1, 'ann'), (2, 'bob'), (3, 'cy');
+    INSERT INTO bills VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 9, 40), (5, NULL, 50), (6, 1, 20);
+}
+
+@setup bills
+test a-having-on-a-key {
+    SELECT u.id, count(*), sum(b.total) FROM users u JOIN bills b ON b.user_id = u.id GROUP BY u.id HAVING u.id = 1;
+    @rows {
+        1, 3, 50
+    }
+    INSERT INTO bills VALUES (7, 2, 9223372036854775807);
+    SELECT u.id, sum(b.total) FROM users u JOIN bills b ON b.user_id = u.id GROUP BY u.id HAVING u.id = 1;
+                 ^^^^^^^^^^^^
+    @error Evaluation "integer overflow"
+    SELECT b.user_id, sum(b.total) FROM bills b GROUP BY b.user_id HAVING b.user_id = 1;
+    @rows {
+        1, 50
+    }
+}
+
+# Each part of a tail over a RIGHT join, whose rows with no user are one NULL group, and a
+# condition of each of its tables; SQLite's rows.
+@setup bills
+test a-tail-over-a-right-join {
+    SELECT u.name, count(*), sum(b.total) FROM users u RIGHT JOIN bills b ON b.user_id = u.id GROUP BY u.name HAVING count(*) > 1 ORDER BY u.name;
+    @rows ordered {
+        NULL, 2, 90
+        'ann', 3, 50
+    }
+    SELECT DISTINCT u.name, b.total FROM users u RIGHT JOIN bills b ON b.user_id = u.id;
+    @rows {
+        'ann', 10
+        'ann', 20
+        'bob', 30
+        NULL, 40
+        NULL, 50
+    }
+    SELECT b.id, u.name FROM users u RIGHT JOIN bills b ON b.user_id = u.id ORDER BY u.name DESC, b.id LIMIT 3 OFFSET 1;
+    @rows ordered {
+        1, 'ann'
+        2, 'ann'
+        6, 'ann'
+    }
+    SELECT u.name, b.total FROM users u RIGHT JOIN bills b ON b.user_id = u.id WHERE u.name = 'ANN';
+    @rows {
+        'ann', 10
+        'ann', 20
+        'ann', 20
+    }
+    SELECT u.name, b.total FROM users u RIGHT JOIN bills b ON b.user_id = u.id WHERE b.user_id = 2;
+    @rows {
+        'bob', 30
+    }
+    SELECT b.id, u.name FROM users u RIGHT JOIN bills b ON b.user_id = u.id AND u.id < 2 WHERE b.user_id < 3;
+    @rows {
+        1, 'ann'
+        2, 'ann'
+        3, NULL
+        6, 'ann'
+    }
+    SELECT DISTINCT b.id, u.name FROM bills b JOIN users u ON u.id = b.user_id;
+    @rows {
+        1, 'ann'
+        2, 'ann'
+        3, 'bob'
+        6, 'ann'
+    }
+}

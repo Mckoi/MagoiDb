@@ -349,3 +349,95 @@ test the-refusals-of-an-assignment-to-several-columns {
                                      ^^^^^
     @error Name DuplicateColumn "Score"
 }
+
+# Two rows' unique keys swapped in one statement: checked once every row is written.
+@setup people
+test two-names-swapped {
+    UPDATE p SET name = (SELECT o.name FROM p o WHERE o.id = 3 - p.id) WHERE id < 3;
+    @changed 2
+    SELECT id, name FROM p WHERE id < 3;
+    @rows {
+        1, 'bob'
+        2, 'Ann'
+    }
+}
+
+# Every row or none: one that fails last leaves the rows before it, and what the
+# statement's other assignments made, as they were.
+@setup people
+test a-row-that-fails-last {
+    UPDATE p SET score = 9.0, city = CAST(12 / (id - 4) AS TEXT);
+                                          ^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    UPDATE p SET (score, city) = (9.0, CAST(12 / (id - 4) AS TEXT));
+                                            ^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT id, city, score FROM p;
+    @rows {
+        1, 'Oslo', 1.0
+        2, 'Rome', 2.0
+        3, 'Oslo', NULL
+        4, 'Lima', 4.5
+    }
+    @params 'Bonn', 7.5, 2, 'Rome'
+    UPDATE p SET (city, score) = (?, ?) WHERE (id, city) = (?, ?);
+    @changed 1
+    SELECT id, score FROM p WHERE city = 'Bonn';
+    @rows {
+        2, 7.5
+    }
+}
+
+# The infinities and the zeros in a unique REAL column: four values, which a statement can
+# swap.
+test reals-in-a-unique-column {
+    CREATE TABLE r (id INTEGER PRIMARY KEY, v REAL UNIQUE);
+    INSERT INTO r VALUES (1, -0.0), (2, 0.0), (3, 1e308 * 10), (4, -1e308 * 10);
+    @changed 4
+    INSERT INTO r VALUES (5, 0.0);
+    @error Db Duplicate { index: "r_v_key", row: 2 }
+    UPDATE r SET v = -v;
+    @changed 4
+    SELECT id, v FROM r;
+    @rows {
+        1, 0.0
+        2, -0.0
+        3, -inf
+        4, inf
+    }
+    UPDATE r SET v = v + 0.0 WHERE id < 3;
+    @error Db Duplicate { index: "r_v_key", row: 1 }
+    SELECT id FROM r WHERE v = 0.0 OR v > 1e308;
+    @rows {
+        1
+        4
+    }
+}
+
+# A row subquery that is a UNION, two row subqueries in one SET, and one of no row, whose
+# NULLs a column may not take.
+test row-subqueries-assigned {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT NOT NULL, d INTEGER);
+    INSERT INTO t VALUES (1, 1, 1, 'x', 1), (2, 2, 2, 'y', 2);
+    CREATE TABLE s (k INTEGER, v INTEGER, w TEXT);
+    INSERT INTO s VALUES (1, 10, 'one'), (2, 20, 'two');
+    UPDATE t SET (a, c) = (SELECT v, w FROM s WHERE k = t.id UNION SELECT v, w FROM s WHERE k = t.id), (b, d) = (SELECT max(v), count(*) FROM s WHERE k <= t.id);
+    @changed 2
+    SELECT * FROM t;
+    @rows {
+        1, 10, 10, 'one', 1
+        2, 20, 20, 'two', 2
+    }
+    UPDATE t SET (a, c) = (SELECT v, w FROM s UNION SELECT v, w FROM s);
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "a subquery of more than one row where a row value stands"
+    UPDATE t SET (a, b) = (SELECT v, v FROM s WHERE k > t.id) WHERE id = 2;
+    @changed 1
+    UPDATE t SET (a, c) = (SELECT v, w FROM s WHERE k > t.id);
+    @error Db NotNull("c")
+    SELECT * FROM t;
+    @rows {
+        1, 10, 10, 'one', 1
+        2, NULL, NULL, 'two', 2
+    }
+}

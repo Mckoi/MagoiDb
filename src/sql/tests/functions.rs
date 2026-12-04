@@ -9,7 +9,7 @@
 use super::support::{Sim, assert_invalid, assert_name, assert_unsupported, at, first, query};
 use super::support::{query_with, run, setup_tables};
 use crate::magoi::Magoi;
-use crate::model::tables::{Db, Tx, Type, Value};
+use crate::model::tables::{Collations, Db, Tx, Type, Value};
 use crate::sql::{self, Error, MAX_TEXT, NameError, Params, Span};
 use crate::test_support::SimCluster;
 
@@ -569,6 +569,20 @@ fn the_refusals_of_a_call() {
         "nope",
         at(text, "nope"),
     );
+    // A column's collation the handle lacks, at the call, whose result is compared by it.
+    let lacking = Db::with_collations(db.partition(), Collations::new().without("nocase"));
+    let mut without = lacking.unwrap().begin().unwrap();
+    let text = "SELECT nullif(n, 'a') FROM t";
+    assert_name(
+        run(&mut without, text),
+        NameError::NoCollation,
+        "nocase",
+        at(text, "nullif(n, 'a')"),
+    );
+    assert_eq!(
+        query(&mut without, "SELECT coalesce(n, 'a') FROM t WHERE id = 1"),
+        [[Value::text("Ann")]]
+    );
     // `round` takes a REAL alone: nothing converts by itself.
     let text = "SELECT round(5) FROM t";
     match run(&mut tx, text).unwrap_err() {
@@ -696,6 +710,49 @@ fn the_16_mib_edge() {
         let text = format!("SELECT {expr} FROM one");
         assert_eq!(query_with(&mut tx, &text, params), [[want]], "{text}");
     }
+    // An argument past the limit made short enough.
+    let shrunk = [
+        ("length(replace(?, 'a', ''))", int(0)),
+        ("length(trim(?, 'a'))", int(0)),
+        ("length(ltrim(?, 'a'))", int(0)),
+        ("length(rtrim(?, 'a'))", int(0)),
+    ];
+    for (expr, want) in shrunk {
+        let text = format!("SELECT {expr} FROM one");
+        assert_eq!(query_with(&mut tx, &text, &text_past), [[want]], "{text}");
+    }
+    // The limit is of bytes, not characters: `two` is at it, with half as many.
+    let two = Params::positional([Value::text("é".repeat(MAX_TEXT / 2))]);
+    let half = MAX_TEXT as i64 / 2;
+    for (expr, want) in [
+        ("length(?)", half),
+        ("length(upper(?))", half),
+        ("length(concat(?, ''))", half),
+        ("length(replace(?, 'é', 'ee'))", 2 * half),
+    ] {
+        let text = format!("SELECT {expr} FROM one");
+        assert_eq!(query_with(&mut tx, &text, &two), [[int(want)]], "{text}");
+    }
+    for (expr, params) in [
+        ("concat(?, 'b')", &two),
+        ("replace(?, 'é', 'eee')", &two),
+        // An empty `from` gives the text back, which is held to the limit all the same.
+        ("replace(?, '', 'x')", &text_past),
+        ("ltrim(?)", &text_past),
+        ("rtrim(?)", &text_past),
+    ] {
+        let text = format!("SELECT length({expr}) FROM one");
+        let prepared = sql::prepare(&text).unwrap();
+        match sql::execute(&mut tx, &prepared, params) {
+            Err(Error::Evaluation { what, span }) => {
+                assert_eq!((what, span), ("a value too long", at(&text, expr)))
+            }
+            other => panic!("{text}: {:?}", other.map(|r| r.len())),
+        }
+    }
+    // One of constants fails where a row reaches it, and `none` has no row.
+    let text = "SELECT concat(?, 'bc') FROM none";
+    assert!(query_with(&mut tx, text, &long).is_empty());
     // Thirty `replace`s nested, each doubling its text, stop at the limit.
     let mut expr = "'ab'".to_string();
     for _ in 0..30 {

@@ -234,6 +234,48 @@ fn two_subqueries_are_alike_by_their_blocks() {
             "(a, b) > ANY (SELECT x, x FROM u)",
             true,
         ),
+        // Rows that differ in `negated`, in the operator, the quantifier or a collation, or
+        // in their length; and one value by its collation.
+        (
+            "(a, b) IN (SELECT x, x FROM u)",
+            "(a, b) NOT IN (SELECT x, x FROM u)",
+            false,
+        ),
+        (
+            "(a, b) IN (SELECT x, x FROM u)",
+            "(a, b, c) IN (SELECT x, x, x FROM u)",
+            false,
+        ),
+        (
+            "(a, s) IN (SELECT x, y FROM u)",
+            "(a, s) IN (SELECT x, y COLLATE nocase FROM u)",
+            false,
+        ),
+        (
+            "(a, b) > ANY (SELECT x, x FROM u)",
+            "(a, b) > ALL (SELECT x, x FROM u)",
+            false,
+        ),
+        (
+            "(a, b) > ANY (SELECT x, x FROM u)",
+            "(a, b) >= ANY (SELECT x, x FROM u)",
+            false,
+        ),
+        (
+            "(a, b) > ANY (SELECT x, x FROM u)",
+            "(a, b, c) > ANY (SELECT x, x, x FROM u)",
+            false,
+        ),
+        (
+            "(a, s) > ANY (SELECT x, y FROM u)",
+            "(a, s) > ANY (SELECT x, y COLLATE nocase FROM u)",
+            false,
+        ),
+        (
+            "s > ANY (SELECT y FROM u)",
+            "s > ANY (SELECT y COLLATE nocase FROM u)",
+            false,
+        ),
         // Correlated: by the same captures.
         (
             "(SELECT max(x) FROM u WHERE x = t.a)",
@@ -427,6 +469,26 @@ fn each_line_of_the_table_of_refusals() {
         ("(a, b) < (1, 2)", &a, false),
         ("TRUE", &a, false),
         ("b = 1", &a, false),
+        // An escape read for each row is NULL where its column is; one that is not named
+        // tells nothing.
+        ("'x' LIKE 'x' ESCAPE s", &s, true),
+        ("'x' LIKE 'x' ESCAPE n", &s, false),
+        // Not TRUE is less than NULL: it can be FALSE, whose `NOT` and whose `IS FALSE` are
+        // TRUE.
+        ("a IN ()", &a, true),
+        ("NOT (a IN ())", &a, false),
+        ("NOT (b BETWEEN a AND 3)", &a, false),
+        ("NOT (a = 1 AND b = 3)", &a, false),
+        ("(a = 1 AND b = 3) IS FALSE", &a, false),
+        ("(b BETWEEN a AND 3) IS FALSE", &a, false),
+        ("NOT (a IS NOT NULL)", &a, false),
+        ("(a IS NOT NULL) IS FALSE", &a, false),
+        ("NOT (a IN (SELECT b FROM t x))", &a, false),
+        ("NOT (a > ANY (SELECT b FROM t x))", &a, false),
+        // NULL is enough for both.
+        ("NOT (a BETWEEN 1 AND 3)", &a, true),
+        ("(a = 1) IS FALSE", &a, true),
+        ("(a IN (1, 2)) IS FALSE", &a, true),
     ];
     let texts: Vec<&str> = lines.iter().map(|(t, _, _)| *t).collect();
     let bounds = items(&tx, "t", &texts);
@@ -1234,6 +1296,55 @@ fn a_subquery_written_twice_runs_once() {
                 AND boss NOT IN (SELECT user_id FROM orders)";
     let (_, fired) = planned(&tx, text, &Choices::default());
     assert!(fired[Rule::Shared as usize] > 0, "{text}");
+    // Each other kind, and one written again inside an alias that a correlated subquery names:
+    // run once, where it ran as often as it is written.
+    for (text, once, written) in [
+        (
+            "SELECT id FROM users WHERE id + 25 > ALL (SELECT total FROM orders) \
+             OR boss + 25 > ALL (SELECT total FROM orders)",
+            1,
+            2,
+        ),
+        (
+            "SELECT id FROM users WHERE (id, 10) IN (SELECT user_id, total FROM orders) \
+             OR (boss, 10) IN (SELECT user_id, total FROM orders)",
+            1,
+            2,
+        ),
+        (
+            "SELECT id FROM users WHERE (id, 10) > ALL (SELECT user_id, total FROM orders) \
+             OR (boss, 10) > ALL (SELECT user_id, total FROM orders)",
+            1,
+            2,
+        ),
+        (
+            "SELECT id FROM users WHERE EXISTS (SELECT 1 FROM orders WHERE total > 99) \
+             OR EXISTS (SELECT 1 FROM orders WHERE total > 99)",
+            1,
+            2,
+        ),
+    ] {
+        let (_, fired) = planned(&tx, text, &Choices::default());
+        assert!(fired[Rule::Shared as usize] > 0, "{text}");
+        note::runs();
+        let (rows, _) = rows_at(&mut tx, text, &Choices::default(), 0);
+        assert_eq!(note::runs(), once, "{text}");
+        let (before, _) = rows_at(&mut tx, text, &conditions(), 0);
+        assert_eq!((rows, note::runs()), (before, written), "{text}");
+    }
+    // The second `min` takes the first's number, and so does its copy in the alias: one run, and
+    // one of the `count` for each of the five users.
+    let text = "SELECT (SELECT min(total) FROM orders), id + (SELECT min(total) FROM orders) AS k \
+                FROM users WHERE (SELECT count(*) FROM orders o WHERE o.total < k) = 1";
+    let (_, fired) = planned(&tx, text, &Choices::default());
+    assert!(fired[Rule::Shared as usize] > 0, "{text}");
+    note::runs();
+    let (rows, _) = rows_at(&mut tx, text, &Choices::default(), 0);
+    assert_eq!(note::runs(), 1 + 5, "{text}");
+    let want: Vec<Vec<Value>> = (6..=10)
+        .map(|k| vec![Value::Integer(5), Value::Integer(k)])
+        .collect();
+    assert_eq!(rows, want, "{text}");
     // Not shared: correlated; of another `By`; of another form; blocks not alike.
     for text in [
         "SELECT id FROM users u WHERE age >= (SELECT min(total) FROM orders o \
@@ -1349,12 +1460,52 @@ fn a_union_proved_a_union_all() {
         // Conditions in `nocase`, the compound comparing in `binary`.
         "SELECT name COLLATE binary FROM users WHERE name < 'c' UNION SELECT name \
          FROM users WHERE name > 'd'",
+        // One group of no rows in each arm, equal though the arms' conditions meet in nothing.
+        "SELECT id, count(*) FROM users WHERE id = 91 UNION SELECT id, count(*) FROM users \
+         WHERE id = 92",
+        // Outer joins whose `ON`s meet in nothing: each gives a row of NULLs.
+        "SELECT o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id AND o.id < 3 \
+         UNION SELECT o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id AND o.id >= 3",
+        // A NULL is equal to a NULL here.
+        "SELECT NULL FROM users WHERE id = 1 UNION SELECT NULL FROM users WHERE id = 2",
         // The last arm given once repeats; the arm before it is not looked at.
         "SELECT 1, id FROM users UNION SELECT 2, id FROM users UNION SELECT 2, user_id \
          FROM orders",
     ] {
         assert_not_proved(&tx, text, Rule::UnionAll);
     }
+    let rows = |tx: &mut Tx<Sim>, text: &str| rows_at(tx, text, &Choices::default(), 0).0.len();
+    for (text, n) in [
+        (
+            "SELECT id, count(*) FROM users WHERE id = 91 UNION SELECT id, count(*) FROM users \
+             WHERE id = 92",
+            1,
+        ),
+        (
+            "SELECT NULL FROM users WHERE id = 1 UNION SELECT NULL FROM users WHERE id = 2",
+            1,
+        ),
+        // Orders 1 to 4, and one NULL for the users with none in either arm.
+        (
+            "SELECT o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id AND o.id < 3 \
+             UNION SELECT o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id AND o.id >= 3",
+            5,
+        ),
+        // Two conditions on one column meet in 2 alone, which the other arm is without.
+        (
+            "SELECT id FROM users WHERE id IN (1, 2) AND id IN (2, 3) UNION \
+             SELECT id FROM users WHERE id = 1",
+            2,
+        ),
+    ] {
+        assert_eq!(rows(&mut tx, text), n, "{text}");
+    }
+    let text = "SELECT id FROM users WHERE id IN (1, 2) AND id IN (2, 3) UNION \
+                SELECT id FROM users WHERE id = 1";
+    assert!(
+        planned(&tx, text, &Choices::default()).1[Rule::UnionAll as usize] > 0,
+        "{text}"
+    );
 }
 
 // Outer joins (sections 12 to 14).
@@ -1394,6 +1545,8 @@ fn a_left_join_whose_table_gives_nothing() {
         &[
             "CREATE TABLE pairs (a INTEGER NOT NULL, b INTEGER NOT NULL, UNIQUE (a, b))",
             "INSERT INTO pairs VALUES (1, 1), (1, 2), (2, 1)",
+            "CREATE TABLE codes (code INTEGER UNIQUE, tag TEXT NOT NULL UNIQUE)",
+            "INSERT INTO codes VALUES (1, 'ann'), (NULL, 'ANN'), (NULL, 'bob')",
         ],
     );
     let mut tx = db.begin().unwrap();
@@ -1467,6 +1620,15 @@ fn a_left_join_whose_table_gives_nothing() {
         assert_eq!(got, lines.join("\n"), "\n{text}");
         assert_same_rows(&mut tx, text);
     }
+    // One read by the next alone goes after it, a round each.
+    let text = "SELECT u.name FROM users u LEFT JOIN profiles p ON p.user_id = u.id \
+                LEFT JOIN profiles q ON q.user_id = p.user_id LEFT JOIN users v ON v.id = q.user_id";
+    assert!(assert_same_rows(&mut tx, text)[Rule::Dropped as usize] > 0);
+    let (got, _) = planned(&tx, text, &Choices::default());
+    assert_eq!(
+        got,
+        "scan users AS u\n  columns: name\noutput: name TEXT = name"
+    );
     // The subquery in `FROM` never runs.
     let text = "SELECT u.id FROM users u LEFT JOIN (SELECT user_id, count(*) AS n FROM orders \
                 GROUP BY user_id) c ON c.user_id = u.id";
@@ -1484,6 +1646,18 @@ fn a_left_join_whose_table_gives_nothing() {
          WHERE p.bio IS NULL",
         "SELECT o.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id \
          RIGHT JOIN orders o ON o.user_id = u.id",
+        // A unique column that can be NULL; one compared in another collation than its
+        // index's, which tells `'ann'` from `'ANN'`; the table's own column.
+        "SELECT u.name FROM users u LEFT JOIN codes c ON c.code = u.id",
+        "SELECT u.name FROM users u LEFT JOIN codes c ON c.tag = u.name COLLATE nocase",
+        "SELECT u.name FROM users u LEFT JOIN profiles p ON p.user_id = p.user_id",
+        // Read by an aggregate, a `HAVING` or a subquery alone.
+        "SELECT u.age, count(p.bio) FROM users u LEFT JOIN profiles p ON p.user_id = u.id \
+         GROUP BY u.age",
+        "SELECT u.age FROM users u LEFT JOIN profiles p ON p.user_id = u.id GROUP BY u.age \
+         HAVING max(p.user_id) > 0",
+        "SELECT u.name, (SELECT count(*) FROM orders o WHERE o.user_id = p.user_id) \
+         FROM users u LEFT JOIN profiles p ON p.user_id = u.id",
     ] {
         let (_, fired) = planned(&tx, text, &Choices::default());
         assert_eq!(fired[Rule::Dropped as usize], 0, "{text}");
@@ -1543,9 +1717,36 @@ fn an_outer_join_made_an_inner_one() {
          LEFT JOIN orders o ON o.user_id = p.user_id WHERE o.total = 10",
         "SELECT u.id, o.id FROM orders o RIGHT JOIN users u ON o.user_id = u.id \
          WHERE o.total > 15",
+        // Both arms of an `OR` refuse the NULLs.
+        "SELECT u.id, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id \
+         WHERE o.total > 25 OR o.id = 1",
+        // A conjunct of the `ON` that reads the table before alone, and can fail: for the user
+        // of `boss` 5, whom the `WHERE` refuses.
+        "SELECT u.id, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id \
+         AND 10 / (u.boss - 5) <> 99 WHERE o.total > 5 AND u.id > 1",
+        // A `LEFT` join inside a `RIGHT` one, both made inner by one conjunct.
+        "SELECT u.id, o.id, p.bio FROM users u LEFT JOIN orders o ON o.user_id = u.id \
+         RIGHT JOIN profiles p ON p.user_id = u.id WHERE o.total = 10",
     ] {
         let fired = assert_same_rows(&mut tx, text);
         assert!(fired[Rule::Inner as usize] > 0, "{text}");
+        let (got, _) = planned(&tx, text, &Choices::default());
+        assert!(!got.contains("fill with NULLs"), "{text}: {got}");
+    }
+    // The outer form's order of the loops, given, is one the inner form allows too.
+    let text = "SELECT u.id, o.id, p.bio FROM users u LEFT JOIN orders o ON o.user_id = u.id \
+                RIGHT JOIN profiles p ON p.user_id = u.id WHERE u.age = 30";
+    let want = [
+        vec![Value::Integer(1), Value::Integer(1), Value::text("a")],
+        vec![Value::Integer(1), Value::Integer(2), Value::text("a")],
+    ];
+    for reads in [Reads::Chosen, Reads::Lookups, Reads::Held] {
+        let given = super::joins::given(&[2, 0, 1], reads);
+        let (_, fired) = planned(&tx, text, &given);
+        // Every table held is the reference, which proves nothing.
+        let proved = !matches!(reads, Reads::Held);
+        assert_eq!(fired[Rule::Inner as usize] > 0, proved, "{text}: {reads:?}");
+        assert_eq!(rows_at(&mut tx, text, &given, 0).0, want, "{reads:?}");
     }
     // `o.at - 100` is 0 for the orders the `ON` refuses: the division waits for it, at
     // either order of the loops and by every read.
@@ -1571,6 +1772,9 @@ fn an_outer_join_made_an_inner_one() {
          WHERE o.total IS NULL",
         "SELECT u.id, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id \
          WHERE coalesce(o.total, 0) = 0",
+        // An `OR` one arm of which a filled row can make TRUE.
+        "SELECT u.id, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id \
+         WHERE o.total > 25 OR u.age = 25",
         "SELECT u.id, p.bio, o.id FROM users u LEFT JOIN profiles p ON p.user_id = u.id \
          RIGHT JOIN orders o ON o.user_id = u.id AND p.bio = 'a'",
     ] {

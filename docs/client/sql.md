@@ -3410,7 +3410,8 @@ drop(tx);
   against the transaction's base holds on the head. An `ALTER TABLE` is one, and a
   transaction that wrote rows of a table another commit altered since it began is a
   serialization failure of that table: run again, its statements plan against the new
-  schema.
+  schema. A `DROP TABLE` of a table another commit altered, dropped or wrote rows of since
+  then is a serialization failure of that table too, not of the catalog.
 - **A statement sees the statements before it** in the transaction, and the rows the
   transaction wrote through the Rust API, and nobody sees them until the commit.
 - **A query is not guarded at the commit**, as no read of `tables` is: a transaction

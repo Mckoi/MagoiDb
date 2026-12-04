@@ -145,3 +145,25 @@ test logic-takes-booleans {
         NULL, NULL, FALSE
     }
 }
+
+# A NULL decides neither an AND nor an OR, so what follows it is evaluated; but a WHERE takes
+# its conditions in turn, and lets a row go at the first that is not TRUE. A `nullif` evaluates
+# both its arguments, the first a NULL or not.
+test a-null-before-an-error {
+    CREATE TABLE one (n BOOLEAN);
+    INSERT INTO one VALUES (NULL);
+    SELECT n AND 1 / 0 = 1 FROM one;
+                 ^^^^^
+    @error Evaluation "division by zero"
+    SELECT n OR 1 / 0 = 1 FROM one;
+                ^^^^^
+    @error Evaluation "division by zero"
+    SELECT n FROM one WHERE n AND 1 / 0 = 1;
+    @rows {}
+    SELECT n FROM one WHERE n OR 1 / 0 = 1;
+                                 ^^^^^
+    @error Evaluation "division by zero"
+    SELECT nullif(NULL, 1 / 0) FROM one;
+                        ^^^^^
+    @error Evaluation "division by zero"
+}

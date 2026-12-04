@@ -156,3 +156,35 @@ test quantified-comparisons {
         'NZ', 2
     }
 }
+
+# In a sort key over groups, by an alias of an aggregate; and as a key of a GROUP BY.
+test over-groups {
+    CREATE TABLE u (id INTEGER PRIMARY KEY, country TEXT);
+    CREATE TABLE o (id INTEGER PRIMARY KEY, user_id INTEGER, total INTEGER);
+    INSERT INTO u VALUES (1, 'no'), (2, 'no'), (3, 'fi'), (4, 'se'), (5, 'se'), (6, 'se');
+    INSERT INTO o VALUES (1, 1, 5), (2, 2, 7), (3, 2, 8), (4, 9, 10);
+    SELECT country, count(*) AS n FROM u GROUP BY country ORDER BY (SELECT min(total) FROM o WHERE total >= n * 3) DESC, country;
+    @rows ordered {
+        'se', 3
+        'no', 2
+        'fi', 1
+    }
+    SELECT country, count(*) AS n FROM u GROUP BY country ORDER BY (SELECT count(*) FROM o WHERE total >= n * 3), country DESC;
+    @rows ordered {
+        'se', 3
+        'no', 2
+        'fi', 1
+    }
+    SELECT (SELECT count(*) FROM o WHERE o.user_id = u.id) AS k, count(*) FROM u GROUP BY k ORDER BY k DESC;
+    @rows ordered {
+        2, 1
+        1, 1
+        0, 4
+    }
+    SELECT count(*) FROM u GROUP BY (SELECT max(total) FROM o WHERE o.user_id = u.id) ORDER BY count(*) DESC;
+    @rows ordered {
+        4
+        1
+        1
+    }
+}

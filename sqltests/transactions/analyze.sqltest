@@ -1,0 +1,166 @@
+# ANALYZE beside other work, by two transactions from one head, A committed first and then
+# B (docs/client/tables.md, section 8): it refuses nothing and nothing refuses it.
+
+setup t {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+    CREATE INDEX t_v ON t (v);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 20);
+}
+
+# The analysis committed first stays, whichever saw the later rows.
+@setup t
+test two-analyses {
+    @begin old
+    @in old
+    ANALYZE t;
+    INSERT INTO t VALUES (4, 40);
+    @commit
+    @begin new
+    @in new
+    ANALYZE t;
+    @commit new
+    @commit old
+    SELECT index_name, row_count, value_count FROM system.statistics;
+    @rows {
+        NULL, 4, NULL
+        't_pkey', 4, 4
+        't_v', 4, 3
+    }
+}
+
+@setup t
+test two-analyses-the-older-first {
+    @begin old
+    @in old
+    ANALYZE t;
+    INSERT INTO t VALUES (4, 40);
+    @commit
+    @begin new
+    @in new
+    ANALYZE t;
+    @commit old
+    @commit new
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 't_v';
+    @rows {
+        3, 2
+    }
+    ANALYZE t;
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 't_v';
+    @rows {
+        4, 3
+    }
+}
+
+@setup t
+test an-analysis-and-rows {
+    @begin a
+    @begin b
+    @in a
+    INSERT INTO t VALUES (4, 40);
+    @in b
+    ANALYZE t;
+    @commit a
+    @commit b
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 't_v';
+    @rows {
+        3, 2
+    }
+    @commit
+    @begin a
+    @begin b
+    @begin c
+    @in a
+    ANALYZE t;
+    @in b
+    DELETE FROM t WHERE id = 1;
+    @in c
+    UPDATE t SET v = 41 WHERE id = 4;
+    @commit a
+    @commit b
+    @commit c
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 't_v';
+    @rows {
+        4, 3
+    }
+    SELECT id, v FROM t;
+    @rows {
+        2, 20
+        3, 20
+        4, 41
+    }
+}
+
+# Of a table dropped meanwhile nothing is kept, nor of one dropped after.
+@setup t
+test an-analysis-and-a-drop {
+    CREATE TABLE u (a INTEGER);
+    @commit
+    @begin a
+    @begin b
+    @in a
+    DROP TABLE t;
+    @in b
+    ANALYZE;
+    @commit a
+    @commit b
+    SELECT table_name, row_count FROM system.statistics;
+    @rows {
+        'u', 0
+    }
+    @commit
+    @begin a
+    @begin b
+    @in a
+    ANALYZE u;
+    @in b
+    DROP TABLE u;
+    @commit a
+    @commit b
+    SELECT * FROM system.statistics;
+    @rows {}
+}
+
+# Of a table altered meanwhile, one given an index, and one whose index is dropped.
+@setup t
+test an-analysis-and-a-change-of-schema {
+    @begin a
+    @begin b
+    @in a
+    ALTER TABLE t ADD w INTEGER DEFAULT 1;
+    @in b
+    ANALYZE t;
+    @commit a
+    @commit b
+    SELECT row_count, value_count FROM system.statistics WHERE index_name = 't_v';
+    @rows {
+        3, 2
+    }
+    @commit
+    @begin a
+    @begin b
+    @in a
+    ANALYZE t;
+    @in b
+    CREATE INDEX t_w ON t (w);
+    @commit a
+    @commit b
+    SELECT index_name, value_count FROM system.statistics WHERE column_count = 1;
+    @rows {
+        't_pkey', 3
+        't_v', 2
+    }
+    @commit
+    @begin a
+    @begin b
+    @in a
+    DROP INDEX t_v;
+    @in b
+    ANALYZE t;
+    @commit a
+    @commit b
+    SELECT index_name, value_count FROM system.statistics WHERE column_count = 1;
+    @rows {
+        't_pkey', 3
+        't_w', 1
+    }
+}

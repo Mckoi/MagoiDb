@@ -441,7 +441,8 @@ section 4).
 - **Every change of schema conflicts with every other**, on any table: a
   `create_table`, `load_table`, `drop_table` or any of the four calls, committed since
   a transaction began, makes its own change of schema a serialization failure of the
-  catalog (`Rejection::Serialization { table: 0, .. }`). Run it again.
+  catalog (`Rejection::Serialization { table: 0, .. }`), or, for a `drop_table` of a table
+  that was altered or dropped, of that table (row 0). Run it again.
 - **A transaction that wrote rows of a table whose schema changed since it began** is a
   serialization failure of the table (row 0). Run again, it must fetch the table again:
   its old `Table` is refused at the first call (`TableChanged`), which is not a
@@ -474,7 +475,7 @@ Both begin from the same head; A commits first, then B:
 | Inserts a row with a key another row has | Builds a unique index on that key | Constraint violation, the index and A's row |
 | Writes more rows of `t` than the limit | Builds an index on `t` | Serialization failure, table `t` |
 | Builds an index on `t` | Inserts into `t` | Serialization failure, table `t` |
-| Creates `x`, drops a table, or alters any table | Alters `t`, or creates or drops a table | Serialization failure, the catalog (a drop of `t` after an alter of `t`: table `t`) |
+| Creates `x`, drops a table, or alters any table | Alters `t`, or creates or drops a table | Serialization failure, the catalog (a drop of `t` after an alter or a drop of `t`: table `t`) |
 | Builds index `i` on `t` | Builds index `i` on `u` | Serialization failure, the catalog; run again, `IndexExists` |
 | Alters `t` | Leases ids of `t` | Merged |
 

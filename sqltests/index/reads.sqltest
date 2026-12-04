@@ -84,3 +84,124 @@ test an-index-alone {
         6
     }
 }
+
+# A read past a first column to its end: analysed, one value of `s` before the columns the
+# `WHERE` names (`explain/single.sqltest`).
+setup one-value {
+    CREATE TABLE q (id INTEGER PRIMARY KEY, s INTEGER, at INTEGER, z INTEGER);
+    CREATE INDEX q_s ON q (s, at, z);
+    INSERT INTO q VALUES (1, 7, 1, 1), (2, 7, 2, 2), (3, 7, 3, 3), (4, 7, 4, 4), (5, 7, 5, 5), (6, 7, 6, 6), (7, 7, 7, 7), (8, 7, 8, 0);
+    INSERT INTO q SELECT id + 8, s, id + 8, z FROM q;
+    INSERT INTO q SELECT id + 16, s, id + 16, z FROM q;
+    INSERT INTO q SELECT id + 32, s, id + 32, z FROM q;
+    INSERT INTO q SELECT id + 64, s, id + 64, z FROM q;
+    INSERT INTO q SELECT id + 128, s, id + 128, z FROM q;
+    INSERT INTO q SELECT id + 256, s, id + 256, z FROM q;
+    INSERT INTO q SELECT id + 512, s, id + 512, z FROM q;
+    INSERT INTO q SELECT id + 1024, s, id + 1024, z FROM q;
+    ANALYZE q;
+}
+
+@setup one-value
+test past-a-first-column-to-its-end {
+    SELECT id, z FROM q WHERE at = 123 AND z = 3;
+    @rows {
+        123, 3
+    }
+    SELECT id FROM q WHERE (at, z) = (55, 6);
+    @rows {}
+    SELECT id FROM q WHERE (at, z) = (55, 7);
+    @rows {
+        55
+    }
+}
+
+# The same over each type's values, NULLs, the lowest INTEGER and `nocase` among them, and by a
+# write: an index read alone, and several indexes for an OR (`explain/single.sqltest` has each
+# plan).
+setup each-type {
+    CREATE TABLE y (id INTEGER PRIMARY KEY, a INTEGER, r REAL NOT NULL, o BOOLEAN, x BLOB, n TEXT COLLATE nocase);
+    CREATE INDEX y_a ON y (a);
+    CREATE INDEX y_r ON y (r);
+    CREATE INDEX y_o ON y (o);
+    CREATE INDEX y_x ON y (x);
+    CREATE INDEX y_n ON y (n);
+    INSERT INTO y VALUES (1, 3, -0.0, TRUE, x'01', 'ann'), (2, NULL, 1.5, NULL, x'02', 'ANN'), (3, -9223372036854775808, 0.0, FALSE, x'01', 'bob'), (4, 1, -2.5, FALSE, NULL, NULL), (5, 1, 7.0, TRUE, x'', 'Bo');
+}
+
+@setup each-type
+test an-index-alone-of-each-type {
+    SELECT r FROM y ORDER BY r DESC;
+    @rows ordered {
+        7.0
+        1.5
+        0.0
+        -0.0
+        -2.5
+    }
+    SELECT o FROM y ORDER BY o;
+    @rows ordered {
+        NULL
+        FALSE
+        FALSE
+        TRUE
+        TRUE
+    }
+    SELECT x FROM y WHERE x = x'01';
+    @rows {
+        x'01'
+        x'01'
+    }
+    SELECT a FROM y WHERE a < 2;
+    @rows {
+        -9223372036854775808
+        1
+        1
+    }
+    SELECT a FROM y ORDER BY a;
+    @rows ordered {
+        NULL
+        -9223372036854775808
+        1
+        1
+        3
+    }
+    UPDATE y SET a = a + 1 WHERE a > 0;
+    @changed 3
+    SELECT id, a FROM y WHERE a > 0;
+    @rows {
+        1, 4
+        4, 2
+        5, 2
+    }
+}
+
+@setup each-type
+test several-indexes-of-each-type {
+    SELECT id FROM y WHERE a IS NULL OR n = 'ann' OR x = x'02';
+    @rows {
+        1
+        2
+    }
+    SELECT id FROM y WHERE n LIKE 'b%' OR r > 6.0;
+    @rows {
+        3
+        5
+    }
+    UPDATE y SET o = NULL WHERE n = 'BOB' OR a = 1;
+    @changed 3
+    SELECT id FROM y WHERE o IS NULL;
+    @rows {
+        2
+        3
+        4
+        5
+    }
+    DELETE FROM y WHERE n LIKE 'b%' OR a IS NULL;
+    @changed 3
+    SELECT id FROM y;
+    @rows {
+        1
+        4
+    }
+}
