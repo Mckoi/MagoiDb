@@ -425,6 +425,7 @@ fn partition_messages() -> Vec<Message> {
             epoch: 3,
             from: 7,
             previous_epoch: 2,
+            commit: 5,
             entries,
         },
         Message::Append {
@@ -432,6 +433,7 @@ fn partition_messages() -> Vec<Message> {
             epoch: 3,
             from: 1,
             previous_epoch: 0,
+            commit: 0,
             entries: Vec::new(),
         },
         Message::Appended {
@@ -575,7 +577,8 @@ fn partition_fields_are_checked_on_decode() {
     // An entry out of place, and one with root bits but no root.
     let append = |from: u64, entry: LogEntry, has_root: u8| {
         let mut w = Writer::new();
-        for v in [1, 2, from, 0] {
+        // The partition, the epoch, `from`, the previous epoch and the commit point.
+        for v in [1, 2, from, 0, 0] {
             w.u64(v);
         }
         w.u32(1);

@@ -328,6 +328,17 @@ impl FileSync {
         Ok(())
     }
 
+    /// Marks the file failed, as a failed sync does: every later sync of it fails. For
+    /// a file replaced under the service by one it could not open.
+    pub(crate) fn fail(&mut self) {
+        self.failed = true;
+    }
+
+    /// Whether a sync of the file failed, or it was marked failed.
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
     /// Begins a sync of what is appended now: notes the length it covers. Returns
     /// false, and begins nothing, if all of it is durable already.
     ///

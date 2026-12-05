@@ -15,16 +15,31 @@ use crate::wire::NodeId;
 /// partition servers with their workers, and four clients committing at once.
 #[test]
 fn on_local_threads() {
+    run_on_local_threads("partition_threads", false);
+}
+
+/// The same, with the partition servers' syncs on and on a sync thread of their own,
+/// and logs that move entries out once they hold eight: syncs are in flight on the
+/// sync thread as moves replace the logs they sync. No sync fails, a majority of the
+/// members hold every committed entry, and every member's log agrees with theirs as far
+/// as it goes.
+#[test]
+fn on_local_threads_with_a_sync_thread_across_moves() {
+    run_on_local_threads("partition_threads_moves", true);
+}
+
+fn run_on_local_threads(name: &str, moves: bool) {
     use crate::block_server::{BlockServer, BlockServerConfig};
     use crate::block_store::ClientConfig;
     use crate::lookup::LookupService;
     use crate::partition::{
-        LocalHost, PartitionClientConfig, PartitionServer, PartitionServerConfig,
+        LocalHost, PartitionClientConfig, PartitionServer, PartitionServerConfig, read_log,
     };
+    use crate::service::RunSettings;
     use crate::test_support::TempDir;
     use crate::transport::LocalNetwork;
 
-    let dir = TempDir::new("partition_threads");
+    let dir = TempDir::new(name);
     let network = LocalNetwork::new();
     let tick = Duration::from_millis(10);
     let lookup_config = LookupConfig {
@@ -57,7 +72,8 @@ fn on_local_threads() {
     let partition_config = PartitionServerConfig {
         heartbeat_interval: Duration::from_millis(50),
         retry_interval: Duration::from_millis(50),
-        sync_log: false,
+        sync_log: moves,
+        log_tail: if moves { 4 } else { crate::partition::LOG_TAIL },
         worker_request_timeout: Duration::from_millis(500),
         ..PartitionServerConfig::default()
     };
@@ -73,7 +89,11 @@ fn on_local_threads() {
             crate::model::registry(),
         )
         .unwrap();
-        partitions.push(network.spawn(id, server, tick));
+        let settings = RunSettings {
+            sync_thread: moves,
+            ..RunSettings::new(tick)
+        };
+        partitions.push(network.spawn_with(id, server, settings));
     }
 
     let client_config = PartitionClientConfig {
@@ -163,6 +183,33 @@ fn on_local_threads() {
     }
     for server in partitions {
         server.join().unwrap().1.unwrap();
+    }
+    if moves {
+        let id = admin.open("db").unwrap().id;
+        let committed = head.index as usize;
+        let mut logs = Vec::new();
+        let mut moved = 0;
+        for i in 0..3 {
+            let path = dir
+                .sub(&format!("partition-{i}"))
+                .join(crate::partition::log_file_name(id));
+            let (_, mut log) = read_log(&path).unwrap();
+            log.truncate(committed);
+            logs.push(log);
+            moved += crate::partition::read_log_file(&path)
+                .unwrap()
+                .0
+                .start
+                .index;
+        }
+        // A majority holds every committed entry; a member behind holds a part of them.
+        let whole = logs.iter().filter(|log| log.len() == committed).count();
+        assert!(whole >= 2, "{whole} members hold the head");
+        let longest = logs.iter().max_by_key(|log| log.len()).unwrap();
+        for (i, log) in logs.iter().enumerate() {
+            assert_eq!(log[..], longest[..log.len()], "P{i}");
+        }
+        assert!(moved > 0, "no entries moved");
     }
     for i in 1..=3 {
         network.close(NodeId(i));

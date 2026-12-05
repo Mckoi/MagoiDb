@@ -154,3 +154,42 @@ fn the_only_member_losing_power_just_after_a_sync_has_told_no_client_of_what_fol
         );
     }
 }
+
+/// Each member loses power in its next step once its log has moved entries out: the
+/// moved entries are in its old file and the rest in its new log, all synced, so each
+/// starts again with every entry it acknowledged, and every commit reads back.
+#[test]
+fn every_member_losing_power_just_after_a_move_keeps_every_commit() {
+    use crate::partition::{log_file_name, read_log_file};
+    use crate::transport::sim::Crash;
+    let mut c = cluster_setup("crash_after_move", SimConfig::default(), 3, |_| {});
+    create(&mut c, "db", named::KIND);
+    let mut a = Session::new(&mut c, "db");
+    let probe = c.endpoint();
+    let (pid, _, _) = locate(&probe, "db");
+    let start = |c: &crate::test_support::SimCluster, i: usize| {
+        let path = c.partition_server_dir(i).join(log_file_name(pid));
+        read_log_file(&path).map_or(0, |(log, _)| log.start.index)
+    };
+    let mut planned = [false; 3];
+    let mut n = 0u128;
+    while planned.iter().any(|p| !p) {
+        n += 1;
+        assert!(n < 100, "no move on every member");
+        a.commit(&[(n, &n.to_le_bytes())]).unwrap();
+        for (i, planned) in planned.iter_mut().enumerate() {
+            if !*planned && start(&c, i) > 0 {
+                *planned = true;
+                c.network
+                    .crash_on_step(partition_server_id(i), Crash::PowerLoss, |_| true);
+            }
+        }
+    }
+    c.network.run_for(Duration::from_secs(3));
+    assert_eq!(c.network.planned_crashes(), 0);
+    assert_eq!(c.network.stats().power_losses, 3);
+    let b = Session::new(&mut c, "db");
+    for k in 1..=n {
+        assert_eq!(b.read(k), k.to_le_bytes(), "record {k} of {n}");
+    }
+}

@@ -7,6 +7,7 @@ mod by_hand;
 mod commits;
 mod crashes;
 mod local;
+mod measure;
 mod merges;
 mod model;
 mod servers;

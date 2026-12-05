@@ -16,7 +16,8 @@ use crate::magoi::shape;
 use crate::magoi::*;
 use crate::model::named;
 use crate::partition::{
-    append_to_log, cut_log, log_file_name, new_log_file, read_log_file, write_log_file,
+    MoveStep, append_to_log, cut_log, log_file_name, move_log, new_log_file, old_path, read_log,
+    read_log_file, write_log_file,
 };
 use crate::test_support::{
     SimCluster, TempDir, block_of, client_partition, client_settings, partition_server_id,
@@ -548,9 +549,9 @@ fn sources_stopped_at_awkward_points() {
             }
             assert!(sealed, "block {block}, {to}");
         }
-        let (target_log, _) =
-            read_log_file(&c.partition_server_dir(0).join(log_file_name(partition))).unwrap();
-        assert_eq!(target_log.entries[last.index as usize], appended);
+        let (_, target_log) =
+            read_log(&c.partition_server_dir(0).join(log_file_name(partition))).unwrap();
+        assert_eq!(target_log[last.index as usize], appended);
         transact(&db, |tx| tx.put(rk(500), b"after")).unwrap();
     }
 }
@@ -886,4 +887,83 @@ fn damaged_copies_are_passed_over_and_differing_ones_refused() {
     .unwrap_err();
     assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
     assert!(refused.to_string().contains("differ"), "{refused}");
+}
+
+/// A source whose three members have moved different numbers of entries out to their
+/// old files: all but the last, all but the last three, and none. The first member's
+/// log is copied, its old file with it: two entries no majority acknowledged make it
+/// the longest, and one the second member's. Reshaped to the single shape and to three of
+/// each, every entry reads as it did. With its old entries damaged, it counts as having
+/// no log, and the copy is the second member's; with the second's damaged too, fewer
+/// than a majority have a log, and the partition is refused.
+#[test]
+fn logs_whose_members_moved_different_numbers_of_entries() {
+    let base = TempDir::new("reshape_moved");
+    let src = base.path().join("src");
+    let whole = Shape::whole(3, 3);
+    let before = made_with(&src, whole, 4, false);
+    let journal = LookupService::read_only(&src.join("lookup")).unwrap();
+    let partitions = journal.partition_summaries();
+    drop(journal);
+    let log = |i: usize, partition: u64| {
+        src.join(format!("partition-{i}"))
+            .join(log_file_name(partition))
+    };
+    for p in &partitions {
+        let (head, _) = &before[&p.meta.name];
+        for (i, keep) in [(0, 1), (1, 3)] {
+            move_log(&log(i, p.partition_id), head.index - keep, MoveStep::Done).unwrap();
+        }
+        let (moved, _) = read_log_file(&log(0, p.partition_id)).unwrap();
+        assert_eq!(moved.start.index, head.index - 1);
+        let last = *moved.entries.last().unwrap();
+        let after = |n: u64| LogEntry {
+            index: last.index + n,
+            commit_id: (77 << 32) | n,
+            ..last
+        };
+        append_to_log(&log(0, p.partition_id), &[after(1), after(2)]).unwrap();
+        append_to_log(&log(1, p.partition_id), &[after(1)]).unwrap();
+    }
+    // The start of the log copied, `keep` entries before each head.
+    let copy = |name: &str, to: Shape, keep: u64| {
+        let target = base.path().join(name);
+        let done = reshape(&src, &target, to).unwrap();
+        for p in &partitions {
+            let (head, _) = &before[&p.meta.name];
+            for i in 0..to.partition_servers {
+                let path = target
+                    .join(format!("partition-{i}"))
+                    .join(log_file_name(p.partition_id));
+                let (copied, _) = read_log_file(&path).unwrap();
+                assert_eq!(copied.start.index, head.index - keep, "{name}");
+                let old = std::fs::metadata(old_path(&path)).unwrap().len();
+                assert_eq!(old, (head.index - keep) * 45, "{name}");
+            }
+        }
+        let magoi = Magoi::local(&target, config(to)).unwrap();
+        assert_same(&before, &seen(&magoi));
+        fill(&magoi, 4, 1);
+        done
+    };
+    copy("single", Shape::single(), 1);
+    copy("three", whole, 1);
+
+    // Member 0's old entries damaged: the copy is member 1's.
+    let damage = |i: usize, partition: u64| {
+        let path = old_path(&log(i, partition));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[50] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+    };
+    for p in &partitions {
+        damage(0, p.partition_id);
+    }
+    copy("damaged", Shape::single(), 3);
+    // And member 1's: refused.
+    damage(1, partitions[0].partition_id);
+    assert_eq!(
+        kind(reshape(&src, base.path().join("refused"), whole)),
+        io::ErrorKind::InvalidData
+    );
 }

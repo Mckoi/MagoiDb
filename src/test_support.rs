@@ -168,7 +168,8 @@ pub(crate) fn sim_client_config() -> ClientConfig {
 }
 
 /// A partition server config for simulated networks: tiny `Append` batches, bases
-/// that age in five seconds, and a worker block client as quick as a test client.
+/// that age in five seconds, a log that moves entries out once it holds eight, and a
+/// worker block client as quick as a test client.
 pub(crate) fn sim_partition_config() -> PartitionServerConfig {
     PartitionServerConfig {
         heartbeat_interval: Duration::from_millis(100),
@@ -179,6 +180,7 @@ pub(crate) fn sim_partition_config() -> PartitionServerConfig {
         evaluate_timeout: Duration::from_secs(2),
         max_between: crate::partition::MAX_BETWEEN,
         append_batch: 2,
+        log_tail: 4,
         worker_memory_budget: 1 << 20,
         worker_cache_budget: 64 << 10,
         worker_request_timeout: Duration::from_millis(50),

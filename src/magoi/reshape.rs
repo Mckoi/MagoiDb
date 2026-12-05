@@ -45,7 +45,8 @@ use crate::lookup::{
     read_journal,
 };
 use crate::partition::{
-    LogFile, TEMPORARY_EXTENSION, log_file_name, new_log_file, read_log_file, write_log_file,
+    LogFile, OLD_EXTENSION, TEMPORARY_EXTENSION, check_old_file, copy_old_file, log_file_name,
+    new_log_file, read_log_file, write_log_file,
 };
 use crate::wire::{BlockState, LogEntry, NodeId};
 
@@ -369,6 +370,8 @@ enum Copy {
 struct LogCopy {
     log: LogFile,
     bytes: Vec<u8>,
+    /// The log file it was read from, beside which its old file is, if it has one.
+    from: Option<PathBuf>,
     highest_promise: u64,
 }
 
@@ -510,7 +513,8 @@ pub(crate) fn run(
         for entry in entries {
             let path = entry?.path();
             let id = crate::partition::partition_id_of(&path, crate::partition::LOG_EXTENSION)
-                .or_else(|| crate::partition::partition_id_of(&path, TEMPORARY_EXTENSION));
+                .or_else(|| crate::partition::partition_id_of(&path, TEMPORARY_EXTENSION))
+                .or_else(|| crate::partition::partition_id_of(&path, OLD_EXTENSION));
             if id.is_some_and(|id| !known.contains(&id)) {
                 done.left_behind.push(path);
             }
@@ -519,12 +523,18 @@ pub(crate) fn run(
     for (_, dir) in &target.partition_servers {
         std::fs::create_dir_all(dir)?;
         for (partition_id, copy) in &logs {
-            write_log_file(&dir.join(log_file_name(*partition_id)), &copy.bytes)?;
+            let path = dir.join(log_file_name(*partition_id));
+            // The old entries first, so that a log never names a start its old file
+            // does not hold.
+            if let Some(from) = &copy.from {
+                done.bytes_written += copy_old_file(from, &path, &copy.log)?;
+            }
+            write_log_file(&path, &copy.bytes)?;
             done.bytes_written += copy.bytes.len() as u64;
         }
     }
     done.partitions = logs.len();
-    done.entries = logs.iter().map(|(_, c)| c.log.entries.len() as u64).sum();
+    done.entries = logs.iter().map(|(_, c)| c.log.len()).sum();
     if until == Step::Logs {
         return Ok(done);
     }
@@ -767,12 +777,14 @@ fn open_file_len(file: &OpenFile) -> u64 {
 
 /// The most advanced log among partition `p`'s members': the later epoch of the last
 /// entry, then the longer log, then the first member. A member whose log is missing or
-/// damaged has none; a majority must have one, unless the journal never appointed a
+/// damaged has none, and so does one whose old file is missing, damaged in any entry
+/// or out of step with its log (read whole, a piece at a time, `check_old_file`); a
+/// majority must have one, unless the journal never appointed a
 /// primary for `p` (`ever_appointed` false) and no log read holds an entry. Then no
 /// member ever held one, and the copy is a new log, its `Meta` record alone, as a
 /// member creates one when it first hears of the partition.
 fn choose_log(source: &Layout, p: &PartitionSummary, ever_appointed: bool) -> io::Result<LogCopy> {
-    let mut found: Vec<(LogFile, Vec<u8>)> = Vec::new();
+    let mut found: Vec<(LogFile, Vec<u8>, PathBuf)> = Vec::new();
     for &member in &p.members {
         let Some(dir) = source.partition_dir(member) else {
             continue;
@@ -786,8 +798,12 @@ fn choose_log(source: &Layout, p: &PartitionSummary, ever_appointed: bool) -> io
             }
             other => other,
         };
+        let read = read.and_then(|(log, bytes)| {
+            check_old_file(&path, &log)?;
+            Ok((log, bytes))
+        });
         match read {
-            Ok((log, bytes)) if log.meta == p.meta => found.push((log, bytes)),
+            Ok((log, bytes)) if log.meta == p.meta => found.push((log, bytes, path)),
             Ok(_) => {
                 return Err(invalid_data(format!(
                     "partition {} ({}): {} holds another partition's log",
@@ -804,13 +820,14 @@ fn choose_log(source: &Layout, p: &PartitionSummary, ever_appointed: bool) -> io
             Err(err) => return Err(err),
         }
     }
-    let highest_promise = found.iter().map(|(log, _)| log.promise).max().unwrap_or(0);
+    let highest_promise = found.iter().map(|(log, ..)| log.promise).max().unwrap_or(0);
     if found.len() < majority(p.members.len()) {
-        if !ever_appointed && found.iter().all(|(log, _)| log.entries.is_empty()) {
+        if !ever_appointed && found.iter().all(|(log, ..)| log.len() == 0) {
             let (log, bytes) = new_log_file(&p.meta);
             return Ok(LogCopy {
                 log,
                 bytes,
+                from: None,
                 highest_promise,
             });
         }
@@ -822,17 +839,18 @@ fn choose_log(source: &Layout, p: &PartitionSummary, ever_appointed: bool) -> io
             p.members.len()
         )));
     }
-    let advanced = |log: &LogFile| (log.entries.last().map_or(0, |e| e.epoch), log.entries.len());
+    let advanced = |log: &LogFile| (log.last_epoch(), log.len());
     let mut best = 0;
-    for (i, (log, _)) in found.iter().enumerate() {
+    for (i, (log, ..)) in found.iter().enumerate() {
         if advanced(log) > advanced(&found[best].0) {
             best = i;
         }
     }
-    let (log, bytes) = found.swap_remove(best);
+    let (log, bytes, path) = found.swap_remove(best);
     Ok(LogCopy {
         log,
         bytes,
+        from: Some(path),
         highest_promise,
     })
 }
@@ -916,10 +934,18 @@ fn verify(
         }
         let last: Option<&LogEntry> = copy.log.entries.last();
         for (_, dir) in &target.partition_servers {
-            let (log, _) = read_log_file(&dir.join(log_file_name(*partition_id)))?;
+            let path = dir.join(log_file_name(*partition_id));
+            let (log, _) = read_log_file(&path)?;
             if log != copy.log || log.entries.last() != last {
                 return fail(format!(
                     "partition {partition_id}: the log in {}",
+                    dir.display()
+                ));
+            }
+            // Every old entry of the copy, read back.
+            if let Err(err) = check_old_file(&path, &log) {
+                return fail(format!(
+                    "partition {partition_id}: the old entries in {}: {err}",
                     dir.display()
                 ));
             }

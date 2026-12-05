@@ -59,7 +59,8 @@ pub enum RejectReason {
     NotOpen,
     /// The allocation would take the block past its hard limit.
     Full,
-    /// The server could not write its file.
+    /// The server could not write its file, or, answering a partition's `GetEntry`,
+    /// read the entry from its old file.
     Io,
 }
 
@@ -391,12 +392,14 @@ pub enum Message {
 
     // The primary and a replica.
     /// Entries from index `from`. `previous_epoch` is the epoch of the entry before
-    /// them, 0 when `from` is 1. Empty, it is a heartbeat and a probe.
+    /// them, 0 when `from` is 1. Entries up to `commit` are committed. Empty, it is a
+    /// heartbeat and a probe.
     Append {
         partition_id: u64,
         epoch: u64,
         from: u64,
         previous_epoch: u64,
+        commit: u64,
         entries: Vec<LogEntry>,
     },
     /// The replica's log matches the primary's for its first `length` entries.
@@ -1079,12 +1082,14 @@ impl Message {
                 epoch,
                 from,
                 previous_epoch,
+                commit,
                 entries,
             } => {
                 w.u64(*partition_id);
                 w.u64(*epoch);
                 w.u64(*from);
                 w.u64(*previous_epoch);
+                w.u64(*commit);
                 w.u32(entries.len() as u32);
                 for entry in entries {
                     entry.encode(w);
@@ -1417,6 +1422,7 @@ impl Message {
                 let epoch = r.u64()?;
                 let from = r.u64()?;
                 let previous_epoch = r.u64()?;
+                let commit = r.u64()?;
                 let n = r.count(ENTRY_LEN)?;
                 let entries: Vec<LogEntry> = (0..n)
                     .map(|_| LogEntry::decode(r))
@@ -1433,6 +1439,7 @@ impl Message {
                     epoch,
                     from,
                     previous_epoch,
+                    commit,
                     entries,
                 }
             }

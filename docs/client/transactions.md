@@ -101,17 +101,34 @@ record was empty.
 | Check | Answer |
 | --- | --- |
 | This server is not the partition's primary now, or has not finished taking over | The client finds the primary again and sends the commit again. The caller does not see this. |
-| An entry with this `commit_id` is in the log | `Committed` with that entry. This is what makes sending a commit twice safe. |
-| This commit was already given a final answer | The same answer again. |
+| This commit was given a final rejection, and nothing later under its client id has been answered or queued since | The same rejection again, while the primary remembers the client id (below). |
 | The commit is already waiting | Nothing. The answer will come. |
+| An entry with this `commit_id` is in the log after the commit's base | `Committed` with that entry. This is what makes sending a commit twice safe. |
+| An entry of a later commit under the same client id is in the log after the base | Rejected `Superseded` |
 | A later commit under the same client id has been answered or queued | Rejected `Superseded` |
 | The base is not an entry of this log | Rejected `UnknownBase` |
 | The base stopped being the head more than `max_base_age` ago (an hour by default) | Rejected `BaseTooOld` |
 | `max_queue` commits are waiting (64 by default) | `Busy`. The client sends it again. |
 | Otherwise | Queued |
 
-A base that is still the head has no age, however old it is. An idle partition never
-rejects a transaction for being slow.
+**The log is searched from the commit's base to the head**, so a commit sent again is
+found only on the base it was first sent on. `PartitionClient` and `resume` always send
+it so, since a `PendingCommit` keeps its base: then the commit's entry, and that of any
+later commit under its client id, comes after it. A search over many entries (a
+transaction left open for a million commits) goes on a million entries at a time, all of
+a partition's searches together, and the commit waits meanwhile. While `max_queue`
+commits wait for their searches, another whose search would wait is `Busy`, and the
+client sends it again.
+
+**The primary forgets a client id** it has not heard from in one to two `max_base_age`s
+(one to two hours by default), and the rejection it gave with it. A copy of a rejected
+commit that arrives later than that is looked at again: rule 3 of section 8 says never
+to send one.
+
+A base that is still the head has no age, however old it is, nor has one with the head's
+root. An idle partition never rejects a transaction for being slow. A base's age can come
+out up to a thousandth of `max_base_age` too young (3.6 seconds of an hour), never too
+old.
 
 **Evaluation.** Commits to one partition are evaluated one at a time, in the order they
 were queued. The worker runs the type's merge function on three trees: the base, the
@@ -311,8 +328,9 @@ The rules:
    `commit_id`. If the commit is in the log, the answer is its entry. If not, it is
    evaluated now.
 3. **After `resume` answers `Rejected`, never resume that commit again.** A rejection is
-   not recorded in the log, so a later `resume` could still add it. Throw away every
-   copy of the `PendingCommit` before making the changes again.
+   not recorded in the log, and the primary remembers it only for one to two
+   `max_base_age`s after it last heard from the client id, so a later `resume` could still
+   add it. Throw away every copy of the `PendingCommit` before making the changes again.
 4. **A `PendingCommit` lives in memory only.** If the process ends first, the outcome
    can be learned only by reading the data. Where that matters, make the change one
    whose presence can be checked, or one that is safe to make twice.

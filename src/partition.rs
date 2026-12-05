@@ -31,7 +31,7 @@ use std::time::Duration;
 use crate::block_store::{ClientConfig, ClusterBlockStore};
 use crate::btree::BTreeConfig;
 use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
-use crate::wire::{HeldPartition, Message, NodeId, Outcome, PartitionMeta, Time};
+use crate::wire::{HeldPartition, Message, NodeId, Outcome, PartitionMeta, RejectReason, Time};
 
 mod client;
 mod log;
@@ -50,15 +50,24 @@ pub use crate::wire::{CommitRejection, TreeCaps};
 
 use log::Log;
 #[cfg(test)]
-pub(crate) use log::read as read_log;
-pub(crate) use log::{LogFile, TEMPORARY_EXTENSION, read_file as read_log_file};
+pub(crate) use log::old_path;
+pub(crate) use log::{
+    LogFile, OLD_EXTENSION, TEMPORARY_EXTENSION, check_old_file, copy_old_file,
+    read_file as read_log_file,
+};
+#[cfg(test)]
+pub(crate) use log::{MoveStep, read as read_log};
 pub(crate) use log::{new_file as new_log_file, write_file as write_log_file};
-use replicate::Primary;
+use replicate::{Primary, Searched};
 
 /// The default of [`PartitionServerConfig::max_between`]: 4,096 entries, whose logs the
 /// table model's catch-up reads in about 3.7 seconds on the second machine
 /// (`docs/schema-change-plan.md`, step 1).
 pub const MAX_BETWEEN: usize = 4096;
+
+/// The default of [`PartitionServerConfig::log_tail`]: 8,192 entries, about 1 MB of a
+/// busy partition's in memory (`docs/commit-log-plan.md`, assumption 3).
+pub const LOG_TAIL: usize = 8192;
 
 /// Settings of a partition server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +93,10 @@ pub struct PartitionServerConfig {
     pub max_between: usize,
     /// The most entries in one `Append`.
     pub append_batch: usize,
+    /// How many entries a member keeps in memory and in its log file, at the least
+    /// (`docs/commit-log-plan.md`): once it holds twice as many, the committed entries
+    /// before the last `log_tail` move out to its old file, read from it when asked.
+    pub log_tail: usize,
     /// The memory budget of the worker's tree.
     pub worker_memory_budget: usize,
     /// The budget of the worker's block cache.
@@ -95,8 +108,8 @@ pub struct PartitionServerConfig {
 impl Default for PartitionServerConfig {
     /// A heartbeat and a retry a second, a synced log, bases up to an hour old, 64
     /// queued commits, 30 seconds a job, the roots of up to 4,096 entries between, 1024
-    /// entries an `Append`, and for the worker a 64 MiB tree, a 16 MiB cache and a
-    /// 5-second block timeout.
+    /// entries an `Append`, 8,192 entries kept in memory (up to 16,384), and for the
+    /// worker a 64 MiB tree, a 16 MiB cache and a 5-second block timeout.
     fn default() -> Self {
         Self {
             heartbeat_interval: Duration::from_secs(1),
@@ -107,6 +120,7 @@ impl Default for PartitionServerConfig {
             evaluate_timeout: Duration::from_secs(30),
             max_between: MAX_BETWEEN,
             append_batch: 1024,
+            log_tail: LOG_TAIL,
             worker_memory_budget: 64 << 20,
             worker_cache_budget: 16 << 20,
             worker_request_timeout: Duration::from_secs(5),
@@ -126,6 +140,9 @@ impl PartitionServerConfig {
         }
         if self.max_queue == 0 {
             return Err("max_queue must be at least 1");
+        }
+        if self.log_tail == 0 {
+            return Err("log_tail must be at least 1");
         }
         // An `Evaluate` of that many roots, each 17 bytes, must fit in a frame.
         if self.max_between > (crate::wire::MAX_PAYLOAD - 128) / 17 {
@@ -168,6 +185,11 @@ struct Partition {
     promised_before: u64,
     /// Set while this server is the partition's primary.
     primary: Option<Primary>,
+    /// The entries this member knows to be committed, as the primary or from an
+    /// `Append`: the most that may move out. After a restart, its log's start.
+    committed: u64,
+    /// After a move that failed, when to try again.
+    move_after: Option<Time>,
 }
 
 /// One partition server.
@@ -240,8 +262,10 @@ impl<H: WorkerHost> PartitionServer<H> {
                 id,
                 Partition {
                     promised_before: log.promise(),
+                    committed: log.start(),
                     log,
                     primary: None,
+                    move_after: None,
                 },
             );
         }
@@ -275,9 +299,39 @@ impl<H: WorkerHost> PartitionServer<H> {
             .map(|p| p.epoch)
     }
 
-    /// The entries this server holds of a partition, for tests and tools.
+    /// The entries this server holds of a partition, those moved out to its old file
+    /// included, for tests and tools. `None` if it does not hold the partition or
+    /// cannot read them.
     pub fn log_entries(&self, partition_id: u64) -> Option<Vec<crate::wire::LogEntry>> {
-        Some(self.partitions.get(&partition_id)?.log.entries().to_vec())
+        let log = &self.partitions.get(&partition_id)?.log;
+        log.read_entries(1, log.len()).ok()
+    }
+
+    /// The last entry this server has moved out of a partition's log, for tests.
+    #[cfg(test)]
+    pub(crate) fn log_start(&self, partition_id: u64) -> Option<u64> {
+        Some(self.partitions.get(&partition_id)?.log.start())
+    }
+
+    /// Marks a partition's log failed, as a move that failed after its rename does, for
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn fail_log(&mut self, partition_id: u64) {
+        if let Some(p) = self.partitions.get_mut(&partition_id) {
+            p.log.fail();
+        }
+    }
+
+    /// How many clients this server, as a partition's primary, remembers, for tests.
+    #[cfg(test)]
+    pub(crate) fn clients_remembered(&self, partition_id: u64) -> Option<usize> {
+        Some(
+            self.partitions
+                .get(&partition_id)?
+                .primary
+                .as_ref()?
+                .clients_remembered(),
+        )
     }
 
     fn log_path(&self, partition_id: u64) -> PathBuf {
@@ -334,6 +388,8 @@ impl<H: WorkerHost> PartitionServer<H> {
                     log,
                     promised_before: 0,
                     primary: None,
+                    committed: 0,
+                    move_after: None,
                 },
             );
         }
@@ -375,11 +431,15 @@ impl<H: WorkerHost> PartitionServer<H> {
         }
     }
 
+    /// An entry that cannot be read from the old file is answered `Rejected` with
+    /// `Io`, which the client takes as `Unavailable`.
     fn on_get_entry(&self, partition_id: u64, index: u64) -> Message {
         match self.ready_primary(partition_id) {
-            Ok((p, primary)) if index <= primary.commit => Message::Entry {
-                index,
-                root: p.log.root_at(index),
+            Ok((p, primary)) if index <= primary.commit => match p.log.read_root(index) {
+                Ok(root) => Message::Entry { index, root },
+                Err(_) => Message::Rejected {
+                    reason: RejectReason::Io,
+                },
             },
             Ok(_) => Message::NotFound,
             Err(reply) => *reply,
@@ -401,7 +461,9 @@ impl<H: WorkerHost> PartitionServer<H> {
         Ok((p, primary))
     }
 
-    /// Handles a `Commit`, with the checks of section 4 in their order.
+    /// Handles a `Commit`, with the checks of section 4 in their order, but the second
+    /// (already committed), which is a search of the log from the commit's base
+    /// (`docs/commit-log-plan.md`, section 5) and comes after the fourth.
     fn on_commit(&mut self, request: Commit, now: Time, out: &mut Outbox) {
         let Some(p) = self.partitions.get_mut(&request.partition_id) else {
             out.send(request.client, request.request_id, Message::NotPrimary);
@@ -420,61 +482,163 @@ impl<H: WorkerHost> PartitionServer<H> {
             out.send(request.client, request.request_id, Message::NotReady);
             return;
         }
-        // 2. Already committed, anywhere in the log.
-        if let Some(&index) = primary.committed_ids.get(&request.commit_id) {
-            let root = p.log.root_at(index);
-            out.send(
-                request.client,
-                request.request_id,
-                Message::Committed { index, root },
-            );
-            return;
-        }
-        // 3. A seq this primary has given a final answer for: that answer again.
-        let (client_id, seq) = split_commit_id(request.commit_id);
-        if let Some((answered, answer)) = primary.answers.get(&client_id)
-            && seq == *answered
-        {
+        // 3. A seq this primary has given a final rejection for, while it remembers the
+        // client: that answer again.
+        if let Some(answer) = primary.rejection_of(request.commit_id) {
             out.send(request.client, request.request_id, answer.clone());
             return;
         }
-        // 4. Queued, being evaluated, or appended and not yet committed: the answer
-        // will come, to the latest request.
+        // 4. Queued, being evaluated, appended and not yet committed, or searched for:
+        // the answer will come, to the latest request.
         if let Some(waiting) = primary.find_waiting(request.commit_id) {
             waiting.client = request.client;
             waiting.request_id = request.request_id;
             return;
         }
+        primary.heard(request.commit_id, false, now);
+        // 5, first. A base that is an entry of this log, read from the old file if it
+        // has moved out. A commit on one that cannot be read is worth sending again.
+        let head = primary.commit;
+        let base_root = if request.base_index <= head {
+            match p.log.read_root(request.base_index) {
+                Ok(root) => Some(root),
+                Err(_) => {
+                    primary.reject(&p.log, &request, CommitRejection::Unavailable, now, out);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if base_root != Some(request.base_root) {
+            // Nothing can have been added on a base that is not in the log.
+            return self.after_search(request, false, now, out);
+        }
+        // 2. Already committed: an entry of its client after its base with its seq or a
+        // later one. A commit is sent again on the base it was first sent on, so its
+        // entry, and any later one of its client, comes after it.
+        let from = request.base_index + 1;
+        let budget = primary.search_budget;
+        self.search_from(request, from, budget, now, out);
+    }
+
+    /// Searches the log for `commit`'s entry from `from` to the head, reading at most
+    /// `budget` entries, which it takes from the primary's budget for this tick. What
+    /// it finds answers the commit; reaching the head goes on to the checks after the
+    /// search; otherwise the commit waits for the next piece, in `tick`, or is `Busy`
+    /// if `max_queue` commits wait for theirs already.
+    fn search_from(&mut self, commit: Commit, from: u64, budget: u64, now: Time, out: &mut Outbox) {
+        let max_queue = self.config.max_queue;
+        let p = self
+            .partitions
+            .get_mut(&commit.partition_id)
+            .expect("its primary searches");
+        let primary = p.primary.as_mut().expect("its primary searches");
+        let to = primary.commit;
+        let searched = replicate::search(&p.log, commit.commit_id, from, to, budget);
+        let read = match searched {
+            Ok(Searched::Found(entry)) => entry.index + 1 - from,
+            Ok(Searched::Nothing) => (to + 1).saturating_sub(from),
+            Ok(Searched::Stopped(next)) => next - from,
+            Err(_) => 0,
+        };
+        primary.search_budget = primary.search_budget.saturating_sub(read);
+        match searched {
+            Ok(Searched::Found(entry)) if entry.commit_id == commit.commit_id => {
+                let answer = Message::Committed {
+                    index: entry.index,
+                    root: entry.root,
+                };
+                out.send(commit.client, commit.request_id, answer);
+            }
+            // A later commit of its client: this one was never added, since a client's
+            // seqs only rise along the log.
+            Ok(Searched::Found(_)) => {
+                primary.reject(&p.log, &commit, CommitRejection::Superseded, now, out);
+            }
+            Ok(Searched::Nothing) => self.after_search(commit, true, now, out),
+            // In `tick` the searches were taken out, so one already waiting always has
+            // room again; one begun on arrival finds none past `max_queue`.
+            Ok(Searched::Stopped(next)) if primary.searches.len() < max_queue => {
+                primary.searches.push((commit, next));
+            }
+            Ok(Searched::Stopped(_)) => {
+                primary.reject(&p.log, &commit, CommitRejection::Busy, now, out);
+            }
+            Err(_) => primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out),
+        }
+    }
+
+    /// Gives the primary a new budget of `SEARCH_PIECE` entries for this tick, and goes
+    /// on with each search of the log the commits waiting for one have, to the head as
+    /// it is now, each its share of the budget. What is left is for searches begun on
+    /// arrival until the next tick.
+    fn drive_searches(&mut self, partition_id: u64, now: Time, out: &mut Outbox) {
+        let Some(primary) = self
+            .partitions
+            .get_mut(&partition_id)
+            .and_then(|p| p.primary.as_mut())
+        else {
+            return;
+        };
+        primary.search_budget = replicate::SEARCH_PIECE;
+        let searches = std::mem::take(&mut primary.searches);
+        let mut left = searches.len() as u64;
+        for (commit, next) in searches {
+            let Some(primary) = self
+                .partitions
+                .get_mut(&partition_id)
+                .and_then(|p| p.primary.as_mut())
+            else {
+                return;
+            };
+            let share = (primary.search_budget / left).max(1);
+            left -= 1;
+            self.search_from(commit, next, share, now, out);
+        }
+    }
+
+    /// The checks after the search of the log: a commit below one of its client this
+    /// primary has answered or queued, a base not in the log (`known` false), a base
+    /// out of date for too long and a full queue; then the commit is queued.
+    fn after_search(&mut self, request: Commit, known: bool, now: Time, out: &mut Outbox) {
+        let p = self
+            .partitions
+            .get_mut(&request.partition_id)
+            .expect("its primary checks it");
+        let primary = p.primary.as_mut().expect("its primary checks it");
         // 3, continued. Below a seq of the same client that this primary has answered
-        // or queued: not in the log (rule 2), not waiting (rule 4), and never evaluated,
-        // since it would be added after the later one. Superseded.
+        // or queued: not in the log after its base (rule 2), not waiting (rule 4), and
+        // never evaluated, since it would be added after the later one. Superseded.
+        let (client_id, seq) = split_commit_id(request.commit_id);
         if primary
             .latest_seq(client_id)
             .is_some_and(|latest| seq < latest)
         {
-            primary.reject(&p.log, &request, CommitRejection::Superseded, out);
+            primary.reject(&p.log, &request, CommitRejection::Superseded, now, out);
             return;
         }
         // 5. A base that is not an entry of this log.
-        let head = primary.commit;
-        if request.base_index > head || p.log.root_at(request.base_index) != request.base_root {
-            primary.reject(&p.log, &request, CommitRejection::UnknownBase, out);
+        if !known {
+            primary.reject(&p.log, &request, CommitRejection::UnknownBase, now, out);
             return;
         }
         // 6. A base out of date for too long.
-        if primary.base_age(request.base_index, now) > Some(self.config.max_base_age) {
-            primary.reject(&p.log, &request, CommitRejection::BaseTooOld, out);
+        let head_root = p.log.root_at(primary.commit);
+        if primary.base_age(request.base_index, request.base_root, head_root, now)
+            > Some(self.config.max_base_age)
+        {
+            primary.reject(&p.log, &request, CommitRejection::BaseTooOld, now, out);
             return;
         }
         // 7. A full queue.
         if primary.queue.len() >= self.config.max_queue {
-            primary.reject(&p.log, &request, CommitRejection::Busy, out);
+            primary.reject(&p.log, &request, CommitRejection::Busy, now, out);
             return;
         }
         // 8. Queued.
         let partition_id = request.partition_id;
-        let latest = primary.queued.entry(client_id).or_insert(seq);
-        *latest = (*latest).max(seq);
+        primary.heard(request.commit_id, true, now);
         primary.queue.push_back(request);
         self.drive_queue(partition_id, now, out);
     }
@@ -496,7 +660,12 @@ impl<H: WorkerHost> PartitionServer<H> {
         };
         primary.next_job += 1;
         let job = primary.next_job;
-        let evaluate = primary.evaluate_message(&p.log, &commit, job, self.config.max_between);
+        let Ok(evaluate) = primary.evaluate_message(&p.log, &commit, job, self.config.max_between)
+        else {
+            // The roots between its base and the head cannot be read from the old file.
+            primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out);
+            return self.drive_queue(partition_id, now, out);
+        };
         out.send(worker, job, evaluate);
         primary.current = Some(Current::Evaluating {
             commit,
@@ -536,12 +705,12 @@ impl<H: WorkerHost> PartitionServer<H> {
             Outcome::Accept => commit.root,
             Outcome::Merged(root) => root,
             Outcome::Reject(reason) => {
-                primary.reject(&p.log, &commit, reason, out);
+                primary.reject(&p.log, &commit, reason, now, out);
                 self.drive_queue(partition_id, now, out);
                 return;
             }
             Outcome::Failed => {
-                primary.reject(&p.log, &commit, CommitRejection::Unavailable, out);
+                primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out);
                 self.drive_queue(partition_id, now, out);
                 return;
             }
@@ -553,7 +722,7 @@ impl<H: WorkerHost> PartitionServer<H> {
             root,
         };
         if p.log.append(&[entry]).is_err() {
-            primary.reject(&p.log, &commit, CommitRejection::Unavailable, out);
+            primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out);
             self.drive_queue(partition_id, now, out);
             return;
         }
@@ -599,16 +768,46 @@ impl<H: WorkerHost> PartitionServer<H> {
                 .expect("checked above");
             let primary = p.primary.as_mut().expect("checked above");
             primary.worker = Some(worker);
-            primary.reject(&p.log, &commit, CommitRejection::Unavailable, out);
+            primary.reject(&p.log, &commit, CommitRejection::Unavailable, now, out);
             self.drive_queue(partition_id, now, out);
         } else if now >= last_sent.after(retry) {
             *last_sent = now;
             let job = *job;
             let commit = commit.clone();
+            // Not sent this time if the roots cannot be read: the worker's time limit
+            // ends the job if they never can.
             let evaluate = primary.evaluate_message(&p.log, &commit, job, self.config.max_between);
-            if let Some(worker) = primary.worker {
+            if let (Some(worker), Ok(evaluate)) = (primary.worker, evaluate) {
                 out.send(worker, job, evaluate);
             }
+        }
+    }
+
+    /// Moves the committed entries before the last `log_tail` of each log that holds
+    /// twice that many out to its old file (`docs/commit-log-plan.md`, section 3). Its
+    /// syncs are made here. A move that fails is tried again after `retry_interval`,
+    /// unless it marked the log failed, which stops the server at its next sync point.
+    fn move_entries(&mut self, now: Time) {
+        let tail = self.config.log_tail as u64;
+        for p in self.partitions.values_mut() {
+            // A `log_tail` past any log's length moves nothing.
+            if (p.log.entries().len() as u64) < tail.saturating_mul(2)
+                || p.move_after.is_some_and(|t| now < t)
+            {
+                continue;
+            }
+            // A primary moves by its own commit point alone, which starts at the log's
+            // start and walks the entries in memory from there: what it knew as a
+            // replica may be ahead of it until its no-op entry is committed.
+            let committed = p.primary.as_ref().map_or(p.committed, |pr| pr.commit);
+            let upto = committed.min(p.log.len() - tail);
+            if upto <= p.log.start() {
+                continue;
+            }
+            p.move_after = match p.log.move_out(upto) {
+                Ok(()) => None,
+                Err(_) => Some(now.after(self.config.retry_interval)),
+            };
         }
     }
 
@@ -621,13 +820,15 @@ impl<H: WorkerHost> PartitionServer<H> {
         let Some(primary) = p.primary.take() else {
             return;
         };
+        p.committed = p.committed.max(primary.commit);
         if let Some(worker) = primary.worker {
             self.host.stop(worker);
         }
         let current = primary.current.map(|c| match c {
             Current::Evaluating { commit, .. } | Current::Appended { commit, .. } => commit,
         });
-        for commit in current.into_iter().chain(primary.queue) {
+        let searched = primary.searches.into_iter().map(|(commit, _)| commit);
+        for commit in current.into_iter().chain(primary.queue).chain(searched) {
             out.send(commit.client, commit.request_id, Message::NotPrimary);
         }
     }
@@ -669,6 +870,13 @@ pub(crate) fn append_to_log(path: &Path, entries: &[crate::wire::LogEntry]) -> i
 #[cfg(test)]
 pub(crate) fn cut_log(path: &Path, length: u64) -> io::Result<()> {
     Log::open(path, false)?.replace_from(length, &[])
+}
+
+/// Moves the entries of the log file at `path` up to `upto` out to its old file, as a
+/// member does once they are committed, stopping after `step`.
+#[cfg(test)]
+pub(crate) fn move_log(path: &Path, upto: u64, step: MoveStep) -> io::Result<()> {
+    Log::open(path, false)?.move_until(upto, step)
 }
 
 /// The partition id in a path named like a log file with `extension`, if it is one.
@@ -733,6 +941,13 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
     /// `Append` a primary sends, so no member counts an entry before the primary has
     /// it on disk.
     fn begin_sync(&mut self) -> io::Result<Option<SyncJob>> {
+        // A log whose sync failed, in a move or at a sync's end, is never trusted
+        // again, even with nothing left to sync: the service stops.
+        if let Some((id, _)) = self.partitions.iter().find(|(_, p)| p.log.failed()) {
+            return Err(io::Error::other(format!(
+                "partition {id}: a sync of its log failed"
+            )));
+        }
         let mut files = Vec::new();
         for (&id, partition) in &mut self.partitions {
             if let Some(handle) = partition.log.begin_sync() {
@@ -820,10 +1035,17 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 epoch,
                 from: first,
                 previous_epoch,
+                commit,
                 entries,
             } => {
-                let reply =
-                    self.on_append(partition_id, epoch, first, previous_epoch, &entries, out);
+                let reply = self.on_append(
+                    partition_id,
+                    epoch,
+                    (first, previous_epoch),
+                    commit,
+                    &entries,
+                    out,
+                );
                 if let Some(reply) = reply {
                     out.send(from, request_id, reply);
                 }
@@ -916,7 +1138,16 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
             self.drive_replicas(partition_id, now, out);
             self.drive_worker(partition_id, now, out);
             self.drive_queue(partition_id, now, out);
+            self.drive_searches(partition_id, now, out);
+            if let Some(primary) = self
+                .partitions
+                .get_mut(&partition_id)
+                .and_then(|p| p.primary.as_mut())
+            {
+                primary.forget(self.config.max_base_age, now);
+            }
         }
+        self.move_entries(now);
     }
 }
 

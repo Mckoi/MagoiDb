@@ -883,9 +883,10 @@ fn a_commit_below_a_queued_one_is_superseded() {
     assert_eq!(net.log(0, pid).len(), 3);
 }
 
-/// A new primary learns each client's latest commit from the log. An earlier commit
-/// of that client, never added, is resumed at it after a change of primary: it is
-/// superseded, not evaluated, though it is built on the head.
+/// A new primary finds a client's later commit in the log. An earlier commit of that
+/// client, never added, is resumed at it after a change of primary, on the base it was
+/// first sent on: it is superseded, not evaluated, though its base is still the head's
+/// root.
 #[test]
 fn a_new_primary_supersedes_a_commit_below_the_clients_latest_in_the_log() {
     let mut net = Net::new("superseded_after_failover", 3, sim_partition_config());
@@ -907,7 +908,7 @@ fn a_new_primary_supersedes_a_commit_below_the_clients_latest_in_the_log() {
     let primary = primary.expect("a primary");
     let i = (0..3).find(|&i| p(i) == primary).unwrap();
     let head = net.log(i, pid).len() as u64;
-    let c1 = net.send(primary, commit(pid, epoch, 1, (head, Some(77)), 78));
+    let c1 = net.send(primary, commit(pid, epoch, 1, (1, None), 78));
     net.run(300);
     assert_eq!(
         net.replies(c1),
@@ -1115,4 +1116,450 @@ fn a_damaged_log_stops_the_server_from_starting() {
     std::fs::write(&path, &whole).unwrap();
     net.start(2);
     assert_eq!(net.log(2, pid), net.log(0, pid));
+}
+
+/// A commit with id `seq` of client `client`, proposing `root` on the entry `base`.
+fn commit_of(
+    partition_id: u64,
+    epoch: u64,
+    (client, seq): (u64, u32),
+    base: (u64, Option<u128>),
+    root: Option<u128>,
+) -> Message {
+    Message::Commit {
+        partition_id,
+        epoch,
+        commit_id: (client << 32) | u64::from(seq),
+        base_index: base.0,
+        base_root: base.1,
+        root,
+    }
+}
+
+/// Sends `message` to `to`, runs for `ms`, and returns the one reply.
+fn answer(net: &mut Net, to: NodeId, message: Message, ms: u64) -> Message {
+    let id = net.send(to, message);
+    net.run(ms);
+    match net.replies(id).as_slice() {
+        [reply] => reply.clone(),
+        other => panic!("replies {other:?}"),
+    }
+}
+
+/// The entry a `Committed` reply names.
+fn committed(reply: Message) -> (u64, Option<u128>) {
+    match reply {
+        Message::Committed { index, root } => (index, root),
+        other => panic!("not committed: {other:?}"),
+    }
+}
+
+fn rejected(reply: &Message) -> Option<CommitRejection> {
+    match reply {
+        Message::CommitRejected { reason, .. } => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+/// P0's `Append`s are all lost, so nothing it adds is committed. Restarted each time,
+/// it is chosen again, as the most advanced member, in five epochs, and begins each
+/// with a no-op entry: its log holds twice `log_tail` (4 here), and none of those
+/// entries moves out, since none is known to be committed. Then it stops, another
+/// member is chosen and commits, and started again P0 takes that member's entries in
+/// place of its own. Had it moved them out, it could not have.
+#[test]
+fn uncommitted_entries_stay_in_the_log() {
+    let mut net = Net::new("uncommitted_stay", 3, sim_partition_config());
+    let pid = net.create();
+    let mut head = (1, None);
+    for n in 1..=2 {
+        head = committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (7, n), head, Some(70 + u128::from(n))),
+            300,
+        ));
+    }
+    let appends =
+        |from: NodeId, _: NodeId, m: &Message| from == p(0) && matches!(m, Message::Append { .. });
+    for round in 0..5 {
+        net.stop(0);
+        net.start(0);
+        net.run_losing(1000, appends);
+        let (_, epoch, primary) = net.locate();
+        assert_eq!((epoch, primary), (2 + round, Some(p(0))), "round {round}");
+    }
+    let log = net.log(0, pid);
+    assert_eq!(epochs(&log), [1, 1, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(net.server(0).log_start(pid), Some(0));
+
+    net.stop(0);
+    net.run(1600);
+    let (_, epoch, primary) = net.locate();
+    let primary = primary.expect("a primary");
+    assert_ne!(primary, p(0));
+    let i = (0..3).find(|&i| p(i) == primary).unwrap();
+    let base = net.log(i, pid).len() as u64;
+    committed(answer(
+        &mut net,
+        primary,
+        commit_of(pid, epoch, (7, 3), (base, head.1), Some(73)),
+        300,
+    ));
+    net.start(0);
+    net.run(2000);
+    assert_eq!(net.log(0, pid), net.log(i, pid));
+    assert_eq!(epochs(&net.log(0, pid)), [1, 1, 1, epoch, epoch]);
+}
+
+/// P2 is down while twelve commits are added, and the other two members move most of
+/// them out to their old files: the primary as it commits them, the replica once its
+/// `Append`s tell it they are committed. Started again, P2 is sent them from the
+/// primary's old file, and holds the same log.
+#[test]
+fn a_replica_down_while_its_entries_moved_out_catches_up() {
+    let mut net = Net::new("replica_behind_moves", 3, sim_partition_config());
+    let pid = net.create();
+    net.stop(2);
+    let mut head = (1, None);
+    for n in 1..=12 {
+        head = committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (7, n), head, Some(u128::from(n))),
+            100,
+        ));
+    }
+    assert_eq!(head.0, 13);
+    net.run(200);
+    for i in 0..2 {
+        let start = net.server(i).log_start(pid).unwrap();
+        assert!((5..=9).contains(&start), "P{i}: {start}");
+    }
+    net.start(2);
+    net.run(2000);
+    let log = net.log(0, pid);
+    assert_eq!(log.len(), 13);
+    assert_eq!(net.log(2, pid), log);
+    assert_eq!(net.log(1, pid), log);
+}
+
+/// Commit 5 of client 7 is the entry 22, and ten more come after it, so that it has
+/// moved out to the old file. Sent again on the base it was first sent on, it is found
+/// there: the search reads 16 entries at a time in tests, so it ends in a tick, and a
+/// copy sent meanwhile waits with it and gets the answer. An earlier commit of client
+/// 7, never added, is superseded. After a change of primary, the new primary finds
+/// it in its own old file.
+#[test]
+fn a_commit_sent_again_is_found_among_the_old_entries() {
+    let mut net = Net::new("found_in_old", 3, sim_partition_config());
+    let pid = net.create();
+    let first = (1, None);
+    // Twenty commits of client 8 that leave the root as it is, so that client 7's base
+    // is still the head's root.
+    for n in 1..=20 {
+        committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (8, n), first, None),
+            100,
+        ));
+    }
+    let sent = commit_of(pid, 1, (7, 5), first, Some(77));
+    let entry = committed(answer(&mut net, p(0), sent.clone(), 100));
+    assert_eq!(entry, (22, Some(77)));
+    for n in 21..=30 {
+        committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (8, n), entry, Some(77)),
+            100,
+        ));
+    }
+    net.run(200);
+    assert!(net.server(0).log_start(pid).unwrap() > 22);
+
+    let again = net.send(p(0), sent.clone());
+    let at_p0 = |_: NodeId, to: NodeId, _: &Message| to == p(0) || to == CLIENT;
+    net.deliver(at_p0);
+    assert!(net.replies(again).is_empty(), "a search of several pieces");
+    let copy = net.send(p(0), sent.clone());
+    net.deliver(at_p0);
+    assert!(net.replies(copy).is_empty());
+    net.tick(25);
+    net.deliver(at_p0);
+    assert_eq!(
+        net.replies(copy),
+        [Message::Committed {
+            index: 22,
+            root: Some(77)
+        }]
+    );
+    assert!(net.replies(again).is_empty());
+    let earlier = answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (7, 3), first, Some(73)),
+        100,
+    );
+    assert_eq!(rejected(&earlier), Some(CommitRejection::Superseded));
+
+    net.stop(0);
+    net.run(1600);
+    let (_, epoch, primary) = net.locate();
+    let primary = primary.expect("a primary");
+    let i = (0..3).find(|&i| p(i) == primary).unwrap();
+    assert!(net.server(i).log_start(pid).unwrap() > 22);
+    let sent = commit_of(pid, epoch, (7, 5), first, Some(77));
+    assert_eq!(committed(answer(&mut net, primary, sent, 300)), entry);
+    let earlier = commit_of(pid, epoch, (7, 4), first, Some(74));
+    let earlier = answer(&mut net, primary, earlier, 300);
+    assert_eq!(rejected(&earlier), Some(CommitRejection::Superseded));
+}
+
+/// A client not heard from in one to two `max_base_age`s (5 seconds here) is forgotten.
+/// Its last commit, sent again, is still found in the log, and an earlier one, never
+/// added, is still superseded, though its base is too old by then.
+#[test]
+fn a_client_forgotten_is_still_answered_from_the_log() {
+    let mut net = Net::new("client_forgotten", 1, sim_partition_config());
+    let pid = net.create();
+    let first = (1, None);
+    let sent = commit_of(pid, 1, (7, 2), first, Some(77));
+    assert_eq!(
+        committed(answer(&mut net, p(0), sent.clone(), 100)),
+        (2, Some(77))
+    );
+    assert_eq!(net.server(0).clients_remembered(pid), Some(1));
+    net.run(4000);
+    assert_eq!(net.server(0).clients_remembered(pid), Some(1));
+    net.run(7000);
+    assert_eq!(net.server(0).clients_remembered(pid), Some(0));
+    assert_eq!(committed(answer(&mut net, p(0), sent, 100)), (2, Some(77)));
+    let earlier = answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (7, 1), first, Some(71)),
+        100,
+    );
+    assert_eq!(rejected(&earlier), Some(CommitRejection::Superseded));
+    // Another commit on that base is too old.
+    let other = answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (9, 1), first, Some(91)),
+        100,
+    );
+    assert_eq!(rejected(&other), Some(CommitRejection::BaseTooOld));
+}
+
+/// An entry of the old file damaged on the only member: reading that version is
+/// answered `Rejected` with `Io`, which a client takes as unavailable, and so is a
+/// commit on it, which is worth sending again. Every other version reads, and a commit
+/// on the head is added.
+#[test]
+fn an_old_entry_that_cannot_be_read_costs_that_version_alone() {
+    let mut net = Net::new("old_entry_damaged", 1, sim_partition_config());
+    let pid = net.create();
+    let mut heads = vec![(1, None)];
+    for n in 1..=12 {
+        let head = *heads.last().unwrap();
+        heads.push(committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (7, n), head, Some(u128::from(n))),
+            100,
+        )));
+    }
+    assert!(net.server(0).log_start(pid).unwrap() > 4);
+    let old = net.dir.sub("partition-0").join(format!("{pid:016x}.old"));
+    let mut bytes = std::fs::read(&old).unwrap();
+    bytes[3 * 45 + 20] ^= 4;
+    std::fs::write(&old, &bytes).unwrap();
+    let get = |net: &mut Net, index: u64| {
+        answer(
+            net,
+            p(0),
+            Message::GetEntry {
+                partition_id: pid,
+                index,
+            },
+            50,
+        )
+    };
+    assert_eq!(
+        get(&mut net, 4),
+        Message::Rejected {
+            reason: crate::wire::RejectReason::Io
+        }
+    );
+    for (index, root) in heads.iter().filter(|(index, _)| *index != 4) {
+        assert_eq!(
+            get(&mut net, *index),
+            Message::Entry {
+                index: *index,
+                root: *root
+            }
+        );
+    }
+    let on_it = answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (9, 1), heads[3], Some(91)),
+        100,
+    );
+    assert_eq!(rejected(&on_it), Some(CommitRejection::Unavailable));
+    let head = *heads.last().unwrap();
+    committed(answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (9, 2), head, Some(92)),
+        100,
+    ));
+}
+
+/// P1, a replica, knows every entry it holds is committed, and holds seven in memory,
+/// one short of a move (`log_tail` 4). Chosen primary, it adds its no-op entry, the
+/// eighth, and ticks while its `Append`s are lost. It moves nothing: a primary moves by
+/// its own commit point, which starts at its log's start until the no-op is committed.
+/// Moved by what it knew as a replica, the entries its commit point had still to walk
+/// were gone when the no-op was acknowledged, and the server panicked. Then it commits,
+/// and moves.
+#[test]
+fn a_new_primary_moves_nothing_past_its_own_commit_point() {
+    let mut net = Net::new("new_primary_moves", 3, sim_partition_config());
+    let pid = net.create();
+    let mut head = (1, None);
+    for n in 1..=10 {
+        head = committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (7, n), head, Some(u128::from(n))),
+            100,
+        ));
+    }
+    net.run(300);
+    assert_eq!(head.0, 11);
+    assert_eq!(net.server(1).log_start(pid), Some(4));
+    assert_eq!(net.log(1, pid).len(), 11);
+
+    net.stop(0);
+    let appends =
+        |from: NodeId, _: NodeId, m: &Message| from == p(1) && matches!(m, Message::Append { .. });
+    net.run_losing(1600, appends);
+    let (_, epoch, primary) = net.locate();
+    assert_eq!((epoch, primary), (2, Some(p(1))));
+    assert_eq!(net.log(1, pid).len(), 12, "the no-op entry");
+    assert_eq!(net.server(1).log_start(pid), Some(4), "nothing moved");
+
+    net.run(300);
+    let head = committed(answer(
+        &mut net,
+        p(1),
+        commit_of(pid, epoch, (7, 11), (12, head.1), Some(11)),
+        300,
+    ));
+    assert_eq!(head.0, 13);
+    // Moved once the no-op was committed: all but the last four of twelve.
+    assert_eq!(net.server(1).log_start(pid), Some(8));
+    assert_eq!(net.log(2, pid), net.log(1, pid));
+}
+
+/// A log marked failed, as a move that failed after its rename leaves it, stops the
+/// server at the next sync point, though nothing is left to sync: its held messages
+/// are dropped, and nothing more is answered.
+#[test]
+fn a_log_marked_failed_stops_the_server_at_the_next_sync() {
+    let mut net = Net::new("log_marked_failed", 1, sim_partition_config());
+    let pid = net.create();
+    let server = net.servers[0].as_mut().unwrap();
+    assert!(server.begin_sync().unwrap().is_none(), "nothing to sync");
+    server.fail_log(pid);
+    let err = server.begin_sync().unwrap_err();
+    assert!(err.to_string().contains("sync of its log failed"), "{err}");
+}
+
+/// Searches waiting for the next tick are as many as `max_queue` at most (2 here): a
+/// third commit whose search would wait is `Busy`. The two share each tick's budget of
+/// 16 entries, 8 each, so the first, 24 entries from the head, is still searching
+/// after two ticks; with a whole budget each it would have ended. Both then find
+/// nothing of theirs, and are added.
+#[test]
+fn searches_waiting_are_bounded_and_share_each_tick() {
+    let config = PartitionServerConfig {
+        max_queue: 2,
+        ..sim_partition_config()
+    };
+    let mut net = Net::new("searches_bounded", 1, config);
+    let pid = net.create();
+    let first = (1, None);
+    // Commits of clients 7 and 8 on the first entry, then forty that keep the root.
+    committed(answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (7, 1), first, None),
+        100,
+    ));
+    let c8 = committed(answer(
+        &mut net,
+        p(0),
+        commit_of(pid, 1, (8, 1), first, None),
+        100,
+    ));
+    for n in 1..=40 {
+        committed(answer(
+            &mut net,
+            p(0),
+            commit_of(pid, 1, (9, n), first, None),
+            100,
+        ));
+    }
+    // Each on a base 40 entries from the head, so that no search ends on arrival. The
+    // first takes the tick's budget, the second waits with none, and the third finds
+    // no room. Delivered to the worker too, so that a search that ends is answered.
+    let at_p0 = |_: NodeId, to: NodeId, _: &Message| to == p(0) || to.0 >= 1 << 32 || to == CLIENT;
+    let base = (c8.0, None);
+    let again = |net: &mut Net, client: u64| {
+        let id = net.send(p(0), commit_of(pid, 1, (client, 2), base, None));
+        net.deliver(at_p0);
+        id
+    };
+    let a = again(&mut net, 7);
+    let b = again(&mut net, 8);
+    let busy = again(&mut net, 10);
+    assert!(net.replies(a).is_empty() && net.replies(b).is_empty());
+    assert_eq!(
+        net.replies(busy).iter().map(rejected).collect::<Vec<_>>(),
+        [Some(CommitRejection::Busy)]
+    );
+    for _ in 0..2 {
+        net.tick(25);
+        net.deliver(at_p0);
+    }
+    assert!(net.replies(a).is_empty() && net.replies(b).is_empty());
+    net.run(300);
+    // Nothing of theirs after the base: evaluated on it, the head's root, and added.
+    for id in [a, b] {
+        assert!(
+            matches!(net.replies(id).as_slice(), [Message::Committed { .. }]),
+            "{:?}",
+            net.replies(id)
+        );
+    }
+}
+
+/// A client that only sends commits found in the log, or rejected `Busy`, is not
+/// remembered: only one with something answered or queued changes an answer.
+#[test]
+fn a_client_with_nothing_queued_or_rejected_is_not_remembered() {
+    let mut net = Net::new("client_not_remembered", 1, sim_partition_config());
+    let pid = net.create();
+    let first = (1, None);
+    let sent = commit_of(pid, 1, (7, 1), first, Some(77));
+    committed(answer(&mut net, p(0), sent.clone(), 100));
+    net.run(11_000);
+    assert_eq!(net.server(0).clients_remembered(pid), Some(0));
+    // Sent again, found in the log: still none.
+    committed(answer(&mut net, p(0), sent, 100));
+    assert_eq!(net.server(0).clients_remembered(pid), Some(0));
 }

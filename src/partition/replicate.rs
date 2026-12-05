@@ -9,12 +9,23 @@
 //! begins its epoch with a no-op entry, and answers `NotReady` until that is committed.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io;
+use std::time::Duration;
 
-use super::log::Log;
+use super::log::{Log, OLD_PIECE};
 use super::{Commit, Current, PartitionServer, WorkerHost, split_commit_id};
 use crate::lookup::majority;
 use crate::service::Outbox;
-use crate::wire::{CommitRejection, LogEntry, Message, NodeId, PartitionMeta, Time};
+use crate::wire::{CommitRejection, LogEntry, Message, NodeId, PartitionMeta, Time, millis};
+
+/// The most entries the searches for commits sent again read in one tick, all of them
+/// together (`docs/commit-log-plan.md`, section 5): a million, some 8 ms from the old
+/// file. Tests take a few, so that a search of several pieces runs.
+pub(super) const SEARCH_PIECE: u64 = if cfg!(test) { 16 } else { 1_000_000 };
+
+/// How many spans `max_base_age` is cut into for the times entries were committed: a
+/// base's age can come out up to one span too young.
+const SPANS: u64 = 1000;
 
 /// What a primary keeps, in memory only.
 #[derive(Debug)]
@@ -30,21 +41,132 @@ pub(super) struct Primary {
     pub(super) worker: Option<NodeId>,
     pub(super) queue: VecDeque<Commit>,
     pub(super) current: Option<Current>,
-    /// The index of each committed entry that carries a commit id.
-    pub(super) committed_ids: HashMap<u64, u64>,
-    /// For each client, the last seq given a final answer, and that answer. Every
-    /// committed entry counts as its commit's answer, also one an earlier primary added,
-    /// so a new primary knows each client's latest commit in the log.
-    pub(super) answers: HashMap<u32, (u32, Message)>,
-    /// For each client, the highest seq queued here. With `answers` it is the seq below
-    /// which a commit is superseded, also when the later commit was dropped without a
-    /// final answer (`Unavailable`).
-    pub(super) queued: HashMap<u32, u32>,
-    /// Each committed entry whose root differs from the one before it, with the time
-    /// it was committed. Entries from before this primary took over count as committed
-    /// when it did.
-    changes: Vec<(u64, Time)>,
+    /// Commits whose search of the log goes on in `tick`, each with the next entry it
+    /// reads, at most `max_queue` of them. Each counts as waiting meanwhile.
+    pub(super) searches: Vec<(Commit, u64)>,
+    /// What searches may still read until the next tick, which gives them
+    /// `SEARCH_PIECE` again.
+    pub(super) search_budget: u64,
+    /// Each client heard from in the last one to two `max_base_age`s.
+    clients: HashMap<u32, Client>,
+    /// When the clients not heard from were last forgotten.
+    forgot: Time,
+    /// When entries whose roots differ from the ones before them were committed.
+    changes: Changes,
     pub(super) next_job: u64,
+}
+
+/// What a primary keeps of one client.
+#[derive(Debug)]
+struct Client {
+    /// The highest seq given a final answer or queued here: the seq below which a commit
+    /// is superseded, also when the later commit was dropped without a final answer
+    /// (`Unavailable`).
+    latest: u32,
+    /// The last final rejection, with its seq, given again to a commit sent again.
+    /// Boxed: few clients have one, and a `Message` is as large as an `Evaluate`.
+    rejection: Option<Box<(u32, Message)>>,
+    /// When a commit of it last arrived, was queued or was rejected.
+    heard: Time,
+}
+
+/// When each entry whose root differs from the one before it was committed, for a base's
+/// age, in at most about `SPANS` times (`docs/commit-log-plan.md`, section 5). For each
+/// span of `max_base_age / SPANS` it keeps the last such entry committed in it, with its
+/// time, so that a base's age comes out up to one span too young, never too old. Of those
+/// older than `max_base_age` it keeps the last, so that a base before it still reads as
+/// too old.
+#[derive(Debug)]
+struct Changes {
+    kept: VecDeque<(u64, Time)>,
+    /// The span, in milliseconds.
+    span: u64,
+    max_age: Duration,
+}
+
+impl Changes {
+    fn new(max_age: Duration) -> Self {
+        Self {
+            kept: VecDeque::new(),
+            span: (millis(max_age) / SPANS).max(1),
+            max_age,
+        }
+    }
+
+    /// The entry at `index` was committed at `at`, and its root differs from the one
+    /// before it. `at` never goes down.
+    fn push(&mut self, index: u64, at: Time) {
+        match self.kept.back_mut() {
+            Some(last) if last.1.0 / self.span == at.0 / self.span => *last = (index, at),
+            _ => self.kept.push_back((index, at)),
+        }
+        // Older than `max_age`, but the last of those.
+        while self.kept.len() >= 2 && at.since(self.kept[1].1) > self.max_age {
+            self.kept.pop_front();
+        }
+    }
+
+    /// How long ago the first entry after `base` with another root was committed, as
+    /// the kept times tell it.
+    fn age(&self, base: u64, now: Time) -> Option<Duration> {
+        let i = self.kept.partition_point(|&(index, _)| index <= base);
+        self.kept.get(i).map(|&(_, at)| now.since(at))
+    }
+}
+
+/// What a search of the log for a commit found (`docs/commit-log-plan.md`, section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Searched {
+    /// The entry of a commit of its client with its seq, or a later one.
+    Found(LogEntry),
+    /// Neither, up to the head.
+    Nothing,
+    /// Read so far, up to the entry before this one.
+    Stopped(u64),
+}
+
+/// Reads entries `from..=to` of `log`, no more than `budget` of them (none for 0), for
+/// an entry of `commit_id`'s client with its seq or a later one. Those moved out are
+/// read from the old file a piece at a time.
+pub(super) fn search(
+    log: &Log,
+    commit_id: u64,
+    from: u64,
+    to: u64,
+    budget: u64,
+) -> io::Result<Searched> {
+    let (client, seq) = split_commit_id(commit_id);
+    let matches = |e: &LogEntry| {
+        let (c, s) = split_commit_id(e.commit_id);
+        !e.is_no_op() && c == client && s >= seq
+    };
+    if from > to {
+        return Ok(Searched::Nothing);
+    }
+    if budget == 0 {
+        return Ok(Searched::Stopped(from));
+    }
+    let end = to.min(from.saturating_add(budget - 1));
+    let mut index = from;
+    while index <= end && index <= log.start() {
+        let last = end.min(log.start()).min(index + OLD_PIECE - 1);
+        if let Some(entry) = log.read_entries(index, last)?.into_iter().find(matches) {
+            return Ok(Searched::Found(entry));
+        }
+        index = last + 1;
+    }
+    while index <= end {
+        let entry = log.entry(index).expect("entries up to the head exist");
+        if matches(entry) {
+            return Ok(Searched::Found(*entry));
+        }
+        index += 1;
+    }
+    Ok(if end < to {
+        Searched::Stopped(end + 1)
+    } else {
+        Searched::Nothing
+    })
 }
 
 /// What the primary knows of one replica.
@@ -63,23 +185,83 @@ impl Primary {
         self.commit >= self.noop
     }
 
-    /// The commit with this id, if it is queued, being evaluated, or appended and not
-    /// yet committed.
-    pub(super) fn find_waiting(&mut self, commit_id: u64) -> Option<&mut Commit> {
+    /// The commits waiting: being evaluated or appended and not yet committed, queued,
+    /// or searched for in the log.
+    fn waiting(&mut self) -> impl Iterator<Item = &mut Commit> {
         let current = self.current.as_mut().map(|c| match c {
             Current::Evaluating { commit, .. } | Current::Appended { commit, .. } => commit,
         });
         current
             .into_iter()
             .chain(self.queue.iter_mut())
-            .find(|c| c.commit_id == commit_id)
+            .chain(self.searches.iter_mut().map(|(commit, _)| commit))
+    }
+
+    /// The commit with this id, if it is waiting.
+    pub(super) fn find_waiting(&mut self, commit_id: u64) -> Option<&mut Commit> {
+        self.waiting().find(|c| c.commit_id == commit_id)
+    }
+
+    /// How many clients this primary remembers.
+    #[cfg(test)]
+    pub(super) fn clients_remembered(&self) -> usize {
+        self.clients.len()
     }
 
     /// The highest seq of `client_id` this primary has given a final answer for or
-    /// queued.
+    /// queued, while it remembers the client.
     pub(super) fn latest_seq(&self, client_id: u32) -> Option<u32> {
-        let answered = self.answers.get(&client_id).map(|&(seq, _)| seq);
-        answered.max(self.queued.get(&client_id).copied())
+        self.clients.get(&client_id).map(|c| c.latest)
+    }
+
+    /// The final rejection this primary gave `commit_id`, if the client is remembered
+    /// and nothing later of it has been answered or queued.
+    pub(super) fn rejection_of(&self, commit_id: u64) -> Option<&Message> {
+        let (client_id, seq) = split_commit_id(commit_id);
+        let client = self.clients.get(&client_id)?;
+        match client.rejection.as_deref() {
+            Some((rejected, answer)) if *rejected == seq && client.latest == seq => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// Notes that a commit of `commit_id`'s client was queued (`queued`), or only
+    /// arrived: that keeps a client remembered, but does not make one, since a client
+    /// with nothing answered or queued changes no answer.
+    pub(super) fn heard(&mut self, commit_id: u64, queued: bool, now: Time) {
+        let (client_id, seq) = split_commit_id(commit_id);
+        if !queued {
+            if let Some(client) = self.clients.get_mut(&client_id) {
+                client.heard = now;
+            }
+            return;
+        }
+        let client = self.clients.entry(client_id).or_insert(Client {
+            latest: seq,
+            rejection: None,
+            heard: now,
+        });
+        client.heard = now;
+        client.latest = client.latest.max(seq);
+    }
+
+    /// Forgets the clients not heard from in `max_age`, once every `max_age`, so that
+    /// one is kept for one to two of them, but any with a commit waiting.
+    pub(super) fn forget(&mut self, max_age: Duration, now: Time) {
+        if now < self.forgot.after(max_age) {
+            return;
+        }
+        self.forgot = now;
+        let waiting: Vec<u32> = self
+            .waiting()
+            .map(|c| split_commit_id(c.commit_id).0)
+            .collect();
+        self.clients
+            .retain(|id, c| now < c.heard.after(max_age) || waiting.contains(id));
+        // After many clients have gone, the table gives back what it held for them.
+        if self.clients.capacity() > 1024 && self.clients.len() * 4 < self.clients.capacity() {
+            self.clients.shrink_to(self.clients.len() * 2);
+        }
     }
 
     /// Answers `commit` with `reason` and the current head. A final answer is kept, to
@@ -89,6 +271,7 @@ impl Primary {
         log: &Log,
         commit: &Commit,
         reason: CommitRejection,
+        now: Time,
         out: &mut Outbox,
     ) {
         let retryable = reason.is_retryable();
@@ -98,87 +281,147 @@ impl Primary {
             head_root: log.root_at(self.commit),
         };
         if !retryable {
-            self.keep_answer(commit.commit_id, &reply);
+            self.keep_rejection(commit.commit_id, &reply, now);
         }
         out.send(commit.client, commit.request_id, reply);
     }
 
-    fn keep_answer(&mut self, commit_id: u64, answer: &Message) {
+    fn keep_rejection(&mut self, commit_id: u64, answer: &Message, now: Time) {
         let (client_id, seq) = split_commit_id(commit_id);
-        match self.answers.get(&client_id) {
-            Some((answered, _)) if *answered > seq => {}
-            _ => {
-                self.answers.insert(client_id, (seq, answer.clone()));
-            }
+        let client = self.clients.entry(client_id).or_insert(Client {
+            latest: seq,
+            rejection: None,
+            heard: now,
+        });
+        client.heard = now;
+        client.latest = client.latest.max(seq);
+        if client
+            .rejection
+            .as_deref()
+            .is_none_or(|(rejected, _)| *rejected <= seq)
+        {
+            client.rejection = Some(Box::new((seq, answer.clone())));
         }
     }
 
-    /// How long ago the entry at `base` stopped being the head: since the first
-    /// committed entry after it with another root was committed. `None` while it is
-    /// still the head.
-    pub(super) fn base_age(&self, base: u64, now: Time) -> Option<std::time::Duration> {
-        let i = self.changes.partition_point(|&(index, _)| index <= base);
-        self.changes.get(i).map(|&(_, at)| now.since(at))
+    /// How long ago the entry at `base`, whose root is `base_root`, stopped being the
+    /// head: since the first committed entry after it with another root was committed.
+    /// `None` while it is still the head, and for a base with the head's root.
+    pub(super) fn base_age(
+        &self,
+        base: u64,
+        base_root: Option<u128>,
+        head_root: Option<u128>,
+        now: Time,
+    ) -> Option<Duration> {
+        if base_root == head_root {
+            return None;
+        }
+        self.changes.age(base, now)
     }
 
     /// The `Evaluate` for `commit`, against the head, with the roots of the entries
-    /// between its base and the head, up to `max_between` of them.
+    /// between its base and the head, up to `max_between` of them. Fails if those moved
+    /// out cannot be read from the old file.
     pub(super) fn evaluate_message(
         &self,
         log: &Log,
         commit: &Commit,
         job: u64,
         max_between: usize,
-    ) -> Message {
-        Message::Evaluate {
+    ) -> io::Result<Message> {
+        Ok(Message::Evaluate {
             job,
             base_index: commit.base_index,
             base_root: commit.base_root,
             head_index: self.commit,
             head_root: log.root_at(self.commit),
             proposal: commit.root,
-            between: roots_between(log, commit.base_index, self.commit, max_between),
-        }
+            between: roots_between(log, commit.base_index, self.commit, max_between)?,
+        })
     }
 
-    /// The `Append` to send `replica`: up to `batch` entries from its next index.
-    fn append_for(&self, log: &Log, partition_id: u64, replica: NodeId, batch: usize) -> Message {
+    /// The `Append` to send `replica`: up to `batch` entries from its next index, read
+    /// from the old file where they have moved out. `None` if they cannot be read: the
+    /// replica stays behind until another member is primary.
+    fn append_for(
+        &self,
+        log: &Log,
+        partition_id: u64,
+        replica: NodeId,
+        batch: usize,
+    ) -> Option<Message> {
         let follower = &self.replicas[&replica];
         let from = follower.next.clamp(1, log.len() + 1);
-        let start = (from - 1) as usize;
-        let end = (start + batch).min(log.entries().len());
-        Message::Append {
+        let to = from.saturating_add(batch as u64 - 1).min(log.len());
+        let previous_epoch = log
+            .read_epoch(from - 1)
+            .ok()?
+            .expect("from is at most the length plus one");
+        Some(Message::Append {
             partition_id,
             epoch: self.epoch,
             from,
-            previous_epoch: log
-                .epoch_at(from - 1)
-                .expect("from is at most the length plus one"),
-            entries: log.entries()[start..end].to_vec(),
-        }
+            previous_epoch,
+            commit: self.commit,
+            entries: log.read_entries(from, to).ok()?,
+        })
     }
 }
 
 /// The root of each entry after `base` and before `head`, oldest first, leaving out an
-/// entry whose root is the root before it; `None` if there are more than `limit`.
+/// entry whose root is the root before it; `None` if there are more than `limit`. Those
+/// moved out are read from the old file, `limit` and one at a time, so that one read
+/// nearly always holds them all.
 pub(super) fn roots_between(
     log: &Log,
     base: u64,
     head: u64,
     limit: usize,
-) -> Option<Vec<Option<u128>>> {
-    let mut roots = Vec::new();
-    for index in base.saturating_add(1)..head {
-        let root = log.root_at(index);
-        if root == log.root_at(index - 1) {
-            continue;
-        }
-        if roots.len() == limit {
-            return None;
-        }
-        roots.push(root);
+) -> io::Result<Option<Vec<Option<u128>>>> {
+    struct Roots {
+        roots: Vec<Option<u128>>,
+        before: Option<u128>,
+        limit: usize,
     }
-    Some(roots)
+    impl Roots {
+        /// Takes the next entry's root. False once there are too many.
+        fn take(&mut self, root: Option<u128>) -> bool {
+            if root == self.before {
+                return true;
+            }
+            self.before = root;
+            if self.roots.len() == self.limit {
+                return false;
+            }
+            self.roots.push(root);
+            true
+        }
+    }
+    let mut roots = Roots {
+        roots: Vec::new(),
+        before: log.read_root(base)?,
+        limit,
+    };
+    let piece = (limit as u64).saturating_add(1);
+    let mut index = base.saturating_add(1);
+    while index < head && index <= log.start() {
+        let to = (head - 1)
+            .min(log.start())
+            .min(index.saturating_add(piece - 1));
+        for entry in log.read_entries(index, to)? {
+            if !roots.take(entry.root) {
+                return Ok(None);
+            }
+        }
+        index = to + 1;
+    }
+    for index in index..head {
+        if !roots.take(log.root_at(index)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(roots.roots))
 }
 
 impl<H: WorkerHost> PartitionServer<H> {
@@ -255,6 +498,7 @@ impl<H: WorkerHost> PartitionServer<H> {
         out: &mut Outbox,
     ) -> bool {
         let me = self.me;
+        let max_base_age = self.config.max_base_age;
         let p = self
             .partitions
             .get_mut(&partition_id)
@@ -286,20 +530,29 @@ impl<H: WorkerHost> PartitionServer<H> {
             .partitions
             .get_mut(&partition_id)
             .expect("created above");
+        let start = p.log.start();
+        let mut changes = Changes::new(max_base_age);
+        if start > 0 {
+            // A base before the start counts as out of date from now, unless it has
+            // the head's root.
+            changes.push(start, now);
+        }
         p.primary = Some(Primary {
             epoch,
             members,
-            commit: 0,
+            // Every entry moved out is committed.
+            commit: start,
             noop: noop.index,
             took_over: now,
             replicas,
             worker: Some(worker),
             queue: VecDeque::new(),
             current: None,
-            committed_ids: HashMap::new(),
-            answers: HashMap::new(),
-            queued: HashMap::new(),
-            changes: Vec::new(),
+            searches: Vec::new(),
+            search_budget: SEARCH_PIECE,
+            clients: HashMap::new(),
+            forgot: now,
+            changes,
             next_job: 0,
         });
         self.drive_replicas(partition_id, now, out);
@@ -319,13 +572,14 @@ impl<H: WorkerHost> PartitionServer<H> {
         }
     }
 
-    /// A replica's handling of an `Append`.
+    /// A replica's handling of an `Append` of `entries` from `from`, the entry before
+    /// them of `previous_epoch`, with the primary's commit point.
     pub(super) fn on_append(
         &mut self,
         partition_id: u64,
         epoch: u64,
-        from: u64,
-        previous_epoch: u64,
+        (from, previous_epoch): (u64, u64),
+        commit: u64,
         entries: &[LogEntry],
         out: &mut Outbox,
     ) -> Option<Message> {
@@ -351,8 +605,11 @@ impl<H: WorkerHost> PartitionServer<H> {
             .partitions
             .get_mut(&partition_id)
             .expect("checked above");
-        // 3. The entry before `from` must be the primary's.
-        if p.log.epoch_at(from - 1) != Some(previous_epoch) {
+        // 3. The entry before `from` must be the primary's: the start stands for its
+        // entry. One before the start has moved out, so it is committed, and the
+        // primary has the same.
+        let start = p.log.start();
+        if from > start && p.log.epoch_at(from - 1) != Some(previous_epoch) {
             return Some(Message::Mismatch {
                 partition_id,
                 epoch,
@@ -363,16 +620,21 @@ impl<H: WorkerHost> PartitionServer<H> {
         // entries it lacks are appended.
         let first_new = entries
             .iter()
-            .position(|e| p.log.epoch_at(e.index) != Some(e.epoch));
+            .position(|e| e.index > start && p.log.epoch_at(e.index) != Some(e.epoch));
         if let Some(k) = first_new {
             let keep = entries[k].index - 1;
             // 5. Written now, and synced at the sync point before the answer leaves.
+            // Moved-out entries are never replaced: `replace_from` refuses.
             p.log.replace_from(keep, &entries[k..]).ok()?;
         }
+        // 6. The log matches the primary's this far, and entries up to the primary's
+        // commit point are committed.
+        let length = from - 1 + entries.len() as u64;
+        p.committed = p.committed.max(commit.min(length));
         Some(Message::Appended {
             partition_id,
             epoch,
-            length: from - 1 + entries.len() as u64,
+            length,
         })
     }
 
@@ -404,8 +666,9 @@ impl<H: WorkerHost> PartitionServer<H> {
         // A replica catching up is sent its next piece at once.
         if follower.next <= p.log.len() {
             follower.last_sent = Some(now);
-            let append = primary.append_for(&p.log, partition_id, replica, batch);
-            out.send(replica, epoch, append);
+            if let Some(append) = primary.append_for(&p.log, partition_id, replica, batch) {
+                out.send(replica, epoch, append);
+            }
         }
         self.advance_commit(partition_id, now, out);
     }
@@ -441,8 +704,9 @@ impl<H: WorkerHost> PartitionServer<H> {
         }
         .max(follower.matched + 1);
         follower.last_sent = Some(now);
-        let append = primary.append_for(&p.log, partition_id, replica, batch);
-        out.send(replica, epoch, append);
+        if let Some(append) = primary.append_for(&p.log, partition_id, replica, batch) {
+            out.send(replica, epoch, append);
+        }
     }
 
     /// A replica has promised a later epoch: this primary has been replaced.
@@ -483,8 +747,9 @@ impl<H: WorkerHost> PartitionServer<H> {
                 .get_mut(&replica)
                 .expect("listed above")
                 .last_sent = Some(now);
-            let append = primary.append_for(&p.log, partition_id, replica, batch);
-            out.send(replica, primary.epoch, append);
+            if let Some(append) = primary.append_for(&p.log, partition_id, replica, batch) {
+                out.send(replica, primary.epoch, append);
+            }
         }
     }
 
@@ -510,8 +775,9 @@ impl<H: WorkerHost> PartitionServer<H> {
                 .get_mut(&replica)
                 .expect("listed above")
                 .last_sent = Some(now);
-            let append = primary.append_for(&p.log, partition_id, replica, batch);
-            out.send(replica, primary.epoch, append);
+            if let Some(append) = primary.append_for(&p.log, partition_id, replica, batch) {
+                out.send(replica, primary.epoch, append);
+            }
         }
     }
 
@@ -540,21 +806,13 @@ impl<H: WorkerHost> PartitionServer<H> {
         }
         for index in primary.commit + 1..=candidate {
             let entry = *p.log.entry(index).expect("committed entries exist");
-            if !entry.is_no_op() {
-                primary.committed_ids.insert(entry.commit_id, index);
-                let answer = Message::Committed {
-                    index,
-                    root: entry.root,
-                };
-                primary.keep_answer(entry.commit_id, &answer);
-            }
             if entry.root != p.log.root_at(index - 1) {
                 let at = if index <= primary.noop {
                     primary.took_over
                 } else {
                     now
                 };
-                primary.changes.push((index, at));
+                primary.changes.push(index, at);
             }
         }
         primary.commit = candidate;
@@ -568,7 +826,7 @@ impl<H: WorkerHost> PartitionServer<H> {
                 index,
                 root: p.log.root_at(index),
             };
-            primary.keep_answer(commit.commit_id, &reply);
+            primary.heard(commit.commit_id, false, now);
             out.send(commit.client, commit.request_id, reply);
         }
         self.drive_queue(partition_id, now, out);

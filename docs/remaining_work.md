@@ -36,7 +36,8 @@ and kept by the user the same day; and so was the from-merge plan's gate (step 3
 rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
 (`docs/sql-subquery-joins-plan.md`, `docs/sql-ordered-reads-plan.md` and
 `docs/sql-new-reads-plan.md`, 29 November to 2 December 2026), and so is
-`docs/sql-heuristics-plan.md` (section 1). Section 8
+`docs/sql-heuristics-plan.md` (section 1). So is shortening the commit log (`docs/commit-log-plan.md`, every
+step, 5 December 2026, reviewed and validated; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Section 2 is
 what comes next; nothing else here is scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
@@ -44,10 +45,14 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
-**Shortening the commit log**: `docs/commit-log-plan.md`, written on 5 December 2026, **not built, its nine
-assumptions confirmed by the user as written the same day** (section 3). Recent entries stay in memory and in the log; older ones move to a second file
+**Shortening the commit log**: `docs/commit-log-plan.md`, written on 5 December 2026, **built the same day, its
+four steps, and completed: reviewed, the review's six findings fixed, and validated by the reviewer**, its nine
+assumptions confirmed by the user as written (section 3). Recent entries stay in memory and
+in the log (`PartitionServerConfig::log_tail`, 8,192 to 16,384 of them); older ones move to a second file, `<id>.old`,
 and are read from it, so that memory, a start and a change of primary stop growing with the log. No version is
-lost, and the files are not cut. Four steps.
+lost, and the files are not cut. What it leaves (its section 11) is in section 5, "To settle before any use beyond
+exploring" and "Partitions, replication and availability"; its measurements are in its Implementation notes, and
+its step 4 gate was accepted by the user the same day.
 
 **Stopping a running statement**: `docs/sql-stop-plan.md`, written on 4 December 2026, **built the
 same day, its four steps**. Another thread sets a flag and the statement ends with an error
@@ -872,9 +877,12 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
 
 - A damaged byte in the middle of a partition's log file drops every entry after it at the next start, with no
   error: the member cuts the file there, as it does a torn end. With one copy those commits are lost. Found
-  writing `docs/commit-log-plan.md`, which limits it to the recent entries.
+  writing `docs/commit-log-plan.md`, which limits it to the recent entries, 8,192 to 16,384 (built, 5 December
+  2026). Telling a damaged entry from a torn end, so that the good entries after it are kept, is its section
+  11's third item (section 5 here).
 - No directory is synced after a file is created or renamed, so on Linux a new or renamed file's
-  name may not survive a power loss.
+  name may not survive a power loss; but a partition log's move (`docs/commit-log-plan.md`, section 3) syncs
+  its directory when it creates `<id>.old` and after it renames the new log into place, on Unix.
 - A failed scrub is not tried again, and the scrub waits while the disk worker has other jobs, so
   constant seals would starve it.
 - A failed delete of an open file, when a copy replaces it, is retried only at the next startup.
@@ -919,6 +927,11 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
   place (`src/partition_tests/local.rs:125`, a client thread's `tree.flush().unwrap()`, then the
   join of the clients at line 140), the error text again not captured; it passed 3 runs of 3
   alone straight after. Nothing that build changed is below the SQL layer.
+- `magoi::tests::shapes::a_restart_after_a_stop_part_way_through_a_seal` failed once in four full
+  `cargo test` runs on 5 December 2026, building `docs/commit-log-plan.md` (its assertion that some stop
+  found a seal part way, or that more than three blocks were sealed; the message was not captured), and
+  passed three runs of three alone straight after. It runs on real threads and times nothing, and uses
+  the default `log_tail`, so no entry moves in it: load on the machine is the likely cause.
 - No test of a server silent through a window of several allocations (throughput step 4); one
   losing power part way through a linked window and starting again is tested
   (`a_server_losing_power_part_way_through_a_window_loses_no_link`). Nor of one put-back path of the B-tree's partial flush (unwritten pieces before a written piece of one
@@ -938,11 +951,14 @@ section it comes from. An item several plans list is written once.
 
 ### To settle before any use beyond exploring
 
-- **Shortening the commit log**, in the file and in memory (partition plan, section 18, which
-  marks it so; single-server plan, section 14). Every commit adds 50 bytes to each member's file
-  and 64 to its memory for ever, 120 to 490 at the primary, and a long-lived local installation
-  meets this first. **Planned**, `docs/commit-log-plan.md` (section 1), for the memory. Cutting
-  the file waits until reclaiming space defines which roots are kept.
+- **Cutting a partition's old entries** (`docs/commit-log-plan.md`, section 11 and assumption 1; partition
+  plan, section 18; single-server plan, section 14). Built on 5 December 2026 for the memory: a member keeps
+  8,192 to 16,384 entries in memory and its `<id>.log`, and moves the older ones to `<id>.old`, which grows by
+  45 bytes a commit for ever, so that every version stays readable. Cutting it waits until reclaiming space
+  says which versions are kept; then a replica behind the cut starts from an entry's index, epoch and root,
+  which is what the log's start holds. The other choices the plan put aside: `<id>.old` as a file for each
+  million entries, which a cut could delete whole and a backup tool would copy once (assumption 2), and
+  fewer entries in memory where a server holds thousands of partitions (assumption 3).
 
 ### Storage, space and the tree
 
@@ -1005,6 +1021,14 @@ section it comes from. An item several plans list is written once.
 
 ### Partitions, replication and availability
 
+- **A damaged old entry fetched from another member** (`docs/commit-log-plan.md`, section 11). Today one
+  costs that version alone at that member: `view_at` of it and a commit on it are `Unavailable`, and a replica
+  that needs it stays behind until another member is primary.
+- **A damaged entry in `<id>.log` told from a torn end** (`docs/commit-log-plan.md`, section 11), so that the
+  good entries after it are not dropped (section 4, "Durability and robustness").
+- **Old entries read on a worker** (`docs/commit-log-plan.md`, assumption 9): they are read on the partition
+  server's thread, as its log writes are; read from the disk and not the page cache, each is a seek, and keeps
+  the server's other partitions waiting meanwhile. A read worker, as block servers have, would not.
 - **Pipelined commits** (partition, section 18; throughput, section 12): evaluating the next
   commit against the last appended entry, and committing several in one entry. Sound under
   Raft's log rules, but it changes the decided rule that one commit is evaluated at a time.

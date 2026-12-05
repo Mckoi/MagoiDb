@@ -171,3 +171,29 @@ fn a_base_from_before_a_change_of_primary_lives_until_max_base_age_after_it() {
         "{rejected:?}"
     );
 }
+
+/// A base passed long ago stays too old after later commits. The primary keeps one
+/// time for each span of a thousandth of `max_base_age`, and drops those older than
+/// it, but the last of them: the first change after the base, six seconds old, is
+/// kept, though a commit since came after it.
+#[test]
+fn a_base_passed_long_ago_stays_too_old_after_later_commits() {
+    let mut c = cluster("base_too_old_later", 1);
+    create(&mut c, "db", named::KIND);
+    let mut a = Session::new(&mut c, "db");
+    let mut b = Session::new(&mut c, "db");
+    a.commit(&[(1, b"a")]).unwrap();
+    c.network.run_for(Duration::from_secs(6));
+    a.commit(&[(2, b"b")]).unwrap();
+    let rejected = b.commit(&[(3, b"c")]);
+    assert!(
+        matches!(
+            rejected,
+            Err(CommitError::Rejected {
+                reason: CommitRejection::BaseTooOld,
+                ..
+            })
+        ),
+        "{rejected:?}"
+    );
+}

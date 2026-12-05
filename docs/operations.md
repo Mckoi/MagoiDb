@@ -89,6 +89,14 @@ journal), `block-0` to `block-(b-1)` (one directory for each block server), and
   server deletes when it starts. Stopping a system does not wait for a block server's
   disk worker, so one may still be growing just after a stop, in the same process.
 
+A partition server's directory holds a `.log` file for each partition, named by
+partition id, with its recent entries, and beside it, once the log has held 16,384
+entries, an `.old` file with every entry before the last 8,192 or so, 45 bytes each,
+only ever added to (`docs/commit-log-plan.md`). Now and then it holds a `.tmp` file: a
+log part way through being created or written again, which the server deletes or puts
+in place when it starts. Copy the three together: a `.log` without its `.old` stops the
+server from starting (section 7).
+
 ## 3. Backup and restore
 
 **Back up** with the system stopped, either way:
@@ -154,9 +162,10 @@ From the single shape to three of each, say. With the system in `data`:
 
 What a reshape copies: each block's sealed file if a sound one exists (the version the
 journal records), else the union of the servers' open files; each partition's most
-advanced log, from at least a majority of its members (a partition that was never
-given a primary holds no entries, and where fewer than a majority of its members had
-made their logs it gets new ones); and the lookup service's
+advanced log with its old entries, from at least a majority of its members, each of
+whose old entries is read and checked (a partition that was never given a primary holds
+no entries, and where fewer than a majority of its members had made their logs it gets
+new ones); and the lookup service's
 journal, with every block's set and every partition's members rewritten to the new
 servers and a new epoch for every partition, so that each elects a primary when the
 target starts. The target's shape file is written last.
@@ -196,7 +205,7 @@ everything.
 | `the journal in ... does not fit its shape` | A block's set or a partition's members do not name every server of the recorded shape: the shape file was replaced by hand, or the system was started with another shape before shape files. | Restore the shape file, or the directory from a backup. |
 | `block N: no sound sealed file and no open file on any server` | Every copy of block N is damaged or missing. In the single shape, damage the scrub has not yet found looks like this (section 7). | Start and stop the system once (its scrub sets the file aside), then reshape, knowing the block is lost; or restore a backup. |
 | `block N: two copies of allocation (c, s) differ` | Two servers hold different bytes under one id, each matching its checksum. | Restore a backup; this should not happen. |
-| `partition N (name): logs from k of its m members, fewer than a majority` | Log files of a partition that has had a primary are missing or damaged. | Restore a backup. |
+| `partition N (name): logs from k of its m members, fewer than a majority` | Log files of a partition that has had a primary are missing or damaged, or their old entries (the `.old` files) are missing, damaged in any entry, or out of step with their logs. | Restore a backup. |
 
 Every failure of the library calls, `db::magoi::reshape` and `db::magoi::shape_of`, is
 an `Error::Io` with the same text.
@@ -230,6 +239,17 @@ A reshape of such a system, or a backup by reshape, takes the loss with it:
 
 The repair is a backup taken before the damage.
 
+**A partition's old entries** (its `.old` file) have a checksum each. One that fails
+costs that version alone: a `view_at` of it is unavailable, and so is a commit begun on
+it, while every other version reads and commits go on. A member that needs it to bring
+another member up to date leaves that member behind until another member is primary.
+An `.old` file that is missing, shorter than its log says, or holding entries past its
+log's last stops the partition server from starting, as a damaged first record of a
+`.log` file does: restore a backup. A damaged entry in the middle of a `.log` file is
+not told from a torn end: the server drops every entry after it when it starts, and with
+one copy those commits are lost. Since entries move out, those are the recent ones
+alone, 8,192 to 16,384 of them.
+
 ## 8. What does not exist
 
 - **Servers on other machines.** Every service runs in the one process; a promoted
@@ -242,6 +262,9 @@ The repair is a backup taken before the damage.
 - **Shapes that are not whole**, as a reshape's source or target.
 - **Reading the sound chunks of a damaged sealed file**, the only copy.
 - **Being told that a service has stopped**: clients see timeouts.
+- **Cutting the old entries.** Each partition's `.old` file grows by 45 bytes a commit
+  for ever, so that every version stays readable; cutting it waits for reclaiming
+  space, which nothing does yet.
 
 ## 9. Limits seen
 

@@ -1,4 +1,5 @@
-//! Tests of a member's log file: replay, recovery from a cut file, and votes.
+//! Tests of a member's log file: replay, recovery from a cut file, votes, and moving
+//! entries out to the old file.
 
 use super::*;
 use crate::test_support::TempDir;
@@ -105,7 +106,7 @@ fn a_file_cut_anywhere_recovers_to_its_last_whole_record() {
     let mut entries: Vec<LogEntry> = Vec::new();
     while let Some((record, next)) = parse(&whole, pos) {
         match record {
-            Record::Meta(_) => {}
+            Record::Meta(_) | Record::Moved { .. } => {}
             Record::Promise(e) | Record::Vote(e) => promise = e,
             Record::Entry(e) => entries.push(e),
             Record::Truncate(n) => entries.truncate(n as usize),
@@ -219,4 +220,310 @@ fn a_sync_of_the_log_covers_what_was_written_before_it_began() {
             "a log whose sync failed is never trusted"
         );
     }
+}
+
+/// A log of `n` entries in two epochs, created at `path`.
+fn log_of(path: &Path, n: u64) -> Log {
+    let mut log = Log::create(path, meta(), false).unwrap();
+    assert!(log.vote(1).unwrap());
+    let entries: Vec<LogEntry> = (1..=n).map(|i| entry(i, 1 + i / 10)).collect();
+    log.append(&entries).unwrap();
+    log
+}
+
+/// Every entry of `log`, read one at a time and as one range, with each root and epoch.
+fn read_back(log: &Log) -> Vec<LogEntry> {
+    let all = log.read_entries(1, log.len()).unwrap();
+    assert_eq!(all.len() as u64, log.len());
+    for (i, e) in all.iter().enumerate() {
+        let index = i as u64 + 1;
+        assert_eq!(e.index, index);
+        assert_eq!(log.read_entry(index).unwrap(), Some(*e));
+        assert_eq!(log.read_root(index).unwrap(), e.root);
+        assert_eq!(log.read_epoch(index).unwrap(), Some(e.epoch));
+    }
+    assert_eq!(log.read_root(0).unwrap(), None);
+    assert_eq!(log.read_epoch(0).unwrap(), Some(0));
+    assert_eq!(log.read_entry(log.len() + 1).unwrap(), None);
+    all
+}
+
+/// Entries moved out are read back from the old file, in memory and after the log is
+/// opened again, through two moves; the length, last epoch and last root count them;
+/// none of them can be replaced; and a log cut back to its start reads its last epoch
+/// and root from the start.
+#[test]
+fn moved_entries_are_read_back() {
+    let dir = TempDir::new("log_moved");
+    let path = dir.path().join("p.log");
+    let mut log = log_of(&path, 30);
+    let whole = read_back(&log);
+    log.move_out(12).unwrap();
+    assert_eq!((log.start(), log.len(), log.entries().len()), (12, 30, 18));
+    assert_eq!(read_back(&log), whole);
+    assert_eq!(log.root_at(12), entry(12, 2).root);
+    assert_eq!(log.epoch_at(12), Some(2));
+    assert_eq!(log.epoch_at(11), None);
+    assert_eq!(log.entry(12), None);
+    assert_eq!(log.entry(13), Some(&whole[12]));
+    // Moving nothing new, or past the end, changes nothing.
+    log.move_out(12).unwrap();
+    log.move_out(31).unwrap();
+    assert_eq!(log.start(), 12);
+    drop(log);
+
+    let mut log = Log::open(&path, false).unwrap();
+    assert_eq!(
+        (log.start(), log.len(), log.promise(), log.voted),
+        (12, 30, 1, 1)
+    );
+    assert_eq!(read_back(&log), whole);
+    // The vote survives the move: no second vote in epoch 1.
+    assert!(!log.vote(1).unwrap());
+    log.set_promise(5).unwrap();
+    log.move_out(25).unwrap();
+    assert_eq!(read_back(&log), whole);
+    drop(log);
+
+    let mut log = Log::open(&path, false).unwrap();
+    assert_eq!((log.start(), log.promise(), log.voted), (25, 5, 1));
+    assert_eq!(read_back(&log), whole);
+    assert_eq!(
+        log.replace_from(24, &[entry(25, 9)]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    log.replace_from(25, &[]).unwrap();
+    assert_eq!((log.len(), log.entries().len()), (25, 0));
+    assert_eq!(log.last_epoch(), entry(25, 3).epoch);
+    assert_eq!(log.last_root(), entry(25, 3).root);
+    assert_eq!(log.epoch_at(25), Some(3));
+    log.append(&[entry(26, 7)]).unwrap();
+    drop(log);
+    let log = Log::open(&path, false).unwrap();
+    assert_eq!(log.len(), 26);
+    assert_eq!(log.read_entry(26).unwrap(), Some(entry(26, 7)));
+    assert_eq!(&read_back(&log)[..25], &whole[..25]);
+    let (promise, entries) = read(&path).unwrap();
+    assert_eq!(promise, 5);
+    assert_eq!(&entries[..25], &whole[..25]);
+}
+
+/// A move stopped after each of its steps leaves a log that opens with every entry,
+/// moved or not, once a temporary file beside the log is deleted as the server does.
+/// A power loss after any step cuts nothing, though entries were appended unsynced
+/// before the move: it synced them first. An old file cut anywhere in what the stopped
+/// move wrote, as a power loss during it would, opens too, and the next move writes over
+/// what it left. Cut short of the start it is refused.
+#[test]
+fn a_move_stopped_at_each_step_leaves_a_log_that_opens() {
+    for step in [
+        MoveStep::Old,
+        MoveStep::Written,
+        MoveStep::Renamed,
+        MoveStep::Done,
+    ] {
+        let dir = TempDir::new("log_move_stopped");
+        let path = dir.path().join("p.log");
+        let mut log = log_of(&path, 15);
+        log.move_out(5).unwrap();
+        // Appended after the first move's new log, and not synced.
+        log.append(&(16..=20).map(|i| entry(i, 2)).collect::<Vec<_>>())
+            .unwrap();
+        assert!(log.has_unsynced());
+        let whole = read_back(&log);
+        log.move_until(14, step).unwrap();
+        drop(log);
+        let tmp = temporary_path(&path);
+        assert_eq!(tmp.exists(), step == MoveStep::Written, "{step:?}");
+        let _ = std::fs::remove_file(&tmp);
+        // A power loss now cuts nothing: the move synced the log before it wrote the
+        // old file, and the old file before it renamed the new log, which it synced.
+        for file in [path.clone(), old_path(&path)] {
+            let synced = crate::test_support::synced::get(&file).unwrap_or(0);
+            let len = std::fs::metadata(&file).unwrap().len();
+            assert!(len <= synced, "{step:?}: {} {len} {synced}", file.display());
+        }
+        let moved = if matches!(step, MoveStep::Renamed | MoveStep::Done) {
+            14
+        } else {
+            5
+        };
+        let log = Log::open(&path, false).unwrap();
+        assert_eq!(log.start(), moved, "{step:?}");
+        assert_eq!(read_back(&log), whole, "{step:?}");
+        drop(log);
+        if step != MoveStep::Old {
+            continue;
+        }
+        // The old file cut anywhere in what the move wrote, then the move again.
+        let old = old_path(&path);
+        let log_bytes = std::fs::read(&path).unwrap();
+        let old_bytes = std::fs::read(&old).unwrap();
+        assert_eq!(old_bytes.len() as u64, 14 * OLD_ENTRY);
+        for cut in 5 * OLD_ENTRY..=14 * OLD_ENTRY {
+            std::fs::write(&path, &log_bytes).unwrap();
+            std::fs::write(&old, &old_bytes[..cut as usize]).unwrap();
+            let mut log = Log::open(&path, false).unwrap();
+            assert_eq!(log.start(), 5, "cut at {cut}");
+            assert_eq!(read_back(&log), whole, "cut at {cut}");
+            log.move_out(10).unwrap();
+            assert_eq!(read_back(&log), whole, "cut at {cut}");
+            drop(log);
+            assert_eq!(std::fs::metadata(&old).unwrap().len(), 10 * OLD_ENTRY);
+            let log = Log::open(&path, false).unwrap();
+            assert_eq!(read_back(&log), whole, "cut at {cut}");
+        }
+        // Short of the start.
+        std::fs::write(&path, &log_bytes).unwrap();
+        for cut in [0, OLD_ENTRY, 5 * OLD_ENTRY - 1] {
+            std::fs::write(&old, &old_bytes[..cut as usize]).unwrap();
+            let err = Log::open(&path, false).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "cut at {cut}");
+        }
+    }
+}
+
+/// The old file is checked against the log when it opens: one missing, holding fewer
+/// entries than moved out, or holding entries past the log's last is refused. A
+/// damaged entry in it costs that entry alone: the rest read, and so does the log,
+/// while `check_old_file`, which reads them all, refuses it.
+#[test]
+fn an_old_file_out_of_step_with_its_log_is_refused() {
+    let dir = TempDir::new("log_old_refused");
+    let path = dir.path().join("p.log");
+    let mut log = log_of(&path, 20);
+    let whole = read_back(&log);
+    log.move_out(8).unwrap();
+    drop(log);
+    let old = old_path(&path);
+    let bytes = std::fs::read(&old).unwrap();
+    let (file, _) = read_file(&path).unwrap();
+    check_old_file(&path, &file).unwrap();
+    let refused = |what: &str| {
+        let err = Log::open(&path, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}: {err}");
+        let err = check_old_file(&path, &file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{what}: {err}");
+    };
+    // Missing.
+    std::fs::remove_file(&old).unwrap();
+    refused("missing");
+    // Short.
+    std::fs::write(&old, &bytes[..bytes.len() - 1]).unwrap();
+    refused("short");
+    // Past the log: entries 9 to 21, one more than the log has.
+    let mut long = bytes.clone();
+    for i in 9..=21 {
+        encode_old(&entry(i, 2), &mut long);
+    }
+    std::fs::write(&old, &long[..long.len() - 1]).unwrap();
+    refused("past the log");
+    // As far as the log, it is left from a move that did not finish.
+    std::fs::write(&old, &long[..long.len() - OLD_ENTRY as usize]).unwrap();
+    assert_eq!(read_back(&Log::open(&path, false).unwrap()), whole);
+    check_old_file(&path, &file).unwrap();
+    // A damaged entry, each byte of it in turn.
+    for at in 3 * OLD_ENTRY..4 * OLD_ENTRY {
+        let mut damaged = bytes.clone();
+        damaged[at as usize] ^= 0x10;
+        std::fs::write(&old, &damaged).unwrap();
+        let log = Log::open(&path, false).unwrap();
+        assert!(log.read_entry(4).is_err(), "at {at}");
+        assert!(log.read_root(4).is_err(), "at {at}");
+        assert!(log.read_entries(1, 20).is_err(), "at {at}");
+        for i in (1..=20).filter(|&i| i != 4) {
+            assert_eq!(log.read_entry(i).unwrap(), Some(whole[i as usize - 1]));
+        }
+        assert_eq!(
+            check_old_file(&path, &file).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "at {at}"
+        );
+    }
+    // The last old entry not the log's start.
+    let mut other = bytes[..7 * OLD_ENTRY as usize].to_vec();
+    encode_old(&entry(8, 9), &mut other);
+    std::fs::write(&old, &other).unwrap();
+    assert_eq!(
+        check_old_file(&path, &file).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+/// Each bit of the first record of a log that has moved entries out, changed: the log
+/// does not open, as one whose `Meta` record is damaged does not. With the start in a
+/// record of its own the log would have opened as new and empty, and its next move
+/// would have written over the old file from its first entry.
+#[test]
+fn each_bit_of_the_first_record_changed_is_refused() {
+    let dir = TempDir::new("log_first_record");
+    let path = dir.path().join("p.log");
+    let mut log = log_of(&path, 20);
+    log.move_out(8).unwrap();
+    drop(log);
+    let bytes = std::fs::read(&path).unwrap();
+    let Some((Record::Moved { start, .. }, first)) = parse(&bytes, 0) else {
+        panic!("the first record names the start");
+    };
+    assert_eq!(start.index, 8);
+    for bit in 0..first * 8 {
+        let mut damaged = bytes.clone();
+        damaged[bit / 8] ^= 1 << (bit % 8);
+        std::fs::write(&path, &damaged).unwrap();
+        let err = Log::open(&path, false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "bit {bit}");
+    }
+}
+
+/// A move syncs the log, the old file and the new log whether or not the log syncs,
+/// and a sync in flight on the log it replaces ends without touching the new one: the
+/// new file has another `sync_id`, and nothing of it is left unsynced.
+#[test]
+fn a_move_syncs_what_it_writes() {
+    use crate::test_support::synced;
+    for sync in [false, true] {
+        let dir = TempDir::new("log_move_syncs");
+        let path = dir.path().join("p.log");
+        let mut log = Log::create(&path, meta(), sync).unwrap();
+        let entries: Vec<LogEntry> = (1..=12).map(|i| entry(i, 1)).collect();
+        log.append(&entries).unwrap();
+        let handle = log.begin_sync().expect("a sync begins");
+        log.append(&[entry(13, 1)]).unwrap();
+        let before = log.sync_id();
+        log.move_out(9).unwrap();
+        assert_ne!(log.sync_id(), before);
+        assert!(!log.has_unsynced());
+        assert_eq!(synced::get(&path), Some(log.lengths.len()));
+        assert_eq!(
+            synced::get(&old_path(&path)),
+            Some(9 * OLD_ENTRY),
+            "sync {sync}"
+        );
+        // The sync begun on the old file, ended now: the server passes over it, as the
+        // log's `sync_id` changed. Its result is that file's.
+        drop(handle);
+        assert!(log.begin_sync().is_none(), "nothing is left to sync");
+        assert_eq!(read_back(&log).len(), 13);
+    }
+}
+
+/// A move whose first step fails, the log's sync, changes nothing: the entries stay in
+/// memory and the log, no old file is made. The log is marked failed, as any log whose
+/// sync failed, so that the server stops at its next sync point.
+#[test]
+fn a_move_whose_first_sync_fails_changes_nothing() {
+    use crate::test_support::failing_syncs;
+    let dir = TempDir::new("log_move_sync_fails");
+    let path = dir.path().join("p.log");
+    let mut log = log_of(&path, 12);
+    let whole = read_back(&log);
+    let bytes = std::fs::read(&path).unwrap();
+    failing_syncs::fail(&path);
+    assert!(log.move_out(8).is_err());
+    failing_syncs::heal(&path);
+    assert!(log.failed());
+    assert_eq!((log.start(), log.len()), (0, 12));
+    assert_eq!(read_back(&log), whole);
+    assert!(!old_path(&path).exists());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
