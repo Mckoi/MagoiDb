@@ -9,4 +9,5 @@ mod reshape;
 mod shapes;
 mod stop;
 mod support;
+mod uploads;
 mod views;

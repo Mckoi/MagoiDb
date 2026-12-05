@@ -61,6 +61,14 @@ use index::Template;
 /// block estimated, its text with the numbers (`docs/sql-estimate-plan.md`, section 8).
 pub struct Plan(pub(super) Node, pub(super) Explain);
 
+impl Plan {
+    /// Has the statement's query give its large values by reference, where it can
+    /// ([`block::refer`]).
+    pub(super) fn refer(&mut self) {
+        block::refer(&mut self.0);
+    }
+}
+
 /// What an `ALTER TABLE` changes (`docs/sql-alter-table-plan.md`): the table's handle, read
 /// when the plan was made, and the action.
 #[derive(Debug, Clone, PartialEq)]
@@ -1135,6 +1143,8 @@ struct AsOf {
     alias: Option<Box<str>>,
     columns: Option<Box<[usize]>>,
     alone: Option<Alone>,
+    /// The places of the columns whose large values are given by reference.
+    referred: Option<Box<[usize]>>,
 }
 
 /// A table's read of an index alone (`docs/sql-new-reads-plan.md`, section 14): every column
@@ -1161,8 +1171,7 @@ impl As {
         As(alias.map(|alias| {
             Box::new(AsOf {
                 alias: Some(alias),
-                columns: None,
-                alone: None,
+                ..AsOf::default()
             })
         }))
     }
@@ -1189,6 +1198,22 @@ impl As {
             (of, columns) => {
                 of.get_or_insert_default().columns = columns.map(Vec::into_boxed_slice)
             }
+        }
+    }
+
+    /// The places of the columns whose large values are given by reference: each among
+    /// [`columns`](Self::columns), which are then given.
+    pub(super) fn referred(&self) -> &[usize] {
+        let of = self.0.as_ref();
+        of.and_then(|of| of.referred.as_deref()).unwrap_or_default()
+    }
+
+    /// Gives the large values of the columns at `referred`, of a table of `width`, by reference.
+    pub(super) fn set_referred(&mut self, referred: Vec<usize>, width: usize) {
+        if !referred.is_empty() {
+            let of = self.0.get_or_insert_default();
+            of.columns.get_or_insert_with(|| (0..width).collect());
+            of.referred = Some(referred.into_boxed_slice());
         }
     }
 
@@ -1729,12 +1754,12 @@ pub(super) fn plan_with<C: Connector>(
         Statement::AlterTable(alter) => schema::alter_table(&cx, alter, &mut uses),
         Statement::CreateView(_) => unsupported("CREATE VIEW"),
         Statement::DropView(_) => unsupported("DROP VIEW"),
-        Statement::Commit => unsupported(
-            "COMMIT: the transaction is the caller's, committed with `tables::Tx::commit`",
-        ),
-        Statement::Rollback => {
-            unsupported("ROLLBACK: the transaction is the caller's, rolled back by dropping it")
+        Statement::Commit => {
+            unsupported("COMMIT: whoever began the transaction commits it, and no statement does")
         }
+        Statement::Rollback => unsupported(
+            "ROLLBACK: whoever began the transaction rolls it back, and no statement does",
+        ),
         // The parser takes the word once: an `EXPLAIN` holds no `EXPLAIN`.
         Statement::Explain { .. } => unsupported("EXPLAIN of an EXPLAIN"),
     }?;

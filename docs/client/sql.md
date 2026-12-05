@@ -174,11 +174,12 @@ through the unique key's index, `users_name_key`.
 | --- | --- |
 | `sql::prepare(text)` | Parses one statement, optionally ended by `;`, and returns a `Prepared`. `Error::Parse` if it does not parse; nothing else. |
 | `Prepared::sql()` | The text it was prepared from. A `Prepared` is `Clone` and holds no reference to a database. |
+| `Prepared::by_reference()` | The same statement, whose result gives large BLOB values as `Value::Stored`, not read, where it can ("Large values", below). |
 | `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of a statement's parameters: positional ones for `?` and `?N`, named ones by their whole name (`":a"`). Each parameter takes its value, and the value's type, when the plan is made (section 5.7). A parameter with no value, and a value no parameter uses, are `Error::Parameter`. |
 | `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there. Returns a `ResultSet`. For `EXPLAIN <statement>`, the statement's plan as text, a row a line, and nothing run; for `EXPLAIN ESTIMATE <statement>`, the same with the planner's numbers (section 4, "`EXPLAIN`"). |
 | `sql::execute_with(&mut tx, &prepared, &params, &limits)` | `execute`, which another thread can stop, and which stops itself past a limit on what it holds ("Stopping a statement", below). |
 | `sql::create_plan(&tx, &prepared, &params)` | The `Plan` that `execute` would run, made and not run: every refusal of the planner, no row read and nothing edited. What it reads besides the schemas is tables' lengths, a `Tx::index_len` each: of each table of a join, of the table of a subquery's block of one table, of a table with two reads to weigh (two indexes that could read a query's or a write's conditions, or one that could and an index that holds its `ORDER BY` and `LIMIT` read whole, the same index or another, or one that could and holds them, weighed in its order against itself sorted), of the tables of a query with a correlated subquery that an index answers or whose outer columns are no key (`docs/sql-heuristics-plan.md`, section 8), of a table read by a read made when it opens whose index holds an `ORDER BY` under a `LIMIT`, and of one whose `WHERE` no index takes where an index holds the first of its sort keys (`docs/sql-ordered-reads-plan.md`, sections 8 and 9), of a table whose `WHERE` several indexes or an index read past its first column could read where nothing above read its length, and of one whose `GROUP BY` an index could answer by hops (`docs/sql-new-reads-plan.md`, sections 10 to 12), and under `EXPLAIN ESTIMATE` of every table; beside each length, the table's statistics (`Tx::statistics`, one record read whole, `None` for a table never analysed; section 4, "`ANALYZE`"); and, where a count costs a quarter of the table's length or less and the table is picked by cost or estimated, counts of the ranges an index would read, or each arm of an `OR` read through several indexes (`Tx::index_count`, which searches the index and can read the rows a search compares with, `tables.md` section 5; section 4, "Reading through an index"). A statement of one table with no subquery and no two reads to weigh (one index at most that could read its conditions, and none read whole for its `ORDER BY` and `LIMIT` beside it, nor holding them itself, no `OR` that several indexes could read, no index it could read past its first column, and no grouping an index could answer by hops) reads none. Its `Display` form is its text, the lines an `EXPLAIN` of the statement gives joined by line feeds (`plan.to_string()`); its `Debug` form shows what it holds, the index a query reads among it (section 4). The plan of an `EXPLAIN` is its statement's, marked: its text is the statement's text, and an `EXPLAIN ESTIMATE`'s with the numbers. |
-| `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
+| `ResultSet` | `columns()` (the names), `types()` (each column's `Option<tables::Type>`), `rows()` (each a `Vec<Value>`), `into_rows()` (the rows, taken), `len()`, `is_empty()`, `rows_changed()`. Owned: commit with it in hand. A schema statement gives no columns, no rows and 0, whether or not it did anything; a query changes 0 rows; a write gives no columns and no rows, and `rows_changed()` the rows it inserted, updated or deleted. |
 
 `execute`, `execute_with` and `create_plan` are generic over the connector, as `tables::Tx` is.
 
@@ -189,7 +190,7 @@ through the unique key's index, `users_name_key`.
 | `Parse(ParseError)` | The text does not parse. From `prepare` only. |
 | `Unsupported { what, span }` | The statement parses and the layer does not run it, or a part of it. `span` is the part's, `None` for a whole statement and for a part with no span of its own. |
 | `Name { kind, name, span }` | A name that cannot be used, as written, with its span. `kind` is a `NameError`: `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction` (a function the layer does not know), `Ambiguous`. |
-| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `ANALYZE` of a system table, `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL; of `ALTER TABLE`, a NOT NULL column added with no fill or a NULL one, a `DEFAULT` given twice or over 255 bytes, and a `DROP` of a column an index names or of a table's last column. |
+| `Invalid { what, span }` | A statement that contradicts itself, or asks for what the layer refuses: a second primary key, a `COLLATE` on a column that is not TEXT or given twice, a key naming a column twice, an invented index name over 255 bytes, a change to the schema `system` (a write to a system table among them), `ANALYZE` of a system table, `DROP INDEX` of a constraint's index, two collations in one comparison or `LIKE`, `*` or `DISTINCT` in a call of a scalar function, `*` in an aggregate that is not `count`, a call with another number of arguments than its function takes, an aggregate where none may stand or an alias of one there (section 5.10), a `HAVING` on a query that groups nothing, a row of `VALUES` or a source query without a value for each column, a column list that leaves out a NOT NULL column, a `LIMIT` or an `OFFSET` below zero or NULL, an upload anywhere but as a value stored; of `ALTER TABLE`, a NOT NULL column added with no fill or a NULL one, a `DEFAULT` given twice or over 255 bytes, and a `DROP` of a column an index names or of a table's last column. |
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was wanted (`` `=` takes two values of one type ``, `a value for a REAL column`); `found` is the types of the operands looked at, `None` for an untyped NULL; the span is the one operand's when one is wrong, the whole form's when two disagree. |
 | `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it, or for a `LIMIT`, an `OFFSET` or an `ALTER TABLE`'s `DEFAULT` when the plan is made: `integer overflow` (of a `sum` too, when its group ends), `division by zero`, a cast whose value does not convert, a function's (`a negative length`, `a value too long`), a `LIKE`'s escape (`a LIKE escape that is not one character`, `a LIKE pattern that ends in its escape`), and a `LIKE` of constants too long to evaluate in a `LIMIT`, an `OFFSET` or a `DEFAULT` (section 5.8). The span is the form's: a call's, a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value no parameter uses, with no span. `name` is the parameter as numbered or named, `?2` or `:a`. |
@@ -223,6 +224,38 @@ match sql::execute(&mut tx, &sql::prepare("SELECT 10 / (id - 1) FROM users")?, &
     other => panic!("{other:?}"),
 }
 ```
+
+### Large values
+
+A BLOB that is not to be held in memory is uploaded first (`tables::Db::upload`,
+[`tables.md`](tables.md), section 4), and given as a parameter:
+
+```rust
+let mut upload = db.upload();
+upload.append(&[7; 100_000])?;
+let data = tables::Value::upload(upload.finish()?);
+
+let mut tx = db.begin()?;
+sql::execute(&mut tx, &sql::prepare("CREATE TABLE files (id INTEGER, data BLOB)")?, &params)?;
+let insert = sql::prepare("INSERT INTO files VALUES (1, ?)")?;
+sql::execute(&mut tx, &insert, &Params::positional([data]))?;
+
+let select = sql::prepare("SELECT id, data FROM files")?.by_reference();
+let result = sql::execute(&mut tx, &select, &params)?;
+let tables::Value::Stored(blob) = &result.rows()[0][1] else { panic!("a large value") };
+assert_eq!(tx.open_stored(blob)?.len(), 100_000);
+```
+
+- **An upload is only ever stored**: the whole value of a column in `VALUES` or `SET`, a BLOB
+  column that no index names. Anywhere else it is `Invalid`, since the value would have to be in
+  memory.
+- **`by_reference`** has a query give each large value (over 255 bytes, or stored by an upload) of a
+  BLOB column as a reference, which `Tx::open_stored` reads until the transaction writes the row or ends. It does so
+  for a column that the query names as a plain item and nowhere else, where the query reads one
+  table, with no `DISTINCT`, grouping or compound. A column it does more with, and any other query's,
+  is loaded whole as without it. `EXPLAIN` marks the column `by reference`.
+- **`Tx::set_most_loaded`** has a statement that would load a longer value fail, as
+  `tables::Error::ValueTooLong`, before it reads a byte of it.
 
 ### Stopping a statement
 
@@ -3534,7 +3567,8 @@ rows 1, 2 and 3:
   An index that holds its columns' values, so that a read alone gives any column of it,
   where now it gives the first column's (of INTEGER, REAL or BOOLEAN) and those its
   points fix; a lookup's or a made read's column fixed by their points read alone; a
-  read alone priced in a join and in a write; and a large value read in part. A choice
+  read alone priced in a join and in a write; and a large value read in part by a
+  function (a whole result's comes by reference, section 3). A choice
   by the size of a range on a table shorter than 1,000 rows, or of more than 8 ranges,
   or of a lookup's or a read made when it opens, a scan weighed against an index, and a
   way to turn picking off for one query. A count's two positions handed to the read, so

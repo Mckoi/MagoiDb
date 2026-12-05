@@ -99,8 +99,8 @@ use super::schema::{Collations, Schema};
 use super::store::{Shape, Stored};
 use super::value::Cell;
 use super::{
-    CATALOG, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog, index_key,
-    large_key, rows_key, schema_key, sequence_key, stats_key, table_keys,
+    CATALOG, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Value, catalog,
+    index_key, large_key, rows_key, schema_key, sequence_key, stats_key, table_keys,
 };
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
@@ -675,7 +675,12 @@ fn catch_up<S: BlockStore>(
             let proposal = merge.proposal();
             key_in(&proposal, &shape, ix, row)?
         };
-        let after = key_in(&*merge, &shape, ix, row)?;
+        let after = key_in(&*merge, &shape, ix, row).map_err(|err| match Error::of(&err) {
+            // A value another commit stored that no index holds: the build, run again on the
+            // head, is refused for it.
+            Some(Error::TooLongToIndex { .. }) => serialization(table, row),
+            _ => err.into(),
+        })?;
         if before == after {
             continue;
         }
@@ -733,7 +738,7 @@ fn key_in<S: Snapshot>(
     ix.positions()
         .map(|p| match &stored.cells[p] {
             Cell::Value(value) => Ok(value.clone()),
-            Cell::Large => shape.load(s, row, p),
+            Cell::Large => shape.load_key(s, row, p),
         })
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
@@ -892,7 +897,7 @@ fn keys_of<S: Snapshot>(
             ix.positions()
                 .map(|p| match &stored.cells[p] {
                     Cell::Value(value) => Ok(value.clone()),
-                    Cell::Large => shape.load(s, row, p),
+                    Cell::Large => shape.load_key(s, row, p),
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some)

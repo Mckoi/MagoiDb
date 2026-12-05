@@ -808,6 +808,7 @@ fn literal_text(v: &Value) -> String {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             format!("x'{hex}'")
         }
+        Value::Stored(_) => unreachable!("no statement generated has an upload"),
     }
 }
 

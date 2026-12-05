@@ -6,9 +6,10 @@ use std::fmt;
 use std::ops::RangeBounds;
 
 use super::pool::Lease;
+use super::upload::{self, Uploaded};
 use super::{Appender, Connector, Error, Keys, LocalConnector, Partition, Record, Store};
 use crate::btree::{BTree, BTreeError, RecordKey, Snapshot, StopFlag};
-use crate::partition::Head;
+use crate::partition::{Head, PartitionError};
 
 /// What a transaction has done to one record, as its edit log
 /// ([`Tx::edits`]) says: the kind of tree call that edited it.
@@ -231,6 +232,25 @@ impl<C: Connector> Tx<C> {
             self.note_as(key, EditKind::Compacted);
         }
         result.map_err(|err| self.failed(err))
+    }
+
+    /// Makes the record the bytes `uploaded`, in place of what it held, by pointing it at the
+    /// blocks stored: none is read, copied or written but the branches above them. It is an
+    /// ordinary change. An upload of nothing removes the record, and notes
+    /// nothing if there is none. One of another partition is refused, as a resumed commit of
+    /// another's is.
+    pub fn adopt(&mut self, key: RecordKey, uploaded: &Uploaded) -> Result<(), Error> {
+        if !uploaded.is_of(&self.partition) {
+            return Err(Error::Partition(PartitionError::NotFound));
+        }
+        self.guarded(|tx| {
+            // As in `put`.
+            if !uploaded.is_empty() || tx.tree().record_len(key)? > 0 {
+                tx.note(key);
+            }
+            tx.tree_mut()
+                .clone_record_as(uploaded.at(), upload::BYTES, key)
+        })
     }
 
     /// A handle whose `Write` makes explicit appends to the record, as

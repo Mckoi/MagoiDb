@@ -202,7 +202,7 @@ pub(crate) fn analyze<S: Snapshot>(
             .iter()
             .map(|&p| match &stored.cells[p] {
                 Cell::Value(value) => Ok(value.clone()),
-                Cell::Large => shape.load(s, row, p),
+                Cell::Large => shape.load_key(s, row, p),
             })
             .collect::<Result<Vec<_>, magoi::Error>>()?;
         rows.push((row, values));

@@ -1250,7 +1250,11 @@ impl<'a> Fetch<'a> {
             let names: Vec<&str> = (columns.iter())
                 .map(|&p| table.columns()[p].name())
                 .collect();
-            let chosen = table.choose(&names).expect("a block names live columns");
+            let name = |&p: &usize| table.columns()[p].name();
+            let referred: Vec<&str> = alias.referred().iter().map(name).collect();
+            let chosen = table.choose(&names);
+            let chosen = chosen.and_then(|chosen| chosen.by_reference(&referred));
+            let chosen = chosen.expect("a block names live columns");
             (Arc::new(chosen), columns)
         });
         Fetch {

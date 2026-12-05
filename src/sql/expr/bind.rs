@@ -54,6 +54,9 @@ pub(in crate::sql) const OUTSIDE: &str =
     "an aggregate function outside a select item, `HAVING` and `ORDER BY`";
 
 /// An aggregate in a query's `WHERE`, written there or through an alias.
+/// An upload anywhere but as the whole value of a column written.
+const UPLOAD_READ: &str =
+    "an upload is only stored: it is the whole value of a column in `VALUES` or `SET`";
 const IN_WHERE: &str = "an aggregate function in `WHERE`";
 
 /// An aggregate in a subquery whose argument reads the query around it alone
@@ -935,7 +938,28 @@ impl<'a> Binder<'a> {
         Ok(Typed::new(Bound::Const(value), ty))
     }
 
+    /// A parameter in an expression. An upload is no value an expression can read: it is stored
+    /// whole, or refused ([`stored`](Self::stored)).
     fn parameter(&mut self, expr: &Expr) -> Bind {
+        let typed = self.parameter_value(expr)?;
+        match &*typed.bound {
+            Bound::Const(Value::Stored(_)) => Err(Box::new(Error::Invalid {
+                what: UPLOAD_READ,
+                span: expr.span,
+            })),
+            _ => Ok(typed),
+        }
+    }
+
+    /// Binds `expr`, the whole value of a column written: an upload among them.
+    pub(in crate::sql) fn stored(&mut self, expr: &Expr) -> Bind {
+        match &expr.kind {
+            ExprKind::Parameter(_) => self.parameter_value(expr),
+            _ => self.bind(expr),
+        }
+    }
+
+    fn parameter_value(&mut self, expr: &Expr) -> Bind {
         let ExprKind::Parameter(parameter) = &expr.kind else {
             unreachable!("parameter() is given a parameter");
         };

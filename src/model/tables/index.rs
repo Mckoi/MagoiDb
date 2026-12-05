@@ -274,7 +274,7 @@ impl Ix {
     }
 
     /// Refuses a key of more values than the index has columns, or a value of another
-    /// type than its column's.
+    /// type than its column's or whose bytes are not in memory.
     pub(crate) fn check_key(&self, key: &[Value]) -> Result<(), Error> {
         if key.len() > self.cols.len() {
             return Err(Error::ColumnCount {
@@ -283,7 +283,7 @@ impl Ix {
             });
         }
         for (col, value) in self.cols.iter().zip(key) {
-            if value.type_of().is_some_and(|ty| ty != col.ty) {
+            if matches!(value, Value::Stored(_)) || value.type_of().is_some_and(|ty| ty != col.ty) {
                 return Err(Error::WrongValue {
                     column: col.id,
                     expected: col.ty,
@@ -419,7 +419,7 @@ impl Ix {
             .iter()
             .map(|c| match &stored.cells[c.position] {
                 Cell::Value(value) => Ok(value.clone()),
-                Cell::Large => shape.load(s, row, c.position),
+                Cell::Large => shape.load_key(s, row, c.position),
             })
             .collect::<Result<Vec<_>, magoi::Error>>()?;
         if let Some(probes) = &self.probes {
@@ -881,6 +881,8 @@ pub(crate) fn compare_value(
             None => a.cmp(b),
         },
         (Value::Blob(a), Value::Blob(b)) => a.cmp(b),
+        // No index holds a value whose bytes are not in memory, and no expression compares one.
+        (Value::Stored(a), Value::Stored(b)) => a.len().cmp(&b.len()),
         // A column holds one type, and keys are checked against it.
         (a, b) => a.type_of().cmp(&b.type_of()),
     }
@@ -913,6 +915,8 @@ pub(crate) fn prefix(value: &Value, text: Option<&PrefixFn>) -> [u8; 8] {
             out
         }
         Value::Text(text_value) => text.map_or([0; 8], |f| f(text_value)),
+        // No index holds one.
+        Value::Stored(_) => [0; 8],
     }
 }
 

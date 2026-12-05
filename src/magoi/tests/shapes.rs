@@ -72,6 +72,25 @@ fn the_preset_is_the_default_with_one_server_of_each_kind() {
 }
 
 #[test]
+fn a_config_of_a_shape_has_its_four_numbers() {
+    let timeout = |config: &LocalConfig| config.lookup.heartbeat_timeout;
+    let single = LocalConfig::of_shape(Shape::single());
+    assert_eq!(single.shape(), Shape::single());
+    assert_eq!(single.lookup, LocalConfig::single().lookup);
+    let shape = Shape {
+        block_servers: 5,
+        partition_servers: 4,
+        replication: 2,
+        partition_replication: 3,
+    };
+    for shape in [shape, Shape::whole(3, 3)] {
+        let config = LocalConfig::of_shape(shape);
+        assert_eq!(config.shape(), shape);
+        assert_eq!(timeout(&config), timeout(&LocalConfig::default()));
+    }
+}
+
+#[test]
 fn the_single_shape_commits_stops_and_starts_again() {
     let dir = TempDir::new("magoi_single");
     {

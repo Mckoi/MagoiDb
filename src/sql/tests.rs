@@ -70,6 +70,7 @@ mod searches;
 mod select;
 mod statistics;
 mod stop;
+mod stored;
 mod sub_joins;
 mod sub_names;
 mod sub_oracle;

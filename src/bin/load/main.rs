@@ -87,7 +87,42 @@ fn main() {
 }
 
 fn usage() -> &'static str {
-    "usage: load [all|writes|reads|seals|commits|flushes|tables|tables-writers|catch-up-reads|index-build|sql-costs|write-data DIR|read-data DIR|settle DIR|sync-probe DIR] \
-     [--clients N[,N...]] [--size BYTES] [--batch N] [--seconds S] [--mib M] [--dir DIR] \
-     [--scrub-rate BYTES] [--read-workers N] [--rows N[,N...]] [--ops N] [--rate N] [--no-sync] [--sync-thread] [--servers N] [--open-pool N]"
+    "\
+usage:
+  load [SCENARIO] [OPTIONS]
+
+Scenarios:
+  all                   Run writes, reads, seals, commits, flushes (default)
+  writes                Concurrent client allocations of --size bytes
+  reads                 Read a dataset while idle and under concurrent writes
+  seals                 Writes while full blocks are sealed
+  commits               Commits to one partition and across several partitions
+  flushes               B-tree flushes with concurrent and sequential writes
+  tables                Table model calls at 10k, 100k, and 1M rows
+  tables-writers        Concurrent merged writers on one table
+  catch-up-reads        Index catch-up reads at 1M rows
+  index-build           Index build alone and with a concurrent writer
+  sql-costs             SQL planner read costs at 100k and 1M rows
+  write-data DIR        Write a dataset into DIR and exit
+  read-data DIR         Open the cluster in DIR and read the dataset back
+  settle DIR            Open DIR, seal all open blocks, and exit
+  sync-probe DIR        Concurrent append and sync benchmark in DIR
+
+Options:
+  --clients N[,N...]    Client counts to test
+  --size BYTES          Allocation/entry size (default: 4096; 65536 for seals)
+  --batch N             Allocations per batch (writes, seals; default: 1)
+  --seconds S           Duration of each measurement in seconds
+  --mib M               Max dataset or flushed tree size in MiB (default: 16)
+  --rows N[,N...]       Row counts for table/index/SQL scenarios
+  --ops N               Operations per measurement round
+  --rate N              Appends per second for sync-probe (default: 1000)
+  --dir DIR             Directory for temporary clusters (default: temp dir)
+  --scrub-rate BYTES    Block server scrub rate in bytes/s (default: 16 MiB)
+  --read-workers N      Read worker threads per block server (default: 4)
+  --no-sync             Disable fsync in all services
+  --sync-thread         Run service syncs on a dedicated thread
+  --servers N           Server count and replication factor (default: 3)
+  --open-pool N         Open blocks rotated by lookup service (default: 2)
+  -h, --help            Show this help"
 }

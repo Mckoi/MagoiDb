@@ -1,7 +1,7 @@
 # Running a system: shapes, backups and reshaping
 
 For whoever runs a system made with `Magoi::local`: how big it is, how to back it up,
-and how to change its size. It is not part of the client guide (`docs/client/`), which
+how to change its size, and how to serve SQL on it over TCP (section 10). It is not part of the client guide (`docs/client/`), which
 leaves replication out on purpose; an application chooses a shape in its `LocalConfig`
 and sees nothing else of it. Every procedure here was run as written, on the
 development PC, on 24 November 2026.
@@ -252,3 +252,89 @@ The repair is a backup taken before the damage.
   190 MiB a second), the seals fell behind and about 1,020 open files piled up, past
   the process's limit of 1,024: writes failed. With syncing on, writes are far slower
   than seals. Raise the limit (`ulimit -n`) for bulk loads with syncing off.
+
+## 10. The SQL server
+
+`dbserver` runs a system and serves SQL on it to clients over TCP. It is a crate of its own: build it in
+`server/` with `cargo build --release`. What a client speaks is in `docs/client-implementors/sql-protocol.md`.
+
+### Running it
+
+The first administrator is made with the server stopped. Passwords come from standard input, a line each,
+never from the command line:
+
+```text
+$ echo secret | dbserver profile data root
+making a new system in data, of one block server and one partition server
+root is an administrator
+$ dbserver data
+listening on 127.0.0.1:5480
+```
+
+It opens the system in the shape its directory records, and makes a missing one single. **A directory has one
+owner**: while the server runs, the `sql` shell, `admin reshape` and a plain copy of the files are refused or
+wrong. Everything an operator does live goes through the server:
+
+```text
+$ echo secret | dbserver admin 127.0.0.1:5480 --as root create-database shop
+ok
+$ printf 'secret\nhers\n' | dbserver admin 127.0.0.1:5480 --as root put-profile ann
+ok
+$ echo secret | dbserver admin 127.0.0.1:5480 --as root profiles
+ann
+root, an administrator
+$ echo secret | dbserver admin 127.0.0.1:5480 --as root stop
+the server is stopping
+```
+
+`put-profile` also takes `--admin`, `--disabled` and `--keep-password`, and changes a profile there is. A change
+applies at the profile's next transaction; those open run to their end. Every profile that is enabled can use
+every database. An administrator's lost password is set again with `dbserver profile`, the server stopped.
+
+### Encryption
+
+A listener on any address but a loopback one needs a certificate, since the password crosses the connection. With
+OpenSSL, an authority of your own and a certificate it signs for the names and addresses clients connect to:
+
+```text
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 3650 \
+    -subj "/CN=our authority" -keyout ca.key -out ca.pem
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj "/CN=db.example" -keyout server.key -out server.csr
+printf 'basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost,DNS:db.example,IP:127.0.0.1\n' > names
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 3650 \
+    -extfile names -out server.pem
+```
+
+```text
+$ dbserver data --listen 0.0.0.0:5480 --cert server.pem --key server.key
+$ echo secret | dbserver admin localhost:5480 --as root --ca ca.pem profiles
+```
+
+Clients get `ca.pem`. Keep `ca.key` elsewhere, and `server.key` readable by the server alone.
+
+### Stopping it, and backups
+
+`stop` begins no more transactions, waits up to 10 s for those open, stops the statements still running, and ends
+the program once every commit that had started has ended. Then back up the directory as section 3 says. Ctrl+C ends
+it at once, which loses no acknowledged commit: each is synced first.
+
+### Limits
+
+Settings of the program (`dbserver::Limits`), not of the command line:
+
+| Limit | Default |
+| --- | --- |
+| Connections; open transactions on one; on the server | 256; 32; 64 |
+| Login after connecting | 10 s |
+| A transaction with no request; a connection with no frame and nothing running | 5 minutes; 10 minutes |
+| A write to a client that does not read | 30 s |
+| The rows a statement holds in memory; a transaction's results held | 128 MiB; 64 MiB |
+| Uploads at once on a connection; bytes ahead of what was taken; length | 4; 1 MiB; no limit |
+
+At 64 transactions the memory that is counted can reach about 21 GiB, if each takes all that it may.
+
+**Large values.** Storing one makes other commits to its database wait: on a laptop with a SATA disk 1.3 s at the
+most for 4 GiB, and 4.9 s for 16 GiB, where the server's memory peaked at 591 MiB and 914 MiB. A merge may take 30 s
+at the most, so past some 60 GiB (worked out, not run) a commit beside others may never go through. An upload no row
+uses stays on disk, since nothing reclaims space yet.

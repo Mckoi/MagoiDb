@@ -105,6 +105,28 @@ impl LocalConfig {
         }
     }
 
+    /// The config of a system of `shape`, with everything else as [`single`](Self::single)
+    /// has it for the single shape, and as [`default`](Self::default) for any other. With
+    /// [`shape_of`](super::shape_of) it opens a directory in the shape it records. The
+    /// registry stays empty, as in both.
+    pub fn of_shape(shape: Shape) -> Self {
+        let base = if shape == Self::single().shape() {
+            Self::single()
+        } else {
+            Self::default()
+        };
+        Self {
+            block_servers: shape.block_servers,
+            partition_servers: shape.partition_servers,
+            lookup: LookupConfig {
+                replication: shape.replication,
+                partition_replication: shape.partition_replication,
+                ..base.lookup.clone()
+            },
+            ..base
+        }
+    }
+
     /// The four numbers that say how the system is made up.
     pub fn shape(&self) -> Shape {
         Shape {

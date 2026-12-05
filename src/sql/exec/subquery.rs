@@ -101,6 +101,8 @@ pub(super) fn key_of(outer: &[Value], operand: Option<&Value>) -> Option<Vec<u8>
             Value::Boolean(_) => 2,
             Value::Text(t) => 9 + t.len(),
             Value::Blob(b) => 9 + b.len(),
+            // None is captured: no expression reads one.
+            Value::Stored(_) => return None,
         };
         if bytes > KEPT_BYTES - LEAST_ANSWER {
             return None;
@@ -129,6 +131,7 @@ pub(super) fn key_of(outer: &[Value], operand: Option<&Value>) -> Option<Vec<u8>
                 key.extend((b.len() as u64).to_le_bytes());
                 key.extend(b);
             }
+            Value::Stored(_) => return None,
         }
     }
     Some(key)

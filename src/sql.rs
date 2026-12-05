@@ -220,9 +220,22 @@ use exec::memory::Most;
 pub struct Prepared {
     sql: String,
     statement: Statement,
+    references: bool,
 }
 
 impl Prepared {
+    /// The same statement, whose result gives large BLOB values by reference
+    /// ([`Value::Stored`](crate::model::tables::Value::Stored)), their bytes not read, where it
+    /// can: those of a column that a query on one table names as a plain item and nowhere else,
+    /// with no `DISTINCT`, grouping or compound. [`Tx::open_stored`] reads them. Anywhere else
+    /// nothing changes.
+    pub fn by_reference(self) -> Self {
+        Self {
+            references: true,
+            ..self
+        }
+    }
+
     /// The text it was prepared from.
     pub fn sql(&self) -> &str {
         &self.sql
@@ -236,6 +249,7 @@ pub fn prepare(sql: &str) -> Result<Prepared, Error> {
     Ok(Prepared {
         sql: sql.to_string(),
         statement,
+        references: false,
     })
 }
 
@@ -252,7 +266,11 @@ pub fn create_plan<C: Connector>(
     prepared: &Prepared,
     params: &Params,
 ) -> Result<Plan, Error> {
-    plan::plan(tx, &prepared.sql, &prepared.statement, params)
+    let mut plan = plan::plan(tx, &prepared.sql, &prepared.statement, params)?;
+    if prepared.references {
+        plan.refer();
+    }
+    Ok(plan)
 }
 
 /// [`create_plan`], a join planned by `choices` in place of the planner's: for the

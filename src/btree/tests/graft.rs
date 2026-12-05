@@ -102,6 +102,40 @@ fn a_record_absent_from_the_source_is_removed() {
     assert!(!tree.has_pending());
 }
 
+/// A record cloned under other keys, from a version built apart: no leaf is read or written, and
+/// the leaves under each key are the source's.
+#[test]
+fn a_record_cloned_under_another_key() {
+    let mut tree = tree(small());
+    let mut model = Model::default();
+    let base = five_records(&mut tree, &mut model, 3);
+    // A tree of one record, in the same store.
+    tree.reopen(None);
+    let bytes = Rng::new(9).bytes(400);
+    tree.append(rk(0), &bytes).unwrap();
+    let apart = tree.flush().unwrap();
+    tree.reopen(base.root());
+    // In place of a record there is, as a new one, and as the last.
+    for key in [2, 7, 9] {
+        tree.clone_record_as(apart, rk(0), rk(key)).unwrap();
+        let len = model.len(key);
+        model.replace(key, 0, len, &bytes);
+    }
+    // A missing source removes the record.
+    tree.clone_record_as(apart, rk(5), rk(1)).unwrap();
+    let len = model.len(1);
+    model.replace(1, 0, len, &[]);
+    assert_matches(&tree, &model, 10, "cloned");
+    let at = tree.flush().unwrap();
+    assert_snapshot_matches(&tree, at, &model, 10, "cloned");
+    let source = leaves_of(&tree, apart, 0);
+    assert!(source.len() >= 50);
+    for key in [2, 7, 9] {
+        assert_eq!(leaves_of(&tree, at, key), source, "record {key}");
+    }
+    tree.verify_at(at).unwrap();
+}
+
 #[test]
 fn a_record_with_holes() {
     let mut tree = tree(small());

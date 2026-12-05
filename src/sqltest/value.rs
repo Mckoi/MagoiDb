@@ -290,6 +290,7 @@ pub(super) fn write_value(value: &Value) -> String {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             format!("x'{hex}'")
         }
+        Value::Stored(_) => unreachable!("a script uploads nothing and asks for no reference"),
     }
 }
 

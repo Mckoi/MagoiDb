@@ -40,6 +40,7 @@ mod record;
 mod reshape;
 pub(crate) mod shape;
 mod tx;
+mod upload;
 mod view;
 
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub use record::{Appender, Record, RecordMut};
 pub use reshape::{Reshaped, ShapeReport, reshape, shape_of};
 pub use shape::Shape;
 pub use tx::{EditKind, Tx};
+pub use upload::{Upload, Uploaded};
 pub use view::{Keys, View};
 
 use crate::block_store::ClusterBlockStore;
@@ -356,6 +358,12 @@ impl<C: Connector> Partition<C> {
     /// A transaction on the head.
     pub fn begin(&self) -> Result<Tx<C>, Error> {
         Tx::begin(self.clone(), self.magoi.lease())
+    }
+
+    /// Bytes to be stored with no transaction open, which a transaction then makes a record
+    /// of ([`Tx::adopt`]): for a value too large for memory, or that comes slowly.
+    pub fn upload(&self) -> Upload<C> {
+        Upload::begin(self.clone(), self.magoi.lease())
     }
 
     /// Sends a commit that ended in doubt again, and returns its true answer.

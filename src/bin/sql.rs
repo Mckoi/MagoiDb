@@ -36,27 +36,41 @@ use db::sql::{self, Params, ResultSet, Span};
 use sqlparse::ast::Statement;
 use tables::Value;
 
-const USAGE: &str = "usage:\n  sql DIR [--partition NAME] [STATEMENT ...]\n\n\
-                     Runs each STATEMENT on the system in DIR, made if DIR is missing or \
-                     empty. With no\nSTATEMENT, a shell over standard input: each statement \
-                     ended by a line that ends\nin `;`, and `\\help` lists its commands.";
+const USAGE: &str = "\
+usage:
+  sql DIR [--partition NAME] [STATEMENT ...]
+
+Execute SQL statements against data directory DIR (created if missing or
+empty). If no STATEMENT is given, read statements from stdin (interactive
+shell when attached to a terminal); end each statement with `;` on a line,
+and type `\\help` for shell commands.
+
+Options:
+  --partition NAME    Target partition name (default: sql)";
 
 /// What `\help` prints.
 const HELP: &str = "\
-A statement ends with `;` at the end of a line, and can span lines. Each runs in a
-transaction of its own, committed when it succeeds.
+A statement ends with `;` at the end of a line and may span multiple lines.
+Each statement runs in its own transaction and commits on success.
 
-  EXPLAIN <statement>   the plan of the statement, which is not run
-  \\help, \\?             this help
-  \\exit, \\bye           leave (also \\quit, \\q, and the end of input: Ctrl+Z then
-                        Enter on Windows, Ctrl+D elsewhere)
+Commands:
+  EXPLAIN <stmt>      Show the query plan without executing the statement
+  \\help, \\?           Show this help
+  \\exit, \\bye         Exit the shell (also \\quit, \\q, or EOF: Ctrl+Z then
+                      Enter on Windows, Ctrl+D elsewhere)
 
-Statements: CREATE TABLE, DROP TABLE, ALTER TABLE (ADD COLUMN, whose DEFAULT is what the
-rows before it read, and DROP COLUMN), CREATE INDEX, DROP INDEX, SELECT (joins,
-subqueries, UNION, GROUP BY, ORDER BY, LIMIT), INSERT, UPDATE, DELETE, EXPLAIN and
-ANALYZE [table], which keeps statistics of a table (or of every table) for the planner.
-The schema `system` lists what there is: SELECT * FROM system.tables;
-(also system.columns, system.indexes, system.index_columns and system.statistics).";
+Supported SQL:
+  DDL                 CREATE TABLE, DROP TABLE, ALTER TABLE (ADD COLUMN with
+                      optional DEFAULT fill value, DROP COLUMN), CREATE INDEX,
+                      DROP INDEX
+  Queries             SELECT (joins, subqueries, UNION, GROUP BY, ORDER BY,
+                      LIMIT), EXPLAIN
+  DML                 INSERT, UPDATE, DELETE
+  Statistics          ANALYZE [table] (updates planner statistics)
+
+System tables:
+  system.tables, system.columns, system.indexes, system.index_columns,
+  system.statistics   (e.g., SELECT * FROM system.tables;)";
 
 /// The partition statements run on unless `--partition` names another.
 const DEFAULT_PARTITION: &str = "sql";
@@ -262,20 +276,10 @@ impl Session {
 
 /// The config of a system of `shape`, with the models of this crate.
 fn config_of(shape: Shape) -> LocalConfig {
-    let base = if shape == LocalConfig::single().shape() {
-        LocalConfig::single()
-    } else {
-        LocalConfig::default()
-    };
-    let mut config = LocalConfig {
+    LocalConfig {
         registry: model::registry(),
-        block_servers: shape.block_servers,
-        partition_servers: shape.partition_servers,
-        ..base
-    };
-    config.lookup.replication = shape.replication;
-    config.lookup.partition_replication = shape.partition_replication;
-    config
+        ..LocalConfig::of_shape(shape)
+    }
 }
 
 fn prompt(interactive: bool, reader: &Reader) {
@@ -395,6 +399,8 @@ fn cell(value: &Value) -> String {
             let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
             format!("x'{hex}'")
         }
+        // A statement of the shell asks for no reference.
+        Value::Stored(blob) => format!("({} bytes)", blob.len()),
     }
 }
 

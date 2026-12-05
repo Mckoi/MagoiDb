@@ -628,9 +628,20 @@ impl<S: BlockStore> BTree<S> {
     /// it was. One after it leaves the runs before it pending, and the caller can
     /// [`discard`](Self::discard).
     pub fn clone_record(&mut self, from: Snapshot, key: RecordKey) -> Result<(), BTreeError> {
+        self.clone_record_as(from, key, key)
+    }
+
+    /// [`clone_record`](Self::clone_record), with the record `source` of `from`: record `key`
+    /// in the working tree is made the same as it.
+    pub fn clone_record_as(
+        &mut self,
+        from: Snapshot,
+        source: RecordKey,
+        key: RecordKey,
+    ) -> Result<(), BTreeError> {
         let mut grafts = Vec::new();
-        if let Some(source) = locate::stored_root(&self.access, from.root)? {
-            locate::record_grafts(&self.access, &source, key.0, &mut grafts)?;
+        if let Some(root) = locate::stored_root(&self.access, from.root)? {
+            locate::record_grafts(&self.access, &root, source.0, &mut grafts)?;
         }
         let (start, len) = self.edit_bounds(key)?;
         if len == 0 && grafts.is_empty() {

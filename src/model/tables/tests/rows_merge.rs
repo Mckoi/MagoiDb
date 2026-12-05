@@ -237,6 +237,9 @@ fn a_unique_key_two_commits_inserted_is_a_constraint_violation() {
             row: rb
         })
     );
+    // The table's handle names what the rejection gives by id.
+    assert_eq!(t.index_by_id(1), t.indexes().next());
+    assert_eq!(t.index_by_id(u16::MAX), None);
     let magoi::Error::Rejected { reason, .. } = &err else {
         panic!("{err:?}");
     };

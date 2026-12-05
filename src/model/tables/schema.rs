@@ -467,11 +467,10 @@ impl Schema {
             }
             Some(_) => Some(fill.clone()),
         };
-        if fill
-            .as_ref()
-            .and_then(Value::string_bytes)
-            .is_some_and(|b| b.len() > INLINE_MAX)
-        {
+        if fill.as_ref().is_some_and(|fill| {
+            matches!(fill, Value::Stored(_))
+                || fill.string_bytes().is_some_and(|b| b.len() > INLINE_MAX)
+        }) {
             return Err(Error::BadDefinition("a fill value is at most 255 bytes"));
         }
         let mut slots = self.slots.clone();
@@ -1015,7 +1014,8 @@ impl Collations {
     /// INTEGERs as numbers, REALs by `total_cmp`, BOOLEAN false first, BLOBs as
     /// bytes, and TEXT by the collation named `collation`, or as bytes with `None`.
     /// `None` if the two are of two types, or are TEXT and the set has no collation
-    /// of that name. A collation named for values that are not TEXT is not looked up.
+    /// of that name, or the bytes of one are not in memory ([`Value::Stored`]). A collation
+    /// named for values that are not TEXT is not looked up.
     ///
     /// It is the order the indexes of `tables` keep, given a collation's name: the SQL
     /// layer compares values with it, so that a comparison and an index agree.
@@ -1025,6 +1025,7 @@ impl Collations {
                 Some(name) => Some(self.get(name)?.as_ref()),
                 None => None,
             },
+            (Value::Stored(_), _) | (_, Value::Stored(_)) => return None,
             _ if a.is_null() || b.is_null() || a.type_of() == b.type_of() => None,
             _ => return None,
         };

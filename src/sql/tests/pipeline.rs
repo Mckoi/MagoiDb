@@ -172,11 +172,11 @@ fn statements_the_layer_does_not_run_are_refused() {
         ("DROP VIEW v", "DROP VIEW"),
         (
             "COMMIT",
-            "COMMIT: the transaction is the caller's, committed with `tables::Tx::commit`",
+            "COMMIT: whoever began the transaction commits it, and no statement does",
         ),
         (
             "ROLLBACK",
-            "ROLLBACK: the transaction is the caller's, rolled back by dropping it",
+            "ROLLBACK: whoever began the transaction rolls it back, and no statement does",
         ),
     ];
     let mut tx = db.begin().unwrap();

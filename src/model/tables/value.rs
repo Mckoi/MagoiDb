@@ -30,6 +30,7 @@
 //! | TEXT, BLOB | its length plus one, as an INTEGER's length is stored, then its bytes; a length of 0 marks a large value, whose bytes are in a record of their own |
 
 use super::Error;
+use crate::magoi::Uploaded;
 
 /// A column's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -66,6 +67,53 @@ pub enum Value {
     Boolean(bool),
     Text(String),
     Blob(Vec<u8>),
+    /// A BLOB whose bytes are not in memory: given to a write, an upload to be stored, and
+    /// given by a read asked for one, a reference ([`StoredBlob`]).
+    Stored(Box<StoredBlob>),
+}
+
+/// A BLOB whose bytes are not in memory ([`Value::Stored`]): an upload, which a write stores
+/// by pointing the row at it ([`Value::upload`]), or a reference to a large value of a row,
+/// which a read gives where it is asked to
+/// ([`Chosen::by_reference`](super::Chosen::by_reference)) and the same transaction or view
+/// reads through ([`Tx::open_stored`](super::Tx::open_stored)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBlob {
+    pub(crate) at: StoredAt,
+    pub(crate) len: u64,
+}
+
+/// Where a [`StoredBlob`]'s bytes are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StoredAt {
+    Upload(Uploaded),
+    Row {
+        /// The transaction or the view that gave it, and how many calls had written rows there.
+        reader: u64,
+        writes: u64,
+        table: u32,
+        column: u16,
+        row: u64,
+    },
+}
+
+impl StoredBlob {
+    /// Its length, in bytes.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The upload it is, unless it is a reference.
+    pub(crate) fn uploaded(&self) -> Option<&Uploaded> {
+        match &self.at {
+            StoredAt::Upload(uploaded) => Some(uploaded),
+            StoredAt::Row { .. } => None,
+        }
+    }
 }
 
 impl Value {
@@ -79,6 +127,19 @@ impl Value {
         Value::Blob(bytes.into())
     }
 
+    /// The BLOB value of the bytes `uploaded`
+    /// ([`Db::upload`](super::Db::upload)), which are not read: a write points the row at them.
+    pub fn upload(uploaded: Uploaded) -> Self {
+        // An empty value is never large, so it has no record to point at an upload.
+        if uploaded.is_empty() {
+            return Value::Blob(Vec::new());
+        }
+        Value::Stored(Box::new(StoredBlob {
+            len: uploaded.len(),
+            at: StoredAt::Upload(uploaded),
+        }))
+    }
+
     /// The value's type, or `None` for NULL.
     pub fn type_of(&self) -> Option<Type> {
         match self {
@@ -87,7 +148,7 @@ impl Value {
             Value::Real(_) => Some(Type::Real),
             Value::Boolean(_) => Some(Type::Boolean),
             Value::Text(_) => Some(Type::Text),
-            Value::Blob(_) => Some(Type::Blob),
+            Value::Blob(_) | Value::Stored(_) => Some(Type::Blob),
         }
     }
 
@@ -95,7 +156,7 @@ impl Value {
         matches!(self, Value::Null)
     }
 
-    /// A TEXT or BLOB value's bytes.
+    /// A TEXT or BLOB value's bytes, where they are in memory.
     pub(crate) fn string_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Text(text) => Some(text.as_bytes()),
@@ -124,6 +185,7 @@ impl PartialEq for Value {
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::Blob(a), Value::Blob(b)) => a == b,
+            (Value::Stored(a), Value::Stored(b)) => a == b,
             _ => false,
         }
     }
@@ -299,6 +361,7 @@ pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
             out.extend_from_slice(bytes);
         }
         Value::Null => unreachable!("a NULL is a null bit"),
+        Value::Stored(_) => unreachable!("a value whose bytes are not in memory goes large"),
     }
 }
 

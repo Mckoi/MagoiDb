@@ -195,7 +195,7 @@ fn explain_refuses_as_its_statement() {
     }
     assert_unsupported(
         run(&mut tx, "EXPLAIN COMMIT"),
-        "COMMIT: the transaction is the caller's, committed with `tables::Tx::commit`",
+        "COMMIT: whoever began the transaction commits it, and no statement does",
         None,
     );
     assert_unsupported(

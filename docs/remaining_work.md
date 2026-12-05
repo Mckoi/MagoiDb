@@ -48,11 +48,11 @@ and the rules (the user makes every commit; no compatibility between versions is
 same day, its four steps**. Another thread sets a flag and the statement ends with an error
 (`sql::execute_with`): for a client that cancels or goes away, a time limit, or too much memory
 held. A write can be stopped too, and then its transaction is over (the user, the same day). The TCP
-server, below, needed it before its step 4. Its nine assumptions are confirmed (section 3); what it
+server, below, rests on it. Its nine assumptions are confirmed (section 3); what it
 leaves is in section 5, "Stopping a statement".
 
-**A TCP server for SQL clients**: `docs/sql-server-plan.md`, written on 3 December 2026, not
-built. A crate of its own, `server/`, that hosts a system and runs `db::sql` for clients over a
+**A TCP server for SQL clients**: `docs/sql-server-plan.md`, written on 3 December 2026, **built on
+4 December, its ten steps**. A crate of its own, `server/`, that hosts a system and runs `db::sql` for clients over a
 binary protocol: log in, begin, execute, commit or roll back, several transactions side by side
 on one connection. Several statements, with their begin and commit, can go as one request, and a
 running statement can be stopped (both added on 4 December 2026). The user decided its reach on 3
@@ -448,11 +448,8 @@ later (section 5 below).
 
 ## 2. To do now
 
-**Build the TCP server for SQL clients**, `docs/sql-server-plan.md`: a near-term plan (the user, 3
-December 2026). Its twenty-two assumptions are settled (section 3). `docs/sql-stop-plan.md`,
-which its step 4 needs, is built. It starts with step 1, the
-crate `server/` and its TLS dependencies, which ends at a gate of the user's. Section 1 says what
-it is.
+Nothing is scheduled. The last near-term plan of the user's, the TCP server for SQL clients (section 1), is
+built; what it leaves is in section 5, "The SQL server".
 
 ## 3. Waiting for the user's decision
 
@@ -949,8 +946,8 @@ section it comes from. An item several plans list is written once.
   tables, and a dropped column: a call that writes every row again, and one that removes its
   large values' records.
 - **Removing a range of keys** in the tree, which `drop_table` and the reclaiming of a dropped
-  column would use, and **streaming a large value in**, which `tables` now writes from bytes in
-  memory (table model, section 16; planned by `docs/sql-server-plan.md`, section 7).
+  column would use. (Streaming a large BLOB in, named beside it in the table model's section 16, is built:
+  `tables::Db::upload`.)
 - **Cloning a range of a record, `clone_range`** (partition, sections 7 and 18): the ends of
   the range fall inside leaves, so their bytes are rewritten and may need merging with their
   neighbours. **Merging inserts in the middle of a record** rests on it (append, section 12).
@@ -1037,7 +1034,7 @@ section it comes from. An item several plans list is written once.
 
 ### The SQL server
 
-Left for later by `docs/sql-server-plan.md` (its section 14), which is not built yet:
+Left for later by `docs/sql-server-plan.md` (its section 14), which is built:
 
 - **Joining a remote cluster**, once its services have sockets ("Networking", above): a public way
   to make a `Magoi` over another connector.
@@ -1049,6 +1046,12 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is not built
 - **Large values, further** (its section 7): TEXT, an upload taken up again after a lost connection,
   larger leaves for them, `INSERT ... SELECT` of one without loading it, references from a join (16),
   and an index on a value's first bytes (15).
+- **A commit that stores a value of more than some 60 GiB**, worked out and not run: an upload has no limit of
+  length (the user, 4 December 2026), but a commit off the head clones its leaves' places one by one in the merge,
+  which may take 30 s at the most, so beside other commits it could stay in doubt for good. Cloning whole subtrees
+  (section 5, "Skipping the subtrees two trees share"), or larger leaves, would lift that, and the memory it takes,
+  which grows with the value too (591 MiB at the peak for 4 GiB, 914 MiB for 16).
+- **Blocks of uploads never stored**, which whatever reclaims space must free, sparing one not yet used.
 - **Statements prepared on the server**, which would save the parse alone.
 - **Listing databases**, which needs a list of partitions first.
 - **One statement with many sets of parameters**, in place of a batch's part for each; and **a batch run

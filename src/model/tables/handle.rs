@@ -47,18 +47,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::ops::{Bound, RangeInclusive};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::index::{IndexEntries, IndexRows, Ix, Probes};
 use super::lease::{self, Cache, LEASE_IDS};
 use super::schema::{Collations, Column, Index, Schema, TableDef};
 use super::stats::{self, Statistics};
-use super::store::{self, Shape, Stored};
-use super::value::Cell;
+use super::store::{self, NO_LARGE, Shape, Stored};
+use super::value::{Cell, StoredAt, StoredBlob};
 use super::{
-    CATALOG, Chosen, Error, INDEX_NAMES, KIND, LOG, SCHEMA_CHANGES, STAMP, TABLE_IDS, Table, Value,
-    catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key, stats_key,
-    stored, table_keys,
+    CATALOG, Chosen, Error, INDEX_NAMES, KIND, LOG, MAX_INDEXED, SCHEMA_CHANGES, STAMP, TABLE_IDS,
+    Table, Value, catalog, index_key, index_keys, large_key, rows_key, schema_key, sequence_key,
+    stats_key, stored, table_keys,
 };
 
 /// The most bytes [`Tx::load_table`] writes in one edit.
@@ -66,7 +67,7 @@ const LOAD_PIECE: usize = 1 << 20;
 use crate::btree::RecordKey;
 use crate::collections::Sequence;
 use crate::magoi::{
-    self, Connector, Head, LocalConnector, Partition, Record, Snapshot, StopFlag, Store,
+    self, Connector, Head, LocalConnector, Partition, Record, Snapshot, StopFlag, Store, Upload,
 };
 use crate::model::{Entry, Log};
 
@@ -390,9 +391,19 @@ impl<C: Connector> Db<C> {
         &self.shared.collations
     }
 
+    /// A BLOB to be stored with no transaction open, and none of it held in memory. What it
+    /// finishes as is a value ([`Value::upload`]) of any number of rows, for any transaction of
+    /// this partition.
+    pub fn upload(&self) -> Upload<C> {
+        self.partition.upload()
+    }
+
     /// A transaction on the head.
     pub fn begin(&self) -> Result<Tx<C>, magoi::Error> {
         Ok(Tx {
+            reads: Reads::new(),
+            referring: AtomicBool::new(false),
+            rewritten: BTreeMap::new(),
             db: self.clone(),
             tx: self.partition.begin()?,
             created: Vec::new(),
@@ -424,6 +435,7 @@ impl<C: Connector> Db<C> {
             shared: Arc::clone(&self.shared),
             probes: self.probes(),
             checked: Checked::default(),
+            reads: Reads::new(),
         })
     }
 
@@ -434,6 +446,7 @@ impl<C: Connector> Db<C> {
             shared: Arc::clone(&self.shared),
             probes: self.probes(),
             checked: Checked::default(),
+            reads: Reads::new(),
         })
     }
 
@@ -474,6 +487,28 @@ impl<C: Connector> Db<C> {
     }
 }
 
+/// How a transaction's or a view's reads take large values, and which references are its own.
+#[derive(Debug, Clone, Copy)]
+struct Reads {
+    /// The transaction's or the view's number.
+    reader: u64,
+    /// How many calls have written rows since its first reference.
+    writes: u64,
+    /// The longest large value read whole.
+    most: u64,
+}
+
+impl Reads {
+    fn new() -> Self {
+        static READERS: AtomicU64 = AtomicU64::new(0);
+        Self {
+            reader: READERS.fetch_add(1, Ordering::Relaxed),
+            writes: 0,
+            most: u64::MAX,
+        }
+    }
+}
+
 /// A transaction of the table model: a tree transaction whose every edit is made by a
 /// call of this handle, so that its log covers it. Dropping it discards it.
 ///
@@ -486,6 +521,11 @@ impl<C: Connector> Db<C> {
 pub struct Tx<C: Connector = LocalConnector> {
     db: Db<C>,
     tx: magoi::Tx<C>,
+    reads: Reads,
+    /// Whether a read has given a reference: from then on the rows written are noted.
+    referring: AtomicBool,
+    /// The rows written since the first reference, each with the count of such calls then.
+    rewritten: BTreeMap<(u32, u64), u64>,
     /// The tables created, in the order made.
     created: Vec<(u32, String)>,
     /// The tables dropped, in the order dropped.
@@ -559,6 +599,12 @@ impl<C: Connector> Tx<C> {
         self.interrupted
     }
 
+    /// Has reads refuse a large value longer than `most` bytes ([`Error::ValueTooLong`]), from its
+    /// length alone, in place of loading it. They load any, if not asked otherwise.
+    pub fn set_most_loaded(&mut self, most: u64) {
+        self.reads.most = most;
+    }
+
     /// Refuses a transaction that has ended ([`is_ended`](Self::is_ended)). Every read and
     /// write asks it: those given a [`Table`] through `open`.
     fn alive(&self) -> Result<(), magoi::Error> {
@@ -617,6 +663,7 @@ impl<C: Connector> Tx<C> {
         // The table's id is given out by the first edit; nothing below depends on it.
         let shape = schema.shape(0);
         let indexes = Ix::all(0, &schema, collations)?;
+        let storable = Storable::of(&schema, self.db.partition());
         let mut entries = Vec::new();
         let mut large = Vec::new();
         let mut keys: Vec<Vec<(Vec<Value>, u64)>> = indexes.iter().map(|_| Vec::new()).collect();
@@ -625,12 +672,10 @@ impl<C: Connector> Tx<C> {
             n += 1;
             schema.check_row(&values)?;
             let values = schema.expand(&values);
+            storable.check(&schema, values.iter().enumerate())?;
             let (entry, went_large) = shape.new_entry(n, &values)?;
             entries.extend_from_slice(&entry);
-            for p in went_large {
-                let bytes = values[p].string_bytes().expect("only strings go large");
-                large.push((n, p, bytes.to_vec()));
-            }
+            large.extend(went_large.into_iter().map(|p| (n, p, values[p].clone())));
             for (ix, keys) in indexes.iter().zip(&mut keys) {
                 keys.push((ix.key_of(&values), n));
             }
@@ -647,8 +692,8 @@ impl<C: Connector> Tx<C> {
             for piece in entries.chunks(LOAD_PIECE) {
                 tx.append(rows_key(id), piece)?;
             }
-            for (row, p, bytes) in &large {
-                tx.put(large_key(id, schema.id_of(*p), *row), bytes)?;
+            for (row, p, value) in &large {
+                put_large(tx, large_key(id, schema.id_of(*p), *row), value)?;
             }
             for (index, record) in &records {
                 for piece in record.chunks(LOAD_PIECE) {
@@ -994,6 +1039,10 @@ impl<C: Connector> Tx<C> {
         if news.is_empty() {
             return Ok(Vec::new());
         }
+        let storable = Storable::of(&table.schema, self.db.partition());
+        for values in &news {
+            storable.check(&table.schema, values.iter().enumerate())?;
+        }
         let indexes = self.indexes(table)?;
         for ix in indexes.iter().filter(|ix| ix.is_unique()) {
             let keys: Vec<Vec<Value>> = news.iter().map(|values| ix.key_of(values)).collect();
@@ -1031,7 +1080,7 @@ impl<C: Connector> Tx<C> {
                         .map_err(stored)?,
                 };
                 written.push(row);
-                large.push(shape.put_placed(tx, row, &cells[i], &placed[i], None)?);
+                large.push(put_row(tx, &shape, row, (&cells[i], &placed[i]), None)?);
                 for ix in &indexes {
                     ix.put_in(tx, &shape, row, &ix.key_of(values))?;
                 }
@@ -1154,6 +1203,11 @@ impl<C: Connector> Tx<C> {
         positions: &[usize],
         rows: &[(u64, Stored, &[Value])],
     ) -> Result<(), magoi::Error> {
+        let storable = Storable::of(&table.schema, self.db.partition());
+        for (_, _, values) in rows {
+            let given = positions.iter().copied().zip(*values);
+            storable.check(&table.schema, given)?;
+        }
         let mut changed = vec![false; table.schema.slots.len()];
         for &p in positions {
             changed[p] = true;
@@ -1231,7 +1285,7 @@ impl<C: Connector> Tx<C> {
             forget_in(&probes, table, &ids);
             let mut large = Vec::with_capacity(rows.len());
             for (((row, old, _), cells), placed) in rows.iter().zip(&news).zip(&placed) {
-                large.push(shape.put_placed(tx, *row, cells, placed, Some(old))?);
+                large.push(put_row(tx, shape, *row, (cells, placed), Some(old))?);
             }
             for (ix, moves) in &moved {
                 for (i, _, after) in moves {
@@ -1241,7 +1295,9 @@ impl<C: Connector> Tx<C> {
             Ok(large)
         });
         self.forget_rows(table, &ids);
-        for ((row, old, _), large) in rows.iter().zip(result?) {
+        let result = result?;
+        self.note_written(table, &ids);
+        for ((row, old, _), large) in rows.iter().zip(result) {
             self.touched
                 .entry((table.id, *row))
                 .or_insert(Some(old.version));
@@ -1314,7 +1370,9 @@ impl<C: Connector> Tx<C> {
             });
         let ids: Vec<u64> = rows.iter().map(|(row, _)| *row).collect();
         self.forget_rows(table, &ids);
-        for (&row, (old, large)) in ids.iter().zip(result?) {
+        let result = result?;
+        self.note_written(table, &ids);
+        for (&row, (old, large)) in ids.iter().zip(result) {
             self.touched
                 .entry((table.id, row))
                 .or_insert(Some(old.version));
@@ -1411,6 +1469,17 @@ impl<C: Connector> Tx<C> {
         )
     }
 
+    /// The references to `rows` given so far are refused from here on. A write stopped before its
+    /// first edit notes none: it changed nothing.
+    fn note_written(&mut self, table: &Table, rows: &[u64]) {
+        if *self.referring.get_mut() {
+            self.reads.writes += 1;
+            let writes = self.reads.writes;
+            let noted = rows.iter().map(|&row| ((table.id, row), writes));
+            self.rewritten.extend(noted);
+        }
+    }
+
     /// Forgets `rows` in the cache of probed rows: the transaction is writing them.
     fn forget_rows(&self, table: &Table, rows: &[u64]) {
         forget_in(&self.probes, table, rows);
@@ -1425,13 +1494,13 @@ impl<C: Connector> Tx<C> {
     /// The row's values, each large value read whole, with this transaction's changes.
     pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, magoi::Error> {
         self.open(table)?;
-        values_in(&self.tx, table, row)
+        values_in(&self.tx, &self.reads, table, row)
     }
 
     /// The table's rows from row id `from` on, in row id order, each with its id.
     pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, magoi::Tx<C>>, magoi::Error> {
         self.open(table)?;
-        rows_in(&self.tx, table, from)
+        rows_in(&self.tx, &self.reads, table, from)
     }
 
     /// The row's values of the columns `chosen` ([`Table::choose`]), in the order chosen,
@@ -1446,7 +1515,8 @@ impl<C: Connector> Tx<C> {
         row: u64,
     ) -> Result<Option<Vec<Value>>, magoi::Error> {
         self.open(table)?;
-        values_of(&self.tx, table, chosen, row)
+        self.refer(chosen);
+        values_of(&self.tx, &self.reads, table, chosen, row)
     }
 
     /// [`rows`](Self::rows), each row the values of the columns `chosen` alone, as
@@ -1458,7 +1528,8 @@ impl<C: Connector> Tx<C> {
         from: u64,
     ) -> Result<Rows<'_, magoi::Tx<C>>, magoi::Error> {
         self.open(table)?;
-        rows_of_in(&self.tx, table, chosen, from)
+        self.refer(chosen);
+        rows_of_in(&self.tx, &self.reads, table, chosen, from)
     }
 
     /// The row ids [`index_range`](Self::index_range) gives, each with the value of the
@@ -1502,6 +1573,24 @@ impl<C: Connector> Tx<C> {
     ) -> Result<Record<'_, Store<C>>, magoi::Error> {
         self.open(table)?;
         large_in(&self.tx, table, row, column)
+    }
+
+    /// Notes that a read gives references, if `chosen` asks for any.
+    fn refer(&self, chosen: &Chosen) {
+        if !chosen.referred().is_empty() {
+            self.referring.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A read-only handle on the bytes of a reference this transaction's reads gave
+    /// ([`Chosen::by_reference`](super::Chosen::by_reference)), at position 0. Refused once the
+    /// transaction has written the row again, or for a reference of another
+    /// ([`Error::NoReference`]).
+    pub fn open_stored(&self, blob: &StoredBlob) -> Result<Record<'_, Store<C>>, magoi::Error> {
+        self.alive()?;
+        open_in(&self.tx, self.reads.reader, blob, |row, writes| {
+            self.rewritten.get(&row).is_none_or(|&at| at <= writes)
+        })
     }
 
     /// Commits the transaction as one entry, and returns the new head.
@@ -1736,6 +1825,7 @@ pub struct View<C: Connector = LocalConnector> {
     probes: Option<Arc<Probes>>,
     /// The tables whose schema this view has checked, by id.
     checked: Checked,
+    reads: Reads,
 }
 
 impl<C: Connector> View<C> {
@@ -1767,13 +1857,13 @@ impl<C: Connector> View<C> {
     /// The row's values, each large value read whole.
     pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, magoi::Error> {
         self.checked.check(&self.view, table)?;
-        values_in(&self.view, table, row)
+        values_in(&self.view, &self.reads, table, row)
     }
 
     /// The table's rows from row id `from` on, in row id order, each with its id.
     pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, magoi::View<C>>, magoi::Error> {
         self.checked.check(&self.view, table)?;
-        rows_in(&self.view, table, from)
+        rows_in(&self.view, &self.reads, table, from)
     }
 
     /// The row's values of the columns `chosen`, as [`Tx::get_of`] reads them.
@@ -1784,7 +1874,7 @@ impl<C: Connector> View<C> {
         row: u64,
     ) -> Result<Option<Vec<Value>>, magoi::Error> {
         self.checked.check(&self.view, table)?;
-        values_of(&self.view, table, chosen, row)
+        values_of(&self.view, &self.reads, table, chosen, row)
     }
 
     /// The table's rows, each the values of the columns `chosen`, as [`Tx::rows_of`]
@@ -1796,7 +1886,7 @@ impl<C: Connector> View<C> {
         from: u64,
     ) -> Result<Rows<'_, magoi::View<C>>, magoi::Error> {
         self.checked.check(&self.view, table)?;
-        rows_of_in(&self.view, table, chosen, from)
+        rows_of_in(&self.view, &self.reads, table, chosen, from)
     }
 
     /// The row ids of a range of an index, each with its first column's value where its
@@ -1836,6 +1926,12 @@ impl<C: Connector> View<C> {
     ) -> Result<Record<'_, Store<C>>, magoi::Error> {
         self.checked.check(&self.view, table)?;
         large_in(&self.view, table, row, column)
+    }
+
+    /// A read-only handle on the bytes of a reference this view's reads gave, as
+    /// [`Tx::open_stored`] gives one.
+    pub fn open_stored(&self, blob: &StoredBlob) -> Result<Record<'_, Store<C>>, magoi::Error> {
+        open_in(&self.view, self.reads.reader, blob, |_, _| true)
     }
 
     /// The row ids of the index named `index`, in its order, from the first row whose
@@ -1941,9 +2037,90 @@ fn key_at<S: Snapshot>(
     ix.positions()
         .map(|p| match &cells[p] {
             Cell::Value(value) => Ok(value.clone()),
-            Cell::Large => shape.load(s, row, p),
+            Cell::Large => shape.load_key(s, row, p),
         })
         .collect()
+}
+
+/// What a table's schema and its partition let a write store: asked before any edit, and before
+/// anything reads a value for an index.
+struct Storable<'a, C: Connector> {
+    partition: &'a Partition<C>,
+    /// Whether an index names each slot.
+    indexed: Vec<bool>,
+}
+
+impl<'a, C: Connector> Storable<'a, C> {
+    fn of(schema: &Schema, partition: &'a Partition<C>) -> Self {
+        let mut indexed = vec![false; schema.slots.len()];
+        for &p in schema.indexes.iter().flat_map(|index| &index.positions) {
+            indexed[p] = true;
+        }
+        Self { partition, indexed }
+    }
+
+    /// Refuses, among `values`, each with its slot, one too long for an index that names its
+    /// column ([`Error::TooLongToIndex`]), and one whose bytes are not in memory that is no upload
+    /// for this partition, or whose column an index names ([`Error::NotStorable`]).
+    fn check<'v>(
+        &self,
+        schema: &Schema,
+        values: impl Iterator<Item = (usize, &'v Value)>,
+    ) -> Result<(), Error> {
+        for (p, value) in values {
+            let indexed = self.indexed[p];
+            let why = match value {
+                Value::Stored(_) if indexed => "an index names it",
+                Value::Stored(blob) => match blob.uploaded() {
+                    None => "it is a reference, and no upload",
+                    Some(uploaded) if uploaded.is_of(self.partition) => continue,
+                    Some(_) => "it was uploaded for another partition",
+                },
+                value => {
+                    let len = value.string_bytes().map_or(0, |bytes| bytes.len() as u64);
+                    if indexed && len > MAX_INDEXED {
+                        return Err(Error::TooLongToIndex { len });
+                    }
+                    continue;
+                }
+            };
+            let column = schema.slots[p].column.name().to_string();
+            return Err(Error::NotStorable { column, why });
+        }
+        Ok(())
+    }
+}
+
+/// Writes a row, `cells` placed as `placed`, as [`Shape::put_placed`] does, and its uploads.
+fn put_row<C: Connector>(
+    tx: &mut magoi::Tx<C>,
+    shape: &Shape,
+    row: u64,
+    (cells, placed): (&[Cell], &Stored),
+    old: Option<&Stored>,
+) -> Result<Vec<u16>, magoi::Error> {
+    let touched = shape.put_placed(tx, row, cells, placed, old)?;
+    for (p, cell) in cells.iter().enumerate() {
+        if let Cell::Value(value @ Value::Stored(_)) = cell {
+            put_large(tx, shape.large_key(row, p), value)?;
+        }
+    }
+    Ok(touched)
+}
+
+/// Writes a large value's record: its bytes, or its upload's, which are there already.
+fn put_large<C: Connector>(
+    tx: &mut magoi::Tx<C>,
+    key: RecordKey,
+    value: &Value,
+) -> Result<(), magoi::Error> {
+    match value {
+        Value::Stored(blob) => {
+            let uploaded = blob.uploaded().expect("checked before the first edit");
+            tx.adopt(key, uploaded)
+        }
+        value => tx.put(key, value.string_bytes().expect("only strings go large")),
+    }
 }
 
 /// Refuses the new keys of a batch in a unique index, as the batch leaves the index:
@@ -2013,14 +2190,43 @@ impl<C: Connector> fmt::Debug for View<C> {
     }
 }
 
+/// The record of the large value that `blob` refers to, if it is a reference of the reader
+/// `reader` to a row that `is_there` says it has not written since: it is given the row, and the
+/// count of writes the reference was given at.
+fn open_in<'s, S: Snapshot>(
+    s: &'s S,
+    reader: u64,
+    blob: &StoredBlob,
+    is_there: impl Fn((u32, u64), u64) -> bool,
+) -> Result<Record<'s, S::Store>, magoi::Error> {
+    match blob.at {
+        StoredAt::Row {
+            reader: of,
+            writes,
+            table,
+            column,
+            row,
+        } if of == reader && is_there((table, row), writes) => {
+            let record = s.record(large_key(table, column, row))?;
+            // A table dropped has none.
+            match record.len() == blob.len {
+                true => Ok(record),
+                false => Err(Error::NoReference.into()),
+            }
+        }
+        _ => Err(Error::NoReference.into()),
+    }
+}
+
 /// The values of `row`'s live columns, each large value read whole, or `None` if the
 /// table has no such row.
 fn values_in<S: Snapshot>(
     s: &S,
+    reads: &Reads,
     table: &Table,
     row: u64,
 ) -> Result<Option<Vec<Value>>, magoi::Error> {
-    let shape = table.shape();
+    let shape = table.shape().loading(reads.most);
     let Some(stored) = shape.get(s, row)? else {
         return Ok(None);
     };
@@ -2052,10 +2258,11 @@ fn live_values<S: Snapshot>(
 
 fn rows_in<'s, S: Snapshot>(
     s: &'s S,
+    reads: &Reads,
     table: &Table,
     from: u64,
 ) -> Result<Rows<'s, S>, magoi::Error> {
-    let shape = table.shape();
+    let shape = table.shape().loading(reads.most);
     Ok(Rows {
         rows: shape.scan(s, from)?,
         s,
@@ -2066,59 +2273,90 @@ fn rows_in<'s, S: Snapshot>(
 }
 
 /// `chosen`, refused where it was chosen of another table or another schema.
-fn chosen_of<'c>(table: &Table, chosen: &'c Chosen) -> Result<&'c [usize], magoi::Error> {
+fn chosen_of<'c>(table: &Table, chosen: &'c Chosen) -> Result<&'c Chosen, magoi::Error> {
     match chosen.of(table) {
-        true => Ok(chosen.slots()),
+        true => Ok(chosen),
         false => Err(Error::TableChanged(table.name().to_string()).into()),
     }
 }
 
 /// The values of the slots `chosen` of `row`, in the order chosen, each large value read
-/// whole, or `None` if the table has no such row (`docs/sql-new-reads-plan.md`, section 13).
+/// whole or given by reference, or `None` if the table has no such row
+/// (`docs/sql-new-reads-plan.md`, section 13).
 fn values_of<S: Snapshot>(
     s: &S,
+    reads: &Reads,
     table: &Table,
     chosen: &Chosen,
     row: u64,
 ) -> Result<Option<Vec<Value>>, magoi::Error> {
-    let slots = chosen_of(table, chosen)?;
-    let shape = table.shape();
-    let Some(stored) = shape.get_of(s, row, slots)? else {
+    let chosen = chosen_of(table, chosen)?;
+    let shape = table.shape().loading(reads.most);
+    let Some(stored) = shape.get_of(s, row, chosen.slots())? else {
         return Ok(None);
     };
-    chosen_values(s, &shape, row, slots, stored).map(Some)
+    chosen_values(s, &shape, reads, row, chosen, stored).map(Some)
 }
 
-/// `stored`'s cells, those of the slots `slots`, as values, each large value read whole.
+/// `stored`'s cells, those of the slots `chosen`, as values, each large value read whole or
+/// given by reference.
 fn chosen_values<S: Snapshot>(
     s: &S,
     shape: &Shape,
+    reads: &Reads,
     row: u64,
-    slots: &[usize],
+    chosen: &Chosen,
     stored: Stored,
 ) -> Result<Vec<Value>, magoi::Error> {
-    (stored.cells.into_iter().zip(slots))
+    (stored.cells.into_iter().zip(chosen.slots()))
         .map(|(cell, &i)| match cell {
             Cell::Value(value) => Ok(value),
+            Cell::Large if chosen.referred().contains(&i) => reference(s, shape, reads, row, i),
             Cell::Large => shape.load(s, row, i),
         })
         .collect()
 }
 
+/// A reference to the large value of the column at `position` in `row`, for the reader that
+/// `reads` is of.
+fn reference<S: Snapshot>(
+    s: &S,
+    shape: &Shape,
+    reads: &Reads,
+    row: u64,
+    position: usize,
+) -> Result<Value, magoi::Error> {
+    let key = shape.large_key(row, position);
+    match s.len(key)? {
+        0 => Err(Error::malformed(key, NO_LARGE)),
+        len => Ok(Value::Stored(Box::new(StoredBlob {
+            at: StoredAt::Row {
+                reader: reads.reader,
+                writes: reads.writes,
+                table: shape.table(),
+                column: shape.id_of(position),
+                row,
+            },
+            len,
+        }))),
+    }
+}
+
 fn rows_of_in<'s, S: Snapshot>(
     s: &'s S,
+    reads: &Reads,
     table: &Table,
     chosen: &Chosen,
     from: u64,
 ) -> Result<Rows<'s, S>, magoi::Error> {
-    let slots = chosen_of(table, chosen)?.to_vec();
-    let shape = table.shape();
+    let chosen = chosen_of(table, chosen)?.clone();
+    let shape = table.shape().loading(reads.most);
     Ok(Rows {
-        rows: shape.scan_of(s, from, Some(slots.clone()))?,
+        rows: shape.scan_of(s, from, Some(chosen.slots().to_vec()))?,
         s,
         shape,
         table: table.clone(),
-        chosen: Some(slots),
+        chosen: Some(Box::new((chosen, *reads))),
     })
 }
 
@@ -2142,7 +2380,9 @@ pub struct Rows<'s, S: Snapshot> {
     s: &'s S,
     shape: Shape,
     table: Table,
-    chosen: Option<Vec<usize>>,
+    /// What was chosen, and how it is read: boxed, so that a frame that makes one is no larger
+    /// for it (`docs/sql-server-plan.md`, step 6: `depth`).
+    chosen: Option<Box<(Chosen, Reads)>>,
 }
 
 impl<S: Snapshot> Iterator for Rows<'_, S> {
@@ -2155,7 +2395,7 @@ impl<S: Snapshot> Iterator for Rows<'_, S> {
         };
         let values = match &self.chosen {
             None => live_values(self.s, &self.shape, &self.table, row, stored),
-            Some(slots) => chosen_values(self.s, &self.shape, row, slots, stored),
+            Some(of) => chosen_values(self.s, &self.shape, &of.1, row, &of.0, stored),
         };
         Some(values.map(|values| (row, values)))
     }

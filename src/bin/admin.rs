@@ -18,8 +18,19 @@ use std::process::ExitCode;
 
 use db::magoi::{Shape, reshape, shape_of};
 
-const USAGE: &str = "usage:\n  admin shape DIR\n  admin reshape SOURCE TARGET --servers N\n  \
-                     admin reshape SOURCE TARGET --block-servers B --partition-servers P";
+const USAGE: &str = "\
+usage:
+  admin shape DIR
+      Print the cluster shape recorded in DIR and check journal compatibility.
+  admin reshape SOURCE TARGET --servers N
+  admin reshape SOURCE TARGET --block-servers B --partition-servers P
+      Copy a stopped data directory SOURCE into a new directory TARGET with
+      the requested shape (SOURCE is left unmodified).
+
+Reshape options:
+  --servers N              Set both block and partition server counts to N
+  --block-servers B        Number of block servers (with --partition-servers)
+  --partition-servers P    Number of partition servers (with --block-servers)";
 
 enum Command {
     Shape(PathBuf),

@@ -146,7 +146,8 @@ The reference model's handle is in `db::model::named`. Every call blocks.
   loses data. Write `LocalConfig { registry: db::model::registry(),
   ..LocalConfig::single() }`. `LocalConfig::shape()` gives the four numbers as a
   `Shape` (`block_servers`, `partition_servers`, `replication`,
-  `partition_replication`).
+  `partition_replication`), and `LocalConfig::of_shape(shape)` the config of a shape:
+  with `shape_of(dir)` it opens a directory in the shape it records.
 - **The shape rule.** The first `Magoi::local` in a directory records the config's
   shape in the file `magoi.shape`. Every later start must give the same four
   numbers: another shape, more servers included, fails `Error::Io` with
@@ -213,6 +214,7 @@ the 40 GiB were 12 to 27% slower.
 | `resume(pending)` | Finds the true answer of a commit that ended in doubt. |
 | `pause_up_to(bound)` | Waits a random time up to `bound`, and returns the wait: the wait between the attempts of a commit loop. |
 | `name()`, `kind()`, `caps()` | What the partition was created with. |
+| `upload()` | An `Upload`, to store bytes with no transaction open: `append(bytes)` as they come, then `finish()`, which gives an `Uploaded`. A model's transaction makes a record of it with `magoi::Tx::adopt(key, &uploaded)`, which copies no byte, in any number of transactions of the same partition. Dropped, or never adopted, it is seen by no one, and its blocks stay on disk. An application stores one through `tables` ([`tables.md`](tables.md), section 4). |
 | `begin()`, `view()`, `view_at(index)` | The bare tree transaction and views of the bare tree, for code that writes a data model. Applications use the model's: `named::begin`, `named::view`, `named::view_at`. |
 
 `Partition` is cheap to clone, and can be sent to another thread.

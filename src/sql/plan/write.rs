@@ -78,7 +78,7 @@ pub(super) fn insert<C: Connector>(
                 }
                 let mut bound = vec![Bound::Const(Value::Null); columns.len()];
                 for (&p, expr) in places.iter().zip(row) {
-                    let typed = binder.bind(expr).map_err(|e| *e)?;
+                    let typed = binder.stored(expr).map_err(|e| *e)?;
                     check_stored(&columns[p], typed.ty, expr.span)?;
                     bound[p] = *typed.bound;
                 }
@@ -249,7 +249,7 @@ fn assigned(
 ) -> Result<Vec<(usize, Bound)>, Error> {
     let mut out = Vec::with_capacity(places.len());
     if let [p] = places {
-        let typed = binder.bind(value).map_err(|e| *e)?;
+        let typed = binder.stored(value).map_err(|e| *e)?;
         check_stored(&columns[*p], typed.ty, value.span)?;
         out.push((*p, *typed.bound));
         return Ok(out);
@@ -257,7 +257,7 @@ fn assigned(
     match &value.kind {
         ExprKind::Row(elements) => {
             for (&p, element) in places.iter().zip(elements) {
-                let typed = binder.bind(element).map_err(|e| *e)?;
+                let typed = binder.stored(element).map_err(|e| *e)?;
                 check_stored(&columns[p], typed.ty, element.span)?;
                 out.push((p, *typed.bound));
             }

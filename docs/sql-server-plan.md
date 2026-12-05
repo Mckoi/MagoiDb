@@ -23,7 +23,8 @@ Commit   r5 t1                         -->
   r: the request's number; t: the transaction's. The client chooses both.
 ```
 
-**Status:** written on 3 December 2026 against `8cf4da9`. Not built. You settled three points
+**Status:** written on 3 December 2026 against `8cf4da9`, and **built on 4 December, all ten steps**
+([Implementation notes](#implementation-notes)). You settled three points
 before it was written, marked **(decided)**, and confirmed the first sixteen
 [assumptions](#assumptions) as written the same day, the last four with section 7, large values,
 which was added at your request. On 4 December 2026 stopping a statement became a
@@ -145,7 +146,7 @@ first.
 
 ## 4. The protocol
 
-`docs/sql-protocol.md` (step 3) is the full reference. Integers are little-endian, as in
+`docs/client-implementors/sql-protocol.md` (step 3) is the full reference. Integers are little-endian, as in
 `db::wire`.
 
 ```text
@@ -515,7 +516,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `
      and a lock file of its own.
 2. **The changes in `db`** (section 10, items 2 to 4), with their tests and the client guide.
    `docs/sql-stop-plan.md`, which step 4 needs, is built.
-3. **The protocol**: `protocol.rs`, `docs/sql-protocol.md`, the vectors.
+3. **The protocol**: `protocol.rs`, `docs/client-implementors/sql-protocol.md`, the vectors.
 4. **Transactions over plain TCP**: sessions, workers, commits, batches, stopping, the Rust client.
 5. **Profiles and the administrator's requests.**
 6. **Large values below the server** (section 10, item 5), with their tests, the client guide and
@@ -531,7 +532,7 @@ Each step ends with `cargo test`, `cargo clippy --all-targets -- -D warnings`, `
 
 ## 13. Documentation
 
-- `docs/sql-protocol.md`, new. `docs/operations.md`: running the server, certificates,
+- `docs/client-implementors/sql-protocol.md`, new. `docs/operations.md`: running the server, certificates,
   profiles, stopping it for a backup.
 - `docs/client/`: section 10's calls and errors in `sql.md`, `tables.md` and `introduction.md`.
 - `.claude/rules/`: `server.md`, new; `sql.md`, `tables.md`, `magoi.md`, `btree.md` and
@@ -660,4 +661,195 @@ decided 18 otherwise:
 
 ## Implementation notes
 
-None yet.
+Begun on 4 December 2026.
+
+### Step 1: the crate, its dependencies and `stream.rs`
+
+**Gate 1, your decision (4 December 2026): go on** with `rustls` and `ring`, `server/` in a workspace of its
+own.
+
+- **The dependency tree**: `rustls` 0.23.48 and `ring` 0.17.14, and under them `rustls-webpki`,
+  `rustls-pki-types`, `untrusted`, `subtle`, `zeroize`, `once_cell`, `cfg-if` and `getrandom` (on Linux `libc`
+  too); `cc`, `find-msvc-tools` and `shlex` to build `ring`. `rustls-pki-types` reads PEM files, so nothing else
+  is needed for certificates.
+- **To build**: Visual Studio's C tools on the PC, a C compiler (`gcc`) on the laptop server. No CMake, no NASM.
+- **Offline**: with `server/` a member of the root's workspace, an empty cargo cache and `--offline`, the root did
+  not build at all (`no matching package named ring found`), though not a default member. So the plan's fallback
+  was taken: **`server/` has a workspace and a lock file of its own**, and the root builds offline from an empty
+  cache (run on the laptop server). Its tests run from its folder (`cargo test` in `server/`), not with
+  `-p dbserver`.
+
+Section 15's socket checks (`server/tests/sockets.rs`), on both machines:
+
+| What | Laptop server (Linux) | Development PC (Windows) |
+| --- | --- | --- |
+| A blocked `read` whose socket another thread shuts down | ended at once | ended after 120 s |
+| `read` with a 5 ms timeout, 2 runs of 20 s | none failed | none failed this time |
+| `peek` with a 5 ms timeout, then `read` | none of 8,426 lost | none of 3,816 lost |
+| A write to a client that never reads, 500 ms timeout | ended after 1.5 s | ended after 507 ms |
+| A round trip of 100 bytes | 22.3 us | 22.6 us |
+
+On Linux a write's timeout starts again each time the peer's buffer takes a little more, hence the 1.5 s.
+
+### Step 2: the small changes in `db`
+
+`Table::index_by_id`, `LocalConfig::of_shape` (its registry empty, as `single`'s and `default`'s are, since
+`magoi` names no model) and the two refusals, `COMMIT: whoever began the transaction commits it, and no statement
+does` and `ROLLBACK`'s alike. `ResultSet::into_rows` is public too, so that a result is not held twice.
+
+### Step 3: the protocol
+
+`protocol.rs` (the messages), `protocol/code.rs`, `protocol/codec.rs`, `docs/client-implementors/sql-protocol.md` and `vectors/`.
+
+- `More` carries how many bytes have been taken, so that "1 MiB ahead of the last `More`" has one meaning.
+- **A frame from a client holds a million values at the most**: a NULL takes a byte there and 32 in memory.
+
+### Steps 4 and 5: transactions, profiles and the administrator's requests
+
+Besides the files of section 3: `outgoing.rs` (the queue to the writer), `pool.rs` (the kept threads) and
+`failures.rs` (errors of the layers below as codes).
+
+- **The 4 MiB past which a connection is closed count the session's own answers alone.** A worker's one frame can
+  be longer than that.
+- **Requests that wait for a transaction are limited in bytes too**, 64 MiB, beside the 64 of them.
+- **A request that is no transaction's** (an administrator's, `Resume`) runs on a thread of the pool, 16 at once on
+  the server, since the reader may not wait.
+- **A `Cancel` also stops a result being sent**, between two frames.
+- **A `Resume` that is refused keeps its commit in doubt**, and never has **retry** set, which would have a client run a
+  commit twice (found by the last review).
+- **`ended` is set on a `Begin` that fails too**: no transaction of that number is open.
+- The tests make `ring` with optimisation (`profile.dev`): 600,000 rounds took 3 s without.
+
+Deliberate breaks, each seen to fail the test named:
+
+| Break | Fails, in `server/src` |
+| --- | --- |
+| The lock held across a socket write | `stream::tests::data_goes_both_ways_at_once` |
+| Transactions' numbers reused | `tests::transactions::numbers_misused_close_the_connection` |
+| **retry** set on a constraint | `tests::commits::a_unique_key_two_commits_take_is_named_and_not_worth_another_attempt` |
+| A dropped connection's statement left running | `tests::stopping::a_lost_connection_stops_its_statements` |
+| The flag on `Commit` ignored | `tests::transactions::a_commit_only_if_no_statement_failed` |
+| A batch's `Commit` run after a failed part | `tests::batches::a_batch_stops_at_its_first_failure_and_leaves_its_transaction_open` |
+| One flag for two requests | `tests::stopping::a_request_is_cancelled_while_it_runs_while_it_waits_and_after_its_answer` |
+| A transaction's place given back after its answer | `tests::transactions::a_connection_has_its_transactions_and_the_server_its_own` |
+| `_server` allowed | `tests::profiles::the_reserved_partition_is_refused_to_all` |
+| An administrator's request allowed to all | `tests::profiles::administrators_requests_are_refused_to_others` |
+| The profiles read once | `tests::profiles::a_change_applies_at_the_next_begin` |
+
+### Step 6: large values below the server
+
+**Gate 6, your decision (4 December 2026): no limit on an upload's length**, with nothing more to measure. `Limits::upload`
+stays as a setting, no limit unless an operator gives one. Measured on the laptop server through the server
+(`server/tests/large_values.rs`), one value stored in a row beside a client that commits all the while:
+
+| | 4 GiB | 16 GiB |
+| --- | --- | --- |
+| Uploaded, with no transaction open | 92 s | 372 s |
+| The `INSERT` that stores it; its commit | 1.5 s; 2.0 s | 13 s; 5.5 s |
+| The other client's commits: the median; the longest | 5.8 ms; 1.3 s | 6.6 ms; 4.9 s |
+| The server's peak memory: after the upload; after the commits | 151 MiB; 591 MiB | 166 MiB; 914 MiB |
+| Read back in parts | 113 s | 483 s |
+
+No commit ended in doubt. The `INSERT` of 16 GiB is slower for its length than 4 GiB's since its leaves' places, some
+4 million, are more than the transaction's tree holds in memory.
+
+- **Where it departs from section 10**: the read that gives references is asked for on the statement
+  (`Prepared::by_reference`), and `block::refer` decides it once the statement's query is planned, not `name_one`, which
+  sits under every level of subqueries. `Table::choose`'s choice takes it (`Chosen::by_reference`).
+- **A value too long for an index** has an error of its own, `TooLongToIndex`, beside `ValueTooLong` for a read.
+- **An upload's tree has a budget of 8 MiB**, and takes whole leaves a MiB at a time.
+- **`depth` on 448 KiB.** First built, a read's rows were wider by what was chosen, and "a keyed hold nested in its key's
+  value" overflowed in 64 runs of 240, where `HEAD` overflowed in none. Boxed, it overflows in none of 240, and every
+  shape but the known one in none of 60.
+- The longest value an index holds is 8 KiB in `db`'s own tests, whose leaves are 16 bytes.
+
+### Step 7: large values in the server
+
+`uploads.rs`, and references in `worker.rs`, held by the number of their `Execute` and counted among its transaction's
+results. 512 MiB uploaded and read back on the development PC: the server peaked at 148 MiB.
+
+### Step 8: limits, endings and the soak
+
+`tests/endings.rs` has a test for each limit of section 5 and each ending, `tests/soak.rs` the 16 clients: 60 s on the
+laptop server made 73,146 transfers, ran 265,032 again and cut 1,928 connections, and the total never changed.
+
+Running the tests over and over (48 times on the laptop server at the end, all passing) found two defects that a run or two
+had not:
+
+- **A connection closed by the server could lose its last answers**, a `Committed` among them, since a transaction gives
+  its place back before it sends them. Its end now waits for every thread that has an answer to send (`Working`).
+- **On Linux a write to a client that takes a little now and then outlasts its timeout.** The reader ends the socket, and
+  a closing connection waits for its client no longer than a write may.
+
+More deliberate breaks, with steps 4 to 8's code as it now is:
+
+| Break | Fails |
+| --- | --- |
+| A deadline counted from the request's arrival | `tests::stopping::a_statement_runs_out_of_its_own_time` |
+| An upload's credit not counted | `tests::large::a_client_sends_no_further_ahead_than_it_may` |
+| A late piece of a failed upload closing the connection | the same |
+| A reference read after its row changed | `tests::large::a_reference_gives_parts_of_its_value` |
+| A panic that takes the connection with it | `tests::endings::a_panic_ends_its_transaction_alone` |
+| A large value loaded before its length is looked at | in `db`, `tables::tests::stored::a_read_loads_no_value_longer_than_it_may` |
+| An upload of another partition adopted | in `db`, `magoi::tests::uploads::an_upload_of_another_partition_is_refused` |
+| A long value taken into an index | in `db`, `tables::tests::stored::an_index_holds_no_value_longer_than_it_may` |
+| A long value met by an index's build in the merge, refused with no detail | in `db`, `tables::tests::stored::an_index_built_beside_a_long_value_is_refused_in_either_order` |
+| A reference given for a column that an expression reads | in `db`, `sql::tests::stored::a_query_on_one_table_gives_large_values_by_reference` |
+| A goodbye that overtakes the last answers | `tests::endings::a_server_stops_with_work_open` |
+| A `Resume` refused that loses its commit | `tests::commits::a_commit_in_doubt_is_resumed_to_its_real_outcome` |
+| An upload read by an expression | in `db`, `sql::tests::stored::an_upload_is_refused_in_an_expression` |
+
+All of the plan's breaks were made again on the final code, and each fails its test. Two more failed none. An idle
+transaction's queue left open until it is dropped loses only a request that comes in the microseconds between, which no test
+hits. And a server that does not wait for its connections when it ends is held by a second wait, for whatever still holds its
+system.
+
+### Step 9: measured
+
+**Gate 9, your decision (4 December 2026): every default stays.** On the laptop server (`server/tests/measure.rs`), in the
+single shape, syncing, the server in the process that measures:
+
+| | In process | Through the server, a batch | Three requests |
+| --- | --- | --- | --- |
+| A point query, 1 client | 12,786 a second | 936 | 754 |
+| 8 clients | 47,924 | 22,785 | 16,035 |
+| 32 clients | 48,227 | 22,818 | 18,485 |
+| A one-row commit, 1 client | 182 | 192 | 250 |
+| 8 clients | 194 | 212 | 228 |
+| 32 clients | 210 | 207 | 229 |
+| 100 one-row inserts in one transaction | 18.7 ms | 20.4 ms | 67 ms, one by one |
+
+- With TLS a batched point query was 5% slower with 8 and 32 clients, and 3 requests 7 to 9%.
+- **One client alone waits for the processors to wake up.** Its query took 1.1 to 1.6 ms, and 0.2 ms with the whole
+  process pinned to one processor; on the development PC it took 0.1 ms, against 49 us in process.
+- **A one-row commit is the disk's sync**, whoever asks for it. One line of each of two runs stalled (6 a second for one
+  client in process, 11 for 32 clients through the server; the table has the other run's), and so does the disk alone:
+  8 KiB written and synced over and over took some 80 ms each for 2 to 8 s at a time, in 6 of 99 windows of 2 s.
+
+### Step 10: documentation
+
+As section 13 has it. The operator's commands of `docs/operations.md`, section 10, were run as written on the laptop
+server, and every snippet added to the client guide compiled and run from outside the crate.
+
+### After a review (5 December 2026)
+
+A review of the whole found seven defects, each reproduced before it was fixed, and each with a test that fails without its
+fix:
+
+| Defect | Test |
+| --- | --- |
+| An `Upload` refused, and the pieces sent with it closed the connection | `tests::large::an_upload_refused_leaves_its_connection_open` |
+| A statement that ended well just as its time ran out stopped the batch's next part | `session::tests::a_parts_time_never_stops_the_next` |
+| `Discard` of an upload that was ending left it there, its number taken | `tests::large::an_upload_is_let_go_of_as_it_ends` |
+| A `Fetch` cancelled took the references given before with it | `tests::large::a_fetch_cancelled_keeps_the_references_given` |
+| A server on `[::]` went on listening after its stop, on Windows | `tests::tls::a_listener_off_the_loopback_address_needs_encryption` |
+| An upload or a reference as a key to search an index by found every row | in `db`, `tables::tests::stored::a_value_not_in_memory_is_not_compared` |
+| A write stopped before its first edit ended the references to its rows | in `db`, `tables::tests::stored::a_write_stopped_before_its_edits_keeps_references` |
+
+Smaller ones: a batch of one part is stopped no more than another once it has run, and lets go of what is held under its
+number; an upload of nothing adopted onto no record notes no edit; a reference counts as what it takes in memory; failed
+uploads are remembered up to a number; and `db`'s own tests gather 1 KiB of an upload, not 1 MiB, so that they reach its
+leaves.
+
+Left as they are: `Cancel` before login does nothing, since a client may cancel a login just refused; `dbserver` makes a
+new system before it refuses an address that needs a certificate; and a reference to a column dropped in the same transaction still reads.

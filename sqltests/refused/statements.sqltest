@@ -16,10 +16,10 @@ test statements {
     @error Unsupported "DROP VIEW"
     @span none
     COMMIT;
-    @error Unsupported "COMMIT: the transaction is the caller's, committed with `tables::Tx::commit`"
+    @error Unsupported "COMMIT: whoever began the transaction commits it, and no statement does"
     @span none
     ROLLBACK;
-    @error Unsupported "ROLLBACK: the transaction is the caller's, rolled back by dropping it"
+    @error Unsupported "ROLLBACK: whoever began the transaction rolls it back, and no statement does"
     @span none
 }
 
@@ -34,10 +34,10 @@ test statements-explained {
     @error Unsupported "CREATE VIEW"
     @span none
     EXPLAIN COMMIT;
-    @error Unsupported "COMMIT: the transaction is the caller's, committed with `tables::Tx::commit`"
+    @error Unsupported "COMMIT: whoever began the transaction commits it, and no statement does"
     @span none
     EXPLAIN ROLLBACK;
-    @error Unsupported "ROLLBACK: the transaction is the caller's, rolled back by dropping it"
+    @error Unsupported "ROLLBACK: whoever began the transaction rolls it back, and no statement does"
     @span none
 }
 

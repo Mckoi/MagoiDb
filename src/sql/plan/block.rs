@@ -39,7 +39,7 @@ use super::{
     numbers, order,
 };
 use crate::magoi::Connector;
-use crate::model::tables::Collations;
+use crate::model::tables::{Collations, Type};
 use crate::sql::Error;
 use crate::sql::expr::{Alike, Bound, By, Capture, Held, HeldMut, RowColumn, Subquery};
 
@@ -1089,6 +1089,41 @@ pub(super) fn name_write(
     bounds.extend(filter);
     bounds.extend(order.iter().map(|k| &k.value));
     set_named(source, &bounds, (on, read_of(access)));
+}
+
+/// Has the statement's own query `node` give its large values by reference
+/// (`docs/sql-server-plan.md`, section 7), where it reads one table, with no `DISTINCT`, grouping
+/// or compound: those of each BLOB column that its items name bare and nothing else of it names.
+/// So a value not in memory reaches no expression, no sort key and no held table. Asked once the
+/// block is read, of the statement's query alone.
+pub(in crate::sql) fn refer(node: &mut Node) {
+    let Node::Query {
+        source: Source::Table(table, alias),
+        access,
+        filter,
+        output,
+        order,
+        group: None,
+        distinct: None,
+        ..
+    } = node
+    else {
+        return;
+    };
+    let mut bounds = Vec::new();
+    let mut subqueries = Vec::new();
+    access_parts(access, &mut bounds, &mut subqueries);
+    bounds.extend(filter.as_ref());
+    bounds.extend(order.iter().map(|k| &k.value));
+    let (items, others): (Vec<&Bound>, Vec<&Bound>) =
+        (output.iter().map(|o| &o.value)).partition(|value| matches!(value, Bound::Column(_)));
+    bounds.extend(others);
+    let read: BTreeSet<usize> = bounds.iter().flat_map(|b| b.columns()).collect();
+    let named: BTreeSet<usize> = items.iter().flat_map(|b| b.columns()).collect();
+    let referred = (named.difference(&read).copied())
+        .filter(|&p| table.columns()[p].ty() == Type::Blob)
+        .collect();
+    alias.set_referred(referred, table.columns().len());
 }
 
 /// The index of a read, and its ranges where they are known before it opens (a made read's

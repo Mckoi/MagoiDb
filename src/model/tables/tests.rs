@@ -22,4 +22,5 @@ mod schema;
 mod stats;
 mod stop;
 mod store;
+mod stored;
 mod support;

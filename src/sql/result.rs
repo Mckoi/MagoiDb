@@ -47,7 +47,7 @@ impl ResultSet {
     }
 
     /// The rows, taken.
-    pub(super) fn into_rows(self) -> Vec<Vec<Value>> {
+    pub fn into_rows(self) -> Vec<Vec<Value>> {
         self.rows
     }
 

@@ -133,7 +133,7 @@ pub use stats::Statistics;
 /// tests of the columns a read names (`docs/sql-new-reads-plan.md`, section 13).
 #[cfg(test)]
 pub(crate) use store::loaded;
-pub use value::{Type, Value};
+pub use value::{StoredBlob, Type, Value};
 
 use crate::block_store::BlockStore;
 use crate::btree::RecordKey;
@@ -174,6 +174,8 @@ pub struct Chosen {
     table: u32,
     schema: Arc<Schema>,
     slots: Vec<usize>,
+    /// The slots whose large values are given by reference.
+    referred: Vec<usize>,
 }
 
 impl Chosen {
@@ -181,6 +183,30 @@ impl Chosen {
     pub(crate) fn of(&self, table: &Table) -> bool {
         self.table == table.id
             && (Arc::ptr_eq(&self.schema, &table.schema) || *self.schema == *table.schema)
+    }
+
+    /// The same columns, the large values of those named `columns` given by reference
+    /// ([`Value::Stored`]), not read: each a BLOB column, or [`Error::WrongValue`], and one
+    /// chosen, or [`Error::NoColumn`].
+    pub fn by_reference(mut self, columns: &[&str]) -> Result<Self, Error> {
+        for name in columns {
+            let slot = (self.schema.position(name))
+                .filter(|slot| self.slots.contains(slot))
+                .ok_or_else(|| Error::NoColumn(name.to_string()))?;
+            if self.schema.slots[slot].column.ty() != Type::Blob {
+                return Err(Error::WrongValue {
+                    column: self.schema.id_of(slot),
+                    expected: self.schema.slots[slot].column.ty(),
+                });
+            }
+            self.referred.push(slot);
+        }
+        Ok(self)
+    }
+
+    /// The slots among them whose large values are given by reference.
+    pub(crate) fn referred(&self) -> &[usize] {
+        &self.referred
     }
 
     /// The stored slots chosen, in the order chosen.
@@ -225,6 +251,13 @@ impl Table {
         self.schema.indexes.iter().map(|i| &i.def)
     }
 
+    /// The index of id `id`, as a [`Rejection::Constraint`] names one, if the table has it.
+    pub fn index_by_id(&self, id: u16) -> Option<&Index> {
+        (self.schema.indexes.iter())
+            .find(|index| index.id == id)
+            .map(|index| &index.def)
+    }
+
     /// The id of the live column named `name`.
     pub fn column_id(&self, name: &str) -> Option<u16> {
         self.schema.position(name).map(|i| self.schema.id_of(i))
@@ -244,6 +277,7 @@ impl Table {
             table: self.id,
             schema: Arc::clone(&self.schema),
             slots,
+            referred: Vec::new(),
         })
     }
 
@@ -328,6 +362,12 @@ pub const MAX_ROW: usize = collections::DEFAULT_MAX_ENTRY_LEN;
 /// stored large, in a record of its own.
 pub const INLINE_MAX: usize = 255;
 
+/// The longest value an index holds, in bytes: 64 MiB, and 8 KiB in this crate's own tests. An
+/// index's values are read whole in its comparisons, so a write of a longer one into a column an
+/// index names is refused, and so is an index on a column that holds one
+/// ([`Error::TooLongToIndex`]).
+pub const MAX_INDEXED: u64 = if cfg!(test) { 8 << 10 } else { 64 << 20 };
+
 /// The kinds of record a table has, the `kind` byte of its keys.
 pub(crate) mod kind {
     pub(crate) const SCHEMA: u8 = 0;
@@ -393,7 +433,7 @@ pub enum Error {
     /// A row that does not fit in [`MAX_ROW`] bytes even with every TEXT and BLOB
     /// value stored large. `len` is its length then.
     RowTooLong { len: usize, limit: usize },
-    /// A value whose type is not its column's.
+    /// A value whose type is not its column's, or a search key whose bytes are not in memory.
     WrongValue { column: u16, expected: Type },
     /// A row given with the wrong number of values.
     ColumnCount { given: usize, expected: usize },
@@ -440,6 +480,17 @@ pub enum Error {
         first: usize,
         second: usize,
     },
+    /// A read of a value longer than the transaction loads whole ([`Tx::set_most_loaded`]).
+    ValueTooLong { len: u64, limit: u64 },
+    /// A value longer than an index holds ([`MAX_INDEXED`]): written to a column an index names,
+    /// or in a column that an index was to be built on.
+    TooLongToIndex { len: u64 },
+    /// A value whose bytes are not in memory ([`Value::Stored`]) that cannot be stored in the
+    /// column named here, for the reason given.
+    NotStorable { column: String, why: &'static str },
+    /// `open_stored`: no reference of this transaction or view, or one to a row that the
+    /// transaction has written since.
+    NoReference,
     /// `update`, `update_rows` or `delete_rows`: the table has no row of this id.
     NoRow(u64),
     /// `update_rows` or `delete_rows`: the batch names the row of this id twice.
@@ -525,6 +576,16 @@ impl fmt::Display for Error {
                 "rows {first} and {second} of the batch would hold one key of the unique \
                  index {index:?}"
             ),
+            Error::ValueTooLong { len, limit } => {
+                write!(f, "a value of {len} bytes, over {limit}")
+            }
+            Error::TooLongToIndex { len } => {
+                write!(f, "a value of {len} bytes, over {MAX_INDEXED}, in an index")
+            }
+            Error::NotStorable { column, why } => {
+                write!(f, "no upload is stored in column {column:?}: {why}")
+            }
+            Error::NoReference => write!(f, "no reference to the row as it is"),
             Error::NoRow(row) => write!(f, "no row {row}"),
             Error::RowTwice(row) => write!(f, "the batch names row {row} twice"),
             Error::LastVersion(row) => write!(f, "row {row} is at its last version"),

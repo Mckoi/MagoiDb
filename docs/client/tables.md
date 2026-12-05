@@ -99,6 +99,7 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `Db::with_collations(&partition, collations)` | A handle with your own collations (section 5). |
 | `with_probe_cache(on)` | The same handle, whose transactions and views keep a cache of the rows their index searches read (section 9). Off by default. |
 | `begin()`, `view()`, `view_at(index)` | A transaction on the head, a view of the head, a view of entry `index`. |
+| `upload()` | Stores a BLOB as its bytes come, with no transaction open and none of it held in memory (section 4). |
 | `reserve_ids(&table, n)` | Leases `n` row ids into the handle's cache now (section 7). |
 
 `Db` is cheap to clone; clones share the cache of leased row ids.
@@ -113,7 +114,11 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `IndexExists` | An index's name that an index of the partition has, on any table (section 5). |
 | `ColumnInUse { column, index }` | `drop_column` of a column the index names. |
 | `BuildWithRows` | A transaction both built an index on a table of its base and wrote rows of it (section 6). |
-| `ColumnCount`, `WrongValue`, `NotNull`, `RowTooLong` | Values that do not fit the schema or the row. |
+| `ColumnCount`, `WrongValue`, `NotNull`, `RowTooLong` | Values that do not fit the schema or the row. `WrongValue` is also an upload or a reference in a key that an index is searched by. |
+| `ValueTooLong { len, limit }` | A read of a value longer than the transaction loads whole (`set_most_loaded`). |
+| `TooLongToIndex { len }` | A value over 64 MiB (`MAX_INDEXED`) written to a column an index names, or in a column an index was to be built on. |
+| `NotStorable { column, why }` | An upload where one cannot be stored: in a column an index names, or made for another partition; or a reference given as a value. |
+| `NoReference` | `open_stored` of another transaction's reference, or of one to a row written since. |
 | `Duplicate { index, row }` | A unique index of the transaction's tree holds the key, for `row`. |
 | `DuplicateRows { index, first, second }` | Two rows of a batch would hold one key of the unique index, at these positions in the batch, counted from 0: `second` is the first row whose key an earlier row would hold, and `first` the earliest of those. |
 | `NoRow`, `RowTwice`, `LastVersion` | No such row; a batch that names a row twice; a row written 4 billion times. |
@@ -144,6 +149,8 @@ inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
 | `get(&table, row)`, `rows(&table, from)` | A row's values; the rows from id `from` on, in id order. |
 | `get_of(&table, &chosen, row)`, `rows_of(&table, &chosen, from)` | The same, each row the values of the columns `chosen` alone (`Table::choose`), in the order chosen: a large value of a column not chosen is not read (section 4). |
 | `large(&table, row, column)` | A `Record` on a large value, to read part of it. Empty if the value is not large. |
+| `open_stored(&blob)` | A `Record` on a value that `get_of` or `rows_of` gave by reference (section 4). |
+| `set_most_loaded(most)` | Has reads refuse a value longer than `most` bytes (`ValueTooLong`), from its length alone. |
 | `index_from(&table, index, &key)` | Row ids in the index's order from the first row whose values are not below `key`. |
 | `index_range(&table, index, from, to)` | Row ids between two `Bound<&[Value]>`s (section 5). |
 | `index_range_rev(&table, index, from, to)` | The same row ids, last to first: the index's order reversed, read backward in pieces of up to 4,096 bytes, each the one that ends where the last began. |
@@ -203,7 +210,7 @@ assert!(!tx.is_ended());
 ### A view: `tables::View`
 
 `table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `get_of`, `rows_of`,
-`large`, `index_from`, `index_range`, `index_range_rev`, `index_entries`,
+`large`, `open_stored`, `index_from`, `index_range`, `index_range_rev`, `index_entries`,
 `index_entries_rev`, `index_count`, `index_len`, `index_at`, `statistics` and `head`, as
 on a transaction.
 
@@ -217,9 +224,9 @@ on a transaction.
 | `Index::primary(name, &columns)` | The table's primary key: unique, its columns not nullable, marked a constraint's. At most one a table. |
 | `Index::unique_key(name, &columns)` | A unique key: unique as `.unique()` makes an index, and marked a constraint's. |
 | `Type` | `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
-| `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. |
-| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `column_id`, `search_reads(index, columns)`, what a search of an index reads of the rows, and `entry_value(index)`, whether its entries give their first value (section 5); `choose(&columns)`, columns for `get_of` and `rows_of` (section 4). Cheap to clone. |
-| `Chosen` | Live columns of one table chosen by name (`Table::choose`): `NoColumn` for a name no live column has; a column named twice is read twice, and none chosen reads whether the row is there. A `Chosen` of another table or another schema is refused `TableChanged`. |
+| `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. And `Stored`, a BLOB whose bytes are not in memory: an upload to be stored (`Value::upload(uploaded)`), or a reference a read gave (section 4). |
+| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `index_by_id`, `column_id`, `search_reads(index, columns)`, what a search of an index reads of the rows, and `entry_value(index)`, whether its entries give their first value (section 5); `choose(&columns)`, columns for `get_of` and `rows_of` (section 4). Cheap to clone. |
+| `Chosen` | Live columns of one table chosen by name (`Table::choose`): `NoColumn` for a name no live column has; a column named twice is read twice, and none chosen reads whether the row is there. A `Chosen` of another table or another schema is refused `TableChanged`. `.by_reference(&columns)` has the large values of those BLOB columns among them given by reference. |
 | `SearchReads` | What `search_reads` answers: `None`, `AmongOneValue` or `Every` (section 5). |
 | `Statistics` | What an analysis found of a table: `rows()`, and `values(index)`, how many values the index's first column had, its first two together, and so on, one number a column (`None` for an index the analysis did not see). |
 
@@ -245,6 +252,42 @@ the rest compare it.
   895 NOT NULL BOOLEAN columns, for example.
 - **A large value is read whole** by `get` and `rows`, and in part through `large`, a
   `Record` that seeks and reads.
+- **A value larger than memory.** `upload` stores a BLOB as it comes, and `Value::upload`
+  makes it a value of any number of rows, for any transaction of the partition, run again
+  after a conflict among them: the row is pointed at the bytes stored, and none is copied.
+  Reading it back, a `Chosen` gives it by reference, and `open_stored` is a `Record` on it,
+  until the transaction writes the row again or ends:
+
+  ```rust
+  use std::io::Read;
+
+  let mut upload = db.upload();
+  for piece in [vec![7; 1 << 20], vec![8; 1 << 20]] {
+      upload.append(&piece)?;             // as it comes, with no transaction open
+  }
+  let data = Value::upload(upload.finish()?);
+
+  let mut tx = db.begin()?;
+  let files = tx.create_table(&TableDef {
+      name: "files",
+      columns: &[Column::new("name", Type::Text), Column::new("data", Type::Blob)],
+      indexes: &[],
+  })?;
+  let id = tx.insert(&files, &[Value::text("a"), data])?;
+  tx.commit()?;
+
+  let view = db.view()?;
+  let by_reference = files.choose(&["data"])?.by_reference(&["data"])?;
+  let row = view.get_of(&files, &by_reference, id)?.expect("inserted above");
+  let Value::Stored(blob) = &row[0] else { panic!("a large value") };
+  assert_eq!(blob.len(), 2 << 20);
+  let mut first = [0; 4];
+  view.open_stored(blob)?.read_exact(&mut first)?;
+  assert_eq!(first, [7; 4]);
+  ```
+
+  It is stored in no column an index names, since an index's values are read whole. An upload
+  never stored is seen by no one, and its blocks stay on disk.
 - **Only the columns chosen.** `get_of` and `rows_of` read a row's values of the columns a
   `Chosen` names, in that order. The row's entry is read whole, but a value of a column not
   chosen is passed over, not made a `Value`, and a large one's record is not read:
@@ -270,9 +313,9 @@ the rest compare it.
 `f64::total_cmp`); BOOLEAN false first; TEXT by the column's collation; BLOB as bytes.
 Rows equal in every column of the index are in row id order.
 `Collations::compare(collation, a, b)` gives that order for two values of one type, TEXT
-by the collation of that name (as bytes with `None`): `None` for two types, or for a
-collation the set lacks. The SQL layer compares values with it, so that a comparison
-and an index agree ([`sql.md`](sql.md), section 5.3).
+by the collation of that name (as bytes with `None`): `None` for two types, for a
+collation the set lacks, or for an upload or a reference. The SQL layer compares values
+with it, so that a comparison and an index agree ([`sql.md`](sql.md), section 5.3).
 
 **Two forms of slot.** A slot holds a row id, and in an index with a prefix, 8 bytes of
 the first column's value before it:
@@ -484,7 +527,9 @@ server's `max_between`). The limits are the whole commit's: indexes built in one
 transaction, on one table or several, share them, each changed row spending 1/512 of
 them in an index with a prefix and 1/32 in one without. And the merge reads at most
 16 MiB of those entries' logs (`tables::CATCH_UP_LOG_BYTES`), whatever tables they
-wrote: a commit meanwhile that wrote many rows of any table can make a build fail. A build that keeps losing on a busy table has no other way
+wrote: a commit meanwhile that wrote many rows of any table can make a build fail. So can a
+value over 64 MiB stored meanwhile in an indexed column, for which the build run again is refused
+(`TooLongToIndex`). A build that keeps losing on a busy table has no other way
 through yet: build it when the table is quiet, or with a prefix. Each try is a whole
 build again, and a base more than an hour old is refused `BaseTooOld` whatever the
 catch-up does.
@@ -573,6 +618,7 @@ A rejection is `Error::Rejected` with `CommitRejection::Conflict(detail)`;
   the transaction again on the new head can cure it.
 - `Rejection::Constraint { table, index, row }`: a unique index holds the key this
   commit wrote for `row`, for another row. Running it again gives it again.
+  `Table::index_by_id(index)` is that index's definition, with its name.
 
 `Rejection::decode(&detail)` reads a detail on its own.
 
@@ -711,7 +757,7 @@ to 0.31, trying one held row against another 0.19 to 0.29.
   added (write skew), and a row inserted after a transaction began is not seen
   (a phantom). A transaction that must guard a row writes it.
 - Merging changes to different columns of one row: the row is the unit of conflict.
-- Streaming a large value in: it is written from bytes in memory.
+- Streaming a large TEXT value in: `upload` is for a BLOB.
 - Reclaiming the space of dropped tables or old versions.
 
 ## 11. Rules to keep

@@ -813,8 +813,15 @@ impl Writer {
             }
             (None, None) => return,
         };
+        let referred = match alone {
+            None => alias.referred(),
+            Some(_) => &[],
+        };
         let names: Vec<String> = (read.iter())
-            .map(|&p| name(table.columns()[p].name()))
+            .map(|&p| match referred.contains(&p) {
+                false => name(table.columns()[p].name()),
+                true => format!("{} by reference", name(table.columns()[p].name())),
+            })
             .collect();
         let line = match (alone.is_some(), names.is_empty()) {
             (true, true) => "rows: none read".to_string(),
@@ -2340,6 +2347,7 @@ fn literal(value: &Value) -> String {
             }
             text
         }
+        Value::Stored(blob) => format!("an upload of {} bytes", blob.len()),
     }
 }
 

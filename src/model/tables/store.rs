@@ -20,9 +20,9 @@ use super::value::{
     Cell, ROW_ID_BYTES, Type, Value, decode_body, decode_body_of, decode_entry, encode_body,
     encode_entry, escaped_len, row_id_bytes,
 };
-use super::{Error, INLINE_MAX, MAX_ROW, large_key, rows_key, stored};
+use super::{Error, INLINE_MAX, MAX_INDEXED, MAX_ROW, large_key, rows_key, stored};
 use crate::collections::{self, DelimitedList, EntrySearch};
-use crate::magoi::{self, BlockStore, Edit, Record, Snapshot};
+use crate::magoi::{self, BlockStore, Edit, Record, RecordKey, Snapshot};
 
 /// How a table's rows are stored: a property of the table, named in its schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,8 @@ pub(crate) struct Shape {
     types: Vec<Type>,
     /// Each slot's fill value: what a row written with fewer slots reads there.
     fills: Vec<Option<Value>>,
+    /// The longest large value [`load`](Self::load) reads.
+    most: u64,
 }
 
 impl Shape {
@@ -74,7 +76,13 @@ impl Shape {
             ids: columns.iter().map(|&(id, _)| id).collect(),
             types: columns.iter().map(|&(_, ty)| ty).collect(),
             fills: Vec::new(),
+            most: u64::MAX,
         }
+    }
+
+    /// The same shape, which loads no value longer than `most` ([`Error::ValueTooLong`]).
+    pub(crate) fn loading(self, most: u64) -> Self {
+        Self { most, ..self }
     }
 
     /// The same shape with a fill value, or none, for each slot.
@@ -152,23 +160,68 @@ impl Shape {
             .collect()
     }
 
-    /// The large value of the column at `position` in `row`, read whole.
+    /// The large value of the column at `position` in `row`, read whole, for whoever asked for
+    /// the row.
     pub(crate) fn load<S: Snapshot>(
         &self,
         s: &S,
         row: u64,
         position: usize,
     ) -> Result<Value, magoi::Error> {
+        let limit = self.most;
+        self.load_within(s, row, position, limit, |len| Error::ValueTooLong {
+            len,
+            limit,
+        })
+    }
+
+    /// [`load`](Self::load), for an index's key, however much the shape loads: nothing an index
+    /// holds is longer than [`MAX_INDEXED`].
+    pub(crate) fn load_key<S: Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+        position: usize,
+    ) -> Result<Value, magoi::Error> {
+        let refuse = |len| Error::TooLongToIndex { len };
+        self.load_within(s, row, position, MAX_INDEXED, refuse)
+    }
+
+    /// The one place a large value is read whole. One longer than `most` is refused, as `refuse`
+    /// says, from its length alone.
+    fn load_within<S: Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+        position: usize,
+        most: u64,
+        refuse: impl FnOnce(u64) -> Error,
+    ) -> Result<Value, magoi::Error> {
+        let key = large_key(self.table, self.ids[position], row);
+        let mut record = s.record(key)?;
+        let len = record.len();
+        if len == 0 {
+            return Err(Error::malformed(key, NO_LARGE));
+        }
+        if len > most {
+            return Err(refuse(len).into());
+        }
         #[cfg(test)]
         LOADED.set(LOADED.get() + 1);
-        let key = large_key(self.table, self.ids[position], row);
         let mut bytes = Vec::new();
-        s.record(key)?.read_to_end(&mut bytes)?;
-        if bytes.is_empty() {
-            return Err(Error::malformed(key, "a large value's record is missing"));
-        }
+        record.read_to_end(&mut bytes)?;
         Value::from_bytes(self.types[position], bytes)
             .ok_or_else(|| Error::malformed(key, "a large TEXT value that is not UTF-8"))
+    }
+
+    /// The id of the column at `position`.
+    pub(crate) fn id_of(&self, position: usize) -> u16 {
+        self.ids[position]
+    }
+
+    /// The key of the large value of the column at `position` in `row`.
+    pub(crate) fn large_key(&self, row: u64, position: usize) -> RecordKey {
+        large_key(self.table, self.ids[position], row)
     }
 
     /// A read-only handle on the record of the large value of column `column` (an id)
@@ -225,6 +278,8 @@ impl Shape {
         for (i, (given, placed)) in cells.iter().zip(&stored.cells).enumerate() {
             let key = large_key(self.table, self.ids[i], row);
             match (given, placed) {
+                // The caller points the record at its upload: an `Edit` cannot.
+                (Cell::Value(Value::Stored(_)), Cell::Large) => touched.push(self.ids[i]),
                 (Cell::Value(value), Cell::Large) => {
                     e.put(key, value.string_bytes().expect("only strings go large"))?;
                     touched.push(self.ids[i]);
@@ -267,6 +322,7 @@ impl Shape {
         let mut placed: Vec<Cell> = cells
             .iter()
             .map(|cell| match cell {
+                Cell::Value(Value::Stored(_)) => Cell::Large,
                 Cell::Value(value)
                     if value.string_bytes().is_some_and(|b| b.len() > INLINE_MAX) =>
                 {
@@ -485,6 +541,7 @@ impl Shape {
     }
 }
 
+pub(crate) const NO_LARGE: &str = "a large value's record is missing";
 const SHORT_ENTRY: &str = "a row entry shorter than a row id";
 const BAD_ENTRY: &str = "a row entry that does not decode";
 

@@ -1,0 +1,2 @@
+# The script is for a POSIX shell, which takes no carriage returns.
+*.sh text eol=lf

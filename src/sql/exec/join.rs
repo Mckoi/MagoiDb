@@ -35,7 +35,7 @@ use super::{
     Entry, Factor, Fetch, RowsIter, Span, bounds, by_id, keeps, made, no_row, note, passes,
 };
 use crate::magoi::{self, Connector};
-use crate::model::tables::{Collations, Table, Tx, Value};
+use crate::model::tables::{Collations, StoredBlob, Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
 use crate::sql::expr::eval::{Env, eval};
@@ -45,7 +45,7 @@ use crate::sql::plan::index::{Made, Template, ranges_for};
 use crate::sql::plan::{Access, Fill, Ids, Keyed, Range, Reading, Source, Step};
 
 /// The bytes a held row is counted as taking: a fixed number for each value, and the
-/// bytes of a TEXT or a BLOB.
+/// bytes of a TEXT or a BLOB, or of a reference to one.
 pub(in crate::sql) fn held_bytes(row: &[Value]) -> u64 {
     let fixed = std::mem::size_of::<Value>() as u64;
     row.iter()
@@ -54,6 +54,7 @@ pub(in crate::sql) fn held_bytes(row: &[Value]) -> u64 {
                 + match v {
                     Value::Text(t) => t.len() as u64,
                     Value::Blob(b) => b.len() as u64,
+                    Value::Stored(_) => std::mem::size_of::<StoredBlob>() as u64,
                     _ => 0,
                 }
         })
