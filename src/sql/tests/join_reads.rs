@@ -83,9 +83,11 @@ fn a_value_that_leaves_the_filter_and_one_that_stays() {
         let found = check(&mut tx, &text, &all, &["columns: id, x"], &lacks);
         assert_eq!(found, Some(rows), "{text}");
     }
+    // `q.a = p.x + 1`, which can fail, evaluated after `q.b = p.y`, its value too
+    // (`docs/sql-filter-order-plan.md`): as written the other way round, below.
     let text = "SELECT p.id, q.id FROM p JOIN q ON q.a = p.x + 1 AND q.b = p.y";
-    let read = "index q_ab, for each outer row: a = p.x + 1 AND b = p.y";
-    let joining = "joining: q.a = p.x + 1 AND q.b = p.y";
+    let read = "index q_ab, for each outer row: b = p.y AND a = p.x + 1";
+    let joining = "joining: q.b = p.y AND q.a = p.x + 1";
     assert_eq!(check(&mut tx, text, &all, &[read, joining], &[]), Some(4));
     // The fifth row's `x + 1` overflows: its lookup is a scan, whose every row is refused by `b`
     // before `a` is reached. Were `b` taken as answered, the statement would fail.

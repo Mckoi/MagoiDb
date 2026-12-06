@@ -1701,12 +1701,12 @@ conjuncts, and finds those an index can answer:
   the equality's collation; never from an INTEGER equal to a REAL, nor from a condition
   of a subquery's value. **On one table an inferred condition is never evaluated**: it
   is used only where a read takes it, as a range, and dropped where none does, every
-  written condition left in the filter as written. So `WHERE id = boss AND boss = 2`
+  written condition left in the filter (in the order of section 5.6). So `WHERE id = boss AND boss = 2`
   reads the primary key at 2, `id = boss AND boss = 2` its filter; where no index
   answers a copy, nothing changes. **In a join an inferred condition is applied at its
   table**, as a written one is: a read takes it, as a range or a lookup's value, or it
-  is a conjunct of the table's `filter:` or `joining:`, so that the rows the estimate
-  counts on it keeping are kept (`p JOIN q ON p.x = q.x WHERE q.x = 5` filters `p` by
+  is a conjunct of the table's `filter:` or `joining:`, after the written ones there, so
+  that the rows the estimate counts on it keeping are kept (`p JOIN q ON p.x = q.x WHERE q.x = 5` filters `p` by
   `p.x = 5` where `p` is read first and has no index on `x`). It is left out where what
   is applied before it implies it: a copy where the condition it copies, or another
   copy of it, is at a table read before; an inferred equality where another of its
@@ -2495,7 +2495,7 @@ above it.
 | `limit <count> [offset <offset>]` | The window, settled |
 | `sort <key>, ...` | Each sort key; `COLLATE <c>` for a TEXT one, ` DESC` if descending. A key that folds to a constant is not there |
 | `distinct`, `distinct by <column> COLLATE <c>, ...` | `SELECT DISTINCT`, and the collation each TEXT result column is compared by |
-| `having <expression>` | Over the group row, above the `group` it applies to |
+| `having <expression>` | Over the group row, above the `group` it applies to; its conjuncts in the order they are evaluated (section 5.6) |
 | `group`, `group by <key>, ...` | One group, or the keys; under it `aggregates: <call>, ...` and, where a group shows the row of its one `min` or `max`, `shows: the row of <call>`; `, last first` after the keys where the groups are given last to first (an `ORDER BY` of every key, all descending); `, by hops of index <name>` after them where the groups are read by hops along that index ("Aggregate queries"), and then under it `gives up after: <n> groups, then: its rows` where it has a budget, the read it gives up onto under the aggregates |
 | `<call> from: <where>` | Under `group`, an aggregate answered from an index, a line each, in place of the read ("Aggregate queries"): `the length of index <name>`, `index <name>: <ranges>` (a count of the ranges), `the first of index <name>: <range>` or `the last of ...` (an end); under an end with a filter left, `gives up after: <n> rows, then: the rows read and grouped`, and the `filter:` after the lines |
 | `scan <source>` | Every row, in row id order |
@@ -2503,16 +2503,16 @@ above it.
 | `columns: <column>, ...`, `columns: none` | Under a read (a scan, a search, a held table, a lookup, a write's read) that leaves a column out: the columns it reads, after its index lines and before its filter |
 | `rows: <column>, ... from the index`, `rows: none read` | In `columns:`' place, under a read through an index read alone: the columns its entries give, or none, and no row read |
 | `ids: sorted`, `ids: index order`, `ids: reverse index order` | What a sort, a `LIMIT` or an order the index holds needs of the ids; no line where nothing does. Under a `lookup`, `ids: index order` (or `reverse index order`) where loops read in their keys' order look the table up in its index's order (`docs/sql-ordered-reads-plan.md`, section 7); a sorted lookup writes none |
-| `filter: <expression>` | What the ranges leave of the `WHERE` |
+| `filter: <expression>` | What the ranges leave of the `WHERE`, its conjuncts in the order they are evaluated (section 5.6): those that cannot fail first |
 | `gives up after: <n> rows, then:` | Under a read in an index's order the planner weighed: it gives up past `n` rows read by id (or the budget of the table's length, if less), and then reads the read under this line, its `index` line, `ids: sorted` and its `filter:`, what that read's ranges leave of the `WHERE`, or `scan` and its `filter:` where it would read an index whole |
 | `gives up after: <n> rows, then: its ranges, sorted` | Under a read made when it opens, in its index's order (`docs/sql-ordered-reads-plan.md`, section 9): it gives up past `n` rows read by id (or the budget of the table's length, if less) and reads the same ranges sorted |
 | `gives up after: <n> values of <column>, then: a scan` | Under a read past an index's first column, after its filter: it gives up past `n` values of that column and scans the table, every conjunct in its filter |
 | `gives up after: <n> rows of <table>, then:` | Under `join`, where its loops are read in their keys' order (`docs/sql-ordered-reads-plan.md`, sections 4 to 6): they give up past `n` rows read of their first table, `<table>`, and then read the loops under this line, the cheapest loops sorted, written as any join's steps; or `the same loops, sorted` |
 | `in order: the first K of M keys` | Under the `sort` line, where a read in an index's order holds only the first `K` of the `M` sort keys (`docs/sql-ordered-reads-plan.md`, section 8): each run of rows equal in them is sorted by the rest |
 | `join` | A join; under it its tables in the order of the loops, the outermost first |
-| `hold <source>` | A later table read once and held; its `index` line if read through one, its `filter:`, `keyed by: <equalities>` where it is keyed (the equalities its key is made of, joined by `AND`, which `joining:` holds too), and `joining: <expression>`, the conjuncts that read an outer table too |
+| `hold <source>` | A later table read once and held; its `index` line if read through one, its `filter:`, `keyed by: <equalities>` where it is keyed (the equalities its key is made of, joined by `AND`, which `joining:` holds too), and `joining: <expression>`, the conjuncts that read an outer table too, in the order they are evaluated |
 | `lookup <source>` | A later table looked up: `index <name>, for each outer row: <conditions>` (a value known from the outer row written as its expression), `batched` where its outer rows are read a batch at a time, `kept by: <values>` where its rows are kept by those outer values, `filter:`, `joining:` |
-| `fill with NULLs` | The tables an outer join fills with NULLs, under it; `before: <expression>` and `after: <expression>`, nested as the groups are |
+| `fill with NULLs` | The tables an outer join fills with NULLs, under it; `before: <expression>` and `after: <expression>`, nested as the groups are, each in the order it is evaluated |
 | `union all`, `union, arms 1 to <n> given once by <column> COLLATE <c>, ...` | A compound; each arm under it as `arm <n>` and its block |
 | `subquery <n>, run at most once`, `..., run for each row` | A subquery, under the line that first names it, its block under it; named again it is `(subquery <n>)` alone. A quantified comparison's subquery whose four things come from an index is `subquery <n>, its edges from: index <name>: <range>`, with no block. A subquery in `FROM` that stays is `subquery <n>, in FROM, run once and held` under its `scan`; one merged has no line of its own, its tables read as the query's own, by the subquery's alias where it was of one table (`search orders AS t`), else each by its own name, or `<alias>_<name>` where the query has a source of that name |
 | `output: <name> <TYPE> = <expression>, ...` | The result columns, last, at the block's own indentation (`NULL` for a column of no type); a compound's gives names and types alone. None under `EXISTS` |
@@ -2946,21 +2946,49 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
 ### 5.6 When an error is raised
 
 - **An error is raised only if the operand that fails is evaluated**, and which
-  operands are is not promised by the dialect. This build goes from left to right, and
-  `AND`, `OR`, `BETWEEN`, `IN` and `coalesce` stop when their result is decided: `x <>
-  0 AND 10 / x = 2` never divides by zero, and `10 / x = 2 AND x <> 0` does on a row
-  where `x` is 0; `coalesce(a, 1 / 0)` fails only for a row whose `a` is NULL. **A
-  filter** (a `WHERE`, an `ON`, a `HAVING`) takes its conjuncts in turn, and a row stops
-  at the first that is not TRUE, NULL as well as FALSE, as SQLite's does: over a row whose
-  `a` is NULL, `WHERE a <> 1 AND 10 / b = 2` does not divide, where the select item `a <>
-  1 AND 10 / b = 2` goes on past the NULL (`NULL AND FALSE` is FALSE) and divides by a
-  `b` of 0. A conjunct is an operand of the filter's top `AND`, nested `AND`s merged and a
-  row `=` split into its pairs; an index may answer one, a join places each where its
-  tables are read, and those at one place go in the order written. An alias of `a AND b`
-  named in a filter is one conjunct, and so is an item of a merged subquery that is an
-  `AND`: no index answers it and a join places it where all its tables are read, but its
-  operands are taken in turn there as the filter's own, so with `a <> 1 AND 10 / b = 2
-  AS m`, `WHERE m AND c > 0` does not divide over the row above. SQLite places each
+  operands are is not promised by the dialect; what follows is what this build does. A
+  value goes from left to right, and `AND`, `OR`, `BETWEEN`, `IN` and `coalesce` stop
+  when their result is decided: the select item `x <> 0 AND 10 / x = 2` never divides by
+  zero, and `10 / x = 2 AND x <> 0` does on a row where `x` is 0; `coalesce(a, 1 / 0)`
+  fails only for a row whose `a` is NULL. **A filter** (a `WHERE`, an `ON`, a `HAVING`)
+  takes its conjuncts in turn, and a row stops at the first that is not TRUE, NULL as
+  well as FALSE, as SQLite's does: over a row whose `a` is NULL, `WHERE a <> 1 AND 10 / b
+  = 2` does not divide, where the select item `a <> 1 AND 10 / b = 2` goes on past the
+  NULL (`NULL AND FALSE` is FALSE) and divides by a `b` of 0. A conjunct is an operand of
+  the filter's top `AND`, nested `AND`s merged and a row `=` split into its pairs; an
+  index may answer one, and a join places each where its tables are read. **Of those at
+  one place, the conjuncts that cannot fail go first**, in the order written, and then
+  those that can, in the order written. A conjunct cannot fail where it is a constant, a
+  column, a value captured from the query around, a comparison, `BETWEEN`, `IN` of a
+  list, `IS [NOT] NULL`, `IS [NOT] TRUE` or `FALSE`, `NOT`, `AND` or `OR`, each over
+  operands that cannot fail (a `COLLATE` adds nothing, and a row `=` or `<>` is its
+  pairs); anything else can, arithmetic, a call, a `CAST`, a `LIKE`, a subquery and the
+  other forms over rows among them, whatever its values, but for a part of constants that
+  succeeds, which is folded to its value when the plan is made (section 5.9) and is then a
+  constant: `abs(1) = 1` cannot fail, where `abs(x) = 1` and `10 / 0 = 1` can. So `WHERE 10 /
+  x = 2 AND x <> 0` does not divide by zero, as `WHERE x <> 0 AND 10 / x = 2` does not;
+  `WHERE body LIKE '%a%' AND kind = 3` tests the `LIKE` only on the rows of kind 3, and
+  `WHERE (SELECT ...) > 0 AND x = 1` runs the subquery only for the rows where `x` is 1;
+  of two that can fail, `WHERE 10 / x = 2 AND abs(y) > 0`, the first written is evaluated
+  first, as written; the pairs of a row `=` move as conjuncts, `(1 / x, a) = (2, 1)` in a
+  `WHERE` comparing `a` first. Over one read, a conjunct that can fail meets no row it
+  would not have met with the conjuncts in the order written, so the order adds no error
+  there: a scan that runs with them as written runs, and one that fails gives an error that
+  order gives for some row, though perhaps for another row first. But a read through an
+  index takes the conjuncts in turn too, so the order can change which index is read or its
+  ranges, as statistics can, and the read then reaches rows the read with the conjuncts as
+  written did not: with an index on `r`, `WHERE 10 / x = 2 AND (i, r) IN () AND r IS NULL`
+  reads nothing with them as written, and in this order reads the rows whose `r` is NULL
+  and divides by one whose `x` is 0, as a scan does either way. A query never fails where a
+  scan with its conjuncts as written runs (below). SQLite keeps the order written but for a
+  conjunct that holds a correlated subquery, which it takes last. `EXPLAIN` writes each
+  `filter:`, `joining:`, `before:`, `after:` and `having` line in the order it is
+  evaluated. An alias of `a AND b` named in a filter is one conjunct, and so is an item of
+  a merged subquery that is an `AND`: no index answers it and a join places it where all
+  its tables are read, it can fail where any of its operands can and moves whole, and its
+  operands are taken in turn there as the filter's own, so with `a <> 1 AND 10 / b = 2 AS
+  m`, `WHERE m AND c > 0` does not divide over the row above; named alone, `WHERE m`, it
+  is the filter's top `AND`, whose operands are conjuncts each. SQLite places each
   operand where its own tables are read: with `m` an alias of `a.p > 0 AND b.q > 0`,
   `FROM a CROSS JOIN b WHERE m AND abs(a.s) > 0` fails here over a row of `a` whose `p`
   is NULL and `s` the least INTEGER (the `abs` is at `a`, before `m`), and runs in
@@ -2978,15 +3006,17 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   that is equal (SQLite evaluates every element). An `IN` of a subquery and a quantified
   comparison of rows evaluate the operand's elements, each once, then run the subquery,
   even where an element is NULL; a row subquery is run when its first column is reached. **A query read through an index evaluates only the rows of its ranges**, so it can
-  give rows where the same query through a scan fails: with a key on `id`, `WHERE 1 /
-  (id - 3) = 1 AND id = 4` reads row 4 alone and gives it, where a scan reaches row 3
+  give rows where the same query through a scan fails: with an index on `name`, `WHERE 1
+  / (id - 3) = 1 AND name LIKE 'Bo%'` reads the rows of the stem alone (a `LIKE` can
+  fail, so a scan takes it after the division) and gives them, where a scan reaches row 3
   and fails. It fails only with an error a scan's evaluation of some row gives, and
   never where a scan runs. The conditions rewritten keep this ("Reading through an
-  index"): **an `OR`'s common factor is evaluated before what is left of the `OR`**, and
-  one that can fail is taken out only where it stands first in every arm, on one table,
-  so that nothing that can fail is evaluated for a row the `OR` would not have
-  evaluated it for; an inferred condition, which only a join evaluates, compares
-  columns and constants and raises nothing; and points met, a read of
+  index"): **an `OR`'s common factor and what is left of the `OR` are two conjuncts**,
+  ordered as any two, the factor first but where it can fail and what is left cannot; one
+  that can fail is taken out only where it stands first in every arm, on one table, so that
+  nothing that can fail is evaluated for a row the `OR` would not have evaluated it for;
+  an inferred condition, which only a join evaluates, after the conjuncts written at its
+  place, compares columns and constants and raises nothing; and points met, a read of
   nothing among them, and a `HAVING` on a key moved to the `WHERE`, read fewer rows, so
   a statement that fails by a scan can run: `WHERE 1 / (d - 4) = 1 AND id = 1 AND id = 2`
   reads no row.
@@ -2995,14 +3025,15 @@ too small reads as zero (`'1e-400'`), and digits past `i64` read as a REAL
   rows or NULLs waits for them. So which of two failing conjuncts raises its error, and
   whether one is raised at all, follows the plan: `WHERE b.k = 1 AND 10 / a.x > 0` can
   divide by a row of `a` whose `x` is 0 before any row of `b` is tried. Within one place
-  the conjuncts go in the order written, each `ON`'s before the `WHERE`'s, a table's own
-  before those that join it, each a filter taken in turn (above).
+  a table's own conjuncts go before those that join it, each a filter taken in turn in
+  the order above, those that cannot fail first, then those that can, each `ON`'s before
+  the `WHERE`'s among them.
   A held table's own conjuncts are evaluated once for each of its rows when it is first
   read; a joining one for each pair tried, which, where the table is keyed, are the pairs
-  its key finds, so that a joining conjunct written before the key's equality is evaluated
-  on those alone: `ON 10 / (t.x - u.y) > 0 AND t.k = u.k` does not divide on a pair whose
-  `k`s differ, where every pair tried does; one before an outer join's group once for each
-  outer row that reaches it. A value known from the outer row ("Joins"), a key's or a
+  its key finds; and an equality cannot fail, so it is evaluated before a joining
+  conjunct that can, keyed or not: `ON 10 / (t.x - u.y) > 0 AND t.k = u.k` does not
+  divide on a pair whose `k`s differ. One before an outer join's group is evaluated once
+  for each outer row that reaches it. A value known from the outer row ("Joins"), a key's or a
   lookup's, is evaluated when the step opens for an outer row, and where it fails the
   step tries every held row, or the lookup reads by the columns before it, so that its
   conjunct fails where a row reaches it and only there; and a lookup read a batch at a

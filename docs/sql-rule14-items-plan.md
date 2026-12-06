@@ -715,6 +715,10 @@ tests it moves. The stack's attribution was to be finished first (above).
   (`.claude/rules/sql.md`, `plan/numbers.rs`). No plan moves, and no test sees it: nothing
   counts the lengths read, so neither a test nor a deliberate break holds it.
 - **`item_rows` not inlined**, as the stack's note above said it was.
+- **The stack again**, `decided`'s frame changed by the two fixes (the keyed guard, and the
+  price an `Option`): on 448 KiB, "items: a block that sorts, its item made, nested" and "new
+  reads: a keyed hold nested in its key's value" each passed 10 runs of 10 alone (each traced
+  once, to see it run its three phases), and the whole run (the known shape skipped) 5 of 5.
 - Not taken: the stack's count, already 2 of 31 runs here. Left, and entered in
   `docs/remaining_work.md`: the review's observation, not checked here, that a second item's
   `K` takes the first item's set, kept, as a source of the block, whose rows `choose.rs` may

@@ -441,3 +441,22 @@ test row-subqueries-assigned {
         2, NULL, NULL, 'two', 2
     }
 }
+
+# The WHERE takes its conjuncts that cannot fail first (docs/sql-filter-order-plan.md):
+# row 4's score is 4.5, an INTEGER of 4.
+@setup people
+test a-where-takes-what-cannot-fail-first {
+    UPDATE p SET city = 'X' WHERE 10 / (CAST(score AS INTEGER) - 4) < -4 AND score < 4.0;
+    @changed 1
+    SELECT id, city FROM p;
+    @columns id INTEGER, city TEXT
+    @rows {
+        1, 'Oslo'
+        2, 'X'
+        3, 'Oslo'
+        4, 'Lima'
+    }
+    UPDATE p SET city = 'Y' WHERE 10 / (CAST(score AS INTEGER) - 4) < -4 AND abs(score) >= 0;
+                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}

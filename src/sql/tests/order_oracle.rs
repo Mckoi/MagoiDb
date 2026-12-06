@@ -9,6 +9,10 @@
 //!   same error, raised in the order the executor evaluates (the filter and the keys of
 //!   each row in turn, then the outputs of the window's rows; a `LIMIT` alone stops the
 //!   filter once the window is full). Ties come as the stable sort leaves them.
+//! - **A filter's conjuncts** (`docs/sql-filter-order-plan.md`, section 9): the scan takes
+//!   them in the order written, as the reference does; the indexed twin's plans in the
+//!   default order, those that cannot fail first, held to the rules below, which hold that
+//!   plan's section 3 too.
 //! - **With `id` as the last key**, the order is total: the indexed twin gives the
 //!   scan's rows, at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`; where the scan
 //!   fails, an error some row gives, or the rows of the reference that passes over a
@@ -35,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, write};
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
-use super::support::{Facts, check_known};
+use super::support::{Facts, check_known, execute_written};
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
@@ -319,7 +323,7 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
             alone,
             false,
         );
-        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        let scan = result(execute_written(&mut tx, &prepared, &Params::new()), &text);
         match (&scan, &want) {
             (Ok(got), Ok((made, _, _))) => assert_eq!(got, made, "{text}"),
             (Err(f), Err(g)) => assert_eq!(f, g, "{text}"),
@@ -639,7 +643,7 @@ fn an_index_read_alone_under_keys_gives_the_scans_rows() {
             made.iter().map(|r| r[1..].to_vec()).collect()
         };
         let want = reading(false);
-        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        let scan = result(execute_written(&mut tx, &prepared, &Params::new()), &text);
         match (&scan, &want) {
             (Ok(got), Ok((made, _, _))) => assert_eq!(*got, without_id(made), "{text}"),
             (Err(f), Err(g)) => assert_eq!(f, g, "{text}"),

@@ -447,3 +447,21 @@ test a-grouping-by-hops-to-its-end {
         1, 265
     }
 }
+
+# A HAVING takes its conjuncts that cannot fail first, then those that can in the order
+# written (docs/sql-filter-order-plan.md).
+test a-having-takes-what-cannot-fail-first {
+    CREATE TABLE h (k INTEGER, x INTEGER);
+    INSERT INTO h VALUES (1, 0), (1, 0), (2, 4), (2, 5);
+    SELECT k, max(x) FROM h GROUP BY k HAVING 10 / max(x) > 1 AND max(x) > 0;
+    @columns k INTEGER, "max(x)" INTEGER
+    @rows {
+        2, 5
+    }
+    SELECT k FROM h GROUP BY k HAVING 10 / max(x) > 1 AND 10 / min(x) > 1;
+                                      ^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT count(*) FROM h WHERE x = 0 HAVING 10 / max(x) > 1 AND count(*) > 5;
+    @columns "count(*)" INTEGER
+    @rows {}
+}

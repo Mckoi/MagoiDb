@@ -232,6 +232,28 @@ pub(super) fn table_names(db: &Db<Sim>) -> Vec<String> {
     db.begin().unwrap().tables().unwrap()
 }
 
+/// `choices` with a filter's conjuncts evaluated in the order written
+/// (`docs/sql-filter-order-plan.md`, section 8): for a check against a reference that takes
+/// them so, exactly.
+pub(super) fn written(choices: &crate::sql::plan::Choices) -> crate::sql::plan::Choices {
+    crate::sql::plan::Choices {
+        filter_order: Some(crate::sql::plan::FilterOrder::Written),
+        ..choices.clone()
+    }
+}
+
+/// `prepared` run in `tx` with `params` as [`sql::execute`] runs it, but a filter's conjuncts
+/// evaluated in the order written ([`written`]).
+pub(super) fn execute_written(
+    tx: &mut Tx<Sim>,
+    prepared: &sql::Prepared,
+    params: &Params,
+) -> Result<ResultSet, Error> {
+    let choices = written(&crate::sql::plan::Choices::default());
+    let plan = sql::create_plan_with(tx, prepared, params, &choices)?;
+    crate::sql::exec::run(tx, plan)
+}
+
 /// The plan of `text` in `tx`, a join planned by `choices`.
 #[track_caller]
 pub(super) fn plan_with(

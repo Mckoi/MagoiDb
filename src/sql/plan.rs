@@ -567,6 +567,10 @@ pub(in crate::sql) struct Choices {
     /// (`docs/sql-new-reads-plan.md`, section 17): `None` for [`NewReads::ALL`], or
     /// [`NewReads::NONE`] in the reference and under an order, reads or lengths given.
     pub(in crate::sql) new_reads: Option<NewReads>,
+    /// The order a filter's conjuncts are evaluated in (`docs/sql-filter-order-plan.md`,
+    /// section 8): `None` for [`FilterOrder::CannotFailFirst`], in the reference and under
+    /// an order, reads or lengths given too.
+    pub(in crate::sql) filter_order: Option<FilterOrder>,
 }
 
 impl Choices {
@@ -597,7 +601,15 @@ impl Choices {
             tuning: Some(self.tuned()),
             in_order: Some(self.in_order()),
             new_reads: Some(self.new_reads()),
+            filter_order: Some(self.filter_order()),
         }
+    }
+
+    /// The order a filter's conjuncts are evaluated in (`docs/sql-filter-order-plan.md`,
+    /// section 8): what a test gave, else those that cannot fail first. The one place this
+    /// is decided.
+    pub(in crate::sql) fn filter_order(&self) -> FilterOrder {
+        self.filter_order.unwrap_or(FilterOrder::CannotFailFirst)
     }
 
     /// Whether a test gives an order, the reads or the lengths, under which nothing is
@@ -744,6 +756,18 @@ impl Choices {
         let given = self.order != LoopOrder::Chosen && self.reads != Reads::Chosen;
         !self.scanned() && !(given && self.lengths.is_none())
     }
+}
+
+/// The order a filter's conjuncts are evaluated in (`docs/sql-filter-order-plan.md`,
+/// section 8): of each list, a `WHERE`'s, an `ON`'s, a `HAVING`'s, as `EXPLAIN` writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(in crate::sql) enum FilterOrder {
+    /// The order written: the plan as it was before the plan, its estimate too.
+    Written,
+    /// Those that cannot fail (`Bound::fails`) first, in the order written, then those that
+    /// can, in the order written (section 2): the default.
+    CannotFailFirst,
 }
 
 /// The rewrites of a block (`docs/sql-conditions-plan.md`, section 14;

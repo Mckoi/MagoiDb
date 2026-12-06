@@ -21,7 +21,11 @@
 //! a plain `UNION`'s each once by the item's columns, the first met kept.
 //!
 //! 1. **Every query scanned and held** (`Reads::Held`, on `sc`) gives exactly what the
-//!    reference gives: the rows in their order, or the error at its span.
+//!    reference gives: the rows in their order, or the error at its span. It takes a
+//!    filter's conjuncts in the order written, as the reference does
+//!    (`docs/sql-filter-order-plan.md`, section 9); the others in the default order, those
+//!    that cannot fail first, held to the first wherever it runs, which holds that plan's
+//!    section 3.
 //! 2. **The plan chosen** (on `ix`), at three factors and two budgets, gives the same
 //!    rows wherever the first runs; but where it fails inside a subquery that makes a
 //!    range and the first never ran it, which is counted and must happen
@@ -1506,7 +1510,9 @@ fn random_statements_against_a_reference() {
         };
         // Check 1: every query scanned and held.
         let joined = matches!(statement, Statement::Query { on: true, .. });
-        let held = choices(Reads::Held, joined);
+        // As written, as the reference takes a filter's conjuncts
+        // (`docs/sql-filter-order-plan.md`, section 9).
+        let held = super::support::written(&choices(Reads::Held, joined));
         let chosen = choices(Reads::Chosen, joined);
         let mut tx = db.begin().unwrap();
         let first = match &statement {

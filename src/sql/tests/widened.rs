@@ -350,6 +350,42 @@ fn the_rows_a_run_is_made_for() {
     assert!(made_set(&tx, all, &chosen));
 }
 
+/// The rows a conjunct's run is made for in the order evaluated (`docs/sql-filter-order-plan.md`,
+/// the review's): `ow`, 3,000 rows like `ob`'s, its `c` no index answers, so `c = 7` keeps a
+/// tenth of a value's guess, `1 / 300`, and no read caps the runs. Written before `c = 7`,
+/// the `IN` is evaluated after it, for some 10 rows, `240 + 600` against 497: the runs, as
+/// written the other way round; in the order written (`FilterOrder::Written`) for 3,000,
+/// `240 + 2`: the set, as before the filter's order.
+#[test]
+fn the_runs_in_the_order_evaluated() {
+    use crate::sql::plan::FilterOrder;
+    let chosen = as_it_was();
+    let (_c, _magoi, mut tx) = tables("sql_widened_order", false);
+    for text in [
+        "CREATE TABLE ow (id INTEGER PRIMARY KEY, v INTEGER NOT NULL, c INTEGER)".to_string(),
+        "INSERT INTO ow SELECT id, v, id / 10 FROM ob".to_string(),
+        "ANALYZE".to_string(),
+    ] {
+        run(&mut tx, &text).unwrap();
+    }
+    let set = "x.v IN (SELECT oa.v FROM oa WHERE oa.uid = x.id)";
+    let before = format!("SELECT x.id FROM ow x WHERE {set} AND x.c = 7");
+    let after = format!("SELECT x.id FROM ow x WHERE x.c = 7 AND {set}");
+    let written = Choices {
+        filter_order: Some(FilterOrder::Written),
+        ..as_it_was()
+    };
+    for text in [&before, &after] {
+        assert!(!made_set(&tx, text, &chosen), "{text}");
+        same_rows(&mut tx, text, &chosen);
+    }
+    assert!(made_set(&tx, &before, &written));
+    same_rows(&mut tx, &before, &written);
+    assert!(!made_set(&tx, &after, &written));
+    let all = "SELECT x.id FROM ow x WHERE x.v IN (SELECT oa.v FROM oa WHERE oa.uid = x.id)";
+    assert!(made_set(&tx, all, &chosen));
+}
+
 /// (b) with two equalities on one outer column (the review's): `u.g` is one column, its
 /// values `u_g`'s, not `(g, id)`'s: 10 values and 10,000 over both, the runs; 5,000, the
 /// set.

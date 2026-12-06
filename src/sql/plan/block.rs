@@ -1423,6 +1423,11 @@ fn one<C: Connector>(
         if rewrites && let Some(group) = &mut group {
             conditions::having(group, &mut filter, source.columns().len());
         }
+        // What is left of the `HAVING`, a list of its own (`docs/sql-filter-order-plan.md`,
+        // section 5).
+        if let Some(group) = &mut group {
+            conditions::having_ordered(group, cx.choices.filter_order());
+        }
         let numbers = guess.as_ref().zip(lengths.as_deref());
         // A grouping read in its keys' order (`docs/sql-ordered-reads-plan.md`, section 12):
         // its keys, ascending, constants passed over, each a column of the source.

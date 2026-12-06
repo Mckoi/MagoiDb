@@ -31,6 +31,12 @@
 //! is; and, in a test of its own, `DELETE`s drawn apart read through an index alone, the
 //! scan's rows left, no row read where the plan names no column.
 //!
+//! A filter's conjuncts are taken in the order written by every run above, as the reference
+//! takes them (`docs/sql-filter-order-plan.md`, section 9); then each statement is run on
+//! each twin in the default order, those that cannot fail first, at two factors, held as
+//! the index's plan as chosen is, but that a scan too may write the rows whose `WHERE` is
+//! TRUE where the reference's `WHERE` fails (its section 3).
+//!
 //! `sc` has no unique key, and no statement assigns `id`, so no key is refused here;
 //! `write_model` has those.
 
@@ -38,11 +44,11 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, K, e, write};
 use super::oracle::{conjunct, indexes, random_where, twins, with_an_equality, with_an_or};
-use super::support::{ANALYSED_SEED, Sim, TUNED_SEED, setup_tables};
+use super::support::{ANALYSED_SEED, Sim, TUNED_SEED, setup_tables, written};
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{Factor, WALK_FACTOR, run_with};
-use crate::sql::plan::{Choices, Counts, NewReads, Pick, Tuning};
+use crate::sql::plan::{Choices, Counts, FilterOrder, NewReads, Pick, Tuning};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -73,7 +79,7 @@ fn run_on(db: &Db<Sim>, text: &str, name: &str, factor: u64) -> (Result<u64, ()>
         name,
         factor.into(),
         None,
-        &Choices::default(),
+        &written(&Choices::default()),
         false,
     )
 }
@@ -278,6 +284,9 @@ struct Seen {
     scan_failed: u64,
     index_failed_too: u64,
     index_ran_where_scan_failed: u64,
+    /// The scan's twin, its filter's conjuncts that cannot fail first, ran where the scan
+    /// failed (`docs/sql-filter-order-plan.md`, section 9).
+    ordered_ran_where_scan_failed: u64,
     rows_changed: u64,
     with_a_tail: u64,
     in_index_order: u64,
@@ -341,7 +350,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     let mut seen = Seen::default();
     let mut share = Rng::new(ANALYSED_SEED);
     let mut tuned_share = Rng::new(TUNED_SEED);
-    let forced = forced();
+    let forced = written(&forced());
     for _ in 0..500 {
         let mut g = Gen { rng: &mut rng };
         let filter = random_where(&mut g, &indexes);
@@ -399,11 +408,27 @@ fn an_index_write_does_what_the_scan_write_does() {
         // (nothing counted; `docs/sql-counts-plan.md`, section 12): a write's rows are chosen
         // in row id order, or by keys that end in `id`.
         let fixed = [0, WALK_FACTOR, u64::MAX].map(Factor::Fixed);
-        let chosen = Choices::default();
-        let untuned = Choices {
+        let chosen = written(&Choices::default());
+        let untuned = written(&Choices {
             tuning: Some(Tuning::NONE),
             ..Choices::default()
-        };
+        });
+        // A filter's conjuncts that cannot fail first (`docs/sql-filter-order-plan.md`,
+        // section 9): the scan's twin by the rule of the index's.
+        let ordered = Choices::default();
+        let (got, after, _) = run_picked(&db, &text, "sc", Factor::Fixed(0), None, &ordered, false);
+        match (&scan, &got) {
+            (Ok(n), Ok(m)) => assert_eq!((n, &scanned), (m, &after), "{text}, ordered"),
+            (Ok(_), Err(())) => panic!("{text}, ordered: failed where the scan ran"),
+            (Err(()), Err(())) => assert_eq!(after, base, "{text}, ordered"),
+            (Err(()), Ok(m)) => {
+                let Some((n, rows)) = &alternative else {
+                    panic!("{text}, ordered: ran where a kept row fails");
+                };
+                assert_eq!((m, &after), (n, rows), "{text}, ordered");
+                seen.ordered_ran_where_scan_failed += 1;
+            }
+        }
         let mut runs: Vec<(Option<Pick>, &Choices, Factor, bool)> =
             fixed.map(|f| (None, &chosen, f, false)).to_vec();
         if tuned_share.one_in(2) {
@@ -426,6 +451,7 @@ fn an_index_write_does_what_the_scan_write_does() {
         if share.one_in(3) {
             runs.push((None, &chosen, Factor::Fixed(WALK_FACTOR), true));
         }
+        runs.extend([0, u64::MAX].map(|f| (None, &ordered, Factor::Fixed(f), false)));
         // The new reads forced (the margin off: `docs/sql-new-reads-plan.md`, section 18): an
         // `UPDATE` or a `DELETE` read through several indexes or past an index's first column,
         // at factors 0 and `u64::MAX`, held as the plan as chosen is.
@@ -479,7 +505,11 @@ fn an_index_write_does_what_the_scan_write_does() {
                     seen.index_failed_too += u64::from(zero);
                 }
                 (Err(()), Ok(m)) => {
-                    assert!(indexed, "{on_index}: a scan that ran where the scan failed");
+                    // In the order written, only a read through an index.
+                    assert!(
+                        indexed || choices.filter_order() == FilterOrder::CannotFailFirst,
+                        "{on_index}: a scan that ran where the scan failed"
+                    );
                     let Some((n, rows)) = &alternative else {
                         panic!("{on_index} with {factor}: ran where a kept row fails");
                     };
@@ -492,6 +522,7 @@ fn an_index_write_does_what_the_scan_write_does() {
     }
     eprintln!("write_oracle: {seen:?}");
     assert!(seen.several > 20, "{seen:?}");
+    assert!(seen.ordered_ran_where_scan_failed > 3, "{seen:?}");
     assert!(
         seen.through_an_index > 150 && seen.rows_changed > 500,
         "{seen:?}"

@@ -990,7 +990,10 @@ impl Bound {
     /// `between` and `in_list` raise only what `order` does, "values that do not
     /// compare", which needs a pair the binder's `by` never lets through (two values of
     /// one type, TEXT by a collation the handle has, or an INTEGER and a REAL). A loop
-    /// over a list of its own: it does not recurse.
+    /// over a list of its own: it does not recurse. Its answer decides a conjunct's place
+    /// in a filter (`docs/sql-filter-order-plan.md`): one that cannot fail is evaluated
+    /// ahead of those that can, so a form wrongly called safe there would add an error
+    /// (`filter_order::what_cannot_fail_raises_nothing` holds it against the evaluator).
     pub(super) fn fails(&self) -> bool {
         let mut stack = vec![self];
         while let Some(bound) = stack.pop() {

@@ -125,7 +125,17 @@ test an-error-only-where-a-row-reaches-it {
     @rows {
         5
     }
+    # A filter's conjuncts that cannot fail are evaluated first, those that can after them
+    # in the order written (docs/sql-filter-order-plan.md): a guard written after what it
+    # guards works too, and of two that can fail the first written fails.
     SELECT x FROM z WHERE 10 / x = 2 AND x <> 0;
+    @rows {
+        5
+    }
+    SELECT x FROM z WHERE 10 / x = 2 AND 20 / x = 4;
+                          ^^^^^^
+    @error Evaluation "division by zero"
+    SELECT x FROM z WHERE 20 / x = 4 AND 10 / x = 2;
                           ^^^^^^
     @error Evaluation "division by zero"
     SELECT x FROM z WHERE x = 0 OR 10 / x = 2;

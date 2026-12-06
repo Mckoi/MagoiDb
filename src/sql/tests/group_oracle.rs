@@ -21,6 +21,11 @@
 //!   same rows as a set, and with a window as many rows, each of the rows of the
 //!   statement without its window; it fails only where the reference fails, and may run
 //!   where it fails (a sort key left out).
+//! - **A filter's conjuncts** (`docs/sql-filter-order-plan.md`, section 9): the scan and the
+//!   scan with the proofs take them in the order written, as the reference does; the
+//!   indexed twin's plans take them in the default order, those that cannot fail first, and
+//!   are held to the rule below, which holds that plan's section 3 too (the `HAVING`s drawn
+//!   here cannot fail).
 //! - **The indexed twin gives the scan's rows, in the scan's order**, the proofs on in
 //!   both, at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`, ties at a `LIMIT`'s edge
 //!   included (section 13); where the scan fails, an error some row gives, or the rows of
@@ -52,7 +57,7 @@ use super::model::{self, COLUMNS, E, Failure, Gen, K, e, key_collation, type_of,
 use super::oracle::{indexes, random_where, twins};
 use super::support::setup_tables;
 use super::support::{
-    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share,
+    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share, written,
 };
 use crate::model::tables::{Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -904,10 +909,10 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         // The scan, against the reference.
         let want = reference(&q, &rows, false, false);
         let prepared = sql::prepare(&text).unwrap();
-        let reference_choices = Choices {
+        let reference_choices = written(&Choices {
             reads: Reads::Held,
             ..Choices::default()
-        };
+        });
         let plan =
             sql::create_plan_with(&tx, &prepared, &Params::new(), &reference_choices).unwrap();
         let scan = result(exec::run(&mut tx, plan), &text);
@@ -927,7 +932,8 @@ fn a_grouping_through_an_index_gives_what_the_scan_gives() {
         // The scan with the proofs, against the reference (`docs/sql-proofs-plan.md`,
         // section 19).
         note::rules();
-        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let as_written = written(&Choices::default());
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &as_written).unwrap();
         let fired = note::rules();
         seen.backward += u64::from(format!("{:?}", plan.0).contains("backward: true"));
         seen.merged += u64::from(fired[Rule::Merged as usize] > 0);

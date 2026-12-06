@@ -15,6 +15,10 @@
 //!   `WHERE NOT e` and of `WHERE e IS NULL` are each row of the table exactly once, or
 //!   all three queries fail.
 //!
+//! The reference takes a filter's conjuncts in the order written, so the layer is held to
+//! it exactly with `FilterOrder::Written`; with the default, those that cannot fail first
+//! (`docs/sql-filter-order-plan.md`), it is held to that plan's section 3 ([`fits`]).
+//!
 //! The expressions are well typed and their collations agree, so the errors are those
 //! of evaluation. Every compound form is written in parentheses, which widen its span:
 //! the spans the reference reports are those. The generator and the reference are
@@ -24,6 +28,8 @@ use std::cmp::Ordering;
 
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
+use crate::sql::exec;
+use crate::sql::plan::{Choices, FilterOrder};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
 
@@ -1491,6 +1497,9 @@ const FUNCTION_NAMES: [&str; 17] = [
     "abs", "round", "floor", "ceil", "mod", "coalesce", "nullif",
 ];
 
+/// The seed of the filters of several conjuncts (`docs/sql-filter-order-plan.md`, section 9).
+const FILTER_ORDER_SEED: u64 = 0x4f52_4445;
+
 pub(super) fn rows(rng: &mut Rng, n: i64) -> Vec<Vec<Value>> {
     let mut g = Gen { rng };
     (0..n)
@@ -1518,14 +1527,63 @@ pub(super) fn rows(rng: &mut Rng, n: i64) -> Vec<Vec<Value>> {
         .collect()
 }
 
-/// What the layer gives for `text`: its rows, or an evaluation error's `what` and
-/// span. Any other error fails the test.
+/// What the layer gives for `text`, its filters' conjuncts in the order written: its rows,
+/// or an evaluation error's `what` and span. Any other error fails the test.
 fn layer(tx: &mut Tx<Sim>, text: &str) -> Rows {
+    layer_by(tx, text, FilterOrder::Written)
+}
+
+/// What the layer gives for `text`, its filters' conjuncts in the order `order`.
+fn layer_by(tx: &mut Tx<Sim>, text: &str, order: FilterOrder) -> Rows {
     let prepared = sql::prepare(text).unwrap_or_else(|err| panic!("{text}: {err}"));
-    match sql::execute(tx, &prepared, &Params::new()) {
+    let choices = Choices {
+        filter_order: Some(order),
+        ..Choices::default()
+    };
+    let run = sql::create_plan_with(tx, &prepared, &Params::new(), &choices)
+        .and_then(|plan| exec::run(tx, plan));
+    match run {
         Ok(result) => Ok(result.rows().to_vec()),
         Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
         Err(err) => panic!("{text}: {err:?}"),
+    }
+}
+
+/// Whether `got`, what `SELECT id, outputs ... WHERE filter` gave over `rows` with its
+/// filters' conjuncts in an order other than written, fits the reference by
+/// `docs/sql-filter-order-plan.md`, section 3: where the reference runs, its rows; where it
+/// fails, an error the reference gives for some row (its filter's in the order written, or
+/// its outputs'), or the reference's rows passing over the rows whose filter fails, where
+/// no row its filter keeps has outputs that fail.
+pub(super) fn fits(rows: &[Vec<Value>], filter: &E, outputs: &[E], got: &Rows) -> bool {
+    let conjuncts = filter_conjuncts(filter);
+    let mut kept = Vec::new();
+    let mut failures = Vec::new();
+    let mut outputs_fail = false;
+    for row in rows {
+        match keeps(&conjuncts, row) {
+            Err(f) => failures.push(f),
+            Ok(false) => {}
+            Ok(true) => {
+                let mut made = vec![row[0].clone()];
+                for o in outputs {
+                    match eval(o, row) {
+                        Ok(v) => made.push(v),
+                        Err(f) => {
+                            failures.push(f);
+                            outputs_fail = true;
+                            break;
+                        }
+                    }
+                }
+                kept.push(made);
+            }
+        }
+    }
+    match got {
+        Ok(got) if failures.is_empty() => *got == kept,
+        Ok(got) => *got == kept && !outputs_fail,
+        Err(f) => failures.contains(f),
     }
 }
 
@@ -1602,6 +1660,8 @@ fn the_layer_agrees_with_a_reference() {
     setup(&mut tx, &rows);
     let (mut failed, mut kept) = (0, 0);
     let (mut calls, mut likes, mut rows_of) = (0, 0, 0);
+    // Statements whose filter's order evaluated changed what they gave.
+    let mut moved = 0;
     let mut errors: std::collections::BTreeMap<&str, usize> = Default::default();
     for _ in 0..800 {
         let mut g = Gen { rng: &mut rng };
@@ -1625,6 +1685,15 @@ fn the_layer_agrees_with_a_reference() {
         let want = reference(&rows, &filter, &outputs);
         let got = layer(&mut tx, &text);
         assert_eq!(got, want, "{text}");
+        // Those that cannot fail first, by section 3 of the filter-order plan.
+        let ordered = layer_by(&mut tx, &text, FilterOrder::CannotFailFirst);
+        assert!(
+            fits(&rows, &filter, &outputs, &ordered),
+            "{text}: {ordered:?}"
+        );
+        if ordered != got {
+            moved += 1;
+        }
         match got {
             Ok(rows) => kept += rows.len(),
             Err((what, _)) => {
@@ -1653,6 +1722,37 @@ fn the_layer_agrees_with_a_reference() {
     assert!(calls > 300 && likes > 100, "calls {calls}, likes {likes}");
     eprintln!("reference: {rows_of} with forms over rows");
     assert!(rows_of > 60, "rows {rows_of}");
+    // Filters of several conjuncts, drawn by a generator of their own
+    // (`docs/sql-filter-order-plan.md`, section 9), so that the statements above are drawn
+    // as they were: as written, the reference's; the default by its section 3.
+    let mut rng = Rng::new(FILTER_ORDER_SEED);
+    for _ in 0..400 {
+        let mut g = Gen { rng: &mut rng };
+        let n = 2 + g.rng.below(3) as usize;
+        let mut filter = e(K::Logic(
+            true,
+            (0..n).map(|_| g.of(Type::Boolean, 2)).collect(),
+        ));
+        let mut output = g.of(Type::Integer, 1);
+        let mut text = String::from("SELECT id, ");
+        write(&mut output, &mut text);
+        text.push_str(" FROM m WHERE ");
+        write(&mut filter, &mut text);
+        let outputs = [output];
+        let want = reference(&rows, &filter, &outputs);
+        let got = layer(&mut tx, &text);
+        assert_eq!(got, want, "{text}");
+        let ordered = layer_by(&mut tx, &text, FilterOrder::CannotFailFirst);
+        assert!(
+            fits(&rows, &filter, &outputs, &ordered),
+            "{text}: {ordered:?}"
+        );
+        if ordered != got {
+            moved += 1;
+        }
+    }
+    eprintln!("reference: {moved} gave otherwise with those that cannot fail first");
+    assert!(moved > 20, "moved {moved}");
     for what in [
         "a LIKE escape that is not one character",
         "a LIKE pattern that ends in its escape",

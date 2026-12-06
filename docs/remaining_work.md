@@ -47,6 +47,27 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**A filter's conjuncts that cannot fail first**: `docs/sql-filter-order-plan.md`, written on 6
+December 2026 against `33025e3`, **built the same day, its four steps**, its two gates decided
+by the user the same day. In every list of conjuncts a filter
+evaluates (a `WHERE`, an `ON`, a `HAVING`, a join step's own and joining ones, a fill), those that
+cannot fail (`Bound::fails`) go first, and those that can keep the order written: no error is
+added, and a guard written after what it guards works (`WHERE 10 / x = 2 AND x <> 0`). Ordered
+once where the conditions are rewritten, the estimate following it, behind
+`Choices::filter_order`. Decided by the user before it was written: SQLite's order (a correlated
+subquery's conjunct last) is not emulated. Its twelve assumptions confirmed by the user as written
+the same day. Its gate 1 kept the estimate following the order and the reads the order moves,
+the promise against a scan as written (the user). Measured on the laptop server (part nine of
+`src/sql/tests/costs.rs`, 1,000,000 rows): every conjunct that cannot fail, the same plan and
+time within noise; a `LIKE` and a correlated subquery written before a comparison keeping 1%,
+0.46 and 0.03 times as long; and four cases more, added to find the rule's cost, a cheap call
+keeping one row written before conjuncts that cannot fail and keep every row, 1.02 to 1.8 times
+as long, the most where those are an `IN` of 100 values; its gate 2 kept the switch on by default
+as built, the `IN`'s cost left to a search of its list sorted (section 8) rather than a price in
+the rule (the user). It answers section 8's
+open question, "Whether a filter's conjuncts may be evaluated in another order than written";
+what it leaves is in section 8, "What the filter-order plan leaves".
+
 **A select item's subquery under rule 14, made a join with its set keyed**:
 `docs/sql-rule14-items-plan.md`, written on 1 December 2026 from stage 7's gate 2, rewritten on
 5 December 2026 at the user's word around stage 8's keyed set, and **built by 6 December, its
@@ -466,9 +487,22 @@ later (section 5 below).
 ## 2. To do now
 
 Nothing is scheduled. The last near-term plan of the user's, the TCP server for SQL clients (section 1), is
-built; what it leaves is in section 5, "The SQL server".
+built; what it leaves is in section 5, "The SQL server". The last plan built,
+`docs/sql-filter-order-plan.md` (section 1), leaves what is in section 8, "What the filter-order
+plan leaves".
 
 ## 3. Waiting for the user's decision
+
+**The assumptions of
+`docs/sql-filter-order-plan.md`**, written on 6 December 2026: twelve, each
+with its other choice, **all confirmed by the user as written the same day**, in one answer, a
+review's recommendation of each with its reason: **no assumption of the plan is open**. Decided
+before it was written: SQLite's order is not emulated. The ones that decide most: the rule itself, those that cannot fail first and the rest as written, the
+recommendation the user asked a plan for (1); filters only, values left to right (2); ordered once
+where the conditions are rewritten (5); the estimate following the order (6); and a switch, off
+for the exact checks, the default held to the rule that no error is added (10).
+
+The plan is built (6 December 2026); its gates' decisions are in its Implementation notes.
 
 **The assumptions of `docs/sql-rule14-items-plan.md`**, rewritten on 5 December 2026: twelve,
 each with its other choice, **all confirmed by the user as written the same day**, on a review
@@ -1972,7 +2006,10 @@ them.
   than one row; an `EXISTS`'s outer values a key and no `LIMIT` without a sort key), and the
   weighing left a test's choice, the slower way in 52 of 149 measured statements.
 - **Whether a filter's conjuncts may be evaluated in another order than written**, which
-  changes what `docs/client/sql.md` section 5.6 says this build does.
+  changes what `docs/client/sql.md` section 5.6 says this build does. Settled by
+  `docs/sql-filter-order-plan.md`, built on 6 December 2026: those that cannot
+  fail first, those that can in the order written, so that no error is added; SQLite's order
+  not emulated (the user).
 - **Whether a subquery in `FROM` keeps its `ORDER BY`** for a query around it that has none
   ("A sort inside a subquery whose order nothing reads"). SQLite 3.50.4, run on 28 November
   2026 for `docs/sql-proofs-plan.md` (its section 23), keeps it where the subquery is the
@@ -2396,10 +2433,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   the name), not resolved once when the plan is made (the expressions plan's section 18).
 - **A call is not simplified** when only some of its arguments are constants (the functions
   plan's section 16).
-- **A filter's conjuncts are evaluated as written**, a subquery run for a row before a
-  comparison of two columns that would refuse it. The cheapest first needs what a conjunct
-  costs (stage 5), and changes which operand is evaluated: `docs/client/sql.md` section 5.6
-  says the dialect does not promise that, and that this build goes from left to right. And an
+- **A filter's conjuncts that can fail are evaluated as written**: since
+  `docs/sql-filter-order-plan.md` (built on 6 December 2026) those that cannot fail
+  go first, a subquery's conjunct after a comparison of two columns that would refuse its
+  row; the cheapest first among those that can would change which operand is evaluated, and
+  so which error is raised ("What the filter-order plan leaves"). And an
   alias named twice is evaluated twice: `SELECT age + 1 AS n ... WHERE n > 5 AND n < 100`
   filters by `age + 1 > 5 AND age + 1 < 100`, the bound value copied to each naming.
 
@@ -2719,3 +2757,56 @@ gates found.
   block has two select items priced, the second's `K` is taken on the block with the first's
   set kept as a source, a grouped set `choose.rs` may count as more than one row a key, so
   more rows than the block keeps. The price would then refuse more than it should, not less.
+### What the filter-order plan leaves
+
+`docs/sql-filter-order-plan.md` (6 December 2026): its section 12, and what its build found.
+
+- **Those that cannot fail ordered by what they keep**, the fewest rows first, by the guess's
+  shares: a few comparisons a row, against a plan's text that would follow the statistics
+  (its assumption 3's other choice).
+- **`Bound::fails` widened**: calls and operators that cannot fail for the types the binder
+  lets through (`abs` of a REAL, `length`, `lower`, a `LIKE` whose pattern and escape are
+  constants read when the plan is made), so that more conjuncts move under the same rule (its
+  assumption 4's other choice). A candidate found at its gate 1: a row form (`RowForm`'s
+  comparison, `BETWEEN` and `IN` of a list) over operands that cannot fail, which step 2's
+  report found put after the comparisons and so read through other ranges; it touches
+  `factored` and the known values too (the user, 6 December 2026: left for later).
+- **What the rule costs** (its step 4, cases d to g; kept at its gate 2, the user's decision of
+  6 December 2026, the `IN`'s share left to the next entry): a conjunct that can fail and keeps few
+  rows, cheap to evaluate, written before conjuncts that cannot fail and keep most rows, is now
+  evaluated after them, which run for every row it would have turned away. Over 1,000,000 rows,
+  `abs(x) = 5` written first: before two integer comparisons 1.02 to 1.06 times as long, before
+  a TEXT comparison under `nocase` 1.03 to 1.08, before an `IN` of 100 constants 1.6, before all
+  three 1.7 to 1.8. Ordering those that cannot fail by what they keep (above) does not reach
+  it. Leaving a costly one that cannot fail where it was written, after a cheap one that can,
+  would, and adds no error (the plan's section 3 covers any order in which those that can fail
+  keep their order), but loses the guard written after what it guards wherever it is done, so
+  it needs a price of what each conjunct costs and keeps.
+- **An `IN` of a list searched element by element** (`eval::in_list`): every element evaluated
+  and compared until one is equal, some 50 comparisons a row for an `IN` of 100 constants. A
+  list of constants sorted once when the plan is made and searched would take most of the
+  filter-order plan's case f away, and an `IN` of a long list anywhere.
+- **The reads the order moves** (kept at its gate 1, the user's decision of 6 December 2026):
+  the walk, the pick, the merge, a lookup's and a key's value take the conjuncts in the order
+  evaluated, so a read can differ from the one chosen over the order written and meet a row
+  that one did not, adding an error against it (`filter_order::a_read_the_order_moves`). The
+  promise is against a scan with the conjuncts as written. Its other choice, the reads chosen
+  over the order written and the filters left then ordered, brings back two orders at the
+  places of the plan's assumption 5.
+- **An alias of an `AND` split into its parts** (section 4, "An alias of `a AND b`"), so that
+  its parts move each on its own; named alone, as the whole `WHERE`, its parts already do,
+  and left alone as what a read leaves of a filter it is evaluated whole in the order written.
+- **A lookup step's own filter and its joining conjuncts as one list**, both evaluated for the
+  same rows, so that a joining conjunct that cannot fail goes before an own one that can (its
+  assumption 8's other choice).
+- **Values**: an `AND` in a select item or in an `OR`'s arm in the same order. It adds no error
+  by the same argument, but `docs/client/sql.md` section 5.6 promises values left to right (its
+  assumption 2's other choice).
+- **The inferred conditions after the written ones** in a join's step: an inferred condition
+  nothing implies, which cannot fail, is evaluated after a written conjunct that can (the
+  plan's section 2 keeps their place), where before it would turn rows away more cheaply.
+- **No assertion over a finished plan**: a walk of the plan cannot tell a list of conjuncts from
+  one conjunct that is an `AND` (an alias's, a merged item's, a factor's) left alone as a
+  filter, nor, in a join's step, a written conjunct from an inferred one; the assertion is made
+  where each list is made (`conditions::in_order_evaluated`). A plan that marked a list as
+  ordered, or kept a conjunct that is an `AND` apart from a list, would let a walk check it.

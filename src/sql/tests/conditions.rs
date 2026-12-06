@@ -461,11 +461,14 @@ fn conditions_on_one_column_are_met() {
         assert_eq!(sorted(reference), want, "{w}");
     }
     // No row read, so nothing fails (section 12); the reference reads every row, and
-    // fails at the row of `d = 4`.
+    // fails at the row of `d = 4` with its conjuncts in the order written; those that
+    // cannot fail first, it fails at none (`docs/sql-filter-order-plan.md`).
     let text = "SELECT id FROM m3 WHERE 1 / (d - 4) = 1 AND id = 1 AND id = 2";
     let (rows, reads) = read(&mut tx, text, &Choices::default());
     assert_eq!((rows, reads), (vec![], (0, 0)));
     let plan = plan_with(&tx, text, &held());
+    assert!(exec::run_with(&mut tx, plan, 0).unwrap().is_empty());
+    let plan = plan_with(&tx, text, &super::support::written(&held()));
     assert!(exec::run_with(&mut tx, plan, 0).is_err());
 }
 

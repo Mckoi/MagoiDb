@@ -35,6 +35,11 @@
 //!   column equal to the same column of another source, a chain of three now and then,
 //!   with a condition of constants beside it, in the `WHERE` or in an `ON` of each kind
 //!   of join, drawn apart from the rest; held to the reference as every join is.
+//! - **A filter's conjuncts** (`docs/sql-filter-order-plan.md`, section 9): the first check
+//!   takes them in the order written, as the reference's loops do, exactly, where they fail
+//!   too; every other check in the default order, those that cannot fail first, held to it
+//!   wherever it runs, which holds that plan's section 3: the same rows where the order
+//!   written gives them.
 //! - **And a fold**: where nothing fails, the rows are those of `FROM` folded from left
 //!   to right, each join made of all it is written after (an inner join a filter of the
 //!   pairs, `LEFT` keeping the left rows that match nothing, `RIGHT` the right ones), and
@@ -45,7 +50,8 @@ use std::collections::BTreeMap;
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, indexes, row_conjunct};
 use super::support::{
-    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share,
+    ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, execute_written, subjoined_share,
+    written,
 };
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
@@ -1125,7 +1131,7 @@ fn over_rows(
         tx.insert(&table, row).unwrap();
     }
     let got = result(
-        sql::execute(tx, &sql::prepare(text).unwrap(), &Params::new()),
+        execute_written(tx, &sql::prepare(text).unwrap(), &Params::new()),
         text,
     );
     tx.drop_table(name).unwrap();
@@ -1416,12 +1422,12 @@ fn a_join_gives_what_its_reference_gives() {
         };
         let (rows, failed) = loops(&shape, &tables, &j, &order, stop);
         let want_rows = over_rows(&mut tx, n, &rows, &name, &flat_text);
-        let held = Choices {
+        let held = written(&Choices {
             order: LoopOrder::Given(order.clone()),
             reads: Reads::Held,
             lengths: None,
             ..Default::default()
-        };
+        });
         let prepared = sql::prepare(&text).unwrap();
         let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &held).unwrap();
         super::support::check_text(&plan);

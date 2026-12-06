@@ -217,3 +217,21 @@ test row-values-and-a-row-that-fails-last {
         4
     }
 }
+
+# The WHERE takes its conjuncts that cannot fail first (docs/sql-filter-order-plan.md).
+@setup people
+test a-where-takes-what-cannot-fail-first {
+    DELETE FROM p WHERE 10 / (id - 4) > 0 AND id <> 4;
+    @changed 1
+    SELECT id FROM p;
+    @columns id INTEGER
+    @rows {
+        1
+        2
+        3
+        4
+    }
+    DELETE FROM p WHERE 10 / (id - 1) < 0 AND length(city) > 0;
+                        ^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}

@@ -422,8 +422,9 @@ fn taken<C: Connector>(
 }
 
 /// Whether `filter` keeps `row`: no filter keeps every row, and one keeps a row it
-/// makes TRUE. A filter's top-level conjuncts (its `AND`'s operands) are taken in turn,
-/// and the row stops at the first that is not TRUE, NULL as well as FALSE, as SQLite
+/// makes TRUE. A filter's top-level conjuncts (its `AND`'s operands) are taken in turn, in
+/// the order the plan holds them (the order evaluated, those that cannot fail first,
+/// `docs/sql-filter-order-plan.md`), and the row stops at the first that is not TRUE, NULL as well as FALSE, as SQLite
 /// evaluates a `WHERE` (`docs/sql-from-merge-plan.md`, Implementation notes, "After the
 /// measurement"): the row is not kept either way, and nothing after it is evaluated, so
 /// a conjunct that can fail is evaluated only on rows every conjunct before it makes
@@ -1685,11 +1686,14 @@ pub(super) mod note {
         SubAnti,
         /// A correlated scalar aggregate made a `LEFT` join to its grouping (section 7).
         SubGrouped,
+        /// A filter's conjunct that cannot fail moved ahead of one that can
+        /// (`docs/sql-filter-order-plan.md`, section 2).
+        Ordered,
     }
 
     /// How many values [`Rule`] has.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(in crate::sql) const RULES: usize = Rule::SubGrouped as usize + 1;
+    pub(in crate::sql) const RULES: usize = Rule::Ordered as usize + 1;
 
     #[cfg(test)]
     thread_local! {

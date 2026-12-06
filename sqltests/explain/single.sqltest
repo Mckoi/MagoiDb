@@ -113,7 +113,7 @@ test a-like-stem-and-a-filter-left {
         'search t'
         '  index t_b: b >= ''ab'' AND b < ''ac'''
         '  columns: id, b, r'
-        '  filter: b LIKE ''ab%'' COLLATE nocase AND r > 0.5'
+        '  filter: r > 0.5 AND b LIKE ''ab%'' COLLATE nocase'
         'output: id INTEGER = id'
     }
     EXPLAIN SELECT id FROM t WHERE b LIKE '%b';
@@ -678,7 +678,36 @@ test an-expression-written-out {
     @rows ordered {
         'scan y'
         '  columns: id, a, o'
-        '  filter: a + id * 2 - abs(id) > 5 AND NOT (id IN (1, 2) OR a IS NULL) AND CAST(id AS TEXT) LIKE ''1%'' COLLATE binary'
+        '  filter: NOT (id IN (1, 2) OR a IS NULL) AND a + id * 2 - abs(id) > 5 AND CAST(id AS TEXT) LIKE ''1%'' COLLATE binary'
         'output: k INTEGER = -(a + 1) * 2, "(a IS NULL) = o" BOOLEAN = a IS NULL = o'
+    }
+}
+
+# A filter in the order it is evaluated (docs/sql-filter-order-plan.md): its conjuncts
+# that cannot fail first, then those that can, each in the order written.
+@setup t
+test a-filter-in-the-order-evaluated {
+    EXPLAIN SELECT id FROM t WHERE 10 / c = 2 AND r > 0.5 AND abs(a) > 1 AND c IS NOT NULL;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  columns: id, a, c, r'
+        '  filter: r > 0.5 AND c IS NOT NULL AND 10 / c = 2 AND abs(a) > 1'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT id FROM t WHERE c > 1 AND r < 2.0;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  columns: id, c, r'
+        '  filter: c > 1 AND r < 2.0'
+        'output: id INTEGER = id'
+    }
+    EXPLAIN SELECT 10 / c = 2 AND c <> 0 FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  columns: c'
+        'output: "10 / c = 2 AND c <> 0" BOOLEAN = 10 / c = 2 AND c <> 0'
     }
 }

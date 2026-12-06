@@ -327,3 +327,33 @@ test a-held-table-keyed-by-two-columns {
         2, 2
     }
 }
+
+# Each list a join evaluates, a table's own conjuncts and those that join it, takes those
+# that cannot fail first (docs/sql-filter-order-plan.md): order 12's total is 3. Two that
+# can fail (`u.id + 1` can) go in the order written.
+@setup shop
+test what-cannot-fail-first-in-each-list {
+    SELECT u.name, o.id FROM users u JOIN orders o ON o.user_id = u.id AND 100 / (o.total - 3) > 0 AND o.total <> 3;
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 10
+        'Ann', 11
+    }
+    SELECT u.name, o.id FROM users u JOIN orders o ON o.user_id = u.id AND 100 / (o.total - 3) > 0 AND o.total <> u.id + 1;
+                                                                           ^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+    SELECT u.name, o.id FROM users u LEFT JOIN orders o ON o.user_id = u.id AND 100 / (o.total - 3) > 0 AND o.total <> 3;
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 10
+        'Ann', 11
+        'Cy', NULL
+        'bob', NULL
+    }
+    SELECT u.name, o.id FROM users u JOIN orders o ON o.user_id = u.id WHERE 100 / (o.total - 3) > 0 AND o.user_id <> 2;
+    @columns name TEXT, id INTEGER
+    @rows {
+        'Ann', 10
+        'Ann', 11
+    }
+}

@@ -21,6 +21,7 @@ mod distinct;
 mod estimates;
 mod explain;
 mod explain_round;
+mod filter_order;
 mod from;
 mod from_oracle;
 mod functions;

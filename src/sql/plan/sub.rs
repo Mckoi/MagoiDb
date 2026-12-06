@@ -35,8 +35,8 @@ use super::index::{self, Operand, Template};
 use super::join::{self, Conjunct, Joined, Layout, Place};
 use super::numbers::{self, Numbers};
 use super::{
-    Access, Choices, Cx, Derived, Group, Key, Node, Output, Reading, Source, Weigh, conditions,
-    estimate, known, order,
+    Access, Choices, Cx, Derived, FilterOrder, Group, Key, Node, Output, Reading, Source, Weigh,
+    conditions, estimate, known, order,
 };
 use crate::magoi::Connector;
 use crate::model::tables::{Collations, Column, Type, Value};
@@ -1334,14 +1334,21 @@ pub(in crate::sql) const SET_MAKING: f64 = 2.0;
 /// The outer rows a run of the subquery standing at `at` in `block` is made for
 /// (`docs/sql-heuristics-plan.md`, section 8), the block's sources' `numbers` given: in a
 /// conjunct, the block's estimate of the rows reaching it (its rows with every conjunct
-/// over the share of it and of those after it), under a window with no sort key, grouping
+/// over the share of it and of those after it in `order`: in the order evaluated, those
+/// that cannot fail at its place go before it, `docs/sql-filter-order-plan.md`, though the
+/// list is ordered only after this is asked), under a window with no sort key, grouping
 /// or `SELECT DISTINCT` no more than the window's end over that share, and no more than the
 /// rows a step of its loops gives, its outer rows times the rows its read gathers (a read
 /// answers its conjuncts by statistics, a count or a unique key, not by their shares: the
 /// review's); in a select item, the rows the items are made for: the block's rows past its
 /// grouping and window, or under a `SELECT DISTINCT` past its grouping and `HAVING`, before
 /// its rows are made distinct and cut.
-fn runs_for(block: &Block, at: &Standing, numbers: &Numbers, collations: &Collations) -> f64 {
+fn runs_for(
+    block: &Block,
+    at: &Standing,
+    (numbers, collations): (&Numbers, &Collations),
+    order: FilterOrder,
+) -> f64 {
     let Standing::Conjunct(i) = at else {
         return item_rows(block, numbers, collations).1;
     };
@@ -1357,8 +1364,13 @@ fn runs_for(block: &Block, at: &Standing, numbers: &Numbers, collations: &Collat
     );
     let loops = problem.order();
     let costing = problem.costed_as(&loops, None);
-    let after: f64 = (block.conjuncts[*i..].iter())
-        .map(|c| problem.guess().share(&c.bound))
+    let places = (order == FilterOrder::CannotFailFirst).then(|| written_places(block));
+    let after: f64 = (block.conjuncts.iter().enumerate().skip(*i))
+        .filter(|(j, c)| match &places {
+            Some(places) => *j == *i || c.bound.fails() || places[*j] != places[*i],
+            None => true,
+        })
+        .map(|(_, c)| problem.guess().share(&c.bound))
         .product();
     let after = after.max(f64::MIN_POSITIVE);
     let plain = block.order.is_empty() && block.group.is_none() && block.distinct.is_none();
@@ -1766,7 +1778,7 @@ fn takes_with<C: Connector>(
             let numbers = ruled.as_ref().expect("gathered above");
             let n = match asked {
                 Asked::InOrder(n) => n,
-                _ => runs_for(block, at, numbers, collations),
+                _ => runs_for(block, at, (numbers, collations), cx.choices.filter_order()),
             };
             let node = &subquery_at(block, at).0.node;
             match says {

@@ -28,6 +28,10 @@
 //!   `Tuning::NONE` run as made at a factor of 0, of `WALK_FACTOR` and of `u64::MAX`, each
 //!   by the two rules above in the scan's order: a scan, or `Any`, which reads its ids in
 //!   row id order at every factor.
+//! - **A filter's conjuncts** (`docs/sql-filter-order-plan.md`, section 9): the scan and the
+//!   index plan as made take them in the order written, as the reference does; the index
+//!   plan with the default order (those that cannot fail first), and every plan of the
+//!   checks below, are held to the rule above, which holds that plan's section 3 too.
 //! - **The new reads forced** (the margin off: `docs/sql-new-reads-plan.md`, section 18):
 //!   a read of several indexes and one past an index's first column, at factors of 0 and
 //!   `u64::MAX` and a skip under a budget of one hop; and in a test of its own, statements
@@ -39,7 +43,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound as Edge;
 
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, write};
-use super::support::{ANALYSED_SEED, Facts, analysed, check_known};
+use super::support::{ANALYSED_SEED, Facts, analysed, check_known, execute_written, written};
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Collations, Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
@@ -680,7 +684,7 @@ fn an_index_plan_gives_what_the_scan_gives() {
         let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
         // The scan, against the reference.
         let prepared = sql::prepare(&text).unwrap();
-        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        let scan = result(execute_written(&mut tx, &prepared, &Params::new()), &text);
         assert_eq!(scan, model::reference(&rows, &filter, &outputs), "{text}");
         if let Ok(rows) = &scan {
             check_known(&tx, &text, rows, true, &mut facts);
@@ -688,7 +692,8 @@ fn an_index_plan_gives_what_the_scan_gives() {
         // The index plan, against the scan.
         let prepared = sql::prepare(&on_index).unwrap();
         note::rules();
-        let plan = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        let as_written = written(&Choices::default());
+        let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &as_written).unwrap();
         for (seen, fired) in seen.fired.iter_mut().zip(note::rules()) {
             *seen += usize::from(fired > 0);
         }
@@ -715,11 +720,15 @@ fn an_index_plan_gives_what_the_scan_gives() {
         };
         // As chosen at the factor of the table's length, and with no section of
         // `docs/sql-heuristics-plan.md` on at three factors (its section 13), each plan as
-        // made, against the scan by section 9's rule: a scan, or `Any`, in row id order.
+        // made, against the scan by section 9's rule: a scan, or `Any`, in row id order. And
+        // the plan as chosen with a filter's conjuncts that cannot fail first.
         let none = sql::create_plan_with(&tx, &prepared, &Params::new(), &untuned).unwrap();
         super::support::check_text(&none);
+        let ordered = sql::create_plan(&tx, &prepared, &Params::new()).unwrap();
+        super::support::check_text(&ordered);
         for (made, tuning, factor) in [
             (&plan, None, Factor::Measured),
+            (&ordered, None, Factor::Measured),
             (&none, Some(Tuning::NONE), Factor::Fixed(0)),
             (&none, Some(Tuning::NONE), Factor::Fixed(WALK_FACTOR)),
             (&none, Some(Tuning::NONE), Factor::Fixed(u64::MAX)),
@@ -1024,7 +1033,7 @@ fn an_index_read_alone_gives_what_the_scan_gives() {
         let on_index = format!("{} FROM ix{}", &text[..from], &text[from + 8..]);
         statements += 1;
         let prepared = sql::prepare(&text).unwrap();
-        let scan = result(sql::execute(&mut tx, &prepared, &Params::new()), &text);
+        let scan = result(execute_written(&mut tx, &prepared, &Params::new()), &text);
         // The reference's rows begin with `id`, which these statements do not name.
         let want = model::reference(&rows, &filter, &outputs)
             .map(|rows| rows.into_iter().map(|r| r[1..].to_vec()).collect());

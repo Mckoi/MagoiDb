@@ -167,3 +167,30 @@ test a-null-before-an-error {
                         ^^^^^
     @error Evaluation "division by zero"
 }
+
+# A filter's conjuncts that cannot fail are taken first, in the order written, then those
+# that can, in the order written (docs/sql-filter-order-plan.md), a row stopping at the
+# first that is not TRUE; a value's `AND` goes from left to right.
+test a-filter-takes-what-cannot-fail-first {
+    CREATE TABLE f (b BOOLEAN, t TEXT);
+    INSERT INTO f VALUES (TRUE, 'true'), (FALSE, 'no'), (NULL, 'no');
+    SELECT b FROM f WHERE CAST(t AS BOOLEAN) AND b;
+    @columns b BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT b FROM f WHERE CAST(t AS BOOLEAN) AND b IS NOT NULL AND NOT (b IS FALSE);
+    @columns b BOOLEAN
+    @rows {
+        TRUE
+    }
+    SELECT CAST(t AS BOOLEAN) AND b FROM f;
+           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a BOOLEAN"
+    SELECT b FROM f WHERE CAST(t AS BOOLEAN) AND CAST(concat(t, 'x') AS BOOLEAN) AND b;
+                                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a BOOLEAN"
+    SELECT b FROM f WHERE (CAST(t AS BOOLEAN) AND b) IS TRUE;
+                           ^^^^^^^^^^^^^^^^^^
+    @error Evaluation "text that is not a BOOLEAN"
+}

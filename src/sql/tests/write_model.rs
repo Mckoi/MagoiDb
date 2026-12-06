@@ -13,6 +13,12 @@
 //! rows whose `WHERE` is TRUE, through an index (`docs/index-picking-plan.md`,
 //! section 9): the model then takes that outcome.
 //!
+//! A filter's conjuncts are taken in the order written, as the model takes them, by one
+//! statement in two; the other takes them in the default order, those that cannot fail
+//! first (`docs/sql-filter-order-plan.md`, section 9), and is held to its section 3: where
+//! the model's `WHERE` fails, it may write the rows whose `WHERE` is TRUE by a scan too, as
+//! through an index. A statement is run once: a run changes the table.
+//!
 //! One `UPDATE` or `DELETE` in two has a tail, as `write_oracle` makes them
 //! (`docs/sql-order-limit-plan.md`, section 12): the model takes the rows its
 //! reference says, in row id order, which is the order of the model's rows.
@@ -21,9 +27,11 @@ use std::cmp::Ordering;
 
 use super::model::{self, COLUMNS, E, Gen, K, e, write};
 use super::oracle::random_where;
-use super::support::{Sim, setup_tables};
+use super::support::{Sim, setup_tables, written};
 use super::write_oracle::{Tail, taken, write_set};
 use crate::model::tables::{self, Index, Table, Tx, Type, Value};
+use crate::sql::exec;
+use crate::sql::plan::{Choices, FilterOrder};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
 
@@ -194,6 +202,9 @@ struct Seen {
     through_an_index: u64,
     /// The model's scan fails on a `WHERE`, and the layer, through an index, wrote.
     index_ran_where_scan_fails: u64,
+    /// The same, by a statement whose filter's conjuncts that cannot fail came first, with
+    /// no index (`docs/sql-filter-order-plan.md`).
+    ordered_ran_where_scan_fails: u64,
     /// Statements with a tail that changed rows.
     with_a_tail: u64,
     /// Statements with an assignment to several columns.
@@ -229,6 +240,7 @@ fn random_writes_against_a_model() {
     let mut rng = Rng::new(501);
     let mut model: Vec<Vec<Value>> = Vec::new();
     let mut seen = Seen::default();
+    let mut statements = 0u64;
     for _round in 0..16 {
         let mut tx = db.begin().unwrap();
         let mut rows = model.clone();
@@ -390,16 +402,29 @@ fn random_writes_against_a_model() {
                 }
             };
             let prepared = sql::prepare(&text).unwrap_or_else(|err| panic!("{text}: {err}"));
-            let plan = sql::create_plan(&tx, &prepared, &none)
+            // One statement in two as written, the other in the default order.
+            statements += 1;
+            let choices = match statements % 2 {
+                0 => written(&Choices::default()),
+                _ => Choices::default(),
+            };
+            let plan = sql::create_plan_with(&tx, &prepared, &none, &choices)
                 .unwrap_or_else(|err| panic!("{text}: {err:?}"));
             let through_an_index = format!("{plan:?}").contains("access: Index");
             seen.through_an_index += u64::from(through_an_index);
-            let got = outcome_of(sql::execute(&mut tx, &prepared, &none), &text);
+            let got = outcome_of(exec::run(&mut tx, plan), &text);
             let after = match index_alternative {
                 Some((alternative, after)) if got != expected => {
-                    assert!(through_an_index, "{text}: {got:?}, where {expected:?}");
+                    let ordered = choices.filter_order() == FilterOrder::CannotFailFirst;
+                    assert!(
+                        through_an_index || ordered,
+                        "{text}: {got:?}, where {expected:?}"
+                    );
                     assert_eq!(got, alternative, "{text}");
-                    seen.index_ran_where_scan_fails += 1;
+                    match through_an_index {
+                        true => seen.index_ran_where_scan_fails += 1,
+                        false => seen.ordered_ran_where_scan_fails += 1,
+                    }
                     after
                 }
                 _ => {
@@ -426,7 +451,10 @@ fn random_writes_against_a_model() {
     assert!(seen.several > 20, "{seen:?}");
     assert!(seen.changed.iter().all(|&n| n > 15), "{seen:?}");
     assert!(
-        seen.evaluation > 8 && seen.through_an_index > 80 && seen.index_ran_where_scan_fails > 0,
+        seen.evaluation > 8
+            && seen.through_an_index > 80
+            && seen.index_ran_where_scan_fails > 0
+            && seen.ordered_ran_where_scan_fails > 0,
         "{seen:?}"
     );
     assert!(seen.with_a_tail > 15, "{seen:?}");

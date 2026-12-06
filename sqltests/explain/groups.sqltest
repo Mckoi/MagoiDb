@@ -383,3 +383,20 @@ test groups-sorted-by-their-keys {
         'output: a INTEGER = a, "count(*)" INTEGER = count(*)'
     }
 }
+
+# A HAVING in the order it is evaluated (docs/sql-filter-order-plan.md): its conjuncts
+# that cannot fail first.
+@setup t
+test a-having-in-the-order-evaluated {
+    EXPLAIN SELECT b, count(*) FROM t GROUP BY b HAVING sum(r) / count(*) > 1.0 AND max(r) IS NOT NULL;
+    @columns plan TEXT
+    @rows ordered {
+        'having max(r) IS NOT NULL AND sum(r) / count(*) > 1.0'
+        '  group by b COLLATE nocase'
+        '    aggregates: count(*), sum(r), max(r)'
+        '    shows: the row of max(r)'
+        '    scan t'
+        '      columns: b, r'
+        'output: b TEXT = b, "count(*)" INTEGER = count(*)'
+    }
+}

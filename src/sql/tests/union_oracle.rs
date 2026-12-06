@@ -16,7 +16,10 @@
 //!    comparison written here, sorted by the keys by `model`'s evaluator and cut to the
 //!    window. Where an arm fails, the reference fails with its error, or with a sort
 //!    key's, or with a window gives rows, the window filled first (with no key, or keys
-//!    that fold to constants and order nothing).
+//!    that fold to constants and order nothing). It takes a filter's conjuncts in the order
+//!    written, as the oracle does (`docs/sql-filter-order-plan.md`, section 9); every other
+//!    plan in the default order, those that cannot fail first, held to it wherever it runs,
+//!    which holds that plan's section 3.
 //! 2. **Each plan** chosen on `ix`, at the factors 0, `WALK_FACTOR` and `u64::MAX` and at
 //!    the factor of the table's length, and planned with no section of
 //!    `docs/sql-heuristics-plan.md` on (`Tuning::NONE`) at the three factors (its section
@@ -423,12 +426,14 @@ fn random_compounds_against_an_oracle() {
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(300);
-    let held = Choices {
+    // As written, as the oracle takes a filter's conjuncts (`docs/sql-filter-order-plan.md`,
+    // section 9).
+    let held = super::support::written(&Choices {
         order: LoopOrder::Chosen,
         reads: Reads::Held,
         lengths: None,
         ..Default::default()
-    };
+    });
     let chosen = Choices::default();
     let untuned = Choices {
         tuning: Some(Tuning::NONE),

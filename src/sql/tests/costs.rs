@@ -2,8 +2,9 @@
 //! statistics plan's, part three (`docs/sql-statistics-plan.md`, section 9), and the
 //! subquery-joins plan's, part four (`docs/sql-subquery-joins-plan.md`, section 20), and the
 //! heuristics plan's, part five (`docs/sql-heuristics-plan.md`, section 10), and part six, and
-//! the ordered-reads plan's, part seven (`docs/sql-ordered-reads-plan.md`, section 18), at
-//! the end. Part two: each
+//! the ordered-reads plan's, part seven (`docs/sql-ordered-reads-plan.md`, section 18), the
+//! new-reads plan's, part eight, and the filter-order plan's, part nine
+//! (`docs/sql-filter-order-plan.md`, step 4), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -5009,5 +5010,217 @@ fn sql_costs_part_eight_b() {
                 eight_b(n, analysed, &runs);
             }
         }
+    }
+}
+
+// Part nine (`docs/sql-filter-order-plan.md`, step 4): a filter's conjuncts that cannot fail
+// evaluated first, against the order written, on one table read whole. Run by hand on the
+// laptop server in a release build:
+//
+// ```text
+// SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_nine -- --ignored --nocapture
+// ```
+//
+// `SQL_COSTS_ROWS` the rows (default `1000000`), `SQL_COSTS_ROUNDS` the rounds of each case
+// (default 9), the two ways taking turns, each round starting with the other, and
+// `SQL_COSTS_ONLY` the cases run (`a` to `g`, every one by default).
+
+/// Part nine's table at `n` rows: `f` (`kind` of 100 values, so that `kind = 3` keeps 1%;
+/// `body` a text of 100 bytes with an `x` in one row of 997; `x` a shuffle of the ids, so
+/// that `abs(x) = 5` keeps one row; `y` the id), its key's index alone; and `g` (`v` the id),
+/// its key's index alone, which a correlated subquery looks up once for each row it runs on.
+fn load_nine(db: &Db<LocalConnector>, n: u64) {
+    let mut tx = db.begin().unwrap();
+    let columns = [
+        int("id"),
+        int("kind"),
+        Column::new("body", Type::Text).not_null(),
+        int("x"),
+        int("y"),
+    ];
+    let indexes = [Index::primary("f_pkey", &["id"])];
+    let rows = (1..=n).map(|i| {
+        let mark = if i % 997 == 0 { 'x' } else { 'o' };
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer((i % 100) as i64),
+            Value::Text(format!("{:0>48}{mark}{:0>51}", i * 7_919 % n, i)),
+            Value::Integer((i * 7_919 % n + 1) as i64),
+            Value::Integer(i as i64),
+        ]
+    });
+    let def = TableDef {
+        name: "f",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    let columns = [int("id"), int("v")];
+    let indexes = [Index::primary("g_pkey", &["id"])];
+    let rows = (1..=n).map(|i| vec![Value::Integer(i as i64), Value::Integer(i as i64)]);
+    let def = TableDef {
+        name: "g",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+}
+
+/// The `filter:` lines of the plan `way` makes of `text`.
+fn filters_nine(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> Vec<String> {
+    let tx = db.begin().unwrap();
+    let prepared = sql::prepare(text).unwrap();
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices).unwrap();
+    (crate::sql::explain::lines(&plan.0, false).iter())
+        .map(|l| l.trim().to_string())
+        .filter(|l| l.starts_with("filter:"))
+        .collect()
+}
+
+/// Part nine at `n` rows: each case run `rounds` times each way, as chosen (the order
+/// evaluated) and as written (`FilterOrder::Written`), the two taking turns; each way's least
+/// and median time, its rows, and the chosen way's least over the written's.
+fn nine(n: u64, rounds: usize) {
+    use crate::sql::plan::FilterOrder;
+    let (dir, magoi, db) = system_six(&format!("nine-{n}"));
+    let started = Instant::now();
+    load_nine(&db, n);
+    println!();
+    println!("== part nine, {n} rows, loaded in {:?}", started.elapsed());
+    let unit = unit_six(&db, "f", n);
+    let ways = [
+        WaySix::chosen(),
+        WaySix::new(
+            "as written",
+            Choices {
+                filter_order: Some(FilterOrder::Written),
+                ..Choices::default()
+            },
+        ),
+    ];
+    // Case e's `IN` of every `kind`, and a text of 40 zeros, which every `body` passes after
+    // comparing some 41 characters.
+    let kinds: Vec<String> = (0..100).map(|k| k.to_string()).collect();
+    let heavy = format!(
+        "SELECT id FROM f WHERE abs(x) = 5 AND kind IN ({}) AND y BETWEEN 1 AND 1000000000 \
+         AND body COLLATE nocase > '{}'",
+        kinds.join(", "),
+        "0".repeat(40)
+    );
+    let in_alone = format!(
+        "SELECT id FROM f WHERE abs(x) = 5 AND kind IN ({})",
+        kinds.join(", ")
+    );
+    let text_alone = format!(
+        "SELECT id FROM f WHERE abs(x) = 5 AND body COLLATE nocase > '{}'",
+        "0".repeat(40)
+    );
+    let cases = [
+        (
+            "a: every conjunct cannot fail",
+            "SELECT id FROM f WHERE kind = 3 AND x > 10 AND y <> 0",
+        ),
+        (
+            "b: a LIKE before a comparison keeping 1%",
+            "SELECT id FROM f WHERE body LIKE '%x%' AND kind = 3",
+        ),
+        (
+            "c: a correlated scalar subquery before a comparison keeping 1%",
+            "SELECT id FROM f WHERE (SELECT g.v FROM g WHERE g.id = f.y) > 0 AND kind = 3",
+        ),
+        (
+            "d: a call keeping one row before comparisons keeping every row (not the plan's)",
+            "SELECT id FROM f WHERE abs(x) = 5 AND y > 0 AND kind >= 0",
+        ),
+        (
+            "e: case d with heavier conjuncts keeping every row: an IN of 100 values, a BETWEEN \
+             and a TEXT comparison under nocase (not the plan's)",
+            heavy.as_str(),
+        ),
+        ("f: case e's IN alone (not the plan's)", in_alone.as_str()),
+        (
+            "g: case e's TEXT comparison alone (not the plan's)",
+            text_alone.as_str(),
+        ),
+    ];
+    // `SQL_COSTS_ONLY`, the cases run by their letters, `,` between them (every one by
+    // default).
+    let only = std::env::var("SQL_COSTS_ONLY").ok();
+    for (label, text) in cases {
+        let letter = &label[..1];
+        if only
+            .as_ref()
+            .is_some_and(|o| !o.split(',').any(|c| c == letter))
+        {
+            continue;
+        }
+        println!();
+        println!("-- {label}: {text}");
+        let same = form_six(&db, text, &ways[0]) == form_six(&db, text, &ways[1]);
+        println!("   the same plan both ways: {same}");
+        for way in &ways {
+            println!("   {:<12} {:?}", way.name, filters_nine(&db, text, way));
+        }
+        let stop = StopFlag::new();
+        // One run each way first, not timed.
+        for way in &ways {
+            once_six(&db, text, way, &stop).unwrap();
+        }
+        let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+        let mut rows = [0usize; 2];
+        for round in 0..rounds {
+            for k in 0..2 {
+                let at = (k + round) % 2;
+                let (took, got, _) = once_six(&db, text, &ways[at], &stop).unwrap();
+                times[at].push(took);
+                rows[at] = got;
+            }
+        }
+        let walked = |d: Duration| d.as_secs_f64() / unit.as_secs_f64();
+        let mut least = [Duration::ZERO; 2];
+        for (at, way) in ways.iter().enumerate() {
+            times[at].sort();
+            least[at] = times[at][0];
+            let median = times[at][times[at].len() / 2];
+            println!(
+                "   {:<12} least {:>10.3} ms  median {:>10.3} ms  most {:>10.3} ms  ({:>12.0} rows \
+                 walked)  {} rows",
+                way.name,
+                least[at].as_secs_f64() * 1e3,
+                median.as_secs_f64() * 1e3,
+                times[at][times[at].len() - 1].as_secs_f64() * 1e3,
+                walked(least[at]),
+                rows[at],
+            );
+        }
+        assert_eq!(rows[0], rows[1], "{text}: the two ways give other rows");
+        let medians = |at: usize| times[at][times[at].len() / 2].as_secs_f64();
+        println!(
+            "   chosen over as written: least x{:.4}, median x{:.4}",
+            least[0].as_secs_f64() / least[1].as_secs_f64(),
+            medians(0) / medians(1),
+        );
+    }
+    drop(db);
+    drop(magoi);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part nine (`docs/sql-filter-order-plan.md`, step 4).
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-filter-order-plan.md, step 4"]
+fn sql_costs_part_nine() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "1000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let rounds: usize = std::env::var("SQL_COSTS_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(9);
+    for &n in &sizes {
+        nine(n, rounds);
     }
 }

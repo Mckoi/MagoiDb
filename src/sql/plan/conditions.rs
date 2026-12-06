@@ -14,6 +14,12 @@
 //! its tables is evaluated before it, where SQLite places each operand at its own tables
 //! (`docs/remaining_work.md`, section 4).
 //!
+//! **The order evaluated** (`docs/sql-filter-order-plan.md`): the written conjuncts are put
+//! in the order a filter evaluates them, those that cannot fail first, by
+//! [`evaluation_order`], once, before anything takes their places, so that each list a read,
+//! a step or a fill evaluates is made of them in that order, and the estimate prices that
+//! order; a `HAVING`'s own by [`having_ordered`].
+//!
 //! Every rule is a loop over lists of its own, and calls nothing that recurses over an
 //! expression (section 13).
 
@@ -24,7 +30,8 @@ use super::estimate::{self, Gathered, Read, Word};
 use super::index::{self, Picked, Reach};
 use super::join::{Conjunct, Layout, Segment, and};
 use super::{
-    Access, Analysed, Counts, Cx, Group, Ids, Key, Pick, Range, Source, Window, numbers, order,
+    Access, Analysed, Counts, Cx, FilterOrder, Group, Ids, Key, Pick, Range, Source, Window,
+    numbers, order,
 };
 use crate::magoi::Connector;
 use crate::model::tables::Table;
@@ -90,7 +97,17 @@ pub(super) fn picked<C: Connector>(
         return Ok(picked);
     };
     let mut conjuncts = index::conjuncts(filter);
-    let (written, families) = rewritten(&mut conjuncts, cx.choices.rewrites());
+    let (written, families) = rewritten(
+        &mut conjuncts,
+        cx.choices.rewrites(),
+        cx.choices.filter_order(),
+    );
+    // Every list of the read is made of these, in this order (`docs/sql-filter-order-plan.md`,
+    // section 5).
+    debug_assert!(
+        in_order_evaluated(&conjuncts[..written], cx.choices.filter_order()),
+        "a list out of the order evaluated: {conjuncts:?}"
+    );
     let (shares, costs): (Vec<f64>, Vec<f64>) = match guess {
         Some(guess) => (conjuncts.iter())
             .map(|c| (guess.share(c), estimate::conjunct_cost(c)))
@@ -1603,7 +1620,8 @@ fn estimate_of(
     count: Option<f64>,
 ) -> Read {
     let length = guess.length(0);
-    // The filter: the conjuncts written that the read leaves, in the order written.
+    // The filter: the conjuncts written that the read leaves, in their order, the order
+    // evaluated (`evaluation_order`).
     let filter: Vec<usize> = (0..written)
         .filter(|i| !reach.answered.contains(i))
         .collect();
@@ -1676,14 +1694,22 @@ fn estimate_of(
 /// The rules of section 3 over the conjuncts of one source's block, where `rewrites`
 /// says: how many of the list are written, the inferred ones after them, one scope's; and
 /// each conjunct's family, the place of the written condition of constants it is or
-/// copies, where a copy was made (section 9).
-fn rewritten(conjuncts: &mut Vec<Bound>, rewrites: bool) -> (usize, Vec<Option<usize>>) {
+/// copies, where a copy was made (section 9). The written ones are put in the order they
+/// are evaluated in, as `order` says (`docs/sql-filter-order-plan.md`, section 5), before
+/// anything takes their places, whether or not the rewrites are on.
+fn rewritten(
+    conjuncts: &mut Vec<Bound>,
+    rewrites: bool,
+    order: FilterOrder,
+) -> (usize, Vec<Option<usize>>) {
     if !rewrites {
+        evaluation_order(conjuncts, order, |b| b);
         return (conjuncts.len(), vec![None; conjuncts.len()]);
     }
     for conjunct in std::mem::take(conjuncts) {
         conjuncts.extend(factored(conjunct, true).into_iter().map(one_column));
     }
+    evaluation_order(conjuncts, order, |b| b);
     let written = conjuncts.len();
     let scope: Vec<&Bound> = conjuncts.iter().collect();
     let inferred = inferred(&scope).inferred;
@@ -1698,6 +1724,77 @@ fn rewritten(conjuncts: &mut Vec<Bound>, rewrites: bool) -> (usize, Vec<Option<u
     }
     conjuncts.extend(inferred.into_iter().map(|i| i.bound));
     (written, families)
+}
+
+/// The conjuncts `list`, written ones, put in the order they are evaluated in
+/// (`docs/sql-filter-order-plan.md`, section 2), each one's expression `bound` of it: under
+/// [`FilterOrder::CannotFailFirst`] a stable partition by [`Bound::fails`], those that
+/// cannot fail first, then those that can, each in the order given; under
+/// [`FilterOrder::Written`] as given. A list so ordered is left as it is, so that a plan's
+/// text planned again (`explain_round`) orders nothing. Each conjunct that can fail keeps
+/// every conjunct it had before it, so that no row reaches it that did not (section 3).
+/// The conjuncts are moved, none cloned; not inlined, since it sits under every level of
+/// subqueries.
+#[inline(never)]
+pub(super) fn evaluation_order<T>(
+    list: &mut Vec<T>,
+    order: FilterOrder,
+    bound: impl Fn(&T) -> &Bound,
+) {
+    if order == FilterOrder::Written || list.len() < 2 {
+        return;
+    }
+    let fails: Vec<bool> = list.iter().map(|t| bound(t).fails()).collect();
+    if is_evaluation_order(&fails) {
+        return;
+    }
+    note::fired(Rule::Ordered);
+    let mut first = Vec::with_capacity(list.len());
+    let mut then = Vec::new();
+    for (t, fails) in std::mem::take(list).into_iter().zip(fails) {
+        match fails {
+            false => first.push(t),
+            true => then.push(t),
+        }
+    }
+    first.append(&mut then);
+    *list = first;
+}
+
+/// Whether a list whose conjuncts can fail where `fails` says is in the order of
+/// [`evaluation_order`]: none that cannot fail after one that can.
+pub(in crate::sql) fn is_evaluation_order(fails: &[bool]) -> bool {
+    fails.windows(2).all(|w| !(w[0] && !w[1]))
+}
+
+/// Whether the list `list` is in the order `order` evaluates (`docs/sql-filter-order-plan.md`,
+/// section 5): any list under [`FilterOrder::Written`]. For the assertions of a debug build
+/// where a list is made of written conjuncts alone: a finished plan cannot tell a list from
+/// one conjunct that is an `AND` (an alias's, a merged item's, a factor's) left alone, nor,
+/// in a join's step, a written conjunct from an inferred one.
+pub(in crate::sql) fn in_order_evaluated<'a>(
+    list: impl IntoIterator<Item = &'a Bound>,
+    order: FilterOrder,
+) -> bool {
+    let fails: Vec<bool> = list.into_iter().map(Bound::fails).collect();
+    order == FilterOrder::Written || is_evaluation_order(&fails)
+}
+
+/// The `HAVING` of `group` in the order it is evaluated in, as `order` says
+/// (`docs/sql-filter-order-plan.md`, section 5): a list of its own, ordered in the read half,
+/// of one source or of a join, with a `GROUP BY` or without, after any of its conjuncts
+/// moved to the `WHERE` (section 10).
+pub(super) fn having_ordered(group: &mut Group, order: FilterOrder) {
+    if order == FilterOrder::Written {
+        return;
+    }
+    let Some(having) = group.having.take() else {
+        return;
+    };
+    let mut list = index::conjuncts(having);
+    evaluation_order(&mut list, order, |b| b);
+    debug_assert!(in_order_evaluated(&list, order), "{list:?}");
+    group.having = and(list);
 }
 
 /// Panics where `filter` holds a conjunct the same as one of `inferred`: on one table,
@@ -1728,16 +1825,20 @@ pub(super) fn kept_out(inferred: &[Bound], filter: Option<&Bound>) {
 /// after the written ones, with each written equality's class and each family. A factor
 /// keeps its `OR`'s `waits` (`docs/sql-proofs-plan.md`, section 13). Where `lend` says, the
 /// scope of exactly one group is lent conditions of the block's (section 14, [`lent`]).
-/// Not inlined, as [`picked`] is not.
+/// The written ones are put in the order they are evaluated in, as `order` says
+/// (`docs/sql-filter-order-plan.md`, section 5), before anything takes their places, whether
+/// or not the rewrites are on: each list a step or a fill evaluates is made of them in this
+/// order. Not inlined, as [`picked`] is not.
 #[inline(never)]
 pub(super) fn joined(
     conjuncts: &mut Vec<Conjunct>,
     layout: &Layout,
     starts: &[usize],
-    rewrites: bool,
-    lend: bool,
+    (rewrites, lend): (bool, bool),
+    order: FilterOrder,
 ) {
     if !rewrites {
+        evaluation_order(conjuncts, order, |c| &c.bound);
         return;
     }
     for Conjunct {
@@ -1751,6 +1852,7 @@ pub(super) fn joined(
             conjuncts.push(conjunct);
         }
     }
+    evaluation_order(conjuncts, order, |c| &c.bound);
     let scopes = scopes(conjuncts, layout);
     let mut classes = 0;
     let mut made = Vec::new();

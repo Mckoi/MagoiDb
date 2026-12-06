@@ -566,8 +566,22 @@ pub(super) fn read<C: Connector>(
         &mut conjuncts,
         &written,
         &starts,
-        choices.rewrites(),
-        choices.proofs(),
+        (choices.rewrites(), choices.proofs()),
+        choices.filter_order(),
+    );
+    // A join's `HAVING`, which stays, a list of its own (`docs/sql-filter-order-plan.md`,
+    // section 5).
+    let mut group = group;
+    if let Some(group) = &mut group {
+        conditions::having_ordered(group, choices.filter_order());
+    }
+    // Every list of a step and a fill is made of the written ones in this order.
+    debug_assert!(
+        conditions::in_order_evaluated(
+            conjuncts.iter().filter(|c| !c.inferred).map(|c| &c.bound),
+            choices.filter_order()
+        ),
+        "a list out of the order evaluated: {conjuncts:?}"
     );
     // The second layout (`docs/sql-proofs-plan.md`, section 15): with the proofs, and for an
     // order given that only it allows.

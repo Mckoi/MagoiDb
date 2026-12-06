@@ -593,3 +593,35 @@ test a-held-table-keyed-by-two-columns {
         'output: id INTEGER = p.id, id INTEGER = q.id'
     }
 }
+
+# Each list a join evaluates in the order it is evaluated (docs/sql-filter-order-plan.md):
+# a table's own conjuncts, those that join it and a fill's, each with its conjuncts that
+# cannot fail first.
+@setup tables
+test each-list-in-the-order-evaluated {
+    EXPLAIN SELECT p.id, q.id FROM p JOIN q ON 10 / q.id > 1 AND q.n <> 'x' AND 10 / (q.k - p.k) > 0 AND q.id <> p.id;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan q'
+        '    filter: q.n COLLATE binary <> ''x'' AND 10 / q.id > 1'
+        '  hold p'
+        '    columns: id, k'
+        '    joining: q.id <> p.id AND 10 / (q.k - p.k) > 0'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+    EXPLAIN SELECT p.id, q.id FROM p LEFT JOIN q ON q.k = p.k AND 10 / p.r > 1.0 AND p.r > 0.5 WHERE abs(coalesce(q.id, 1)) > 0 AND q.id IS NULL;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan p'
+        '  fill with NULLs'
+        '    before: p.r > 0.5 AND 10 / p.r > 1.0'
+        '    hold q'
+        '      columns: id, k'
+        '      keyed by: q.k = p.k'
+        '      joining: q.k = p.k'
+        '    after: q.id IS NULL AND abs(coalesce(q.id, 1)) > 0'
+        'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+}
