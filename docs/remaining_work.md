@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 5 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 6 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -37,13 +37,32 @@ rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
 (`docs/sql-subquery-joins-plan.md`, `docs/sql-ordered-reads-plan.md` and
 `docs/sql-new-reads-plan.md`, 29 November to 2 December 2026), and so is
 `docs/sql-heuristics-plan.md` (section 1). So is shortening the commit log (`docs/commit-log-plan.md`, every
-step, 5 December 2026, reviewed and validated; section 1). Section 8
+step, 5 December 2026, reviewed and validated; section 1), and a select item's subquery under
+rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
+2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Section 2 is
 what comes next; nothing else here is scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Planned, not started
+
+**A select item's subquery under rule 14, made a join with its set keyed**:
+`docs/sql-rule14-items-plan.md`, written on 1 December 2026 from stage 7's gate 2, rewritten on
+5 December 2026 at the user's word around stage 8's keyed set, and **built by 6 December, its
+four steps**, its twelve assumptions confirmed as written (section 3). Where rule 14's block
+(one table, sort keys, a window) sorts whatever is done, a select item's subquery is now asked
+with the window's rows, as within the budget, and made a join where a price keeps it: the
+set's making (4.0 times its read, `ITEM_SET_MAKING`), its key and hold and a probe for every row
+the block keeps, against the window's runs (`sub::item_priced`, behind
+`InOrder::items_sorted`). Within the budget the same price applies, with the rows the read in
+order may read as the probes. Measured first (step 1, part eight's `eight_rule14` widened, on
+the laptop server): the item made won from a window of about 7 rows of 10,000, at `LIMIT 1000`
+0.01 of the runs, and lost at small windows and on a long outer table against a short set.
+Gate 1 took the rule and the price, the set's making at 4.0 for the 3.2 to 3.4 measured, and
+the price within the budget too; gate 2 kept the switch on by default as built (the worst case
+1.17 times the switch off). What it leaves is in section 8, "What the select item's plan
+leaves".
 
 **Shortening the commit log**: `docs/commit-log-plan.md`, written on 5 December 2026, **built the same day, its
 four steps, and completed: reviewed, the review's six findings fixed, and validated by the reviewer**, its nine
@@ -109,18 +128,6 @@ read of an index, set `BATCH_ROWS` to 4,096 and batched only a lookup of one row
 costs no less than the scan, and priced a `LIKE` from the outer row at `OUTER_STEM` (the
 user's decisions, its Implementation notes). What it leaves is section 8's "What stage 8
 leaves".
-
-**A select item's subquery under rule 14, by the index that holds the keys**:
-`docs/sql-rule14-items-plan.md`, written on 1 December 2026 from stage 7's gate 2 and its
-rerun of the scalar cases. Gate 2 made no select item's subquery of rule 14's block a join
-where `sub::runs_in_order` finds the window past the executor's budget for one table, and
-lost a win of 4.7 times there (`ORDER BY s LIMIT 1000` over an index of `s`, the item made a
-join read in order after all). The plan asks such an item with the window's rows wherever
-an index holds the keys, no item made where a conjunct is left holding a subquery, behind
-`InOrder::items_held`, measured at windows of 1 to 5,000 and kept or dropped at a gate. Its
-six assumptions are open. Left unbuilt at the new-reads plan's gate 1 (2 December 2026, the
-user's decision): part eight A ran its own case with every way one plan, so it does not decide
-it (section 8, "What stage 8 leaves").
 
 **An order read, not sorted**: `docs/sql-ordered-reads-plan.md`, written on 30 November
 2026, stage 7 of section 8's order, and built every step by 1 December 2026. Gate 1 (30
@@ -463,6 +470,16 @@ built; what it leaves is in section 5, "The SQL server".
 
 ## 3. Waiting for the user's decision
 
+**The assumptions of `docs/sql-rule14-items-plan.md`**, rewritten on 5 December 2026: twelve,
+each with its other choice, **all confirmed by the user as written the same day**, on a review
+whose four watch-outs are folded into the plan (its section 12). The ones that decide most:
+- 1: the measurement first, with `Weigh::Always`;
+- 4 and 5: the price, and past the budget alone (gate 1 then took the price within the budget
+  too, its criterion 4, and the set's making at 4.0);
+- 6: a conjunct left holding a subquery does not stop the item.
+
+The plan is built (6 December 2026); its gates' decisions are in its Implementation notes.
+
 **The assumptions of `docs/commit-log-plan.md`**, written on 5 December 2026: nine, each with its other choice,
 **all confirmed by the user as written the same day**. The one that sets its reach is the first: the files are not
 cut, so every version stays readable; cutting them waits for reclaiming space (section 5).
@@ -505,7 +522,7 @@ estimate alone (5); a slot priced in every read of an index, which moves existin
 estimates a little (6); a lookup's value that can fail taken, its outer row read as today
 where it fails (7); a grouping by hops and a skip tried on a table not analysed, within an
 eighth of the read they stand in for (14); and `docs/sql-rule14-items-plan.md` left unbuilt
-until the plan's gate 1 (20).
+until the plan's gate 1 (20), rewritten and built since (6 December 2026).
 
 **The assumptions of `docs/sql-ordered-reads-plan.md`** (stage 7). The plan was written on
 30 November 2026 with no question asked first, twenty assumptions, each with its other
@@ -2450,7 +2467,11 @@ under "Joins" and "One table" above.
   rule, never made where the block sorts whatever): `ORDER BY s LIMIT 1000` over an index of
   `s`, which section 13's test takes for a block that sorts (no read in order within the
   budget), made its item a join 4.7 times faster than now, the join reading in order after all
-  (planned: `docs/sql-rule14-items-plan.md`).
+  (planned: `docs/sql-rule14-items-plan.md`). These are part seven B's numbers, with the set
+  tried row by row. With the set keyed (stage 8), the join is sorted instead, so that plan was
+  rewritten on 5 December 2026 to make the item of any such block that sorts into a join,
+  measured first. **The item's case is taken**: built on 6 December 2026, the item made and
+  priced (below, "What the select item's plan leaves"); the conjuncts' case stays.
 - **A grouping's margin turns away a read in order several times cheaper.** Analysed, at
   100,000 rows, `GROUP BY g LIMIT 10` over groups of 100 rows read in order was 3.9 times
   (3.2 spread) cheaper than the map, and `EXPECTED_TIMES` times its rows passed the bar; at
@@ -2575,7 +2596,11 @@ From gate 1 (2 December 2026, the user's decisions):
 - **`docs/sql-rule14-items-plan.md`**, a select item's subquery of rule 14's block made a join
   where an index holds the keys past the executor's budget: left unbuilt. Part A ran its own
   case (6.7 and 7.0 million rows walked) with every way one plan, so it does not decide it, and
-  the plan's review recommended skipping it.
+  the plan's review recommended skipping it. On 5 December 2026 it was rewritten at the user's
+  word around the keyed set (section 1). Keyed, the item's join is sorted and is one plan
+  whether or not an index holds the keys, at every window planned (100 to 2,500 rows of 10,000,
+  not analysed). It reads 20,000 rows from the tree there, where the runs read 10,000 for each
+  row of the window. **Built** on 6 December 2026 (section 1).
 
 From gate 2 (2 December 2026, the user's decisions, after part eight B):
 
@@ -2651,3 +2676,46 @@ From the review's second look (2 December 2026):
 - **No index weighed for an order with no `LIMIT`**: the pick weighs no index read alone that
   holds the keys against the `WHERE`'s index, so `SELECT a FROM z WHERE a = 1 ORDER BY b` reads
   `z_a`, which holds no `b`, and sorts, where an index of `(a, b)` read alone would not.
+
+### What the select item's plan leaves
+
+`docs/sql-rule14-items-plan.md`, built (5 and 6 December 2026): its section 11, and what its
+gates found.
+
+- **A join read in order that `ordering::best` turns away for the same join sorted** (gate 1's
+  decision 3). `SELECT l.id, (SELECT count(*) FROM short_t t WHERE t.q = l.id) FROM lines l
+  ORDER BY l.at LIMIT 1000`, 100,000 rows of `lines` (an index on `at`), 100 of `short_t`: the
+  item is made (within the budget, 1,562 rows) and the keyed join is sorted, 237,691 / 249,426
+  rows walked against 130,898 / 141,957 for the runs read in order (rule 14 as it was). Forced
+  to read in order (`InOrder { margin: false, ..ALL }`), the keyed join is estimated at 64,623
+  against the sorted one's 133,338, and the unkeyed join read in order ran in 59,359 / 63,823:
+  `ordering::best`'s margin takes the sorted one. At 1,000,000 rows the keyed join is read in
+  order. The price within the budget (`K` the rows the read in order may read) keeps the join
+  here and cannot cure it: its cost is the scan and the sort.
+- **`KEY` measured** (its section 11): a probe of the set and its key's making were measured
+  by step 1. Case A's remainder (the item made, less its baseline and the set alone) less case
+  C's, over the 9,000 rows more, gives 1.4 to 1.65 rows walked a probe of a set of 10,000 rows
+  (`KEY · log2 S + TRY` prices 1.30 with the set guessed at 1,000, 1.63 at its 10,000), and
+  some 4,000 to 4,600 for the key (priced 997 guessed, 13,288 at 10,000). The set alone, a
+  count grouped by a column, took 3.2 to 3.4 times its read at 10,000 and 100,000 rows, 1.85 to
+  3.7 on `short_t` (`SET_MAKING` 2, `ITEM_SET_MAKING` 4.0). Setting `KEY` belongs to the new
+  reads' numbers.
+- **A gain missed by `indexed_takes`**: correlated by a column an index answers (`r`), analysed,
+  the rule refuses the item at a window of 2,500 rows of 10,000, where made it ran 0.76 of the
+  runs; it takes it at 5,000 (0.43 / 0.44). Not analysed, it refuses both.
+- **The price's edge**: on two tables of 10,000 rows it makes the item from a count of 6, where
+  measured it wins from about 7 (6 paid 1.09 / 1.17 times the switch off); and on 1,000,000
+  rows of `lines` against 1,000 of `short_t`, at `LIMIT 1000`, it keeps a join that paid 1.13 /
+  1.14 (the probes, 968,477 priced against 1,000,000). Gate 2 kept both, a margin of 5.0 past
+  the budget not worth a constant and the tests it moves.
+- **A grouping block's and an `ordered` block's items**, past the budget (its assumption 2).
+- **The conjuncts' blind spot** (above, "What stage 7 leaves"): the set made turns the read in
+  order away; the block's read and its subqueries decided together would see it.
+- **The runs priced with the answers kept** (`Runner::answers`), as for `Weigh::Chosen` (above,
+  "What stage 8 leaves"): the price takes a run for every row of the window.
+- **Large values by reference lost** where the item is made (its section 10, assumption 10),
+  as for every item made a join.
+- **A second item's probes** (a review's observation, 6 December 2026, not checked): where a
+  block has two select items priced, the second's `K` is taken on the block with the first's
+  set kept as a source, a grouped set `choose.rs` may count as more than one row a key, so
+  more rows than the block keeps. The price would then refuse more than it should, not less.

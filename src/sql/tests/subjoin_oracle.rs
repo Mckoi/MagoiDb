@@ -41,11 +41,14 @@
 //! their own, drawn by a generator of its own: a block of `k1` alone with sort keys that order
 //! every row (`a.id` last) and a window, one or two correlated subqueries of the forms above,
 //! in its `WHERE` or its items; as chosen (rule 14 lifted) at three factors, the table's and
-//! under the one-row budget, with the rule as it was (`InOrder::sorted_blocks` off) and with
-//! its heuristic off, each the reference's sequence wherever both run; the statements a
-//! subquery of was made a join, above zero. These tables are short, so a read in the keys'
-//! order is past the executor's budget and the block sorts whatever is done (the rule's
-//! lifting outright); `tests/in_order.rs`'s `rule_14_lifted` holds the other case.
+//! under the one-row budget, with the rule as it was (`InOrder::sorted_blocks` off), with
+//! its heuristic off and with a select item's subquery as gate 2 left it
+//! (`InOrder::items_sorted` off, `docs/sql-rule14-items-plan.md`), each the reference's
+//! sequence wherever both run; the statements a subquery of was made a join, and those a
+//! select item's was, above zero, and none of the latter with `items_sorted` off. These tables
+//! are short, so a read in the keys' order is past the executor's budget and the block sorts
+//! whatever is done (the rule's lifting outright); `tests/in_order.rs`'s `rule_14_lifted`
+//! holds the other case.
 
 use super::proof_oracle;
 use super::support::{
@@ -619,14 +622,51 @@ fn subqueries_made_joins_give_the_references_rows() {
     facts.require("subjoin_oracle", &[]);
 }
 
+/// A statement of section 13's blocks: `k1` alone with sort keys that order every row and a
+/// window of `windows.0` to `windows.0 + windows.1 - 1` rows, one or two correlated subqueries
+/// in its `WHERE` or its items, and with `item`, a scalar item first.
+fn section_13_drawn(
+    rng: &mut Rng,
+    outer: &[(&str, bool)],
+    windows: (u64, u64),
+    item: bool,
+) -> String {
+    let mut items = vec!["a.id AS r0".to_string()];
+    if item {
+        items.push(format!("{} AS r1", scalar_form(rng, outer)));
+    }
+    let mut conjuncts = Vec::new();
+    for _ in 0..1 + rng.below(2) {
+        match rng.below(3) {
+            0 => items.push(format!("{} AS r{}", scalar_form(rng, outer), items.len())),
+            _ => conjuncts.push(conjunct_form(rng, outer)),
+        }
+    }
+    let keys = pick(
+        rng,
+        &["a.id", "a.x, a.id", "a.a DESC, a.id", "a.b, a.x, a.id"],
+    );
+    let mut text = format!("SELECT {} FROM k1 a", items.join(", "));
+    if !conjuncts.is_empty() {
+        text.push_str(&format!(" WHERE {}", conjuncts.join(" AND ")));
+    }
+    text.push_str(&format!(
+        " ORDER BY {keys} LIMIT {}",
+        windows.0 + rng.below(windows.1)
+    ));
+    text
+}
+
 /// Section 13's blocks (`docs/sql-ordered-reads-plan.md`, sections 13 and 17): see the module's
-/// documentation.
+/// documentation. The statements drawn as before, at windows of 1 to 5 rows, where the select
+/// item's price (`docs/sql-rule14-items-plan.md`, section 3) keeps none on these short tables;
+/// then by a generator of their own, a scalar item first and windows of 5 to 10 rows, where it
+/// keeps some.
 #[test]
 fn section_13s_blocks_give_the_references_rows() {
     let (_c, _magoi, db) = setup_tables("sql_subjoin_oracle_rule_14");
     let mut tx = db.begin().unwrap();
     proof_oracle::tables(&mut tx);
-    let mut rng = Rng::new(0x5345_4331_3133);
     let outer = [
         ("a.id", true),
         ("a.x", false),
@@ -651,68 +691,72 @@ fn section_13s_blocks_give_the_references_rows() {
         runs_expected: false,
         ..InOrder::ALL
     });
-    let (mut ran, mut made, mut chosen_failed) = (0u64, 0u64, 0u64);
-    for _ in 0..200 {
-        let mut items = vec!["a.id AS r0".to_string()];
-        let mut conjuncts = Vec::new();
-        for _ in 0..1 + rng.below(2) {
-            match rng.below(3) {
-                0 => items.push(format!(
-                    "{} AS r{}",
-                    scalar_form(&mut rng, &outer),
-                    items.len()
-                )),
-                _ => conjuncts.push(conjunct_form(&mut rng, &outer)),
+    let items_off = with(InOrder {
+        items_sorted: false,
+        ..InOrder::ALL
+    });
+    for (seed, count, windows, item) in [
+        (0x5345_4331_3133, 200, (1, 5), false),
+        (0x4954_454d_5331, 100, (5, 6), true),
+    ] {
+        let mut rng = Rng::new(seed);
+        let (mut ran, mut made, mut chosen_failed) = (0u64, 0u64, 0u64);
+        let mut items_made = 0u64;
+        for _ in 0..count {
+            let text = section_13_drawn(&mut rng, &outer, windows, item);
+            let (want, _) = rows(&mut tx, &text, &reference, 0);
+            let Ok(want) = want else {
+                continue;
+            };
+            ran += 1;
+            let mut held = |got: Result<Vec<Vec<Value>>, Error>, how: &str| match got {
+                Ok(got) => assert_eq!(got, want, "{text}: {how}"),
+                Err(_) => chosen_failed += 1,
+            };
+            for factor in [
+                Factor::Fixed(0),
+                Factor::Fixed(WALK_FACTOR),
+                Factor::Fixed(u64::MAX),
+                Factor::Measured,
+            ] {
+                let (got, fired) = rows(&mut tx, &text, &Choices::default(), factor);
+                if factor == Factor::Fixed(0) {
+                    made += u64::from(made_joins(&fired));
+                    items_made += u64::from(fired[Rule::SubGrouped as usize] > 0);
+                }
+                held(got, &format!("as chosen at {factor:?}"));
             }
+            let was = exec::order::budget::set(true);
+            let (got, _) = rows(&mut tx, &text, &Choices::default(), 0);
+            exec::order::budget::set(was);
+            held(got, "under the one-row budget");
+            let (got, fired) = rows(&mut tx, &text, &as_it_was, WALK_FACTOR);
+            assert!(
+                !made_joins(&fired),
+                "{text}: the rule as it was made a join"
+            );
+            held(got, "the rule as it was");
+            let (got, _) = rows(&mut tx, &text, &unexpected, WALK_FACTOR);
+            held(got, "the heuristic off");
+            let (got, fired) = rows(&mut tx, &text, &items_off, WALK_FACTOR);
+            assert_eq!(
+                fired[Rule::SubGrouped as usize],
+                0,
+                "{text}: an item made a join with items_sorted off"
+            );
+            held(got, "items_sorted off");
         }
-        let keys = pick(
-            &mut rng,
-            &["a.id", "a.x, a.id", "a.a DESC, a.id", "a.b, a.x, a.id"],
+        eprintln!(
+            "subjoin_oracle, section 13, windows from {}: {ran} ran, {made} made joins, \
+             {items_made} of an item, {chosen_failed} failed where the reference ran",
+            windows.0
         );
-        let mut text = format!("SELECT {} FROM k1 a", items.join(", "));
-        if !conjuncts.is_empty() {
-            text.push_str(&format!(" WHERE {}", conjuncts.join(" AND ")));
+        match item {
+            false => assert!(ran > 150 && made > 10, "{ran} ran, {made} made joins"),
+            true => assert!(
+                ran > 75 && items_made > 10,
+                "{ran} ran, {items_made} made joins of an item"
+            ),
         }
-        text.push_str(&format!(" ORDER BY {keys} LIMIT {}", 1 + rng.below(5)));
-        let (want, _) = rows(&mut tx, &text, &reference, 0);
-        let Ok(want) = want else {
-            continue;
-        };
-        ran += 1;
-        let mut held = |got: Result<Vec<Vec<Value>>, Error>, how: &str| match got {
-            Ok(got) => assert_eq!(got, want, "{text}: {how}"),
-            Err(_) => chosen_failed += 1,
-        };
-        for factor in [
-            Factor::Fixed(0),
-            Factor::Fixed(WALK_FACTOR),
-            Factor::Fixed(u64::MAX),
-            Factor::Measured,
-        ] {
-            let (got, fired) = rows(&mut tx, &text, &Choices::default(), factor);
-            if factor == Factor::Fixed(0) {
-                made += u64::from(made_joins(&fired));
-            }
-            held(got, &format!("as chosen at {factor:?}"));
-        }
-        let was = exec::order::budget::set(true);
-        let (got, _) = rows(&mut tx, &text, &Choices::default(), 0);
-        exec::order::budget::set(was);
-        held(got, "under the one-row budget");
-        let (got, fired) = rows(&mut tx, &text, &as_it_was, WALK_FACTOR);
-        assert!(
-            !made_joins(&fired),
-            "{text}: the rule as it was made a join"
-        );
-        held(got, "the rule as it was");
-        let (got, _) = rows(&mut tx, &text, &unexpected, WALK_FACTOR);
-        held(got, "the heuristic off");
     }
-    eprintln!(
-        "subjoin_oracle, section 13: {ran} ran, {made} made joins, {chosen_failed} failed \
-         where the reference ran"
-    );
-    // A select item's subquery of a block that sorts whatever is never made a join (gate 2):
-    // fewer are made than the conjuncts' alone would give.
-    assert!(ran > 150 && made > 10, "{ran} ran, {made} made joins");
 }

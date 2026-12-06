@@ -2157,6 +2157,14 @@ fn rounds_six(
     })
 }
 
+/// What [`measure_six_within`] gave of a way: its least time, or the time it was stopped
+/// past.
+#[derive(Debug, Clone, Copy)]
+enum Took {
+    Least(Duration),
+    Past(Duration),
+}
+
 /// The least time of the ways of `results` that ran.
 fn fastest_six(results: &[(String, Option<Outcome>)]) -> Option<Duration> {
     (results.iter())
@@ -2173,9 +2181,17 @@ fn fastest_six(results: &[(String, Option<Outcome>)]) -> Option<Duration> {
 /// plan was the fastest. A way of the same plan as one before it is not run, and a way past
 /// the cap ([`cap_six`]) is stopped: until a way has finished, each is run within a limit,
 /// the cutoff (a second at least), doubled after a round of the ways in which none finished,
-/// so that a slow way run first is stopped as a later one is.
-fn measure_six(db: &Db<LocalConnector>, label: &str, text: &str, ways: &[WaySix], unit: Duration) {
-    measure_six_within(db, label, text, ways, unit, 1.0);
+/// so that a slow way run first is stopped as a later one is. What each way took is given
+/// back, by its name (a way of the same plan as one before it that one's; `None` for a way
+/// not run).
+fn measure_six(
+    db: &Db<LocalConnector>,
+    label: &str,
+    text: &str,
+    ways: &[WaySix],
+    unit: Duration,
+) -> Vec<(String, Option<Took>)> {
+    measure_six_within(db, label, text, ways, unit, 1.0)
 }
 
 /// [`measure_six`], a way not run whose plan's estimate, times `kept` (the share of its
@@ -2188,9 +2204,9 @@ fn measure_six_within(
     ways: &[WaySix],
     unit: Duration,
     kept: f64,
-) {
+) -> Vec<(String, Option<Took>)> {
     if !reached(label) {
-        return;
+        return Vec::new();
     }
     println!();
     println!("-- {label}: {text}");
@@ -2270,7 +2286,7 @@ fn measure_six_within(
         pending = over;
     }
     let Some(fastest) = fastest_six(&results) else {
-        return;
+        return took_six(&results);
     };
     let walked = |d: &Duration| d.as_secs_f64() / unit.as_secs_f64();
     for (name, outcome) in &results {
@@ -2324,6 +2340,28 @@ fn measure_six_within(
         ),
         _ => {}
     }
+    took_six(&results)
+}
+
+/// What each way of `results` took, by its name: a way of the same plan as one before it
+/// that one's.
+fn took_six(results: &[(String, Option<Outcome>)]) -> Vec<(String, Option<Took>)> {
+    let of = |outcome: &Option<Outcome>| match outcome {
+        Some(Outcome::Ran { least, .. }) => Some(Took::Least(*least)),
+        Some(Outcome::Stopped(cap)) => Some(Took::Past(*cap)),
+        _ => None,
+    };
+    (results.iter())
+        .map(|(name, outcome)| {
+            let took = match outcome {
+                Some(Outcome::Same(first)) => (results.iter())
+                    .find(|(n, _)| n == first)
+                    .and_then(|(_, o)| of(o)),
+                _ => of(outcome),
+            };
+            (name.clone(), took)
+        })
+        .collect()
 }
 
 /// A system of the single shape in `SQL_COSTS_DIR`, named by `name`, and its partition's
@@ -3680,7 +3718,11 @@ fn sql_costs_part_seven() {
 // `SQL_COSTS_SKIP` the cases planned and not run (texts their labels hold, split by `|`),
 // `SQL_COSTS_FROM` the case to start from (a text its label holds: the cases before it are left
 // out), `SQL_COSTS_CAP` the times the fastest way past which a way is stopped (default 10,
-// `none` for none).
+// `none` for none). In `rule14` (`eight_rule14`, and `docs/sql-rule14-items-plan.md`, section
+// 2), `SQL_COSTS_RULE14` its cases (`forms`, `a`, `b`, `c`, `d`; every one by default),
+// `SQL_COSTS_FORMS` the forms of `forms`, `SQL_COSTS_LIMITS` case A's windows (default
+// `1,2,4,10,100,1000,2500,5000`), `SQL_COSTS_BY` its correlations (default `q,r`) and
+// `SQL_COSTS_AGAIN` step 3's ways alone (as chosen, `items_sorted` off, the item made).
 
 /// `NewReads::ALL` with `change` made.
 fn reads_but(change: impl FnOnce(&mut NewReads)) -> NewReads {
@@ -4065,15 +4107,25 @@ fn eight_four(n: u64, ratio: u64) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Part seven B's rule 14 forms again (`docs/sql-new-reads-plan.md`, section 15), on its
-/// tables of `n` rows, analysed or not: as chosen, with no set keyed, with the plan's reads off,
-/// with rule 14 as it was, and with a select item's subquery made a join wherever it can be
-/// (`InOrder::runs_expected` off).
+/// Part seven B's rule 14 forms again (`docs/sql-new-reads-plan.md`, section 15), and the
+/// select item's measurement (`docs/sql-rule14-items-plan.md`, section 2), on its tables of `n`
+/// rows and `short_t` of `n / 1,000`, analysed or not. `SQL_COSTS_RULE14` the cases (`forms`,
+/// `a`, `b`, `c`, `d`; every one by default): `forms` the five forms but the scalar item, at
+/// windows of 1, 10 and 1,000, each as chosen, with no set keyed (where `items_sorted` does
+/// not stand, so an item's way as gate 2's), with the plan's reads off,
+/// with rule 14 as it was and with `InOrder::runs_expected` off; `a` to `d` the item's cases
+/// ([`item_cases`]), those ways, `InOrder::items_sorted` off, and the item made
+/// (`Weigh::Always`) with the key and without (with `SQL_COSTS_AGAIN`, step 3's three alone),
+/// each way's plan's shape ([`shape_of`]), and beside each case its baseline (the statement
+/// without its item) and the set alone, as chosen, each measured once; then, at the end, each
+/// case's two sides.
 fn eight_rule14(n: u64, analysed: bool) {
+    use crate::sql::plan::Weigh;
     let label = if analysed { "analysed" } else { "not analysed" };
     let (dir, magoi, db) = system_six(&format!("eight-rule14-{n}-{label}"));
     let started = Instant::now();
     load_seven_b(&db, n);
+    load_short(&db, n);
     if analysed {
         analyze_six(&db);
     }
@@ -4083,6 +4135,11 @@ fn eight_rule14(n: u64, analysed: bool) {
         started.elapsed()
     );
     let unit = unit_six(&db, "lines", n);
+    let cases = |case: &str| {
+        std::env::var("SQL_COSTS_RULE14")
+            .ok()
+            .is_none_or(|o| o.split(',').any(|c| c == case))
+    };
     let wanted = std::env::var("SQL_COSTS_FORMS").ok();
     let wanted = |form: &str| {
         wanted
@@ -4098,31 +4155,337 @@ fn eight_rule14(n: u64, analysed: bool) {
             },
         )
     };
-    for key in ["s", "u"] {
-        for column in ["r", "q"] {
-            for limit in [1, 10, 1_000] {
-                for (form, text) in rule14_forms(key, column, limit) {
-                    if !wanted(form) {
-                        continue;
+    let ways = || {
+        let mut ways = ways_eight(&[("keys off", reads_but(|r| r.keyed = false))]);
+        ways.push(in_order(
+            "rule as it was",
+            all_but(|o| o.sorted_blocks = false),
+        ));
+        ways.push(in_order(
+            "runs expected off",
+            all_but(|o| o.runs_expected = false),
+        ));
+        ways
+    };
+    if cases("forms") {
+        for key in ["s", "u"] {
+            for column in ["r", "q"] {
+                for limit in [1, 10, 1_000] {
+                    for (form, text) in rule14_forms(key, column, limit) {
+                        if form == "scalar" || !wanted(form) {
+                            continue;
+                        }
+                        let label =
+                            format!("rule 14, {form}, keys {key}, by {column}, LIMIT {limit}");
+                        measure_six(&db, &label, &text, &ways(), unit);
                     }
-                    let mut ways = ways_eight(&[("keys off", reads_but(|r| r.keyed = false))]);
-                    ways.push(in_order(
-                        "rule as it was",
-                        all_but(|o| o.sorted_blocks = false),
-                    ));
-                    ways.push(in_order(
-                        "runs expected off",
-                        all_but(|o| o.runs_expected = false),
-                    ));
-                    let label = format!("rule 14, {form}, keys {key}, by {column}, LIMIT {limit}");
-                    measure_six(&db, &label, &text, &ways, unit);
                 }
             }
         }
     }
+    let made = |name: &str, new_reads: NewReads| {
+        WaySix::new(
+            name,
+            Choices {
+                weigh: Some(Weigh::Always),
+                new_reads: Some(new_reads),
+                ..Choices::default()
+            },
+        )
+    };
+    // Step 3's ways with `SQL_COSTS_AGAIN` (`docs/sql-rule14-items-plan.md`, section 6): as
+    // chosen, with `InOrder::items_sorted` off (gate 2's rule) and the item made; else step
+    // 1's, and `items_sorted` off.
+    let again = std::env::var("SQL_COSTS_AGAIN").is_ok();
+    let item_ways = || {
+        let off = in_order("items sorted off", all_but(|o| o.items_sorted = false));
+        if again {
+            return vec![WaySix::chosen(), off, made("item made", NewReads::ALL)];
+        }
+        let mut ways = ways();
+        ways.push(off);
+        ways.push(made("item made", NewReads::ALL));
+        ways.push(made("item made, keys off", reads_but(|r| r.keyed = false)));
+        ways
+    };
+    // The baselines and the sets alone, each measured once, by its text.
+    let mut alone: Vec<(String, Option<Took>)> = Vec::new();
+    let mut once = |text: &str, label: String| -> Option<Took> {
+        if let Some((_, took)) = alone.iter().find(|(t, _)| t == text) {
+            return *took;
+        }
+        let took = measure_six(&db, &label, text, &[WaySix::chosen()], unit);
+        let took = took.first().and_then(|(_, t)| *t);
+        alone.push((text.to_string(), took));
+        took
+    };
+    let mut sides = Vec::new();
+    for case in item_cases(n).into_iter().filter(|c| cases(c.group)) {
+        if !reached(&case.label) {
+            continue;
+        }
+        let ways = item_ways();
+        let took = measure_six(&db, &case.label, &case.text, &ways, unit);
+        let shapes = shapes_six(&db, &case.text, &ways);
+        let baseline = once(&case.baseline, format!("{}, its baseline", case.label));
+        let set = (case.probe.as_ref())
+            .and_then(|(set, _)| once(set, format!("{}, its set alone", case.label)));
+        sides.push(Sides {
+            label: case.label,
+            made: shapes[0].1.contains("the item a join"),
+            took,
+            baseline,
+            set,
+            kept: case.probe.map(|(_, kept)| kept),
+        });
+    }
+    if !sides.is_empty() {
+        print_sides(n, label, &sides, unit);
+    }
     drop(db);
     drop(magoi);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `short_t` of `n / 1,000` rows (`docs/sql-rule14-items-plan.md`, section 2, case D), added
+/// by [`eight_rule14`] alone, after `load_seven_b` and before the analysis: `q` a spread of
+/// `lines`' ids, distinct, with no index on it.
+fn load_short(db: &Db<LocalConnector>, n: u64) {
+    let m = (n / 1_000).max(1);
+    let mut tx = db.begin().unwrap();
+    let columns = [int("id"), int("q")];
+    let indexes = [Index::primary("short_t_pkey", &["id"])];
+    let def = TableDef {
+        name: "short_t",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    let rows = (1..=m).map(|i| {
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer((i * 7_919 % n + 1) as i64),
+        ]
+    });
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+}
+
+/// A case of the select item's measurement (`docs/sql-rule14-items-plan.md`, section 2).
+struct ItemCase {
+    /// Its case of `SQL_COSTS_RULE14`: `a`, `b`, `c` or `d`.
+    group: &'static str,
+    label: String,
+    /// The statement, with its item.
+    text: String,
+    /// The same statement without its item.
+    baseline: String,
+    /// Where a probe's cost is worked out (the block sorts, no index holding its keys, and
+    /// no index answers the correlation): the set's statement alone, and the rows the block
+    /// keeps.
+    probe: Option<(String, f64)>,
+}
+
+/// The item's cases at `n` rows (`docs/sql-rule14-items-plan.md`, section 2), each the scalar
+/// item of a count: A, `outer_t` against `inner_t`, keys `s` and `u`, correlated by
+/// `SQL_COSTS_BY` (`q` and `r` by default), at the windows of `SQL_COSTS_LIMITS` (default
+/// `1,2,4,10,100,1000,2500,5000`); B, an offset of half of `outer_t`, at `LIMIT 10` and 1,000,
+/// keys `s` and `u`, by `q`; C, `WHERE o.v = 3` (a tenth), the same; D, `lines` against
+/// `short_t`, sorted by `l.v` (no index) and `l.at` (`lines_at`), at `LIMIT 10` and 1,000.
+fn item_cases(n: u64) -> Vec<ItemCase> {
+    let limits: Vec<u64> = std::env::var("SQL_COSTS_LIMITS")
+        .unwrap_or_else(|_| "1,2,4,10,100,1000,2500,5000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let by: Vec<String> = std::env::var("SQL_COSTS_BY")
+        .unwrap_or_else(|_| "q,r".to_string())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let outer = (n / 10).max(1) as f64;
+    let set = "SELECT q, count(*) FROM inner_t GROUP BY q".to_string();
+    let item = |column: &str| format!("(SELECT count(*) FROM inner_t i WHERE i.{column} = o.id)");
+    let mut cases = Vec::new();
+    for key in ["s", "u"] {
+        for column in &by {
+            for &limit in &limits {
+                let rest = format!("FROM outer_t o ORDER BY o.{key} LIMIT {limit}");
+                cases.push(ItemCase {
+                    group: "a",
+                    label: format!("rule 14, scalar, keys {key}, by {column}, LIMIT {limit}"),
+                    text: format!("SELECT o.id, {} {rest}", item(column)),
+                    baseline: format!("SELECT o.id {rest}"),
+                    probe: (key == "u" && column == "q").then(|| (set.clone(), outer)),
+                });
+            }
+        }
+    }
+    let offset = n / 20;
+    for key in ["s", "u"] {
+        for limit in [10, 1_000] {
+            let rest = format!("FROM outer_t o ORDER BY o.{key} LIMIT {limit} OFFSET {offset}");
+            cases.push(ItemCase {
+                group: "b",
+                label: format!("rule 14 item, B, keys {key}, by q, LIMIT {limit} OFFSET {offset}"),
+                text: format!("SELECT o.id, {} {rest}", item("q")),
+                baseline: format!("SELECT o.id {rest}"),
+                probe: (key == "u").then(|| (set.clone(), outer)),
+            });
+        }
+    }
+    for key in ["s", "u"] {
+        for limit in [10, 1_000] {
+            let rest = format!("FROM outer_t o WHERE o.v = 3 ORDER BY o.{key} LIMIT {limit}");
+            cases.push(ItemCase {
+                group: "c",
+                label: format!("rule 14 item, C, v = 3, keys {key}, by q, LIMIT {limit}"),
+                text: format!("SELECT o.id, {} {rest}", item("q")),
+                baseline: format!("SELECT o.id {rest}"),
+                probe: (key == "u").then(|| (set.clone(), outer / 10.0)),
+            });
+        }
+    }
+    let short = "SELECT q, count(*) FROM short_t GROUP BY q".to_string();
+    for key in ["v", "at"] {
+        for limit in [10, 1_000] {
+            let rest = format!("FROM lines l ORDER BY l.{key} LIMIT {limit}");
+            cases.push(ItemCase {
+                group: "d",
+                label: format!("rule 14 item, D, short_t, keys {key}, LIMIT {limit}"),
+                text: format!(
+                    "SELECT l.id, (SELECT count(*) FROM short_t t WHERE t.q = l.id) {rest}"
+                ),
+                baseline: format!("SELECT l.id {rest}"),
+                probe: (key == "v").then(|| (short.clone(), n as f64)),
+            });
+        }
+    }
+    cases
+}
+
+/// A plan's shape, from its `EXPLAIN` lines (`docs/sql-rule14-items-plan.md`, section 2): read
+/// in its keys' order (its `gives up after` line, or a read in an index's order) or sorted,
+/// and its select item's subquery made a join (a `join` line), keyed or not, or run.
+fn shape_of(plan: &sql::Plan) -> String {
+    let text = plan.to_string();
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let starts = |w: &str| lines.iter().find(|l| l.starts_with(w));
+    let order = match starts("gives up after") {
+        Some(line) => format!("in order, {line}"),
+        None if starts("ids: index order").is_some() => "in order".to_string(),
+        None if starts("ids: reverse index order").is_some() => "in order".to_string(),
+        None if starts("sort ").is_some() => "sorted".to_string(),
+        None => "not sorted".to_string(),
+    };
+    let item = match (lines.contains(&"join"), starts("keyed by:")) {
+        (true, Some(key)) => format!("the item a join, {key}"),
+        (true, None) => "the item a join, not keyed".to_string(),
+        (false, _) => "the item run".to_string(),
+    };
+    format!("{order}; {item}")
+}
+
+/// Each way's plan of `text` and its shape ([`shape_of`]), printed and given back by the
+/// way's name, in the order of `ways`.
+fn shapes_six(db: &Db<LocalConnector>, text: &str, ways: &[WaySix]) -> Vec<(String, String)> {
+    let tx = db.begin().unwrap();
+    let prepared = sql::prepare(text).unwrap();
+    (ways.iter())
+        .map(|way| {
+            let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &way.choices)
+                .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            let shape = shape_of(&plan);
+            println!("   shape {:<22} {shape}", way.name);
+            (way.name.clone(), shape)
+        })
+        .collect()
+}
+
+/// What a case of the select item's measurement gave (`docs/sql-rule14-items-plan.md`,
+/// section 2).
+struct Sides {
+    label: String,
+    /// Whether the plan as chosen makes the item: in step 1, before the heuristic, whether the
+    /// case was within the budget.
+    made: bool,
+    /// Each way's time, by its name.
+    took: Vec<(String, Option<Took>)>,
+    /// The statement without its item, as chosen.
+    baseline: Option<Took>,
+    /// The set's statement alone, as chosen, where a probe's cost is worked out.
+    set: Option<Took>,
+    /// The rows the block keeps, where a probe's cost is worked out.
+    kept: Option<f64>,
+}
+
+/// Each case's line of `sides`, at `n` rows, `label` analysed or not: whether the plan as
+/// chosen makes the item (`made`) or runs it (`run`), as chosen, the item made, with `InOrder::items_sorted` off and rule 14 as it was,
+/// in rows walked of `unit`; the item made over as chosen, and as chosen over the switch off
+/// (gate 2's criterion); the join's side (item made − baseline) and the runs' (as chosen −
+/// baseline); and where worked out, a probe's cost, (item made − baseline − the set alone)
+/// over the rows the block keeps.
+fn print_sides(n: u64, label: &str, sides: &[Sides], unit: Duration) {
+    let rows = |d: Duration| d.as_secs_f64() / unit.as_secs_f64();
+    let walked = |took: Option<Took>| match took {
+        Some(Took::Least(d)) => format!("{:.0}", rows(d)),
+        Some(Took::Past(d)) => format!(">{:.0}", rows(d)),
+        None => "-".to_string(),
+    };
+    let least = |took: Option<Took>| match took {
+        Some(Took::Least(d)) => Some(rows(d)),
+        _ => None,
+    };
+    println!();
+    println!(
+        "== the select item under rule 14, {n} rows, {label}: rows walked; x the item made over \
+         as chosen, and as chosen over items_sorted off"
+    );
+    for side in sides {
+        let way = |name: &str| {
+            (side.took.iter())
+                .find(|(w, _)| w == name)
+                .and_then(|(_, t)| *t)
+        };
+        let (chosen, made) = (way("chosen"), way("item made"));
+        let ratio = match (made, chosen) {
+            (Some(Took::Least(m)), Some(Took::Least(c))) => format!("x{:.2}", rows(m) / rows(c)),
+            (Some(Took::Past(m)), Some(Took::Least(c))) => format!(">x{:.2}", rows(m) / rows(c)),
+            (Some(Took::Least(m)), Some(Took::Past(c))) => format!("<x{:.2}", rows(m) / rows(c)),
+            _ => "-".to_string(),
+        };
+        let base = least(side.baseline);
+        let side_of = |t: Option<Took>| match (least(t), base) {
+            (Some(t), Some(b)) => format!("{:.0}", t - b),
+            _ => "-".to_string(),
+        };
+        let probe = match (least(made), base, least(side.set), side.kept) {
+            (Some(m), Some(b), Some(s), Some(k)) => format!("{:.3}", (m - b - s) / k),
+            _ => "-".to_string(),
+        };
+        let off = way("items sorted off");
+        let over_off = match (chosen, off) {
+            (Some(Took::Least(c)), Some(Took::Least(o))) => format!("x{:.2}", rows(c) / rows(o)),
+            (Some(Took::Past(c)), Some(Took::Least(o))) => format!(">x{:.2}", rows(c) / rows(o)),
+            (Some(Took::Least(c)), Some(Took::Past(o))) => format!("<x{:.2}", rows(c) / rows(o)),
+            _ => "-".to_string(),
+        };
+        println!(
+            "   {:<58} {:<6} chosen {:>10} made {:>10} {:<8} off {:>10} {:<8} as it was {:>10}  \
+             join's side {:>10} runs' side {:>10}  baseline {:>8} set {:>8} probe {probe}",
+            side.label,
+            if side.made { "made" } else { "run" },
+            walked(chosen),
+            walked(made),
+            ratio,
+            walked(off),
+            over_off,
+            walked(way("rule as it was")),
+            side_of(made),
+            side_of(chosen),
+            walked(side.baseline),
+            walked(side.set),
+        );
+    }
 }
 
 /// Part eight (`docs/sql-new-reads-plan.md`, section 19): the prices and A, before gate 1.

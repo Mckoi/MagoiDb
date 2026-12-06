@@ -987,6 +987,11 @@ pub(in crate::sql) struct InOrder {
     pub(in crate::sql) out_of_order: bool,
     /// Rule 14 by the runs a block may make (section 13).
     pub(in crate::sql) runs_expected: bool,
+    /// A select item's subquery of rule 14's block made a join where the block sorts whatever
+    /// is done, as within the budget, and priced either way (`docs/sql-rule14-items-plan.md`,
+    /// sections 3 and 4; criterion 4 of its gate 1); off, every such plan is gate 2's. It
+    /// stands only where the set is keyed (`NewReads::keyed`): unkeyed, gate 2's too.
+    pub(in crate::sql) items_sorted: bool,
     /// The margin: off, a read in order is taken wherever the keys allow, the first way,
     /// nothing weighed, for the tests.
     pub(in crate::sql) margin: bool,
@@ -1008,6 +1013,7 @@ impl InOrder {
         made_weighed: true,
         out_of_order: true,
         runs_expected: true,
+        items_sorted: true,
         margin: true,
     };
 
@@ -1026,6 +1032,7 @@ impl InOrder {
         made_weighed: false,
         out_of_order: false,
         runs_expected: false,
+        items_sorted: false,
         margin: false,
     };
 }

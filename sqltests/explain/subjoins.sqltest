@@ -270,3 +270,55 @@ test each-aggregate-and-an-exists-analysed {
         'output: id INTEGER = c.id'
     }
 }
+
+# A select item's subquery of a block that sorts whatever is done (one table, sort keys no index
+# holds, a window), made a join by the rule with the window's rows where its price keeps it
+# (docs/sql-rule14-items-plan.md, section 3): its set held keyed and probed for every row
+# before the sort. Its price, by hand: 4 x 20 + 0.1 x 2 x 1 + 0.25 x 2 + 20 x 0.4 = 88.7, within
+# 5 runs of 20 rows (100), past 4 (80), where it runs for each row of the window.
+setup sorted {
+    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, user_id INTEGER);
+    INSERT INTO users VALUES (1, 'ann'), (2, 'bob'), (3, 'cy'), (4, 'di'), (5, 'ed');
+    INSERT INTO users SELECT id + 5, concat(name, 'x') FROM users;
+    INSERT INTO users SELECT id + 10, concat(name, 'y') FROM users;
+    INSERT INTO notes SELECT id, mod(id, 7) FROM users;
+}
+
+@setup sorted
+test an-item-of-a-block-that-sorts {
+    EXPLAIN SELECT u.name, (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM users u ORDER BY u.name LIMIT 5;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 5'
+        '  sort u.name COLLATE binary'
+        '    join'
+        '      scan users AS u'
+        '      fill with NULLs'
+        '        hold (subquery 0) AS s0'
+        '          subquery 0, in FROM, run once and held'
+        '            group by user_id'
+        '              aggregates: count(*)'
+        '              scan notes AS n'
+        '                columns: user_id'
+        '            output: user_id INTEGER = user_id, count INTEGER = count(*)'
+        '          keyed by: s0.user_id = u.id'
+        '          joining: s0.user_id = u.id'
+        'output: name TEXT = u.name, "(SELECT count(*) FROM notes n WHERE n.user_id = u.id)" INTEGER = coalesce(s0.count, 0)'
+    }
+    EXPLAIN SELECT u.name, (SELECT count(*) FROM notes n WHERE n.user_id = u.id) FROM users u ORDER BY u.name LIMIT 4;
+    @columns plan TEXT
+    @rows ordered {
+        'limit 4'
+        '  sort name COLLATE binary'
+        '    scan users AS u'
+        'output: name TEXT = name, "(SELECT count(*) FROM notes n WHERE n.user_id = u.id)" INTEGER = (subquery 0)'
+        '  subquery 0, run for each row'
+        '    group'
+        '      aggregates: count(*)'
+        '      scan notes AS n'
+        '        columns: user_id'
+        '        filter: user_id = outer(id)'
+        '    output: "count(*)" INTEGER = count(*)'
+    }
+}

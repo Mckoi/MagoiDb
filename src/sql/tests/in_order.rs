@@ -14,7 +14,9 @@ use crate::sql::plan::choose::{
 };
 use crate::sql::plan::estimate::{self, Estimate};
 use crate::sql::plan::order::{Facts, Holding, held};
-use crate::sql::plan::{Access, Choices, Ids, InOrder, Key, NewReads, Node, Rewrites, Tuning};
+use crate::sql::plan::{
+    Access, Choices, Ids, InOrder, Key, LoopOrder, NewReads, Node, Reads, Rewrites, Tuning, Weigh,
+};
 
 /// `t`: `id`, `a`, `b` and `c` INTEGERs, `s` a TEXT in `binary`, `n` a TEXT in `nocase`.
 fn columns() -> Vec<Column> {
@@ -1649,11 +1651,10 @@ fn tied(got: &[Vec<Value>], want: &[Vec<Value>], text: &str) {
 /// heuristic off, the rule's first case (no index answers the correlation), both. A
 /// conjunct that would be left holding a subquery (a captured value outside a correlating
 /// equality, no candidate): none made, though the other is one the rule keeps. A select
-/// item's subquery (gate 2, items by the window): of a block that sorts whatever, never made
-/// a join; of a block read in order, asked with the window's rows, no index answering its
-/// correlation: at `LIMIT 1` fewer than `SET_MAKING`, not made, at `LIMIT 5` made; of a
-/// `SELECT DISTINCT`, which makes its items for every row, as any block's: made. The rows
-/// are held by the rule of ties: the keys tie.
+/// item's subquery, asked with the window's rows (gate 2) and, with `InOrder::items_sorted`,
+/// priced (`docs/sql-rule14-items-plan.md`, section 5), with the switch on and off: see
+/// `items`' table; of a `SELECT DISTINCT`, which makes its items for every row, as any
+/// block's: made. The rows are held by the rule of ties: the keys tie.
 #[test]
 fn rule_14_lifted() {
     use crate::sql::exec::note::Rule;
@@ -1671,6 +1672,8 @@ fn rule_14_lifted() {
         format!("INSERT INTO p VALUES {}", p.join(", ")),
         "CREATE TABLE q (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER)".to_string(),
         format!("INSERT INTO q VALUES {}", q.join(", ")),
+        "CREATE TABLE r (id INTEGER PRIMARY KEY, a INTEGER, c INTEGER)".to_string(),
+        "INSERT INTO r VALUES (1, 0, 1), (2, 1, 2), (3, 2, 3), (4, 3, 4), (5, 4, 5)".to_string(),
     ] {
         run(&mut tx, &text).unwrap();
     }
@@ -1721,12 +1724,25 @@ fn rule_14_lifted() {
         let (want, _) = rows_read(&mut tx, &text, &rule_as_it_was, Factor::Measured, false);
         tied(&rows, &want, &text);
     }
-    // A select item's subquery, by the window.
-    let grouped = |tx: &Tx<Sim>, text: &str| {
+    // A select item's subquery, by the window, priced with the switch on.
+    let grouped = |tx: &Tx<Sim>, text: &str, choices: &Choices| {
         note::rules();
-        let plan = plan_with(tx, text, &Choices::default());
+        let plan = plan_with(tx, text, choices);
         check_text(&plan);
         note::rules()[Rule::SubGrouped as usize] > 0
+    };
+    let items_off = with(InOrder {
+        items_sorted: false,
+        ..InOrder::ALL
+    });
+    // With the set not keyed, the switch does not stand: an unkeyed set is tried row by row
+    // (the review's), so each item is made as with the switch off.
+    let keys_off = Choices {
+        new_reads: Some(NewReads {
+            keyed: false,
+            ..NewReads::ALL
+        }),
+        ..Choices::default()
     };
     let item = |keys: &str, limit: u64| {
         format!(
@@ -1738,24 +1754,85 @@ fn rule_14_lifted() {
     let distinct = "SELECT DISTINCT p.c, p.b, (SELECT max(q.c) FROM q WHERE q.a = p.b) \
                     FROM p ORDER BY p.c DESC LIMIT 5"
         .to_string();
-    for (text, made) in [
-        (item("c", 5), false),
-        (item("a", 1), false),
-        (item("a", 5), true),
-        (distinct, true),
-    ] {
-        assert_eq!(grouped(&tx, &text), made, "{text}");
+    // A grouping block sorts whatever is done (sorted by its aggregate: sorted by its key, the
+    // proofs drop the sort): its item never made, the switch on or off.
+    let grouping = "SELECT count(*), p.c, (SELECT max(q.c) FROM q WHERE q.a = p.c) FROM p \
+                    GROUP BY p.c ORDER BY count(*) DESC, p.c LIMIT 10"
+        .to_string();
+    // Against `r`, of 5 rows: the price refuses it, a candidate all the same.
+    let short = "SELECT p.c, p.id, (SELECT max(r.c) FROM r WHERE r.a = p.b) FROM p \
+                 ORDER BY p.c LIMIT 5"
+        .to_string();
+    let always = Choices {
+        weigh: Some(Weigh::Always),
+        ..Choices::default()
+    };
+    assert!(grouped(&tx, &short, &always), "{short}: a candidate");
+    // `items`: each statement, whether its item is made as chosen and with `items_sorted`
+    // off. The price, `4 C + KEY S L + HOLD S + K (KEY L + TRY) <= W R`, worked by hand from
+    // the estimates: `q`'s set of 1,000 rows read (`C`), 100 held by the guess (`S`, `L` 6.64),
+    // a run a scan of `q` (`R` 1,000). Where `p` is sorted (keys `c`, no index), `K` is its
+    // 2,000 rows: 4,000 + 66 + 25 + 2,000 x 0.964 = 6,020, past `W R` at 6 rows (6,000) and
+    // within it at 7. Where `p_a` holds the keys within the budget (2,000 / 64 is 31 rows), `K`
+    // is the rows the read in order may read, 4 times the window: at 2 and 4 rows, 4,099 and
+    // 4,107, past 2,000 and 4,000 (gate 2's rule made both); at 5, 4,111 within 5,000; at 40,
+    // past the budget, 6,020 within 40,000. Against `r`: `C` and `R` 5, `S` one row (`L` 0),
+    // `K` 2,000: 20 + 0.25 + 600 = 620, past `W R` = 25.
+    let items = [
+        (item("c", 6), false, false),
+        (item("c", 7), true, false),
+        (item("a", 1), false, false),
+        (item("a", 2), false, true),
+        (item("a", 4), false, true),
+        (item("a", 5), true, true),
+        (item("a", 40), true, false),
+        (distinct, true, true),
+        (grouping, false, false),
+        (short, false, false),
+    ];
+    // A set its price refuses undone with the block as it was (`CHECK_UNDO` asserts it).
+    use crate::sql::plan::sub::{CHECK_UNDO, HELD_BYTES};
+    for (text, made, off) in items {
+        CHECK_UNDO.set(true);
+        let as_chosen = grouped(&tx, &text, &Choices::default());
+        CHECK_UNDO.set(false);
+        assert_eq!(as_chosen, made, "{text}");
+        assert_eq!(
+            grouped(&tx, &text, &items_off),
+            off,
+            "{text}: items_sorted off"
+        );
+        assert_eq!(grouped(&tx, &text, &keys_off), off, "{text}: keys off");
         let (rows, _) = rows_read(&mut tx, &text, &Choices::default(), Factor::Measured, false);
         let (want, _) = rows_read(&mut tx, &text, &rule_as_it_was, Factor::Measured, false);
         tied(&rows, &want, &text);
     }
+    // Where nothing is estimated (an order and reads given, no lengths), nothing is priced
+    // and no length read: the rule as asked, with the window's count, not its end (`LIMIT 1
+    // OFFSET 50` is fewer than `SET_MAKING`). The set keyed, as the switch needs (given
+    // reads take `NewReads::NONE`).
+    let unestimated = Choices {
+        order: LoopOrder::Written,
+        reads: Reads::Lookups,
+        in_order: Some(InOrder::ALL),
+        new_reads: Some(NewReads::ALL),
+        weigh: Some(Weigh::Rule),
+        ..Choices::default()
+    };
+    let offset = |limit: u64| {
+        format!(
+            "SELECT p.c, p.id, (SELECT max(q.c) FROM q WHERE q.a = p.b) FROM p \
+             ORDER BY p.c LIMIT {limit} OFFSET 50"
+        )
+    };
+    assert!(!grouped(&tx, &offset(1), &unestimated), "{}", offset(1));
+    assert!(grouped(&tx, &offset(2), &unestimated), "{}", offset(2));
     // Two candidates the rule keeps, the bound on a held table set at 150 rows, between the
     // sets' estimates (100 rows of `q`'s values and 200 of `p`'s, by the guess): the second
     // past it, both undone, the block as it was (`CHECK_UNDO` asserts it), the rows the rule's
     // as it was. With a select item's subquery beside them, the conjuncts are weighed first
     // and undone with the block as it was, and the item is not made a join after them: the
     // block keeps its conjuncts' subqueries (section 13).
-    use crate::sql::plan::sub::{CHECK_UNDO, HELD_BYTES};
     let two = "SELECT p.a, p.id FROM p WHERE EXISTS (SELECT 1 FROM q WHERE q.c = p.id) \
                AND EXISTS (SELECT 1 FROM p p2 WHERE p2.c = p.id) ORDER BY p.a LIMIT 5";
     let item = "SELECT p.a, p.id, (SELECT max(q.c) FROM q WHERE q.a = p.b) FROM p \

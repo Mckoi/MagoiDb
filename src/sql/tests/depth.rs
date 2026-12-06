@@ -1562,6 +1562,68 @@ fn new_reads_statements() -> Vec<(&'static str, usize, String)> {
     out
 }
 
+/// The select item's shape of `docs/sql-rule14-items-plan.md` (section 5), on `ct`: scalar
+/// items nested `n` deep (`SQL_DEPTH_NEST`, 15 by default) through an `IN` in the `WHERE`, each
+/// level a block that sorts whatever is done (no index holds `a.j + 0`) whose one item,
+/// correlated by `j` (no index starts with it), its rule makes a join and its price keeps.
+fn items_statements() -> Vec<(&'static str, usize, String)> {
+    let n = std::env::var("SQL_DEPTH_NEST")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(15);
+    let level = |inner: Option<&str>| {
+        let within = inner.map_or(String::new(), |q| format!(" WHERE a.id + 0 IN ({q})"));
+        format!(
+            "SELECT (SELECT count(*) FROM ct c WHERE c.j = a.j) FROM ct a{within} \
+             ORDER BY a.j + 0 LIMIT 20"
+        )
+    };
+    let mut q = level(None);
+    for _ in 1..n {
+        q = level(Some(&q));
+    }
+    vec![("items: a block that sorts, its item made, nested", n, q)]
+}
+
+/// Plans each of `statements` in `tx` as chosen (`docs/sql-rule14-items-plan.md`, section 5),
+/// each asserted to make every level's item a join, writes it, runs it, and plans it under
+/// `EXPLAIN ESTIMATE`. A pass of its own after [`new_reads_all`].
+fn items_all(tx: &mut Tx<Sim>, statements: &[(&str, usize, String)]) {
+    use crate::sql::exec::note::{self, Rule};
+    for (what, n, text) in statements {
+        if left_out(what) {
+            continue;
+        }
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            trace_shape(what, *n);
+            eprintln!("PHASE items");
+        }
+        let prepared = sql::prepare(text).unwrap();
+        note::rules();
+        let plan = sql::create_plan(tx, &prepared, &Params::new())
+            .unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        let fired = note::rules();
+        assert_eq!(
+            fired[Rule::SubGrouped as usize],
+            *n as u64,
+            "{what}: an item not made a join"
+        );
+        written(&plan, what);
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE items run");
+        }
+        let ran = crate::sql::exec::run_held(tx, plan, crate::sql::exec::WALK_FACTOR, u64::MAX);
+        ran.unwrap_or_else(|err| panic!("{what} ({n}): {err:?}"));
+        if std::env::var("SQL_DEPTH_TRACE").is_ok() {
+            eprintln!("PHASE items estimate");
+        }
+        let explained = sql::prepare(&format!("EXPLAIN ESTIMATE {text}")).unwrap();
+        let plan = sql::create_plan(tx, &explained, &Params::new())
+            .unwrap_or_else(|err| panic!("EXPLAIN ESTIMATE {what} ({n}): {err:?}"));
+        written(&plan, what);
+    }
+}
+
 /// Plans each of `statements` in `tx` with the new reads forced, the loops as written and
 /// a later table looked up wherever an index answers (`docs/sql-new-reads-plan.md`, section
 /// 17), each asserted to read the way its shape says, writes it, runs it (a grouping by hops
@@ -1863,6 +1925,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
     let tuned = tuned_statements();
     let in_order = in_order_statements();
     let new_reads = new_reads_statements();
+    let items = items_statements();
     let alters = alters();
     let shapes: Vec<(&str, usize)> = statements.iter().map(|(w, n, _)| (*w, *n)).collect();
     // A `DEFAULT`'s expression is parsed as any other, inside the constraint's
@@ -2134,6 +2197,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 tuned_all(&mut tx, &tuned);
                 in_order_all(&mut tx, &in_order);
                 new_reads_all(&mut tx, &new_reads);
+                items_all(&mut tx, &items);
                 alter_all(&mut tx, &alters);
             })
             .unwrap()

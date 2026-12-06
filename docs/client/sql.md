@@ -1165,10 +1165,20 @@ value of an assignment to several columns. It runs in a query and in a write.
   **A query of one table with an `ORDER BY` and a `LIMIT`** (`docs/sql-ordered-reads-plan.md`,
   section 13): where no index holds its keys within the read-in-order budget, or it groups
   or is a `SELECT DISTINCT`, it sorts whatever is done, and the subqueries of its
-  conditions are made joins as any query's; a subquery in a select item, made for the
-  window's rows alone, is then never made a join (made one, its set was probed for every
-  row before the sort: 787 times the runs at `LIMIT 1`), but in a `SELECT DISTINCT`, which
-  makes its items for every row it reads, as any query's. Where an index holds the keys, the query may read in that order and stop,
+  conditions are made joins as any query's. A subquery in a select item, made for the
+  window's rows alone, is asked with the window's rows as `n` and priced
+  (`docs/sql-rule14-items-plan.md`): its set, held and keyed by its correlating columns, is
+  probed for every row the query keeps before the sort, so it is made a join only where
+  `4 C + 0.1 S log2 S + 0.25 S + K (0.1 log2 S + 0.3)` is no more than `W R`, `C` the set's
+  estimated cost (its read, taken 4 times, `ITEM_SET_MAKING`, measured at 3.2 to 3.4 times
+  its read), `S` its estimated rows (the logarithm of at least one), `K` the rows the query
+  keeps, `W` the window's rows and `R` a run's estimated cost; a number not estimated leaves
+  it to the rule. Measured on two tables of 10,000 rows, no index answering the correlation,
+  it is made from a window of 6 rows; at `LIMIT 10` it took 0.72 of the runs' time, at
+  `LIMIT 1000` 0.01 (before the set was keyed, probed row by row, such a join was 787 times
+  the runs at `LIMIT 1`). It is never made in a query that groups or whose order decides a
+  value of the query around it; in a `SELECT DISTINCT`, which makes its items for every row
+  it reads, it is asked as any query's. Where an index holds the keys, the query may read in that order and stop,
   running a subquery only for the rows it reads: so the rule is asked with those rows, four
   times the rows it expects to read (no more than the index's ranges hold), as `n`: a set
   the rule would make is made where `n` is at least 2 (`SET_MAKING`), for an `EXISTS` at
@@ -1176,8 +1186,9 @@ value of an assignment to several columns. It runs in a query and in a write.
   run for each row it keeps, and is taken at 2); the widenings by
   statistics with this `n`; and only where every conjunct holding a subquery is made a
   join, else none is (a join with a conjunct that holds a subquery sorts whatever is
-  done); a subquery in a select item is asked with the window's rows as `n`, and is made
-  only once every conjunct's set stands. A set found too large to hold undoes every
+  done); a subquery in a select item is asked with the window's rows as `n`, priced the
+  same way with `K` the rows the read in order may read, and is made only once every
+  conjunct's set stands. A set found too large to hold undoes every
   conjunct's set made before it, and then no item's set is made.
   A set whose estimated rows, at 128 bytes a row, pass 64 MiB is not made; it is held in
   memory outside that budget and, read after the query's tables, keyed by its correlating

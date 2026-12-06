@@ -17,7 +17,9 @@
 //! - **Conditions that can fail** (section 11): a subquery with a conjunct that can fail
 //!   is no candidate, and a conjunct of the block that can fail placed at the subquery's
 //!   table or after it waits for the set.
-//! - **Undone** where the set's estimate passes what a held table may hold (section 8).
+//! - **Undone** where the set's estimate passes what a held table may hold (section 8), or,
+//!   for a select item's subquery of a block of one table with sort keys and a window, where
+//!   its price refuses it ([`item_priced`], `docs/sql-rule14-items-plan.md`).
 //!
 //! Every function is a loop over lists of its own, and those the read half calls are not
 //! inlined: they sit under every level of subqueries (section 17).
@@ -1340,6 +1342,9 @@ pub(in crate::sql) const SET_MAKING: f64 = 2.0;
 /// grouping and window, or under a `SELECT DISTINCT` past its grouping and `HAVING`, before
 /// its rows are made distinct and cut.
 fn runs_for(block: &Block, at: &Standing, numbers: &Numbers, collations: &Collations) -> f64 {
+    let Standing::Conjunct(i) = at else {
+        return item_rows(block, numbers, collations).1;
+    };
     let layout = Layout::of(&block.joined);
     let problem = Problem::new(
         &block.sources,
@@ -1352,35 +1357,137 @@ fn runs_for(block: &Block, at: &Standing, numbers: &Numbers, collations: &Collat
     );
     let loops = problem.order();
     let costing = problem.costed_as(&loops, None);
-    match at {
-        Standing::Conjunct(i) => {
-            let after: f64 = (block.conjuncts[*i..].iter())
-                .map(|c| problem.guess().share(&c.bound))
-                .product();
-            let after = after.max(f64::MIN_POSITIVE);
-            let plain = block.order.is_empty() && block.group.is_none() && block.distinct.is_none();
-            let rows = match block.window {
-                Some(window) if plain => costing.rows.min(window.wanted() as f64),
-                _ => costing.rows,
-            };
-            let reached = (costing.steps.iter())
-                .map(|(outer, step)| outer * step.gathered)
-                .fold(1.0, f64::max);
-            (rows / after).min(reached)
+    let after: f64 = (block.conjuncts[*i..].iter())
+        .map(|c| problem.guess().share(&c.bound))
+        .product();
+    let after = after.max(f64::MIN_POSITIVE);
+    let plain = block.order.is_empty() && block.group.is_none() && block.distinct.is_none();
+    let rows = match block.window {
+        Some(window) if plain => costing.rows.min(window.wanted() as f64),
+        _ => costing.rows,
+    };
+    let reached = (costing.steps.iter())
+        .map(|(outer, step)| outer * step.gathered)
+        .fold(1.0, f64::max);
+    (rows / after).min(reached)
+}
+
+/// The rows `block` keeps, which reach a select item's join before its tail, and the rows its
+/// items are made for ([`runs_for`] of a select item: its rows past its grouping and window,
+/// or under a `SELECT DISTINCT` past its grouping and `HAVING`), its sources' `numbers` given.
+/// Not inlined: its problem sits under every level of subqueries, through [`item_priced`] and
+/// [`runs_for`].
+#[inline(never)]
+fn item_rows(block: &Block, numbers: &Numbers, collations: &Collations) -> (f64, f64) {
+    let layout = Layout::of(&block.joined);
+    let problem = Problem::new(
+        &block.sources,
+        &block.starts,
+        &layout,
+        &block.conjuncts,
+        numbers,
+        collations,
+        vec![None; block.sources.len()],
+    );
+    let loops = problem.order();
+    let costing = problem.costed_as(&loops, None);
+    let tail = estimate::Tail {
+        group: block.group.as_ref(),
+        distinct: false,
+        output: &block.output,
+        order: &block.order,
+        window: block.window.filter(|_| block.distinct.is_none()),
+    };
+    let r = width(block);
+    let values = |p| (p < r).then(|| problem.guess().values(p));
+    let made_for = estimate::block(costing.rows, costing.cost, costing.whole, tail, values).rows;
+    (costing.rows, made_for)
+}
+
+/// How many times its read a select item's set is priced at to make, in [`ItemPrice::keeps`]
+/// alone (`docs/sql-rule14-items-plan.md`, section 3): step 1 measured the set of a count
+/// grouped by a column of 10,000 and 100,000 rows at 3.2 to 3.4 times its read, and a price
+/// of `SET_MAKING`'s 2 kept a join from a count of 3.4 that won from 6.5 to 7; the user's
+/// decision at its gate 1 (5 December 2026), `SET_MAKING` left at 2 everywhere else.
+pub(in crate::sql) const ITEM_SET_MAKING: f64 = 4.0;
+
+/// Where a select item's set of rule 14's block is priced, and so the rows its probes are
+/// made for, `K` (`docs/sql-rule14-items-plan.md`, section 3, and its gate 1's criterion 4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Probes {
+    /// The block sorts whatever is done: the rows it keeps, each probed before the sort.
+    Kept,
+    /// An index holds its keys within the budget: the rows the read in order may read, the
+    /// `n` of [`runs_in_order`].
+    Read(f64),
+}
+
+/// The numbers a select item's price takes before its set is applied
+/// (`docs/sql-rule14-items-plan.md`, section 3).
+#[derive(Debug, Clone, Copy)]
+struct ItemPrice {
+    /// `K`, the rows a probe of the set is made for, as [`Probes`] says.
+    probes: f64,
+    /// `W`, the rows the block's items are made for: the window's rows.
+    made_for: f64,
+    /// `R`, a run's estimated cost, of the subquery's own plan.
+    run: f64,
+}
+
+impl ItemPrice {
+    /// Whether the join of a set estimated at `set`, `S` its rows and `C` its cost, is kept:
+    /// `ITEM_SET_MAKING · C + KEY · S · L + HOLD · S + K · (KEY · L + TRY) <= W · R`, `L` the
+    /// logarithm of `S` floored at one row. Where any number is not estimated (a NaN), it is
+    /// not priced: kept, as the rule says.
+    fn keeps(self, set: &estimate::Estimate) -> bool {
+        use super::choose::{HOLD, KEY, TRY};
+        let (s, c) = (set.rows, set.cost);
+        let ItemPrice {
+            probes: k,
+            made_for: w,
+            run: r,
+        } = self;
+        if [s, c, k, w, r].iter().any(|n| n.is_nan()) {
+            return true;
         }
-        Standing::Item(..) => {
-            let tail = estimate::Tail {
-                group: block.group.as_ref(),
-                distinct: false,
-                output: &block.output,
-                order: &block.order,
-                window: block.window.filter(|_| block.distinct.is_none()),
-            };
-            let r = width(block);
-            let values = |p| (p < r).then(|| problem.guess().values(p));
-            estimate::block(costing.rows, costing.cost, costing.whole, tail, values).rows
-        }
+        let l = s.max(1.0).log2();
+        ITEM_SET_MAKING * c + KEY * s * l + HOLD * s + k * (KEY * l + TRY) <= w * r
     }
+}
+
+/// The price of the select item's subquery standing at `at` in `block`, before its set is
+/// applied (`docs/sql-rule14-items-plan.md`, section 4): `K` as `probes` says and `W`, through
+/// the block's numbers, gathered into `ruled` the first time, and `R`, its plan's estimated
+/// cost. Taken on the block as it is: once the set is applied, the block holds it as a source
+/// `ruled` has no length for until it is kept. `None` for a block not estimated, which is not
+/// priced and reads no length (the review's). Not inlined: it sits under every level of
+/// subqueries.
+#[inline(never)]
+fn item_priced<C: Connector>(
+    cx: &Cx<'_, C>,
+    block: &Block,
+    at: &Standing,
+    probes: Probes,
+    ruled: &mut Option<Numbers>,
+) -> Result<Option<ItemPrice>, Error> {
+    if !cx.choices.estimates() {
+        return Ok(None);
+    }
+    if ruled.is_none() {
+        *ruled = Some(numbers::gather(cx, &block.sources)?);
+    }
+    let numbers = ruled.as_ref().expect("gathered above");
+    let (kept, made_for) = item_rows(block, numbers, cx.tx.db().collations());
+    let probes = match probes {
+        Probes::Kept => kept,
+        Probes::Read(n) => n,
+    };
+    let run = estimate::of(&subquery_at(block, at).0.node).cost;
+    Ok(Some(ItemPrice {
+        probes,
+        made_for,
+        run,
+    }))
 }
 
 /// The index of a subquery's plan, `node`, whose read is made from a captured value: its
@@ -1782,8 +1889,11 @@ pub(in crate::sql) fn keeps(before: f64, after: f64) -> bool {
 /// the read in order may read, without it the rule's first case alone ([`Asked`]), and
 /// either way only where every conjunct holding a subquery is a candidate it keeps
 /// ([`every_conjunct`]); one of its conjuncts' sets not made after all, or undone, every set
-/// made before it undone too, the last first, and nothing more made. Not inlined: it sits
-/// under every level of subqueries.
+/// made before it undone too, the last first, and nothing more made. A select item's subquery
+/// of such a block is asked with the window's rows, and with `InOrder::items_sorted` and the
+/// set keyed priced ([`item_priced`], `docs/sql-rule14-items-plan.md`), where the block sorts
+/// whatever is done too, but a grouping or an `ordered` one. Not inlined: it sits under every
+/// level of subqueries.
 #[inline(never)]
 pub(super) fn decided<C: Connector>(
     cx: &Cx<'_, C>,
@@ -1816,19 +1926,30 @@ pub(super) fn decided<C: Connector>(
             Some(_) => Asked::FirstCase,
         },
     };
-    // A select item's subquery of such a block, made for the window's rows alone (the
-    // user's decision at gate 2, 1 December 2026: part seven B measured one made a join of
-    // a block that sorts 787 times the runs, its set probed for every row before the sort):
-    // never made a join where the block sorts whatever, else asked with the window's rows.
+    // A select item's subquery of such a block, made for the window's rows alone, asked with
+    // them (gate 2, 1 December 2026). Where the block sorts whatever is done, gate 2 never made
+    // it a join (part seven B: 787 times the runs, its set tried row by row before the sort);
+    // since the set is keyed, with `InOrder::items_sorted`, it is asked so there too, but in a
+    // grouping or an `ordered` block, and priced with a probe for every row the block keeps
+    // (`docs/sql-rule14-items-plan.md`, sections 3 and 4); within the budget, with the switch,
+    // priced too, with a probe for every row the read in order may read (its gate 1's
+    // criterion 4). The switch stands only where the set is keyed (`NewReads::keyed`): the price
+    // is a keyed set's, and an unkeyed set is tried row by row, as gate 2 found (the review's).
     // A `SELECT DISTINCT` makes its items for every row it reads, so its are asked as any
     // block's; without the heuristic, the rule's first case alone, as the conjuncts.
-    let item_asked = match (fourteen, asked) {
-        (false, _) | (true, Asked::FirstCase) => Some(asked),
-        (true, Asked::Runs) if block.distinct.is_some() => Some(asked),
-        (true, Asked::Runs) => None,
-        (true, Asked::InOrder(_)) => {
-            Some(Asked::InOrder(block.window.map_or(0.0, |w| w.count as f64)))
+    let items_sorted = cx.choices.in_order().items_sorted && cx.choices.new_reads().keyed;
+    let count = block.window.map_or(0.0, |w| w.count as f64);
+    let (item_asked, priced) = match (fourteen, asked) {
+        (false, _) | (true, Asked::FirstCase) => (Some(asked), None),
+        (true, Asked::Runs) if block.distinct.is_some() => (Some(asked), None),
+        (true, Asked::Runs) if items_sorted && block.group.is_none() && !block.ordered => {
+            (Some(Asked::InOrder(count)), Some(Probes::Kept))
         }
+        (true, Asked::Runs) => (None, None),
+        (true, Asked::InOrder(n)) => (
+            Some(Asked::InOrder(count)),
+            items_sorted.then_some(Probes::Read(n)),
+        ),
     };
     if asked.in_order()
         && !every_conjunct(cx, block, &marks, &copies, asked, &mut facts, &mut ruled)?
@@ -1902,6 +2023,14 @@ pub(super) fn decided<C: Connector>(
             let before = cost(block, &numbers, collations);
             weighed = Some((numbers, before));
         }
+        // A select item's set of rule 14's block priced: its numbers taken before the set is
+        // applied (`docs/sql-rule14-items-plan.md`, section 4).
+        let price = match (&at, priced) {
+            (Standing::Item(..), Some(probes)) if weigh == Weigh::Rule => {
+                item_priced(cx, block, &at, probes, &mut ruled)?
+            }
+            _ => None,
+        };
         #[cfg(test)]
         let before = CHECK_UNDO.get().then(|| block.clone());
         // The rules noted so far, put back where the set is undone: what was carried into it
@@ -1917,12 +2046,16 @@ pub(super) fn decided<C: Connector>(
         };
         let blocks = derived.bound.take().expect("a set is bound");
         let node = block::read_derived(cx, blocks, done)?;
-        let rows = estimate::of(&node).rows;
+        let set = estimate::of(&node);
+        let rows = set.rows;
         derived.node = node;
         // A set held in memory outside the budget is not made past it (assumption 13):
         // with no estimate (none is made under an order and reads a test gives with no
         // lengths) it is made.
         let past = !rows.is_nan() && rows * ROW_BYTES as f64 > held_bytes();
+        // A select item's set its price refuses, undone as one past the bound: the last set
+        // applied, never among a conjunct's.
+        let refused = !past && price.is_some_and(|price| !price.keeps(&set));
         // Weighed: kept where the block costs less with it.
         let mut with = None;
         if chosen && !past {
@@ -1937,7 +2070,7 @@ pub(super) fn decided<C: Connector>(
                 with = Some((numbers, after));
             }
         }
-        if past || (chosen && with.is_none()) {
+        if past || refused || (chosen && with.is_none()) {
             undo(block, applied);
             #[cfg(test)]
             note::put_back(noted);
