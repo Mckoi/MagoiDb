@@ -1,318 +1,394 @@
-# The SQL server's protocol
+# SQL Wire Protocol Specification
 
-A technical document for implementors of clients, in any language: what a client and the server
-`dbserver` send each other over TCP. How the server is run is in `docs/operations.md`; the SQL it
-takes is in `docs/client/sql.md`; why it is made so is in `docs/sql-server-plan.md`. The reference in
-code is `server/src/protocol.rs` and `server/src/protocol/`, and `server/src/client.rs` is a client.
+This document specifies the binary TCP wire protocol spoken between `dbserver` and custom SQL clients in any language.
 
-`server/vectors/client.txt` and `server/vectors/server.txt` hold every message once, as a line that
-says what it is and a line of its bytes in hexadecimal. A library is tested against them first.
+- **Server setup and operations:** `docs/operations.md`
+- **Supported SQL dialect:** `docs/client/sql.md`
+- **Design rationale:** `docs/sql-server-plan.md`
+- **Reference code:** `server/src/protocol.rs` and `server/src/protocol/` (wire codec and types); `server/src/client.rs` (reference client)
 
-## 1. A connection
+### Test Vectors
 
-```text
-client                                        server
-Hello r1, Login r2 "ann"               -->
-                                       <--    Welcome r1, Ok r2
-Begin    r3 t1 "shop"                  -->
-Execute  r4 t1 UPDATE stock ...        -->
-Commit   r5 t1                         -->
-                                       <--    Began r3, Done r4 (1 row changed), Committed r5
-```
+`server/vectors/client.txt` and `server/vectors/server.txt` contain canonical test vectors covering every message type. Each entry consists of a human-readable description line followed by the exact frame bytes encoded in lowercase hexadecimal. Validate your encoder and decoder against these vectors before testing against a live server.
 
-1. Connect, and make the TLS handshake (TLS 1.3) if the server has a certificate. A server with none
-   listens on the loopback address alone.
-2. Send `Hello` and wait for `Welcome`. **Send the password only after it**: a client that speaks
-   plain text to a TLS port fails here, before it has given the password away.
-3. Send `Login`. After `LoginFailed` it can be sent again, within 10 s of connecting.
-4. Send anything else.
+---
 
-There is one version, and nothing is negotiated: a server refuses another (`Version`).
-
-Keep the sending half open until the last answer has come: a client that ends it is taken for gone,
-and its transactions are rolled back.
-
-## 2. Frames
+## 1. Connection Lifecycle
 
 ```text
-[length u32] [kind u8] [request u32] [transaction u32] [body]
+Client                                        Server
+------                                        ------
+Hello    (req=1, tx=0)                -->
+                                      <--     Welcome   (req=1, tx=0)
+Login    (req=2, tx=0, "ann", ...)    -->
+                                      <--     Ok        (req=2, tx=0)
+
+Begin    (req=3, tx=1, "shop")        -->
+Execute  (req=4, tx=1, UPDATE ...)    -->
+Commit   (req=5, tx=1)                -->
+                                      <--     Began     (req=3, tx=1)
+                                      <--     Done      (req=4, tx=1, changed=1)
+                                      <--     Committed (req=5, tx=1, index=...)
 ```
 
-Integers are little-endian. `length` counts what follows it: 9 at the least, and 64 MiB at the most
-(4 KiB before login). In a body:
+1. **Connect (and perform TLS handshake).** Open a TCP connection to the server. If the server is configured with a TLS certificate, immediately perform a TLS 1.3 handshake. Servers without a TLS certificate only bind to loopback addresses.
+2. **Send `Hello` and wait for `Welcome`.** **Do not send `Login` until `Welcome` is received.** Waiting ensures that a client mistakenly speaking plaintext to a TLS-enabled port fails during the handshake rather than leaking its password.
+3. **Authenticate with `Login`.** Send `Login` with a profile name and password. If the server replies with `LoginFailed` (`200`), the client may retry `Login`. Authentication must succeed within 10 seconds of connecting, or the server closes the connection with `Idle` (`508`).
+4. **Send normal requests.** After `Login` succeeds (`Ok`), the connection is open for transactions, uploads, and administrative commands.
 
-| Written | Is |
+**Protocol version:** The protocol has a single fixed version (`1`) with no version negotiation. Sending any other version causes the server to respond with `Version` (`101`) and close the connection.
+
+**TCP half-close:** Keep the write half of the TCP socket open until the last expected response has been received. If the client shuts down its sending half (sends TCP `FIN`), the server treats the client as disconnected and rolls back all open transactions.
+
+---
+
+## 2. Framing and Wire Encoding
+
+Every message in both directions is sent as a length-prefixed binary frame:
+
+```text
++------------+---------+-------------+-----------------+-----------------+
+| length u32 | kind u8 | request u32 | transaction u32 | body (variable) |
++------------+---------+-------------+-----------------+-----------------+
+   4 bytes     1 byte      4 bytes         4 bytes          0..N bytes
+```
+
+All multi-byte integers are **little-endian**.
+
+- **`length`** is the byte length of everything following the `length` field itself: the 9-byte header (`kind` + `request` + `transaction`) plus the body.
+  - Minimum length: **9 bytes** (an empty body).
+  - Maximum length: **64 MiB** (`67,108,864` bytes) after login, or **4 KiB** (`4,096` bytes) before login completes.
+  - Frames shorter than 9 bytes or exceeding the limit are rejected with `Malformed` (`100`), closing the connection.
+- **Exact body boundaries:** Decoders must consume the entire body. Trailing unread bytes or truncated payloads are rejected with `Malformed` (`100`).
+
+### Primitive Types
+
+| Notation | Encoding |
 | --- | --- |
-| `u8`, `u16`, `u32`, `u64` | A number |
-| flag | A `u8`, 0 or 1 |
-| bytes | A `u32` length, then as many bytes |
-| text | Bytes that are UTF-8 |
-| list of X | A `u32` count, then as many X |
-| value | Section 4 |
+| `u8`, `u16`, `u32`, `u64` | Unsigned little-endian integer. |
+| `i64` | Signed 64-bit little-endian two's-complement integer. |
+| `flag` | Single `u8`: `0` = false, `1` = true. Any other value is `Malformed`. |
+| `bytes` | `u32` byte length followed by that many raw bytes. |
+| `text` | `bytes` whose payload must be valid UTF-8. |
+| `list<T>` | `u32` item count followed by that many consecutive `T` elements. |
+| `value` | Tagged value encoding (see Section 4). |
 
-A body ends where its message does: bytes left over are refused, as a cut one is.
+### Header Fields
 
-**`request`** is the client's number for a request, and every answer to it carries it. It is not 0,
-and not the number of a request still waiting for its last answer. Numbers can be used again after it.
+**`request`** is a non-zero, client-assigned identifier used to correlate a request with its responses. The server echoes this value in every response belonging to the request. An ID must be unique among all currently in-flight requests, and may be reused once the request's final response has been received. (Exceptions: `Data` and `Finish` reuse their parent `Upload`'s request ID; `Cancel` does not register as in-flight and its `request` field is ignored, with `0` used by convention; unsolicited server messages `Ended` and `Goodbye` carry `request = 0`.)
 
-**`transaction`** is the client's number for a transaction, 0 for a request of none. Each `Begin`
-takes a higher one than the last, so that a late request can never reach a newer transaction.
+**`transaction`** is a client-assigned identifier for a transaction, or `0` for non-transactional requests. Every new transaction (`Begin`, or a `Batch` starting with `Begin`) must use a **strictly greater** `transaction` ID than all previously started transactions on the connection. This guarantees that a delayed or pipelined request for an ended transaction can never accidentally target a newer one.
 
-**Order.** Requests of one transaction run in the order sent, and their answers come in that order;
-those of different transactions in none. So requests can be sent without waiting for the answers
-before them, 64 at the most waiting for one transaction: the next is refused, `TooManyRequests`, as is
-one that comes when the bodies of those waiting hold a frame's worth of bytes (64 MiB) or more, a
-request of no bytes among them. Requests of no transaction run beside all of it.
+### Ordering, Concurrency, and Pipelining
 
-## 3. What a client sends
+- **Within a transaction:** Requests sharing the same `transaction` ID execute strictly in the order sent, and their responses arrive in that same order.
+- **Across transactions:** Requests for different transactions may run concurrently, and their responses (including individual `Rows` frames of streaming queries) may arrive in any order.
+- **Non-transactional requests (`transaction = 0`):** Execute independently alongside active transactions.
+- **Pipelining and queue limits:** Because intra-transaction ordering is guaranteed, clients may pipeline requests for a transaction without waiting for prior responses. Each transaction's queue allows at most **64** waiting requests (or the `requests` limit advertised in `Welcome`) and less than **64 MiB** of queued request body bytes. Once either limit is reached (including when queued bodies total 64 MiB or more, even if the next request has an empty body), additional requests for that transaction are rejected with `TooManyRequests` (`506`).
 
-| Kind | Message | Body | Answer |
+---
+
+## 3. Client Messages
+
+| Kind | Message | Body | Typical Response(s) |
 | --- | --- | --- | --- |
-| 1 | `Hello` | the bytes `DBSQ`, version `u16` (1), client's name text | `Welcome` |
-| 2 | `Login` | profile text, password text | `Ok` |
-| 3 | `Ping` | | `Ok` |
-| 4 | `Begin` | database text | `Began` |
-| 5 | `Execute` | SQL text, references flag, window `u32`, timeout_ms `u32`, list of value, list of (name text, value) | `Columns` and `Rows`... if it is a query, then `Done` or `Paused` |
-| 6 | `Fetch` | the `Execute`'s request `u32`, window `u32` | `Rows`..., then `Done` or `Paused` |
-| 7 | `Discard` | the request `u32` of an `Execute`, or with transaction 0 of an `Upload` | `Ok` |
-| 8 | `Upload` | database text | `More` now and then, then `Uploaded` (section 7) |
-| 9 | `Data` | bytes | none: it has its `Upload`'s number |
-| 10 | `Finish` | | none of its own: it has its `Upload`'s number |
-| 11 | `Read` | reference `u64`, offset `u64`, length `u32` | `Data` (section 7) |
-| 12 | `Commit` | flag: only if no statement failed | `Committed` |
-| 13 | `Rollback` | | `Ok` |
-| 14 | `Resume` | | `Committed`, as for `Commit` (section 6) |
-| 15 | `Batch` | list of parts (section 5) | each part's answer, in order |
-| 16 | `Cancel` | request `u32` | none: the request it names is answered |
-| 32 | `CreateDatabase` | name text | `Ok` |
-| 33 | `PutProfile` | name text, flag, the password text if that is 1, administrator flag, enabled flag | `Ok` |
-| 34 | `DropProfile` | name text | `Ok` |
-| 35 | `ListProfiles` | | `Profiles` |
-| 36 | `Stop` | | `Ok`; a `Goodbye` follows once the server stops |
+| 1 | `Hello` | magic `DBSQ` (4 raw bytes: `0x44 0x42 0x53 0x51`), `version: u16` (`1`), `client: text` | `Welcome` |
+| 2 | `Login` | `profile: text`, `password: text` | `Ok` |
+| 3 | `Ping` | *(empty)* | `Ok` |
+| 4 | `Begin` | `database: text` | `Began` |
+| 5 | `Execute` | `sql: text`, `references: flag`, `window: u32`, `timeout_ms: u32`, `positional: list<value>`, `named: list<(text, value)>` | Query: `Columns`, zero or more `Rows`, then `Done` or `Paused`. Non-query: `Done`. |
+| 6 | `Fetch` | `of: u32` (`Execute` request ID), `window: u32` | Zero or more `Rows`, then `Done` or `Paused` |
+| 7 | `Discard` | `of: u32` (request ID of an `Execute`, or with `transaction = 0`, of an `Upload`) | `Ok` |
+| 8 | `Upload` | `database: text` | Periodic `More` frames, then `Uploaded` (Section 7) |
+| 9 | `Data` | `chunk: bytes` | *(none; carries the parent `Upload`'s `request` ID)* |
+| 10 | `Finish` | *(empty)* | *(none of its own; carries the parent `Upload`'s `request` ID)* |
+| 11 | `Read` | `id: u64`, `offset: u64`, `length: u32` | `Data` (Section 7) |
+| 12 | `Commit` | `unless_failed: flag` | `Committed` |
+| 13 | `Rollback` | *(empty)* | `Ok` |
+| 14 | `Resume` | *(empty)* | `Committed` or commit error (Section 6) |
+| 15 | `Batch` | `parts: list<part>` (Section 5) | Each part's response(s), in order |
+| 16 | `Cancel` | `of: u32` (target request ID) | *(none; the target request receives its own terminal response)* |
+| 32 | `CreateDatabase` | `name: text` | `Ok` |
+| 33 | `PutProfile` | `name: text`, `has_password: flag`, `[password: text if has_password == 1]` *(if `0`, preserves existing password)*, `admin: flag`, `enabled: flag` | `Ok` |
+| 34 | `DropProfile` | `name: text` | `Ok` |
+| 35 | `ListProfiles` | *(empty)* | `Profiles` |
+| 36 | `Stop` | *(empty)* | `Ok`, followed by unsolicited `Goodbye` once the server stops |
 
-Those from 32 on are administrators'. Any request can be answered `Error` instead, which is then its
-last answer. It can come after the first answers: a query stopped while its rows are sent has `Columns`,
-some `Rows`, and then `Error`.
+Messages with kind **32 and above** are administrative commands.
 
-**`Execute`**
+Any request may receive an `Error` response instead of its normal response; `Error` is always the **final** response for that request. For multi-frame responses, `Error` can arrive mid-stream — for example, a query cancelled while streaming may emit `Columns`, some `Rows` frames, and finally `Error`.
 
-- **Parameters** are values for `?1`, `?2` and on (a bare `?` takes the next number), then values by
-  name, with the name's prefix (`:a`). A frame holds a million values at the most.
-- **`window`** is how many bytes of rows to send before `Paused`, a row at the least; 0 is all of them.
-  The rest is held, and `Fetch` gives more of it: it names the `Execute`, and its answers carry its own
-  number. So a client that reads a
-  result slowly holds up no other transaction. An `Execute` or a `Batch` sent with that number again lets
-  go of it, as `Discard` does.
-- **`timeout_ms`** stops the statement after that long, 0 for never. The time starts with the
-  statement, not with the request, and is looked at every 250 ms or so.
-- **`Cancel`** stops it at any time, also while it waits for its turn. One that comes too late does
-  nothing. A `Cancel`'s own number is passed over, and waits for nothing: the vectors send 0. An `Execute` or a `Fetch` stopped while its rows are sent lets go of the rows not sent. The
-  references sent stay good, and `Discard` lets go of them.
-- A transaction may hold 64 MiB of results not fetched yet. A longer one is `ResultTooLong`. References
-  (section 7) take some of it until `Discard` lets go of them.
+### Message Details
 
-**`Commit`, `Rollback`.** A transaction left open with no request for 5 minutes is ended by the server.
+#### `Execute`, `Fetch`, and `Discard`
 
-## 4. Values
+- **Parameters:** `positional` supplies values for `?1`, `?2`, ... (a bare `?` takes the next sequential index). `named` supplies `(name, value)` pairs where `name` includes its SQL prefix (e.g., `:a`). A single client frame may contain at most `1,048,576` (`2^20`) values in total.
+- **Row streaming (`window` and `Fetch`):** `window` sets the approximate byte budget of rows to send before pausing with `Paused` (at least one row is always sent if any remain). A `window` of `0` sends the entire result set without pausing. Remaining rows stay buffered on the server until retrieved via `Fetch`, which specifies the original `Execute`'s request ID in `of`. Responses to `Fetch` carry the `Fetch`'s own `request` ID. This allows a slow consumer to pace row delivery without stalling other transactions on the same connection.
+- **Releasing held state (`Discard`):** Sending `Discard` with an `Execute`'s request ID releases any buffered unfetched rows and any held BLOB references for that statement. Reusing that request ID in a later `Execute` or `Batch` within the same transaction also releases the previous statement's held state.
+- **Result buffer limit:** Each transaction may hold up to **64 MiB** (or the `results` limit in `Welcome`) of unfetched results across all paused queries. Exceeding this limit fails with `ResultTooLong` (`503`). Active BLOB references (Section 7) also count against this limit until released via `Discard`.
+- **Statement timeout (`timeout_ms`):** Stops statement execution after `timeout_ms` milliseconds (`0` disables the timeout). The clock starts when the statement begins executing (not when it is queued) and is checked on a ~250 ms server tick.
 
-A tag `u8`, then the content.
+#### `Cancel`
 
-| Tag | Value | Content |
-| --- | --- | --- |
-| 0 | NULL | |
-| 1 | INTEGER | `i64` |
-| 2 | REAL | an IEEE 754 double's bits, `u64` |
-| 3 | TEXT | text |
-| 4 | BLOB | bytes |
-| 5 | FALSE | |
-| 6 | TRUE | |
-| 7 | an upload, a parameter alone | the `Upload`'s request `u32` |
-| 8 | a reference, in a result alone | its number `u64`, the value's length `u64` |
+- Cancels the request identified by `of` at any stage — whether queued, executing, or streaming results.
+- If the target request has already completed or does not exist, `Cancel` has no effect.
+- `Cancel` expects no response and does not reserve a request ID; its header `request` field is ignored (`0` in the test vectors).
+- If an `Execute` or `Fetch` is cancelled while streaming rows, all remaining unsent rows are discarded. Any BLOB references already sent to the client remain valid until released with `Discard` (or until the transaction ends).
 
-**Types are strict**: an INTEGER is no REAL, and nothing converts by itself. A language with one kind
-of number has to choose between the two tags, and one whose numbers are doubles has to read an `i64` as
-something wider (JavaScript: a `BigInt`).
+#### `Commit` and `Rollback`
 
-## 5. What the server sends
+- A transaction that remains open with no requests for **5 minutes** is aborted by the server, which sends an unsolicited `Ended` message with code `Idle` (`508`).
+
+---
+
+## 4. Value Encoding
+
+Every value is encoded as a 1-byte `tag` followed by a type-specific payload:
+
+| Tag | Type | Payload | Notes |
+| --- | --- | --- | --- |
+| 0 | `NULL` | *(empty)* | |
+| 1 | `INTEGER` | `i64` | Signed 64-bit little-endian integer. |
+| 2 | `REAL` | `u64` | IEEE 754 binary64 (double) bit pattern, little-endian. |
+| 3 | `TEXT` | `text` | UTF-8 string. |
+| 4 | `BLOB` | `bytes` | Raw byte array. |
+| 5 | `FALSE` | *(empty)* | Boolean false. |
+| 6 | `TRUE` | *(empty)* | Boolean true. |
+| 7 | `Upload` | `request: u32` | **Parameters only.** References a completed `Upload` by its request ID. |
+| 8 | `Reference` | `id: u64`, `length: u64` | **Results only.** Handle to a large server-side BLOB (Section 7). Rejected as `Malformed` if sent as a parameter. |
+
+**Strict typing:** Types are strict — `INTEGER` and `REAL` are distinct and never implicitly converted. Languages with a single numeric type must explicitly choose which tag to emit when encoding parameters. Languages whose default number type is an IEEE 754 double (53-bit integer precision) must decode `INTEGER` values into a full 64-bit integer type (e.g., `BigInt` in JavaScript) to avoid precision loss.
+
+---
+
+## 5. Server Messages
 
 | Kind | Message | Body |
 | --- | --- | --- |
-| 128 | `Welcome` | version `u16`, the longest frame `u32`, transactions open at once `u32`, requests waiting for one `u32`, bytes of results held for one `u64`, bytes of an upload ahead of `More` `u32`, the longest upload `u64` (all ones: no limit) |
-| 129 | `Ok` | |
-| 130 | `Began` | |
-| 131 | `Columns` | list of (name text, type `u8`: 0 for none, else the tag of its values, 5 for BOOLEAN) |
-| 132 | `Rows` | rows `u32`, columns `u32`, then every value, row by row |
-| 133 | `Done` | rows changed `u64` |
-| 134 | `Paused` | |
-| 135 | `More` | bytes of the upload taken so far `u64` |
-| 136 | `Uploaded` | length `u64` |
-| 137 | `Data` | bytes |
-| 138 | `Committed` | the entry's index in the database's log `u64` |
-| 139 | `Profiles` | list of (name text, administrator flag, enabled flag) |
-| 140 | `Error` | a failure |
-| 141 | `Ended` | a failure. Unasked, request 0: the server ended the transaction. |
-| 142 | `Goodbye` | a failure. Unasked, request 0: the server closes the connection. |
+| 128 | `Welcome` | `version: u16`, `frame: u32`, `transactions: u32`, `requests: u32`, `results: u64`, `ahead: u32`, `upload: u64` |
+| 129 | `Ok` | *(empty)* |
+| 130 | `Began` | *(empty)* |
+| 131 | `Columns` | `list<(name: text, type: u8)>` |
+| 132 | `Rows` | `rows: u32`, `columns: u32`, followed by `rows * columns` `value`s in row-major order |
+| 133 | `Done` | `changed: u64` (number of rows modified; `0` for queries) |
+| 134 | `Paused` | *(empty)* |
+| 135 | `More` | `taken: u64` (cumulative upload bytes acknowledged so far) |
+| 136 | `Uploaded` | `length: u64` (total byte length of the completed upload) |
+| 137 | `Data` | `chunk: bytes` |
+| 138 | `Committed` | `index: u64` (commit index in the database's log) |
+| 139 | `Profiles` | `list<(name: text, admin: flag, enabled: flag)>` |
+| 140 | `Error` | `Failure` (terminal error for a request) |
+| 141 | `Ended` | `Failure` (unsolicited, `request = 0`: server terminated the transaction in `transaction`) |
+| 142 | `Goodbye` | `Failure` (unsolicited, `request = 0`, `transaction = 0`: server is closing the connection) |
 
-**A failure** is a code `u16`, flags `u8`, a text for people, a flag and if it is 1 a span (start `u32`,
-end `u32`), and a list of details, each a name text and a value text.
+**`Welcome` fields:**
+- `version`: Protocol version (`1`).
+- `frame`: Maximum frame length in bytes (excluding the 4-byte `length` prefix).
+- `transactions`: Maximum concurrent open transactions allowed on this connection.
+- `requests`: Maximum queued requests per transaction.
+- `results`: Maximum buffered unfetched result bytes per transaction.
+- `ahead`: Maximum unacknowledged upload bytes allowed ahead of the latest `More`.
+- `upload`: Maximum allowed upload size in bytes (`0xFFFF_FFFF_FFFF_FFFF` / `u64::MAX` means no limit).
 
-- **Flag 1, ended**: the transaction is over, or was never begun. Without it, it goes on: **a refused
-  statement does not end its transaction**.
-- **Flag 2, retry**: the same transaction, run again from `Begin`, may succeed; or, of an `Upload`, the upload.
-- **The span** is the part of the statement's text the failure is about, in **bytes of UTF-8**. A
-  language whose strings are UTF-16 has to convert it, or its carets land in the wrong place.
-- **The details** are names a program can use: `table`, `index`, `column`, `name`, `found` (the types
-  found, for `Type`) and `part` (a batch's, counted from 0).
+**`Columns` type codes:** `0` = untyped expression, `1` = `INTEGER`, `2` = `REAL`, `3` = `TEXT`, `4` = `BLOB`, `5` = `BOOLEAN`.
+
+**`Rows` validation:** If `rows > 0`, `columns` must be non-zero.
+
+### Failure Payload
+
+`Error`, `Ended`, and `Goodbye` all share the `Failure` body layout:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `code` | `u16` | Numeric error code (Section 8). |
+| `flags` | `u8` | Bitmask (only bits 0 and 1 are valid; values `> 3` are `Malformed`). |
+| `text` | `text` | Human-readable error description. |
+| `has_span` | `flag` | `1` if a source span follows, `0` otherwise. |
+| `span` *(optional)* | `start: u32`, `end: u32` | Present only when `has_span == 1`. Byte range in the SQL text. |
+| `details` | `list<(name: text, value: text)>` | Structured key-value metadata for programmatic handling. |
+
+- **Bit 0 (`0x01`, `ended`):** The transaction has ended (or was never opened). When this bit is **not** set, the transaction remains open and usable — **a failed statement does not terminate its transaction**.
+- **Bit 1 (`0x02`, `retry`):** Retrying the transaction from `Begin` (or retrying an `Upload`) may succeed.
+- **Source `span`:** `start` and `end` are **UTF-8 byte offsets** into the SQL string. Languages that index strings in UTF-16 code units (such as JavaScript, Java, or C#) must convert these byte offsets before highlighting or placing carets.
+- **Standard `details` keys:** `table`, `index`, `column`, `name`, `found` (comma-separated types encountered for `Type` errors), and `part` (0-based index of the failing part in a `Batch`).
 
 ### Batches
 
-A batch is one request of up to 1,000 parts. A part is the kind `u8` of a `Begin`, `Execute`, `Commit`
-or `Rollback`, and the body that message has when it is sent alone.
+A `Batch` frame bundles up to **1,000** operations into a single request (more than 1,000 parts is `Malformed`). Each part consists of a `kind: u8` — `Begin` (`4`), `Execute` (`5`), `Commit` (`12`), or `Rollback` (`13`) — immediately followed by the exact same body layout as the standalone message.
 
 ```text
-Batch r1 t1
+Client                                        Server
+------                                        ------
+Batch (req=1, tx=1)
   Begin   "shop"
-  Execute UPDATE stock SET n = n - 1 WHERE id = ?      with 7
-  Execute INSERT INTO orders (id, item) VALUES (?, ?)  with 90, 7
-  Commit
-                                       <--    Began, Done (1 row), Done (1 row), Committed
+  Execute "UPDATE stock SET n = n - 1 WHERE id = ?"      [7]
+  Execute "INSERT INTO orders (id, item) VALUES (?, ?)"  [90, 7]
+  Commit  unless_failed=false         -->
+                                      <--     Began     (req=1, tx=1)
+                                      <--     Done      (req=1, tx=1, changed=1)
+                                      <--     Done      (req=1, tx=1, changed=1)
+                                      <--     Committed (req=1, tx=1, index=...)
 ```
 
-- `Begin` can only be the first part, and `Commit` or `Rollback` only the last. Each can be left out.
-- **It stops at the first part that fails.** The answers of the parts before it come, then an `Error`
-  whose `part` says which. So a batch never commits after a failure.
-- **A failure leaves the transaction open**, with what the earlier parts did, unless **ended** is set.
-  The client mends it and goes on, or sends `Rollback`.
-- Every text is parsed, and every part's place looked at, before the first part runs.
-- The answers are sent when the batch has ended. Its results are sent whole: `window` is 0.
-- **References** (section 7) are refused in a batch that ends its transaction (`Invalid`), since they
-  would end with it. In one that leaves it open, every part's references are held under the batch's
-  one request number, and a `Discard` of that number lets go of all of them.
-- After a `Conflict`, a batch with its own `Begin` and `Commit` can be sent again as it is, under new
-  numbers.
+- **Part placement:** `Begin` may appear only as the first part; `Commit` and `Rollback` may appear only as the last part. Any of them may be omitted.
+- **Upfront validation:** All part positions and SQL statements are parsed and validated before the first part executes.
+- **Fail-fast execution:** Execution halts at the first failing part. The server emits the responses for all preceding successful parts followed by a single `Error` whose `part` detail gives the 0-based index of the failing part. A trailing `Commit` will never execute after an earlier part fails.
+- **Transaction remains open on failure:** Unless the `Error` has the `ended` flag (`0x01`) set, the transaction stays open with the effects of all earlier successful parts intact. The client may fix the issue and continue, or send `Rollback`.
+- **Delivery and pagination:** All responses for the batch are sent after the entire batch finishes running. Query results inside a batch are always sent in full (`window` is effectively `0`).
+- **BLOB references in batches:** Setting `references = 1` is rejected (`Invalid`) in any batch that ends its transaction (with `Commit` or `Rollback`), because references cannot outlive their transaction. In a batch that leaves the transaction open, references from all parts are tracked under the `Batch`'s `request` ID and released together by a single `Discard` for that ID.
+- **Retrying a batch:** After a `Conflict`, a self-contained batch (`Begin` ... `Commit`) can be resent unchanged with a new `request` ID and a new, strictly higher `transaction` ID.
 
-## 6. Commits
+---
 
-| Answer | What happened | Run again? |
+## 6. Commits and Failure Recovery
+
+| Response / Error Code | Outcome | Retry? |
 | --- | --- | --- |
-| `Committed` | It is stored, and everyone sees it. | |
-| `Conflict` | Another commit changed what this one relied on. Nothing was committed. | **yes** |
-| `UniqueViolation` | Another commit took a unique key this one wrote. Nothing was committed. | no |
-| `CommitRefused`, `CommitFailed` | Nothing was committed, and the same again would end so. | no |
-| `Unavailable` | Nothing was committed. | **yes** |
-| `StatementFailed` | The flag was set and a statement had failed: all was rolled back. | no |
-| `InDoubt` | **It may be committed, or not.** | **no**: send `Resume` |
+| `Committed` | Transaction is durably stored and visible to all clients. | — |
+| `Conflict` (`400`) | A concurrent commit modified data this transaction relied on. Nothing was committed. | **Yes** |
+| `UniqueViolation` (`401`) | A concurrent commit inserted a conflicting unique key. Nothing was committed. | No |
+| `CommitRefused` (`402`), `CommitFailed` (`404`) | Nothing was committed, and re-running the same transaction would fail identically. | No |
+| `Unavailable` (`600`) | Underlying storage was temporarily unreachable. Nothing was committed. | **Yes** |
+| `StatementFailed` (`405`) | `Commit` had `unless_failed = 1` and an earlier statement had failed; all changes were rolled back. | No |
+| `InDoubt` (`403`) | **Commit outcome is unknown — it may or may not have succeeded.** | **No — send `Resume`** |
 
-- Every answer to a `Commit` ends the transaction.
-- **The server never runs a transaction again**: only the client knows what it did between statements. A
-  library can offer a loop on **retry**.
-- **`Resume`**, sent with the transaction's number, asks again for the outcome of a commit in doubt,
-  until there is an answer. Refused as `TooManyRequests`, it is sent again. The server remembers the commit for as long as the connection lives.
-- **A connection lost during a commit** leaves the client not knowing. Write a row with an id of the
-  client's own in the same transaction, and look for it after connecting again.
-- **Requests sent without waiting**: a client that sends `INSERT`, `INSERT`, `Commit` at once could
-  commit half, since a failed statement does not end its transaction. Set the `Commit`'s flag, or send a
-  batch.
+- **Transaction termination:** Every response to `Commit` (success or failure) ends the transaction.
+- **Client-side retries:** The server never automatically retries transactions, because only the client knows what application logic ran between statements. Client libraries may offer a retry loop keyed on the `retry` flag (`0x02`).
+- **Resolving `InDoubt` with `Resume`:** Send `Resume` carrying the in-doubt transaction's ID to poll for its final outcome, repeating until a definitive result is returned. If `Resume` itself fails with `TooManyRequests` (`506`), send `Resume` again (do **not** re-run the transaction). The server retains in-doubt commit state for the lifetime of the connection.
+- **Connection lost during `Commit`:** If the connection drops while a `Commit` is in flight, the outcome cannot be queried over a new connection. For idempotency, write a marker row with a client-generated unique ID inside the transaction, reconnect, and query for that ID before deciding whether to retry.
+- **Pipelining safety:** Pipelining writes followed by `Commit` (e.g., `INSERT`, `INSERT`, `Commit`) without waiting can commit partial work if an earlier statement fails, because statement errors do not abort the transaction. Prevent partial commits by setting `unless_failed = 1` on `Commit`, or by sending the operations as a `Batch`.
 
-## 7. Large values
+---
 
-A BLOB can be larger than the memory of the client and of the server.
+## 7. Large Values
 
-### Storing one
+`BLOB` values may exceed the memory capacity of both client and server. The protocol supports streaming uploads and random-access reads.
+
+### Uploading
 
 ```text
-Upload  r7 "shop"                      -->                no transaction open
-Data    r7, 1 MiB; Data r7, 1 MiB ...  -->                stored as it comes
-                                       <--  More r7       room for more
-Finish  r7                             -->
-                                       <--  Uploaded r7, 4294967296 bytes
-Begin   t3 "shop"; Execute t3 INSERT INTO files VALUES (?, ?)  with 'a.iso' and upload r7
-Commit  t3                             -->                no byte is copied
+Client                                        Server
+------                                        ------
+Upload  (req=7, tx=0, "shop")         -->     (no transaction needed)
+Data    (req=7, tx=0, 1 MiB)          -->     (streamed directly to storage)
+                                      <--     More     (req=7, tx=0, taken=1 MiB)
+Data    (req=7, tx=0, ...)            -->
+Finish  (req=7, tx=0)                 -->
+                                      <--     Uploaded (req=7, tx=0, length=4 GiB)
+
+Begin   (req=8, tx=3, "shop")         -->
+Execute (req=9, tx=3, INSERT ...)     -->     params: ["a.iso", Upload(7)]
+Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 ```
 
-- **`Data` and `Finish` have the `Upload`'s request number.** That number stays the upload's for as long
-  as the connection lives, or until `Discard`, which also ends an upload that is still being sent.
-- **If the `Upload` is answered `Error`**, what was sent of it meanwhile is passed over, and its number is
-  free.
-- **Flow control.** A client may have sent `ahead` bytes (`Welcome`; 1 MiB) past the count in the last
-  `More`, which begins at 0. Past it the connection is closed (`TooFarAhead`).
-- **An upload is a parameter of any transaction on its database**, any number of times: a whole value of a
-  `VALUES` row or of a `SET`, into a BLOB column that no index names. Anywhere else it is refused
-  (`Invalid`, `BadUpload`), since the value would have to be in memory. After a `Conflict` the
-  transaction runs again with the same upload, and nothing is sent twice.
-- 4 uploads can run at once on a connection, and one with no data for 5 minutes is ended.
-- An upload has no limit of length. But a commit that stores one makes the others to that database wait
-  (about 5 s for 16 GiB on a small server), and a merge may take 30 s at the most: past some 60 GiB a
-  commit that meets another one may stay `InDoubt` however often it is resumed.
+- **Request ID lifecycle:** `Data` and `Finish` frames carry the parent `Upload`'s `request` ID (with `transaction = 0`). That `request` ID remains reserved for the upload until the connection closes or the client releases it with `Discard` (`transaction = 0`, `of = <upload request ID>`). Sending `Discard` while an upload is still in progress cancels it.
+- **Failed uploads:** If the server responds to `Upload` with `Error`, any already-sent `Data` or `Finish` frames for that upload are ignored and the `request` ID becomes free for reuse.
+- **Flow control:** The server advertises an `ahead` window in `Welcome` (default 1 MiB). At any time, total bytes sent across `Data` frames must not exceed `taken + ahead`, where `taken` starts at `0` and updates with each `More` response. Exceeding this window closes the connection with `TooFarAhead` (`511`).
+- **Using uploads in SQL:** A completed upload can be passed as an `Upload` parameter (tag `7`) to any transaction on the same database, and may be reused multiple times (for example, when retrying a transaction after `Conflict` without re-uploading the bytes). Uploads are accepted only as whole column values in an `INSERT ... VALUES` or `UPDATE ... SET` targeting a non-indexed `BLOB` column. Using an upload anywhere else fails with `Invalid` (`302`) or `BadUpload` (`338`), because it would require loading the value into memory.
+- **Limits and timeouts:** Up to **4** uploads may be active concurrently on a single connection. An upload that receives no data for **5 minutes** is aborted by the server.
+- **Large upload commit impact:** Uploads have no hard size limit by default (`upload = u64::MAX` in `Welcome`). However, committing a transaction that stores a large upload blocks concurrent commits on that database during merge (roughly 5 seconds for 16 GiB on a small server), and merges time out after 30 seconds. Beyond roughly 60 GiB, a commit that contends with another commit may remain `InDoubt` regardless of how many times it is resumed.
 
-### Reading one
+### Reading
 
-- With `Execute`'s **references** flag, a query on one table gives a reference (tag 8) and a length in
-  place of each large value (over 255 bytes, or stored by an upload) of a BLOB column that is a plain item
-  of its result.
-  `Read` gives any part of it, up to a frame, while the transaction is open.
-- Without it, in a join, a subquery or a compound, and where the statement does more with the column (a
-  function, a sort key, a `WHERE`, `DISTINCT`, a grouping), the value is loaded whole if it is at most
-  64 MiB, and the statement is `ResultTooLong` if not.
-- A reference reads the row as it was when the query ran. Once the transaction has changed the row, it
-  is refused (`NoSuch`).
+- When `Execute` is sent with `references = 1`, single-table queries return a `Reference` value (tag `8`, containing `id` and `length`) instead of inline bytes for any large `BLOB` column (values over 255 bytes, or values originally stored via `Upload`) projected directly as a result column.
+- While the transaction remains open, send `Read(id, offset, length)` to fetch any byte range (up to the maximum frame size per `Read`).
+- When `references = 0`, or when the query involves a join, subquery, compound query (`UNION`, etc.), or processes the column in any expression (`WHERE`, `ORDER BY`, `GROUP BY`, `DISTINCT`, or a function call), the server loads the value into memory: values up to **64 MiB** are returned inline, and larger values fail with `ResultTooLong` (`503`).
+- **Row modification:** A reference reads the row as it existed when the query ran. If the transaction subsequently updates or deletes that row, reading the reference fails with `NoSuch` (`105`).
 
-## 8. Error codes
+---
 
-| Code | Name | |
+## 8. Error Codes
+
+### 1xx — Connection and Protocol
+
+| Code | Name | Description |
 | --- | --- | --- |
-| **1xx** | | **The connection** |
-| 100 | `Malformed` | A frame that is not one. The connection is closed, as it is for the next three. |
-| 101 | `Version` | Another version than the server's. |
-| 102 | `Unexpected` | A message out of its place, such as one before login. |
-| 103 | `Number` | A request's number that is 0 or still waiting, or a transaction's that does not rise. |
-| 104 | `NoTransaction` | No transaction of this number is open. |
-| 105 | `NoSuch` | No result, upload, reference or commit in doubt of this number. |
-| **2xx** | | **Access** |
-| 200 | `LoginFailed` | |
-| 201 | `NotAllowed` | Not the profile's to do, or the profile is disabled or gone. |
-| 202 | `NoDatabase` | |
-| 203 | `DatabaseExists` | The name is taken by something that is no database. |
-| 204 | `NoProfile` | |
-| 205 | `BadName` | A name or a password that cannot be one. |
-| **3xx** | | **The statement** |
-| 300 | `Parse` | It does not parse. |
-| 301 | `Unsupported` | It parses, and is not run. |
-| 302 | `Invalid` | It contradicts itself, or asks for what is refused; a batch's part out of its place. |
-| 303 | `Type` | An expression of the wrong type; `found` has the types. |
-| 304 | `Evaluation` | A value that cannot be computed, such as a division by zero. |
-| 310 to 319 | `NoTable`, `TableExists`, `NoIndex`, `IndexExists`, `NoColumn`, `DuplicateColumn`, `NoCollation`, `NoSchema`, `NoFunction`, `Ambiguous` | A name that cannot be used. |
-| 320 | `NoValue` | A parameter with no value. |
-| 321 | `UnusedValue` | A value no parameter uses. |
-| 330 | `NotNull` | A NULL in a column that takes none. |
-| 331 | `Duplicate` | A unique key another row holds. |
-| 332 | `DuplicateRows` | A unique key two rows of the statement would hold. |
-| 333 | `RowTooLong` | |
-| 334 | `BuildWithRows` | Rows written of a table the transaction built an index on. |
-| 335 | `LastVersion` | A row at its last version. |
-| 336 | `LeaseInDoubt` | Row ids could not be had. The transaction goes on, and the statement can be sent again. |
-| 337 | `BadDefinition` | A table or an index that cannot be defined so. |
-| 338 | `BadUpload` | An upload where one cannot be stored. |
-| 339 | `ValueTooLong` | A value too long for an index: over 64 MiB. |
-| **4xx** | | **The commit** (section 6) |
-| 400 to 405 | `Conflict`, `UniqueViolation`, `CommitRefused`, `InDoubt`, `CommitFailed`, `StatementFailed` | |
-| **5xx** | | **Limits** |
-| 500 | `Cancelled` | By `Cancel`. |
-| 501 | `TimedOut` | By `timeout_ms`. |
-| 502 | `TooMuchMemory` | The statement's rows took more than the server allows one. |
-| 503 | `ResultTooLong` | |
-| 504 | `Closing` | The server is stopping. |
-| 505 | `TooManyTransactions` | On the connection, or on the server. |
-| 506 | `TooManyRequests` | More waiting than may be. |
-| 507 | `TooManyConnections` | |
-| 508 | `Idle` | Nothing was asked for, for too long. |
-| 509 | `TooManyUploads` | |
-| 510 | `UploadTooLong` | |
-| 511 | `TooFarAhead` | An upload's bytes sent past what `More` allows. The connection is closed. |
-| **6xx** | | **The server** |
-| 600 | `Unavailable` | The system did not answer. |
-| 601 | `Internal` | |
+| 100 | `Malformed` | Invalid, truncated, oversized, or trailing-byte frame, or invalid field encoding. **Closes the connection.** |
+| 101 | `Version` | Unsupported protocol version in `Hello`. **Closes the connection.** |
+| 102 | `Unexpected` | Message sent in the wrong connection state (e.g., a query before `Login`, or `Hello`/`Login` after authentication). **Closes the connection.** |
+| 103 | `Number` | Invalid `request` ID (`0`, already in-flight, or reserved by an upload) or non-increasing `transaction` ID on `Begin`. **Closes the connection.** |
+| 104 | `NoTransaction` | Referenced `transaction` ID is not currently open. |
+| 105 | `NoSuch` | Referenced result set, upload, BLOB reference, or in-doubt commit does not exist (or is no longer valid). |
 
-**A query that is stopped** (500 to 503) leaves its transaction as it was. **A write that is stopped or
-fails part way ends its transaction**: **ended** is set, and requests that still waited for it are each
-answered `NoTransaction`.
+### 2xx — Access and Administration
+
+| Code | Name | Description |
+| --- | --- | --- |
+| 200 | `LoginFailed` | Authentication failed. |
+| 201 | `NotAllowed` | Profile lacks permission for the operation, or has been disabled or removed. |
+| 202 | `NoDatabase` | Target database does not exist. |
+| 203 | `DatabaseExists` | `CreateDatabase` name is already occupied by a non-database partition. |
+| 204 | `NoProfile` | Referenced profile does not exist. |
+| 205 | `BadName` | Invalid database name, profile name, or password. |
+
+### 3xx — SQL Statements and Constraints
+
+| Code | Name | Description |
+| --- | --- | --- |
+| 300 | `Parse` | SQL syntax error. |
+| 301 | `Unsupported` | Syntactically valid SQL that is not supported by the server. |
+| 302 | `Invalid` | Semantically invalid statement or request (e.g., contradictory clauses, disallowed operation, or misplaced part in a `Batch`). |
+| 303 | `Type` | Type mismatch in an expression; `details["found"]` lists the types encountered. |
+| 304 | `Evaluation` | Runtime evaluation error (e.g., division by zero). |
+| 310 | `NoTable` | Referenced table does not exist. |
+| 311 | `TableExists` | Table already exists. |
+| 312 | `NoIndex` | Referenced index does not exist. |
+| 313 | `IndexExists` | Index already exists. |
+| 314 | `NoColumn` | Referenced column does not exist. |
+| 315 | `DuplicateColumn` | Duplicate column name in a definition or list. |
+| 316 | `NoCollation` | Referenced collation does not exist. |
+| 317 | `NoSchema` | Referenced schema does not exist. |
+| 318 | `NoFunction` | Referenced function does not exist. |
+| 319 | `Ambiguous` | Unqualified identifier matches multiple targets. |
+| 320 | `NoValue` | Parameter placeholder has no bound value. |
+| 321 | `UnusedValue` | Supplied parameter value is not referenced by any placeholder in the statement. |
+| 330 | `NotNull` | Attempted to write `NULL` into a `NOT NULL` column. |
+| 331 | `Duplicate` | Write conflicts with a unique key held by an existing row. |
+| 332 | `DuplicateRows` | Two rows written by the same statement collide on a unique key. |
+| 333 | `RowTooLong` | Encoded row exceeds the maximum row size. |
+| 334 | `BuildWithRows` | Attempted to write rows to a table on which the same transaction built an index. |
+| 335 | `LastVersion` | Row has reached its maximum version limit. |
+| 336 | `LeaseInDoubt` | Server could not confirm a row-ID lease. The transaction remains open and the statement can be retried. |
+| 337 | `BadDefinition` | Invalid table or index definition. |
+| 338 | `BadUpload` | Upload parameter used where streaming storage is not allowed. |
+| 339 | `ValueTooLong` | Indexed value exceeds the maximum allowed size (64 MiB). |
+
+### 4xx — Commits (see Section 6)
+
+| Code | Name | Description |
+| --- | --- | --- |
+| 400 | `Conflict` | Concurrent commit modified data this transaction depended on. |
+| 401 | `UniqueViolation` | Concurrent commit inserted a conflicting unique key. |
+| 402 | `CommitRefused` | Commit was permanently rejected. |
+| 403 | `InDoubt` | Commit outcome is unknown; poll with `Resume`. |
+| 404 | `CommitFailed` | Commit failed permanently. |
+| 405 | `StatementFailed` | `Commit` had `unless_failed = 1` and an earlier statement had failed; rolled back. |
+
+### 5xx — Limits and Lifecycle
+
+| Code | Name | Description |
+| --- | --- | --- |
+| 500 | `Cancelled` | Request stopped by `Cancel`. |
+| 501 | `TimedOut` | Statement exceeded its `timeout_ms` limit. |
+| 502 | `TooMuchMemory` | Statement's working row set exceeded the server's per-statement memory limit. |
+| 503 | `ResultTooLong` | Result set, buffered unfetched results, or inline large value exceeded the size limit. |
+| 504 | `Closing` | Server is shutting down. |
+| 505 | `TooManyTransactions` | Per-connection or server-wide open transaction limit reached. |
+| 506 | `TooManyRequests` | Too many requests queued for the transaction (count or byte limit), or too many concurrent non-transactional tasks. |
+| 507 | `TooManyConnections` | Server-wide connection limit reached. |
+| 508 | `Idle` | Login, transaction, or connection idle timeout expired. |
+| 509 | `TooManyUploads` | Concurrent upload limit (4 per connection) reached. |
+| 510 | `UploadTooLong` | Upload exceeded the server's configured size limit. |
+| 511 | `TooFarAhead` | Client sent upload `Data` bytes past the `ahead` flow-control window. **Closes the connection.** |
+
+### 6xx — Server Errors
+
+| Code | Name | Description |
+| --- | --- | --- |
+| 600 | `Unavailable` | Underlying storage system did not respond. |
+| 601 | `Internal` | Unexpected internal server error. |
+
+### Effect of Interrupted Statements (`500`–`503`)
+
+- **Interrupted queries** (`500`–`503`) leave the transaction open and unchanged.
+- **Interrupted writes** (a write statement stopped or failing mid-execution) terminate the transaction immediately: the error carries the `ended` flag (`0x01`), and any requests already queued behind it for that transaction are rejected with `NoTransaction` (`104`).
