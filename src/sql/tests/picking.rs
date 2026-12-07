@@ -958,11 +958,67 @@ fn create_plan_opens_no_index() {
         "{err:?}"
     );
     // An `OR` an index takes no arm of is a scan, and runs. (One whose arms the index takes
-    // is read through it, `docs/sql-new-reads-plan.md`, section 11, and fails as `n = 'A'`.)
+    // is read through it, `docs/sql-new-reads-plan.md`, section 11, and fails when its plan
+    // is made: `an_or_read_through_an_index_it_cannot_open`.)
     assert_eq!(
         query(&mut tx, "SELECT n FROM p WHERE n LIKE '%a' OR n IS NULL").len(),
         1
     );
+}
+
+/// The known limit (section 6) for an `OR` whose arms the index takes, read through it
+/// (`docs/sql-new-reads-plan.md`, section 11): the plan reads the table's length to weigh
+/// that read (`Tx::index_len`, which opens the table and so the index), whether or not
+/// it counts the parts, so the plan fails where `n = 'A'`'s is made and its run fails.
+#[test]
+fn an_or_read_through_an_index_it_cannot_open() {
+    use crate::sql::plan::{Choices, Counts};
+    let (_c, _magoi, db) = setup_tables("sql_picking_no_prefix_or");
+    let mut tx = db.begin().unwrap();
+    let table = tx
+        .create_table(&tables::TableDef {
+            name: "p",
+            columns: &[Column::new("n", Type::Text).collate("nocase")],
+            indexes: &[tables::Index::new("p_n", &["n"]).with_prefix()],
+        })
+        .unwrap();
+    tx.insert(&table, &[Value::text("a")]).unwrap();
+    tx.commit().unwrap();
+    let no_prefix = Collations::new().with("nocase", AsciiCaseInsensitive);
+    let handle = Db::with_collations(db.partition(), no_prefix).unwrap();
+    let mut tx = handle.begin().unwrap();
+    let text = "SELECT n FROM p WHERE n < 'b' OR n > 'x'";
+    let prepared = sql::prepare(text).unwrap();
+    let lacking =
+        |err: &tables::Error| matches!(err, tables::Error::NoCollation(name) if name == "nocase");
+
+    // The length the plan reads opens the index.
+    let table = tx.table("p").unwrap().unwrap();
+    let err = tx.index_len(&table, "p_n").unwrap_err();
+    assert!(tables::Error::of(&err).is_some_and(lacking), "{err:?}");
+
+    // So the plan fails, its parts counted or not, and as `execute` plans it.
+    for counts in [Counts::Never, Counts::Always] {
+        let choices = Choices {
+            counts: Some(counts),
+            ..Choices::default()
+        };
+        let err = model_err(sql::create_plan_with(
+            &tx,
+            &prepared,
+            &Params::new(),
+            &choices,
+        ));
+        assert!(lacking(&err), "{counts:?}: {err:?}");
+    }
+    let err = model_err(sql::create_plan(&tx, &prepared, &Params::new()));
+    assert!(lacking(&err), "{err:?}");
+    let err = model_err(run(&mut tx, text));
+    assert!(lacking(&err), "{err:?}");
+
+    // Where the plan reads no length, it is made, and the run fails (`n = 'A'`, above).
+    let single = sql::prepare("SELECT n FROM p WHERE n < 'b'").unwrap();
+    sql::create_plan(&tx, &single, &Params::new()).unwrap();
 }
 
 /// A dropped column and an added one: an index column is found by its stored name
