@@ -60,8 +60,9 @@ takes a higher one than the last, so that a late request can never reach a newer
 
 **Order.** Requests of one transaction run in the order sent, and their answers come in that order;
 those of different transactions in none. So requests can be sent without waiting for the answers
-before them, 64 at the most waiting for one transaction. Requests of no transaction run beside all of
-it.
+before them, 64 at the most waiting for one transaction: the next is refused, `TooManyRequests`, as is
+one that comes when the bodies of those waiting hold a frame's worth of bytes (64 MiB) or more, a
+request of no bytes among them. Requests of no transaction run beside all of it.
 
 ## 3. What a client sends
 
@@ -105,7 +106,7 @@ some `Rows`, and then `Error`.
 - **`timeout_ms`** stops the statement after that long, 0 for never. The time starts with the
   statement, not with the request, and is looked at every 250 ms or so.
 - **`Cancel`** stops it at any time, also while it waits for its turn. One that comes too late does
-  nothing. An `Execute` or a `Fetch` stopped while its rows are sent lets go of the rows not sent. The
+  nothing. A `Cancel`'s own number is passed over, and waits for nothing: the vectors send 0. An `Execute` or a `Fetch` stopped while its rows are sent lets go of the rows not sent. The
   references sent stay good, and `Discard` lets go of them.
 - A transaction may hold 64 MiB of results not fetched yet. A longer one is `ResultTooLong`. References
   (section 7) take some of it until `Discard` lets go of them.
@@ -184,6 +185,9 @@ Batch r1 t1
   The client mends it and goes on, or sends `Rollback`.
 - Every text is parsed, and every part's place looked at, before the first part runs.
 - The answers are sent when the batch has ended. Its results are sent whole: `window` is 0.
+- **References** (section 7) are refused in a batch that ends its transaction (`Invalid`), since they
+  would end with it. In one that leaves it open, every part's references are held under the batch's
+  one request number, and a `Discard` of that number lets go of all of them.
 - After a `Conflict`, a batch with its own `Begin` and `Commit` can be sent again as it is, under new
   numbers.
 

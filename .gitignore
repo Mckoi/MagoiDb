@@ -2,3 +2,5 @@
 
 /docs/notes
 /server/target
+/clients/js/node_modules
+/clients/js/dist

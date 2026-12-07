@@ -7,7 +7,7 @@ paths:
 
 # Client guide (`docs/client/`)
 
-The guide for agents writing application code against the database, and for those writing a data model: `introduction.md`, `transactions.md`, `merge-functions.md`, `collections.md`, `tables.md` and `sql.md` (`AGENTS.md`'s "Four kinds of work" says which to read for what). Unlike the plans, which are history once built, it describes how things are and is kept current.
+The guide for agents writing application code against the database, and for those writing a data model: `introduction.md`, `transactions.md`, `merge-functions.md`, `collections.md`, `tables.md` and `sql.md` (`AGENTS.md`'s "Five kinds of work" says which to read for what). Unlike the plans, which are history once built, it describes how things are and is kept current.
 
 It leaves out, on purpose, the block services, the tree's stored structure, replication and failover, except where one explains something a client sees (`InDoubt`, a head index that counts no-op entries, the block servers' read workers and the sync thread in "Settings for speed", which a client sets through `LocalConfig`, and the shapes as a config chooses them: `LocalConfig::single()`, `Shape` and the shape rule). Don't add them. How a system is backed up, promoted or demoted is in `docs/operations.md`, the operator's document, which is not part of the guide.
 

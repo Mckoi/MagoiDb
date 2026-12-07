@@ -47,6 +47,23 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Planned, not started
 
+**A JavaScript library for the SQL server, with a pool**: `docs/js-client-plan.md`, written on 6
+December 2026 against `2584772`, **built the same day, every step**, step 8's measurements taken on
+the laptop server, Node 22 and 24 installed there with the user's word: the guide
+`clients/js/README.md` among it, 100 tests passing here and there on both Nodes, and eighteen
+deliberate breaks each seen to fail a named test (its Implementation notes); after a review of it the
+same night, 126, and the review's fixes each broken once to see its test fail. Its gate kept the pool's
+defaults as built (the user's decision, 6 December 2026; section 3). What it leaves is in section 5,
+"The SQL server". A package of its own, `clients/js/` (`dbclient`), for
+Node: connections that carry many transactions with requests sent without waiting, values strict both
+ways (a number's tag, an INTEGER past 2^53 never rounded), commit outcomes told apart with a commit in
+doubt resumed, a retry loop on the **retry** flag, batches, rows streamed by windows, large values
+streamed both ways, and a pool that places transactions on a few shared connections. Nine steps. Decided
+by the user before it was written: TypeScript with `typescript` and `@types/node` as development
+dependencies alone, no runtime dependency, and Node alone. Its twenty-four assumptions were confirmed
+by the user as written the same day (section 3), and a review's findings against the server's code are
+folded in (its Implementation notes).
+
 **A filter's conjuncts that cannot fail first**: `docs/sql-filter-order-plan.md`, written on 6
 December 2026 against `33025e3`, **built the same day, its four steps**, its two gates decided
 by the user the same day. In every list of conjuncts a filter
@@ -486,12 +503,30 @@ later (section 5 below).
 
 ## 2. To do now
 
-Nothing is scheduled. The last near-term plan of the user's, the TCP server for SQL clients (section 1), is
-built; what it leaves is in section 5, "The SQL server". The last plan built,
-`docs/sql-filter-order-plan.md` (section 1), leaves what is in section 8, "What the filter-order
-plan leaves".
+Nothing is scheduled. The last plan built, `docs/js-client-plan.md` (section 1), the JavaScript
+library for the SQL server, leaves what is in section 5, "The SQL server", beside what the server
+plan leaves. The one before it, `docs/sql-filter-order-plan.md` (section 1), leaves what is in
+section 8, "What the filter-order plan leaves".
 
 ## 3. Waiting for the user's decision
+
+**The pool's defaults, step 8's gate of `docs/js-client-plan.md`**: 1 to 4 connections, 8
+transactions on one before another is opened, 32 in all, 30 s to wait for a place, 60 s idle, **kept
+as built by the user on 6 December 2026**. Measured on the laptop server the same day (Node installed
+there with the user's word, the tests passing on Node 22 and 24; the plan's Implementation notes):
+through the pool, 32 workers' point queries ran as fast on 1, 2 or 4 connections (18,119 to 22,260 a
+second) and slower on 8 (15,925 to 19,815); `perConnection` changed nothing measured; commits were the
+disk's to pace at some 220 a second whatever the settings; and the library on one connection carried
+as many point queries as the Rust client on 32 (22,683 against 22,853 a second), on a connection
+each only 13,185.
+
+**The assumptions of `docs/js-client-plan.md`**, written on 6 December 2026: twenty-four, each with
+its other choice, **all confirmed by the user as written the same day**, in one answer, a review's
+recommendation of each with its reason: **no assumption of the plan is open**. The ones that decide most: a number sent as an INTEGER where it is an
+integer, else a REAL, with `real()` and `integer()` to say it (3); an INTEGER read as a number, one past
+2^53 - 1 failing its statement, `bigint`s on request (4); `begin` returning at once with its statements
+sent behind it (6); the commit's "only if no statement failed" set where a statement had no answer yet
+(7); and the pool sharing connections among transactions rather than giving each its own (15).
 
 **The assumptions of
 `docs/sql-filter-order-plan.md`**, written on 6 December 2026: twelve, each
@@ -1126,7 +1161,21 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is built:
 - **Joining a remote cluster**, once its services have sockets ("Networking", above): a public way
   to make a `Magoi` over another connector.
 - **Permission allow and deny groups** (its section 9), and a profile changing its own password.
-- **Language libraries**, JavaScript first, and the `sql` shell as a client of a server.
+- **Language libraries** beyond JavaScript's (`clients/js/`, `docs/js-client-plan.md`, built), and the
+  `sql` shell as a client of a server.
+- **`Welcome` saying more**, found while `docs/js-client-plan.md` was written: it does not give the 4
+  uploads at once on a connection, the server's cap of 64 transactions, the idle limits (5 and 10
+  minutes) or that the requests waiting for one transaction are limited in bytes too (to the longest
+  frame, `worker.rs`), so a library keeps them as constants. A change to the server and the protocol.
+- **Left for later by `docs/js-client-plan.md`** (its section 16; the plan is built):
+  Deno and Bun, which may run it through their Node compatibility, and browsers (through a gateway,
+  since a browser opens no raw TCP socket); publishing to npm, and keeping versions; a pool over
+  several servers; typed rows and a query builder over the library. What the server plan leaves that a
+  library would take up at once is entered below: asking after a commit whose connection was lost,
+  statements prepared on the server, and one statement with many sets of parameters.
+- **Left by the review of the JavaScript library** (`docs/js-client-plan.md`, "A review after the
+  build"): the pool's calls given a signal aborted already reject with the signal's reason, where a
+  connection's reject `Cancelled`, nothing sent either way.
 - **Asking after a commit whose connection was lost**, by a token the client chose (its assumption
   10).
 - **Rows sent as they are read**, in place of a whole result in memory (9).

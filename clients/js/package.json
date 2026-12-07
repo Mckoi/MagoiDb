@@ -1,0 +1,33 @@
+{
+  "name": "dbclient",
+  "version": "0.1.0",
+  "description": "A JavaScript client of dbserver for Node.js",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./pool": {
+      "types": "./dist/src/pool.d.ts",
+      "default": "./dist/src/pool.js"
+    }
+  },
+  "files": [
+    "dist/src"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test --test-timeout=600000 \"dist/test/unit/*.test.js\" \"dist/test/server/*.test.js\"",
+    "test:unit": "tsc && node --test \"dist/test/unit/*.test.js\"",
+    "measure": "tsc && node dist/bench/measure.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2"
+  }
+}
