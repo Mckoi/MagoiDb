@@ -1,80 +1,45 @@
-# Client guide: introduction
+# Client Guide: Introduction
 
-This guide is for agents writing application code that uses this database as a client.
-An application reaches a partition through a *data model*, here the reference model
-`db::model::named`, whose handle gives it transactions and views over the client API in
-`db::magoi`. The guide covers what a client needs: the model, the calls, and what each
-guarantees. It leaves out the layers below (block services, the B-tree's structure,
-replication), which `AGENTS.md` and the plans in `docs/` describe.
+This guide is for developers writing application code that uses this database as a client. An application accesses a partition through a *data model*—such as the reference model `db::model::named`—whose handle provides transactions and views on top of the lower-level client API in `db::magoi`.
+
+This guide covers what client code needs: the data model, the public API, and the guarantees each operation provides. It intentionally omits internal storage and networking layers (block services, B-tree layout, and replication), which are documented in `AGENTS.md` and the design plans in `docs/`.
 
 | File | What it covers |
 | --- | --- |
-| `introduction.md` (this file) | The model, why it is shaped this way, the API, choosing partitions |
-| [`transactions.md`](transactions.md) | What happens to a transaction from `begin` to the answer, every outcome and what to do about it, and a commit loop |
-| [`merge-functions.md`](merge-functions.md) | How commits made at the same time are accepted, merged or rejected: `HeadOnly`, `named`, and writing a data model of your own with `db::model` |
-| [`collections.md`](collections.md) | `db::collections`: lists, sets and maps, each stored in one record, built on this API |
-| [`tables.md`](tables.md) | `db::model::tables`: the second model, tables of typed rows with indexes and unique keys, merged row by row |
-| [`sql.md`](sql.md) | `db::sql`: SQL on a `tables` transaction: the schema statements, queries on one table, a table of the partition or a system table, with typed expressions, functions and `LIKE`, aggregates, `GROUP BY`, `HAVING` and `DISTINCT`, and `INSERT`, `UPDATE` and `DELETE` |
+| `introduction.md` (this file) | Core concepts, design trade-offs, client API overview, and partitioning strategy |
+| [`transactions.md`](transactions.md) | Transaction lifecycle from `begin` to commit, handling every outcome, and writing a retry loop |
+| [`merge-functions.md`](merge-functions.md) | How concurrent commits are accepted, merged, or rejected (`HeadOnly`, `named`, and writing custom data models with `db::model`) |
+| [`collections.md`](collections.md) | `db::collections`: lists, sets, and maps stored inside individual records |
+| [`tables.md`](tables.md) | `db::model::tables`: typed relational tables with indexes, unique constraints, and row-level merging |
+| [`sql.md`](sql.md) | `db::sql`: SQL execution on a `tables` transaction (DDL, queries with expressions/functions/joins/subqueries/aggregates, and DML) |
 
-Every snippet in these files was compiled and run on a local system on 20 November
-2026 (those of `tables.md` on 21 November 2026, those of `sql.md` on 23 November 2026),
-as was every row of the two-client table in `merge-functions.md`. The one
-exception is the `InDoubt` example, which was compiled only, as was the `InDoubt` arm
-of the commit loop in `transactions.md`. The rustdoc in `src/magoi.rs`, `src/magoi/`,
-`src/model.rs` and `src/model/` is the reference for each call.
+Every code snippet in these files was compiled and run against a local system on 20 November 2026 (those in `tables.md` on 21 November 2026, and those in `sql.md` on 23 November 2026), as was every row of the two-client concurrency table in `merge-functions.md`. The only exceptions are the `InDoubt` example and the `InDoubt` arm of the commit loop in `transactions.md`, which were compile-checked only. For per-method API reference details, see the rustdoc in `src/magoi.rs`, `src/magoi/`, `src/model.rs`, and `src/model/`.
 
 ## 1. The model
 
-- **A record** is a run of bytes named by a 128-bit `RecordKey`. It can be read, written,
-  extended and cut at any offset, like a file.
-- **A partition** is one named database: a name, a *type*, and a *commit log*. Each
-  entry of the log is the root of a whole tree of records, so each entry is one
-  complete version of the database.
-- **The head** is the last committed entry. A `Head` is an `index` (the entry's place in
-  the log) and a `root`.
-- **A transaction** opens the tree at the head, edits a private copy in memory, and
-  asks for its new root to be added to the log as one entry. Nothing it does is visible
-  to anyone until that entry is committed, and then all of it is.
-- **A merge function**, chosen by the partition's type, decides on every commit whether
-  the new root is accepted, merged with what others committed meanwhile, or rejected.
-- **A data model** owns a type. It lays out the keys, gives the client its handle (the
-  calls of a transaction and a view), and supplies the type's merge function. The
-  library has one, `named` (the type `"named"`): records by key, which merge record by
-  record, and a catalog of names over them. Applications go through a model's handle,
-  never the bare tree transaction under it (section 4).
+- **Record**: A variable-length byte sequence identified by a 128-bit `RecordKey`. Records support reading, writing, extending, and truncating at any byte offset, much like files.
+- **Partition**: A single named database instance consisting of a name, a *type*, and a *commit log*. Each entry in the commit log references the root of a complete tree of records, representing an entire version of the partition.
+- **Head**: The most recently committed log entry. A `Head` contains an `index` (its position in the commit log) and a `root`.
+- **Transaction**: Opens the record tree at the current head, buffers edits in a private in-memory copy, and submits the resulting root to be appended to the commit log as a single entry. Uncommitted edits are invisible to other clients; once committed, all changes become visible atomically.
+- **Merge function**: Selected by the partition's type and invoked on every commit to decide whether the proposed root is accepted as-is, merged with commits that landed concurrently, or rejected.
+- **Data model**: Owns a partition type. A data model defines the key layout, exposes the client-facing transaction and view handles, and supplies the partition type's merge function. The library ships with the reference model `named` (type `"named"`), which stores records by key with record-level merging and a catalog of names, as well as `tables` (covered in [`tables.md`](tables.md)). Application code should always interact through a data model's handle rather than the bare tree transaction underneath it (see section 4).
 
-Stored data never changes in place. An edit writes new blocks and a new root, and the
-old root still names the old version. Everything below follows from that.
+Stored data is never modified in place. Every edit writes new blocks and produces a new tree root, while previous roots continue to point to their original versions. All of the properties in the next section follow directly from this immutability.
 
 ## 2. What the design is for
 
-**Snapshots cost nothing.** Every committed entry is a full, unchanging version of the
-partition. Keep a `Head`'s `index` and open that version at any time with `view_at`. A
-view is never affected by later commits, so a long read needs no lock and blocks no
-writer. Nothing is reclaimed today: every version stays readable.
+- **Snapshots are free.** Every committed log entry is a complete, immutable version of the partition. You can save a `Head`'s `index` and reopen that exact version at any time with `view_at`. Views are unaffected by subsequent commits, so long-running reads need no locks and never block writers. No garbage collection or space reclamation is implemented today, so every historical version remains readable.
+- **Strong consistency within a single partition.** Each partition has one primary server, and every commit to that partition is processed sequentially by that primary's single merge worker. The commit log establishes a single total order of commits, and an entry is committed only after a majority of the partition's servers persist it. Because the merge function inspects every commit, whatever invariants it enforces hold across all data in the partition.
+- **Horizontal write scaling through multiple partitions (at the cost of cross-partition guarantees).** A single merge worker bounds a partition's commit throughput. Because each partition has its own primary and merge worker, splitting data across multiple partitions (*shards*) scales aggregate commit throughput with the number of shards. The trade-off is that no invariants or transactions span partitions: an update that touches two shards is two separate commits, and one can commit while the other is rejected.
 
-**One partition gives strong consistency.** A partition has one primary, and every
-commit to it goes through that primary's one merge worker, one at a time. Its log is a
-single order of commits, and each entry is committed only when a majority of the
-partition's servers hold it. The merge function sees every commit, so whatever rule it
-enforces holds across everything in the partition.
+Partition type and partition count are independent choices:
 
-**More partitions give more write throughput, and weaker rules between them.** The one
-worker limits a partition's commit rate. Each partition has its own primary and its own
-worker, so spreading data over several partitions (*shards*) raises the total commit
-rate with their number. The price: nothing is checked across two partitions. A change
-that touches two shards is two commits, and one can be added while the other is
-rejected.
-
-These are two separate settings:
-
-| Setting | Decides | Chosen by |
+| Setting | Controls | Configured via |
 | --- | --- | --- |
-| The partition's **type** | How strict the partition is inside: which commits made at the same time are merged and which are rejected | `create_partition(name, kind, caps)` |
-| The **number of partitions** | Throughput, and how much data shares one set of rules | The application: it decides which partition holds which data |
+| Partition **type** | Internal concurrency strictness: which concurrent commits can be merged and which are rejected | `create_partition(name, kind, caps)` |
+| **Number of partitions** | Aggregate write throughput, and the boundary within which transactional invariants hold | Application logic (which partition stores which data) |
 
-A looser type rejects fewer commits and does less work for each, but it does not lift
-the one-worker limit. Only more partitions do.
+A looser partition type rejects fewer concurrent commits and does less merge work per commit, but it does not lift the single-worker throughput limit. Only adding more partitions increases aggregate commit throughput.
 
 ## 3. Quick start
 
@@ -114,158 +79,96 @@ tx.commit()?;
 assert_eq!(named::view(&db1)?.lookup("/user/bob/hello.txt")?, Some(file));
 ```
 
-A commit can be rejected, when another client committed first and the type cannot put
-the two together, and it can end with its outcome unknown. Nothing runs a transaction
-again by itself: the caller decides. [`transactions.md`](transactions.md) says what to
-do with each answer, gives a loop that runs a transaction again (section 7), and says
-how to resume a commit in doubt (section 8).
+A commit can be rejected if another client committed first and the partition type cannot merge the two changes, or it can return `InDoubt` when the outcome is unknown. No layer retries transactions automatically—the caller decides how to proceed. See [`transactions.md`](transactions.md) for handling each outcome, a standard retry loop (section 7), and resuming an `InDoubt` commit (section 8).
 
 ## 4. The API
 
-The system, partitions, record handles, the traits and the errors are in `db::magoi`.
-The reference model's handle is in `db::model::named`. Every call blocks.
+The system handle, partitions, record handles, traits, and core errors live in `db::magoi`. The reference model's handle lives in `db::model::named`. All calls are synchronous (blocking).
 
 ### The system: `Magoi`
 
-| Call | What it does |
+| Call | Description |
 | --- | --- |
-| `Magoi::local(dir, LocalConfig)` | Starts a lookup service, block servers and partition servers (three of each by default) on threads in this process, in subdirectories of `dir`. It is the only public way in. Starting again from the same directory recovers the data. The directory records its shape, and a config of another shape is refused (below). |
-| `create_partition(name, kind, caps)` | Creates a partition. `kind` is the type, a string such as `named::KIND`; `caps` is the tree's shape, normally `TreeCaps::DEFAULT`. Creating one that exists with the same type and caps succeeds; with another type or other caps it fails `PartitionError::Exists`. All three are fixed for good. |
-| `partition(name)` | Finds a partition. `PartitionError::NotFound` if there is none. |
+| `Magoi::local(dir, LocalConfig)` | Starts a lookup service, block servers, and partition servers (three of each by default) on background threads in the current process, storing data in subdirectories of `dir`. This is the only public entry point. Reopening the same directory recovers existing data. The directory records its cluster shape, and opening it with a different shape is rejected (see below). |
+| `create_partition(name, kind, caps)` | Creates a partition. `kind` is the partition type string (such as `named::KIND`); `caps` configures the tree geometry (normally `TreeCaps::DEFAULT`). Succeeds idempotently if a partition with the same name, type, and caps already exists; fails with `PartitionError::Exists` if an existing partition has the same name but a different type or caps. All three properties are immutable once created. |
+| `partition(name)` | Looks up an existing partition by name, returning `PartitionError::NotFound` if it does not exist. |
 
-- `Magoi` is `Clone + Send + Sync`. Clone it freely and use it from any thread.
-- Partitions, transactions and views each hold a clone. The system stops when the last
-  of them is dropped.
-- `dir` is locked while the system runs. A second `Magoi::local` on it fails, in this
-  process or another.
-- **Shapes.** `LocalConfig::default()` is three block servers and three partition
-  servers, with three copies of every block and three members for every partition.
-  `LocalConfig::single()` is one of each, with one copy and one member: the same
-  system and the same API in a smaller shape, which commits faster (a commit waits
-  for no other server) and keeps one copy of everything, so a damaged or lost disk
-  loses data. Write `LocalConfig { registry: db::model::registry(),
-  ..LocalConfig::single() }`. `LocalConfig::shape()` gives the four numbers as a
-  `Shape` (`block_servers`, `partition_servers`, `replication`,
-  `partition_replication`), and `LocalConfig::of_shape(shape)` the config of a shape:
-  with `shape_of(dir)` it opens a directory in the shape it records.
-- **The shape rule.** The first `Magoi::local` in a directory records the config's
-  shape in the file `magoi.shape`. Every later start must give the same four
-  numbers: another shape, more servers included, fails `Error::Io` with
-  `InvalidInput` and starts nothing. A directory that holds a system and no shape
-  file, or a damaged one, fails with `InvalidData`. Changing a system's shape is an
-  operator's job, with the system stopped (`docs/operations.md`, not part of this
-  guide).
-- `LocalConfig::registry` holds the merge functions the partition servers know, by
-  type. `LocalConfig::default()` has none, so every type would get `HeadOnly`
-  ([`merge-functions.md`](merge-functions.md), section 2). Pass
-  `db::model::registry()`, which has `named` and `tables`
-  ([`tables.md`](tables.md)), as the quick start does.
-- `LocalConfig::settings` (`Settings`) holds the clients' settings: `write_buffer`,
-  `tree_memory_budget`, `max_idle_sets`, and the two clients' configs with their
-  timeouts, `commit_timeout` among them.
+- **Thread safety and lifecycle**: `Magoi` is `Clone + Send + Sync` and can be cloned and shared freely across threads. Partitions, transactions, and views each hold an internal clone of `Magoi`; the local system shuts down when the last handle is dropped.
+- **Directory locking**: `dir` is exclusively locked while the system is running. A second `Magoi::local` call on the same directory fails, whether from the same process or another.
+- **Shapes**: `LocalConfig::default()` runs three block servers and three partition servers, with replication factor 3 for both blocks and partitions. `LocalConfig::single()` runs one of each with replication factor 1—the same API in a single-node topology that commits faster (no replication wait) but keeps only one copy of all data, so disk loss loses data. Construct it with the built-in registry as `LocalConfig { registry: db::model::registry(), ..LocalConfig::single() }`. `LocalConfig::shape()` returns these four counts as a `Shape` (`block_servers`, `partition_servers`, `replication`, `partition_replication`). `LocalConfig::of_shape(shape)` builds a config for a given shape; combine it with `db::magoi::shape_of(dir)` to reopen a directory in its recorded shape.
+- **The shape rule**: The first `Magoi::local` call in a directory writes its shape to `magoi.shape`. Every subsequent start in that directory must supply the exact same four counts; passing any other shape (even with more servers) fails with `Error::Io` (`InvalidInput`) without starting any services. Opening an existing system directory whose `magoi.shape` is missing or corrupted fails with `Error::Io` (`InvalidData`). Changing a system's shape is an offline operational task (`docs/operations.md`, not part of this guide).
+- **Merge-function registry**: `LocalConfig::registry` maps partition type strings to merge functions on the partition servers. `LocalConfig::default()` uses an empty registry, which causes every partition type to fall back to `HeadOnly` ([`merge-functions.md`](merge-functions.md), section 2). Pass `db::model::registry()` to register `named` and `tables` ([`tables.md`](tables.md)), as shown in the Quick Start.
+- **Client settings**: `LocalConfig::settings` (`Settings`) configures client-side parameters: `write_buffer`, `tree_memory_budget`, `max_idle_sets`, and the block-client and partition-client configurations (`block_client` and `partition_client`), including timeouts such as `commit_timeout`.
 
 ### Settings for speed
 
-Keep the defaults. Measured on the block servers alone, with no partitions or trees
-above them, on the second machine (an older laptop, every server on one SATA SSD)
-with syncing on: four clients wrote 4 KiB pieces while others read 4 KiB pieces at
-random from 40 GiB, more than its memory holds. A record read or a commit costs more
-than one such read or write; the table shows how the settings compare. Reads and
-writes a second:
+Keep the defaults unless you have a specific workload trade-off.
 
-| Readers | `read_workers` 4, the default | `read_workers` 0 |
+The measurements below were taken on the block servers alone (with no partitions or B-trees above them) on an older laptop with all servers sharing a single SATA SSD and `fsync` enabled. Four writer clients wrote 4 KiB chunks while reader clients performed random 4 KiB reads across a 40 GiB dataset (larger than RAM). Because a full record read or commit performs more work than a single block operation, treat these numbers as relative comparisons (reads and writes per second):
+
+| Readers | `read_workers = 4` (default) | `read_workers = 0` |
 | --- | --- | --- |
-| 4 | 820 to 960 reads; 345 to 395 writes | 1,110 to 1,200; 355 to 400 |
-| 12 | 1,450 to 1,490; 315 to 320 | 4,470 to 4,600; 96 to 103 |
-| 32 | 1,560 to 1,700; 300 to 330 | 5,440 to 5,490; 34 to 35 |
-| 4, with nothing writing | 7,130 to 7,150 reads | 4,180 to 4,240 |
+| 4 | 820–960 reads/s; 345–395 writes/s | 1,110–1,200 reads/s; 355–400 writes/s |
+| 12 | 1,450–1,490 reads/s; 315–320 writes/s | 4,470–4,600 reads/s; 96–103 writes/s |
+| 32 | 1,560–1,700 reads/s; 300–330 writes/s | 5,440–5,490 reads/s; 34–35 writes/s |
+| 4 (no writers) | 7,130–7,150 reads/s | 4,180–4,240 reads/s |
 
-- `LocalConfig::block_server.read_workers` (`db::block_server::BlockServerConfig`) is
-  the most threads each block server reads data on besides its own. At 4, writes hold
-  at 300 to 400 a second however many clients read, and reads with nothing writing
-  are fastest. At 0 a block server reads on its own thread: a few readers beside
-  writers read a little faster, but many readers starve the writes.
-- `LocalConfig::sync_thread` (off by default) has every server sync its files on a
-  thread of its own, going on with its messages during a sync. Measured the same way,
-  it made reads beside writers four to five times as fast (3,700 to 3,800 a second
-  with 4 readers, 7,100 to 7,750 with 12 and 32), but cut the writes by a quarter
-  with 4 readers and by 30 to 50% with 12 to 32 (267 to 309 a second, then 159 to 212), as
-  the extra reads slowed each sync on the shared disk. Commits from four clients to
-  four partitions were faster with it (320 to 370 a second against 210 to 285), and
-  from sixteen to sixteen 775 to 790 a second against about 560.
-  Turn it on where reads beside writes matter more than the write rate.
+- **`LocalConfig::block_server.read_workers`** (`db::block_server::BlockServerConfig`, default `4`): Maximum number of dedicated read worker threads each block server uses in addition to its main loop thread. At `4`, write throughput holds steady at 300–400 writes/s regardless of reader count, and read-only throughput is highest. At `0`, each block server executes reads on its main thread: a few concurrent readers read slightly faster alongside writers, but higher reader counts starve writes.
+- **`LocalConfig::sync_thread`** (default `false`): Runs file `fsync` calls on a dedicated thread per server so each server can continue handling messages while a sync is in flight. Under the same benchmark:
+  - Reads alongside writers were 4–5x faster (3,700–3,800 reads/s with 4 readers; 7,100–7,750 reads/s with 12–32 readers), while writes dropped by ~25% with 4 readers (267–309 writes/s) and by 30–50% with 12–32 readers (159–212 writes/s), because the extra read I/O slowed disk syncs on the shared SSD.
+  - Commit throughput increased from 210–285 commits/s to 320–370 commits/s for 4 clients on 4 partitions, and from ~560 commits/s to 775–790 commits/s for 16 clients on 16 partitions.
+  - Enable `sync_thread` when read performance under concurrent writes matters more than raw write throughput.
 
-**In the single shape** (`LocalConfig::single()`) the defaults stay too. Measured the
-same way on the same machine, each setting beside a run with the defaults: with
-`read_workers` 0, reads with nothing writing fell by half to three quarters (1,730 to
-1,770 a second from 40 GiB of 4 KiB pieces, against 7,430), and writes beside four
-readers to 14 to 20 a second (against about 440, beside reads of 64 KiB pieces). With
-`sync_thread` on, reads beside four writers were three to twenty-seven times as fast
-(3,750 to 4,130 a second from the 40 GiB, against 940 to 1,100), and commits faster
-(from sixteen clients to sixteen partitions 860 to 1,040 a second against 780 to 800,
-from four to four 590 to 600 against 340 to 450), but the writes beside readers of
-the 40 GiB were 12 to 27% slower.
+**Single-node shape (`LocalConfig::single()`)**: The defaults remain recommended here as well. Measured on the same machine:
+
+- With `read_workers = 0`, read-only throughput fell by 50–75% (1,730–1,770 reads/s vs. 7,430 reads/s for 4 KiB reads across 40 GiB), and write throughput alongside 4 readers (reading 64 KiB chunks) dropped to 14–20 writes/s (vs. ~440 writes/s).
+- With `sync_thread = true`, reads alongside 4 writers were 3–27x faster (3,750–4,130 reads/s vs. 940–1,100 reads/s across 40 GiB), and commit throughput rose (860–1,040 commits/s vs. 780–800 for 16 clients on 16 partitions; 590–600 vs. 340–450 for 4 clients on 4 partitions), while writes alongside readers of the 40 GiB dataset were 12–27% slower.
 
 ### A partition: `Partition`
 
-| Call | What it does |
+| Call | Description |
 | --- | --- |
-| `head()` | The last committed entry. |
-| `resume(pending)` | Finds the true answer of a commit that ended in doubt. |
-| `pause_up_to(bound)` | Waits a random time up to `bound`, and returns the wait: the wait between the attempts of a commit loop. |
-| `name()`, `kind()`, `caps()` | What the partition was created with. |
-| `upload()` | An `Upload`, to store bytes with no transaction open: `append(bytes)` as they come, then `finish()`, which gives an `Uploaded`. A model's transaction makes a record of it with `magoi::Tx::adopt(key, &uploaded)`, which copies no byte, in any number of transactions of the same partition. Dropped, or never adopted, it is seen by no one, and its blocks stay on disk. An application stores one through `tables` ([`tables.md`](tables.md), section 4). |
-| `begin()`, `view()`, `view_at(index)` | The bare tree transaction and views of the bare tree, for code that writes a data model. Applications use the model's: `named::begin`, `named::view`, `named::view_at`. |
+| `head()` | Returns the most recently committed `Head`. |
+| `resume(pending)` | Resolves the final outcome of a commit that returned `InDoubt`. |
+| `pause_up_to(bound)` | Sleeps for a random duration up to `bound` and returns the actual wait duration (used for backoff between commit retries). |
+| `name()`, `kind()`, `caps()` | Returns the name, type string, and `TreeCaps` the partition was created with. |
+| `upload()` | Starts an `Upload` for streaming bytes to storage without an open transaction: call `append(bytes)` as chunks arrive, then `finish()` to obtain an `Uploaded` handle. A model transaction can attach an `Uploaded` value to a key via `magoi::Tx::adopt(key, &uploaded)` without copying bytes, across any number of transactions on the same partition. If dropped or never adopted, the data is invisible to all clients, though its blocks remain on disk. Application code typically uses uploads through `tables` ([`tables.md`](tables.md), section 4). |
+| `begin()`, `view()`, `view_at(index)` | Opens a bare tree transaction or bare tree view. Intended for data-model implementations; application code should use the model's wrappers (`named::begin`, `named::view`, `named::view_at`). |
 
-`Partition` is cheap to clone, and can be sent to another thread.
+`Partition` is cheap to clone and can be sent across threads (`Send`).
 
 ### A transaction: `named::Tx`
 
-`named::begin(&partition)` begins a transaction on the head of a `named` partition. It
-refuses a partition of another type (`named::Error::WrongType`). Reads see the base
-version plus this transaction's own edits. They do not see commits others make after
-`begin`.
+`named::begin(&partition)` opens a transaction at the current head of a `named` partition, failing with `named::Error::WrongType` if the partition has a different type. Reads observe the transaction's base snapshot plus its own uncommitted edits; they never see commits made by other clients after `begin`.
 
-| Call | What it does |
+| Call | Description |
 | --- | --- |
-| `get(key)`, `len(key)` | The whole record, or its length. A missing record reads as empty, with length 0. |
-| `put(key, bytes)`, `remove(key)` | Replaces or removes the whole record. `put` with empty bytes removes it. |
-| `insert(key, offset, bytes)`, `delete(key, offset, n)` | Inserts or removes bytes inside the record. Offsets past the end fail. |
-| `overwrite(key, offset, bytes)` | Replaces bytes inside the record, which must all be there: unlike a `RecordMut`'s write, it never extends the record. |
-| `append(key, bytes)` | Adds bytes at the end as an *explicit append*, which merges with other clients' appends to the record. |
-| `appender(key)` | A `Write` handle whose writes are explicit appends, for `io::copy` and `BufWriter`. |
-| `compact(key)` | Packs a record that many small appends built up. The bytes stay the same. |
-| `record(key)`, `record_mut(key)` | A handle with a position, for reading, or for reading and writing. |
-| `keys(range)` | The record keys in a range, in order, without the system keys (section 5). Each item is a `Result`. |
-| `create(name)` | Adds a name to the catalog, and returns its record's key. Refused if the name is there, or its key holds a record. |
-| `open(name)` | The name's key, and the transaction relies on the name: its commit is rejected if another commit deleted the name first. Refused if the name is not there. |
-| `lookup(name)` | The name's key if the name is there, `None` if not. The transaction does not rely on it. |
-| `delete_name(name)` | Removes the name and its record. Refused if the name is not there. |
-| `names(from)` | The names in byte order, from `from` on. Each item is a `Result`. |
-| `base()` | The entry the transaction started from. |
-| `commit()` | Asks for the changes to be added as one entry, and returns the new head. |
+| `get(key)`, `len(key)` | Reads the entire record or returns its byte length. A missing record reads as empty with length 0. |
+| `put(key, bytes)`, `remove(key)` | Replaces or deletes the entire record. Calling `put` with empty bytes removes the record. |
+| `insert(key, offset, bytes)`, `delete(key, offset, n)` | Inserts or removes bytes within a record. Offsets past the end of the record fail. |
+| `overwrite(key, offset, bytes)` | Overwrites existing bytes within the record. All target bytes must already exist—unlike `RecordMut`'s `Write` implementation, `overwrite` never extends the record. |
+| `append(key, bytes)` | Appends bytes to the end of the record as an *explicit append*, which merges with concurrent appends from other clients. |
+| `appender(key)` | Returns a `Write` handle (`Appender`) whose writes are recorded as explicit appends, suitable for `io::copy` and `BufWriter`. |
+| `compact(key)` | Rewrites a record fragmented by many small appends into full leaves without changing its byte contents. |
+| `record(key)`, `record_mut(key)` | Returns a cursor-based handle (`Record` or `RecordMut`) for reading, or reading and writing. |
+| `keys(range)` | Iterates over existing record keys in `range` in ascending numeric order, excluding system keys (section 5). Yields `Result` items. |
+| `create(name)` | Adds `name` to the catalog and returns its derived `RecordKey`. Fails if the name already exists or if its derived key already holds a record. |
+| `open(name)` | Returns the `RecordKey` for `name` and records a read dependency on it: the commit will be rejected if another commit deletes `name` concurrently. Fails if `name` does not exist. |
+| `lookup(name)` | Returns `Some(key)` if `name` exists, or `None` otherwise. Does not record a dependency on the name. |
+| `delete_name(name)` | Removes `name` from the catalog and deletes its associated record. Fails if `name` does not exist. |
+| `names(from)` | Iterates over catalog names in byte order starting at `from`. Yields `Result` items. |
+| `base()` | Returns the `Head` entry the transaction started from. |
+| `commit()` | Submits the transaction's changes as a single log entry and returns the new `Head`. |
 
-- Every edit refuses a system key (section 5).
-- **A failed edit fails the commit.** An edit that returns an error, through the
-  transaction (`put`, `remove`, `insert`, `delete`, `overwrite`, `append`, `compact`)
-  or a record handle (a write, an append, gathered bytes applied, an edit by method,
-  `finish`, or a handle dropped), makes `commit` send nothing and return an error:
-  the first failed edit's, or `Interrupted` if a name call also failed part way
-  ([`transactions.md`](transactions.md), section 4, has the order). An edit can fail
-  part way and leave some of its changes. That holds for a refusal that changed nothing, such as an offset past the
-  end, too. Reads and further edits still run, but the transaction cannot be
-  committed: drop it and start again. A read that fails, a seek refused, and a
-  refusal of the handle's own (a system key, a name call's `Exists` or `Missing`) do
-  not count.
-- Dropping a transaction discards it. Nothing is sent.
-- `named::Tx` is `Send`. A record handle borrows its transaction, so it stays on one
-  thread.
-- A transaction holds a set of clients from a pool until it ends. So does a view. Do
-  not keep many of them open for no reason.
+- **System key protection**: Every mutating method rejects system keys (section 5).
+- **A failed edit poisons the transaction**: If any mutating operation returns an error—whether called directly on the transaction (`put`, `remove`, `insert`, `delete`, `overwrite`, `append`, `compact`) or through a record handle (writes, appends, flushing buffered bytes, edit methods, `finish`, or dropping a handle with unflushed bytes)—`commit()` sends nothing to the server and returns an error: either the first failed edit's error, or `named::Error::Interrupted` if a catalog name operation also failed partway through (see [`transactions.md`](transactions.md), section 4, for precedence rules). Because an edit can fail partway through and leave partial changes in memory, any failed edit—even a rejected call that modified nothing, such as an out-of-bounds offset—poisons the transaction. Subsequent reads and edits still execute locally, but the transaction can never commit; drop it and start a new one. Failed reads, rejected seeks, and pre-check model refusals (`SystemKey`, or `Exists`/`Missing` from name calls) do **not** poison the transaction.
+- **Discarding**: Dropping a transaction discards all uncommitted changes without sending anything to the server.
+- **Threading**: `named::Tx` is `Send`. Record handles borrow their transaction and therefore remain on one thread.
+- **Client pooling**: Each open transaction and view leases a client set from `Magoi`'s pool until dropped. Avoid holding many transactions or views open unnecessarily.
 
 ### Record handles: `Record`, `RecordMut`, `Appender`
 
-They implement the `std::io` traits, so the standard readers and writers work on them.
+Record handles implement the standard `std::io` traits, so adapters like `BufReader`, `BufWriter`, and `io::copy` work directly on them.
 
 ```rust
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -284,32 +187,18 @@ BufReader::new(view.record(RecordKey::from_u128(8))?).read_line(&mut line)?;
 assert_eq!(line, "line ONE\n");
 ```
 
-- `Record` (from a transaction or a view): `Read`, `Seek`, `len`, `seek_data`,
-  `seek_hole`.
-- `RecordMut` (from a transaction): also `Write`, which overwrites and extends at the
-  end, and `insert`, `delete`, `insert_zeros`, `truncate`, `append`.
-- Call `finish()` when done with a `RecordMut` or an `Appender`: it applies what is
-  gathered and reports a failure. A handle that is dropped still applies its gathered
-  bytes, and a failure then shows up only at `commit`. Either way the failure fails
-  the commit, as any failed edit does, so bytes a `BufWriter` dropped unflushed could
-  not write are never lost without notice.
-- A seek past the end is allowed. A write there first opens a *hole*, which reads as
-  zeros and takes no space.
+- **`Record`** (from a transaction or view): implements `Read` and `Seek`, plus `len`, `seek_data`, and `seek_hole`.
+- **`RecordMut`** (from a transaction): also implements `Write` (overwriting at the current cursor and extending past the end), plus `insert`, `delete`, `insert_zeros`, `truncate`, and `append`.
+- **Flushing with `finish()`**: Always call `finish()` when done with a `RecordMut` or `Appender` to flush buffered writes and surface any error immediately. Dropping the handle also flushes buffered bytes, but any failure is deferred until `commit()`. In both cases, a flush failure poisons the transaction, ensuring that unflushed bytes dropped by a wrapper such as `BufWriter` are never silently lost.
+- **Sparse holes**: Seeking past the end of a record is allowed. Writing past the end creates a *hole* between the previous end and the write offset; holes read back as zero bytes and consume no storage space.
 
 ### Views: `named::View`
 
-`named::view(&partition)` gives a view at the head, and `named::view_at(&partition,
-index)` one at an earlier entry (`PartitionError::NotFound` if the log has no such
-entry). A view has `get`, `len`, `record`, `keys` (without the system keys), `lookup`,
-`names` and `head`, on one committed entry. It can be kept as long as wanted, and reads
-the same bytes every time.
+`named::view(&partition)` opens a read-only view at the current head, and `named::view_at(&partition, index)` opens a view at an earlier log entry (failing with `PartitionError::NotFound` if that entry does not exist). A view provides `get`, `len`, `record`, `keys` (excluding system keys), `lookup`, `names`, and `head` against a single committed entry. Views can be held as long as needed and always read the same bytes.
 
 ### Reading and editing through traits: `Snapshot` and `Edit`
 
-`named::Tx` and `named::View` both implement the trait `Snapshot`: `record(key)`, a
-read-only handle as above, `len(key)` and `keys(range)`. Code that only reads takes
-`&impl Snapshot`, and works on a view and on a transaction alike; from a transaction,
-it sees that transaction's own edits so far.
+Both `named::Tx` and `named::View` implement `Snapshot`, which provides `record(key)`, `len(key)`, and `keys(range)`. Read-only helper functions that accept `&impl Snapshot` work on both views and transactions; when passed a transaction, they see that transaction's uncommitted edits.
 
 ```rust
 use std::io::Read;
@@ -328,57 +217,38 @@ tx.commit()?;
 assert_eq!(first_byte(&named::view(&db1)?, RecordKey::from_u128(9))?, Some(b'x'));
 ```
 
-`named::Tx` also implements the trait `Edit`, of its six edits by key: `put`, `insert`,
-`delete`, `overwrite`, `append` and `compact`, each with the handle's own rules. Code
-that edits takes `&mut impl Edit`. The collections library (`db::collections`) takes
-every read and edit this way, and a data model's merge function makes the same calls
-on the tree it merges ([`merge-functions.md`](merge-functions.md), section 4).
+`named::Tx` also implements `Edit`, which provides the six key-level mutation methods (`put`, `insert`, `delete`, `overwrite`, `append`, and `compact`) with the handle's validation rules. Mutating helper functions accept `&mut impl Edit`. The collections library (`db::collections`) performs all reads and writes through these traits, and data-model merge functions use the same trait methods when merging trees ([`merge-functions.md`](merge-functions.md), section 4).
 
 ### The tree transaction: `magoi::Tx`
 
-`Partition::begin` gives the transaction that `named::Tx` wraps. It has the record
-calls of the table above, but not the names, takes any key, and has three more for a
-model's commit: `edits()` (each key edited, with its kind), `has_pending()` and
-`base_len(key)`. It writes no model's metadata. It is for code that writes a data
-model.
+`Partition::begin` returns the bare tree transaction wrapped by `named::Tx`. It exposes the same record operations (without catalog name calls), permits writing to any key (including system keys), and adds three methods for data-model commits: `edits()` (each modified key and its edit kind), `has_pending()`, and `base_len(key)`. It writes no model metadata and is intended solely for implementing data models.
 
-Another thread can stop it, for a model whose calls run long: `set_stop(Some(flag))` gives it
-a `StopFlag`, and once any thread calls `flag.stop(reason)`, every read and edit fails with
-`Error::Tree(BTreeError::Stopped)`, until `set_stop(None)`. `stop_flag()` gives the flag it
-has, and `check_stop()` fails if it is set. A `magoi::View` has `set_stop` and `check_stop`
-too. `flag.reason()` is the first `StopReason` given. What a model does with it is in
-[`merge-functions.md`](merge-functions.md), section 4; `tables` and `db::sql` have it built
-in, and `named`, whose calls are short, does not.
+**Cancellation (`StopFlag`)**: For data models with long-running operations, another thread can cancel work on a `magoi::Tx` by attaching a `StopFlag` via `set_stop(Some(flag))`. Once any thread calls `flag.stop(reason)`, every subsequent read and edit fails with `Error::Tree(BTreeError::Stopped)` until `set_stop(None)` is called. `stop_flag()` returns the attached flag, `check_stop()` returns an error if the flag is set, and `flag.reason()` returns the first `StopReason` supplied. `magoi::View` also provides `set_stop` and `check_stop`. See [`merge-functions.md`](merge-functions.md) (section 4) for how models handle cancellation; `tables` and `db::sql` support cancellation natively, whereas `named` (whose operations are short) does not.
 
-**Do not use it on a `named` partition.** It writes no metadata of its own, and its tree
-still holds the base entry's write set and log, which the merge would take as this
-commit's. So `named` refuses its commit, on the head and off it, as a `Conflict` with no
-detail: the handle stamps each commit with the index of the entry it was built on
-(`named::STAMP`), and the merge refuses a proposal whose stamp is not its base's.
+**Do not use `magoi::Tx` on a `named` partition.** A bare `magoi::Tx` writes no `named` metadata, leaving the base entry's write set and operation log in the tree—which the merge function would otherwise misinterpret as the new commit's changes. To prevent this, `named::Tx` stamps every commit with its base log index (`named::STAMP`), and `named`'s merge function rejects any proposal whose stamp does not match its base index (whether on the head or behind it) as a `Conflict` with no detail.
 
 ### Errors: `Error`
 
 | Variant | Meaning |
 | --- | --- |
-| `Rejected { reason, head }` | The commit was not added. The changes are lost. |
-| `InDoubt(pending)` | No answer in time. The commit may or may not have been added. |
-| `Tree(_)` | A block could not be read or written, an edit was out of bounds, or the transaction was stopped (`BTreeError::Stopped`). From `commit`, the error of the transaction's first failed edit, or of its flush. |
-| `Partition(_)` | The partition service could not be reached, or refused: `NotFound`, `Exists`, `NoServers`, `InvalidName`, `InvalidCaps`, `Unavailable`. |
-| `Model(_)` | A data model's own refusal. For `named`, a `named::Error`, below. |
-| `Io(_)` | Starting the system failed, or a foreign `io::Error` came through a handle. |
+| `Rejected { reason, head }` | The commit was not added to the log. All changes in the transaction are lost. |
+| `InDoubt(pending)` | No response arrived before the timeout. The commit may or may not have been added. |
+| `Tree(_)` | A block could not be read or written, an edit was out of bounds, or the transaction was stopped (`BTreeError::Stopped`). When returned from `commit`, this is the error of the transaction's first failed edit or its flush error. |
+| `Partition(_)` | The partition service could not be reached or rejected the request (`NotFound`, `Exists`, `NoServers`, `InvalidName`, `InvalidCaps`, `Unavailable`). |
+| `Model(_)` | A data-model refusal. For `named`, this wraps a `named::Error` (see below). |
+| `Io(_)` | Starting the local system failed, or an external `io::Error` was returned through a record handle. |
 
-`named`'s refusals are a `named::Error` inside `Error::Model`, which
-`named::Error::of(&err)` finds:
+`named` refusals are stored as a `named::Error` inside `Error::Model` and can be extracted with `named::Error::of(&err)`:
 
 | `named::Error` | Meaning |
 | --- | --- |
-| `SystemKey(key)` | An edit named a system key. |
-| `WrongType(kind)` | `begin`, `view` or `view_at` was given a partition of another type. |
-| `Exists(name)` | `create`: the name is there, or its key holds a record. |
-| `Missing(name)` | `open` or `delete_name`: the name is not there. |
-| `NameTooLong { len, limit }` | A name over 1,023 bytes, given to `create`, `open`, `lookup` or `delete_name`. (`names(from)` takes a starting point, which may be any string.) |
-| `Catalog(_)` | The catalog does not read as a set of names. |
-| `Interrupted` | `commit`: a name call of the transaction failed part way (a block could not be read or written while it edited the catalog), so the transaction may hold half of it, and is not committed. Drop it and start again. |
+| `SystemKey(key)` | A mutating call targeted a reserved system key. |
+| `WrongType(kind)` | `begin`, `view`, or `view_at` was called on a partition whose type is not `"named"`. |
+| `Exists(name)` | `create` failed because `name` already exists or its derived key already holds a record. |
+| `Missing(name)` | `open` or `delete_name` failed because `name` does not exist. |
+| `NameTooLong { len, limit }` | A name longer than 1,023 bytes was passed to `create`, `open`, `lookup`, or `delete_name`. (`names(from)` accepts any starting prefix string.) |
+| `Catalog(_)` | The catalog record could not be decoded as a valid set of names. |
+| `Interrupted` | Returned by `commit` when a catalog name operation failed partway through (for example, a block read/write error while updating the catalog), leaving the transaction potentially half-applied. Drop the transaction and start over. |
 
 ```rust
 let mut tx = named::begin(&db1)?;
@@ -386,89 +256,51 @@ let err = tx.create("/user/bob/hello.txt").unwrap_err();   // made in the quick 
 assert!(matches!(named::Error::of(&err), Some(named::Error::Exists(_))));
 ```
 
-`Error` converts to and from `io::Error` without losing the error inside, so `?` works
-on handle calls in a function that returns `Error`.
+`Error` converts losslessly to and from `std::io::Error`, so `?` works directly on record-handle I/O calls inside functions returning `db::magoi::Error`.
 
 ### SQL: `db::sql`
 
-A `tables` partition takes SQL too, on a `tables::Tx` the caller begins and commits
-([`sql.md`](sql.md)): `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ... ADD` and `DROP` of a
-column (a `DEFAULT` there the fill of the rows before the column, not a default),
-`CREATE INDEX`, `DROP INDEX`;
-`SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>] [GROUP BY <keys>]
-[HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]` on tables of
-the partition and system tables, which read the schema as rows, joined by a comma,
-`CROSS JOIN`, `JOIN`, `LEFT JOIN` and `RIGHT JOIN`, the order of the tables the
-planner's, by an estimate from their lengths; and `INSERT`, `UPDATE` and `DELETE` on one table of the partition, an
-`UPDATE` and a `DELETE` with the same `ORDER BY` and `LIMIT`, each gathering what it
-writes and then writing it with one batch call on `tables`, checked whole before its
-first edit. A query, an `UPDATE` or a `DELETE` whose `WHERE` compares an indexed column,
-or a row of an index's columns (`(a, b) > (?, ?)`), with a constant, or matches it with a `LIKE` pattern that starts with literal text,
-reads through one index, picked by a rule from the schema after its conditions are
-rewritten (an `OR` of points of one column read as an `IN`, a condition inferred through
-an equality of two columns, a `HAVING` on a key moved to the `WHERE`), or by cost on the
-numbers the planner has, or through several indexes for an `OR` or an `AND`, or past an
-index's first column, and one with a `LIMIT` whose
-`ORDER BY` an index holds can read in its order and stop; any other reads its whole
-table. Each read takes only the columns the statement names, and an index alone where its
-entries give them; `count`, `min` and `max` can come from an index, and a `GROUP BY` from
-hops along one. A join's later table is looked up through an index on the joined column for each
-row before it, or held in memory and searched by a key of the columns an equality joins it
-on (else tried row by row). Expressions are typed strictly when the plan is made, NULL is three-valued, a
-comparison is the order an index of `tables` keeps, and seventeen scalar functions,
-`LIKE`, five aggregates and row values run. `EXPLAIN` before a statement gives its
-plan as text, a row a line, and runs nothing; `EXPLAIN ESTIMATE` gives it with the
-planner's estimate of each read's rows and cost. `ANALYZE [table]` keeps a table's
-statistics, which the planner reads in place of its guesses and which age until the
-next `ANALYZE`. Every other statement is refused.
+A `tables` partition also supports SQL execution inside a caller-managed `tables::Tx` ([`sql.md`](sql.md)):
 
-| Call | What it does |
+- **DDL**: `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE ... ADD [COLUMN]` and `DROP [COLUMN]` (a `DEFAULT` clause on `ADD` specifies the backfill value for existing rows, not a default for future inserts), `CREATE INDEX`, and `DROP INDEX`.
+- **Queries**: `SELECT [DISTINCT] <items> FROM <sources> [WHERE <expression>] [GROUP BY <keys>] [HAVING <expression>] [ORDER BY <keys>] [LIMIT <count> [OFFSET <offset>]]` over partition tables and read-only system tables (which expose schema metadata and statistics as rows). Supports comma joins, `CROSS JOIN`, `JOIN`, `LEFT JOIN`, and `RIGHT JOIN`, with join order chosen by the planner from estimated table sizes.
+- **DML**: `INSERT`, `UPDATE`, and `DELETE` on a single partition table (`UPDATE` and `DELETE` support the same `ORDER BY` and `LIMIT` clauses). Each write statement collects its changes and applies them in a single batch call on `tables`, validating the entire batch before making the first edit.
+- **Query planning and execution**:
+  - **Index selection**: Queries, `UPDATE`s, and `DELETE`s whose `WHERE` clause compares an indexed column (or a row value of indexed columns, such as `(a, b) > (?, ?)`) against a constant—or matches a `LIKE` pattern with a literal prefix—can scan through an index. Before picking an index, the planner rewrites conditions (converting single-column `OR` point comparisons into `IN`, inferring predicates across column equalities, and pushing `HAVING` conditions on grouping keys into `WHERE`). The planner selects an index by schema rules or cost estimates, can combine multiple indexes for `OR` or `AND`, can scan past an index's leading column, and can use an index that satisfies `ORDER BY` with `LIMIT` to read in order and stop early. Otherwise, it performs a full table scan.
+  - **Projections, covering indexes, and index aggregates**: Reads fetch only the columns referenced by the statement, using an index-only scan (covering index) whenever the index entries contain all needed columns. `count`, `min`, and `max` can be satisfied directly from an index, and `GROUP BY` can be computed via index hops.
+  - **Joins**: Inner tables in a join are either probed via an index on the join column for each outer row, held in memory and keyed by the equality join columns, or scanned row by row.
+  - **Expressions and types**: Expressions are strictly typed at plan time, `NULL` uses three-valued logic, and comparisons follow the collation ordering of `tables` indexes. Seventeen scalar functions, `LIKE`, five aggregate functions, and row values are supported.
+- **Plans and statistics**: `EXPLAIN <statement>` returns the query plan as text (one row per line) without executing anything. `EXPLAIN ESTIMATE <statement>` includes the planner's estimated row count and cost for each read. `ANALYZE [table]` collects table statistics that the planner uses in place of default guesses; statistics age until the next `ANALYZE`. All other statements are rejected.
+
+| Call | Description |
 | --- | --- |
-| `sql::prepare(text)` | Parses one statement into a `Prepared`, which runs in any transaction any number of times. |
-| `Params::new()`, `Params::positional(values)`, `.named(name, value)` | The values of the parameters, `?`, `?N` and `:name`; each parameter takes its value's type. |
-| `sql::execute(&mut tx, &prepared, &params)` | Plans the statement against `tx` and runs it there; a `ResultSet` (`columns`, `types`, `rows`, and `rows_changed` for a write). A refused statement changes nothing, however many rows it writes. |
-| `sql::execute_with(&mut tx, &prepared, &params, &limits)` | `execute`, which another thread can stop, and which stops itself past a limit on the memory its rows take or on its result: `sql::Error::Stopped`. It changed nothing, or `tx.is_ended()`. |
-| `sql::create_plan(&tx, &prepared, &params)` | The plan `execute` would run, made and not run; `plan.to_string()` is its text, the lines `EXPLAIN` gives. |
+| `sql::prepare(text)` | Parses a single SQL statement into a `Prepared` handle, which can be executed across any number of transactions. |
+| `Params::new()`, `Params::positional(values)`, `.named(name, value)` | Binds values for `?`, `?N`, and `:name` parameters. Each parameter inherits the type of its bound value. |
+| `sql::execute(&mut tx, &prepared, &params)` | Plans and executes the statement against `tx`, returning a `ResultSet` (`columns`, `types`, `rows`, and `rows_changed` for writes). A rejected statement leaves the transaction unchanged, regardless of how many rows it would have written. |
+| `sql::execute_with(&mut tx, &prepared, &params, &limits)` | Like `execute`, but can be cancelled from another thread and enforces limits on row-buffer memory and result size, failing with `sql::Error::Stopped`. When stopped, either nothing was modified or the transaction is ended (`tx.is_ended()`). |
+| `sql::create_plan(&tx, &prepared, &params)` | Builds the execution plan that `execute` would run without executing it. `plan.to_string()` formats the plan as the same lines returned by `EXPLAIN`. |
 
-Its errors are a `sql::Error`: among them `Type`, an expression of the wrong type,
-`Evaluation`, a value that cannot be computed for a row, and `Parameter`, a parameter
-with no value or a value with no parameter. What `tables` and the layers below refuse
-is inside `sql::Error::Db`.
+Errors are returned as `sql::Error`, including `Type` (expression type mismatch), `Evaluation` (a value that could not be computed for a row), `Parameter` (a missing or unused parameter), and `Db` (wrapping errors from `tables` and lower layers).
 
 ## 5. Records and keys
 
-- A key is any `u128`: `RecordKey::from_u128(n)`, and `as_u128()` back. Keys are ordered
-  as numbers, and `keys(range)` walks them in that order. How an application maps its
-  own names (tables, rows, paths) onto keys is its own choice.
-- **The top 65,536 keys are system keys** (`db::model::SYSTEM_KEYS`, from
-  `u128::MAX - 0xFFFF`), where a data model keeps its metadata. Never use them for
-  data. The `named` handle refuses an edit of one with `named::Error::SystemKey`, and
-  its `keys` leaves them out; they can be read. `named` uses three: its write set at
-  `u128::MAX` (`named::WRITE_SET`), its log at `u128::MAX - 1` (`named::LOG`), its
-  catalog of names at `u128::MAX - 2` (`named::CATALOG`) and each commit's stamp at
-  `u128::MAX - 3` (`named::STAMP`).
-- **A name's key is a hash of the name**, `named::key_of(name)` (FNV-1a at 128 bits,
-  moved off the system keys), so every client finds the same key for a name with no
-  coordination. A name is a `&str` of at most 1,023 bytes (`named::MAX_NAME`). A record
-  needs no name: any key outside the system keys can be edited without one, and the
-  catalog says only which names exist. `create` refuses a name whose key already holds
-  a record.
-- A record with no bytes does not exist. Removing the last byte removes the record, and
-  a missing record reads as empty. There is no "empty but present".
-- A record can be very large and sparse. Reading or changing a part of it costs a walk
-  to that part, not the whole record.
-- A tree stays below 2^63 bytes in all.
+- **Key space**: Every key is a `u128` (`RecordKey::from_u128(n)` and `as_u128()`). Keys are ordered numerically, and `keys(range)` iterates in ascending numeric order. Applications choose how to map domain identifiers (tables, rows, paths) onto keys.
+- **System keys**: The top 65,536 keys (`db::model::SYSTEM_KEYS`, starting at `u128::MAX - 0xFFFF`) are reserved for data-model metadata. Never use them for application data. The `named` handle rejects edits to system keys with `named::Error::SystemKey` and excludes them from `keys()`, although they remain readable. `named` uses four system keys:
+  - `u128::MAX` (`named::WRITE_SET`): the commit's write set
+  - `u128::MAX - 1` (`named::LOG`): the commit's operation log
+  - `u128::MAX - 2` (`named::CATALOG`): the catalog of names
+  - `u128::MAX - 3` (`named::STAMP`): the commit's base-index stamp
+- **Named records**: A name's key is derived by hashing the name with `named::key_of(name)` (128-bit FNV-1a, remapped outside `SYSTEM_KEYS`), so all clients compute the same key for a name without coordination. A name is a UTF-8 `&str` of at most 1,023 bytes (`named::MAX_NAME`). Records do not require names: any non-system key can be edited directly, and the catalog records only which names exist. `create` fails if the name's derived key already holds a record.
+- **No empty records**: A record with zero bytes does not exist. Removing the last byte deletes the record, and a missing record reads as empty. There is no distinction between "empty" and "absent".
+- **Large sparse records**: Records can be very large and sparse. Reading or modifying a byte range traverses only the path to that range rather than scanning the whole record.
+- **Size limit**: A tree's total size must stay below 2^63 bytes.
 
 ## 6. Choosing partitions
 
-Decide this first. It cannot be changed without copying the data.
+Choose your partitioning layout up front; changing it later requires copying data into new partitions.
 
-**One partition** when the data must obey rules together. Every commit is checked
-against everything else in the partition, and readers see one version of all of it.
-
-**Several partitions** when the commit rate of one is not enough, and the data divides
-into parts that rarely need to change together. The application names the shards and
-routes to them itself:
+- **Use one partition** when data must satisfy shared invariants. Every commit is checked against the entire partition, and readers observe a single consistent snapshot of all data.
+- **Use multiple partitions (sharding)** when a single partition's commit throughput is not enough and the data divides into subsets that rarely change together. The application names the shards and routes requests to them:
 
 ```rust
 const SHARDS: u128 = 4;
@@ -490,102 +322,56 @@ tx.put(key, b"user 1005")?;
 tx.commit()?;
 ```
 
-What sharding gives up, exactly:
+Sharding gives up the following guarantees across partition boundaries:
 
-- **No transaction spans partitions.** A transaction belongs to one partition. A change
-  to two shards is two commits. Either can be rejected, or end in doubt, while the other
-  is added, and a crash between them leaves one done.
-- **No rule spans partitions.** A merge function sees one partition only. Uniqueness,
-  references and totals hold within a shard and not across shards; so do names.
-- **No read spans partitions.** Views of two partitions are two separate versions, not
-  one moment across both. A reader can see the first commit of a two-shard change
-  without the second.
-- **Each key still has one order.** Within a shard nothing is weakened: its log is one
-  order, and its rules hold.
+- **No cross-partition transactions**: Every transaction targets a single partition. Updating two shards requires two commits: one can be rejected or end `InDoubt` while the other commits, and a crash between them leaves the update half-applied.
+- **No cross-partition invariants**: A merge function sees only one partition. Uniqueness constraints, references, totals, and catalog names hold within each shard, not across shards.
+- **No cross-partition snapshots**: Views opened on two partitions represent two separate points in time, not a single atomic snapshot across both. A reader can observe the first commit of a two-shard update without the second.
+- **Per-shard guarantees remain intact**: Nothing is weakened within an individual shard; its commit log is still totally ordered and its invariants hold.
 
-So put data that must change together, or be checked together, in the same partition.
-Where a change does cross shards, the application carries the cost: order the commits
-so that the state between them is harmless (write the thing referred to before the
-reference), make each step safe to do twice, and expect to find and finish half-done
-changes.
+Co-locate data that must be updated or validated together in the same partition. When an operation must span shards, handle the failure modes in application code: order commits so intermediate states are harmless (for example, write the referenced object before writing the reference), make each step idempotent, and include recovery logic to detect and complete partially applied updates.
 
-Partitions can also differ in type. One whose records depend on each other can be
-strict, while one of logs that many clients append to uses `named`.
+Different partitions can also use different types—for example, a strict `HeadOnly` partition for tightly coupled records alongside a `named` partition for append-only logs shared by many writers.
 
 ## 7. What each type guarantees
 
-| Type | A commit is added when | Use it for |
+| Type | Commit is accepted when | Best suited for |
 | --- | --- | --- |
-| Any type with no function registered (`HeadOnly`) | It was built on the head: nobody else committed since its `begin`. Otherwise `Stale`. | Data where every transaction must see everything before it. Commits are fully serial. Writers at the same time each lose some rounds and run again. |
-| `"named"` (`named::KIND`) | No record it changed was changed by another commit since its `begin`; appends to the same record are the exception, and merge, landing in commit order. Every name it created is still free on the head, and every name it deleted or opened is still there. Otherwise `Conflict`. | Data where records are independent of each other, append-only records that many clients add to, and names that are created once and deleted once. |
-| `"tables"` (`tables::KIND`) | No row it wrote was written by another commit since its `begin`, every unique key it wrote is free on the head, no table it wrote was dropped or had its schema changed (or, for a table it drops, was written) meanwhile, and, if it changed a schema (a create, a drop, a column or an index added or dropped), nobody else changed any schema meanwhile; an index it built is brought in line with rows written meanwhile, up to a limit. Otherwise `Conflict`, which `tables::Rejection::of` reads as a serialization failure or a constraint violation. | Rows of typed columns, found by id or through indexes, that many clients write at once ([`tables.md`](tables.md)). |
-| A type of your own | Whatever its function decides. | Rules the two above cannot express. |
+| Any type with no registered merge function (`HeadOnly`) | The transaction's base is still the current head (no other commit landed since `begin`). Otherwise rejected as `Stale`. | Data requiring strict serializability where every transaction must see all prior commits. Concurrent writers experience contention and must retry. |
+| `"named"` (`named::KIND`) | No record modified by the transaction was modified by a concurrent commit since `begin`—except concurrent explicit appends to the same record, which merge in commit order. Every name created is still unused at the head, and every name deleted or `open`ed still exists. Otherwise rejected as `Conflict`. | Independent keyed records, append-only records written by many clients concurrently, and catalog names created once and deleted once. |
+| `"tables"` (`tables::KIND`) | No row written by the transaction was modified concurrently since `begin`; every unique key written is free at the head; no table written was dropped or had its schema altered concurrently (and no table being dropped was written to concurrently); and if the transaction altered any schema (creating/dropping a table, or adding/dropping a column or index), no other commit altered any schema concurrently. Newly built indexes catch up with concurrently written rows up to a limit. Otherwise rejected as `Conflict` (classified by `tables::Rejection::of` as a serialization failure or constraint violation). | Typed relational rows queried by ID or index under concurrent writes ([`tables.md`](tables.md)). |
+| Custom type | Determined by your registered merge function. | Domain invariants that the built-in models cannot express. |
 
-`named` checks writes, and the names a transaction opened. It does not know what else a
-transaction read. Two transactions can each read a record the other changes, each write
-a different record, and both be added (write skew). If a decision depends on a record,
-either change that record in the same transaction, or use a stricter type. If it
-depends on a name being there, `open` the name.
+**Write skew in `named`**: `named` checks writes and `open`ed names, not arbitrary reads. Two concurrent transactions can each read a record modified by the other, write to different records, and both commit (write skew). If a decision depends on a record's contents, either modify that record in the same transaction or use a stricter partition type. If it depends on a name's existence, call `open(name)`.
 
-**A type string with no function registered gets `HeadOnly`, with no error.** A typing
-mistake in the type (`"name"` for `"named"`), or a `LocalConfig` without
-`model::registry()`, makes a stricter partition, not a failure: every commit built off
-the head is `Stale`. Use the constant `named::KIND`, and pass the registry.
+**Unregistered types silently default to `HeadOnly`**: Passing a type string with no registered merge function produces no error. A typo (such as `"name"` instead of `"named"`) or omitting `model::registry()` from `LocalConfig` silently creates a `HeadOnly` partition where every concurrent commit fails with `Stale`. Always use the type constants (`named::KIND`, `tables::KIND`) and pass `db::model::registry()`.
 
-[`merge-functions.md`](merge-functions.md) gives the rules in full, and says how to
-write a type of your own.
+See [`merge-functions.md`](merge-functions.md) for the complete merge rules and instructions for writing custom data models.
 
 ## 8. What is not there
 
-Do not look for these, and do not write code that assumes them:
+Do not look for these features or write code that assumes them:
 
-- A transaction, a rule or a view across partitions.
-- A shard router, or any mapping from keys to partitions. The application does it.
-- Listing, deleting, renaming or copying partitions, or changing a partition's type or
-  caps. A partition cannot be started from another's snapshot.
-- Joining a system in another process or on another machine. `Magoi::local` runs
-  everything in this process.
-- Async calls. Every call blocks; use threads.
-- A commit run again for you. No layer runs a transaction again: a rejected commit
-  comes back to the caller, who writes a loop if it wants one
-  ([`transactions.md`](transactions.md), section 7).
-- Conflicts on records a transaction only read. A name relied on with `open` is the one
-  read that is checked. In a `tables` partition no read is checked.
-- A query language beyond what `db::sql` runs. `tables` gives tables, rows and
-  indexes, and calls on them, and `db::sql` runs its schema statements, writes on one
-  table, and queries with a `WHERE`, joins (no `FULL JOIN`), subqueries, row values, aggregates,
-  `GROUP BY`, `HAVING`, `DISTINCT`, an `ORDER BY`, a `LIMIT`, and `UNION` and `UNION ALL`
-  ([`sql.md`](sql.md)); there are no views, and the statistics its planner reads are kept
-  by `ANALYZE` alone ([`tables.md`](tables.md), section 5).
-- Renaming a name. A name's key is its hash, so another name is another record.
-- Reclaiming space. Old versions are never deleted, and rejected commits leave their
-  blocks behind.
-- A `PendingCommit` that survives the process. If the process dies while a commit is in
-  doubt, only reading the data tells whether it was added.
+- Cross-partition transactions, invariants, or atomic snapshots.
+- Built-in shard routing or key-to-partition mapping (routing is the application's responsibility).
+- Listing, deleting, renaming, or copying partitions; changing a partition's type or `TreeCaps`; or creating a partition from another partition's snapshot.
+- Connecting to a system in another process or on another host (`Magoi::local` runs all services in the current process).
+- Asynchronous APIs (every call blocks; use threads for concurrency).
+- Automatic transaction retries (rejected commits always return to the caller; see [`transactions.md`](transactions.md), section 7).
+- Read-set conflict detection on records. The only checked read is `named::Tx::open`; in a `tables` partition, no reads are checked.
+- SQL features beyond what `db::sql` implements. `tables` provides tables, rows, and indexes, and `db::sql` supports DDL, single-table writes, and queries with `WHERE`, joins (excluding `FULL JOIN`), subqueries, row values, aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, and `UNION`/`UNION ALL` ([`sql.md`](sql.md)). There are no SQL views, and planner statistics are updated only by `ANALYZE` ([`tables.md`](tables.md), section 5).
+- Renaming a catalog name. A name's key is its hash, so a different name maps to a different record.
+- Space reclamation. Historical versions are never deleted, and blocks written by rejected commits remain on disk.
+- Persistent `PendingCommit` handles across process restarts. If the process terminates while a commit is `InDoubt`, inspecting the stored data is the only way to determine whether it committed.
 
 ## 9. Rules to keep
 
-1. Pass `db::model::registry()` in `LocalConfig`, and create partitions with a model's
-   type constant (`named::KIND`).
-2. Go through the model's handle: `named::begin`, `named::view`, `named::view_at`. Never
-   use `Partition::begin` on a `named` partition (section 4).
-3. A rejected commit has lost its changes. To try again, begin a new transaction on the
-   new head and read everything again from it. Keep nothing from the attempt before,
-   and do nothing outside the transaction that cannot be done twice
-   ([`transactions.md`](transactions.md), section 7).
-4. Never redo a commit that returned `InDoubt`. Resume it
-   ([`transactions.md`](transactions.md), section 8).
-5. To add to a record that others add to, use `append` or an `Appender`. A write at the
-   end made any other way (`insert` at the length, `Write` on a `RecordMut`) conflicts
-   with theirs.
-6. After a commit, read from the head it returned (`named::view_at(&partition,
-   head.index)`), not from what the transaction held. A merge may have placed appended
-   bytes later than the transaction saw them.
-7. Keep transactions short. A longer one is more likely to meet a conflict, and one
-   whose base has been out of date for an hour is rejected `BaseTooOld`.
-8. Never use a system key for data.
-9. To rely on a name that another client may delete, `open` it. `lookup` relies on
-   nothing: an append made through it, to the record of a name that another client
-   deleted while the record was empty, is merged, and leaves a record with no name,
-   whose name `create` refuses until the record is removed by key: `remove(key_of(name))`
-   and then `create(name)`, in one transaction.
+1. Always pass `db::model::registry()` in `LocalConfig`, and create partitions using a model's type constant (such as `named::KIND`).
+2. Always access a `named` partition through the model's handle (`named::begin`, `named::view`, `named::view_at`). Never use `Partition::begin` on a `named` partition (section 4).
+3. A rejected commit discards all of its changes. To retry, open a new transaction on the new head and re-read all inputs from it. Do not carry over state from the previous attempt, and avoid non-idempotent side effects outside the transaction ([`transactions.md`](transactions.md), section 7).
+4. Never blindly re-execute a transaction whose commit returned `InDoubt`. Resume it instead ([`transactions.md`](transactions.md), section 8).
+5. To append to a record concurrently with other clients, use `append` or an `Appender`. Writing at the end by any other method (`insert` at the record's length, or `Write` on a `RecordMut`) conflicts with concurrent appends.
+6. After a commit succeeds, read the committed state from the returned `Head` (`named::view_at(&partition, head.index)`) rather than assuming your transaction's pre-commit view is final—a merge may have placed your appended bytes after another client's appends.
+7. Keep transactions short. Longer transactions are more likely to hit conflicts, and a transaction whose base has been out of date for an hour is rejected with `BaseTooOld`.
+8. Never store application data under a system key.
+9. To guard against another client deleting a name your transaction depends on, use `open(name)`. `lookup(name)` records no dependency: if another client deletes the name while its record is empty, a concurrent append made via `lookup` will still merge, leaving an unnamed record at that key. Subsequent `create(name)` calls will then fail until a transaction removes the orphaned record and recreates the name (`remove(key_of(name))` followed by `create(name)` in one transaction).

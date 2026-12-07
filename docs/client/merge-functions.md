@@ -1,97 +1,69 @@
-# Client guide: merge functions and data models
+# Client Guide: Merge Functions and Data Models
 
-A partition's *merge function* decides, for every commit, whether the client's new
-version is accepted, merged with what others committed meanwhile, or rejected. It is
-what makes a partition strict or loose. A *data model* owns a partition type: the
-type's merge function, and the handle its clients use. This file describes the
-default, `HeadOnly`, the reference model `named`, and how to write a data model with
-the library `db::model`. Read [`introduction.md`](introduction.md) and
-[`transactions.md`](transactions.md) first.
+A partition's *merge function* decides, on every commit, whether a client's proposed version is accepted as-is, merged with commits that landed concurrently, or rejected. It controls the concurrency and isolation semantics of the partition. A *data model* owns a partition type: it supplies both the merge function and the client handle that applications use.
+
+This guide covers the default merge function (`HeadOnly`), the reference data model (`named`), and how to build a custom data model using `db::model`. Read [`introduction.md`](introduction.md) and [`transactions.md`](transactions.md) first.
 
 ## 1. What a merge function is
 
-- **The partition's type selects it.** The type is a string given to
-  `create_partition`, and cannot be changed. The partition servers hold a registry from
-  type to function. A type with no function there gets the default, `HeadOnly`.
-- **It runs on every commit**, on the partition's primary, one commit at a time.
-- **It works from three versions:**
-  - the **base**: the version the client's transaction started from;
-  - the **head**: the last committed version, which may be later than the base;
-  - the **proposal**: the version the client built.
-- **It compares the three trees directly**, so its cost does not grow with how many
-  commits went by. It may also read the entries between the base and the head, whose
-  roots the job carries, up to the partition server's `max_between` (4,096 by
-  default); most functions never do. `tables` reads their logs to bring an index built
-  beside other writers in line with the rows they wrote.
-- **It answers one of three things:**
+- **Selected by partition type.** The partition's type string is supplied to `create_partition` and cannot be changed afterward. Partition servers maintain a registry mapping type strings to merge functions. Any unregistered type defaults to `HeadOnly`.
+- **Serialized on the primary.** The merge function runs on the partition's primary for every commit, evaluating one commit at a time.
+- **Operates on three versions:**
+  - **Base**: the committed version from which the client's transaction started.
+  - **Head**: the most recently committed version on the partition, which may be newer than the base.
+  - **Proposal**: the new version produced by the client's transaction.
+- **Compares trees directly.** By comparing the three tree versions directly, merge cost does not grow with the number of intervening commits. A merge function can also inspect intermediate log entries between base and head via roots carried in the merge job, up to the partition server's `max_between` limit (`4,096` by default). Most merge functions never read intermediate entries; `tables` does so to catch up an index being built concurrently with other writers.
+- **Returns one of three decisions:**
 
-| Answer | Effect | When |
+| Decision | Effect | When used |
 | --- | --- | --- |
-| Accept | The proposal's root becomes the head as it is. | Only when the base is still the head. |
-| Merge | A tree the function built on the head becomes the head. | When others committed since the base, and the client's changes can be put on top of theirs. |
-| Reject | Nothing is added. The client gets `Error::Rejected` with the reason. | When they cannot. |
+| `Accept` | The proposal's root becomes the new head unchanged. | Only when `base` is still equal to `head`. |
+| `Merge` | A new tree constructed by the merge function on top of `head` becomes the new head. | When other commits landed since `base` and the client's changes can be applied on top of them. |
+| `Reject` | Nothing is committed. The client receives `Error::Rejected` with the rejection reason. | When the client's changes cannot be reconciled with `head`. |
 
-Why the base is needed: where a record differs between the head and the proposal, only
-the base tells whether the client changed it, someone else did, or both.
+**Why the base version is required:** When a record differs between `head` and `proposal`, comparing against `base` is the only way to determine whether the client modified the record, another transaction modified it, or both did.
 
-**The metadata.** A function does not search the trees for what the client changed.
-The model's handle declares it, in records of the proposal that the model keeps at
-system keys, and the function reads them. `named` keeps three: a *write set* at
-`named::WRITE_SET` (`u128::MAX`), the records the commit changed and how, an
-*operation log* at `named::LOG` (`u128::MAX - 1`), what it did to the names, and a
-*stamp* at `named::STAMP` (`u128::MAX - 3`), the index of the entry the commit was
-built on. The format belongs to the model. The handle writes it; applications never do.
-A proposal's tree starts as its base, so metadata a commit does not write is its
-base's: the stamp is how `named` tells its handle's commits from one made without it.
+**Commit metadata:** A merge function does not scan entire trees to discover what a client changed. Instead, the data model's client handle declares its changes in dedicated system-key records within the proposal, and the merge function reads those records. For example, `named` stores three metadata records:
+
+- **Write set** at `named::WRITE_SET` (`u128::MAX`): the records modified by the commit and how each was changed.
+- **Operation log** at `named::LOG` (`u128::MAX - 1`): the name catalog operations performed by the commit.
+- **Stamp** at `named::STAMP` (`u128::MAX - 3`): the log index of the base entry the commit was built on.
+
+Each model owns its metadata format. The handle writes metadata automatically; application code never writes it directly. Because a proposal starts as a copy of its base tree, any metadata record the commit does not overwrite retains the base entry's value. `named` uses the stamp to distinguish commits created through its handle from commits created without it.
 
 ## 2. The default: `HeadOnly`
 
-Accept if the base is the head. Otherwise reject `Stale`.
+`HeadOnly` accepts a commit if and only if `base` equals `head`. Otherwise, it rejects the commit with `CommitRejection::Stale`.
 
-- Every committed transaction saw every commit before it. The partition's history is
-  exactly as if the transactions ran one after another.
-- Any two transactions open at the same time that both write cannot both be added on
-  their first attempt, whatever they touch. The loser runs again on the new head.
-- It reads no metadata.
-- Any type string that is not registered gets it. With `db::model::registry()` that
-  means every type other than `"named"` and `"tables"`; with the empty registry of
-  `LocalConfig::default()`, every type, `"named"` included.
+- **Strict serializability:** Every committed transaction observed all commits before it; the partition's history is equivalent to running transactions sequentially.
+- **No concurrent write merging:** If two transactions run concurrently and both modify the partition, at most one can commit on its first attempt, regardless of which records they touch. The second must retry on the new head.
+- **No metadata:** `HeadOnly` reads no metadata records.
+- **Fallback for unregistered types:** Any partition type not present in the server's registry uses `HeadOnly`. With `db::model::registry()`, that means every type other than `"named"` and `"tables"`. With the empty registry of `LocalConfig::default()`, every type—including `"named"`—falls back to `HeadOnly`.
 
-Use it where rules span the whole partition and commits are not frequent, or as the
-safe choice while a data model is still being worked out.
+Use `HeadOnly` when invariants span the entire partition and commit rates are low, or as a safe default while developing a custom data model.
 
 ## 3. `named`
 
-Type string `"named"`, the constant `named::KIND`, in `db::model::registry()`. It has
-two parts: records by key, each merged as a unit, so that transactions that change
-different records never conflict; and a catalog of names over them, whose rules the
-merge checks again on the head.
+The reference data model `named` (type string `"named"`, constant `named::KIND`, registered in `db::model::registry()`) has two parts:
+
+1. **Per-record merging by key**, so transactions that modify different records never conflict.
+2. **A catalog of names** mapped onto records, whose invariants are re-checked against the head during merge.
 
 ### Records
 
-A proposal built on the head is accepted. Otherwise, after the names (below), the
-function looks, for each record the write set names, at whether the head changed that
-record since the base:
+If a proposal is built directly on `head`, it is accepted as-is (after metadata validation). Otherwise, after replaying the name operation log (see [Names](#names)), the merge function checks each record listed in the write set to see whether `head` modified that record since `base`:
 
-| The commit's change to the record | The head did not change it | The head changed it |
+| Commit's change to the record | Record unchanged in `head` | Record changed in `head` |
 | --- | --- | --- |
-| **Replaced** (any ordinary edit) | The proposal's record is taken. | `Conflict` |
-| **Appended** (only explicit appends) | The proposal's record is taken. | Merged, if the head left the record's bytes from the base stored as they were: the commit's appended bytes are put after the head's. Otherwise `Conflict`. |
-| **Compacted** (only `compact`) | The proposal's record is taken. | Merged, if the head left the record's bytes from the base stored as they were: the compacted record is taken and what the head added follows it. Otherwise `Conflict`. |
+| **Replaced** (any ordinary edit) | Takes the proposal's record. | `Conflict` |
+| **Appended** (explicit appends only) | Takes the proposal's record. | Merged if `head` preserved the base record's bytes in the same storage layout: the commit's appended bytes are placed after `head`'s bytes. Otherwise `Conflict`. |
+| **Compacted** (`compact` only) | Takes the proposal's record. | Merged if `head` preserved the base record's bytes in the same storage layout: the compacted record is taken and the bytes `head` appended follow it. Otherwise `Conflict`. |
 
-- "Stored as they were" is about how the bytes are stored, not what they are. Explicit
-  appends by others always leave the earlier bytes as they were. A replacement, an edit
-  inside the record, a removal and a compaction do not, even when the bytes come out
-  the same.
-- Every record is checked before anything is changed. One conflict rejects the whole
-  commit; a commit is never half applied.
-- Records the commit did not change come from the head. So the merged version holds the
-  others' changes and this commit's.
-- "Changed" means stored again, not different bytes. A `put` of the same bytes the
-  record already had counts as a change.
-- A record's `Conflict` carries the key of the first record that could not be merged,
-  as 16 bytes little-endian. A conflict with an empty detail means the metadata could
-  not be read, which a transaction made through the handle never causes.
+- **Storage-layout preservation:** "Preserved in the same storage layout" refers to how the bytes are stored (the same underlying B-tree leaves and holes), not merely byte-for-byte equality. Explicit appends by other transactions always preserve the storage layout of earlier bytes. Replacements, in-place edits, removals, and compactions rewrite storage and do not preserve it, even when the resulting bytes are identical.
+- **All-or-nothing evaluation:** Every record in the write set is checked before any change is applied. A single conflict rejects the entire commit; a commit is never partially applied.
+- **Untouched records:** Any record not modified by this commit is kept from `head`, so the merged tree combines concurrent commits' changes with this commit's changes.
+- **What counts as a change:** Writing a record again counts as a change even if the bytes are identical (for example, calling `put` with the record's existing content).
+- **Conflict detail:** A record conflict carries the 16-byte little-endian `RecordKey` of the first conflicting record. A `Conflict` with an empty detail indicates that the commit's metadata could not be decoded or its stamp did not match—a condition that transactions made through the `named` handle never cause.
 
 ```rust
 let mut tx = named::begin(&db1)?;
@@ -114,88 +86,63 @@ match tx.commit() {
 
 ### Names
 
-The catalog is one record, at `named::CATALOG` (`u128::MAX - 2`): the names, in byte
-order (a `CollatedStringSet`, [`collections.md`](collections.md)). A name's record is
-at the name's hash, `named::key_of(name)`, so the catalog holds the names alone.
+The name catalog is stored in a single record at `named::CATALOG` (`u128::MAX - 2`) as a `CollatedStringSet` in byte order ([`collections.md`](collections.md)). Each named record lives at the hash key `named::key_of(name)`, so the catalog stores only the names themselves.
 
-| Call | On the client | In the log | In the merge, on the head |
+| Call | Client behavior | Logged entry | Merge behavior on `head` |
 | --- | --- | --- | --- |
-| `create(name)` | Refused (`Exists`) if the name is there, or its key holds a record | `Create` | `Conflict` if the name is there, or its key holds a record in the head that the record-level merge does not decide (below) |
-| `open(name)` | Refused (`Missing`) if the name is not there | `Open`, an assertion | `Conflict` if the name is not there. Not kept in the stored log |
-| `lookup(name)` | `None` if the name is not there | Nothing | Nothing |
-| `delete_name(name)` | Refused (`Missing`) if the name is not there. Removes the record too | `Delete`, and the record's key in the write set as Replaced | `Conflict` if the name is not there. The record is merged as any other |
-| `names(from)` | The names in byte order, from `from` on | Nothing | Nothing |
+| `create(name)` | Fails with `Exists` if the name is in the catalog or its key already holds a record. | `Create` | `Conflict` if the name exists in `head`, or if its key holds a record in `head` that record-level merging does not resolve (see below). |
+| `open(name)` | Fails with `Missing` if the name is not in the catalog. | `Open` (assertion) | `Conflict` if the name is missing in `head`. Stripped from the stored log on merge. |
+| `lookup(name)` | Returns `None` if the name is not in the catalog. | None | None |
+| `delete_name(name)` | Fails with `Missing` if the name is not in the catalog. Also removes the record. | `Delete`, plus the record's key declared as `Replaced` in the write set. | `Conflict` if the name is missing in `head`. The record is merged like any other write-set entry. |
+| `names(from)` | Iterates catalog names in byte order starting from `from`. | None | None |
 
-- The merge replays the log before it looks at the records, so a refused name is
-  reported ahead of a record's conflict. Its detail is the log entry: `[kind u8][name]`,
-  kind 0 for `create`, 1 for `delete_name`, 2 for `open`. A name is at most 1,023
-  bytes, so the detail fits the 1,024 bytes a detail may have. A name of 15 bytes gives
-  a detail of 16 bytes, as a record's key does: only a transaction that logged no name
-  can take a 16-byte detail for a key.
-- On the head nothing is replayed: the client's own checks ran against the same tree.
-- In the merge, the head's record at a created name's key does not count if the
-  record-level merge decides it: if the transaction deleted the name earlier, or if it
-  declares the key (it removed a record with no name, then created the name) and the
-  head left that record as it was in the base. Then the record is the transaction's,
-  and a change the head made to it meanwhile is the record's conflict.
-- A name call that fails part way, on a block that could not be read or written, may
-  leave the catalog edited without its log entry. The handle then refuses to commit
-  (`named::Error::Interrupted`). A refusal (`Exists`, `Missing`) edits nothing.
-- `delete_name` declares the record's key even when the record was empty, so that
-  another client's append to it is a conflict, not a record left with no name.
-- `open` is how a transaction relies on a name. Through `lookup` it relies on nothing:
-  an append to the record of a name that another client deleted while the record was
-  empty is merged, and leaves a record with no name.
-- Each entry of the commit log carries the operation log of the commit that made it:
-  whole for a commit accepted on the head, and without its `Open` entries for a merged
-  one. A commit that logged nothing leaves no log record.
+- **Replay order and detail format:** The merge function replays the operation log before checking records, so a name violation is always reported ahead of a record conflict. The conflict detail is the encoded log entry `[kind u8][name]`, where `kind` is `0` for `create`, `1` for `delete_name`, and `2` for `open`. Because a name is at most `1,023` bytes (`named::MAX_NAME`), the detail always fits within the `1,024`-byte limit. Note that a 15-byte name produces a 16-byte detail—the same length as a `RecordKey`. Only a transaction that logged no name operations can unconditionally interpret a 16-byte detail as a record key.
+- **No replay on the head:** When `base` equals `head`, the operation log is not replayed because the client's own checks already ran against the same tree.
+- **Existing record at a created name's key:** During merge, a record already present at `key_of(name)` in `head` does not fail `Create` if record-level merging will decide that key's fate—specifically, if an earlier `Delete` in the same transaction's log removed that name, or if the transaction declared that key in its write set (for example, it removed an unnamed record before creating the name) and `head` left that record unchanged from `base`. In those cases, the transaction owns the key; if `head` modified the record concurrently, the commit fails as a record conflict instead.
+- **Interrupted name calls:** If a name operation fails partway through due to a block read or write error, the catalog may have been modified without its corresponding log entry. The handle marks the transaction as interrupted and refuses to commit (`named::Error::Interrupted`). Logical refusals (`Exists`, `Missing`) modify nothing and leave the transaction usable.
+- **Deleting an empty named record:** `delete_name` declares the record's key as `Replaced` even when the record was empty. This ensures a concurrent append to that record conflicts rather than silently leaving an unnamed record behind.
+- **`open` vs. `lookup`:** `open` logs an assertion that the name still exists at merge time. `lookup` logs nothing: if another client deletes a name whose record was empty, a concurrent transaction that used `lookup` and appended to that record will merge and leave behind an unnamed record.
+- **Stored operation log:** Each commit log entry stores the operation log of the commit that created it—verbatim if accepted on the head, or with `Open` assertions removed if merged. A commit that logged no name operations leaves no log record.
 
 ### What that means for two clients
 
-Both begin from the same head. A commits first, then B. Every row was run on a `named`
-partition.
+In every row below, clients A and B start from the same head on a `named` partition. Client A commits first, followed by client B. Every row has been verified against a live `named` partition.
 
-| A does | B does | B's commit |
+| Client A does | Client B does | Result of B's commit |
 | --- | --- | --- |
-| `put(1, ..)` | `put(2, ..)` | Merged. The new head has both. |
+| `put(1, ..)` | `put(2, ..)` | Merged. The new head contains both writes. |
 | `put(1, ..)` | `put(1, ..)` | `Conflict` on record 1. |
-| `put(1, ..)` | only reads record 1, `put(2, ..)` | Merged. Reads are not checked. |
-| `append(3, a)` | `append(3, b)` | Merged. Record 3 ends with `a` then `b`. |
+| `put(1, ..)` | Reads record 1 only; `put(2, ..)` | Merged. Reads are not checked for conflicts. |
+| `append(3, a)` | `append(3, b)` | Merged. Record 3 ends with `a` followed by `b`. |
 | `put(3, ..)` on an existing record | `append(3, b)` | `Conflict` on record 3. |
-| `put(3, x)`, creating record 3 | `append(3, b)` | Merged. Record 3 is `x` then `b`: B appended to a record with nothing in it, and still does. |
-| `insert(3, ..)` at the record's end | `append(3, b)` | `Conflict` on record 3, as a rule. A's bytes were not an explicit append. |
+| `put(3, x)`, creating record 3 | `append(3, b)` | Merged. Record 3 contains `x` followed by `b`: B appended to an empty record in its base, and the empty prefix matches. |
+| `insert(3, ..)` at the end of record 3 | `append(3, b)` | `Conflict` on record 3 (as a rule). A's write was not an explicit append. |
 | `append(3, a)` | `put(3, ..)` | `Conflict` on record 3. |
-| `append(3, a)` | `compact(3)` | Merged. The compacted bytes, then `a`. |
-| `compact(3)` | `append(3, b)` | `Conflict` on record 3. Run again on the new head, the append goes through. |
+| `append(3, a)` | `compact(3)` | Merged. The compacted bytes are followed by `a`. |
+| `compact(3)` | `append(3, b)` | `Conflict` on record 3. Retrying B's append on the new head succeeds. |
 | `remove(1)` | `put(1, ..)` | `Conflict` on record 1. |
-| `create("x")` | `create("y")` | Merged. Both names are there. |
-| `create("x")` | `create("x")` | `Conflict`, `[0]x`: `x` exists. |
-| `delete_name("x")` | `delete_name("x")` | `Conflict`, `[1]x`: `x` is missing. |
-| `delete_name("x")` | `open("x")`, then appends to its record | `Conflict`, `[2]x`: `x` is missing, by the `Open` assertion, reported ahead of the record's conflict. |
-| `delete_name("x")`, its record empty | `lookup("x")`, then appends to its record | Merged. The record is there with no name, and `create("x")` is refused, since its key holds a record, until a transaction removes the record by key and then creates the name. |
-| `delete_name("x")`, its record not empty | `lookup("x")`, then appends to its record | `Conflict` on `x`'s record. |
-| changes `x`'s record | `delete_name("x")` | `Conflict` on `x`'s record. |
-| appends to `x`'s record, which was empty | `delete_name("x")` | `Conflict` on `x`'s record. The delete removed nothing, and declared the key all the same. |
-| appends to `x`'s record | `delete_name("x")`, `create("x")` | `Conflict` on `x`'s record. |
-| appends to `x`'s record | appends to `x`'s record | Merged. Both appends, in commit order. |
-| changes a record with no name | `create("x")` | Merged. |
-| changes a record with no name | `delete_name("x")`, `create("x")` | Merged. |
+| `create("x")` | `create("y")` | Merged. Both names exist. |
+| `create("x")` | `create("x")` | `Conflict`, detail `[0]x`: `"x"` already exists. |
+| `delete_name("x")` | `delete_name("x")` | `Conflict`, detail `[1]x`: `"x"` is missing. |
+| `delete_name("x")` | `open("x")`, then appends to its record | `Conflict`, detail `[2]x`: `"x"` is missing (from the `Open` assertion, reported ahead of the record conflict). |
+| `delete_name("x")` (record is empty) | `lookup("x")`, then appends to its record | Merged. The record now exists without a name. Subsequent `create("x")` calls fail (because the key holds a record) until a transaction removes the record by key and recreates the name. |
+| `delete_name("x")` (record is non-empty) | `lookup("x")`, then appends to its record | `Conflict` on `"x"`'s record. |
+| Modifies `"x"`'s record | `delete_name("x")` | `Conflict` on `"x"`'s record. |
+| Appends to `"x"`'s record (which was empty) | `delete_name("x")` | `Conflict` on `"x"`'s record. Even though `delete_name` removed an empty record, it still declared the key. |
+| Appends to `"x"`'s record | `delete_name("x")`, then `create("x")` | `Conflict` on `"x"`'s record. |
+| Appends to `"x"`'s record | Appends to `"x"`'s record | Merged. Both appends are present in commit order. |
+| Modifies an unnamed record | `create("x")` | Merged. |
+| Modifies an unnamed record | `delete_name("x")`, then `create("x")` | Merged. |
 
-So a compaction never loses to appends that were committed while it ran, but an append
-that was open while a compaction was committed runs again. Compact rarely, and from
-one place.
+Notice the asymmetry between compaction and appends: a compaction never loses to appends committed while it ran, whereas an append that was open while a compaction committed conflicts and must retry. Run compactions infrequently and from a single coordinator.
 
 ### Explicit appends
 
-An append merges only if the transaction made it as an *explicit append*: `append`,
-`RecordMut::append`, or writes to an `Appender` (`appender`). Bytes added at the end
-any other way (`insert` at the record's length, `Write` on a `RecordMut` positioned at
-the end) are an ordinary change, and conflict.
+An append merges only when performed as an *explicit append*—via `append`, `RecordMut::append`, or writes through an `Appender` (`appender`). Appending bytes at the end of a record by any other method (such as `insert` at the record's current length, or `Write` on a `RecordMut` seeked to the end) is treated as an ordinary replacement and conflicts with concurrent edits.
 
-A record that one transaction both appends to and changes in another way is Replaced.
+If a single transaction both appends to a record and modifies that same record in any other way, the record's change is classified as `Replaced`.
 
-Appends land in commit order. So where a transaction's bytes end up is known only once
-it is committed. The write set of the committed entry says where:
+Because concurrent appends land in commit order, the final byte offset of a transaction's appended bytes is known only after commit. Read the committed entry's write set to find where the bytes landed:
 
 ```rust
 use db::model::{Change, decode_write_set};
@@ -214,269 +161,136 @@ for (changed, change) in changes {
 }
 ```
 
-All the bytes one transaction appended to a record stay together, in the order it
-appended them.
+All bytes appended to a record within a single transaction stay contiguous, in the order they were appended.
 
 ### The write set of `named`
 
-A sorted list of 25-byte entries, one for each record the commit changed:
-`[key u128][kind u8][value u64]`, little-endian.
+The write set is a sorted list of 25-byte little-endian entries, one per modified record: `[key u128][kind u8][value u64]`.
 
-| Kind | `Change` | Value |
+| Kind | `Change` variant | Value |
 | --- | --- | --- |
-| 0 | `Replaced` | 0 |
-| 1 | `Appended { from }` | Where the appended bytes start: the record's length in the entry before. |
-| 2 | `Compacted { upto }` | The record's length when it was compacted. |
+| `0` | `Replaced` | `0` |
+| `1` | `Appended { from }` | Starting byte offset of the appended bytes (the record's length in the preceding entry). |
+| `2` | `Compacted { upto }` | Length of the record when it was compacted. |
 
-- The handle builds and writes it at commit, from the edit log, leaving out its own
-  three system keys and adding the record of each name deleted. Every edit through the
-  handle refuses a system key, so an application cannot write it by mistake.
-- Every entry of the log carries the write set of the commit that made it, describing
-  the difference from the entry before. After a merge that grafted a record, the
-  function writes it again, so that an append's `from` is where the bytes really
-  landed.
-- Any client can read it from a view or a transaction with `get(named::WRITE_SET)` and
-  `db::model::decode_write_set`. It is a cheap way to see what a commit changed. An
-  entry added when a primary takes over repeats the tree before it, write set included.
+- **Built at commit:** The handle builds and writes the write set at commit time from the transaction's edit log, excluding its four system keys (`WRITE_SET`, `LOG`, `CATALOG`, and `STAMP`) and adding `Replaced` for the key of each deleted name. The handle rejects any direct edit to a system key so application code cannot overwrite metadata accidentally.
+- **Updated on graft:** Every commit log entry carries the write set describing its diff from the entry immediately before it. If a merge grafts one or more records, the merge function rewrites the write set so that each grafted append's `from` reflects the actual offset where its bytes landed.
+- **Readable by clients:** Any client can inspect a commit's write set from a view or transaction via `get(named::WRITE_SET)` and `db::model::decode_write_set`. Note that a no-op entry added during primary failover repeats the previous tree verbatim, including its write set.
 
 ### What `named` does not do
 
-- **It does not check reads**, apart from names opened. A transaction that reads record
-  1 and writes record 2 is merged even if another commit changed record 1 meanwhile. If
-  a decision rests on a record, change that record in the same transaction (rewrite it,
-  even with the same bytes), so that a change by someone else is a conflict. This
-  cannot guard a record that is missing: removing a missing record changes nothing and
-  declares nothing, so a decision that rests on a key being absent is not protected if
-  another commit creates it. Create the record in the same transaction, give it a name
-  (a `create` of a name that another commit created is refused), or use a stricter
-  type.
-- **It enforces no rule between records** but the names': no uniqueness beyond the key
-  and the name, no totals, no references.
-- **It does not merge inside a record**, apart from appends and compactions. Two
-  clients editing different parts of one record conflict. Data that different clients
-  change independently belongs in different records.
-- **It takes no commit made without its handle.** A bare `magoi::Tx` writes no
-  metadata, so its tree carries the base entry's; its stamp is not its base's index,
-  and the merge refuses it, on the head and off it
-  ([`introduction.md`](introduction.md), section 4). A commit that writes the stamp
-  itself is trusted as the handle's are.
-- **It does not tie a name's key to the name.** The key is a record like any other: a
-  client that writes `key_of("x")` without the name, after another client created `x`,
-  is merged, and `x` then names those bytes. In the other order the `create` is
-  refused, since the key holds a record. Write a named record through its name.
+- **No read-set conflict detection (except `open`):** A transaction that reads record 1 and writes record 2 merges cleanly even if another commit modified record 1 in the meantime. If a write depends on the contents of an existing record, rewrite that record in the same transaction (even with its existing bytes) so concurrent edits trigger a conflict. This technique cannot guard a *missing* record, because removing an already-missing record is a no-op and declares nothing. To guard against a key being concurrently created, either create the record in the same transaction, use a name (`create` conflicts if another commit creates the same name), or use a stricter merge function.
+- **No cross-record invariants beyond names:** `named` does not enforce secondary uniqueness, totals, or referential integrity across records.
+- **No intra-record merging beyond appends and compactions:** Two clients editing different byte ranges of the same record conflict. Data that different clients update independently should live in separate records.
+- **Rejects commits made without its handle:** A bare `magoi::Tx` writes no metadata, leaving the proposal with its base entry's stamp, write set, and log. Because the stamp does not match the proposal's base index, `named`'s merge function rejects the commit both on and off the head ([`introduction.md`](introduction.md), section 4). Any commit that explicitly writes a matching stamp is trusted just like the handle.
+- **Does not bind a name's key exclusively to name calls:** The record at `key_of("x")` is an ordinary key. If client A calls `create("x")` and client B concurrently writes directly to `key_of("x")` without using the name API, B's commit merges and `"x"` points to B's bytes. In the reverse order, `create("x")` is rejected because the key already holds a record. Always access named records through name calls.
 
 ## 4. Writing a data model
 
-When neither fits, write a data model: a type string, a merge function registered
-under it, and a handle its clients use. The library `db::model` has the parts every
-model shares. A model built with it uses public items only, and compiles outside this
-crate, as the worked model below does.
+When neither `HeadOnly` nor `named` fits your requirements, write a custom data model consisting of a type string, a merge function registered under that type string, and a client handle. The `db::model` library provides the shared building blocks. Custom models use only public APIs and compile outside the `db` crate, as the worked example below demonstrates.
 
-What was run for this section, from outside the crate on a local system: the worked
-model, and a model of records by key whose handle declares its changes with `changes`
-and `encode_write_set` and whose merge function uses `check`, `apply`, `Landed` and
-`take` (two appends merged, with the merged write set's `from` where the bytes landed;
-two `put`s of one record a `Conflict` with its key), and `push` refusing an entry over
-`MAX_LOG_ENTRY`; and, on 4 December 2026, the model of notes whose search is stopped.
-`unchanged`, `graft`, `check_one` and `tree` were compiled only.
-`Replayed::Replace` and `Drop`, a detail over 1,024 bytes, and a replay past
-`evaluate_timeout` were not run for this guide: they are as the rustdoc and the
-crate's own tests have them.
+*Verification note:* The following were compiled and run outside the crate on a local system: the worked `Counters` model below; a key-based record model using `changes`, `encode_write_set`, `check`, `apply`, `Landed`, and `take` (verifying two merged appends with updated `from` offsets, and two conflicting `put`s returning the record key); `push` rejecting entries over `MAX_LOG_ENTRY`; and (on 4 December 2026) the cancellable `Notes` search model. `unchanged`, `graft`, `check_one`, and `tree` were compile-checked only. `Replayed::Replace`, `Replayed::Drop`, details exceeding `1,024` bytes, and replays exceeding `evaluate_timeout` were not run separately for this guide and are documented from the rustdoc and crate tests.
 
-| The library gives | The model gives |
+| Provided by `db::model` | Provided by your model |
 | --- | --- |
-| One read and write interface on both sides of a commit: `Snapshot` and `Edit`, `Merge` and `At` | Its handle, its API and its commit |
-| Record-level merges, the append graft and the write set's encoding | Which keys use them, and the key layout |
-| The log container and the replay loop | The entry type and its encoding, what each entry does or checks, and what is a violation |
-| `Stop`, which turns model code's errors into an answer | The detail of a violation |
-| The backoff parts ([`transactions.md`](transactions.md), section 7) | Whether to run a commit again |
-| `Model`, `register` and `registry` | The type string |
+| Unified read/write traits across client and merge: `Snapshot`, `Edit`, `Merge`, and `At` | Client handle, public API, and `commit` implementation |
+| Record-level merge primitives, append grafting, and write-set encoding | Key layout and which keys participate in record-level merging |
+| Operation log container (`Log<E>`) and replay loop (`replay`) | Log entry type and encoding, replay actions/assertions, and violation rules |
+| `Stop`, converting model errors into merge decisions | Violation detail encoding |
+| Retry backoff utilities ([`transactions.md`](transactions.md), section 7) | Retry policy (whether and when to retry commits) |
+| `Model`, `register`, and `registry` | Type string (`KIND`) |
 
 ### One interface on both sides
 
-Model code that runs on the client and again in the merge is written against
-`Snapshot` and `Edit` ([`introduction.md`](introduction.md), section 4). On the client
-they are the tree transaction, `magoi::Tx`, from `Partition::begin`, which takes any
-key and knows nothing of the model; in the merge, `Merge`. So a rule is written once:
-the client checks it against its base, and the merge against the head.
+Model logic that runs on the client and again during merge is written generically against `Snapshot` and `Edit` ([`introduction.md`](introduction.md), section 4). On the client, these traits are implemented by the underlying tree transaction `magoi::Tx` (obtained from `Partition::begin`, which allows any key and knows nothing about model rules). In the merge function, they are implemented by `Merge`. Writing domain logic once against these traits lets the client validate against its base and the merge function validate against the head.
 
-A merge function wraps what it is given, `Merge::new(job, tree)`:
+A merge function wraps its inputs using `Merge::new(job, tree)`:
 
-- `merge.base()`, `merge.head()` and `merge.proposal()` each give an `At`, a `Snapshot`
-  of that stored version, with `same_record(&other, key)` and
-  `same_prefix(&other, key, len)` (whether two versions store a record, or its first
-  `len` bytes, as the same leaves; neither reads record data) and `snapshot()`.
-- As a `Snapshot`, `Merge` reads the merged tree so far: the head, with the edits made
-  through it. That is what a rule must be checked against. As an `Edit`, it takes any
-  key.
-- `merge.job()` gives the job, a `Proposal`: `base` and `head` (each an index and a
-  version), `proposal`, and `between`, the version of each entry after the base and
-  before the head, oldest first, leaving out an entry whose root is the one before it
-  (a no-op entry is one), or `None` when there were more than the partition server
-  sends. `job().base_is_head()` tells whether anything was committed since the base.
-- `merge.between()` gives an `At` for each entry between and then the head, oldest
-  first, or `None` when the job carried no roots. `model::read_log(&at, key, f)` reads
-  a log at one of them, calling `f` with each entry, in pieces of 64 KiB as `replay`
-  reads the proposal's; a log that does not decode is a violation with no detail. A
-  merge that reads many has its cost grow with them: it must count, and stop with an
-  answer, well before `evaluate_timeout`, since it has no clock.
-- `merge.unchanged(key)`: whether the head left the record as the base had it.
-  `merge.take(key)`: makes the merged record the proposal's, by graft, removing it if
-  the proposal has none. `merge.graft(from, key, offset)`: puts version `from`'s
-  record, from `offset` on, after the merged record's end. None of them reads record
-  data.
-- `merge.tree()`: the `BTree` itself, for a call the library does not wrap.
+- **`merge.base()`, `merge.head()`, and `merge.proposal()`**: Each returns an `At`, which implements `Snapshot` for that stored tree version. `At` also provides `same_record(&other, key)` and `same_prefix(&other, key, len)`—structural checks that compare whether two versions share the same B-tree leaves and holes without reading record data—as well as `snapshot()`.
+- **`Merge` as `Snapshot` and `Edit`**: Reading through `Merge` itself sees the merged tree as modified so far (`head` plus any edits applied during this merge), which is what invariants must be checked against. As an `Edit`, `Merge` permits writes to any key.
+- **`merge.job()`**: Returns `&Proposal`, containing `base` and `head` (each an index and tree version), `proposal`, and `between`—the versions of entries after `base` and before `head`, oldest first, omitting any entry whose root equals the preceding entry's root (such as no-op failover entries), or `None` if more entries intervened than the server's `max_between` limit. `job().base_is_head()` reports whether any commits landed since `base`.
+- **`merge.between()`**: Returns `Option<Vec<At<'_, S>>>` containing an `At` for each distinct intermediate entry followed by `head`, oldest first (or `None` when `job.between` is `None`). `model::read_log(&at, key, f)` streams a log at any `At` in 64 KiB chunks (matching `replay`), invoking `f` per entry; a malformed log is treated as a violation with an empty detail. Because reading intermediate logs scales with the number of intervening commits, a merge function that inspects them must bound its work and return well before `evaluate_timeout` (merge functions have no clock).
+- **Zero-copy record helpers:**
+  - `merge.unchanged(key)`: returns whether `head` left the record identical to `base`.
+  - `merge.take(key)`: copies the proposal's record into the merged tree by grafting (removing it if absent in the proposal).
+  - `merge.graft(from, key, offset)`: appends version `from`'s record starting at `offset` to the end of the merged record.
+  - None of these three methods reads record data.
+- **`merge.tree()`**: Exposes the underlying `&mut BTree<S>` for operations not wrapped by `Merge`.
 
-**The borrow rule.** An `At` borrows the `Merge`, so a merge reads a version, lets go
-of what it read from, and then edits. Reads return owned bytes, so nothing is lost by
-this. `At`'s own `record`, `len` and `keys` borrow the `Merge` rather than the `At`, so
-`let mut record = merge.head().record(key)?;` compiles, and the record can be kept in a
-variable until the next edit.
+**Borrowing rules:** An `At` borrows the `Merge`, so a merge function reads from a version, drops the `At`, and then edits `Merge`. Because read helpers return owned bytes, no data is lost. `At`'s `record`, `len`, and `keys` methods borrow the `Merge` rather than the `At` temporary itself, so `let mut record = merge.head().record(key)?;` compiles and can be held in a local variable until the next mutation.
 
 ### Record-level merges
 
-The rules of section 3's table, as library calls that know no key:
+`db::model` exposes the record-level merge rules from section 3 as key-agnostic library calls:
 
-- On the client, `model::changes(&tx)` turns the tree transaction's edit log
-  (`Tx::edits()`) into record changes: `(RecordKey, Change)`, `Replaced` for a record
-  changed in any way, `Appended { from }` and `Compacted { upto }` with the record's
-  length in the base. `encode_write_set` and `decode_write_set` are section 3's format.
-  Where the model stores its write set is its own choice.
-- In the merge, `merge.check(&changes)` gives a `Step` for each change, or the first
-  record in conflict. It reads the base, the head and the proposal, never the merged
-  tree, and changes nothing. `merge.check_one(key, change)` is the same for one record,
-  for a model that holds different keys to different rules.
-- `merge.apply(&changes, &steps)` makes the clones and grafts, and returns a `Landed`:
-  `changes`, with each grafted append's `from` set to where its bytes landed, and
-  `grafted`, whether any record was grafted. If none was, the proposal's write set is
-  right for the merged entry as it is (`merge.take`); otherwise write `landed.changes`
-  again, so that each entry's write set describes its difference from the entry
-  before.
-- The append graft is section 3's: only explicit appends count, a record edited in any
-  other way in the same transaction is `Replaced`, where the bytes land is known only
-  from the new head, and an append open while a compaction of its record commits is a
-  conflict.
+- **Client side:** `model::changes(&tx)` converts the tree transaction's edit log (`Tx::edits()`) into `(RecordKey, Change)` pairs: `Replaced` for general edits, `Appended { from }` for explicit appends, and `Compacted { upto }` for compactions (with lengths from `base`). `encode_write_set` and `decode_write_set` implement the binary format from section 3. The model chooses which key stores the write set.
+- **Merge check:** `merge.check(&changes)` evaluates all changes against `base`, `head`, and `proposal` (never reading the merged tree and making no edits), returning either a `Vec<Step>` or the first conflicting record as `Stop::conflict(key)`. Use `merge.check_one(key, change)` when different keys follow different merge rules.
+- **Merge apply:** `merge.apply(&changes, &steps)` executes the record clones and grafts and returns a `Landed` struct containing:
+  - `changes`: the resulting changes with each grafted append's `from` updated to the byte offset where its bytes actually landed in `head`.
+  - `grafted`: whether any record was grafted. If `false`, the proposal's write set is already accurate for the merged entry and can be copied with `merge.take`. If `true`, re-encode and write `landed.changes` so the merged entry's write set reflects its true diff from `head`.
+- **Append semantics:** The same rules from section 3 apply: only explicit appends merge; mixing an append with another edit to the same record in one transaction produces `Replaced`; landing offsets are known only from the committed head; and an append open during a concurrent compaction conflicts.
 
 ### The operation log
 
-A model that needs more than record-level merges logs what a transaction did, and the
-merge replays it on the head.
+Models that require semantics beyond record-level merging log their operations during the transaction and replay them on `head` during merge.
 
-- **The entry type** is the model's: it implements `Entry`, with `encode` and
-  `decode` (`None` for bytes that do not decode). An entry is an *action*, which
-  changes something when replayed, or an *assertion*, which only checks. The log record
-  is entries one after another, each `[length u32][bytes]`, little-endian, and the
-  library never looks inside one. An entry is at most 64 KiB (`MAX_LOG_ENTRY`).
-- **On the client**, a `Log<E>` belongs to one transaction: `Log::new(key)`, then
-  `push(&mut edit, &entry)` for each entry, and `finish(&mut edit)` at commit, in every
-  commit that has anything pending. `push` refuses an entry over `MAX_LOG_ENTRY` with
-  `EntryTooLong`, inside `Error::Model`. A long log is written to its record in runs of
-  64 KiB as it grows, not held beside the tree. `finish` with nothing pushed removes the
-  record, so that an entry never carries the log of the commit before.
-- **In the merge**, `replay(&mut merge, key, apply)` reads the proposal's log and calls
-  `apply(&mut merge, entry)` for each entry, in order. `apply` makes the entry's change
-  on the merged tree, or checks its assertion, with the base, the head and the proposal
-  in reach, and returns what to store: `Replayed::Keep` (the entry as it was),
-  `Replace(entry)` (another, such as an id assigned in the merge) or `Drop` (an
-  assertion need not be kept). A `Stop` from `apply` ends the replay. `replay` reads the
-  log in pieces of up to 64 KiB and lets each read go before it applies their entries,
-  so `apply` is free to edit.
-- **The merged log** is stored by `replay` itself: taken from the proposal by graft if
-  every entry was kept, and written again from the first that was not. A proposal with
-  no log leaves the merged tree with none, whatever the head had. A log that does not
-  decode is a violation with no detail.
+- **Entry type and wire format:** Define an entry type implementing `Entry` (`encode` and `decode`, returning `None` for invalid bytes). Each entry is either an *action* (mutates state during replay) or an *assertion* (checks an invariant without mutating). The log record stores entries back-to-back as `[length u32][bytes]` (little-endian). The library never inspects entry payloads. Each entry is limited to `64 KiB` (`MAX_LOG_ENTRY`).
+- **Client side (`Log<E>`):** Create one `Log<E>` per transaction via `Log::new(key)`. Call `push(&mut edit, &entry)` for each entry, and call `finish(&mut edit)` at commit time whenever the transaction has pending changes.
+  - `push` rejects entries exceeding `MAX_LOG_ENTRY` with `EntryTooLong` (wrapped in `Error::Model`).
+  - Long logs are flushed to the log record in 64 KiB chunks as they grow rather than buffered in memory alongside the tree.
+  - Calling `finish` when nothing was pushed removes the log record so the commit does not inherit the previous entry's log.
+- **Merge side (`replay`):** `replay(&mut merge, key, apply)` streams the proposal's log in chunks of up to 64 KiB, drops each read handle before invoking `apply(&mut merge, entry)` in order (leaving `merge` free for edits), and passes `merge` so `apply` can mutate the merged tree while reading `base`, `head`, and `proposal`.
+  - `apply` returns a `Replayed` directive telling `replay` what to store in the merged log: `Replayed::Keep` (keep the original entry), `Replayed::Replace(entry)` (substitute a new entry, such as an ID assigned during merge), or `Replayed::Drop` (omit the entry, e.g. assertions that need not be retained).
+  - Returning `Err(Stop)` from `apply` aborts replay immediately.
+- **Merged log persistence:** `replay` writes the merged log automatically. If every entry returns `Keep`, `replay` grafts the proposal's log record directly. At the first `Replace` or `Drop`, it grafts the prefix up to that entry and appends the remaining entries in chunks. If the proposal has no log record, `replay` clears any log record that `head` had. A log that fails to decode (corrupt framing, length exceeding `MAX_LOG_ENTRY`, truncated entry, or `decode` returning `None`) is a violation with an empty detail.
 
-**The coverage rule.** Off the head, every key a transaction edited must be one of:
+**The coverage rule:** When merging off the head, every key edited by the transaction must fall into one of three categories:
 
-1. the model's own metadata (its log, its write set), which the merge writes itself;
-2. a record that the replay makes again on the head;
-3. a record declared as a record change, and merged by `check` and `apply`.
+1. The model's own metadata (log, write set, stamp, etc.), written explicitly by the merge function.
+2. A record reconstructed on `head` by replaying the operation log.
+3. A record declared in the write set and merged with `check` and `apply`.
 
-A key that is none of these is dropped from the merged tree without an error.
-`Tx::edits()` lists every key edited, so a model's commit takes that list, leaves out
-the keys of the first two kinds and declares the rest, as `named`'s does. The library
-cannot check this. A model's tests must.
+Any edited key that falls outside these three categories is silently dropped from the merged tree. Because `Tx::edits()` lists every key modified by the transaction, a model's `commit` typically starts from `model::changes(&tx)`, filters out categories 1 and 2, and declares the rest (as `named` does). The library cannot enforce coverage automatically; your model's test suite must verify it.
 
-**Three rules a model with a log keeps**, which the library cannot check:
+**Three rules for log-based models** (also not enforced by the library):
 
-- **An action that relies on a record being empty or missing declares the record's key
-  itself.** Removing a missing record is no edit, so the edit log does not list it, and
-  left undeclared the action merges past another client's change to that record.
-  `named`'s `delete_name` is the case.
-- **Keys handed out before the commit must not collide.** Two clients that take the
-  next id from a counter record conflict on that record. Keys from a hash of a name, as
-  `named`'s are, or random 128-bit keys, need no renumbering in the merge.
-- **An action must replay correctly on a tree the client did not see.** "Add 5"
-  replays; "set to 105", computed from a read of 100, undoes another client's change.
-  Where an action cannot be made relative, log an assertion beside it.
+- **Explicitly declare keys when relying on absence or emptiness.** Removing a missing record is a no-op and does not appear in `Tx::edits()`. If left undeclared, the action will merge past another client's concurrent write to that record (this is why `named::Tx::delete_name` explicitly declares the record's key).
+- **Avoid key collisions for client-allocated keys.** If two concurrent clients allocate sequential IDs from a shared counter record, they will conflict on that counter. Using content hashes (like `named::key_of`) or random 128-bit keys eliminates collisions without needing ID renumbering during merge.
+- **Make actions relative to the head.** An action must replay correctly on a tree state the client never saw. "Add 5" replays safely; "set to 105" (computed from reading 100 on the client) silently overwrites concurrent changes. When an operation cannot be made relative, log an assertion alongside it.
 
-**Cost.** The replay runs on the partition's one merge worker, which evaluates one
-commit at a time, and every commit to the partition waits for it. A log too long to
-replay within `evaluate_timeout` (30 seconds by default) can be committed only on the
-head, where nothing is replayed. The library sets no limit on a log's length.
+**Replay cost:** Replay executes on the partition's single merge worker, which processes one commit at a time while all other commits wait. A log too large to replay within `evaluate_timeout` (`30` seconds by default) can only commit when `base` equals `head` (where replay is skipped). The library imposes no hard limit on total log length.
 
 ### Failures and rejections: `Stop`
 
-Model code returns `magoi::Error`; `evaluate` returns `BTreeError`. `Stop` joins them,
-by one rule: only a block store failure is a failure.
+Model code returns `magoi::Error`, whereas `MergeFunction::evaluate` returns `Result<Decision, BTreeError>`. `Stop` bridges the two under a single rule: **only a block store failure is a transient failure.**
 
-- `Stop::Failed(err)`: the block store failed, and another try may not. Only a
-  `magoi::Error::Tree` holding `BTreeError::Store` becomes one.
-- `Stop::Violation(detail)`: the commit can never be added. A model makes one from its
-  own refusal, with a detail of its own. `?` makes everything else a violation with no
-  detail: every other tree error (out of bounds, too large, corrupt), an
-  `Error::Model` the model did not map itself, any other `magoi::Error`, and a
-  `collections::Error` other than `Magoi` (a record that is malformed on the head is
-  malformed every time; `Magoi` is judged by the error inside it).
-- `Stop::conflict(key)`: a record's conflict, the key as the detail, as `check` gives.
-- `Stop::into_decision(result)` turns a `Result<Decision, Stop>` into what `evaluate`
-  returns: a decision as it is, a violation as `Reject(Conflict(detail))`, a failure as
-  the error. A detail over 1,024 bytes (`db::wire::partition::MAX_DETAIL`) would not
-  reach the client, so it becomes a violation with no detail, and a debug assertion
-  fails.
+- **`Stop::Failed(err)`**: A transient block store error that a retry might overcome. Only `magoi::Error::Tree(BTreeError::Store(_))` maps to `Stop::Failed`.
+- **`Stop::Violation(detail)`**: A deterministic rejection—the commit can never succeed on this head. Models construct `Stop::Violation` for domain rule failures with model-defined detail bytes. Using `?` converts every other error into a `Stop::Violation` with an empty detail: all non-`Store` `BTreeError` variants (out of bounds, too large, corrupt), unmapped `Error::Model` values, other `magoi::Error` variants, and `collections::Error` variants other than `Magoi` (a malformed record on `head` fails identically on every attempt; `collections::Error::Magoi` delegates to its inner `magoi::Error`).
+- **`Stop::conflict(key)`**: Constructs a record-conflict `Stop::Violation` with the 16-byte little-endian `RecordKey` as the detail (matching `Merge::check`).
+- **`Stop::into_decision(result)`**: Converts `Result<Decision, Stop>` into `Result<Decision, BTreeError>`. It passes `Ok(decision)` through, converts `Err(Stop::Violation(detail))` to `Ok(Decision::Reject(CommitRejection::Conflict(detail)))`, and converts `Err(Stop::Failed(err))` to `Err(err)`. If `detail` exceeds `1,024` bytes (`db::wire::partition::MAX_DETAIL`), it cannot be transmitted to the client, so `into_decision` replaces it with an empty detail and triggers a debug assertion.
 
-Why a violation must be a rejection: a failure, an `Err`, a panic or a job that runs
-past `evaluate_timeout` is answered `Unavailable`, which the client sends again until
-`commit_timeout`, and then reports `InDoubt`; a `resume` sends it again too. A rule
-that fails the same way every time would make every such commit hang for a minute and
-end in doubt, although it can never be added. Anything that would give the same answer
-every time is a violation.
+**Why deterministic errors must be rejections:** If `evaluate` returns `Err`, panics, or exceeds `evaluate_timeout`, the partition server replies `Unavailable`. The client retries automatically until `commit_timeout` (`60` seconds by default) and then reports `InDoubt` (and `resume` retries again). Turning a deterministic error into a failure would stall every such commit for a full minute before ending in `InDoubt`, even though it could never succeed. Anything that fails identically on every attempt must be a `Stop::Violation`.
 
 ### The contract
 
-1. **Accept only when `job.base_is_head()`.** Accepting an older base would drop
-   everything committed since. The worker refuses it and treats it as a failure.
-2. **To merge, leave the tree holding the result and return `Merge`.** The worker
-   stores it. The tree starts at the head, so everything the function does not touch
-   stays as others committed it.
-3. **Put the commit's metadata on the merged tree**, so that each entry's describes
-   the commit that made it: `replay` stores the log; a write set is taken from the
-   proposal or written again from `Landed`.
-4. **A reject or an error after edits is harmless.** The worker throws the tree's
-   changes away after every job.
-5. **On the head, the client's checks ran against the same tree**, so a model may
-   accept at once, as `named` does. A model that trusts its clients less may check
-   there too: the function is called on every commit.
-6. **Reject what can never pass; fail only on the block store** (`Stop`, above).
-7. **A detail is at most 1,024 bytes**, and means whatever the model says.
-8. **The function believes the metadata.** A change the client makes and does not
-   declare is published by an accept and dropped without notice by a merge. The handle
-   must declare everything (the coverage rule), and must be the only way clients reach
-   the tree transaction.
-9. **Refuse system keys named as data** in a write set, as `named` does.
-10. **Keep it cheap.** Every commit to the partition waits for it. Compare with
-    `same_record`, and avoid reading records whole.
+Every merge function must uphold these ten rules:
 
-The function may keep state between commits (`&mut self`), such as a parsed schema.
-Each partition gets its own instance, made by the factory in the registry. It must be
-`Send`, and generic over the store (`S: BlockStore`).
+1. **Return `Accept` only when `job.base_is_head()`.** Accepting a proposal built on an older base would discard all commits since that base. The merge worker rejects such an `Accept` and treats it as a failure.
+2. **Leave the merged result in `tree` and return `Merge`.** The merge worker persists the tree. Because `tree` starts at `head`, any record the merge function does not modify remains as other clients committed it.
+3. **Write the commit's metadata onto the merged tree** so every log entry's metadata describes the commit that created it (`replay` persists the log; the write set is taken via `merge.take` or rewritten from `Landed`).
+4. **Partial edits before a rejection or error are harmless.** The merge worker discards uncommitted tree edits after every job.
+5. **Fast-path acceptance on the head is optional.** Because the client's checks ran against the same tree when `base` equals `head`, a model may accept immediately (as `named` does). A model that does not fully trust clients may still validate on the head—`evaluate` is called on every commit.
+6. **Reject deterministic errors; fail only on block store errors** (see [Failures and rejections: `Stop`](#failures-and-rejections-stop)).
+7. **Keep rejection details within `1,024` bytes.** Their encoding is defined by the model.
+8. **Enforce the coverage rule in the handle.** The merge function trusts the proposal's metadata. Any edit the handle fails to declare will be published on `Accept` and silently dropped on `Merge`. The handle must declare all edits and must be the only way applications access the underlying tree transaction.
+9. **Reject system keys named as user data** in a write set, as `named` does.
+10. **Keep evaluation fast.** Every commit to the partition waits for the single merge worker. Prefer structural checks like `same_record` and avoid reading full records whenever possible.
+
+A merge function may hold mutable state across commits (`&mut self`), such as a cached parsed schema. Each partition receives its own instance from the registry factory. The merge function type must be `Send` and generic over the block store (`S: BlockStore`).
 
 ### Stopping a call
 
-A model whose calls can run long can let another thread stop one, with the flag of the tree
-transaction its handle holds ([`introduction.md`](introduction.md), section 4). The tree looks
-at it at every block read and every edit, and the call fails as it would for a block that
-cannot be read:
+A model with long-running operations can support cancellation from another thread using the `StopFlag` attached to the underlying `magoi::Tx` ([`introduction.md`](introduction.md), section 4). The B-tree checks this flag on every block read and edit, failing immediately with `Error::Tree(BTreeError::Stopped)` once set:
 
 ```rust
 use db::magoi::{BTreeError, Error, RecordKey, StopFlag, StopReason, Tx};
@@ -516,38 +330,26 @@ let stopped = notes.search(b"milk", &stop);
 assert!(matches!(stopped, Err(Error::Tree(BTreeError::Stopped))));
 ```
 
-The rest is the model's, which `tables` is the worked example of:
+Higher-level cancellation handling is the model's responsibility (see `tables` for a complete implementation):
 
-- **Call `check_stop` before the first edit of a write**, so that a stop up to then changes
-  nothing: no edit was tried, and the transaction can still commit.
-- **End the transaction when a write of several edits stops part way.** `magoi::Tx` refuses to
-  commit after an edit that failed, but not after a read that failed between two edits.
-- **Call `check_stop` in long work that reads nothing**, such as a sort.
-- **Count your own memory**, and stop the flag with `StopReason::Memory` past what you allow.
+- **Call `check_stop` before the first edit of a write.** If the flag is already set, no mutation is attempted and the transaction remains clean and committable.
+- **Invalidate the transaction if a multi-edit write is stopped mid-way.** `magoi::Tx` refuses to commit after a failed edit, but not after a failed read occurring between two edits.
+- **Call `check_stop` during CPU-bound loops** that perform no tree reads (such as in-memory sorts).
+- **Track model-allocated memory** and call `stop(StopReason::Memory)` if the operation exceeds its memory budget.
 
-A commit is not stopped: `commit` takes the flag out first.
+Commits themselves cannot be cancelled: `commit` clears the stop flag before running.
 
 ### A model, and the registry
 
-The trait `Model` names a type string (`KIND`) and its merge function
-(`merge_function::<S>()`). `model::register::<M>(&mut registry)` registers it, for
-whatever block store the registry is over. `model::registry()` is a registry with every
-model of the library: `named`, and `tables` ([`tables.md`](tables.md)), whose
-function is `tables::Tables`.
+Implement the `Model` trait to associate a type string (`KIND`) with a merge function factory (`merge_function::<S>()`). Register it with `model::register::<M>(&mut registry)` for any block store type. `model::registry()` returns a registry containing every built-in model: `named` and `tables` ([`tables.md`](tables.md), merge function `tables::Tables`).
 
-The registry is part of the system's configuration, set before the system starts.
-Every start of the system must register the same functions. A partition whose type is
-not registered in this run is handled by `HeadOnly`, silently.
+The registry is part of the system configuration and must be populated before startup. Every restart of a system must register the same merge functions; any partition whose type is missing from the registry silently falls back to `HeadOnly`.
 
 ### A worked model: counters
 
-A counter is a `u64` that clients add to and take from, and that never goes below 0.
-Two clients adding to one counter should both go through, which `named` cannot do:
-both rewrite the record, and the second conflicts. So this model logs each change as
-an action relative to what the counter holds, and its merge function replays the log
-on the head. Its handle wraps `Partition::begin`, its commit writes the log through the
-tree transaction's `Edit`, and its merge function rejects a take that would go below 0
-on the head.
+In this example, each counter is a `u64` that clients can increment or decrement, subject to the invariant that a counter never drops below `0`. Two clients concurrently adding to the same counter should both succeed—something `named` cannot do, since both would replace the record and the second would conflict.
+
+Instead, this model logs each operation as a relative delta and replays the operation log on `head` during merge. Its handle wraps `Partition::begin`, writes the log through `Edit` at commit time, and its merge function rejects any decrement that would underflow on `head`.
 
 ```rust
 use std::fmt;
@@ -727,7 +529,7 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>) -> Result<Decision, Stop> {
 }
 ```
 
-Registering it, beside `named`:
+Registering `Counters` alongside the built-in models:
 
 ```rust
 use db::magoi::{LocalConfig, Magoi, TreeCaps};
@@ -740,7 +542,7 @@ magoi.create_partition("counters", KIND, TreeCaps::DEFAULT)?;
 let db = magoi.partition("counters")?;
 ```
 
-Two clients:
+Running two concurrent clients against the `counters` partition:
 
 ```rust
 use db::magoi::CommitRejection;
@@ -771,53 +573,36 @@ match b.commit() {
 assert_eq!(counter(&db.view()?, 1)?, 15);
 ```
 
-Both of B's commits were built off the head, so the merge function ran: neither answer
-is `Stale`, which a type the registry did not know would give. What the model shows:
+Both of B's commits were built off the head, so the `Counters` merge function ran (an unregistered type would have returned `Stale` instead). Key takeaways from this model:
 
-- **The rule is written once.** `apply` runs over `Edit`: the handle checks it against
-  its base, so a take of more than the counter holds returns `false` at once, and the
-  replay checks it against the merged tree. In the merge, `?` turns the `Error` that
-  `apply` returns into a `Stop`.
-- **The actions are relative**, so B's add replays on a head it did not see. An entry
-  that said "set to 105" would undo A's take.
-- **The coverage rule holds without a write set.** The handle edits counters, which the
-  replay makes again, and the log, which `replay` stores. A model that also let its
-  clients edit records directly would declare them with `changes` and merge them with
-  `check` and `apply`, as `named` does.
-- **A violation names what failed**: the counter's id. A record that is not a counter
-  is the model's own refusal on the client (`Error::Model`), and in the merge a
-  violation with no detail, by `Stop`'s rule: run with such a record put on the head,
-  the commit was rejected with an empty detail.
-- **The log is the metadata.** The commit writes it with `Log::finish`, which puts it
-  through the tree transaction's `Edit::put`, and removes it when nothing was logged.
-  The merged entry's log is the proposal's, stored by `replay`.
+- **Write invariants once:** `apply` is generic over `Edit`. The client handle runs it against its local tree (immediately returning `false` if a decrement exceeds the counter), and `replay` runs it against the merged tree. Inside `merge`, `?` converts any `Error` returned by `apply` into a `Stop`.
+- **Relative actions:** Because operations are relative deltas, B's `add(1, 5)` replays cleanly on top of A's `take(1, 60)`. Storing an absolute "set to 105" would have silently undone A's decrement.
+- **Coverage without a write set:** Every key the handle modifies is either a counter (reconstructed by `replay`) or the log (persisted by `replay`). A model that also allows direct record edits would declare those keys using `changes` and merge them with `check` and `apply`, as `named` does.
+- **Violation details:** A failed `Add` or `Take` encodes the counter's `u64` ID as the conflict detail. A malformed record produces `Error::Model(Refused::NotACounter)` on the client and a `Stop::Violation` with an empty detail during merge (verified by placing a malformed record on `head` and confirming the commit is rejected with an empty detail).
+- **Log lifecycle:** `commit` flushes the log via `Log::finish` (which writes via `Edit::put` or removes the record if empty), and `replay` persists the proposal's log onto the merged entry.
 
 ### `named`, step by step
 
-Its handle wraps `Partition::begin` as the counters' does, with the key rule (an edit
-of a system key is refused) and the name calls. The name rules are written once, as
-calls of the catalog's `CollatedStringSet` over `Edit`, and run by the client on its
-tree and by the replay on the merged one.
+`named` wraps `Partition::begin` just like `Counters`, adding system-key protection (refusing direct edits to system keys) and the name catalog API. The name rules are written once as `CollatedStringSet` operations over `Edit`, invoked by the client on its transaction and by `replay` on the merged tree.
 
-Its commit: if nothing is pending, the tree transaction's commit, which sends nothing.
-Otherwise: `log.finish`; `model::changes(&tx)`, without its four system keys (the
-catalog is made again by the replay of the log); `Replaced` for the key of each name
-deleted; the write set `put` at `named::WRITE_SET`; the base's index `put` at
-`named::STAMP`; the tree transaction's commit.
+**Client `commit()` sequence:**
 
-Its merge function:
+1. If no edits are pending, delegate straight to `magoi::Tx::commit` (which sends nothing).
+2. Call `log.finish(&mut tx)` to flush or clear the operation log.
+3. Compute `model::changes(&tx)` and filter out `named`'s four system keys (`WRITE_SET`, `LOG`, `CATALOG`, and `STAMP`; the catalog is rebuilt by replaying the log).
+4. Append `(key, Change::Replaced)` for every name deleted in the transaction.
+5. Write the encoded write set to `named::WRITE_SET` and the base entry's index to `named::STAMP`.
+6. Call `magoi::Tx::commit`.
 
-1. Reads the stamp from the proposal. One that is not the base's index is a conflict
-   with no detail: the commit was not made through the handle.
-2. Reads the write set from the proposal. One that does not decode is a conflict with
-   no detail; one that names a system key is a conflict with that key.
-3. On the head: `Accept`.
-4. Replays the log on the merged tree's catalog. `Create` is a violation if the name is
-   there, or its key holds a record in the head that the record-level merge does not
-   decide (an earlier `Delete` of the same log removed it, or the write set declares
-   the key and the head left the record as in the base); `Delete` if the name is
-   missing; `Open` if the name is missing, and `Open` is dropped from the stored log.
-5. `check`s the record changes, against the base, the head and the proposal.
-6. `apply`s them, and stores the write set: taken from the proposal, or written again
-   from `Landed` if a record was grafted; and takes the proposal's stamp.
-7. `Merge`.
+**Server `evaluate()` merge sequence:**
+
+1. Read `named::STAMP` from the proposal. If it does not equal the proposal's base index, reject as a conflict with an empty detail (the commit was not created through the `named` handle).
+2. Read and decode `named::WRITE_SET` from the proposal. If decoding fails, reject with an empty detail; if the write set names any system key, reject with that key as the detail.
+3. If `base` equals `head`, return `Decision::Accept`.
+4. Replay `named::LOG` onto the merged tree's catalog:
+   - `Create`: reject if the name already exists, or if its key holds a record in `head` not resolved by record-level merging (i.e., neither removed by an earlier `Delete` in the same log nor declared in the write set with the record unchanged in `head`).
+   - `Delete`: reject if the name is missing.
+   - `Open`: reject if the name is missing; return `Replayed::Drop` so `Open` assertions are stripped from the stored log.
+5. Call `merge.check(&changes)` to validate all record changes against `base`, `head`, and `proposal`.
+6. Call `merge.apply(&changes, &steps)`, then persist the write set (taken from the proposal via `merge.take` if nothing was grafted, or re-encoded from `Landed::changes` if a record was grafted) and copy `named::STAMP` from the proposal via `merge.take`.
+7. Return `Decision::Merge`.

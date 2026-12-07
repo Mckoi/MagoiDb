@@ -1,42 +1,28 @@
-# Client guide: tables
+# Client Guide: Tables
 
-`db::model::tables` is the second data model of the library, the type `"tables"`: named
-tables of typed rows in one partition, with a schema, indexes and unique keys, whose
-commits made at the same time merge row by row. It is the foundation for a relational
-database: `db::sql` ([`sql.md`](sql.md)) runs SQL on it, the schema statements, queries
-on one table and `INSERT`, `UPDATE` and `DELETE`, each through the calls below; the
-model itself has no query language, planner, join or expression. Everything in
-[`introduction.md`](introduction.md) about systems,
-partitions, views and commits in doubt holds for it; this file says what is its own.
+`db::model::tables` is the library's second data model (partition type `"tables"`). It provides named tables of typed rows within a single partition, with schemas, indexes, unique keys, and row-level merging of concurrent commits.
 
-The rustdoc in `src/model/tables.rs` and `src/model/tables/` is the reference for each
-call. `docs/table-model-plan.md` is the design, with the measurements.
+This model serves as the storage foundation for a relational database. The SQL layer (`db::sql`, see [`sql.md`](sql.md)) executes DDL statements, queries, and `INSERT`/`UPDATE`/`DELETE` operations on top of the API described here. The `tables` model itself does not include a query language, query planner, joins, or expression evaluation.
 
-Every snippet here was compiled and run as written on a local system, on 21 November
-2026, section 6's on 22 November, and that of `stoppable` on 4 December. The rows of the two-client tables in
-sections 6 and 8 are run by the tests in `src/model/tables/tests/`, on a simulated
-cluster. Not run: a lease that ends in doubt, a merge that passes its time limit, and
-loading a million rows by inserts (the "hours" in section 7 is worked out from the
-measured cost of one insert).
+General concepts from [`introduction.md`](introduction.md)—systems, partitions, views, and commits in doubt—apply equally to `tables`. This document covers behavior specific to the table model.
+
+- **API reference:** rustdoc in `src/model/tables.rs` and `src/model/tables/`
+- **Design and benchmarks:** `docs/table-model-plan.md`
+
+> **Verification note:** Every code snippet in this guide was compiled and run as written on a local system (on 21 November 2026; section 6 on 22 November; the `stoppable` example on 4 December). The concurrent-commit scenarios in sections 6 and 8 are verified by the test suite in `src/model/tables/tests/` on a simulated cluster. Three edge cases were not run directly: a row-ID lease ending in doubt, a merge exceeding its time limit, and loading 1,000,000 rows via individual inserts (the "hours" estimate in section 7 is extrapolated from the measured cost of a single insert).
+
+---
 
 ## 1. The model
 
-- **A table** has a name, columns and indexes. Columns and indexes can be added and
-  dropped after it is created (section 6); its name cannot change. A table lives in one
-  partition; nothing joins tables across partitions.
-- **A row** has an id, a `u64` from 1, unique in its table and never used again, and
-  one value for each column. Its id is how every call names it.
-- **A row has a version**: how many transactions have written it. The merge reads it
-  to tell whether another commit wrote the row since a transaction began. You never
-  set it.
-- **An index** keeps a table's row ids in the order of their values in its columns,
-  then by row id. A unique index refuses a second row with the same values; a key with
-  a NULL in it is equal to no other.
-- **All the rows of a table are in one record**, in row id order; each index is a record;
-  a TEXT or BLOB value over 255 bytes is a record of its own. You never see these keys.
-- **Every edit goes through the handle**, which logs what it did. `tables::Tx` reads
-  like a `Snapshot` but is not an `Edit`: collections and raw edits cannot be mixed
-  into a `tables` transaction.
+- **Tables:** Each table has a name, typed columns, and indexes. Columns and indexes can be added or dropped after creation (section 6), but a table cannot be renamed. A table lives inside a single partition; there are no cross-partition joins.
+- **Rows:** Each row has a `u64` row ID starting at 1—unique within its table and never reused—and one value per live column. Every row operation addresses rows by this ID.
+- **Row versions:** Every row stores a version number counting how many transactions have written it. During a merge, the partition server compares row versions to detect whether another commit modified a row since the transaction began. Applications never set row versions directly.
+- **Indexes:** An index stores a table's row IDs ordered by the values of its indexed columns, breaking ties by row ID. A unique index rejects duplicate keys; any key containing `NULL` is treated as distinct from all other keys (including other keys containing `NULL`).
+- **Storage layout:** All rows of a table are stored in a single record in row-ID order. Each index is stored in its own record. Any `TEXT` or `BLOB` value larger than 255 bytes is stored in a dedicated record of its own. These internal record keys are managed by the model and are not exposed to callers.
+- **Handle-managed edits:** All mutations go through `tables::Tx`, which records a change log for merging. `tables::Tx` implements `Snapshot` for reading but does not implement `Edit`, so `db::collections` and raw record edits cannot be mixed into a `tables` transaction.
+
+---
 
 ## 2. Quick start
 
@@ -82,115 +68,98 @@ let found: Vec<u64> = view
 assert_eq!(found, [ann]);
 ```
 
-`model::registry()` registers `tables` with the library's collations. Without it the
-partition gets `HeadOnly`, and every commit off the head is `Stale`.
+`model::registry()` registers the `tables` merge function with the library's built-in collations. Without it, the partition defaults to `HeadOnly`, and any commit whose base is behind the current head fails with `Stale`.
 
-## 3. The calls
+---
 
-Every call returns `magoi::Error`; the model's own refusals are a `tables::Error`
-inside `magoi::Error::Model`, which `tables::Error::of(&err)` finds.
+## 3. API reference
 
-### The handle: `tables::Db`
+Every fallible call returns `magoi::Error`. Model-specific errors are returned as a `tables::Error` wrapped inside `magoi::Error::Model`; use `tables::Error::of(&err)` to extract them.
 
-| Call | What it does |
+### Database handle: `tables::Db`
+
+| Call | Description |
 | --- | --- |
-| `Db::new(&partition)` | A handle with the library's collations. Refuses a partition of another type (`WrongType`). |
-| `partition()`, `collations()` | The partition, and the handle's collations. |
-| `Db::with_collations(&partition, collations)` | A handle with your own collations (section 5). |
-| `with_probe_cache(on)` | The same handle, whose transactions and views keep a cache of the rows their index searches read (section 9). Off by default. |
-| `begin()`, `view()`, `view_at(index)` | A transaction on the head, a view of the head, a view of entry `index`. |
-| `upload()` | Stores a BLOB as its bytes come, with no transaction open and none of it held in memory (section 4). |
-| `reserve_ids(&table, n)` | Leases `n` row ids into the handle's cache now (section 7). |
+| `Db::new(&partition)` | Opens a handle using the library's built-in collations. Returns `WrongType` if the partition is not of type `"tables"`. |
+| `partition()`, `collations()` | Returns the underlying partition handle or the handle's `Collations` set. |
+| `Db::with_collations(&partition, collations)` | Opens a handle with a custom `Collations` set (section 5). |
+| `with_probe_cache(on)` | Returns a handle whose transactions and views cache rows read during index searches (section 9). Off by default. |
+| `begin()`, `view()`, `view_at(index)` | Starts a transaction at the current head, opens a read-only view at the current head, or opens a view at log entry `index`. |
+| `upload()` | Streams a `BLOB` to storage without an open transaction and without holding the payload in memory (section 4). |
+| `reserve_ids(&table, n)` | Pre-leases `n` row IDs into the handle's cache (section 7). |
 
-`Db` is cheap to clone; clones share the cache of leased row ids.
+`Db` is cheap to clone; all clones share the same cache of leased row IDs.
 
-### The errors: `tables::Error`
+### Errors: `tables::Error`
 
-| Error | When |
+| Error | Cause |
 | --- | --- |
-| `WrongType` | `Db::new` on a partition of another type. |
-| `TableExists`, `NoTable`, `TableChanged` | A name taken; no such table; a `Table` handle whose table's schema has changed since, or that names another table now. |
-| `BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`, `NoIndex` | A definition refused, or `update_rows` given a column twice; a column, collation or index that is not there. |
-| `IndexExists` | An index's name that an index of the partition has, on any table (section 5). |
-| `ColumnInUse { column, index }` | `drop_column` of a column the index names. |
-| `BuildWithRows` | A transaction both built an index on a table of its base and wrote rows of it (section 6). |
-| `ColumnCount`, `WrongValue`, `NotNull`, `RowTooLong` | Values that do not fit the schema or the row. `WrongValue` is also an upload or a reference in a key that an index is searched by. |
-| `ValueTooLong { len, limit }` | A read of a value longer than the transaction loads whole (`set_most_loaded`). |
-| `TooLongToIndex { len }` | A value over 64 MiB (`MAX_INDEXED`) written to a column an index names, or in a column an index was to be built on. |
-| `NotStorable { column, why }` | An upload where one cannot be stored: in a column an index names, or made for another partition; or a reference given as a value. |
-| `NoReference` | `open_stored` of another transaction's reference, or of one to a row written since. |
-| `Duplicate { index, row }` | A unique index of the transaction's tree holds the key, for `row`. |
-| `DuplicateRows { index, first, second }` | Two rows of a batch would hold one key of the unique index, at these positions in the batch, counted from 0: `second` is the first row whose key an earlier row would hold, and `first` the earliest of those. |
-| `NoRow`, `RowTwice`, `LastVersion` | No such row; a batch that names a row twice; a row written 4 billion times. |
-| `LeaseInDoubt` | A lease of row ids still in doubt at its last attempt. |
-| `Interrupted` | Any call on a transaction that has ended, `commit` among them: an earlier call failed, or was stopped, part way through its edits (below). |
-| `Uncovered` | `commit` found an edit its log does not cover: a bug in the handle. |
-| `Malformed`, `Stored` | A record does not read as the model stores it. |
+| `WrongType` | `Db::new` was called on a partition whose type is not `"tables"`. |
+| `TableExists`, `NoTable`, `TableChanged` | Table name already exists; no table exists with that name; or a `Table` handle is stale because its table's schema changed or its ID now refers to a different table. |
+| `BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`, `NoIndex` | Invalid table or index definition; duplicate column in a definition or in `update_rows`; or a referenced collation, column, or index does not exist. |
+| `IndexExists` | An index with the given name already exists on some table in the partition (section 5). |
+| `ColumnInUse { column, index }` | `drop_column` was called on a column referenced by `index`. |
+| `BuildWithRows` | A transaction both built an index on a pre-existing table and modified rows of that table (section 6). |
+| `ColumnCount`, `WrongValue`, `NotNull`, `RowTooLong` | Row values do not match the schema or exceed the maximum row size. `WrongValue` is also returned if an upload or BLOB reference is used in an index search key. |
+| `ValueTooLong { len, limit }` | A read encountered a value longer than the transaction's `set_most_loaded` limit. |
+| `TooLongToIndex { len }` | A value larger than 64 MiB (`MAX_INDEXED`) was written to an indexed column, or already existed in a column when building an index. |
+| `NotStorable { column, why }` | An upload cannot be stored in `column` (for example, the column is indexed or the upload belongs to another partition), or a read reference was passed as a write value. |
+| `NoReference` | `open_stored` was given a reference from another transaction/view, or a reference to a row modified since the reference was obtained. |
+| `Duplicate { index, row }` | A unique index in the transaction's tree already holds the key for `row`. |
+| `DuplicateRows { index, first, second }` | Two rows in a single batch would produce the same key in unique index `index`. Positions are 0-based: `second` is the first row that collides with an earlier row, and `first` is the earliest row with that key. |
+| `NoRow`, `RowTwice`, `LastVersion` | Target row ID does not exist; a batch lists the same row ID twice; or a row has reached its maximum version (4 billion writes). |
+| `LeaseInDoubt` | The final retry of a row-ID lease ended in doubt. |
+| `Interrupted` | Any call (including `commit`) on a transaction that has already ended because an earlier call failed or was stopped mid-edit. |
+| `Uncovered` | `commit` detected a modified key not covered by the transaction's change log (indicates a bug in the handle). |
+| `Malformed`, `Stored` | A stored record cannot be decoded in the format expected by the model. |
 
-### A transaction: `tables::Tx`
+### Transactions: `tables::Tx`
 
-| Call | What it does |
+| Call | Description |
 | --- | --- |
-| `create_table(&def)` | Creates a table, and returns its `Table`. Refused if the name exists (`TableExists`), an index's name is one the partition has (`IndexExists`), or the definition is not one (`BadDefinition`, `DuplicateColumn`, `NoCollation`, `NoColumn`). |
-| `load_table(&def, rows)` | Creates a table and fills it with `rows`, given ids 1, 2, 3 and so on, in one call, with no search: for bulk loads (section 7). Refused as `create_table` refuses (`IndexExists` among them, before a row is read), and as `insert` refuses a row; a key a unique index would hold twice is `Duplicate`, naming the first row. |
-| `drop_table(name)` | Drops a table, every row and record with it. `NoTable` if there is none. |
-| `add_column(&table, &column, &fill)` | Adds a column, and returns the table's new `Table`. `fill` is what it holds in rows written before it; `Value::Null` for none (section 6). |
-| `drop_column(&table, name)` | Drops a column, and returns the new `Table`. `ColumnInUse` if an index names it. |
-| `create_index(&table, &index)` | Builds an index from the table's rows, and returns the new `Table`. `IndexExists` for a name the partition has, `Duplicate` for a unique key the rows break, `BuildWithRows` (section 6). |
-| `drop_index(&table, name)` | Drops an index, and returns the new `Table`. `NoIndex`. |
-| `table(name)`, `tables()` | A table's handle, if it exists; every table's name. |
-| `index_table(name)`, `index_names()` | The handle of the table that has the index of this name, if any; every index's name in the partition, in byte order. |
-| `insert(&table, &values)` | Inserts a row of one value for each column, and returns its id. |
-| `update(&table, row, &[(column, value)])` | Changes the named columns of a row; a column named twice takes the last value. `NoRow`, `NoColumn`. |
-| `delete(&table, row)` | Deletes a row, and says whether it was there. |
-| `insert_rows(&table, &rows)` | Inserts each of `rows`, a `Vec<Value>` each, and returns their ids in order: one call, checked whole. |
-| `update_rows(&table, &columns, &rows)` | Changes the columns named `columns` of each of `rows`, each `(row, values)` with a value for each of `columns`: one call, checked whole. `NoColumn`, `DuplicateColumn`; `NoRow`, `RowTwice`, and `ColumnCount` for a row of the wrong number of values. |
-| `delete_rows(&table, &rows)` | Deletes the rows of these ids: one call, checked whole. `NoRow` for a row the table lacks (where `delete` says `false`), `RowTwice`. |
-| `get(&table, row)`, `rows(&table, from)` | A row's values; the rows from id `from` on, in id order. |
-| `get_of(&table, &chosen, row)`, `rows_of(&table, &chosen, from)` | The same, each row the values of the columns `chosen` alone (`Table::choose`), in the order chosen: a large value of a column not chosen is not read (section 4). |
-| `large(&table, row, column)` | A `Record` on a large value, to read part of it. Empty if the value is not large. |
-| `open_stored(&blob)` | A `Record` on a value that `get_of` or `rows_of` gave by reference (section 4). |
-| `set_most_loaded(most)` | Has reads refuse a value longer than `most` bytes (`ValueTooLong`), from its length alone. |
-| `index_from(&table, index, &key)` | Row ids in the index's order from the first row whose values are not below `key`. |
-| `index_range(&table, index, from, to)` | Row ids between two `Bound<&[Value]>`s (section 5). |
-| `index_range_rev(&table, index, from, to)` | The same row ids, last to first: the index's order reversed, read backward in pieces of up to 4,096 bytes, each the one that ends where the last began. |
-| `index_count(&table, index, from, to)` | How many row ids `index_range` gives for the same bounds, refused as it refuses: its two searches, and no slot read between them (section 5). |
-| `index_entries(&table, index, from, to)`, `index_entries_rev(..)` | The row ids `index_range` (or `index_range_rev`) gives, each with its first column's value where the slot's prefix is the whole value, and no row read for an entry (section 5). |
-| `index_len(&table, index)`, `index_at(&table, index, i)` | How many rows; the row id at position `i`. |
-| `analyze(&table)` | Reads every row once and keeps the table's statistics, which it returns (section 5): its rows, and for each index how many values its first column has, its first two, and so on. Writes no row and no index. Refused as a read is (`NoTable`, `TableChanged`). |
-| `analyze_all(&tables)` | `analyze` of each table, in order, every one read before any statistics are written. |
-| `statistics(&table)` | The table's `Statistics` as the last analysis left them, this transaction's among them; `None` for a table never analysed. |
-| `stoppable(&flag, f)`, `stop_flag()` | Runs `f` on the transaction, which the `magoi::StopFlag` `flag` can stop from another thread while `f` runs; the flag the transaction has, inside `f` (below). |
-| `is_ended()` | Whether a call failed, or was stopped, part way through its edits: every later call is refused (`Interrupted`). |
-| `commit()` | Writes the log and commits. A transaction that changed nothing sends nothing. It is never stopped. |
-| `base()`, `db()` | The entry the transaction began from, and its handle. |
+| `create_table(&def)` | Creates a table and returns its `Table` handle. Fails with `TableExists`, `IndexExists`, `BadDefinition`, `DuplicateColumn`, `NoCollation`, or `NoColumn`. |
+| `load_table(&def, rows)` | Creates a table and bulk-loads `rows` with sequential IDs (1, 2, 3, …) in one call without per-row index searches (section 7). Validates definitions (including `IndexExists`) before reading any row, and validates each row as `insert` does; duplicate keys in a unique index fail with `Duplicate`, naming the first colliding row. |
+| `drop_table(name)` | Drops the table along with all of its rows and records. Fails with `NoTable` if it does not exist. |
+| `add_column(&table, &column, &fill)` | Adds a column and returns the updated `Table` handle. `fill` is returned for rows written before the column existed; pass `Value::Null` for no fill value (section 6). |
+| `drop_column(&table, name)` | Drops a column and returns the updated `Table` handle. Fails with `ColumnInUse` if any index references the column. |
+| `create_index(&table, &index)` | Builds an index over the table's rows and returns the updated `Table` handle. Fails with `IndexExists`, `Duplicate`, or `BuildWithRows` (section 6). |
+| `drop_index(&table, name)` | Drops an index and returns the updated `Table` handle. Fails with `NoIndex` if it does not exist. |
+| `table(name)`, `tables()` | Returns the `Table` handle for `name` if it exists; lists all table names in the partition. |
+| `index_table(name)`, `index_names()` | Returns the `Table` handle owning index `name` if it exists; lists all index names in the partition in byte order. |
+| `insert(&table, &values)` | Inserts a row with one value per live column and returns its assigned row ID. |
+| `update(&table, row, &[(column, value)])` | Updates the specified columns of `row`. If a column appears more than once, the last value wins. Fails with `NoRow` or `NoColumn`. |
+| `delete(&table, row)` | Deletes `row` and returns `true` if it existed, or `false` if it did not. |
+| `insert_rows(&table, &rows)` | Inserts each `Vec<Value>` in `rows` and returns their assigned IDs in order. Validated atomically before any edits are applied. |
+| `update_rows(&table, &columns, &rows)` | Updates `columns` for each `(row, values)` pair in `rows`. Validated atomically before any edits are applied. Fails with `NoColumn`, `DuplicateColumn`, `NoRow`, `RowTwice`, or `ColumnCount`. |
+| `delete_rows(&table, &rows)` | Deletes all specified row IDs in one atomically validated call. Fails with `NoRow` for a missing row (unlike `delete`, which returns `false`) or `RowTwice`. |
+| `get(&table, row)`, `rows(&table, from)` | Reads a single row by ID, or iterates over rows starting at ID `from` in ascending row-ID order. |
+| `get_of(&table, &chosen, row)`, `rows_of(&table, &chosen, from)` | Same as `get` and `rows`, but returns only the columns in `chosen` (`Table::choose`) in the chosen order; out-of-line large values in unchosen columns are not read (section 4). |
+| `large(&table, row, column)` | Opens a seekable `Record` on a large value for partial reads. Returns an empty `Record` if the value is not stored out-of-line. |
+| `open_stored(&blob)` | Opens a `Record` on a large BLOB reference returned by `get_of` or `rows_of` (section 4). |
+| `set_most_loaded(most)` | Configures reads to fail with `ValueTooLong` (based on stored length, without loading the payload) if a value exceeds `most` bytes. |
+| `index_from(&table, index, &key)` | Iterates over row IDs in index order starting from the first row whose key is `>= key`. |
+| `index_range(&table, index, from, to)` | Iterates over row IDs between two `Bound<&[Value]>` endpoints (section 5). |
+| `index_range_rev(&table, index, from, to)` | Iterates over the same row IDs in reverse index order, reading backward in chunks of up to 4,096 bytes (each chunk ending where the previous chunk began). |
+| `index_count(&table, index, from, to)` | Returns the number of row IDs `index_range` would yield for the same bounds (with the same error behavior) by performing only the endpoint searches without scanning intermediate slots (section 5). |
+| `index_entries(&table, index, from, to)`, `index_entries_rev(..)` | Same row IDs as `index_range` / `index_range_rev`, paired with the first indexed column's value when the slot prefix holds the full value, without reading rows for the entries (section 5). |
+| `index_len(&table, index)`, `index_at(&table, index, i)` | Returns the total number of entries in the index, or the row ID at 0-based position `i`. |
+| `analyze(&table)` | Scans every row once, stores and returns the table's `Statistics` (row count and distinct-key counts per index prefix; section 5). Writes no rows or indexes. Fails with `NoTable` or `TableChanged` as reads do. |
+| `analyze_all(&tables)` | Analyzes each table in order, completing all reads before writing any statistics records. |
+| `statistics(&table)` | Returns the table's `Statistics` from the most recent analysis (including one performed in the current transaction), or `None` if never analyzed. |
+| `stoppable(&flag, f)`, `stop_flag()` | Runs `f` with a `magoi::StopFlag` that another thread can set to cancel execution; `stop_flag()` returns the active flag inside `f`. |
+| `is_ended()` | Returns `true` if a previous call failed or was stopped mid-edit, causing all subsequent calls to fail with `Interrupted`. |
+| `commit()` | Writes the change log and commits the transaction. A read-only transaction sends nothing to the server. `commit` is never stopped by a `StopFlag`. |
+| `base()`, `db()` | Returns the log entry index the transaction started from, and its parent `Db` handle. |
 
-`insert` and `update` check the values against the schema (`ColumnCount`, `WrongValue`,
-`NotNull`), the unique indexes against this transaction's tree (`Duplicate`, naming the
-row that holds the key) and the row's length (`RowTooLong`), all before they change
-anything: a refused call leaves the transaction as it was, and it can still commit.
+#### Validation and error guarantees
 
-**Batches.** `insert_rows`, `update_rows` and `delete_rows` do what the single calls do
-for each row in turn, but check every row of the batch before the first edit, so a
-refused batch changes nothing, whichever row was wrong. A unique key is checked as the
-batch leaves the table, not row by row: rows of one `update_rows` may shift their keys
-(each key one up) or swap them, in any order, and a key a row of the batch leaves may be
-taken by another. A new key that a row keeping its key holds is `Duplicate`, naming that
-row; one that two rows of the batch would take is `DuplicateRows`, naming their
-positions in the batch. A batch writes what the same rows written one call at a time
-write, record for record, and an empty batch checks the handle and edits nothing. The
-batch is held in memory until the call ends.
+- **Single-row writes:** `insert` and `update` validate schema constraints (`ColumnCount`, `WrongValue`, `NotNull`), unique indexes against the transaction's tree (`Duplicate`, naming the conflicting row), and row size (`RowTooLong`) before mutating any state. A rejected call leaves the transaction unchanged and still committable.
+- **Batch writes:** `insert_rows`, `update_rows`, and `delete_rows` validate every row in the batch before applying any edit, so an error on any row leaves the transaction untouched. Unique keys are checked against the batch's net resulting state rather than row by row: a single `update_rows` call can shift keys (for example, incrementing every key by 1), swap keys in any order, or assign a key vacated by another row in the same batch. A collision with an existing row that keeps its key returns `Duplicate` (naming that row); a collision between two rows in the batch returns `DuplicateRows` (naming their 0-based positions). A batch writes the exact same records as equivalent single-row calls. An empty batch still validates the `Table` handle (and `update_rows` validates its column list) without making edits. The entire batch is held in memory until the call completes.
+- **Mid-edit failures:** If a call fails after it has begun modifying the transaction's tree (for example, due to a block read failure), the transaction may be left in a partial state. Every subsequent call on that transaction—including reads and `commit`—fails with `Interrupted`, and `is_ended()` returns `true`. Drop the transaction and start a new one.
 
-**A call that fails part way ends the transaction**: one that failed after it began to edit
-(a block could not be read, say) may have left part of itself, so every later call on the
-transaction is refused, reads and `commit` too (`Interrupted`), and `is_ended()` is true.
-Drop it and start again.
+#### Stopping a running call
 
-**Stopping a call.** A call in `stoppable` fails with
-`magoi::Error::Tree(BTreeError::Stopped)` once another thread sets the flag. If it had not
-begun to edit, it changed nothing and took no row id, and the transaction goes on;
-otherwise the transaction has ended, as after any failure part way. A lease of row ids
-(section 7) and a commit are not stopped.
+A call executed inside `stoppable` fails with `magoi::Error::Tree(BTreeError::Stopped)` once another thread sets the `StopFlag`. If the call was stopped before it began mutating the tree, no changes are made, no row IDs are consumed, and the transaction can continue. If it was stopped mid-edit, the transaction ends just as it would after any other mid-edit failure (`is_ended()` becomes `true`). Row-ID leases (section 7) and `commit` are never stopped.
 
 ```rust
 use db::magoi::{BTreeError, StopFlag, StopReason};
@@ -207,56 +176,40 @@ match tx.stoppable(&flag, |tx| tx.analyze(&users)) {
 assert!(!tx.is_ended());
 ```
 
-### A view: `tables::View`
+### Read-only views: `tables::View`
 
-`table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `get_of`, `rows_of`,
-`large`, `open_stored`, `index_from`, `index_range`, `index_range_rev`, `index_entries`,
-`index_entries_rev`, `index_count`, `index_len`, `index_at`, `statistics` and `head`, as
-on a transaction.
+`View` exposes the same read methods as `Tx`: `table`, `tables`, `index_table`, `index_names`, `get`, `rows`, `get_of`, `rows_of`, `large`, `open_stored`, `index_from`, `index_range`, `index_range_rev`, `index_entries`, `index_entries_rev`, `index_count`, `index_len`, `index_at`, `statistics`, and `head`.
 
-### Definitions and values
+### Definitions and supporting types
 
-| Item | What it is |
+| Type / Builder | Description |
 | --- | --- |
-| `TableDef { name, columns, indexes }` | A table to create. Names of tables, columns and indexes are 1 to 255 bytes. |
-| `Column::new(name, ty)` | A nullable column; `.not_null()`, and for TEXT `.collate(name)` (`"binary"` unless you say). |
-| `Index::new(name, &columns)` | An index on one or more columns; `.unique()`, `.with_prefix()`, `.without_prefix()`. |
-| `Index::primary(name, &columns)` | The table's primary key: unique, its columns not nullable, marked a constraint's. At most one a table. |
-| `Index::unique_key(name, &columns)` | A unique key: unique as `.unique()` makes an index, and marked a constraint's. |
-| `Type` | `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
-| `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob`; `Value::text(..)`, `Value::blob(..)`. Two REALs are equal if their bits are: NaN equals NaN, `0.0` is not `-0.0`. And `Stored`, a BLOB whose bytes are not in memory: an upload to be stored (`Value::upload(uploaded)`), or a reference a read gave (section 4). |
-| `Table` | A table's handle: `id`, `name`, `columns`, `indexes`, `index_by_id`, `column_id`, `search_reads(index, columns)`, what a search of an index reads of the rows, and `entry_value(index)`, whether its entries give their first value (section 5); `choose(&columns)`, columns for `get_of` and `rows_of` (section 4). Cheap to clone. |
-| `Chosen` | Live columns of one table chosen by name (`Table::choose`): `NoColumn` for a name no live column has; a column named twice is read twice, and none chosen reads whether the row is there. A `Chosen` of another table or another schema is refused `TableChanged`. `.by_reference(&columns)` has the large values of those BLOB columns among them given by reference. |
-| `SearchReads` | What `search_reads` answers: `None`, `AmongOneValue` or `Every` (section 5). |
-| `Statistics` | What an analysis found of a table: `rows()`, and `values(index)`, how many values the index's first column had, its first two together, and so on, one number a column (`None` for an index the analysis did not see). |
+| `TableDef { name, columns, indexes }` | Specification for a new table. Table, column, and index names must be 1 to 255 bytes. |
+| `Column::new(name, ty)` | Defines a nullable column. Chain `.not_null()` to disallow `NULL`, and `.collate(name)` on `TEXT` columns (defaults to `"binary"`). |
+| `Index::new(name, &columns)` | Defines an index over one or more columns. Chain `.unique()`, `.with_prefix()`, or `.without_prefix()`. |
+| `Index::primary(name, &columns)` | Defines the table's primary key: unique, all columns `NOT NULL`, and marked as a constraint. At most one per table. |
+| `Index::unique_key(name, &columns)` | Defines a unique key constraint: unique like `.unique()`, and marked as a constraint. |
+| `Type` | Column types: `Integer` (`i64`), `Real` (`f64`), `Text`, `Blob`, `Boolean`. |
+| `Value` | `Null`, `Integer`, `Real`, `Boolean`, `Text`, `Blob` (with helpers `Value::text(..)` and `Value::blob(..)`), and `Stored` for out-of-memory BLOBs—either an upload (`Value::upload(uploaded)`) or a read reference (section 4). Two `Real` values are equal if and only if their bit patterns match (`NaN == NaN`, `0.0 != -0.0`). |
+| `Table` | Handle for a table at a specific schema version: `id`, `name`, `columns`, `indexes`, `index_by_id`, `column_id`, `search_reads(index, columns)` (section 5), `entry_value(index)` (section 5), and `choose(&columns)` for `get_of`/`rows_of` (section 4). Cheap to clone. |
+| `Chosen` | A projection of live columns created via `Table::choose`: fails with `NoColumn` for unknown or dropped columns; a column listed twice is returned twice; an empty list checks only row existence. Passing a `Chosen` to a different table or schema fails with `TableChanged`. Call `.by_reference(&columns)` to return large values of those `BLOB` columns as `Value::Stored` references instead of loading them into memory. |
+| `SearchReads` | Returned by `Table::search_reads`: `None`, `AmongOneValue`, or `Every` (section 5). |
+| `Statistics` | Output of `analyze`: `rows()` returns the row count; `values(index)` returns distinct-value counts for the index's first column, first two columns, and so on (one count per column, or `None` if the index was not present during analysis). |
 
-A `Table` is read from one version of the partition. Every call, read or write,
-checks that the table is in the transaction's or view's tree as the handle has it: a
-table dropped since is `NoTable`, and one whose schema has changed since, or whose id
-now names another table, is `TableChanged`. The first call on a table reads its schema;
-the rest compare it.
+#### Handle validation
+
+A `Table` handle reflects the table's schema from the partition version where it was fetched. Every read and write checks that the handle still matches the transaction's or view's tree: if the table has been dropped, the call fails with `NoTable`; if the table's schema changed or its ID now belongs to another table, the call fails with `TableChanged`. The first operation on a table reads its schema; subsequent operations compare against that cached schema.
+
+---
 
 ## 4. Rows and values
 
-- **A row's stored length is at most 1,024 bytes** (`tables::MAX_ROW`): the id, the
-  version, how many columns it was written with, a bit for each column's NULL, and the
-  values. A TEXT or BLOB value over 255
-  bytes (`tables::INLINE_MAX`) is stored in a record of its own, and if the row is
-  still too long its longest strings are moved out too. A row that does not fit with
-  every string moved out is refused `RowTooLong`. In practice that takes about a
-  hundred large INTEGER columns.
-- **A table has at most 4,024 columns over its life**, dropped ones counted, and its
-  smallest row must fit: NULL in each column that allows it, and the shortest value of
-  its type in each NOT NULL column (an INTEGER or a BOOLEAN takes a byte, a REAL 8, an
-  empty string 1). A definition that fails either is refused `BadDefinition`; at most
-  895 NOT NULL BOOLEAN columns, for example.
-- **A large value is read whole** by `get` and `rows`, and in part through `large`, a
-  `Record` that seeks and reads.
-- **A value larger than memory.** `upload` stores a BLOB as it comes, and `Value::upload`
-  makes it a value of any number of rows, for any transaction of the partition, run again
-  after a conflict among them: the row is pointed at the bytes stored, and none is copied.
-  Reading it back, a `Chosen` gives it by reference, and `open_stored` is a `Record` on it,
-  until the transaction writes the row again or ends:
+- **Maximum row size (`tables::MAX_ROW`, 1,024 bytes):** A row's stored entry includes its row ID, version, column count at write time, a NULL bitmap (one bit per column), and the encoded column values. Any `TEXT` or `BLOB` value longer than 255 bytes (`tables::INLINE_MAX`) is stored in its own out-of-line record. If the row still exceeds 1,024 bytes, its longest remaining `TEXT` and `BLOB` values are moved out-of-line as well. If the row still does not fit with all `TEXT` and `BLOB` values moved out, the write fails with `RowTooLong` (in practice, this requires roughly a hundred large `INTEGER` columns).
+- **Column limits:** A table can have at most **4,024 columns** over its entire lifetime, including dropped columns. In addition, the table's smallest possible row must fit within `MAX_ROW`—that is, `NULL` for every nullable column and the shortest possible value for every `NOT NULL` column (1 byte for `INTEGER` or `BOOLEAN`, 8 bytes for `REAL`, 1 byte for an empty `TEXT`/`BLOB`). A definition that violates either rule fails with `BadDefinition` (for example, a table can have at most 895 `NOT NULL` `BOOLEAN` columns).
+- **Scalar encoding sizes:** `INTEGER` takes 1 to 10 bytes (smaller magnitudes use fewer bytes), `REAL` takes 8 bytes, and `BOOLEAN` takes 1 byte.
+- **`NULL` vs. empty string:** `NULL` and `""` are distinct values.
+- **Reading large values:** `get` and `rows` load large values into memory in full. To read a slice of a large value without loading all of it, call `large(&table, row, column)` to obtain a seekable `Record`.
+- **Streaming values larger than memory:** `db.upload()` writes a `BLOB` incrementally without an open transaction and without buffering the full payload in memory. Wrap the finished upload with `Value::upload` to store it in any number of rows across any transactions on the same partition (including retries after a conflict); each row points to the stored blocks directly without copying bytes. To read the value back without loading it into memory, use `Chosen::by_reference` with `get_of` or `rows_of` to obtain a `Value::Stored` reference, then call `open_stored` for a `Record` handle (valid until the transaction modifies that row or ends):
 
   ```rust
   use std::io::Read;
@@ -286,11 +239,8 @@ the rest compare it.
   assert_eq!(first, [7; 4]);
   ```
 
-  It is stored in no column an index names, since an index's values are read whole. An upload
-  never stored is seen by no one, and its blocks stay on disk.
-- **Only the columns chosen.** `get_of` and `rows_of` read a row's values of the columns a
-  `Chosen` names, in that order. The row's entry is read whole, but a value of a column not
-  chosen is passed over, not made a `Value`, and a large one's record is not read:
+  Uploaded values cannot be stored in an indexed column because index operations read indexed values in full. An upload that is never stored in any row is invisible to all transactions, though its blocks remain on disk.
+- **Projected reads (`get_of` and `rows_of`):** Read only the columns specified in a `Chosen` handle, in the specified order. The row's main entry is still read in full, but unchosen columns are skipped without constructing `Value` instances, and out-of-line records for unchosen large values are not read:
 
   ```rust
   let names = users.choose(&["name", "id"])?;
@@ -300,38 +250,41 @@ the rest compare it.
   );
   ```
 
-  A column added since a row was written reads its fill value, as `get` gives it. A
-  `Chosen` holds the schema it was made of: after a change of schema, choose again from
-  the new `Table`.
-- **NULL and the empty string are different values.**
-- **An INTEGER takes 1 to 10 bytes**, small magnitudes fewest; REAL takes 8 and BOOLEAN
-  1.
+  Columns added after a row was written return their fill value, just like `get`. Because a `Chosen` is bound to the schema it was created from, call `choose` again on the new `Table` handle after any schema change.
+
+---
 
 ## 5. Indexes
 
-**The order of values**: NULL first; INTEGER and REAL as numbers (REAL by
-`f64::total_cmp`); BOOLEAN false first; TEXT by the column's collation; BLOB as bytes.
-Rows equal in every column of the index are in row id order.
-`Collations::compare(collation, a, b)` gives that order for two values of one type, TEXT
-by the collation of that name (as bytes with `None`): `None` for two types, for a
-collation the set lacks, or for an upload or a reference. The SQL layer compares values
-with it, so that a comparison and an index agree ([`sql.md`](sql.md), section 5.3).
+### Value ordering
 
-**Two forms of slot.** A slot holds a row id, and in an index with a prefix, 8 bytes of
-the first column's value before it:
+Index keys sort by column in the following order:
 
-| First column | Its index |
+- `NULL` sorts before all non-null values.
+- `INTEGER` and `REAL` sort numerically (`REAL` uses `f64::total_cmp`).
+- `BOOLEAN` sorts `false` before `true`.
+- `TEXT` sorts according to the column's collation.
+- `BLOB` sorts lexicographically by byte value.
+
+Rows that are equal across all indexed columns are ordered by ascending row ID.
+
+`Collations::compare(collation, a, b)` implements this ordering for two values of the same type (using the named collation for `TEXT`, or byte order if `collation` is `None`). It returns `None` if the two values have different types, if the collation is unknown, or if either value is an upload or reference. `db::sql` uses `Collations::compare` so that SQL comparisons match index ordering ([`sql.md`](sql.md), section 5.3).
+
+### Slot formats (prefixed vs. unprefixed)
+
+Every index slot stores a row ID. In a prefixed index, each slot also stores an 8-byte prefix of the first indexed column's value immediately before the row ID:
+
+| First column type | Default slot format and behavior |
 | --- | --- |
-| INTEGER, REAL, BOOLEAN | Has the prefix, which is the whole value, unless `.without_prefix()`. Comparisons need no row: the cheapest index there is. |
-| TEXT | No prefix unless `.with_prefix()`, which gives the collation's prefix (for `"binary"` the first 8 bytes, for `"nocase"` the first 8 in ASCII lower case). |
-| BLOB | No prefix unless `.with_prefix()`: the first 8 bytes. |
+| `INTEGER`, `REAL`, `BOOLEAN` | **Prefixed** by default (disable with `.without_prefix()`). The 8-byte prefix encodes the entire value, so single-column comparisons need no row reads—the cheapest index form. |
+| `TEXT` | **Unprefixed** by default (enable with `.with_prefix()`). Uses the collation's prefix function (first 8 bytes for `"binary"`, first 8 ASCII-lowercased bytes for `"nocase"`). |
+| `BLOB` | **Unprefixed** by default (enable with `.with_prefix()`). Stores the first 8 bytes. |
 
-Without a prefix, every comparison of a search reads a row, and a search of a million
-rows makes about 20. Give TEXT whose values differ in their first 8 bytes a prefix.
-TEXT whose values share their first 8 bytes (`U0000000001`, `U0000000002`) gains
-nothing from one.
+Without a prefix, every binary-search step reads a row from the table—about 20 row reads per lookup on a 1,000,000-row table. Enable `.with_prefix()` on `TEXT` columns whose values diverge within the first 8 bytes; omit it when values share a common 8-byte prefix (such as `U0000000001` and `U0000000002`), where a prefix provides no benefit.
 
-**Reads.** A key is the values of the index's first columns, one or more:
+### Range reads
+
+A search key provides values for a leading prefix of the index's columns (one or more columns):
 
 ```rust
 use std::ops::Bound;
@@ -347,32 +300,22 @@ let ids: Vec<u64> = view
     .collect::<Result<_, _>>()?;
 ```
 
-`Included(k)` as the start begins at the first row holding `k`, and `Excluded(k)` after
-the last; as the end, `Included(k)` ends after the last row holding `k`, and
-`Excluded(k)` before the first. `index_from(t, i, &k)` is `Included(k)` to the end, and
-an empty key is every row. `index_range_rev` takes the same bounds with the same
-meaning and gives the same ids last to first, rows that tie in the index's columns in
-descending row id order: for the last rows of a range it reads one piece, where
-`index_range` would read every slot before them.
+- **Start bound:** `Included(k)` begins at the first row matching `k`; `Excluded(k)` begins after the last row matching `k`.
+- **End bound:** `Included(k)` ends after the last row matching `k`; `Excluded(k)` ends before the first row matching `k`.
+- **`index_from(t, i, &k)`** is shorthand for `Included(k)` to `Unbounded`. An empty key matches every row in the index.
+- **`index_range_rev`** accepts the same bounds with the same semantics and yields row IDs in reverse order (with ties ordered by descending row ID). Reading the last rows of a range fetches only a single 4,096-byte chunk, whereas `index_range` would scan every preceding slot.
 
-**A count of a range.** `index_count(t, i, from, to)` takes the same bounds and answers
-how many ids `index_range` would give, without reading them: one search for each bounded
-end (none for `Unbounded`), and the difference of the two positions. Bounds that cross
-count 0. A search compares slots with the key, and reads a slot's row where its prefix
-does not decide: never for an index whose one column is INTEGER, REAL or BOOLEAN with a
-prefix and a key that is not NULL; otherwise the rows its last turns compare with (TEXT
-past 8 bytes, a key of several columns, a NULL). With the cache of probed rows on, a
-read of the same range then finds those rows there. A count is a read: it writes
-nothing and the commit carries nothing of it.
+### Range counts
 
-**An entry's first value.** `index_entries(t, i, from, to)` gives what `index_range`
-gives, each id with the value of the index's first column where its slot's prefix is the
-whole value, and reads no row for an entry (the searches of its bounds read rows as
-`index_count`'s do): in an index with a prefix whose first column is INTEGER, REAL or
-BOOLEAN (`t.entry_value(i)` says so). Three values share the prefix of all zeros
-with NULL: the lowest INTEGER and one REAL (a NaN), whose entries give `None`, so that
-the row says which; on BOOLEAN all zeros is always NULL. Any other index gives `None` for
-every entry. `index_entries_rev` gives the same last to first:
+`index_count(t, i, from, to)` accepts the same bounds as `index_range` and returns the number of matching row IDs without scanning intermediate slots. It performs at most two binary searches (one per bounded endpoint; none for `Unbounded`) and subtracts their positions. Crossing bounds return `0`.
+
+During each endpoint search, the index reads a slot's row only when the slot prefix cannot decide the comparison: never for a single-column prefixed `INTEGER`, `REAL`, or `BOOLEAN` index with a non-`NULL` key, and otherwise only for the rows probed in the final steps (for example, `TEXT` strings that match in their first 8 bytes, multi-column keys, or `NULL`). When the probed-row cache is enabled, a subsequent `index_range` over the same bounds reuses those cached rows. `index_count` is a read-only operation and records nothing in the transaction's commit log.
+
+### An entry's first value
+
+`index_entries(t, i, from, to)` and `index_entries_rev(t, i, from, to)` return the same row IDs as `index_range` and `index_range_rev`, paired with `Option<Value>` for the index's first column whenever the slot prefix encodes the full value—reading no rows for the yielded entries (endpoint searches still read rows as in `index_count`).
+
+This is available on prefixed indexes whose first column is `INTEGER`, `REAL`, or `BOOLEAN` (`table.entry_value(index)` returns `true` for these indexes). Because `NULL`, the minimum `INTEGER` (`i64::MIN`), and one `REAL` NaN all share the all-zeros prefix, `INTEGER` and `REAL` entries with an all-zeros prefix return `None` so callers can read the row to distinguish them; on `BOOLEAN`, all zeros is always `NULL`. All other indexes return `None` for every entry.
 
 ```rust
 // The users whose `id` is 5 or more, each row id with its `id`, no row read for one.
@@ -382,48 +325,39 @@ let ids: Vec<(u64, Option<Value>)> = view
 assert_eq!(ids, [(ann, Some(Value::Integer(7)))]);
 ```
 
-**What a search reads.** `table.search_reads(index, columns)` says, from the index's
-stored definition, which rows a search of a key of its first `columns` columns reads, by
-the rules above: `SearchReads::None` for an empty key, or in an index with a prefix whose
-first column is INTEGER, REAL or BOOLEAN for a key of that column alone (the prefix
-settles every comparison); `AmongOneValue` in an index with a prefix and a key past its
-first column, or a TEXT or BLOB first column (a row at each step among the slots whose
-prefixes are the key's, about those of one value of the first column); and `Every` in an
-index without a prefix (a row at every step, about `log2` of the index's length). `None`
-for an index the table lacks. A key whose first value is a NULL or the lowest INTEGER,
-whose prefix is all zeros, reads rows where this says none. The SQL layer prices a search
-by it ([`sql.md`](sql.md), section 4).
+### Estimating row reads during searches
 
-**Statistics.** `analyze(t)` reads every row of the table once, as the transaction sees
-it, and keeps in a record of the table's own its rows and, for each index the handle can
-open, how many values its first column has, its first two together, and so on: two
-keys are one value where the index's order makes them equal (TEXT by the column's
-collation, a NULL equal to a NULL). Each number is at least the one before it and at most
-the rows; all are 0 for an empty table. An index whose collation the handle lacks gets
-none. The analysis holds every row's values in the columns an index names in memory, large
-values among them, for the length of the call. **Statistics age**: no insert, update or
-delete writes them, and a change of schema leaves them (an index built since has none
-until the table is analysed again, and a dropped one's are left out when read), so they are
-as the last analysis left them; `drop_table` takes them with the table. The SQL layer's
-`ANALYZE` runs this, and its planner reads them ([`sql.md`](sql.md)). The commit carries an
-entry for the record, and the merge never refuses over it (section 8).
+`table.search_reads(index, columns)` reports, from the index's definition, which rows a search using a key of the first `columns` columns will read:
 
-**An index's name is unique in the partition**, not only in its table: `create_table`,
-`load_table` and `create_index` refuse a name any index has (`IndexExists`), before
-they change anything. `index_table(name)` finds the table that has an index, and
-`index_names()` gives every index's name. Names are matched byte for byte.
+- **`SearchReads::None`:** Empty key, or a 1-column key on a prefixed `INTEGER`, `REAL`, or `BOOLEAN` index (the prefix settles every comparison). *Caveat:* a key whose first value is `NULL` or `i64::MIN` (all-zeros prefix) still reads rows despite this return value.
+- **`SearchReads::AmongOneValue`:** Prefixed index with a multi-column key, or with a `TEXT` or `BLOB` first column (reads a row at each search step among slots sharing the target prefix—roughly the rows sharing one value of the first column).
+- **`SearchReads::Every`:** Unprefixed index (reads a row at every search step, roughly `log2` of the index length).
+- **`None` (outer `Option`):** The table has no index with that name.
 
-**The constraint mark.** `is_constraint()` says that a key constraint made the index:
-true for `Index::primary` and `Index::unique_key`, false for an index made unique with
-`.unique()`. The model enforces nothing by it, and `drop_index` drops a marked index as
-any other; the SQL layer refuses `DROP INDEX` of one ([`sql.md`](sql.md)).
+The SQL planner uses `search_reads` to cost index lookups ([`sql.md`](sql.md), section 4).
 
-**Unique keys** are checked at each call against the transaction's tree, and again in
-the merge against the head. Make changes in an order that keeps them at each call: to
-swap two rows' keys, move one to a free key first.
+### Statistics
 
-**Collations** are found by name in the handle's `Collations`, and the partition
-servers must have the same set, since the merge keeps indexes in order with them:
+`analyze(&table)` scans every row of the table once (as visible to the transaction) and stores a statistics record for the table containing:
+
+- the total row count, and
+- for each index the handle can open, the number of distinct values of its first column, its first two columns combined, and so on.
+
+Two keys count as the same value if they compare equal under the index's ordering (`TEXT` by column collation, and `NULL` equal to `NULL`). Each count is greater than or equal to the preceding column's count and at most the row count; all counts are `0` for an empty table. Indexes whose collation is missing from the handle are skipped.
+
+During `analyze`, every row's values for all indexed columns (including large values) are held in memory.
+
+**Statistics age over time:** Inserts, updates, deletes, and schema changes do not update statistics. An index created after the last analysis has no statistics until `analyze` is run again, and entries for dropped indexes are ignored when read. `drop_table` removes the statistics record along with the table. `db::sql`'s `ANALYZE` runs this call and its planner reads the stored statistics ([`sql.md`](sql.md)). Commits log an entry for the statistics record, and merges never reject a commit over statistics (section 8).
+
+### Index naming, constraints, and unique keys
+
+- **Partition-wide unique names:** Index names must be unique across the entire partition, not just within a single table. `create_table`, `load_table`, and `create_index` reject duplicate names with `IndexExists` before making any edits. Use `index_table(name)` to find the table owning an index and `index_names()` to list all index names. Names are matched byte-for-byte.
+- **Constraint marker:** `Index::is_constraint()` returns `true` for `Index::primary` and `Index::unique_key`, and `false` for indexes made unique with `.unique()`. The `tables` model itself does not enforce any special behavior for this flag (`drop_index` drops constraint-marked indexes like any other), but `db::sql` refuses `DROP INDEX` on marked indexes ([`sql.md`](sql.md)).
+- **Unique keys:** Uniqueness is checked on each write call against the transaction's tree, and re-checked during merge against the head. When using single-row `update` calls, order edits so uniqueness holds after every call (for example, to swap two rows' keys, move one row to a free key first; or use `update_rows`, which validates uniqueness against the batch's final state).
+
+### Collations
+
+Collations are looked up by name in the handle's `Collations` set. Partition servers must be configured with the exact same `Collations` set, because merges use collations to maintain index order:
 
 ```rust
 use db::model::tables::Collations;
@@ -435,40 +369,22 @@ tables::register_with(&mut config.registry, collations.clone());
 let db = tables::Db::with_collations(&partition, collations)?;
 ```
 
-`tables::register_with` registers the merge function, `tables::Tables`, with a set of
-collations. To set it up further, build it and register it yourself:
-`Tables::new(collations).with_probe_cache(true).register(&mut config.registry)` gives
-each merge a cache of probed rows (section 9).
+`tables::register_with` registers the `tables::Tables` merge function with the given collations. For additional server-side configuration, construct and register `Tables` directly—for example, `Tables::new(collations).with_probe_cache(true).register(&mut config.registry)` enables a probed-row cache during merges (section 9).
 
-`Collations::with_prefix(name, order, prefix)` adds one with a prefix function, whose
-results must order as the strings do. A collation's order, and its prefix, must never
-change once an index uses it: nothing can check it, and an index sorted one way and
-searched another gives wrong answers. A handle or a server without a collation an index
-uses refuses to use the index (`NoCollation`, or a conflict with no detail).
+- **Custom prefix functions:** `Collations::with_prefix(name, order, prefix)` registers a collation with a prefix function whose byte order must be consistent with `order`. **Never change a collation's ordering or prefix function once an index uses it:** this cannot be detected automatically, and searching an index sorted under a different order yields wrong results. If a handle or server lacks a collation required by an index, operations on that index fail (`NoCollation` on the client, or a conflict with no detail during merge).
+- **Direct string comparison:** `Collations::compare_text(name, a, b)` compares two `&str` values under the named collation without wrapping them in `Value`, returning `None` if the collation is not registered.
+- **Stem end functions (for `LIKE`):** An optional end function allows `db::sql` to convert a `LIKE` pattern's literal prefix (*stem*, the characters before the first wildcard) into a single index range scan ([`sql.md`](sql.md), section 4):
+  - `.with_stem_end(name, f)` attaches an end function to a collation already registered under `name` (panics if `name` is not in the set).
+  - `stem_end(name, stem)` returns `Some(Some(end))`, `Some(None)` if the stem has no upper bound, or `None` if `name` is unknown or has no end function.
+  - **Contract (unchecked; the collation author's responsibility):** A string *begins with* a stem if its leading characters each compare equal to the corresponding stem character as single-character strings under the collation. Every string that begins with `stem` must sort `>= stem` and `< f(stem)` (when `f(stem)` returns `Some`), with `None` meaning no string sorts above all matching strings. The range may include extra non-matching strings, but must never omit a matching string.
+  - **Built-in end functions:** `"binary"` increments the stem's last character to the next Unicode scalar value (skipping surrogate code points) and drops trailing `U+10FFFF` characters to increment the preceding character. `"nocase"` applies the same rule to the ASCII-lowercased stem, which can include a few extra strings (for example, the range for `@` includes strings starting with `[` through `` ` ``).
+  - Collations added with `with` or `with_prefix` have no end function by default, so `LIKE` queries on those columns fall back to row filtering.
 
-`Collations::compare_text(name, a, b)` gives a collation's order of two strings, as
-`compare` does for two TEXT values, without the values (`None` for a name the set
-lacks). **An end function**, optional as the prefix function is, lets the SQL layer read
-a `LIKE` pattern's stem, its characters before the first wildcard, as one range of an
-index ([`sql.md`](sql.md), section 4): `.with_stem_end(name, f)` gives the collation
-already under `name` one (it panics if the set lacks the name), and `stem_end(name,
-stem)` reads it: `Some(Some(end))`, `Some(None)` for a stem with no end, `None` for a
-collation with no end function or a name the set lacks. Its contract is the collation's author's to keep, and
-nothing can check it: a string *begins with* a stem when its first characters are each
-equal to the stem's, compared as strings of one character in the collation; every
-string that begins with the stem must be at or above it in the collation's order, and
-below `f(stem)` where that gives a string (`None` saying no string is above them all).
-The range may hold other strings; it may lose none. `"binary"`'s steps the stem's last
-character to the next code point, the surrogates passed over, and drops a last U+10FFFF
-to step the one before; `"nocase"`'s does the same to the stem in ASCII lower case, so
-its range can hold a few strings more (that of `@` holds those that begin with `[` to
-`` ` ``). `with` and `with_prefix` leave a collation with no end function, so a `LIKE`
-on a column of it runs by its filter alone.
+---
 
-## 6. Changing a schema
+## 6. Schema changes
 
-Four calls on a transaction change a table's schema. Each returns the table's new
-`Table`, and the handle given is refused from then on (`TableChanged`):
+Four methods on `Tx` alter an existing table's schema. Each returns the table's new `Table` handle; the previous handle becomes invalid immediately and any further use fails with `TableChanged`:
 
 ```rust
 let mut tx = db.begin()?;
@@ -481,150 +397,103 @@ let users = tx.drop_column(&users, "photo")?;
 tx.commit()?;
 ```
 
-Through SQL, `ALTER TABLE ... ADD [COLUMN]` runs `add_column`, its `DEFAULT` the fill
-value, and `ALTER TABLE ... DROP [COLUMN]` runs `drop_column` ([`sql.md`](sql.md),
-section 4).
+In SQL, `ALTER TABLE ... ADD [COLUMN]` invokes `add_column` (using `DEFAULT` as the fill value), and `ALTER TABLE ... DROP [COLUMN]` invokes `drop_column` ([`sql.md`](sql.md), section 4).
 
-- **No row is written.** Each row says how many columns it was written with. A column
-  added later reads, in a row written before it, its **fill value**: what
-  `add_column` was given, kept in the schema and never changed. `Value::Null` gives
-  none, and the column reads NULL there; a NOT NULL column needs one. A fill value is
-  not a default: `insert` still takes a value for every column. A TEXT or BLOB fill
-  value is at most 255 bytes. A row written again holds the fill value itself.
-- **A dropped column keeps its place** for the life of the table, so the 4,024 columns
-  of section 4 count every column ever added. Its name can be given to a new column.
-  Its values stay in each row, and its large values' records with them, until the row
-  is next written or deleted: dropping a column writes nothing of the rows, and frees
-  nothing.
-- **A column an index names cannot be dropped** (`ColumnInUse`): drop the index first.
-  The last column cannot be dropped.
-- **Building an index is the client's cost.** `create_index` reads every row of the
-  transaction's tree and sorts the keys in memory; a unique key the rows break is
-  refused (`Duplicate`). The merge takes the index whole if nobody wrote the table
-  meanwhile, and otherwise brings it in line with the rows other commits wrote since
-  the transaction began (the *catch-up*).
-- **A transaction that builds an index on a table it did not create writes no rows of
-  that table**, before the build or after: the second call is refused
-  `BuildWithRows`. Write the rows in another transaction. A table created in the same
-  transaction takes rows and builds alike.
-- **Every change of schema conflicts with every other**, on any table: a
-  `create_table`, `load_table`, `drop_table` or any of the four calls, committed since
-  a transaction began, makes its own change of schema a serialization failure of the
-  catalog (`Rejection::Serialization { table: 0, .. }`), or, for a `drop_table` of a table
-  that was altered or dropped, of that table (row 0). Run it again.
-- **A transaction that wrote rows of a table whose schema changed since it began** is a
-  serialization failure of the table (row 0). Run again, it must fetch the table again:
-  its old `Table` is refused at the first call (`TableChanged`), which is not a
-  rejection and is not worth another attempt.
+### Rules and behavior
 
-**The catch-up's limits.** The merge reads the log of each entry committed since the
-build's transaction began, to find the rows they changed, and fixes only those: two
-row reads and up to two index searches each. A build is a serialization failure of its
-table, with nothing committed, if more than 4,096 entries were committed meanwhile, or
-the rows they changed are more than 512 for an index with a prefix in its slots or 32
-for one without (`tables::CATCH_UP_ROWS`, `CATCH_UP_ROWS_PLAIN`, and the partition
-server's `max_between`). The limits are the whole commit's: indexes built in one
-transaction, on one table or several, share them, each changed row spending 1/512 of
-them in an index with a prefix and 1/32 in one without. And the merge reads at most
-16 MiB of those entries' logs (`tables::CATCH_UP_LOG_BYTES`), whatever tables they
-wrote: a commit meanwhile that wrote many rows of any table can make a build fail. So can a
-value over 64 MiB stored meanwhile in an indexed column, for which the build run again is refused
-(`TooLongToIndex`). A build that keeps losing on a busy table has no other way
-through yet: build it when the table is quiet, or with a prefix. Each try is a whole
-build again, and a base more than an hour old is refused `BaseTooOld` whatever the
-catch-up does.
+- **No rows are rewritten on `add_column`:** Every stored row records how many columns existed when it was written. When a column added later is read from an older row, it returns the column's **fill value**—the value passed to `add_column`, stored immutably in the schema. Passing `Value::Null` specifies no fill value (older rows read as `NULL`); `NOT NULL` columns require a non-null fill value. A fill value is not a default value: `insert` still requires an explicit value for every column. `TEXT` and `BLOB` fill values are limited to 255 bytes. Rewriting a row persists the fill value directly into that row.
+- **Dropped columns keep their slots:** A dropped column's slot is never reclaimed and continues to count toward the 4,024-column limit (section 4). Its name may be reused for a new column. Its existing values—and any out-of-line large-value records—remain on disk until each row is next updated or deleted; `drop_column` neither rewrites rows nor frees space.
+- **Drop constraints:** A column referenced by an index cannot be dropped (`ColumnInUse`); drop the index first. The table's last remaining live column cannot be dropped.
+- **Client-side index builds:** `create_index` scans every row in the transaction's tree and sorts the keys in memory; a duplicate key in a unique index fails with `Duplicate`. At commit time, the merge adopts the built index wholesale if no other commit modified the table meanwhile; otherwise it brings the index up to date with rows modified since the transaction's base (*catch-up*).
+- **No mixing index builds with row writes:** A transaction that builds an index on a pre-existing table cannot write rows to that table either before or after `create_index`; the second call fails with `BuildWithRows`. Perform row writes in a separate transaction. A table created in the same transaction permits both row writes and index builds.
+- **Schema-change serialization:** Every schema change (`create_table`, `load_table`, `drop_table`, or any of the four alter calls) conflicts with any other schema change committed on any table since the transaction began, resulting in a catalog serialization failure (`Rejection::Serialization { table: 0, .. }`)—or, for a `drop_table` of a table that was concurrently altered or dropped, a serialization failure on that table (`row: 0`). Retry the transaction.
+- **Row writes vs. schema changes:** A transaction that modifies rows of a table whose schema changed since it began fails with a serialization failure on that table (`row: 0`). When retrying, re-fetch the `Table` handle inside the new transaction; reusing the old handle fails immediately with `TableChanged` (which is not a commit rejection and should not be retried with the same handle).
 
-Both begin from the same head; A commits first, then B:
+### Catch-up limits
 
-| A does | B does | B's commit |
+When catching up a newly built index, the merge reads the commit logs of all entries committed since the build transaction's base to find modified rows and updates only those entries (costing 2 row reads and up to 2 index searches per changed row).
+
+A build fails with a table serialization failure (committing nothing) if any of the following limits is exceeded:
+
+- **Intervening commits:** More than 4,096 entries were committed since the base (controlled by the partition server's `max_between`).
+- **Changed rows:** More than 512 changed rows for a prefixed index (`tables::CATCH_UP_ROWS`) or 32 for an unprefixed index (`tables::CATCH_UP_ROWS_PLAIN`). This budget is shared across all indexes built in a single transaction (on one or multiple tables): each changed row consumes `1/512` of the budget for a prefixed index and `1/32` for an unprefixed index.
+- **Log bytes read:** Intervening commit logs exceed 16 MiB total (`tables::CATCH_UP_LOG_BYTES`) across all tables. A large concurrent commit on an unrelated table can therefore cause a build to fail.
+- **Oversized indexed value:** A concurrent commit wrote a value larger than 64 MiB into an indexed column (retrying the build then fails with `TooLongToIndex`).
+
+There is currently no fallback for a build that repeatedly fails catch-up on a busy table: build the index when write traffic is quiet, or use a prefixed index. Each retry rebuilds the index from scratch, and any base older than one hour fails with `BaseTooOld` regardless of catch-up.
+
+### Concurrent schema-change outcomes
+
+Both transactions start from the same head; **A** commits first, then **B**:
+
+| Transaction A | Transaction B | Result for B's commit |
 | --- | --- | --- |
-| Adds a column to `t` | Inserts into `t` | Serialization failure, table `t`; run again with the table fetched again, it goes through |
+| Adds a column to `t` | Inserts into `t` | Serialization failure on table `t`; retry after re-fetching `t` |
 | Inserts into `t` | Adds a column to `t` | Merged; A's row reads the fill value |
-| Inserts into `t` | Drops a column or an index of `t` | Merged |
-| Inserts into `u` | Builds an index on `t` | Merged; the index is taken whole |
-| Inserts, updates or deletes rows of `t` | Builds an index on `t` | Merged; the index is caught up |
-| Inserts a row with a key another row has | Builds a unique index on that key | Constraint violation, the index and A's row |
-| Writes more rows of `t` than the limit | Builds an index on `t` | Serialization failure, table `t` |
-| Builds an index on `t` | Inserts into `t` | Serialization failure, table `t` |
-| Creates `x`, drops a table, or alters any table | Alters `t`, or creates or drops a table | Serialization failure, the catalog (a drop of `t` after an alter or a drop of `t`: table `t`) |
-| Builds index `i` on `t` | Builds index `i` on `u` | Serialization failure, the catalog; run again, `IndexExists` |
-| Alters `t` | Leases ids of `t` | Merged |
+| Inserts into `t` | Drops a column or index of `t` | Merged |
+| Inserts into `u` | Builds an index on `t` | Merged; the index is adopted wholesale |
+| Inserts, updates, or deletes rows of `t` | Builds an index on `t` | Merged; the index is caught up |
+| Inserts a row with a key another row already has | Builds a unique index on that key | Constraint violation (names the index and A's row) |
+| Writes more rows of `t` than the catch-up limit | Builds an index on `t` | Serialization failure on table `t` |
+| Builds an index on `t` | Inserts into `t` | Serialization failure on table `t` |
+| Creates `x`, drops a table, or alters any table | Alters `t`, or creates or drops a table | Serialization failure on the catalog (or on table `t` if B drops `t` after A altered or dropped `t`) |
+| Builds index `i` on `t` | Builds index `i` on `u` | Serialization failure on the catalog; retrying fails with `IndexExists` |
+| Alters `t` | Leases row IDs for `t` | Merged |
 
-## 7. Row ids
+---
 
-An insert takes its id from the handle's cache. When the cache is empty, the insert
-first **leases** a run of 256 ids, in a commit of its own that moves the head; the
-transaction's own commit is then merged after it, which costs little when nobody else
-wrote its tables (section 8).
+## 7. Row IDs
 
-- **Ids are unique and never used again, not dense**: ids left in a cache when the
-  process stops, or taken by a transaction that was dropped, are skipped.
-- **`db.reserve_ids(&table, n)`** leases ahead of time, for a transaction that should be
-  accepted on the head.
-- **A table created in a transaction** takes ids from its own counter until it is
-  committed, with no lease.
-- **`insert_rows`** takes all its ids after its checks; when the cache runs out part
-  way, one lease of the larger of 256 and the ids still lacking fills it, so a batch
-  makes one lease commit at most, unless another user of the handle's cache takes ids
-  meanwhile. A refused batch takes no id: if the lease fails (`LeaseInDoubt` among
-  others), the ids it took go back to the cache.
-- **`load_table`** fills a new table in one call, writing the records whole, sorted in
-  memory: 4 to 8 seconds a table of a million rows on the second machine, where
-  inserts one by one into an index without a prefix would take hours. It holds every
-  row's stored entry and its index keys in memory until it is done.
+`insert` allocates row IDs from the `Db` handle's cache. When the cache is empty, `insert` first **leases** a block of 256 IDs (`LEASE_IDS`) in a separate commit that advances the partition head. The caller's transaction is then merged onto the new head, which is inexpensive when no other writer modified its tables (section 8).
 
-## 8. Commits at the same time
+- **Unique, never reused, not dense:** Row IDs left unused in a cache when a process exits, or allocated by a transaction that is dropped without committing, are permanently skipped.
+- **Pre-leasing (`db.reserve_ids(&table, n)`):** Leases IDs in advance so a subsequent transaction can commit directly on the head without triggering a merge.
+- **Newly created tables:** A table created within a transaction allocates row IDs from its own counter until committed, requiring no lease.
+- **Batch allocation (`insert_rows`):** Allocates all IDs after validating the batch. If the cache runs out partway through, a single lease of `max(256, remaining_needed)` refills it—so a batch performs at most one lease commit unless another caller sharing the handle's cache consumes IDs concurrently. A rejected batch consumes no IDs; if a lease fails (for example, with `LeaseInDoubt`), any IDs already taken from the cache are returned to it.
+- **Bulk loading (`load_table`):** Populates a new table in a single call, sorting and writing records in memory without per-row index searches. On the benchmark laptop, loading 1,000,000 rows takes 4 to 8 seconds, compared to hours for one-by-one inserts into an unprefixed index. `load_table` holds every row's encoded entry and all index keys in memory until it finishes.
 
-A commit built on the head is accepted. Otherwise the merge replays what it did on the
-head, table by table:
+---
 
-- **A table the head left alone is taken whole**, with no row read.
-- **A table the head also wrote is merged row by row**: each row the commit wrote must
-  still have the version it read (or still be absent, for an insert), and each unique
-  key it wrote must be free on the head.
-- **Creating and dropping tables** go through only if no other commit changed the
-  catalog or any schema meanwhile, and a drop only if nobody wrote the table. Changes
-  of schema are in section 6.
+## 8. Concurrent commits
 
-Both begin from the same head; A commits first, then B:
+A commit built on the current head is accepted directly. Otherwise, the merge function replays its changes onto the head, table by table:
 
-| A does | B does | B's commit |
+- **Tables untouched on the head** are adopted wholesale without reading individual rows.
+- **Tables modified on the head** are merged row by row: every row written by the commit must still have the version the transaction read (or still not exist, for an insert), and every written unique key must still be free on the head.
+- **Catalog changes:** `create_table` and `drop_table` succeed only if no other commit modified the catalog or any schema meanwhile; `drop_table` also requires that no other commit modified the dropped table. Schema-change rules are detailed in section 6.
+
+### Concurrent commit outcomes
+
+Both transactions start from the same head; **A** commits first, then **B**:
+
+| Transaction A | Transaction B | Result for B's commit |
 | --- | --- | --- |
 | Inserts into `t` | Inserts into `t` | Merged |
-| Inserts into `t` | Inserts into `u` | Merged, whole |
+| Inserts into `t` | Inserts into `u` | Merged (wholesale) |
 | Updates row 1 | Updates row 2 | Merged |
-| Updates row 1 | Updates row 1, another column | Serialization failure, row 1 |
-| Updates row 1, then back in a later commit | Updates row 1 | Serialization failure, row 1 |
+| Updates row 1 | Updates row 1 (different column) | Serialization failure, row 1 |
+| Updates row 1, then reverts it in a later commit | Updates row 1 | Serialization failure, row 1 |
 | Deletes row 1 | Updates row 1 | Serialization failure, row 1 |
 | Inserts unique key `k` | Inserts unique key `k` | Constraint violation |
-| Deletes the row with key `k` | Inserts a row with key `k` | Refused at B's `insert`: B's tree still has A's row |
-| Updates row 1 | Only reads row 1, updates row 2 | Merged: reads are not checked |
-| Creates table `x` | Creates table `y` | Serialization failure; run again, it goes through |
+| Deletes the row with key `k` | Inserts a row with key `k` | Rejected at B's `insert` (B's tree still sees A's row) |
+| Updates row 1 | Reads row 1, updates row 2 | Merged (reads are not checked) |
+| Creates table `x` | Creates table `y` | Serialization failure; succeeds on retry |
 | Creates table `x` | Inserts into `t` | Merged |
 | Drops `t` | Inserts into `t` | Serialization failure |
-| Inserts into `t` | Analyses `t` | Merged: B's statistics taken, of the rows B saw |
-| Analyses `t` | Analyses `t` | Merged: A's statistics stay, and B's entry is dropped |
-| Drops `t` | Analyses `t` | Merged: nothing of B's analysis is kept |
+| Inserts into `t` | Analyzes `t` | Merged; B's statistics (from the rows B saw) are kept |
+| Analyzes `t` | Analyzes `t` | Merged; A's statistics are kept and B's statistics entry is dropped |
+| Drops `t` | Analyzes `t` | Merged; B's statistics entry is discarded |
 
-The merge never refuses over statistics: a statistic is a guess either way, and B's is
-taken where the head left the table's record as B's base had it, a table created and
-analysed in one transaction among them.
+Merges never reject a commit over statistics: because statistics are approximations, B's statistics are kept whenever the head left that table's statistics record unchanged from B's base (including when a table is created and analyzed in the same transaction).
 
-A rejection is `Error::Rejected` with `CommitRejection::Conflict(detail)`;
-`tables::Rejection::of(&err)` reads it:
+### Rejections and retry loops
 
-- `Rejection::Serialization { table, row }`: another commit wrote what this one relied
-  on (the row; the table itself if `row` is 0; the catalog if `table` is 0). Running
-  the transaction again on the new head can cure it.
-- `Rejection::Constraint { table, index, row }`: a unique index holds the key this
-  commit wrote for `row`, for another row. Running it again gives it again.
-  `Table::index_by_id(index)` is that index's definition, with its name.
+A commit rejection is returned as `Error::Rejected` containing `CommitRejection::Conflict(detail)`. Decode it with `tables::Rejection::of(&err)` (or `Rejection::decode(&detail)`):
 
-`Rejection::decode(&detail)` reads a detail on its own.
+- **`Rejection::Serialization { table, row }`:** Another commit modified state that this transaction relied on—the specific row, the table itself if `row == 0`, or the catalog if `table == 0`. Retrying the transaction on the new head can resolve it.
+- **`Rejection::Constraint { table, index, row }`:** A unique index on the head already holds the key written for `row` on another row. Retrying will fail again. Use `Table::index_by_id(index)` to retrieve the index's definition and name.
 
-**`tables::worth_another_attempt(&reason)`**, not the model library's, decides a
-commit loop: yes for a serialization failure, `BaseTooOld` and `Stale`, no for a
-constraint violation.
+Use **`tables::worth_another_attempt(&reason)`**—not `model::worth_another_attempt`—to decide whether to retry in a commit loop. It returns `true` for serialization failures, `BaseTooOld`, and `Stale`, and `false` for constraint violations:
 
 ```rust
 use db::magoi::Head;
@@ -657,126 +526,97 @@ fn with_retries<T>(
 }
 ```
 
-A commit in doubt is resumed, never run again, as [`transactions.md`](transactions.md)
-says. A lease that ends in doubt is made again (a run of ids is wasted, nothing
-more); an insert whose lease is still in doubt at its last attempt fails
-`tables::Error::LeaseInDoubt`, and nothing of the transaction was sent, so it can be
-run again.
+### Commits in doubt and merge throughput
 
-**The merge runs on the partition's one worker, one commit at a time.** On the second
-machine, with syncing on, one writer committed about 87 changes a second; four and
-eight writers on one table of 100,000 rows, almost every commit merged, 56 to 63
-between them. A commit too large to merge within the worker's time limit (30 seconds) ends in
-doubt instead of being added.
+- **Commits in doubt:** Always resume an `InDoubt` commit via `partition().resume(pending)`; never re-run it ([`transactions.md`](transactions.md)).
+- **Leases in doubt:** If a row-ID lease ends in doubt, the handle automatically issues a new lease (wasting at most one block of IDs). If the final lease attempt still ends in doubt, the insert fails with `tables::Error::LeaseInDoubt`; nothing from the caller's transaction was sent, so the transaction can be retried safely.
+- **Merge throughput and timeout:** Merges run serially on the partition's single worker thread, one commit at a time. On the benchmark laptop with fsync enabled, a single writer committed ~87 changes/second, and 4 to 8 concurrent writers on a single 100,000-row table (with nearly every commit merging) achieved 56 to 63 commits/second combined. A commit too large to merge within the worker's 30-second time limit ends in doubt rather than being committed.
 
-## 9. What a call costs
+---
 
-Measured on the second machine (an older laptop), with the default settings (a 16 MiB
-block client cache, a 64 MiB tree memory budget) and syncing on, medians; a range is
-the spread of four runs, given where they differ by more than a tenth:
+## 9. Performance and costs
 
-| Call | 10,000 rows | 100,000 | 1,000,000 |
+All measurements below were taken on an older laptop ("the second machine") with default settings (16 MiB block client cache, 64 MiB tree memory budget) and fsync enabled. Values are medians; ranges show the spread across four runs whenever they differed by more than 10%.
+
+### Core operations
+
+| Operation | 10,000 rows | 100,000 rows | 1,000,000 rows |
 | --- | --- | --- | --- |
-| A row by id | 16 to 43 µs | 30 µs | 0.60 to 0.67 ms |
-| An insert, no index | 46 to 65 µs | 24 to 99 µs | 135 µs |
-| An index read, INTEGER with its prefix | 12 to 54 µs | 21 to 87 µs | 170 µs |
-| An index read, TEXT with a prefix | 33 to 141 µs | 215 µs | 1.2 to 5.3 ms |
-| An index read, TEXT without | 290 µs | 470 µs | 46 to 51 ms |
-| An insert into an INTEGER index with its prefix | 61 to 83 µs | 85 to 130 µs | 290 to 325 µs |
-| An insert into a TEXT index without a prefix | 240 µs | 425 µs | 15 to 51 ms |
-| A commit of one insert | 6 to 7 ms | 7 to 8 ms | 17 ms |
+| Row lookup by ID | 16–43 µs | 30 µs | 0.60–0.67 ms |
+| Insert (no index) | 46–65 µs | 24–99 µs | 135 µs |
+| Index read (`INTEGER`, prefixed) | 12–54 µs | 21–87 µs | 170 µs |
+| Index read (`TEXT`, prefixed) | 33–141 µs | 215 µs | 1.2–5.3 ms |
+| Index read (`TEXT`, unprefixed) | 290 µs | 470 µs | 46–51 ms |
+| Insert into `INTEGER` index (prefixed) | 61–83 µs | 85–130 µs | 290–325 µs |
+| Insert into `TEXT` index (unprefixed) | 240 µs | 425 µs | 15–51 ms |
+| Commit of one insert | 6–7 ms | 7–8 ms | 17 ms |
 
-The cheapest calls vary from run to run by up to four and a half times on this machine,
-and earlier runs measured some of them lower (an insert with no index at 15 µs into
-10,000 rows), so read a cell as its order of magnitude.
+The fastest operations varied by up to 4.5× from run to run on this machine, and earlier runs measured some lower (for example, an unindexed insert into 10,000 rows at 15 µs). Treat these figures as order-of-magnitude guides.
 
-A batch call makes the searches and edits of its rows written one call at a time, and a
-check of each unique key's new values against each other, sorted in memory; it has not
-been measured apart.
+Batch calls perform the same per-row searches and edits as single-row calls, plus an in-memory sort per unique index to check for intra-batch duplicates; they were not benchmarked separately.
 
-At a million rows a table's records outgrow the block client's cache, and every row an
-index search reads is a read from a block server: an index without a prefix costs tens
-of milliseconds a call. The cache of probed rows (`with_probe_cache(true)`) saves the
-reads that searches in one transaction or view repeat. With it, reads and inserts on the
-indexes that read rows were 1.5 to 2 times faster at 10,000 and 100,000 rows, and the
-run without it after it came back to the first; but the same measurement on an index
-that reads no rows, where the cache can do nothing, once moved by as much, so take it as
-likely, not shown. At a million rows the runs vary too much to say, and the cache
-cannot help one insert a transaction.
+### Probed-row cache
 
-**Changes of schema.** `add_column`, `drop_column` and `drop_index` write the schema
-and nothing of the rows, whatever the table's size. Building an index, on the same
-machine, of an INTEGER column with its prefix and of a TEXT column without one:
+At 1,000,000 rows, a table's records exceed the 16 MiB block client cache, so every row read during an index search requires a round-trip to a block server—making unprefixed index operations take tens of milliseconds.
 
-| Rows | The build (the call) | Its commit, alone | Its commit beside a writer |
+Enabling `with_probe_cache(true)` caches rows read by index searches within a transaction or view to avoid repeated reads. At 10,000 and 100,000 rows, reads and inserts on indexes that read rows were 1.5–2× faster with the cache enabled (and reverted to baseline when disabled). However, an index that reads no rows—where the cache has no effect—once showed a similar run-to-run swing, so treat this speedup as likely rather than proven. At 1,000,000 rows, run-to-run variance was too high to draw a conclusion, and the cache cannot help transactions that perform only a single insert.
+
+### Schema changes and index builds
+
+`add_column`, `drop_column`, and `drop_index` modify only schema metadata and do not touch rows, regardless of table size.
+
+Building an index on a prefixed `INTEGER` column vs. an unprefixed `TEXT` column on the same machine:
+
+| Rows | `create_index` call | Commit (solo) | Commit beside a concurrent writer |
 | --- | --- | --- | --- |
-| 10,000 | 26 / 17 ms | 18 / 13 ms | 176 ms (500 rows changed) / 70 ms (30 rows) |
+| 10,000 | 26 / 17 ms | 18 / 13 ms | 176 ms (500 changed rows) / 70 ms (30 rows) |
 | 100,000 | 155 / 398 ms | 49 / 26 ms | 772 ms / 261 ms |
 | 1,000,000 | 1.9 / 2.9 s | 430 / 182 ms | 2.5 s / 1.0 s |
 
-The commit beside a writer is the catch-up of the rows the writer changed meanwhile,
-on the partition's worker, where every other commit waits for it: at a million rows
-about 4 ms a changed row with a prefix and 28 ms without. The limits of section 6 keep
-it to a few seconds.
+When committing beside a concurrent writer, catch-up runs on the partition's single worker thread, blocking other commits while it executes. At 1,000,000 rows, catch-up costs roughly 4 ms per changed row for a prefixed index and 28 ms per changed row for an unprefixed index. The catch-up limits in section 6 keep this pause to a few seconds.
 
-**An analysis** (`analyze`), on the same machine, of a table of five INTEGER indexes: 113
-to 160 ms at 100,000 rows and 2.0 to 2.1 s at 1,000,000, about three rows walked a row; its
-commit 5 ms whatever the table's size, one record written. The values it holds while it
-runs come to about 190 bytes a row for five INTEGER columns, by their sizes (183 MiB at a
-million rows; a TEXT or BLOB value's bytes besides); the process's memory was not seen to
-grow by them (the heap a load had freed took them, it is likely), so give it that much
-room.
+### Statistics (`analyze`)
 
-**Reads against a walk** (`docs/sql-heuristics-plan.md`, its part five), on the same
-machine, each in rows walked of the table measured (a row walked 0.42 to 0.73 µs), fresh
-(a transaction's first reads of the table): a row by id, ids spread in id order, 56 to 61
-at 100,000 rows, 64 to 72 at 300,000, 50 to 225 at 1,000,000 and 62 to 225 at 3,000,000,
-dearer as the ids thin, so that spread ids cross one walk at about 1 in 58 to 1 in 107; a
-row at random 14 to 22 at 1,000 rows, 58 to 99 at 100,000, 530 to 720 at 1,000,000 and
-1,100 to 4,100 at 3,000,000, past the block client's 16 MiB cache; a search of an INTEGER
-index with its prefix 11 at 1,000 rows, 68 to 84 at 100,000 and 99 to 164 at 1,000,000, its
-`index_count` 0.45 to 0.85 of it; a search of a TEXT index without a prefix 289 at 1,000
-rows, about 2,000 at 100,000 and 15,000 at 1,000,000, one row read at each of its
-`ceil(log2 n)` steps, and its count about one search; and holding a row in memory 0.18
-to 0.31, trying one held row against another 0.19 to 0.29.
+On the same machine, analyzing a table with five `INTEGER` indexes took 113–160 ms at 100,000 rows and 2.0–2.1 s at 1,000,000 rows (roughly 3× the cost of a full table scan per row). Its commit took ~5 ms regardless of table size (writing a single record).
 
-## 10. What it does not do
+In-memory usage during `analyze` is roughly 190 bytes per row for five `INTEGER` columns (183 MiB at 1,000,000 rows, plus the payload bytes of any indexed `TEXT` or `BLOB` values). Although process RSS did not visibly grow in the benchmark (likely reusing heap memory freed after bulk loading), budget that memory explicitly.
 
-- Joins, aggregates or sorting beyond an index's order, in the model's own calls.
-  `db::sql` runs the schema statements, writes on one table, and queries with
-  expressions, joins of several tables (each later table looked up through an index or
-  held), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY` and `LIMIT`, each
-  table read through an index its planner picks, several, or by a scan, the columns it
-  names alone ([`sql.md`](sql.md)).
-- Renaming a table, a column or an index; changing a column's type or collation;
-  dropping a column with its indexes in one call.
-- Reclaiming a dropped column's space: its values stay until each row is written again.
-- Foreign keys, CHECK constraints, defaults (a fill value is not one).
-- Indexes in descending order, or on part of a value.
-- Checked reads: two transactions can each read what the other writes and both be
-  added (write skew), and a row inserted after a transaction began is not seen
-  (a phantom). A transaction that must guard a row writes it.
-- Merging changes to different columns of one row: the row is the unit of conflict.
-- Streaming a large TEXT value in: `upload` is for a BLOB.
-- Reclaiming the space of dropped tables or old versions.
+### Operation costs relative to a full table scan
 
-## 11. Rules to keep
+Measured on the same machine on cold transactions (`docs/sql-heuristics-plan.md`, part 5), expressed in **row-scan equivalents** (where scanning one row takes 0.42–0.73 µs):
 
-1. Create the partition with `tables::KIND`, and pass `model::registry()` (or your
-   registry with `tables::register_with`, and the same `Collations` on the handle).
-2. Use `tables::worth_another_attempt` in a commit loop, so that a constraint violation
-   is not run again.
-3. After a rejection, read rows and ids again in the new transaction, and fetch each
-   `Table` again inside the loop: a change of schema committed meanwhile makes the old
-   handle refused (`TableChanged`).
-4. Give an index on TEXT a prefix when its values differ in their first 8 bytes; never
-   when they share them.
-5. Change unique keys in an order that keeps them unique at each call.
-6. Use `reserve_ids` before a transaction that must be accepted on the head, and
-   `load_table` to fill a new table with many rows.
-7. Never change a collation's order or prefix once an index uses it, and give the
-   partition servers the same collations as the handles.
-8. Build an index in a transaction that writes no rows of its table, when the table
-   is quiet if it can be, and give it a prefix where section 5 says to: a build caught
-   up beside many writers can fail every time.
-9. Drop a column's indexes before the column. A dropped column's bytes stay stored.
+- **Spread row lookups in ascending ID order:** 56–61 (100k rows), 64–72 (300k), 50–225 (1M), 62–225 (3M). Cost increases as IDs grow sparser; spread lookups break even with a full table scan at roughly 1 in 58 to 1 in 107 rows.
+- **Random row lookups by ID:** 14–22 (1k rows), 58–99 (100k), 530–720 (1M), 1,100–4,100 (3M, exceeding the 16 MiB block client cache).
+- **Prefixed `INTEGER` index search:** 11 (1k rows), 68–84 (100k), 99–164 (1M). `index_count` costs 0.45–0.85× a search.
+- **Unprefixed `TEXT` index search:** 289 (1k rows), ~2,000 (100k), 15,000 (1M)—one row read at each of its `ceil(log2 n)` steps. `index_count` costs roughly one search.
+- **In-memory row operations:** Holding a row in memory costs 0.18–0.31; testing one held row against another costs 0.19–0.29.
+
+---
+
+## 10. Limitations
+
+The `tables` model does not support:
+
+- **Joins, aggregates, or arbitrary sorting** directly in its own API. Use `db::sql` ([`sql.md`](sql.md)) for DDL, single-table writes, expressions, multi-table joins (with indexed lookups or materialized inputs), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, cost-based index selection, multi-index reads, and column projection.
+- **Renaming** tables, columns, or indexes; **changing** a column's type or collation; or **dropping** a column together with its indexes in a single call.
+- **Reclaiming space from dropped columns:** Dropped column values stay stored until each row is rewritten or deleted.
+- **Foreign keys, `CHECK` constraints, or default values** (a column's fill value is not a default).
+- **Descending indexes** or **partial-value (prefix-only) indexes**.
+- **Read-set conflict detection (serializable isolation):** Two concurrent transactions can each read what the other modifies and both commit (write skew), and rows inserted after a transaction starts are not visible to it (phantoms). To guard a row against concurrent modification, the transaction must write to it.
+- **Column-level merging:** Conflict detection operates at the row level; concurrent updates to different columns of the same row conflict.
+- **Streaming `TEXT` uploads:** `db.upload()` supports `BLOB` values only.
+- **Space reclamation** for dropped tables or historical versions.
+
+---
+
+## 11. Rules to follow
+
+1. **Register the model and collations:** Create the partition with `tables::KIND` and configure the system with `model::registry()` (or register custom collations with `tables::register_with` and pass the exact same `Collations` set to `Db::with_collations`).
+2. **Use `tables::worth_another_attempt` in retry loops** so constraint violations are not retried.
+3. **Re-fetch rows, IDs, and `Table` handles on retry:** After a commit rejection, re-read all data and fetch each `Table` handle inside the new transaction; a concurrent schema change invalidates old handles (`TableChanged`).
+4. **Choose `TEXT` index prefixes carefully:** Enable `.with_prefix()` when values diverge within their first 8 bytes; omit it when values share an 8-byte prefix.
+5. **Preserve uniqueness at each single-row call:** When updating unique keys with individual `update` calls, order edits so uniqueness holds after every step (or use `update_rows`).
+6. **Pre-lease IDs and bulk-load when appropriate:** Call `reserve_ids` before transactions that need to commit directly on the head, and use `load_table` to populate new tables with large datasets.
+7. **Keep collations immutable and consistent:** Never change a collation's ordering or prefix function once an index uses it, and ensure partition servers and client handles use the exact same `Collations` set.
+8. **Isolate index builds:** Build indexes in transactions that do not modify rows of the target table, preferably during quiet periods, and use prefixes where section 5 recommends them—otherwise catch-up against heavy write traffic can fail repeatedly.
+9. **Drop indexes before columns:** Drop all indexes referencing a column before calling `drop_column`, and remember that dropped column bytes remain stored until rows are rewritten or deleted.
