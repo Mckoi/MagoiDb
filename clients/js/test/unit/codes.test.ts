@@ -11,7 +11,7 @@ import { PROTOCOL_DOC } from '../support/paths.js';
 /** The codes the document's table lists, by name. */
 function documented(): Map<string, number> {
   const text = readFileSync(PROTOCOL_DOC, 'utf8').replace(/\r/g, '');
-  const section = text.split('\n## 8. Error codes\n')[1];
+  const section = text.split('\n## 8. Error Codes\n')[1];
   assert.ok(section !== undefined, 'section 8 of the protocol document');
   const found = new Map<string, number>();
   for (const line of section.split('\n')) {
