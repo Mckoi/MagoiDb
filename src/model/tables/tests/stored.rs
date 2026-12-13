@@ -5,7 +5,7 @@
 use std::io::Read;
 
 use super::support::{Sim, conflict, setup_tables};
-use crate::magoi::{self, RecordKey, Snapshot, Uploaded};
+use crate::engine::{self, RecordKey, Snapshot, Uploaded};
 use crate::model::tables::store::loaded;
 use crate::model::tables::{
     Collations, Column, Db, Error, Index, MAX_INDEXED, Rejection, StoredBlob, Table, TableDef,
@@ -44,7 +44,7 @@ fn files(db: &Db<Sim>) -> Table {
 }
 
 /// The model's own refusal.
-fn refusal(err: &magoi::Error) -> &Error {
+fn refusal(err: &engine::Error) -> &Error {
     Error::of(err).unwrap_or_else(|| panic!("not the model's: {err}"))
 }
 
@@ -164,12 +164,12 @@ fn an_upload_serves_a_transaction_run_again() {
 /// Each refused before any edit: the transaction has nothing to send.
 #[test]
 fn an_upload_is_refused_where_it_cannot_be_stored() {
-    let (_c, magoi, db) = setup_tables("tables_stored_refused");
+    let (_c, engine, db) = setup_tables("tables_stored_refused");
     let table = files(&db);
-    magoi
+    engine
         .create_partition("other", "tables", crate::test_support::client_caps())
         .unwrap();
-    let other = Db::new(&magoi.partition("other").unwrap()).unwrap();
+    let other = Db::new(&engine.partition("other").unwrap()).unwrap();
     let here = Value::upload(upload(&db, &pattern(500)));
     let there = Value::upload(upload(&other, &pattern(500)));
     let mut tx = db.begin().unwrap();
@@ -179,7 +179,7 @@ fn an_upload_is_refused_where_it_cannot_be_stored() {
     let chosen = table.choose(&["data"]).unwrap();
     let chosen = chosen.by_reference(&["data"]).unwrap();
     let reference = tx.get_of(&table, &chosen, id).unwrap().unwrap().remove(0);
-    let refused = |err: magoi::Error, column: &str, because: &str| match Error::of(&err) {
+    let refused = |err: engine::Error, column: &str, because: &str| match Error::of(&err) {
         Some(Error::NotStorable { column: c, why }) => {
             assert_eq!((c.as_str(), why.contains(because)), (column, true), "{err}");
         }
@@ -222,7 +222,7 @@ fn an_upload_is_refused_where_it_cannot_be_stored() {
     assert_eq!(tx.commit().unwrap(), base);
 }
 
-fn read(reads: Result<magoi::Record<'_, impl magoi::BlockStore>, magoi::Error>) -> Vec<u8> {
+fn read(reads: Result<engine::Record<'_, impl engine::BlockStore>, engine::Error>) -> Vec<u8> {
     let mut bytes = Vec::new();
     reads.unwrap().read_to_end(&mut bytes).unwrap();
     bytes
@@ -270,7 +270,7 @@ fn a_reference_is_read_by_who_was_given_it_until_the_row_changes() {
     assert_eq!(loaded(), 0, "a large value read");
     assert_eq!(read(tx.open_stored(blob(&first))), bytes);
 
-    let no_reference = |err: magoi::Error| assert!(matches!(refusal(&err), Error::NoReference));
+    let no_reference = |err: engine::Error| assert!(matches!(refusal(&err), Error::NoReference));
     // Another's, and a view's own.
     let others = view.get_of(&table, &chosen, ids[0]).unwrap().unwrap();
     assert_eq!(read(view.open_stored(blob(&others[1]))), bytes);
@@ -318,7 +318,7 @@ fn a_write_stopped_before_its_edits_keeps_references() {
         for n in 1.. {
             let mut tx = db.begin().unwrap();
             let given = tx.get_of(&table, &chosen, id).unwrap().unwrap()[0].clone();
-            let flag = magoi::StopFlag::after(n);
+            let flag = engine::StopFlag::after(n);
             let written = tx.stoppable(&flag, |tx| match delete {
                 true => tx.delete(&table, id).map(|_| ()),
                 false => tx.update(&table, id, &[("name", Value::text("z"))]),
@@ -387,7 +387,7 @@ fn a_read_loads_no_value_longer_than_it_may() {
     tx.commit().unwrap();
     let mut tx = db.begin().unwrap();
     tx.set_most_loaded(1_000);
-    let too_long = |err: magoi::Error| {
+    let too_long = |err: engine::Error| {
         let expected = Error::ValueTooLong {
             len: 1_001,
             limit: 1_000,
@@ -414,7 +414,7 @@ fn an_index_holds_no_value_longer_than_it_may() {
     let (_c, _magoi, db) = setup_tables("tables_stored_indexed");
     let table = files(&db);
     let long = MAX_INDEXED as usize + 1;
-    let too_long = |err: magoi::Error| {
+    let too_long = |err: engine::Error| {
         let is = matches!(refusal(&err), Error::TooLongToIndex { len } if *len == MAX_INDEXED + 1);
         assert!(is, "{err}");
     };

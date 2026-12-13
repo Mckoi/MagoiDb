@@ -22,7 +22,7 @@ use super::value::{
 };
 use super::{Error, INLINE_MAX, MAX_INDEXED, MAX_ROW, large_key, rows_key, stored};
 use crate::collections::{self, DelimitedList, EntrySearch};
-use crate::magoi::{self, BlockStore, Edit, Record, RecordKey, Snapshot};
+use crate::engine::{self, BlockStore, Edit, Record, RecordKey, Snapshot};
 
 /// How a table's rows are stored: a property of the table, named in its schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +96,11 @@ impl Shape {
     }
 
     /// The row's stored form, or `None` if the table has no such row.
-    pub(crate) fn get<S: Snapshot>(&self, s: &S, row: u64) -> Result<Option<Stored>, magoi::Error> {
+    pub(crate) fn get<S: Snapshot>(
+        &self,
+        s: &S,
+        row: u64,
+    ) -> Result<Option<Stored>, engine::Error> {
         match self.layout {
             Layout::Rows => match self.find(s, row)? {
                 EntrySearch::Found { entry, .. } => Ok(Some(self.decode(row, &entry)?)),
@@ -113,7 +117,7 @@ impl Shape {
         s: &S,
         row: u64,
         chosen: &[usize],
-    ) -> Result<Option<Stored>, magoi::Error> {
+    ) -> Result<Option<Stored>, engine::Error> {
         match self.layout {
             Layout::Rows => match self.find(s, row)? {
                 EntrySearch::Found { entry, .. } => match self.decode_of(&entry, chosen)? {
@@ -133,7 +137,7 @@ impl Shape {
         &self,
         s: &S,
         row: u64,
-    ) -> Result<Option<Vec<Value>>, magoi::Error> {
+    ) -> Result<Option<Vec<Value>>, engine::Error> {
         let Some(stored) = self.get(s, row)? else {
             return Ok(None);
         };
@@ -148,7 +152,7 @@ impl Shape {
         s: &S,
         row: u64,
         stored: Stored,
-    ) -> Result<Vec<Value>, magoi::Error> {
+    ) -> Result<Vec<Value>, engine::Error> {
         stored
             .cells
             .into_iter()
@@ -167,7 +171,7 @@ impl Shape {
         s: &S,
         row: u64,
         position: usize,
-    ) -> Result<Value, magoi::Error> {
+    ) -> Result<Value, engine::Error> {
         let limit = self.most;
         self.load_within(s, row, position, limit, |len| Error::ValueTooLong {
             len,
@@ -182,7 +186,7 @@ impl Shape {
         s: &S,
         row: u64,
         position: usize,
-    ) -> Result<Value, magoi::Error> {
+    ) -> Result<Value, engine::Error> {
         let refuse = |len| Error::TooLongToIndex { len };
         self.load_within(s, row, position, MAX_INDEXED, refuse)
     }
@@ -196,7 +200,7 @@ impl Shape {
         position: usize,
         most: u64,
         refuse: impl FnOnce(u64) -> Error,
-    ) -> Result<Value, magoi::Error> {
+    ) -> Result<Value, engine::Error> {
         let key = large_key(self.table, self.ids[position], row);
         let mut record = s.record(key)?;
         let len = record.len();
@@ -231,7 +235,7 @@ impl Shape {
         s: &'s S,
         row: u64,
         column: u16,
-    ) -> Result<Record<'s, S::Store>, magoi::Error> {
+    ) -> Result<Record<'s, S::Store>, engine::Error> {
         s.record(large_key(self.table, column, row))
     }
 
@@ -246,7 +250,7 @@ impl Shape {
         version: u32,
         cells: &[Cell],
         old: Option<&Stored>,
-    ) -> Result<Vec<u16>, magoi::Error> {
+    ) -> Result<Vec<u16>, engine::Error> {
         let placed = self.place(version, cells)?;
         self.put_placed(e, row, cells, &placed, old)
     }
@@ -263,7 +267,7 @@ impl Shape {
         cells: &[Cell],
         stored: &Stored,
         old: Option<&Stored>,
-    ) -> Result<Vec<u16>, magoi::Error> {
+    ) -> Result<Vec<u16>, engine::Error> {
         debug_assert_eq!(cells.len(), stored.cells.len());
         let was_large = |i: usize| old.is_some_and(|old| old.cells[i].is_large());
         if cfg!(debug_assertions) {
@@ -299,7 +303,7 @@ impl Shape {
     /// module's documentation says. Refuses a value of another type than its column's
     /// ([`Error::WrongValue`]), the wrong number of cells ([`Error::ColumnCount`]) and
     /// a row that does not fit ([`Error::RowTooLong`]).
-    pub(crate) fn place(&self, version: u32, cells: &[Cell]) -> Result<Stored, magoi::Error> {
+    pub(crate) fn place(&self, version: u32, cells: &[Cell]) -> Result<Stored, engine::Error> {
         if cells.len() != self.types.len() {
             return Err(Error::ColumnCount {
                 given: cells.len(),
@@ -370,7 +374,7 @@ impl Shape {
         &self,
         row: u64,
         values: &[Value],
-    ) -> Result<(Vec<u8>, Vec<usize>), magoi::Error> {
+    ) -> Result<(Vec<u8>, Vec<usize>), engine::Error> {
         let cells: Vec<Cell> = values.iter().cloned().map(Cell::Value).collect();
         let stored = self.place(1, &cells)?;
         match self.layout {
@@ -403,7 +407,7 @@ impl Shape {
         &self,
         e: &mut impl Edit,
         row: u64,
-    ) -> Result<Option<(Stored, Vec<u16>)>, magoi::Error> {
+    ) -> Result<Option<(Stored, Vec<u16>)>, engine::Error> {
         let Some(stored) = self.erase(e, row)? else {
             return Ok(None);
         };
@@ -425,7 +429,7 @@ impl Shape {
         e: &mut impl Edit,
         row: u64,
         stored: &Stored,
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         match self.layout {
             Layout::Rows => {
                 let body = encode_body(stored.version, &stored.cells, &self.types, &self.ids)?;
@@ -450,7 +454,7 @@ impl Shape {
         &self,
         e: &mut impl Edit,
         row: u64,
-    ) -> Result<Option<Stored>, magoi::Error> {
+    ) -> Result<Option<Stored>, engine::Error> {
         match self.layout {
             Layout::Rows => match self.find(&*e, row)? {
                 EntrySearch::Found { offset, entry } => {
@@ -468,7 +472,7 @@ impl Shape {
         &self,
         s: &'s S,
         from: u64,
-    ) -> Result<Rows<'s, S::Store>, magoi::Error> {
+    ) -> Result<Rows<'s, S::Store>, engine::Error> {
         self.scan_of(s, from, None)
     }
 
@@ -479,7 +483,7 @@ impl Shape {
         s: &'s S,
         from: u64,
         chosen: Option<Vec<usize>>,
-    ) -> Result<Rows<'s, S::Store>, magoi::Error> {
+    ) -> Result<Rows<'s, S::Store>, engine::Error> {
         match self.layout {
             Layout::Rows => {
                 let offset = self.find(s, from)?.offset();
@@ -499,7 +503,7 @@ impl Shape {
     }
 
     /// A search of the rows record for `row`.
-    fn find<S: Snapshot>(&self, s: &S, row: u64) -> Result<EntrySearch, magoi::Error> {
+    fn find<S: Snapshot>(&self, s: &S, row: u64) -> Result<EntrySearch, engine::Error> {
         let key = rows_key(self.table);
         let target = row_id_bytes(row);
         self.rows()
@@ -516,7 +520,7 @@ impl Shape {
     }
 
     /// A row entry of `row`, decoded.
-    fn decode(&self, row: u64, entry: &[u8]) -> Result<Stored, magoi::Error> {
+    fn decode(&self, row: u64, entry: &[u8]) -> Result<Stored, engine::Error> {
         match self.decode_any(entry)? {
             (id, stored) if id == row => Ok(stored),
             _ => Err(Error::malformed(rows_key(self.table), BAD_ENTRY)),
@@ -524,7 +528,7 @@ impl Shape {
     }
 
     /// A row entry, decoded, with its row id, its cells those of the slots `chosen`.
-    fn decode_of(&self, entry: &[u8], chosen: &[usize]) -> Result<(u64, Stored), magoi::Error> {
+    fn decode_of(&self, entry: &[u8], chosen: &[usize]) -> Result<(u64, Stored), engine::Error> {
         let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
         let (row, body) = decode_entry(entry).ok_or_else(bad)?;
         let (version, cells) =
@@ -533,7 +537,7 @@ impl Shape {
     }
 
     /// A row entry, decoded, with its row id.
-    fn decode_any(&self, entry: &[u8]) -> Result<(u64, Stored), magoi::Error> {
+    fn decode_any(&self, entry: &[u8]) -> Result<(u64, Stored), engine::Error> {
         let bad = || Error::malformed(rows_key(self.table), BAD_ENTRY);
         let (row, body) = decode_entry(entry).ok_or_else(bad)?;
         let (version, cells) = decode_body(&body, &self.types, &self.fills).ok_or_else(bad)?;
@@ -547,7 +551,7 @@ const BAD_ENTRY: &str = "a row entry that does not decode";
 
 /// A collection's error from an edit: [`Error::RowTooLong`] for an entry over the limit
 /// (which [`Shape::put`] has already refused), any other as [`stored`] maps it.
-fn stored_error(err: collections::Error) -> magoi::Error {
+fn stored_error(err: collections::Error) -> engine::Error {
     match err {
         collections::Error::EntryTooLong { len, limit } => Error::RowTooLong { len, limit }.into(),
         err => stored(err),
@@ -565,7 +569,7 @@ pub(crate) struct Rows<'a, B: BlockStore> {
 }
 
 impl<B: BlockStore> Iterator for Rows<'_, B> {
-    type Item = Result<(u64, Stored), magoi::Error>;
+    type Item = Result<(u64, Stored), engine::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {

@@ -599,10 +599,10 @@ const SHOP: &[&str] = &[
     "INSERT INTO profiles VALUES (1, 'a'), (3, NULL), (7, 'x')",
 ];
 
-fn shop(name: &str) -> (SimCluster, crate::magoi::Magoi<Sim>, Db<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+fn shop(name: &str) -> (SimCluster, crate::engine::Engine<Sim>, Db<Sim>) {
+    let (c, engine, db) = setup_tables(name);
     make(&db, SHOP);
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// The text of `text`'s plan by `choices`, and how often each rule fired planning it.

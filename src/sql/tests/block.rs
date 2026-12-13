@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use super::sub_names::setup;
 use super::support::{Sim, plan_with, query, run, setup_tables, subquery_of};
-use crate::magoi::Magoi;
+use crate::engine::Engine;
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note;
 use crate::sql::expr::{Bound, Capture, CompareOp, RowColumn, RowForm};
@@ -231,14 +231,14 @@ fn one(blocks: &Blocks) -> &Block {
 
 /// The tables of the database the tests read: `sub_names`', with an index on `b.a_id` and
 /// one on `b.y`.
-fn tables(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+fn tables(name: &str) -> (SimCluster, Engine<Sim>, Db<Sim>) {
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     setup(&mut tx);
     run(&mut tx, "CREATE INDEX b_a ON b (a_id)").unwrap();
     run(&mut tx, "CREATE INDEX b_y ON b (y)").unwrap();
     tx.commit().unwrap();
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 #[test]

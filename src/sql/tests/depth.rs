@@ -29,7 +29,7 @@ use crate::model::tables::{Tx, Value};
 use crate::sql::{self, Params};
 
 /// The stack the test runs on, in KiB: 1,024, or `SQL_DEPTH_STACK_KIB` to measure
-/// the margin (`SQL_DEPTH_STACK_KIB=448 cargo test -p db the_tallest_trees`).
+/// the margin (`SQL_DEPTH_STACK_KIB=448 cargo test -p magoidb the_tallest_trees`).
 fn stack() -> usize {
     let kib = std::env::var("SQL_DEPTH_STACK_KIB")
         .ok()

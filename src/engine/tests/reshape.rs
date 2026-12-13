@@ -1,4 +1,4 @@
-//! Reshape: between whole shapes on `Magoi::local`, from sources left at awkward points
+//! Reshape: between whole shapes on `Engine::local`, from sources left at awkward points
 //! on the simulator, its refusals, and a reshape stopped after each step.
 
 use std::collections::BTreeMap;
@@ -10,10 +10,10 @@ use super::support::{quick, rk};
 use crate::block_server::BlockServerConfig;
 use crate::block_server::files as block_files;
 use crate::block_store::BlockStore;
+use crate::engine::reshape::{Layout, Step, reshape_dirs, run};
+use crate::engine::shape;
+use crate::engine::*;
 use crate::lookup::{LookupConfig, LookupService, Record, framed};
-use crate::magoi::reshape::{Layout, Step, reshape_dirs, run};
-use crate::magoi::shape;
-use crate::magoi::*;
 use crate::model::named;
 use crate::partition::{
     MoveStep, append_to_log, cut_log, log_file_name, move_log, new_log_file, old_path, read_log,
@@ -54,9 +54,9 @@ fn bytes(key: u128, round: u128) -> Vec<u8> {
 
 /// Commits `rounds` rounds to each partition, from round `from`: each puts records
 /// `0..6` again and a record of the round's own.
-fn fill(magoi: &Magoi, from: u128, rounds: u128) {
+fn fill(engine: &Engine, from: u128, rounds: u128) {
     for name in PARTITIONS {
-        let db = magoi.partition(name).unwrap();
+        let db = engine.partition(name).unwrap();
         for round in from..from + rounds {
             transact(&db, |tx| {
                 for key in [round % 6, 100 + round] {
@@ -82,11 +82,11 @@ fn contents<C: Connector>(view: &View<C>) -> BTreeMap<u128, Vec<u8>> {
 /// For each partition: its head, and its records at every entry up to it.
 type Seen = BTreeMap<String, (Head, Vec<BTreeMap<u128, Vec<u8>>>)>;
 
-fn seen(magoi: &Magoi) -> Seen {
+fn seen(engine: &Engine) -> Seen {
     PARTITIONS
         .iter()
         .map(|&name| {
-            let db = magoi.partition(name).unwrap();
+            let db = engine.partition(name).unwrap();
             let head = db.head().unwrap();
             let entries = (1..=head.index)
                 .map(|i| contents(&db.view_at(i).unwrap()))
@@ -153,7 +153,7 @@ fn kind(result: Result<Reshaped, Error>) -> io::ErrorKind {
 }
 
 fn start_kind(dir: &Path, shape: Shape) -> io::ErrorKind {
-    match Magoi::local(dir, config(shape)) {
+    match Engine::local(dir, config(shape)) {
         Err(Error::Io(err)) => err.kind(),
         Err(err) => panic!("{err}"),
         Ok(_) => panic!("{} started", dir.display()),
@@ -163,19 +163,19 @@ fn start_kind(dir: &Path, shape: Shape) -> io::ErrorKind {
 /// A system of `shape` in `dir`, with two partitions and `rounds` rounds of commits,
 /// stopped once at least one block is sealed, if `sealed`.
 fn made_with(dir: &Path, shape: Shape, rounds: u128, sealed: bool) -> Seen {
-    let magoi = Magoi::local(dir, config(shape)).unwrap();
+    let engine = Engine::local(dir, config(shape)).unwrap();
     for name in PARTITIONS {
-        magoi
+        engine
             .create_partition(name, named::KIND, TreeCaps::DEFAULT)
             .unwrap();
     }
-    fill(&magoi, 0, rounds);
+    fill(&engine, 0, rounds);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while sealed && sealed_files(&dir.join("block-0")) == 0 {
         assert!(std::time::Instant::now() < deadline, "no block was sealed");
         std::thread::sleep(Duration::from_millis(20));
     }
-    seen(&magoi)
+    seen(&engine)
 }
 
 /// [`made_with`], with a block sealed.
@@ -224,25 +224,25 @@ fn single_to_three_and_back_keeps_every_entry() {
     }
 
     let middle = {
-        let magoi = Magoi::local(&three, config(Shape::whole(3, 3))).unwrap();
-        assert_same(&before, &seen(&magoi));
-        fill(&magoi, 6, 2);
-        seen(&magoi)
+        let engine = Engine::local(&three, config(Shape::whole(3, 3))).unwrap();
+        assert_same(&before, &seen(&engine));
+        fill(&engine, 6, 2);
+        seen(&engine)
     };
 
     let demoted = reshape(&three, &back, Shape::single()).unwrap();
     assert_eq!(demoted.from, Shape::whole(3, 3));
-    let magoi = Magoi::local(&back, config(Shape::single())).unwrap();
-    assert_same(&middle, &seen(&magoi));
+    let engine = Engine::local(&back, config(Shape::single())).unwrap();
+    assert_same(&middle, &seen(&engine));
     // The demoted system commits, and seals the blocks it fills.
     let sealed = sealed_files(&back.join("block-0"));
-    fill(&magoi, 8, 4);
+    fill(&engine, 8, 4);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while sealed_files(&back.join("block-0")) <= sealed {
         assert!(std::time::Instant::now() < deadline, "no block was sealed");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let db = magoi.partition("a").unwrap();
+    let db = engine.partition("a").unwrap();
     let view = db.view().unwrap();
     assert_eq!(view.get(rk(111)).unwrap(), bytes(111, 11));
 }
@@ -254,10 +254,10 @@ fn three_to_five_keeps_every_entry() {
     let before = made(&three, Shape::whole(3, 3), 5);
     let done = reshape(&three, &five, Shape::whole(5, 5)).unwrap();
     assert_eq!(done.to, Shape::whole(5, 5));
-    let magoi = Magoi::local(&five, config(Shape::whole(5, 5))).unwrap();
-    assert_same(&before, &seen(&magoi));
-    fill(&magoi, 5, 2);
-    let db = magoi.partition("b").unwrap();
+    let engine = Engine::local(&five, config(Shape::whole(5, 5))).unwrap();
+    assert_same(&before, &seen(&engine));
+    fill(&engine, 5, 2);
+    let db = engine.partition("b").unwrap();
     assert_eq!(db.view().unwrap().get(rk(106)).unwrap(), bytes(106, 6));
 }
 
@@ -312,8 +312,8 @@ fn a_promoted_system_loses_a_server_and_still_commits() {
         .map(|k| (k, bytes(k, 1)[..200].to_vec()))
         .collect();
     {
-        let magoi = source.magoi(client_settings());
-        let db = client_partition(&magoi, "db", named::KIND);
+        let engine = source.engine(client_settings());
+        let db = client_partition(&engine, "db", named::KIND);
         for (key, value) in &expected {
             transact(&db, |tx| tx.put(rk(*key), value)).unwrap();
         }
@@ -333,8 +333,8 @@ fn a_promoted_system_loses_a_server_and_still_commits() {
     drop(source);
 
     let c = sim_system(target, Shape::whole(3, 3));
-    let magoi = c.magoi(client_settings());
-    let db = magoi.partition("db").unwrap();
+    let engine = c.engine(client_settings());
+    let db = engine.partition("db").unwrap();
     for (key, value) in &expected {
         assert_eq!(&named::view(&db).unwrap().get(rk(*key)).unwrap(), value);
     }
@@ -431,8 +431,8 @@ fn sources_stopped_at_awkward_points() {
         .map(|k| (k, bytes(k, 2)[..150].to_vec()))
         .collect();
     {
-        let magoi = source.magoi(client_settings());
-        let db = client_partition(&magoi, "db", named::KIND);
+        let engine = source.engine(client_settings());
+        let db = client_partition(&engine, "db", named::KIND);
         for (key, value) in &expected {
             transact(&db, |tx| tx.put(rk(*key), value)).unwrap();
         }
@@ -503,7 +503,7 @@ fn sources_stopped_at_awkward_points() {
     };
     append_to_log(&log(0), &[appended]).unwrap();
     cut_log(&log(2), last.index - 1).unwrap();
-    // As `Magoi::local` leaves one, which the reshape takes.
+    // As `Engine::local` leaves one, which the reshape takes.
     std::fs::write(dir.join("magoi.lock"), b"").unwrap();
     let before = files(&dir);
 
@@ -520,8 +520,8 @@ fn sources_stopped_at_awkward_points() {
         assert_eq!(files(&dir), before, "the source is read, not changed");
         assert_eq!(done.entries, last.index + 1, "the longest log is kept");
         let mut c = sim_system(target, to);
-        let magoi = c.magoi(client_settings());
-        let db = magoi.partition("db").unwrap();
+        let engine = c.engine(client_settings());
+        let db = engine.partition("db").unwrap();
         let head = db.head().unwrap();
         assert!(head.index > last.index + 1, "{head:?}");
         let view = named::view(&db).unwrap();
@@ -566,7 +566,7 @@ fn refusals() {
 
     // A running source.
     {
-        let _running = Magoi::local(&src, config(whole)).unwrap();
+        let _running = Engine::local(&src, config(whole)).unwrap();
         assert_eq!(
             kind(reshape(&src, target("t1"), whole)),
             io::ErrorKind::ResourceBusy
@@ -712,9 +712,9 @@ fn a_partition_never_given_a_primary_is_copied_with_new_logs() {
     let target = base.path().join("target");
     let done = reshape(&src, &target, Shape::single()).unwrap();
     assert_eq!(done.partitions, 3, "{done}");
-    let magoi = Magoi::local(&target, config(Shape::single())).unwrap();
-    assert_same(&before, &seen(&magoi));
-    let db = magoi.partition("c").unwrap();
+    let engine = Engine::local(&target, config(Shape::single())).unwrap();
+    assert_same(&before, &seen(&engine));
+    let db = engine.partition("c").unwrap();
     transact(&db, |tx| tx.put(rk(1), b"first")).unwrap();
     assert_eq!(named::view(&db).unwrap().get(rk(1)).unwrap(), b"first");
 }
@@ -740,18 +740,18 @@ fn a_system_stopped_before_its_journal_was_made_reshapes_empty() {
         (0, 0, 0),
         "{done}"
     );
-    let magoi = Magoi::local(&target, config(to)).unwrap();
-    magoi
+    let engine = Engine::local(&target, config(to)).unwrap();
+    engine
         .create_partition("a", named::KIND, TreeCaps::DEFAULT)
         .unwrap();
-    let db = magoi.partition("a").unwrap();
+    let db = engine.partition("a").unwrap();
     transact(&db, |tx| tx.put(rk(1), b"first")).unwrap();
     assert_eq!(named::view(&db).unwrap().get(rk(1)).unwrap(), b"first");
 }
 
 /// A reshape stopped after each of its steps leaves the source as it was, and, once it
 /// has taken the target (after the first step, which writes nothing), a target that
-/// `Magoi::local` refuses and that a second reshape will not write into.
+/// `Engine::local` refuses and that a second reshape will not write into.
 #[test]
 fn a_reshape_stopped_after_any_step_leaves_the_source_and_a_target_that_does_not_start() {
     let base = TempDir::new("reshape_stopped");
@@ -792,8 +792,8 @@ fn a_reshape_stopped_after_any_step_leaves_the_source_and_a_target_that_does_not
     }
     let target = base.path().join("done");
     reshape_dirs(&src, &target, to, Step::Done).unwrap();
-    let magoi = Magoi::local(&target, config(to)).unwrap();
-    assert_same(&before, &seen(&magoi));
+    let engine = Engine::local(&target, config(to)).unwrap();
+    assert_same(&before, &seen(&engine));
 }
 
 /// A sealed copy that fails its check is passed over for a sound one on another
@@ -941,9 +941,9 @@ fn logs_whose_members_moved_different_numbers_of_entries() {
                 assert_eq!(old, (head.index - keep) * 45, "{name}");
             }
         }
-        let magoi = Magoi::local(&target, config(to)).unwrap();
-        assert_same(&before, &seen(&magoi));
-        fill(&magoi, 4, 1);
+        let engine = Engine::local(&target, config(to)).unwrap();
+        assert_same(&before, &seen(&engine));
+        fill(&engine, 4, 1);
         done
     };
     copy("single", Shape::single(), 1);

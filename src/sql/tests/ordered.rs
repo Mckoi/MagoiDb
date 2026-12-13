@@ -18,7 +18,7 @@ use crate::sql::plan::{Access, Choices, Ids, Node, Tuning};
 /// a TEXT of `id % 7`; an index on `z` and one on `w`. `p`, the same rows, one index on
 /// `(z, w)`. `d`: `k` 1 to 1,000, an index on it.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows: Vec<String> = (1..=1_000)
         .map(|i| {
@@ -47,7 +47,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, &text).unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// Section 6 off, every other section on.

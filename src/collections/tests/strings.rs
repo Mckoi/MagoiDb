@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use super::support::{Model, Sim, all, err, run, setup};
 use crate::collections::codec::{counter, decode_key, encode_key};
 use crate::collections::*;
-use crate::magoi::{Edit, RecordKey, Snapshot, Store, Tx};
+use crate::engine::{Edit, RecordKey, Snapshot, Store, Tx};
 use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 

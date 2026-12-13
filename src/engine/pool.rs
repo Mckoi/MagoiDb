@@ -2,7 +2,7 @@
 
 use std::ops::{Deref, DerefMut};
 
-use super::{Connector, Error, Magoi, Settings};
+use super::{Connector, Engine, Error, Settings};
 use crate::block_store::ClusterBlockStore;
 use crate::partition::{Head, PartitionClient, PendingCommit};
 use crate::transport::Endpoint;
@@ -85,21 +85,21 @@ impl<E: Endpoint> ClientSet<E> {
 /// A client set taken from the pool. It goes back when the lease is dropped, so every
 /// way out of a call, an error or a panic included, returns it.
 pub(super) struct Lease<C: Connector> {
-    magoi: Magoi<C>,
+    engine: Engine<C>,
     set: Option<ClientSet<C::Endpoint>>,
 }
 
 impl<C: Connector> Lease<C> {
-    pub(super) fn new(magoi: Magoi<C>, set: ClientSet<C::Endpoint>) -> Self {
+    pub(super) fn new(engine: Engine<C>, set: ClientSet<C::Endpoint>) -> Self {
         Self {
-            magoi,
+            engine,
             set: Some(set),
         }
     }
 
     /// Replaces the partition client after a commit that ended in doubt.
     pub(super) fn renew_partition_client(&mut self) {
-        let inner = &self.magoi.inner;
+        let inner = &self.engine.inner;
         let set = self
             .set
             .as_mut()
@@ -146,7 +146,7 @@ impl<C: Connector> DerefMut for Lease<C> {
 impl<C: Connector> Drop for Lease<C> {
     fn drop(&mut self) {
         if let Some(set) = self.set.take() {
-            self.magoi.give_back(set);
+            self.engine.give_back(set);
         }
     }
 }

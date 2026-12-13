@@ -3,17 +3,18 @@
 //! on the head what each did.
 //!
 //! ```no_run
-//! use db::magoi::{Error, LocalConfig, Magoi, TreeCaps};
-//! use db::model::{self, tables};
-//! use db::model::tables::{Column, Index, TableDef, Type, Value};
+//! use magoidb::{Engine, LocalConfig, TreeCaps};
+//! use magoidb::engine::Error;
+//! use magoidb::model::{self, tables};
+//! use magoidb::model::tables::{Column, Index, TableDef, Type, Value};
 //!
 //! let config = LocalConfig {
 //!     registry: model::registry(),
 //!     ..LocalConfig::default()
 //! };
-//! let magoi = Magoi::local("data", config)?;
-//! magoi.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
-//! let db = tables::Db::new(&magoi.partition("shop")?)?;
+//! let engine = Engine::local("data", config)?;
+//! engine.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
+//! let db = tables::Db::new(&engine.partition("shop")?)?;
 //!
 //! let mut tx = db.begin()?;
 //! let users = tx.create_table(&TableDef {
@@ -73,8 +74,8 @@
 //! time, for a caller that wants its commit accepted on the head. A table created in the same transaction takes ids from its own
 //! sequence, with no lease.
 //!
-//! **Errors.** Every call returns [`magoi::Error`]. The model's own refusals are an
-//! [`Error`] inside [`magoi::Error::Model`], which [`Error::of`] finds.
+//! **Errors.** Every call returns [`engine::Error`]. The model's own refusals are an
+//! [`Error`] inside [`engine::Error::Model`], which [`Error::of`] finds.
 //!
 //! **Keys.** A key is `[table u32][kind u8][part u24][low u64]`, the table id in the
 //! top bits, so all of a table's records are next to each other in key order:
@@ -138,7 +139,7 @@ pub use value::{StoredBlob, Type, Value};
 use crate::block_store::BlockStore;
 use crate::btree::RecordKey;
 use crate::collections;
-use crate::magoi;
+use crate::engine;
 use crate::partition::merge::Registry;
 use schema::Schema;
 use store::Shape;
@@ -427,7 +428,7 @@ pub(crate) fn table_keys(table: u32) -> RangeInclusive<RecordKey> {
     RecordKey::from_u128(first)..=RecordKey::from_u128(first | ((1 << 96) - 1))
 }
 
-/// The model's own refusals, each inside a [`magoi::Error::Model`].
+/// The model's own refusals, each inside a [`engine::Error::Model`].
 #[derive(Debug)]
 pub enum Error {
     /// A row that does not fit in [`MAX_ROW`] bytes even with every TEXT and BLOB
@@ -517,14 +518,14 @@ pub enum Error {
 
 impl Error {
     /// The model's error inside `err`, if it holds one.
-    pub fn of(err: &magoi::Error) -> Option<&Error> {
+    pub fn of(err: &engine::Error) -> Option<&Error> {
         match err {
-            magoi::Error::Model(inner) => inner.downcast_ref(),
+            engine::Error::Model(inner) => inner.downcast_ref(),
             _ => None,
         }
     }
 
-    fn malformed(key: RecordKey, why: &'static str) -> magoi::Error {
+    fn malformed(key: RecordKey, why: &'static str) -> engine::Error {
         Error::Malformed { key, why }.into()
     }
 }
@@ -602,17 +603,17 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<Error> for magoi::Error {
+impl From<Error> for engine::Error {
     fn from(err: Error) -> Self {
-        magoi::Error::Model(Box::new(err))
+        engine::Error::Model(Box::new(err))
     }
 }
 
 /// A collection's error: the error of the shared interface inside it as it is, and any
 /// other as [`Error::Stored`].
-fn stored(err: collections::Error) -> magoi::Error {
+fn stored(err: collections::Error) -> engine::Error {
     match err {
-        collections::Error::Magoi(err) => err,
+        collections::Error::Engine(err) => err,
         err => Error::Stored(err).into(),
     }
 }

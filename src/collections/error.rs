@@ -3,17 +3,17 @@
 use std::fmt;
 use std::io;
 
-use crate::magoi::{self, RecordKey};
+use crate::engine::{self, RecordKey};
 
 /// Why a call of a collection failed.
 ///
 /// A rejection or a commit in doubt comes back from a commit, or a commit loop of the
-/// caller's own, as [`Error::Magoi`], since a loop needs only `From<magoi::Error>` of
+/// caller's own, as [`Error::Engine`], since a loop needs only `From<engine::Error>` of
 /// its closure's error.
 #[derive(Debug)]
 pub enum Error {
     /// Anything the client API reported.
-    Magoi(magoi::Error),
+    Engine(engine::Error),
     /// The record is not what this class stores: a length that is not a whole number
     /// of slots, a delimited record that does not end in `0xFF`, an entry that is not
     /// UTF-8, and so on. `why` says which.
@@ -40,7 +40,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Magoi(err) => write!(f, "{err}"),
+            Error::Engine(err) => write!(f, "{err}"),
             Error::Malformed { key, why } => write!(f, "record {key} is malformed: {why}"),
             Error::EntryTooLong { len, limit } => {
                 write!(f, "an entry of {len} bytes is over the limit of {limit}")
@@ -58,22 +58,22 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Magoi(err) => Some(err),
+            Error::Engine(err) => Some(err),
             _ => None,
         }
     }
 }
 
-impl From<magoi::Error> for Error {
-    fn from(err: magoi::Error) -> Self {
-        Error::Magoi(err)
+impl From<engine::Error> for Error {
+    fn from(err: engine::Error) -> Self {
+        Error::Engine(err)
     }
 }
 
-/// Through [`magoi::Error`], which gives back an error of its own that a record handle
+/// Through [`engine::Error`], which gives back an error of its own that a record handle
 /// wrapped.
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
-        Error::Magoi(magoi::Error::from(err))
+        Error::Engine(engine::Error::from(err))
     }
 }

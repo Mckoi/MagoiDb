@@ -25,7 +25,7 @@ use super::store::Shape;
 use super::value::{Cell, get_varint, put_varint};
 use super::{Error, Table, Value, stats_key};
 use crate::btree::RecordKey;
-use crate::magoi::{self, Snapshot};
+use crate::engine::{self, Snapshot};
 
 /// What an analysis found of a table, as it was then.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +67,7 @@ impl Statistics {
     /// The statistics of `table` from what its record holds: the entries of indexes
     /// the schema no longer has left out. An entry of an index the schema has, with
     /// another number of columns, is [`Error::Malformed`].
-    fn of(table: &Table, kept: Kept) -> Result<Self, magoi::Error> {
+    fn of(table: &Table, kept: Kept) -> Result<Self, engine::Error> {
         let mut indexes = Vec::new();
         for (id, values) in kept.indexes {
             let Some(index) = table.schema.indexes.iter().find(|i| i.id == id) else {
@@ -113,7 +113,7 @@ impl Kept {
     /// What `bytes`, the record at `key`, holds. [`Error::Malformed`] where they do not
     /// read as [`encode`](Self::encode) writes them: an entry cut short, ids not in
     /// ascending order, an entry of no columns, or numbers that fall or pass the rows.
-    pub(crate) fn decode(key: RecordKey, mut bytes: &[u8]) -> Result<Self, magoi::Error> {
+    pub(crate) fn decode(key: RecordKey, mut bytes: &[u8]) -> Result<Self, engine::Error> {
         let bad = |why| Error::malformed(key, why);
         let rows = get_varint(&mut bytes).ok_or_else(|| bad("statistics without their rows"))?;
         let mut indexes: Vec<(u16, Vec<u64>)> = Vec::new();
@@ -146,7 +146,7 @@ impl Kept {
 
 /// The statistics of `table` in `s`, `None` for a table never analysed. The handle has
 /// been checked.
-pub(crate) fn read<S: Snapshot>(s: &S, table: &Table) -> Result<Option<Statistics>, magoi::Error> {
+pub(crate) fn read<S: Snapshot>(s: &S, table: &Table) -> Result<Option<Statistics>, engine::Error> {
     let key = stats_key(table.id);
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut s.record(key)?, &mut bytes)?;
@@ -167,7 +167,7 @@ pub(crate) fn analyze<S: Snapshot>(
     table: &Table,
     shape: &Shape,
     collations: &Collations,
-) -> Result<(Kept, Statistics), magoi::Error> {
+) -> Result<(Kept, Statistics), engine::Error> {
     let mut opened: Vec<Ix> = Vec::new();
     for stored in &table.schema.indexes {
         match Ix::of(table.id, &table.schema, stored, collations) {
@@ -204,7 +204,7 @@ pub(crate) fn analyze<S: Snapshot>(
                 Cell::Value(value) => Ok(value.clone()),
                 Cell::Large => shape.load_key(s, row, p),
             })
-            .collect::<Result<Vec<_>, magoi::Error>>()?;
+            .collect::<Result<Vec<_>, engine::Error>>()?;
         rows.push((row, values));
     }
     let mut indexes = Vec::new();

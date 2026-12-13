@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use db::service::Histogram;
+use magoidb::service::Histogram;
 
 use crate::Result;
 use crate::options::Options;

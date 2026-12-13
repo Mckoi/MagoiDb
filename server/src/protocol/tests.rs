@@ -3,7 +3,7 @@
 use std::fmt::{Debug, Write as _};
 use std::path::PathBuf;
 
-use db::model::tables::Type;
+use magoidb::model::tables::Type;
 
 use super::codec::RowsFrame;
 use super::{
@@ -478,14 +478,14 @@ fn a_frame_of_rows_is_the_message_and_knows_its_length() {
     assert_eq!(bytes.len(), 4 + len);
     assert_eq!(bytes, Answer::Rows(rows).encode(5, 1));
     // As long as it says a value is.
-    let of = |value: db::model::tables::Value| {
+    let of = |value: magoidb::model::tables::Value| {
         let len = super::encoded_len(&value);
         let mut frame = RowsFrame::new(1, 1);
         let empty = frame.len();
         frame.push(&[Value::of(value, |_| 0)]);
         assert_eq!(frame.len() - empty, len);
     };
-    use db::model::tables::Value as Stored;
+    use magoidb::model::tables::Value as Stored;
     for value in [
         Stored::Null,
         Stored::Integer(1),

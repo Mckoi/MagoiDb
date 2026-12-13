@@ -4,7 +4,7 @@
 //! A reshape runs with the source stopped (it takes the source's lock), reads the
 //! source without changing it, and writes a new directory, which gets its shape file
 //! last: a reshape that stops part way leaves the source as it was and a target that
-//! neither [`Magoi::local`](super::Magoi::local) nor another reshape will take. It goes
+//! neither [`Engine::local`](super::Engine::local) nor another reshape will take. It goes
 //! between whole shapes only, in which every server of a kind holds everything of that
 //! kind, so every target server gets every block and every partition.
 //!
@@ -209,7 +209,7 @@ pub(crate) enum Step {
     Done,
 }
 
-/// A reshape between two systems laid out as [`Magoi::local`](super::Magoi::local)
+/// A reshape between two systems laid out as [`Engine::local`](super::Engine::local)
 /// lays one out, stopped after `until`.
 pub(crate) fn reshape_dirs(
     source: &Path,
@@ -266,7 +266,7 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    /// A system of `shape` in `dir`, as [`Magoi::local`](super::Magoi::local) lays it
+    /// A system of `shape` in `dir`, as [`Engine::local`](super::Engine::local) lays it
     /// out: `block-i` for the block server at `1 + i`, `partition-i` for the partition
     /// server at `2^16 + i`.
     pub(crate) fn local(dir: &Path, shape: Shape) -> Self {
@@ -612,7 +612,7 @@ fn check_target(dir: &Path) -> io::Result<()> {
 
 /// Creates the target directory, which must be missing or empty, with its lookup
 /// service's directory, so that a target left part way, with no shape file, is one
-/// `Magoi::local` refuses, and takes its lock, so that nothing starts a system in it
+/// `Engine::local` refuses, and takes its lock, so that nothing starts a system in it
 /// meanwhile.
 fn take_target(dir: &Path) -> io::Result<File> {
     check_target(dir)?;

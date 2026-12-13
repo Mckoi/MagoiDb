@@ -19,10 +19,10 @@ fn setup(
     name: &str,
 ) -> (
     crate::test_support::SimCluster,
-    crate::magoi::Magoi<Sim>,
+    crate::engine::Engine<Sim>,
     Db<Sim>,
 ) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
         "CREATE TABLE t (id INTEGER, i INTEGER, r REAL, s TEXT, n TEXT COLLATE nocase, \
@@ -36,7 +36,7 @@ fn setup(
         run(&mut tx, text).unwrap_or_else(|err| panic!("{text}: {err:?}"));
     }
     tx.commit().unwrap();
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// The one row of `text`.

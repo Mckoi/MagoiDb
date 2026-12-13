@@ -3,7 +3,7 @@
 
 use super::new_reads;
 use super::support::{Sim, run, setup_tables};
-use crate::magoi::{StopFlag, StopReason};
+use crate::engine::{StopFlag, StopReason};
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::{self, memory::Most};
 use crate::sql::expr::aggregate::State;

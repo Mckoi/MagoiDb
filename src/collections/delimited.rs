@@ -8,7 +8,7 @@ use std::iter::FusedIterator;
 use super::Error;
 use super::codec::{Reader, edit};
 use super::fixed_list::PIECE;
-use crate::magoi::{BlockStore, Edit, RecordKey, Snapshot};
+use crate::engine::{BlockStore, Edit, RecordKey, Snapshot};
 
 /// The entry limit a `DelimitedList` has unless it is given another.
 pub const DEFAULT_MAX_ENTRY_LEN: usize = 1024;

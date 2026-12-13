@@ -263,7 +263,7 @@ export class Connection {
 
   /** @internal Sends `Hello`, waits for `Welcome`, and logs in. */
   async _handshake(options: ConnectOptions): Promise<void> {
-    const welcome = await this._ask(null, messages.hello(options.name ?? 'dbclient'), 'Welcome');
+    const welcome = await this._ask(null, messages.hello(options.name ?? 'magoidb'), 'Welcome');
     if (welcome.kind !== 'Welcome') {
       throw new ProtocolError('no Welcome');
     }

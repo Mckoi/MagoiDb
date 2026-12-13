@@ -7,7 +7,7 @@ use std::io::Read;
 
 use crate::block_store::MemoryBlockStore;
 use crate::btree::{BTree, BTreeConfig, BTreeError, RecordKey};
-use crate::magoi::{Edit, Error, Snapshot};
+use crate::engine::{Edit, Error, Snapshot};
 use crate::model::Merge;
 use crate::partition::merge::Proposal;
 use crate::test_support::{PLAIN, client_cluster, client_partition, client_settings, rk};
@@ -55,8 +55,8 @@ fn gate<E: Edit>(
 #[test]
 fn the_gate_runs_on_a_transaction_and_a_view() {
     let c = client_cluster("model_gate");
-    let magoi = c.magoi(client_settings());
-    let db = client_partition(&magoi, "db", PLAIN);
+    let engine = c.engine(client_settings());
+    let db = client_partition(&engine, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     tx.put(rk(1), b"hello").unwrap();
     tx.commit().unwrap();

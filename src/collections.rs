@@ -1,5 +1,5 @@
 //! Collections, each stored in one record of a partition, built on the public calls of
-//! [`magoi`](crate::magoi) and on nothing below them (`docs/collections-plan.md`).
+//! [`engine`](crate::engine) and on nothing below them (`docs/collections-plan.md`).
 
 mod codec;
 mod delimited;

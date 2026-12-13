@@ -41,7 +41,7 @@ use super::{
     NewReads, Node, Planned, Range, Reading, Reads, Source, Step, choose, conditions, known,
     numbers, ordering,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Column, Table, Type};
 use crate::sql::Error;
 use crate::sql::expr::Bound;

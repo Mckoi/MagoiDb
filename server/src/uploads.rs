@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use db::magoi::{Connector, StopReason, Uploaded};
+use magoidb::engine::{Connector, StopReason, Uploaded};
 
 use crate::profiles::Action;
 use crate::protocol::{Answer, Code, Failure};

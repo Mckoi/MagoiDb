@@ -33,7 +33,7 @@ use super::{
     Access, Analysed, Counts, Cx, FilterOrder, Group, Ids, Key, Pick, Range, Source, Window,
     numbers, order,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::Table;
 use crate::sql::Error;
 use crate::sql::exec::note::{self, Rule};

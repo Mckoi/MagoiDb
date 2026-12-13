@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! DB_LOG_DIR=dir DB_LOG_COMMITS=1000000 DB_LOG_PER_CLIENT=1000 DB_LOG_PHASE=build \
-//!     cargo test --release -p db --lib the_log_s_costs -- --ignored --nocapture
+//!     cargo test --release -p magoidb --lib the_log_s_costs -- --ignored --nocapture
 //! DB_LOG_DIR=dir DB_LOG_PHASE=open cargo test ... (the same)
 //! ```
 //!

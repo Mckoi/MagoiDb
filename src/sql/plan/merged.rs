@@ -12,7 +12,7 @@ use super::index::{self, Candidate};
 use super::{
     Access, Analysed, Choices, Counts, Cx, Merged, Part, Pick, Skipped, Source, numbers, order,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Table, Tx};
 use crate::sql::Error;
 use crate::sql::expr::Bound;

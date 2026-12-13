@@ -7,7 +7,7 @@ use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use db::block_store::{BlockKey, BlockStore};
+use magoidb::block_store::{BlockKey, BlockStore};
 
 use crate::Result;
 use crate::cluster::Cluster;

@@ -20,7 +20,7 @@ use std::ops::ControlFlow;
 use super::memory::Charge;
 use super::order::{Held, key_values};
 use super::{Limits, query_each};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::aggregate::Ordered;

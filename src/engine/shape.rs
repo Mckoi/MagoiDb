@@ -1,7 +1,7 @@
 //! The shape of a system, and the file in its directory that records it.
 //!
 //! A *shape* is four numbers: block servers, partition servers, copies of each block
-//! and members of each partition. [`Magoi::local`](super::Magoi::local) writes the
+//! and members of each partition. [`Engine::local`](super::Engine::local) writes the
 //! shape file, `magoi.shape`, in a directory it makes a system in, and refuses a
 //! config whose shape is not the file's. A reshape (`docs/operations.md`) writes it as
 //! the last thing it does to its target.

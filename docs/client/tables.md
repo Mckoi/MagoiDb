@@ -1,8 +1,8 @@
 # Client Guide: Tables
 
-`db::model::tables` is the library's second data model (partition type `"tables"`). It provides named tables of typed rows within a single partition, with schemas, indexes, unique keys, and row-level merging of concurrent commits.
+`magoidb::model::tables` is the library's second data model (partition type `"tables"`). It provides named tables of typed rows within a single partition, with schemas, indexes, unique keys, and row-level merging of concurrent commits.
 
-This model serves as the storage foundation for a relational database. The SQL layer (`db::sql`, see [`sql.md`](sql.md)) executes DDL statements, queries, and `INSERT`/`UPDATE`/`DELETE` operations on top of the API described here. The `tables` model itself does not include a query language, query planner, joins, or expression evaluation.
+This model serves as the storage foundation for a relational database. The SQL layer (`magoidb::sql`, see [`sql.md`](sql.md)) executes DDL statements, queries, and `INSERT`/`UPDATE`/`DELETE` operations on top of the API described here. The `tables` model itself does not include a query language, query planner, joins, or expression evaluation.
 
 General concepts from [`introduction.md`](introduction.md)—systems, partitions, views, and commits in doubt—apply equally to `tables`. This document covers behavior specific to the table model.
 
@@ -20,24 +20,24 @@ General concepts from [`introduction.md`](introduction.md)—systems, partitions
 - **Row versions:** Every row stores a version number counting how many transactions have written it. During a merge, the partition server compares row versions to detect whether another commit modified a row since the transaction began. Applications never set row versions directly.
 - **Indexes:** An index stores a table's row IDs ordered by the values of its indexed columns, breaking ties by row ID. A unique index rejects duplicate keys; any key containing `NULL` is treated as distinct from all other keys (including other keys containing `NULL`).
 - **Storage layout:** All rows of a table are stored in a single record in row-ID order. Each index is stored in its own record. Any `TEXT` or `BLOB` value larger than 255 bytes is stored in a dedicated record of its own. These internal record keys are managed by the model and are not exposed to callers.
-- **Handle-managed edits:** All mutations go through `tables::Tx`, which records a change log for merging. `tables::Tx` implements `Snapshot` for reading but does not implement `Edit`, so `db::collections` and raw record edits cannot be mixed into a `tables` transaction.
+- **Handle-managed edits:** All mutations go through `tables::Tx`, which records a change log for merging. `tables::Tx` implements `Snapshot` for reading but does not implement `Edit`, so `magoidb::collections` and raw record edits cannot be mixed into a `tables` transaction.
 
 ---
 
 ## 2. Quick start
 
 ```rust
-use db::magoi::{Error, LocalConfig, Magoi, TreeCaps};
-use db::model::{self, tables};
-use db::model::tables::{Column, Index, TableDef, Type, Value};
+use magoidb::engine::{Error, LocalConfig, Engine, TreeCaps};
+use magoidb::model::{self, tables};
+use magoidb::model::tables::{Column, Index, TableDef, Type, Value};
 
 let config = LocalConfig {
     registry: model::registry(),
     ..LocalConfig::default()
 };
-let magoi = Magoi::local("data", config)?;
-magoi.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
-let db = tables::Db::new(&magoi.partition("shop")?)?;
+let engine = Engine::local("data", config)?;
+engine.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
+let db = tables::Db::new(&engine.partition("shop")?)?;
 
 let mut tx = db.begin()?;
 let users = tx.create_table(&TableDef {
@@ -74,7 +74,7 @@ assert_eq!(found, [ann]);
 
 ## 3. API reference
 
-Every fallible call returns `magoi::Error`. Model-specific errors are returned as a `tables::Error` wrapped inside `magoi::Error::Model`; use `tables::Error::of(&err)` to extract them.
+Every fallible call returns `engine::Error`. Model-specific errors are returned as a `tables::Error` wrapped inside `engine::Error::Model`; use `tables::Error::of(&err)` to extract them.
 
 ### Database handle: `tables::Db`
 
@@ -146,7 +146,7 @@ Every fallible call returns `magoi::Error`. Model-specific errors are returned a
 | `analyze(&table)` | Scans every row once, stores and returns the table's `Statistics` (row count and distinct-key counts per index prefix; section 5). Writes no rows or indexes. Fails with `NoTable` or `TableChanged` as reads do. |
 | `analyze_all(&tables)` | Analyzes each table in order, completing all reads before writing any statistics records. |
 | `statistics(&table)` | Returns the table's `Statistics` from the most recent analysis (including one performed in the current transaction), or `None` if never analyzed. |
-| `stoppable(&flag, f)`, `stop_flag()` | Runs `f` with a `magoi::StopFlag` that another thread can set to cancel execution; `stop_flag()` returns the active flag inside `f`. |
+| `stoppable(&flag, f)`, `stop_flag()` | Runs `f` with a `engine::StopFlag` that another thread can set to cancel execution; `stop_flag()` returns the active flag inside `f`. |
 | `is_ended()` | Returns `true` if a previous call failed or was stopped mid-edit, causing all subsequent calls to fail with `Interrupted`. |
 | `commit()` | Writes the change log and commits the transaction. A read-only transaction sends nothing to the server. `commit` is never stopped by a `StopFlag`. |
 | `base()`, `db()` | Returns the log entry index the transaction started from, and its parent `Db` handle. |
@@ -159,10 +159,10 @@ Every fallible call returns `magoi::Error`. Model-specific errors are returned a
 
 #### Stopping a running call
 
-A call executed inside `stoppable` fails with `magoi::Error::Tree(BTreeError::Stopped)` once another thread sets the `StopFlag`. If the call was stopped before it began mutating the tree, no changes are made, no row IDs are consumed, and the transaction can continue. If it was stopped mid-edit, the transaction ends just as it would after any other mid-edit failure (`is_ended()` becomes `true`). Row-ID leases (section 7) and `commit` are never stopped.
+A call executed inside `stoppable` fails with `engine::Error::Tree(BTreeError::Stopped)` once another thread sets the `StopFlag`. If the call was stopped before it began mutating the tree, no changes are made, no row IDs are consumed, and the transaction can continue. If it was stopped mid-edit, the transaction ends just as it would after any other mid-edit failure (`is_ended()` becomes `true`). Row-ID leases (section 7) and `commit` are never stopped.
 
 ```rust
-use db::magoi::{BTreeError, StopFlag, StopReason};
+use magoidb::engine::{BTreeError, StopFlag, StopReason};
 
 let mut tx = db.begin()?;
 let users = tx.table("users")?.expect("made above");
@@ -268,7 +268,7 @@ Index keys sort by column in the following order:
 
 Rows that are equal across all indexed columns are ordered by ascending row ID.
 
-`Collations::compare(collation, a, b)` implements this ordering for two values of the same type (using the named collation for `TEXT`, or byte order if `collation` is `None`). It returns `None` if the two values have different types, if the collation is unknown, or if either value is an upload or reference. `db::sql` uses `Collations::compare` so that SQL comparisons match index ordering ([`sql.md`](sql.md), section 5.3).
+`Collations::compare(collation, a, b)` implements this ordering for two values of the same type (using the named collation for `TEXT`, or byte order if `collation` is `None`). It returns `None` if the two values have different types, if the collation is unknown, or if either value is an upload or reference. `magoidb::sql` uses `Collations::compare` so that SQL comparisons match index ordering ([`sql.md`](sql.md), section 5.3).
 
 ### Slot formats (prefixed vs. unprefixed)
 
@@ -347,12 +347,12 @@ Two keys count as the same value if they compare equal under the index's orderin
 
 During `analyze`, every row's values for all indexed columns (including large values) are held in memory.
 
-**Statistics age over time:** Inserts, updates, deletes, and schema changes do not update statistics. An index created after the last analysis has no statistics until `analyze` is run again, and entries for dropped indexes are ignored when read. `drop_table` removes the statistics record along with the table. `db::sql`'s `ANALYZE` runs this call and its planner reads the stored statistics ([`sql.md`](sql.md)). Commits log an entry for the statistics record, and merges never reject a commit over statistics (section 8).
+**Statistics age over time:** Inserts, updates, deletes, and schema changes do not update statistics. An index created after the last analysis has no statistics until `analyze` is run again, and entries for dropped indexes are ignored when read. `drop_table` removes the statistics record along with the table. `magoidb::sql`'s `ANALYZE` runs this call and its planner reads the stored statistics ([`sql.md`](sql.md)). Commits log an entry for the statistics record, and merges never reject a commit over statistics (section 8).
 
 ### Index naming, constraints, and unique keys
 
 - **Partition-wide unique names:** Index names must be unique across the entire partition, not just within a single table. `create_table`, `load_table`, and `create_index` reject duplicate names with `IndexExists` before making any edits. Use `index_table(name)` to find the table owning an index and `index_names()` to list all index names. Names are matched byte-for-byte.
-- **Constraint marker:** `Index::is_constraint()` returns `true` for `Index::primary` and `Index::unique_key`, and `false` for indexes made unique with `.unique()`. The `tables` model itself does not enforce any special behavior for this flag (`drop_index` drops constraint-marked indexes like any other), but `db::sql` refuses `DROP INDEX` on marked indexes ([`sql.md`](sql.md)).
+- **Constraint marker:** `Index::is_constraint()` returns `true` for `Index::primary` and `Index::unique_key`, and `false` for indexes made unique with `.unique()`. The `tables` model itself does not enforce any special behavior for this flag (`drop_index` drops constraint-marked indexes like any other), but `magoidb::sql` refuses `DROP INDEX` on marked indexes ([`sql.md`](sql.md)).
 - **Unique keys:** Uniqueness is checked on each write call against the transaction's tree, and re-checked during merge against the head. When using single-row `update` calls, order edits so uniqueness holds after every call (for example, to swap two rows' keys, move one row to a free key first; or use `update_rows`, which validates uniqueness against the batch's final state).
 
 ### Collations
@@ -360,12 +360,12 @@ During `analyze`, every row's values for all indexed columns (including large va
 Collations are looked up by name in the handle's `Collations` set. Partition servers must be configured with the exact same `Collations` set, because merges use collations to maintain index order:
 
 ```rust
-use db::model::tables::Collations;
+use magoidb::model::tables::Collations;
 
 let collations = Collations::new().with("reverse", |a: &str, b: &str| b.cmp(a));
 let mut config = LocalConfig::default();
 tables::register_with(&mut config.registry, collations.clone());
-// ... Magoi::local(dir, config), then:
+// ... Engine::local(dir, config), then:
 let db = tables::Db::with_collations(&partition, collations)?;
 ```
 
@@ -373,7 +373,7 @@ let db = tables::Db::with_collations(&partition, collations)?;
 
 - **Custom prefix functions:** `Collations::with_prefix(name, order, prefix)` registers a collation with a prefix function whose byte order must be consistent with `order`. **Never change a collation's ordering or prefix function once an index uses it:** this cannot be detected automatically, and searching an index sorted under a different order yields wrong results. If a handle or server lacks a collation required by an index, operations on that index fail (`NoCollation` on the client, or a conflict with no detail during merge).
 - **Direct string comparison:** `Collations::compare_text(name, a, b)` compares two `&str` values under the named collation without wrapping them in `Value`, returning `None` if the collation is not registered.
-- **Stem end functions (for `LIKE`):** An optional end function allows `db::sql` to convert a `LIKE` pattern's literal prefix (*stem*, the characters before the first wildcard) into a single index range scan ([`sql.md`](sql.md), section 4):
+- **Stem end functions (for `LIKE`):** An optional end function allows `magoidb::sql` to convert a `LIKE` pattern's literal prefix (*stem*, the characters before the first wildcard) into a single index range scan ([`sql.md`](sql.md), section 4):
   - `.with_stem_end(name, f)` attaches an end function to a collation already registered under `name` (panics if `name` is not in the set).
   - `stem_end(name, stem)` returns `Some(Some(end))`, `Some(None)` if the stem has no upper bound, or `None` if `name` is unknown or has no end function.
   - **Contract (unchecked; the collation author's responsibility):** A string *begins with* a stem if its leading characters each compare equal to the corresponding stem character as single-character strings under the collation. Every string that begins with `stem` must sort `>= stem` and `< f(stem)` (when `f(stem)` returns `Some`), with `None` meaning no string sorts above all matching strings. The range may include extra non-matching strings, but must never omit a matching string.
@@ -496,8 +496,8 @@ A commit rejection is returned as `Error::Rejected` containing `CommitRejection:
 Use **`tables::worth_another_attempt(&reason)`**—not `model::worth_another_attempt`—to decide whether to retry in a commit loop. It returns `true` for serialization failures, `BaseTooOld`, and `Stale`, and `false` for constraint violations:
 
 ```rust
-use db::magoi::Head;
-use db::model::Backoff;
+use magoidb::engine::Head;
+use magoidb::model::Backoff;
 
 fn with_retries<T>(
     db: &tables::Db,
@@ -597,7 +597,7 @@ Measured on the same machine on cold transactions (`docs/sql-heuristics-plan.md`
 
 The `tables` model does not support:
 
-- **Joins, aggregates, or arbitrary sorting** directly in its own API. Use `db::sql` ([`sql.md`](sql.md)) for DDL, single-table writes, expressions, multi-table joins (with indexed lookups or materialized inputs), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, cost-based index selection, multi-index reads, and column projection.
+- **Joins, aggregates, or arbitrary sorting** directly in its own API. Use `magoidb::sql` ([`sql.md`](sql.md)) for DDL, single-table writes, expressions, multi-table joins (with indexed lookups or materialized inputs), aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, cost-based index selection, multi-index reads, and column projection.
 - **Renaming** tables, columns, or indexes; **changing** a column's type or collation; or **dropping** a column together with its indexes in a single call.
 - **Reclaiming space from dropped columns:** Dropped column values stay stored until each row is rewritten or deleted.
 - **Foreign keys, `CHECK` constraints, or default values** (a column's fill value is not a default).

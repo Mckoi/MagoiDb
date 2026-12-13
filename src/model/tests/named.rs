@@ -5,7 +5,7 @@ use std::io::Write;
 use std::ops::{Bound, RangeBounds};
 
 use super::support::{PLAIN, cluster, get, partition, put_all, rk, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::model::named::{self, WRITE_SET};
 use crate::model::{self, Change, SYSTEM_KEYS};
 use crate::test_support::Rng;
@@ -39,8 +39,8 @@ fn conflict_on(result: Result<Head, Error>, key: u128) {
 #[test]
 fn system_keys_are_refused_by_every_edit_and_can_be_read() {
     let c = cluster("named_system_keys");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     put_all(&db, &[(1, b"one")]);
     let mut tx = named::begin(&db).unwrap();
     for key in [rk(*SYSTEM_KEYS.start()), WRITE_SET] {
@@ -72,8 +72,8 @@ fn system_keys_are_refused_by_every_edit_and_can_be_read() {
 #[test]
 fn begin_and_view_refuse_another_type() {
     let c = cluster("named_wrong_type");
-    let magoi = c.magoi(settings());
-    let plain = partition(&magoi, "plain", PLAIN);
+    let engine = c.engine(settings());
+    let plain = partition(&engine, "plain", PLAIN);
     let wrong = |err: Error| matches!(named::Error::of(&err), Some(named::Error::WrongType(kind)) if kind == PLAIN);
     assert!(wrong(named::begin(&plain).unwrap_err()));
     assert!(wrong(named::view(&plain).unwrap_err()));
@@ -83,8 +83,8 @@ fn begin_and_view_refuse_another_type() {
 #[test]
 fn keys_end_before_the_system_keys() {
     let c = cluster("named_keys");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     let below_system = *SYSTEM_KEYS.start() - 1;
     let present = [0, 1, 5, 9, 100, below_system];
     let records: Vec<(u128, &[u8])> = present.iter().map(|&k| (k, &b"x"[..])).collect();
@@ -156,8 +156,8 @@ fn keys_end_before_the_system_keys() {
 #[test]
 fn the_write_set_holds_exactly_the_keys_edited() {
     let c = cluster("named_write_set");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     put_all(&db, &[(3, b"three"), (9, b"nine")]);
     let mut tx = named::begin(&db).unwrap();
     tx.put(rk(5), b"five").unwrap();
@@ -206,8 +206,8 @@ fn the_write_set_holds_exactly_the_keys_edited() {
 #[test]
 fn an_edit_through_a_handle_is_declared_and_merged() {
     let c = cluster("named_handle_edits");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     put_all(&db, &[(1, b"abc"), (2, b"def")]);
 
     let mut a = named::begin(&db).unwrap();
@@ -237,8 +237,8 @@ fn an_edit_through_a_handle_is_declared_and_merged() {
 #[test]
 fn a_transaction_that_changed_nothing_sends_nothing() {
     let c = cluster("named_nothing");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     let head = put_all(&db, &[(1, b"one")]);
     let mut tx = named::begin(&db).unwrap();
     tx.get(rk(1)).unwrap();
@@ -251,9 +251,9 @@ fn a_transaction_that_changed_nothing_sends_nothing() {
 #[test]
 fn two_transactions_on_one_base_merge_or_are_rejected_as_the_type_says() {
     let c = cluster("magoi_two");
-    let magoi = c.magoi(settings());
-    let records = partition(&magoi, "records", named::KIND);
-    let plain = partition(&magoi, "plain", PLAIN);
+    let engine = c.engine(settings());
+    let records = partition(&engine, "records", named::KIND);
+    let plain = partition(&engine, "plain", PLAIN);
 
     // Different records merge.
     let mut a = named::begin(&records).unwrap();

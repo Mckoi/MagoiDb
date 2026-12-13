@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 
 use super::support::{PLAIN, cluster, get, partition, put_all, rk, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::test_support::SimConnector;
 
 fn is_stopped<T: std::fmt::Debug>(result: Result<T, Error>) -> bool {
@@ -34,8 +34,8 @@ fn keys<S: Snapshot>(s: &S, flag: &StopFlag) -> Result<Vec<RecordKey>, Error> {
 #[test]
 fn a_transaction_is_stopped_over_committed_records_and_its_own() {
     let c = cluster("magoi_stop_tx");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     for committed in [true, false] {
         let begin = || {
             let mut tx = db.begin().unwrap();
@@ -77,8 +77,8 @@ fn a_transaction_is_stopped_over_committed_records_and_its_own() {
 #[test]
 fn a_stopped_edit_fails_the_commit_and_a_stopped_read_does_not() {
     let c = cluster("magoi_stop_edits");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, &[1; 200])]);
     // Each sets the flag just before its edit: a handle is opened by a read.
     type Edit = fn(&mut Tx<SimConnector>, &dyn Fn()) -> Result<(), Error>;
@@ -142,8 +142,8 @@ fn a_stopped_edit_fails_the_commit_and_a_stopped_read_does_not() {
 #[test]
 fn a_view_is_stopped_and_goes_on_once_its_flag_is_out() {
     let c = cluster("magoi_stop_view");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, &[1; 200]), (2, &[2; 200])]);
     let mut view = db.view().unwrap();
     for listed in [false, true] {
@@ -165,8 +165,8 @@ fn a_view_is_stopped_and_goes_on_once_its_flag_is_out() {
 #[test]
 fn a_commit_is_not_stopped() {
     let c = cluster("magoi_stop_commit");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     // Each leaves a branch too short, which the flush fills from one it has to read.
     for removed in [48, 112, 240] {
         put_all(&db, &[(1, &[1; 600]), (2, &[2; 600])]);

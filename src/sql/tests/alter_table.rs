@@ -48,12 +48,12 @@ fn int(i: i64) -> Value {
 /// A transaction of a new database holding `t (a INTEGER, b TEXT)` with two rows,
 /// `(1, 'x')` and `(2, 'y')`, committed.
 fn two_rows(name: &str) -> (impl Sized, Db<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     run(&mut tx, "CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
     run(&mut tx, "INSERT INTO t VALUES (1, 'x'), (2, 'y')").unwrap();
     tx.commit().unwrap();
-    ((c, magoi), db)
+    ((c, engine), db)
 }
 
 #[test]

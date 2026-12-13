@@ -24,7 +24,7 @@ use super::join::{Conjunct, Layout};
 use super::numbers::{self, Numbers, OwnRead};
 use super::order::{self, Facts};
 use super::{Choices, Cx, Key, Source};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::Collations;
 use crate::sql::Error;
 use crate::sql::expr::Bound;

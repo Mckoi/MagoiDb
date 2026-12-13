@@ -2,7 +2,7 @@
 //! names the client API's tests use, and whole-record writes and reads through the
 //! reference model's handle.
 
-use crate::magoi::{Connector, Head, Partition};
+use crate::engine::{Connector, Head, Partition};
 use crate::model::Entry;
 use crate::model::named::{self, Op};
 

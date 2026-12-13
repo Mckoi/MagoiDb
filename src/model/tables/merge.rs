@@ -105,7 +105,7 @@ use super::{
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
 use crate::collections::Sequence;
-use crate::magoi::{self, Edit, Snapshot};
+use crate::engine::{self, Edit, Snapshot};
 use crate::model::{Merge, Model, Replayed, Stop, read_log, replay};
 use crate::partition::CommitRejection;
 use crate::partition::merge::{Decision, MergeFunction, Proposal, Registry};
@@ -169,9 +169,9 @@ impl Rejection {
 
     /// The rejection inside `err`, if it is a commit refused by the merge with a
     /// detail that reads.
-    pub fn of(err: &magoi::Error) -> Option<Self> {
+    pub fn of(err: &engine::Error) -> Option<Self> {
         match err {
-            magoi::Error::Rejected {
+            engine::Error::Rejected {
                 reason: CommitRejection::Conflict(detail),
                 ..
             } => Self::decode(detail),
@@ -558,7 +558,7 @@ fn replay_alter<S: BlockStore>(
                 .iter()
                 .find(|i| i.id == id)
                 .expect("listed above");
-            Ix::of(table, &new, stored, &function.collations).map_err(magoi::Error::from)
+            Ix::of(table, &new, stored, &function.collations).map_err(engine::Error::from)
         })
         .collect::<Result<Vec<_>, _>>()?;
     // The proposal's index is in the order of the base's rows: right as it is if the
@@ -731,7 +731,7 @@ fn key_in<S: Snapshot>(
     shape: &Shape,
     ix: &Ix,
     row: u64,
-) -> Result<Option<Vec<Value>>, magoi::Error> {
+) -> Result<Option<Vec<Value>>, engine::Error> {
     let Some(stored) = shape.get(s, row)? else {
         return Ok(None);
     };
@@ -766,7 +766,7 @@ fn merge_table<S: BlockStore>(
     if !whole {
         let probes = function.probe_cache.then(|| Arc::new(Probes::default()));
         let indexes = Ix::all(table, &schema, &function.collations)
-            .map_err(magoi::Error::from)?
+            .map_err(engine::Error::from)?
             .into_iter()
             .map(|ix| ix.with_probes(probes.clone()))
             .collect::<Vec<_>>();
@@ -887,7 +887,7 @@ fn keys_of<S: Snapshot>(
     indexes: &[Ix],
     row: u64,
     stored: Option<&Stored>,
-) -> Result<Vec<Option<Vec<Value>>>, magoi::Error> {
+) -> Result<Vec<Option<Vec<Value>>>, engine::Error> {
     indexes
         .iter()
         .map(|ix| {

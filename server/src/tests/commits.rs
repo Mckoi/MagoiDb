@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use db::magoi::{self, BTreeError, CommitRejection, PartitionError};
+use magoidb::engine::{self, BTreeError, CommitRejection, PartitionError};
 
 use super::support::{ADMIN, PASSWORD, Served, code, config, failure, serve, system};
 use crate::client::{Client, Error};
@@ -161,11 +161,11 @@ fn a_commit_in_doubt_is_resumed_to_its_real_outcome() {
 
 #[test]
 fn every_other_outcome_has_its_code_and_flags() {
-    let head = magoi::Head {
+    let head = engine::Head {
         index: 1,
         root: None,
     };
-    let rejected = |reason| magoi::Error::Rejected { reason, head };
+    let rejected = |reason| engine::Error::Rejected { reason, head };
     let cases = [
         (rejected(CommitRejection::Stale), Code::Conflict, true),
         (rejected(CommitRejection::BaseTooOld), Code::Conflict, true),
@@ -175,17 +175,17 @@ fn every_other_outcome_has_its_code_and_flags() {
             false,
         ),
         (
-            magoi::Error::Partition(PartitionError::Unavailable),
+            engine::Error::Partition(PartitionError::Unavailable),
             Code::Unavailable,
             true,
         ),
         (
-            magoi::Error::Tree(BTreeError::TooLarge),
+            engine::Error::Tree(BTreeError::TooLarge),
             Code::CommitFailed,
             false,
         ),
         (
-            db::model::tables::Error::Interrupted.into(),
+            magoidb::model::tables::Error::Interrupted.into(),
             Code::CommitFailed,
             false,
         ),

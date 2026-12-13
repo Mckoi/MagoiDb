@@ -153,7 +153,7 @@ impl Client {
         };
         let hello = Request::Hello {
             version: VERSION,
-            client: "dbserver".into(),
+            client: "magoidb-server".into(),
         };
         match client.ask(0, &hello)? {
             Answer::Welcome(welcome) => client.welcome = welcome,

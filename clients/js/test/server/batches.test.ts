@@ -1,4 +1,4 @@
-/** Batches of the four shapes against `dbserver`, failing at the first, a middle and the last part. */
+/** Batches of the four shapes against `magoidb-server`, failing at the first, a middle and the last part. */
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';

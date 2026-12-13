@@ -279,7 +279,7 @@ fn uncounted() -> Choices {
 /// (`docs/sql-heuristics-plan.md`, section 5), so the tests that read what statistics give
 /// count nothing ([`uncounted`]).
 fn tables(name: &str) -> (impl Sized, impl Sized, Db<Sim>, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows = |n: u64, f: &dyn Fn(u64) -> String| -> String {
         (1..=n).map(f).collect::<Vec<_>>().join(", ")
@@ -320,7 +320,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Db<Sim>, Tx<Sim>) {
     }
     tx.commit().unwrap();
     let tx = db.begin().unwrap();
-    (c, magoi, db, tx)
+    (c, engine, db, tx)
 }
 
 /// `t`'s statistics as an analysis finds them: 200 rows; `t_pkey` 200 values; `t_cd` 4

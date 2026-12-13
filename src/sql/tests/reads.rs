@@ -217,7 +217,7 @@ fn counted<'a>(
     table: &Table,
     from: u64,
     count: &'a Cell<usize>,
-) -> impl Iterator<Item = Result<(u64, Vec<Value>), crate::magoi::Error>> + 'a {
+) -> impl Iterator<Item = Result<(u64, Vec<Value>), crate::engine::Error>> + 'a {
     tx.rows(table, from)
         .unwrap()
         .inspect(move |_| count.set(count.get() + 1))

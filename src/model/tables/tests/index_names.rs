@@ -24,7 +24,7 @@ fn row(k: i64) -> Vec<Value> {
 }
 
 /// Creates the table `name` with `indexes` in `tx`.
-fn create(tx: &mut Tx<Sim>, name: &str, indexes: &[Index]) -> Result<Table, crate::magoi::Error> {
+fn create(tx: &mut Tx<Sim>, name: &str, indexes: &[Index]) -> Result<Table, crate::engine::Error> {
     tx.create_table(&TableDef {
         name,
         columns: &columns(),

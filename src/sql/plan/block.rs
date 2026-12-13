@@ -38,7 +38,7 @@ use super::{
     Output, Range, Reading, Rows, Source, Step, Union, Window, conditions, from, group, known,
     numbers, order,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, Type};
 use crate::sql::Error;
 use crate::sql::expr::{Alike, Bound, By, Capture, Held, HeldMut, RowColumn, Subquery};

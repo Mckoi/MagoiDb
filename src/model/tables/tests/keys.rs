@@ -1,7 +1,7 @@
 //! The key layout: `[table u32][kind u8][part u24][low u64]`, every key of a table in
 //! one range, and the system keys outside every table.
 
-use crate::magoi::RecordKey;
+use crate::engine::RecordKey;
 use crate::model::is_system_key;
 use crate::model::tables::store::{Layout, Shape};
 use crate::model::tables::{

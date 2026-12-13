@@ -109,10 +109,10 @@ fn filled(
     name: &str,
 ) -> (
     crate::test_support::SimCluster,
-    crate::magoi::Magoi<Sim>,
+    crate::engine::Engine<Sim>,
     Db<Sim>,
 ) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     run(&mut tx, FILES).unwrap();
     run(&mut tx, "CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
@@ -122,7 +122,7 @@ fn filled(
     sql::execute(&mut tx, &insert, &params).unwrap();
     run(&mut tx, "INSERT INTO t VALUES (1), (2), (3), (4)").unwrap();
     tx.commit().unwrap();
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// Each with how many large values it gives by reference and how many it reads whole, and its rows

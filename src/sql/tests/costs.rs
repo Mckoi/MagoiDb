@@ -6,12 +6,12 @@
 //! new-reads plan's, part eight, and the filter-order plan's, part nine
 //! (`docs/sql-filter-order-plan.md`, step 4), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
-//! choice forced, on a `Magoi::local` system of the single shape, each timed from the plan
+//! choice forced, on a `Engine::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
 //! the laptop server in a release build:
 //!
 //! ```text
-//! SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_two -- --ignored --nocapture
+//! SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_two -- --ignored --nocapture
 //! ```
 //!
 //! `SQL_COSTS_ROWS` gives the sizes (default `100000,1000000`). Section 9 left open whether
@@ -23,7 +23,7 @@ use std::ops::Bound;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use crate::magoi::{LocalConfig, LocalConnector, Magoi, StopFlag, StopReason, TreeCaps};
+use crate::engine::{Engine, LocalConfig, LocalConnector, StopFlag, StopReason, TreeCaps};
 use crate::model::tables::{self, Column, Db, Index, TableDef, Type, Value};
 use crate::sql::exec::{self, HOLD_BYTES, WALK_FACTOR};
 use crate::sql::plan::estimate::SETS_OF_TEN;
@@ -382,11 +382,11 @@ fn sql_costs_part_two() {
             registry: crate::model::registry(),
             ..LocalConfig::single()
         };
-        let magoi = Magoi::local(&dir, config).unwrap();
-        magoi
+        let engine = Engine::local(&dir, config).unwrap();
+        engine
             .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
             .unwrap();
-        let partition = magoi.partition("bench").unwrap();
+        let partition = engine.partition("bench").unwrap();
         let db = Db::new(&partition).unwrap();
         let started = Instant::now();
         load(&db, n);
@@ -539,7 +539,7 @@ fn sql_costs_part_two() {
         drop(tx);
         drop(db);
         drop(partition);
-        drop(magoi);
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -548,7 +548,7 @@ fn sql_costs_part_two() {
 // The statistics plan's measurement (`docs/sql-statistics-plan.md`, section 9), part three
 // of this file: run by hand on the laptop server as part two is,
 //
-//     SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_three -- --ignored --nocapture
+//     SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_three -- --ignored --nocapture
 //
 // `SQL_COSTS_ROWS` gives the sizes, as for part two.
 
@@ -719,11 +719,11 @@ fn sql_costs_part_three() {
             registry: crate::model::registry(),
             ..LocalConfig::single()
         };
-        let magoi = Magoi::local(&dir, config).unwrap();
-        magoi
+        let engine = Engine::local(&dir, config).unwrap();
+        engine
             .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
             .unwrap();
-        let partition = magoi.partition("bench").unwrap();
+        let partition = engine.partition("bench").unwrap();
         let db = Db::new(&partition).unwrap();
         let started = Instant::now();
         load_three(&db, n);
@@ -859,7 +859,7 @@ fn sql_costs_part_three() {
         }
         drop(db);
         drop(partition);
-        drop(magoi);
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1000,11 +1000,11 @@ fn sql_costs_part_four() {
                 registry: crate::model::registry(),
                 ..LocalConfig::single()
             };
-            let magoi = Magoi::local(&dir, config).unwrap();
-            magoi
+            let engine = Engine::local(&dir, config).unwrap();
+            engine
                 .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
                 .unwrap();
-            let partition = magoi.partition("bench").unwrap();
+            let partition = engine.partition("bench").unwrap();
             let db = Db::new(&partition).unwrap();
             let started = Instant::now();
             load_four(&db, n, ratio);
@@ -1133,7 +1133,7 @@ fn sql_costs_part_four() {
             }
             drop(db);
             drop(partition);
-            drop(magoi);
+            drop(engine);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -1146,7 +1146,7 @@ fn sql_costs_part_four() {
 // in `ROUNDS` rounds, the least and greatest. Run by hand on the laptop server as the parts
 // before are:
 //
-//     SQL_COSTS_DIR=<dir> cargo test --release -p db --lib sql_costs_part_five -- --ignored --nocapture
+//     SQL_COSTS_DIR=<dir> cargo test --release -p magoidb --lib sql_costs_part_five -- --ignored --nocapture
 //
 // `SQL_COSTS_OPS` gives the calls of a line that is a mean (default 2,000), and
 // `SQL_COSTS_ONLY` a list of the groups run (`small`, `random`, `search`, `side`,
@@ -1377,7 +1377,7 @@ fn load_small(db: &Db<LocalConnector>) {
 
 /// A system of the single shape in a directory of its own under `SQL_COSTS_DIR`: the
 /// directory, the system, and a handle on its partition of tables.
-fn system_five(name: &str) -> (std::path::PathBuf, Magoi, Db<LocalConnector>) {
+fn system_five(name: &str) -> (std::path::PathBuf, Engine, Db<LocalConnector>) {
     let root: std::path::PathBuf =
         std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
     let dir = root.join(format!("sql-costs-five-{}-{name}", std::process::id()));
@@ -1386,13 +1386,13 @@ fn system_five(name: &str) -> (std::path::PathBuf, Magoi, Db<LocalConnector>) {
         registry: crate::model::registry(),
         ..LocalConfig::single()
     };
-    let magoi = Magoi::local(&dir, config).unwrap();
-    magoi
+    let engine = Engine::local(&dir, config).unwrap();
+    engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .unwrap();
-    let partition = magoi.partition("bench").unwrap();
+    let partition = engine.partition("bench").unwrap();
     let db = Db::new(&partition).unwrap();
-    (dir, magoi, db)
+    (dir, engine, db)
 }
 
 /// The whole of `table` walked in `tx`, and the time of a row.
@@ -1538,7 +1538,7 @@ fn rounds_five(
 /// Part five's lines of `ta` and `tb` (`COUNT_TIMES`): the rule, counted and each read
 /// forced, as part two's 4c, 4d and 4e, in a system of their own.
 fn small_five() {
-    let (dir, magoi, db) = system_five("small");
+    let (dir, engine, db) = system_five("small");
     load_small(&db);
     let last = SMALL_FIVE[SMALL_FIVE.len() - 1];
     let unit = {
@@ -1565,7 +1565,7 @@ fn small_five() {
         measure(&db, &label, &text, &one_table_counted(), unit);
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1843,7 +1843,7 @@ fn sql_costs_part_five() {
         "== part five: {ROUNDS} rounds, a mean of {ops} calls a line; in rows walked (a row of \
          the table by `Tx::rows`, warm, the least of three walks); a block client cache of {} \
          MiB",
-        crate::magoi::ClientConfig::default().cache_budget >> 20,
+        crate::engine::ClientConfig::default().cache_budget >> 20,
     );
     if runs("small") {
         small_five();
@@ -1855,7 +1855,7 @@ fn sql_costs_part_five() {
         return;
     }
     for n in sizes {
-        let (dir, magoi, db) = system_five(&n.to_string());
+        let (dir, engine, db) = system_five(&n.to_string());
         let started = Instant::now();
         load_five(&db, n);
         println!();
@@ -1888,7 +1888,7 @@ fn sql_costs_part_five() {
             holding_five(&db, n, unit);
         }
         drop(db);
-        drop(magoi);
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1900,7 +1900,7 @@ fn sql_costs_part_five() {
 // the table's length (`Factor::Measured`) but before's. Run by hand on the laptop server as
 // the parts before are:
 //
-//     SQL_COSTS_DIR=<dir> cargo test --release -p db --lib sql_costs_part_six -- --ignored --nocapture
+//     SQL_COSTS_DIR=<dir> cargo test --release -p magoidb --lib sql_costs_part_six -- --ignored --nocapture
 //
 // `SQL_COSTS_ROWS` gives the sizes of parts two and three, the ordered reads and the outer
 // table (default `100000,1000000`); `SQL_COSTS_USERS` the users of part four and of the
@@ -2367,7 +2367,7 @@ fn took_six(results: &[(String, Option<Outcome>)]) -> Vec<(String, Option<Took>)
 
 /// A system of the single shape in `SQL_COSTS_DIR`, named by `name`, and its partition's
 /// `Db`.
-fn system_six(name: &str) -> (std::path::PathBuf, Magoi, tables::Db<LocalConnector>) {
+fn system_six(name: &str) -> (std::path::PathBuf, Engine, tables::Db<LocalConnector>) {
     let root = std::env::var("SQL_COSTS_DIR").map_or_else(|_| std::env::temp_dir(), Into::into);
     let dir = root.join(format!("sql-costs-six-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -2375,13 +2375,13 @@ fn system_six(name: &str) -> (std::path::PathBuf, Magoi, tables::Db<LocalConnect
         registry: crate::model::registry(),
         ..LocalConfig::single()
     };
-    let magoi = Magoi::local(&dir, config).unwrap();
-    magoi
+    let engine = Engine::local(&dir, config).unwrap();
+    engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .unwrap();
-    let partition = magoi.partition("bench").unwrap();
+    let partition = engine.partition("bench").unwrap();
     let db = Db::new(&partition).unwrap();
-    (dir, magoi, db)
+    (dir, engine, db)
 }
 
 /// A row walked of `table` in `db`, `n` rows: the best of three walks.
@@ -2504,7 +2504,7 @@ fn subquery_six() -> Vec<WaySix> {
 /// Part two's statements in part six: one table, its order, joins, around the counted
 /// lengths, the sets and a correlated `EXISTS`, on `load`'s tables of `n` rows.
 fn two_six(n: u64) {
-    let (dir, magoi, db) = system_six(&format!("two-{n}"));
+    let (dir, engine, db) = system_six(&format!("two-{n}"));
     let started = Instant::now();
     load(&db, n);
     println!();
@@ -2588,14 +2588,14 @@ fn two_six(n: u64) {
                 (SELECT 1 FROM f WHERE f.k = e.k)";
     measure_six(&db, "6, a correlated EXISTS", text, &two_tables_six(), unit);
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Part three's joins in part six, every table analysed: as chosen, before, and each order
 /// and read.
 fn three_six(n: u64) {
-    let (dir, magoi, db) = system_six(&format!("three-{n}"));
+    let (dir, engine, db) = system_six(&format!("three-{n}"));
     let started = Instant::now();
     load_three(&db, n);
     println!();
@@ -2655,7 +2655,7 @@ fn three_six(n: u64) {
         measure_six(&db, label, &text, &ways, unit);
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2664,7 +2664,7 @@ fn three_six(n: u64) {
 /// first run passes the cutoff run once, and the runs of a statement that held a set of `n`
 /// values tried for each of `n` rows past 100,000 rows not run.
 fn four_six(n: u64, ratio: u64) {
-    let (dir, magoi, db) = system_six(&format!("four-{n}-{ratio}"));
+    let (dir, engine, db) = system_six(&format!("four-{n}-{ratio}"));
     let started = Instant::now();
     load_four(&db, n, ratio);
     let mut tx = db.begin().unwrap();
@@ -2702,7 +2702,7 @@ fn four_six(n: u64, ratio: u64) {
         measure_six_within(&db, &label, &text, &ways, unit, kept);
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2713,7 +2713,7 @@ fn four_six(n: u64, ratio: u64) {
 /// and an ordered read near the break-even, its alternative within 1.5 times its expected
 /// cost, its kept rows spread, which the margin turns away.
 fn ordered_six(n: u64) {
-    let (dir, magoi, db) = system_six(&format!("ordered-{n}"));
+    let (dir, engine, db) = system_six(&format!("ordered-{n}"));
     let started = Instant::now();
     let mut tx = db.begin().unwrap();
     let columns = [
@@ -2821,7 +2821,7 @@ fn ordered_six(n: u64) {
         measure_six(&db, label, &text, &ways(), unit);
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2831,7 +2831,7 @@ fn ordered_six(n: u64) {
 /// `EXISTS` and `NOT EXISTS` of `t` correlated on one of `b`'s columns, analysed: as chosen,
 /// made a join, and run for each row (before the plan and with section 8 off the same plan).
 fn outer_six(n: u64) {
-    let (dir, magoi, db) = system_six(&format!("outer-{n}"));
+    let (dir, engine, db) = system_six(&format!("outer-{n}"));
     let started = Instant::now();
     let mut tx = db.begin().unwrap();
     let columns = [
@@ -2919,7 +2919,7 @@ fn outer_six(n: u64) {
         }
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2930,7 +2930,7 @@ fn outer_six(n: u64) {
 /// `LIMIT` with no sort key, and outer columns no key, each through a subquery in `FROM` of
 /// the open orders: as chosen, before, and with section 9 off.
 fn runs_six(n: u64) {
-    let (dir, magoi, db) = system_six(&format!("runs-{n}"));
+    let (dir, engine, db) = system_six(&format!("runs-{n}"));
     let started = Instant::now();
     let mut tx = db.begin().unwrap();
     let columns = [int("id"), int("g")];
@@ -3021,7 +3021,7 @@ fn runs_six(n: u64) {
         }
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3228,7 +3228,7 @@ fn load_seven(db: &Db<LocalConnector>, n: u64) {
 /// forced, and with the plan off.
 fn seven_a(n: u64, analysed: bool) {
     let label = if analysed { "analysed" } else { "not analysed" };
-    let (dir, magoi, db) = system_six(&format!("seven-{n}-{label}"));
+    let (dir, engine, db) = system_six(&format!("seven-{n}-{label}"));
     let started = Instant::now();
     load_seven(&db, n);
     if analysed {
@@ -3370,7 +3370,7 @@ fn seven_a(n: u64, analysed: bool) {
     let ways = [WaySix::chosen(), carried(true), carried(false)];
     measure_six(&db, "the carry-on, the far end", text, &ways, unit);
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3509,7 +3509,7 @@ fn load_seven_b(db: &Db<LocalConnector>, n: u64) {
 /// off.
 fn seven_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
     let label = if analysed { "analysed" } else { "not analysed" };
-    let (dir, magoi, db) = system_six(&format!("seven-b-{n}-{label}"));
+    let (dir, engine, db) = system_six(&format!("seven-b-{n}-{label}"));
     let started = Instant::now();
     load_seven_b(&db, n);
     if analysed {
@@ -3612,7 +3612,7 @@ fn seven_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
         }
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3709,7 +3709,7 @@ fn sql_costs_part_seven() {
 // gate 1. Run by hand on the laptop server in a release build:
 //
 // ```text
-// SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_eight -- --ignored --nocapture
+// SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_eight -- --ignored --nocapture
 // ```
 //
 // `SQL_COSTS_ROWS` the rows (default `100000,1000000`), `SQL_COSTS_ONLY` `analysed` or
@@ -3761,7 +3761,7 @@ fn ways_eight(off: &[(&str, NewReads)]) -> Vec<WaySix> {
 /// a comparison; `KEPT`, a lookup answered from the rows kept, `q`'s `n` rows each looking up
 /// one row of `p` by one value.
 fn prices_eight(n: u64) {
-    let (dir, magoi, db) = system_six(&format!("eight-prices-{n}"));
+    let (dir, engine, db) = system_six(&format!("eight-prices-{n}"));
     let mut tx = db.begin().unwrap();
     let columns = [int("id"), int("k"), Column::new("s", Type::Text).not_null()];
     let indexes = [
@@ -3879,7 +3879,7 @@ fn prices_eight(n: u64) {
         unit,
     );
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -3970,7 +3970,7 @@ fn load_eight(db: &Db<LocalConnector>, n: u64) -> Vec<u64> {
 /// statements and part seven B's rule 14 forms again, with the key and without (section 15).
 fn eight_a(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
     let label = if analysed { "analysed" } else { "not analysed" };
-    let (dir, magoi, db) = system_six(&format!("eight-a-{n}-{label}"));
+    let (dir, engine, db) = system_six(&format!("eight-a-{n}-{label}"));
     let started = Instant::now();
     let sizes = load_eight(&db, n);
     if analysed {
@@ -4051,7 +4051,7 @@ fn eight_a(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
         }
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4061,7 +4061,7 @@ fn eight_a(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
 /// estimate (`Weigh::Chosen`), and as it is (`Weigh::Never`).
 fn eight_four(n: u64, ratio: u64) {
     use crate::sql::plan::Weigh;
-    let (dir, magoi, db) = system_six(&format!("eight-four-{n}-{ratio}"));
+    let (dir, engine, db) = system_six(&format!("eight-four-{n}-{ratio}"));
     let started = Instant::now();
     load_four(&db, n, ratio);
     let mut tx = db.begin().unwrap();
@@ -4104,7 +4104,7 @@ fn eight_four(n: u64, ratio: u64) {
         measure_six_within(&db, &label, &text, &ways, unit, kept);
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4123,7 +4123,7 @@ fn eight_four(n: u64, ratio: u64) {
 fn eight_rule14(n: u64, analysed: bool) {
     use crate::sql::plan::Weigh;
     let label = if analysed { "analysed" } else { "not analysed" };
-    let (dir, magoi, db) = system_six(&format!("eight-rule14-{n}-{label}"));
+    let (dir, engine, db) = system_six(&format!("eight-rule14-{n}-{label}"));
     let started = Instant::now();
     load_seven_b(&db, n);
     load_short(&db, n);
@@ -4244,7 +4244,7 @@ fn eight_rule14(n: u64, analysed: bool) {
         print_sides(n, label, &sides, unit);
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4544,7 +4544,7 @@ fn sql_costs_part_eight() {
 // laptop server in a release build, after part A and gate 1:
 //
 // ```text
-// SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_eight_b -- --ignored --nocapture
+// SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_eight_b -- --ignored --nocapture
 // ```
 //
 // `SQL_COSTS_ROWS` the rows (default `100000,300000,1000000,3000000`; the batches at each, the
@@ -4752,7 +4752,7 @@ fn batch_rows_swept() -> Vec<usize> {
 /// its read or heuristic off, forced (the margin off), and with the plan's reads off.
 fn eight_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
     let label = if analysed { "analysed" } else { "not analysed" };
-    let (dir, magoi, db) = system_six(&format!("eight-b-{n}-{label}"));
+    let (dir, engine, db) = system_six(&format!("eight-b-{n}-{label}"));
     let started = Instant::now();
     // The batches at every size; the rest at 100,000 and 1,000,000 rows.
     let all_but_last = n <= 1_000_000 && n != 300_000;
@@ -4984,7 +4984,7 @@ fn eight_b(n: u64, analysed: bool, runs: &dyn Fn(&str) -> bool) {
         }
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5018,7 +5018,7 @@ fn sql_costs_part_eight_b() {
 // laptop server in a release build:
 //
 // ```text
-// SQL_COSTS_DIR=<dir> cargo test --release -p db sql_costs_part_nine -- --ignored --nocapture
+// SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_nine -- --ignored --nocapture
 // ```
 //
 // `SQL_COSTS_ROWS` the rows (default `1000000`), `SQL_COSTS_ROUNDS` the rounds of each case
@@ -5083,7 +5083,7 @@ fn filters_nine(db: &Db<LocalConnector>, text: &str, way: &WaySix) -> Vec<String
 /// and median time, its rows, and the chosen way's least over the written's.
 fn nine(n: u64, rounds: usize) {
     use crate::sql::plan::FilterOrder;
-    let (dir, magoi, db) = system_six(&format!("nine-{n}"));
+    let (dir, engine, db) = system_six(&format!("nine-{n}"));
     let started = Instant::now();
     load_nine(&db, n);
     println!();
@@ -5203,7 +5203,7 @@ fn nine(n: u64, rounds: usize) {
         );
     }
     drop(db);
-    drop(magoi);
+    drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use crate::magoi::{Connector, Partition};
+use crate::engine::{Connector, Partition};
 use crate::wire::CommitRejection;
 
 /// Waits between the attempts of a commit loop: a random time up to a bound that

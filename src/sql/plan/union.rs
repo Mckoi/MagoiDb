@@ -25,7 +25,7 @@ use super::block::{Block, Blocks, Compound};
 use super::from::{MERGE_HEIGHT, MERGE_NODES};
 use super::query::{self, Tree, check_forms, table_span};
 use super::{Cx, Key, Output, Planned, Window, order};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, DEFAULT_COLLATION, Type};
 use crate::sql::expr::Bound;
 use crate::sql::expr::bind::{Alias, Around, Binder, Origin, Part, Typed};

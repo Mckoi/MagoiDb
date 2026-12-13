@@ -15,7 +15,7 @@ use crate::sql::plan::{Choices, LoopOrder, Reads, Tuning};
 /// `a` (20 rows, `x` = `id % 4`) and `big` (1,000 rows, `x` = `id % 100`, `w` = `id`), an
 /// index on `x` of each and one on `w`.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows = |n: u64, of: u64| -> String {
         (1..=n)
@@ -34,7 +34,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, &text).unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The `estimate:` lines of `EXPLAIN ESTIMATE <text>` under `choices`.

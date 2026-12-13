@@ -17,7 +17,7 @@ use super::{
     Access, Analysed, Choices, Counts, Cx, NewReads, Node, Pick, Range, Source, Tuning, estimate,
     index,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, Statistics, Table, Tx};
 use crate::sql::exec::note;
 use crate::sql::expr::Bound;

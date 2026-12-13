@@ -19,7 +19,7 @@ use std::time::Duration;
 use super::support::{cluster_setup, create, locate, rk};
 use crate::block_store::{BlockKey, BlockStoreError, ClusterBlockStore};
 use crate::btree::{BTree, BTreeError, RecordKey, Snapshot};
-use crate::magoi::Shape;
+use crate::engine::Shape;
 use crate::model::{self, named};
 use crate::partition::{
     CommitError, CommitRejection, Head, PartitionClient, PartitionError, read_log, tree_config,

@@ -1,6 +1,6 @@
 # Running a system: shapes, backups and reshaping
 
-For whoever runs a system made with `Magoi::local`: how big it is, how to back it up,
+For whoever runs a system made with `Engine::local`: how big it is, how to back it up,
 how to change its size, and how to serve SQL on it over TCP (section 10). It is not part of the client guide (`docs/client/`), which
 leaves replication out on purpose; an application chooses a shape in its `LocalConfig`
 and sees nothing else of it. Every procedure here was run as written, on the
@@ -9,7 +9,7 @@ development PC, on 24 November 2026.
 ## 1. Shapes
 
 A system's *shape* is four numbers: block servers, partition servers, copies of each
-block, and members of each partition (`db::magoi::Shape`). `LocalConfig::shape()`
+block, and members of each partition (`magoidb::engine::Shape`). `LocalConfig::shape()`
 gives a config's.
 
 | Shape | Config | What it is |
@@ -18,7 +18,7 @@ gives a config's.
 | The single shape | `LocalConfig::single()` | One block server and one partition server, one copy of each block, one member for each partition. |
 
 Both are *whole*: every server of a kind holds everything of that kind. A shape such as
-five block servers with three copies is not whole; `Magoi::local` runs one, but it
+five block servers with three copies is not whole; `Engine::local` runs one, but it
 cannot be reshaped (section 8).
 
 Every shape runs the same three services in one process, each on its own thread: the
@@ -54,7 +54,7 @@ against the loss of the disk.
 
 ## 2. Starting and stopping
 
-A system starts with `Magoi::local(dir, config)` and stops when the last handle of it
+A system starts with `Engine::local(dir, config)` and stops when the last handle of it
 is dropped. While it runs it holds a lock on `dir/magoi.lock`; a second start fails:
 
 ```text
@@ -172,7 +172,7 @@ target starts. The target's shape file is written last.
 
 **A reshape that stops part way** (a crash, a power loss, or one of section 6's
 refusals of a block or a partition) leaves the source as it was and a target with
-`lookup/` and no shape file, which neither `Magoi::local` nor another reshape will
+`lookup/` and no shape file, which neither `Engine::local` nor another reshape will
 take. Delete the target and run the reshape again. The other refusals come before
 anything is written, and leave no target.
 
@@ -207,7 +207,7 @@ everything.
 | `block N: two copies of allocation (c, s) differ` | Two servers hold different bytes under one id, each matching its checksum. | Restore a backup; this should not happen. |
 | `partition N (name): logs from k of its m members, fewer than a majority` | Log files of a partition that has had a primary are missing or damaged, or their old entries (the `.old` files) are missing, damaged in any entry, or out of step with their logs. | Restore a backup. |
 
-Every failure of the library calls, `db::magoi::reshape` and `db::magoi::shape_of`, is
+Every failure of the library calls, `magoidb::engine::reshape` and `magoidb::engine::shape_of`, is
 an `Error::Io` with the same text.
 
 ## 7. One copy and damage
@@ -278,7 +278,7 @@ alone, 8,192 to 16,384 of them.
 
 ## 10. The SQL server
 
-`dbserver` runs a system and serves SQL on it to clients over TCP. It is a crate of its own: build it in
+`magoidb-server` runs a system and serves SQL on it to clients over TCP. It is a crate of its own: build it in
 `server/` with `cargo build --release`. What a client speaks is in `docs/client-implementors/sql-protocol.md`.
 
 ### Running it
@@ -287,10 +287,10 @@ The first administrator is made with the server stopped. Passwords come from sta
 never from the command line:
 
 ```text
-$ echo secret | dbserver profile data root
+$ echo secret | magoidb-server profile data root
 making a new system in data, of one block server and one partition server
 root is an administrator
-$ dbserver data
+$ magoidb-server data
 listening on 127.0.0.1:5480
 ```
 
@@ -299,20 +299,20 @@ owner**: while the server runs, the `sql` shell, `admin reshape` and a plain cop
 wrong. Everything an operator does live goes through the server:
 
 ```text
-$ echo secret | dbserver admin 127.0.0.1:5480 --as root create-database shop
+$ echo secret | magoidb-server admin 127.0.0.1:5480 --as root create-database shop
 ok
-$ printf 'secret\nhers\n' | dbserver admin 127.0.0.1:5480 --as root put-profile ann
+$ printf 'secret\nhers\n' | magoidb-server admin 127.0.0.1:5480 --as root put-profile ann
 ok
-$ echo secret | dbserver admin 127.0.0.1:5480 --as root profiles
+$ echo secret | magoidb-server admin 127.0.0.1:5480 --as root profiles
 ann
 root, an administrator
-$ echo secret | dbserver admin 127.0.0.1:5480 --as root stop
+$ echo secret | magoidb-server admin 127.0.0.1:5480 --as root stop
 the server is stopping
 ```
 
 `put-profile` also takes `--admin`, `--disabled` and `--keep-password`, and changes a profile there is. A change
 applies at the profile's next transaction; those open run to their end. Every profile that is enabled can use
-every database. An administrator's lost password is set again with `dbserver profile`, the server stopped.
+every database. An administrator's lost password is set again with `magoidb-server profile`, the server stopped.
 
 ### Encryption
 
@@ -330,8 +330,8 @@ openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 
 ```
 
 ```text
-$ dbserver data --listen 0.0.0.0:5480 --cert server.pem --key server.key
-$ echo secret | dbserver admin localhost:5480 --as root --ca ca.pem profiles
+$ magoidb-server data --listen 0.0.0.0:5480 --cert server.pem --key server.key
+$ echo secret | magoidb-server admin localhost:5480 --as root --ca ca.pem profiles
 ```
 
 Clients get `ca.pem`. Keep `ca.key` elsewhere, and `server.key` readable by the server alone.
@@ -344,7 +344,7 @@ it at once, which loses no acknowledged commit: each is synced first.
 
 ### Limits
 
-Settings of the program (`dbserver::Limits`), not of the command line:
+Settings of the program (`magoidb_server::Limits`), not of the command line:
 
 | Limit | Default |
 | --- | --- |

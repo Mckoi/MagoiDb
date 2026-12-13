@@ -1,4 +1,4 @@
-/** The administrators' requests against `dbserver`, and each refused to a profile that is no
+/** The administrators' requests against `magoidb-server`, and each refused to a profile that is no
  * administrator's. */
 
 import assert from 'node:assert/strict';

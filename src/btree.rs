@@ -30,8 +30,8 @@
 //! # Example
 //!
 //! ```
-//! use db::block_store::MemoryBlockStore;
-//! use db::btree::{BTree, RecordKey};
+//! use magoidb::block_store::MemoryBlockStore;
+//! use magoidb::btree::{BTree, RecordKey};
 //!
 //! let mut tree = BTree::new(MemoryBlockStore::new());
 //! let key = RecordKey::from_u128(7);

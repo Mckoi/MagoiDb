@@ -30,7 +30,7 @@
 //! | TEXT, BLOB | its length plus one, as an INTEGER's length is stored, then its bytes; a length of 0 marks a large value, whose bytes are in a record of their own |
 
 use super::Error;
-use crate::magoi::Uploaded;
+use crate::engine::Uploaded;
 
 /// A column's type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

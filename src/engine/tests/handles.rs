@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::Duration;
 
 use super::support::{PLAIN, cluster, get, partition, put_all, rk, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::test_support::{Rng, SimCluster, SimConnector, sim_client_config};
 
 /// A record as a file holds it, with a position.
@@ -92,20 +92,20 @@ impl FileModel {
     }
 }
 
-fn handles_cluster(name: &str, write_buffer: usize) -> (SimCluster, Magoi<SimConnector>) {
+fn handles_cluster(name: &str, write_buffer: usize) -> (SimCluster, Engine<SimConnector>) {
     let c = cluster(name);
-    let magoi = c.magoi(Settings {
+    let engine = c.engine(Settings {
         write_buffer,
         ..settings()
     });
-    (c, magoi)
+    (c, engine)
 }
 
 #[test]
 fn read_write_and_seek_against_a_model() {
     for (n, write_buffer) in [0, 5, 64].into_iter().enumerate() {
-        let (_c, magoi) = handles_cluster(&format!("magoi_handles_{n}"), write_buffer);
-        let db = partition(&magoi, "db", PLAIN);
+        let (_c, engine) = handles_cluster(&format!("magoi_handles_{n}"), write_buffer);
+        let db = partition(&engine, "db", PLAIN);
         let mut rng = Rng::new(11 + n as u64);
         let first = rng.bytes(70);
         put_all(&db, &[(1, &first)]);
@@ -192,8 +192,8 @@ fn read_write_and_seek_against_a_model() {
 
 #[test]
 fn buf_reader_buf_writer_and_io_copy() {
-    let (_c, magoi) = handles_cluster("magoi_bufread", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_bufread", 64);
+    let db = partition(&engine, "db", PLAIN);
     let mut bytes = b"line one\nline two\n".to_vec();
     bytes.extend(Rng::new(3).bytes(500));
     put_all(&db, &[(1, &bytes)]);
@@ -232,8 +232,8 @@ fn buf_reader_buf_writer_and_io_copy() {
 
 #[test]
 fn the_write_buffer_applies_runs_in_order_with_edits_by_method() {
-    let (_c, magoi) = handles_cluster("magoi_runs", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_runs", 64);
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.write_all(b"hello").unwrap();
@@ -259,8 +259,8 @@ fn the_write_buffer_applies_runs_in_order_with_edits_by_method() {
 
 #[test]
 fn a_seek_between_two_writes_that_continue_each_other_keeps_one_run() {
-    let (_c, magoi) = handles_cluster("magoi_one_run", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_one_run", 64);
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.write_all(b"ab").unwrap();
@@ -288,8 +288,8 @@ fn a_seek_between_two_writes_that_continue_each_other_keeps_one_run() {
 
 #[test]
 fn seeks_before_the_start_fail_and_reads_past_the_end_return_nothing() {
-    let (_c, magoi) = handles_cluster("magoi_seeks", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_seeks", 64);
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"abc")]);
     let tx = db.begin().unwrap();
     let mut record = tx.record(rk(1)).unwrap();
@@ -310,8 +310,8 @@ fn seeks_before_the_start_fail_and_reads_past_the_end_return_nothing() {
 
 #[test]
 fn a_record_cut_to_nothing_is_gone_and_a_system_key_opens_for_writing() {
-    let (_c, magoi) = handles_cluster("magoi_cut", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_cut", 64);
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"abc")]);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -330,8 +330,8 @@ fn a_record_cut_to_nothing_is_gone_and_a_system_key_opens_for_writing() {
 
 #[test]
 fn a_handle_that_only_reads_notes_nothing() {
-    let (_c, magoi) = handles_cluster("magoi_reader", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_reader", 64);
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"abc")]);
     let mut tx = db.begin().unwrap();
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -364,7 +364,7 @@ fn stop_block_servers(c: &SimCluster) {
     }
 }
 
-fn cold_cluster(name: &str) -> (SimCluster, Magoi<SimConnector>) {
+fn cold_cluster(name: &str) -> (SimCluster, Engine<SimConnector>) {
     cold_cluster_with(name, |_| {})
 }
 
@@ -372,7 +372,7 @@ fn cold_cluster(name: &str) -> (SimCluster, Magoi<SimConnector>) {
 fn cold_cluster_with(
     name: &str,
     change: impl FnOnce(&mut Settings),
-) -> (SimCluster, Magoi<SimConnector>) {
+) -> (SimCluster, Engine<SimConnector>) {
     let c = cluster(name);
     let mut settings = Settings {
         block_client: ClientConfig {
@@ -382,8 +382,8 @@ fn cold_cluster_with(
         ..settings()
     };
     change(&mut settings);
-    let magoi = c.magoi(settings);
-    (c, magoi)
+    let engine = c.engine(settings);
+    (c, engine)
 }
 
 fn start_block_servers(c: &SimCluster) {
@@ -395,8 +395,8 @@ fn start_block_servers(c: &SimCluster) {
 
 #[test]
 fn a_dropped_handles_failure_is_returned_by_commit() {
-    let (c, magoi) = cold_cluster("magoi_dropped_handle");
-    let db = partition(&magoi, "db", PLAIN);
+    let (c, engine) = cold_cluster("magoi_dropped_handle");
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     // Opening reads branches only.
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -416,8 +416,8 @@ fn a_dropped_handles_failure_is_returned_by_commit() {
 
 #[test]
 fn finish_reports_a_failure_itself() {
-    let (c, magoi) = cold_cluster("magoi_finish_fails");
-    let db = partition(&magoi, "db", PLAIN);
+    let (c, engine) = cold_cluster("magoi_finish_fails");
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let base = tx.base();
     let mut handle = tx.record_mut(rk(1)).unwrap();
@@ -444,8 +444,8 @@ fn failed_edits_by_method_leave_the_handle_as_it_was() {
         ("write", |h| Ok(h.write_all(&[1; 64])?)),
     ];
     for (name, edit) in edits {
-        let (c, magoi) = cold_cluster(&format!("magoi_failed_{name}"));
-        let db = partition(&magoi, "db", PLAIN);
+        let (c, engine) = cold_cluster(&format!("magoi_failed_{name}"));
+        let db = partition(&engine, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let mut handle = tx.record_mut(rk(1)).unwrap();
         handle.seek(SeekFrom::Start(40)).unwrap();
@@ -471,10 +471,10 @@ fn failed_edits_by_method_leave_the_handle_as_it_was() {
 #[test]
 fn a_failed_insert_in_pieces_leaves_the_length_the_tree_has() {
     for large_write in [false, true] {
-        let (c, magoi) = cold_cluster_with(&format!("magoi_pieces_{large_write}"), |s| {
+        let (c, engine) = cold_cluster_with(&format!("magoi_pieces_{large_write}"), |s| {
             s.tree_memory_budget = 64;
         });
-        let db = partition(&magoi, "db", PLAIN);
+        let db = partition(&engine, "db", PLAIN);
         let mut tx = db.begin().unwrap();
         let mut handle = tx.record_mut(rk(1)).unwrap();
         stop_block_servers(&c);
@@ -530,8 +530,8 @@ fn every_failed_edit_fails_the_commit() {
         }),
     ];
     let c = cluster("magoi_failed_edit_refusals");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, &[7; 100])]);
     let head = db.head().unwrap();
     for (name, fail) in refusals {
@@ -697,11 +697,11 @@ fn every_failed_edit_fails_the_commit() {
         ),
     ];
     for (name, fail, reported) in failures {
-        let (c, magoi) = cold_cluster_with(&format!("magoi_failed_edit_{reported}_{name}"), |s| {
+        let (c, engine) = cold_cluster_with(&format!("magoi_failed_edit_{reported}_{name}"), |s| {
             s.block_client.cache_budget = 0;
             s.write_buffer = 64;
         });
-        let db = partition(&magoi, "db", PLAIN);
+        let db = partition(&engine, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let base = tx.base();
         let result = fail(&mut tx, &c);
@@ -716,8 +716,8 @@ fn every_failed_edit_fails_the_commit() {
     }
     // A read that fails is not an edit: through the transaction, through a handle, or
     // in opening one.
-    let (c, magoi) = cold_cluster_with("magoi_failed_read", |s| s.block_client.cache_budget = 0);
-    let db = partition(&magoi, "db", PLAIN);
+    let (c, engine) = cold_cluster_with("magoi_failed_read", |s| s.block_client.cache_budget = 0);
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let mut handle = tx.record_mut(rk(1)).unwrap();
     stop_block_servers(&c);
@@ -737,8 +737,8 @@ fn every_failed_edit_fails_the_commit() {
 /// it at its next operation.
 #[test]
 fn a_length_that_cannot_be_read_again_is_read_at_the_next_operation() {
-    let (c, magoi) = cold_cluster_with("magoi_stale_length", |s| s.block_client.cache_budget = 0);
-    let db = partition(&magoi, "db", PLAIN);
+    let (c, engine) = cold_cluster_with("magoi_stale_length", |s| s.block_client.cache_budget = 0);
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let mut handle = tx.record_mut(rk(1)).unwrap();
     handle.seek(SeekFrom::Start(40)).unwrap();
@@ -763,8 +763,8 @@ fn a_length_that_cannot_be_read_again_is_read_at_the_next_operation() {
 #[test]
 fn a_dropped_run_takes_the_position_back_to_its_start() {
     for by_flush in [false, true] {
-        let (c, magoi) = cold_cluster(&format!("magoi_dropped_run_{by_flush}"));
-        let db = partition(&magoi, "db", PLAIN);
+        let (c, engine) = cold_cluster(&format!("magoi_dropped_run_{by_flush}"));
+        let db = partition(&engine, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let mut handle = tx.record_mut(rk(1)).unwrap();
         handle.seek(SeekFrom::Start(40)).unwrap();
@@ -798,8 +798,8 @@ fn a_dropped_run_takes_the_position_back_to_its_start() {
 fn a_failed_append_leaves_the_handle_as_it_was() {
     for gathered in [false, true] {
         let name = format!("magoi_failed_append_{gathered}");
-        let (c, magoi) = cold_cluster_with(&name, |s| s.block_client.cache_budget = 0);
-        let db = partition(&magoi, "db", PLAIN);
+        let (c, engine) = cold_cluster_with(&name, |s| s.block_client.cache_budget = 0);
+        let db = partition(&engine, "db", PLAIN);
         let mut tx = tx_on_a_cold_record(&db);
         let mut handle = tx.record_mut(rk(1)).unwrap();
         handle.seek(SeekFrom::Start(40)).unwrap();
@@ -822,10 +822,10 @@ fn a_failed_append_leaves_the_handle_as_it_was() {
         assert_eq!(tx.get(rk(1)).unwrap(), [7; 100], "gathered {gathered}");
     }
 
-    let (c, magoi) = cold_cluster_with("magoi_dropped_appender", |s| {
+    let (c, engine) = cold_cluster_with("magoi_dropped_appender", |s| {
         s.block_client.cache_budget = 0
     });
-    let db = partition(&magoi, "db", PLAIN);
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = tx_on_a_cold_record(&db);
     let mut appender = tx.appender(rk(1)).unwrap();
     stop_block_servers(&c);
@@ -841,8 +841,8 @@ fn a_failed_append_leaves_the_handle_as_it_was() {
 /// way and leave some of them.
 #[test]
 fn a_failed_append_or_compaction_is_noted_as_one() {
-    let (c, magoi) = cold_cluster_with("magoi_failed_kinds", |s| s.block_client.cache_budget = 0);
-    let db = partition(&magoi, "db", PLAIN);
+    let (c, engine) = cold_cluster_with("magoi_failed_kinds", |s| s.block_client.cache_budget = 0);
+    let db = partition(&engine, "db", PLAIN);
     // Small appends, committed one at a time, so record 1 has fragments.
     for i in 0..4u8 {
         let mut tx = db.begin().unwrap();
@@ -925,8 +925,8 @@ impl HoleMap {
 #[test]
 fn seek_data_and_seek_hole_against_a_model() {
     for (n, write_buffer) in [0, 64].into_iter().enumerate() {
-        let (_c, magoi) = handles_cluster(&format!("magoi_holes_{n}"), write_buffer);
-        let db = partition(&magoi, "db", PLAIN);
+        let (_c, engine) = handles_cluster(&format!("magoi_holes_{n}"), write_buffer);
+        let db = partition(&engine, "db", PLAIN);
         let mut rng = Rng::new(31 + n as u64);
         let first = rng.bytes(40);
         put_all(&db, &[(1, &first)]);
@@ -1024,8 +1024,8 @@ fn seek_data_and_seek_hole_against_a_model() {
 /// Holes of at least a leaf stay holes once committed, so a view finds them too.
 #[test]
 fn a_record_finds_its_holes_in_a_view_and_a_transaction() {
-    let (_c, magoi) = handles_cluster("magoi_view_holes", 64);
-    let db = partition(&magoi, "db", PLAIN);
+    let (_c, engine) = handles_cluster("magoi_view_holes", 64);
+    let db = partition(&engine, "db", PLAIN);
     let mut tx = db.begin().unwrap();
     let mut rec = tx.record_mut(rk(1)).unwrap();
     rec.write_all(&[7; 20]).unwrap();

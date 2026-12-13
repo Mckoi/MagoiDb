@@ -1,13 +1,13 @@
-# dbclient
+# magoidb
 
-A Node.js client for `dbserver` with TypeScript types, connection pooling, row streaming, and large binary transfers. Zero runtime dependencies.
+A Node.js client for `magoidb-server` with TypeScript types, connection pooling, row streaming, and large binary transfers. Zero runtime dependencies.
 
 Requires **Node.js 22+**.
 
 ## Quick Start
 
 ```js
-import { connect, real } from 'dbclient';
+import { connect, real } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -29,14 +29,14 @@ console.log(rows); // [ [ 7, 9, 2.5 ] ]
 await conn.close();
 ```
 
-For web servers and concurrent workloads, use [`createPool`](#connection-pool) from `dbclient/pool` instead of managing single connections directly.
+For web servers and concurrent workloads, use [`createPool`](#connection-pool) from `magoidb/pool` instead of managing single connections directly.
 
 ## Setup
 
-`dbclient` is an ESM package (`"type": "module"`) in `clients/js/` with bundled TypeScript declarations and two entry points:
+`magoidb` is an ESM package (`"type": "module"`) in `clients/js/` with bundled TypeScript declarations and two entry points:
 
-- `dbclient` — single connections, transactions, streaming, batches, large values, and admin calls.
-- `dbclient/pool` — connection pooling.
+- `magoidb` — single connections, transactions, streaming, batches, large values, and admin calls.
+- `magoidb/pool` — connection pooling.
 
 Build the package from `clients/js/`:
 
@@ -56,7 +56,7 @@ Use `connect(options)` to open a connection:
 | `profile` | *(required)* | Profile (username) to authenticate as. |
 | `password` | *(required)* | Profile password. |
 | `tls` | `false` on localhost | Node.js TLS options, or `false` to disable TLS on loopback hosts. |
-| `name` | `'dbclient'` | Client name reported to the server. |
+| `name` | `'magoidb'` | Client name reported to the server. |
 | `integers` | `'number'` | How `INTEGER` values are returned: `'number'` or `'bigint'`. |
 | `connectTimeout` | `10000` | Timeout in milliseconds for connecting and authenticating. |
 
@@ -66,7 +66,7 @@ Connections to non-localhost addresses require TLS. Pass any standard Node.js [`
 
 ```js
 import { readFileSync } from 'node:fs';
-import { connect } from 'dbclient';
+import { connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -81,7 +81,7 @@ console.log(rtt >= 0); // true
 await conn.close();
 ```
 
-See [docs/operations.md](../../docs/operations.md) (section 10) for configuring TLS certificates on `dbserver`.
+See [docs/operations.md](../../docs/operations.md) (section 10) for configuring TLS certificates on `magoidb-server`.
 
 ### Connection Lifecycle
 
@@ -96,7 +96,7 @@ See [docs/operations.md](../../docs/operations.md) (section 10) for configuring 
 For one-off statements, `conn.run()` runs a single SQL statement in its own transaction:
 
 ```js
-import { connect } from 'dbclient';
+import { connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -146,7 +146,7 @@ You can pass `{ timeout }` (in milliseconds) or an `AbortSignal` (`{ signal }`) 
 
 ### Strict Numeric Types
 
-`dbserver` is strictly typed and does not implicitly convert between `INTEGER` and `REAL`. Whole JavaScript numbers are sent as `INTEGER` and fractional numbers (plus `NaN` and `±Infinity`) as `REAL`.
+`magoidb-server` is strictly typed and does not implicitly convert between `INTEGER` and `REAL`. Whole JavaScript numbers are sent as `INTEGER` and fractional numbers (plus `NaN` and `±Infinity`) as `REAL`.
 
 When passing a whole number to a `REAL` column, wrap it with `real(x)`. Use `integer(x)` if you want to be explicit about an integer.
 
@@ -158,7 +158,7 @@ JavaScript `number` loses precision above `Number.MAX_SAFE_INTEGER` (2^53 − 1)
 - **Reading**: by default, reading an `INTEGER` outside the safe range throws `IntegerRangeError`. Set `integers: 'bigint'` on `connect()`, `createPool()`, or an individual query to receive all `INTEGER` values as `bigint`.
 
 ```js
-import { connect, integer, real } from 'dbclient';
+import { connect, integer, real } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -201,7 +201,7 @@ If a retryable error occurs (such as a serialization `Conflict`), the callback i
 For explicit control, use `conn.begin(database)` along with `tx.execute()`, `tx.commit()`, and `tx.rollback()`. Transactions also support `await using`, which rolls back automatically if the block exits before `commit()`.
 
 ```js
-import { connect } from 'dbclient';
+import { connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -239,7 +239,7 @@ If the connection drops while a commit is in flight (or `commit({ signal })` is 
 
 ```js
 import { randomUUID } from 'node:crypto';
-import { CommitUnknownError, connect } from 'dbclient';
+import { CommitUnknownError, connect } from 'magoidb';
 
 const options = {
   host: 'localhost',
@@ -273,7 +273,7 @@ await conn.close();
 For large result sets, use `tx.query()` instead of `tx.execute()`. It returns an `AsyncIterable` that streams rows incrementally with backpressure (default window size: 1 MiB, configurable with `{ window }`).
 
 ```js
-import { connect } from 'dbclient';
+import { connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -307,7 +307,7 @@ Execution stops at the first failing statement and throws `BatchError`, which ex
 You can pass `{ signal }` to cancel a batch: any running statement fails with `Cancelled` (though a commit already in progress will finish), and `conn.batch()` rolls back without retrying.
 
 ```js
-import { BatchError, connect } from 'dbclient';
+import { BatchError, connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -340,10 +340,10 @@ await conn.close();
 
 ## Connection Pool
 
-Import `createPool` from `dbclient/pool` to manage a pool of connections for a server and profile. The pool shares connections across concurrent transactions, keeps idle connections alive, reconnects after failures, and retries lost transactions on another healthy connection (unless a commit is already in doubt).
+Import `createPool` from `magoidb/pool` to manage a pool of connections for a server and profile. The pool shares connections across concurrent transactions, keeps idle connections alive, reconnects after failures, and retries lost transactions on another healthy connection (unless a commit is already in doubt).
 
 ```js
-import { createPool } from 'dbclient/pool';
+import { createPool } from 'magoidb/pool';
 
 const pool = createPool({
   host: 'localhost',
@@ -392,7 +392,7 @@ For `BLOB` values too large to hold in memory at once, stream them in with `uplo
 
 ```js
 import { Readable } from 'node:stream';
-import { connect } from 'dbclient';
+import { connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -451,7 +451,7 @@ await conn.close();
 | `ProtocolError` | Unexpected or invalid response from server | — |
 
 ```js
-import { DbError, codes, connect } from 'dbclient';
+import { DbError, codes, connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -477,7 +477,7 @@ await conn.close();
 Profiles with administrator privileges can manage databases and profiles via `conn.admin` (non-admin profiles receive a `NotAllowed` error):
 
 ```js
-import { connect } from 'dbclient';
+import { connect } from 'magoidb';
 
 const conn = await connect({
   host: 'localhost',
@@ -498,7 +498,7 @@ await conn.close();
 
 ## Limits
 
-Default limits enforced by `dbserver` and `dbclient` (negotiated limits are available at runtime on `conn.limits`):
+Default limits enforced by `magoidb-server` and `magoidb` (negotiated limits are available at runtime on `conn.limits`):
 
 | Limit | Default | Notes |
 | --- | --- | --- |
@@ -520,5 +520,5 @@ Default limits enforced by `dbserver` and `dbclient` (negotiated limits are avai
 ## Further Reading
 
 - [SQL dialect reference](../../docs/client/sql.md)
-- [Running and configuring `dbserver`](../../docs/operations.md)
+- [Running and configuring `magoidb-server`](../../docs/operations.md)
 - [SQL wire protocol specification](../../docs/client-implementors/sql-protocol.md)

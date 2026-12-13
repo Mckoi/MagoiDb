@@ -2,7 +2,7 @@
 //! reads the SQL planner costs cost, in rows walked, through the public calls of
 //! `tables` alone.
 //!
-//! For each `--rows` size it starts a system with `Magoi::local` and loads one table,
+//! For each `--rows` size it starts a system with `Engine::local` and loads one table,
 //! `c`: an INTEGER key `id` (its primary key), `few` (an INTEGER of 100 values, each
 //! held by one row in 100), `many` (an INTEGER, distinct), `t` (12 random letters, TEXT,
 //! an index without a prefix, as `CREATE INDEX` makes it), an index on each and one on
@@ -30,8 +30,8 @@
 use std::ops::Bound;
 use std::time::{Duration, Instant};
 
-use db::magoi::{LocalConfig, Magoi, TreeCaps};
-use db::model::tables::{self, Column, Db, Index, Table, TableDef, Tx, Type, Value};
+use magoidb::engine::{Engine, LocalConfig, TreeCaps};
+use magoidb::model::tables::{self, Column, Db, Index, Table, TableDef, Tx, Type, Value};
 
 use crate::Result;
 use crate::clients::Rng;
@@ -115,7 +115,7 @@ pub(crate) fn sql_costs_scenario(options: &Options) -> Result<()> {
         "== sql-costs: the SQL planner's reads, in rows walked; {ROUNDS} rounds of each, \
          each round {ops} calls (the crossing: every id of its spacing); a block client \
          cache of {} MiB",
-        db::magoi::ClientConfig::default().cache_budget >> 20,
+        magoidb::engine::ClientConfig::default().cache_budget >> 20,
     );
     for n in sizes {
         run_size(options, n, ops)?;
@@ -129,7 +129,7 @@ fn run_size(options: &Options, n: u64, ops: usize) -> Result<()> {
         .join(format!("db-sql-costs-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut config = LocalConfig {
-        registry: db::model::registry(),
+        registry: magoidb::model::registry(),
         ..options.local_config()
     };
     config.block_server.sync_writes = options.sync;
@@ -138,11 +138,11 @@ fn run_size(options: &Options, n: u64, ops: usize) -> Result<()> {
     config.partition_server.sync_log = options.sync;
     config.lookup.sync_journal = options.sync;
     let result = (|| {
-        let magoi = Magoi::local(&dir, config).map_err(|e| format!("starting: {e}"))?;
-        magoi
+        let engine = Engine::local(&dir, config).map_err(|e| format!("starting: {e}"))?;
+        engine
             .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
             .map_err(|e| format!("creating the partition: {e}"))?;
-        let partition = magoi
+        let partition = engine
             .partition("bench")
             .map_err(|e| format!("opening the partition: {e}"))?;
         let db = Db::new(&partition).map_err(|e| e.to_string())?;
@@ -271,13 +271,13 @@ fn run_size(options: &Options, n: u64, ops: usize) -> Result<()> {
 /// Walks the whole table, and gives the time of a row.
 /// A transaction of `db` begun, and the length of `index` read in it, untimed: what a
 /// plan's gather has done before its first count.
-fn fresh<C: db::magoi::Connector>(db: &Db<C>, table: &Table, index: &str) -> Result<Tx<C>> {
+fn fresh<C: magoidb::engine::Connector>(db: &Db<C>, table: &Table, index: &str) -> Result<Tx<C>> {
     let tx = db.begin().map_err(|e| e.to_string())?;
     tx.index_len(table, index).map_err(|e| e.to_string())?;
     Ok(tx)
 }
 
-fn walk_all<C: db::magoi::Connector>(tx: &Tx<C>, table: &Table, n: u64) -> Result<Duration> {
+fn walk_all<C: magoidb::engine::Connector>(tx: &Tx<C>, table: &Table, n: u64) -> Result<Duration> {
     let started = Instant::now();
     let mut seen = 0;
     for item in tx.rows(table, 0).map_err(|e| e.to_string())? {
@@ -293,7 +293,7 @@ fn walk_all<C: db::magoi::Connector>(tx: &Tx<C>, table: &Table, n: u64) -> Resul
 
 /// One walk of `Tx::rows` from the first of `ids` (sorted) to the last, keeping the rows
 /// they name, as the executor's walk does.
-fn walk_ids<C: db::magoi::Connector>(tx: &Tx<C>, table: &Table, ids: &[u64]) -> Result<()> {
+fn walk_ids<C: magoidb::engine::Connector>(tx: &Tx<C>, table: &Table, ids: &[u64]) -> Result<()> {
     let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
         return Ok(());
     };
@@ -315,7 +315,7 @@ fn walk_ids<C: db::magoi::Connector>(tx: &Tx<C>, table: &Table, ids: &[u64]) -> 
     Ok(())
 }
 
-fn first_of<C: db::magoi::Connector>(
+fn first_of<C: magoidb::engine::Connector>(
     tx: &Tx<C>,
     table: &Table,
     index: &str,
@@ -328,7 +328,7 @@ fn first_of<C: db::magoi::Connector>(
         .map_err(|e| e.to_string())
 }
 
-fn count_of<C: db::magoi::Connector>(
+fn count_of<C: magoidb::engine::Connector>(
     tx: &Tx<C>,
     table: &Table,
     index: &str,

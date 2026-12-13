@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use db::service::{Histogram, RunCounters};
-use db::wire::Message;
+use magoidb::service::{Histogram, RunCounters};
+use magoidb::wire::Message;
 
 use crate::clients::Sample;
 

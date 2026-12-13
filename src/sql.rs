@@ -13,17 +13,17 @@
 //! [`execute_with`] where another thread may stop it.
 //!
 //! ```no_run
-//! use db::magoi::{LocalConfig, Magoi, TreeCaps};
-//! use db::model::{self, tables};
-//! use db::sql::{self, Params};
+//! use magoidb::{Engine, LocalConfig, TreeCaps};
+//! use magoidb::model::{self, tables};
+//! use magoidb::sql::{self, Params};
 //!
 //! let config = LocalConfig {
 //!     registry: model::registry(),
 //!     ..LocalConfig::default()
 //! };
-//! let magoi = Magoi::local("data", config)?;
-//! magoi.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
-//! let db = tables::Db::new(&magoi.partition("shop")?)?;
+//! let engine = Engine::local("data", config)?;
+//! engine.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
+//! let db = tables::Db::new(&engine.partition("shop")?)?;
 //!
 //! let prepared = sql::prepare(
 //!     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, UNIQUE (name))",
@@ -210,7 +210,7 @@ pub use sqlparse::{ParseError, Span};
 
 use sqlparse::ast::Statement;
 
-use crate::magoi::{Connector, StopFlag};
+use crate::engine::{Connector, StopFlag};
 use crate::model::tables::Tx;
 use exec::memory::Most;
 
@@ -293,10 +293,10 @@ pub struct Limits {
     /// never cleared, and the limits below set it too.
     pub stop: StopFlag,
     /// The most bytes of rows the statement may hold at a time: past it, it is stopped with
-    /// [`StopReason::Memory`](crate::magoi::StopReason::Memory).
+    /// [`StopReason::Memory`](crate::engine::StopReason::Memory).
     pub memory: u64,
     /// The most bytes a query's result may take: past it, the query is stopped with
-    /// [`StopReason::ResultTooLong`](crate::magoi::StopReason::ResultTooLong).
+    /// [`StopReason::ResultTooLong`](crate::engine::StopReason::ResultTooLong).
     pub result: u64,
 }
 

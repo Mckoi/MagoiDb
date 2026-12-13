@@ -2,7 +2,7 @@
 //! and the bound the searches' costs are checked against.
 
 use crate::collections::Error;
-use crate::magoi::{Edit, Magoi, Partition, Snapshot, Store};
+use crate::engine::{Edit, Engine, Partition, Snapshot, Store};
 use crate::model::named;
 use crate::test_support::{
     Rng, SimCluster, SimConnector, client_cluster, client_partition, client_settings,
@@ -12,11 +12,11 @@ pub(super) type Sim = SimConnector;
 
 /// A cluster, a system on it and a partition of type `kind` named "db". Bind all three,
 /// so that they drop in reverse order.
-pub(super) fn setup(name: &str, kind: &str) -> (SimCluster, Magoi<Sim>, Partition<Sim>) {
+pub(super) fn setup(name: &str, kind: &str) -> (SimCluster, Engine<Sim>, Partition<Sim>) {
     let c = client_cluster(name);
-    let magoi = c.magoi(client_settings());
-    let db = client_partition(&magoi, "db", kind);
-    (c, magoi, db)
+    let engine = c.engine(client_settings());
+    let db = client_partition(&engine, "db", kind);
+    (c, engine, db)
 }
 
 /// Every item of an iterator that a call returned, failing the test on any error.

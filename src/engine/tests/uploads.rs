@@ -2,8 +2,8 @@
 //! `Tx::adopt`).
 
 use super::support::{PLAIN, cluster, get, partition, put_all, rk, settings};
-use crate::magoi::upload::GATHERED;
-use crate::magoi::*;
+use crate::engine::upload::GATHERED;
+use crate::engine::*;
 use crate::test_support::SimConnector;
 use crate::transport::sim::Crash;
 use crate::wire::{Message, NodeId};
@@ -27,8 +27,8 @@ fn upload(db: &Partition<SimConnector>, bytes: &[u8], piece: usize) -> Uploaded 
 #[test]
 fn an_upload_is_adopted_by_any_transaction_of_its_partition() {
     let c = cluster("magoi_upload");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"one"), (2, b"two"), (3, b"three")]);
     let bytes = pattern(5_000);
     let uploaded = upload(&db, &bytes, 333);
@@ -68,8 +68,8 @@ fn an_upload_is_adopted_by_any_transaction_of_its_partition() {
 #[test]
 fn an_upload_of_nothing_removes_the_record() {
     let c = cluster("magoi_upload_empty");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"one")]);
     let nothing = db.upload().finish().unwrap();
     assert!(nothing.is_empty());
@@ -88,8 +88,8 @@ fn an_upload_of_nothing_removes_the_record() {
 #[test]
 fn an_upload_is_gathered_into_leaves() {
     let c = cluster("magoi_upload_gathered");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     for len in [GATHERED - 1, GATHERED, GATHERED + 5, 2 * GATHERED] {
         let bytes = pattern(len);
         for piece in [len, GATHERED, 300] {
@@ -105,10 +105,10 @@ fn an_upload_is_gathered_into_leaves() {
 #[test]
 fn an_upload_of_another_partition_is_refused() {
     let c = cluster("magoi_upload_other");
-    let magoi = c.magoi(settings());
+    let engine = c.engine(settings());
     let (db, other) = (
-        partition(&magoi, "db", PLAIN),
-        partition(&magoi, "other", PLAIN),
+        partition(&engine, "db", PLAIN),
+        partition(&engine, "other", PLAIN),
     );
     let uploaded = upload(&other, &pattern(100), 100);
     let mut tx = db.begin().unwrap();
@@ -127,14 +127,14 @@ fn an_upload_of_another_partition_is_refused() {
 #[test]
 fn an_upload_dropped_gives_its_clients_back() {
     let c = cluster("magoi_upload_dropped");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
-    let idle = magoi.idle_addresses();
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
+    let idle = engine.idle_addresses();
     let mut dropped = db.upload();
     dropped.append(&pattern(3_000)).unwrap();
     drop(dropped);
     upload(&db, &pattern(3_000), 3_000);
-    assert_eq!(magoi.idle_addresses(), idle);
+    assert_eq!(engine.idle_addresses(), idle);
 }
 
 /// Finished, it is synced: every block server loses power before the transaction that adopts it
@@ -142,8 +142,8 @@ fn an_upload_dropped_gives_its_clients_back() {
 #[test]
 fn an_upload_outlives_a_power_loss_before_its_commit_and_after_it() {
     let c = cluster("magoi_upload_power");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"one")]);
     let bytes = pattern(4_000);
     let uploaded = upload(&db, &bytes, 1_000);
@@ -155,7 +155,7 @@ fn an_upload_outlives_a_power_loss_before_its_commit_and_after_it() {
         }
     };
     // Clients that have cached nothing, so that each reads from the servers.
-    let fresh = || c.magoi(settings()).partition("db").unwrap();
+    let fresh = || c.engine(settings()).partition("db").unwrap();
     lose_power();
     let mut tx = fresh().begin().unwrap();
     tx.adopt(rk(5), &uploaded).unwrap();

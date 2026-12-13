@@ -11,7 +11,7 @@ use super::schema::Schema;
 use super::{CATALOG, Error, INDEX_NAMES, TABLE_IDS, Table, schema_key, stored};
 use crate::btree::RecordKey;
 use crate::collections::{DelimitedList, EntrySearch, Sequence};
-use crate::magoi::{self, Edit, Snapshot};
+use crate::engine::{self, Edit, Snapshot};
 
 /// The separator between a name and its id.
 const SEPARATOR: u8 = 0xFE;
@@ -77,18 +77,22 @@ impl Names {
             })
     }
 
-    fn find(self, s: &impl Snapshot, name: &str) -> Result<EntrySearch, magoi::Error> {
+    fn find(self, s: &impl Snapshot, name: &str) -> Result<EntrySearch, engine::Error> {
         self.list()
             .search_by(s, |entry| Ok(self.name_of(entry)?.cmp(name.as_bytes())))
             .map_err(stored)
     }
 
-    fn decoded(self, entry: &[u8]) -> Result<(String, u32), magoi::Error> {
+    fn decoded(self, entry: &[u8]) -> Result<(String, u32), engine::Error> {
         decode(entry).ok_or_else(|| Error::malformed(self.0, BAD_ENTRY))
     }
 
     /// The table id of `name`.
-    pub(crate) fn lookup(self, s: &impl Snapshot, name: &str) -> Result<Option<u32>, magoi::Error> {
+    pub(crate) fn lookup(
+        self,
+        s: &impl Snapshot,
+        name: &str,
+    ) -> Result<Option<u32>, engine::Error> {
         match self.find(s, name)? {
             EntrySearch::Found { entry, .. } => Ok(Some(self.decoded(&entry)?.1)),
             EntrySearch::Missing { .. } => Ok(None),
@@ -96,7 +100,7 @@ impl Names {
     }
 
     /// Adds `name` with `id`. The name must not be in the record.
-    pub(crate) fn add(self, e: &mut impl Edit, name: &str, id: u32) -> Result<(), magoi::Error> {
+    pub(crate) fn add(self, e: &mut impl Edit, name: &str, id: u32) -> Result<(), engine::Error> {
         let offset = match self.find(&*e, name)? {
             EntrySearch::Found { .. } => unreachable!("the caller checked the name"),
             EntrySearch::Missing { offset } => offset,
@@ -107,7 +111,11 @@ impl Names {
     }
 
     /// Removes `name`, and returns its id, if it is in the record.
-    pub(crate) fn remove(self, e: &mut impl Edit, name: &str) -> Result<Option<u32>, magoi::Error> {
+    pub(crate) fn remove(
+        self,
+        e: &mut impl Edit,
+        name: &str,
+    ) -> Result<Option<u32>, engine::Error> {
         match self.find(&*e, name)? {
             EntrySearch::Found { offset, entry } => {
                 let id = self.decoded(&entry)?.1;
@@ -119,7 +127,7 @@ impl Names {
     }
 
     /// Every name, in byte order.
-    pub(crate) fn names(self, s: &impl Snapshot) -> Result<Vec<String>, magoi::Error> {
+    pub(crate) fn names(self, s: &impl Snapshot) -> Result<Vec<String>, engine::Error> {
         self.list()
             .iter_from(s, 0)
             .map_err(stored)?
@@ -129,7 +137,7 @@ impl Names {
 }
 
 /// A new table id. [`Error::BadDefinition`] once every id has been given.
-pub(crate) fn next_id(e: &mut impl Edit) -> Result<u32, magoi::Error> {
+pub(crate) fn next_id(e: &mut impl Edit) -> Result<u32, engine::Error> {
     let ids = Sequence::at(TABLE_IDS);
     if ids.current(&*e).map_err(stored)? >= LAST_TABLE {
         return Err(Error::BadDefinition("every table id has been given").into());
@@ -139,7 +147,7 @@ pub(crate) fn next_id(e: &mut impl Edit) -> Result<u32, magoi::Error> {
 }
 
 /// The table named `name`, read from its schema record.
-pub(crate) fn table(s: &impl Snapshot, name: &str) -> Result<Option<Table>, magoi::Error> {
+pub(crate) fn table(s: &impl Snapshot, name: &str) -> Result<Option<Table>, engine::Error> {
     let Some(id) = TABLES.lookup(s, name)? else {
         return Ok(None);
     };
@@ -157,7 +165,7 @@ pub(crate) fn table(s: &impl Snapshot, name: &str) -> Result<Option<Table>, mago
 
 /// The table that has the index named `name`: one search of the record of index names,
 /// then the table's schema record. A name whose table lacks the index is malformed.
-pub(crate) fn index_table(s: &impl Snapshot, name: &str) -> Result<Option<Table>, magoi::Error> {
+pub(crate) fn index_table(s: &impl Snapshot, name: &str) -> Result<Option<Table>, engine::Error> {
     let Some(id) = INDEXES.lookup(s, name)? else {
         return Ok(None);
     };
@@ -177,7 +185,7 @@ pub(crate) fn index_table(s: &impl Snapshot, name: &str) -> Result<Option<Table>
 pub(crate) fn check_index_names<'a>(
     s: &impl Snapshot,
     names: impl IntoIterator<Item = &'a str>,
-) -> Result<(), magoi::Error> {
+) -> Result<(), engine::Error> {
     for name in names {
         if INDEXES.lookup(s, name)?.is_some() {
             return Err(Error::IndexExists(name.to_string()).into());
@@ -191,7 +199,7 @@ pub(crate) fn remove_index_name(
     e: &mut impl Edit,
     name: &str,
     id: u32,
-) -> Result<(), magoi::Error> {
+) -> Result<(), engine::Error> {
     match INDEXES.remove(e, name)? {
         Some(found) if found == id => Ok(()),
         _ => Err(Error::malformed(
@@ -202,7 +210,7 @@ pub(crate) fn remove_index_name(
 }
 
 /// The schema of table `id`, if it exists.
-pub(crate) fn schema(s: &impl Snapshot, id: u32) -> Result<Option<Schema>, magoi::Error> {
+pub(crate) fn schema(s: &impl Snapshot, id: u32) -> Result<Option<Schema>, engine::Error> {
     let key = schema_key(id);
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut s.record(key)?, &mut bytes)?;
@@ -216,7 +224,7 @@ pub(crate) fn schema(s: &impl Snapshot, id: u32) -> Result<Option<Schema>, magoi
 
 /// Writes a new table's schema, its catalog entry and its indexes' names, and returns
 /// its id. Neither the table's name nor any of its indexes' may be in its record.
-pub(crate) fn create(e: &mut impl Edit, schema: &Schema) -> Result<u32, magoi::Error> {
+pub(crate) fn create(e: &mut impl Edit, schema: &Schema) -> Result<u32, engine::Error> {
     let id = next_id(e)?;
     e.put(schema_key(id), &schema.encode())?;
     TABLES.add(e, &schema.name, id)?;

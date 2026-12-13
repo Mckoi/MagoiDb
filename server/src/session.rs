@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use db::magoi::{Connector, PendingCommit, StopFlag, StopReason};
-use db::model::tables::Db;
+use magoidb::engine::{Connector, PendingCommit, StopFlag, StopReason};
+use magoidb::model::tables::Db;
 
 use crate::outgoing::Outgoing;
 use crate::profiles::Action;
@@ -280,7 +280,7 @@ pub(crate) fn serve<C: Connector>(server: Arc<Inner<C>>, socket: TcpStream, perm
     });
     let sending = Arc::clone(&conn);
     let writing = thread::Builder::new()
-        .name("dbserver writer".into())
+        .name("magoidb-server writer".into())
         .spawn(move || sending.out.write_to(writer));
     let Ok(writing) = writing else {
         return;

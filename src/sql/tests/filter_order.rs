@@ -133,10 +133,10 @@ const SCHEMA: [&str; 6] = [
 ];
 
 fn tables(name: &str) -> (Db<Sim>, impl Sized, impl Sized) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     make(&db, &SCHEMA);
     make(&db, &["INSERT INTO one VALUES (1)"]);
-    (db, c, magoi)
+    (db, c, engine)
 }
 
 /// The switch (section 8): those that cannot fail first by default, in the reference and

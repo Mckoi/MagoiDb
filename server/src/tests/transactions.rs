@@ -280,10 +280,10 @@ fn a_database_there_is_not_and_one_that_is_none() {
         assert_eq!((refused.code, refused.ended), (Code::NoDatabase, true));
         assert_eq!(refused.detail("name"), Some(name));
     }
-    let magoi = &served.server().inner.magoi;
-    let caps = db::magoi::TreeCaps::DEFAULT;
-    let named = db::model::named::KIND;
-    magoi.create_partition("other", named, caps).unwrap();
+    let engine = &served.server().inner.engine;
+    let caps = magoidb::engine::TreeCaps::DEFAULT;
+    let named = magoidb::model::named::KIND;
+    engine.create_partition("other", named, caps).unwrap();
     assert_eq!(code(client.begin("other")), (Code::NoDatabase, true));
     let create = |name: &str| Request::CreateDatabase { name: name.into() };
     let made = client.ask(0, &create("other"));

@@ -1,8 +1,8 @@
 # Client guide: collections
 
-`db::collections` provides collection types stored in single partition records: fixed-width lists, sets, and maps, as well as string sets, lists, and maps. Data models build their tables and indexes on top of these collections.
+`magoidb::collections` provides collection types stored in single partition records: fixed-width lists, sets, and maps, as well as string sets, lists, and maps. Data models build their tables and indexes on top of these collections.
 
-The library is itself a client: it is built strictly on the public API of `db::magoi` and nothing below it. Its operations run on the reference model's handle (`named`), so all rules in [`introduction.md`](introduction.md) and [`transactions.md`](transactions.md) apply.
+The library is itself a client: it is built strictly on the public API of `magoidb::engine` and nothing below it. Its operations run on the reference model's handle (`named`), so all rules in [`introduction.md`](introduction.md) and [`transactions.md`](transactions.md) apply.
 
 For full method signatures and details, see the rustdoc in `src/collections.rs` and `src/collections/`.
 
@@ -16,9 +16,9 @@ For full method signatures and details, see the rustdoc in `src/collections.rs` 
 - **No schema is stored.** Only the elements are written to the record; the element type, collation, and entry limit live solely in application code. Opening a record as a different type or with a different collation is not detected—searches will return wrong results and inserts will break the ordering.
 
 ```rust
-use db::collections::{Bytewise, CollatedStringSet, SortedMap};
-use db::magoi::RecordKey;
-use db::model::named;
+use magoidb::collections::{Bytewise, CollatedStringSet, SortedMap};
+use magoidb::engine::RecordKey;
+use magoidb::model::named;
 
 let ages: SortedMap<u64, u32> = SortedMap::at(RecordKey::from_u128(100));
 let names = CollatedStringSet::at(RecordKey::from_u128(101), Bytewise).max_entry_len(256);
@@ -82,7 +82,7 @@ For every built-in type above, unsigned byte order matches value order.
 Custom types can implement the `FixedWidth` trait (`WIDTH`, `encode`, `decode`). `WIDTH` must be at least 1; a zero-width type fails to compile wherever a collection method uses it. The library compares decoded values using `Ord`, never raw bytes, so a custom type does not need its byte representation to match its sort order. If a custom `Ord` implementation treats two distinct values as equal, a sorted list preserves them in insertion order.
 
 ```rust
-use db::collections::{FixedList, Search};
+use magoidb::collections::{FixedList, Search};
 
 let scores: FixedList<i32> = FixedList::at(RecordKey::from_u128(110));
 let mut tx = named::begin(&db1)?;
@@ -121,7 +121,7 @@ The string classes store UTF-8 text, which never contains `0xFE` or `0xFF`, so n
 **Entry length limit:** Every delimited collection enforces a maximum entry length in bytes, excluding the terminating `0xFF`. For `StringStringMap`, this covers `key`, `0xFE`, and `value`; for `FixedKeyStringMap`, it covers both the encoded key bytes and the value. The default limit is 1,024 bytes, and `.max_entry_len(n)` on the descriptor overrides it. Inserting an entry over the limit fails with `Error::EntryTooLong` and leaves the record unchanged. The limit is checked only on insert—it is not persisted in the record and searches do not depend on it, so it can be changed at any time and entries previously inserted under a larger limit remain readable.
 
 ```rust
-use db::collections::{AsciiCaseInsensitive, Error, StringStringMap};
+use magoidb::collections::{AsciiCaseInsensitive, Error, StringStringMap};
 
 let tags = CollatedStringSet::at(RecordKey::from_u128(120), AsciiCaseInsensitive);
 let config = StringStringMap::at(RecordKey::from_u128(121)).max_entry_len(64);
@@ -163,7 +163,7 @@ The library contains no concurrency-control logic and never retries operations a
 
 To retry a rejected transaction, start a new transaction on the new head and replay the calls, as shown in the retry loop in [`transactions.md`](transactions.md), section 7. Descriptors can be constructed once outside the loop.
 
-**Error handling:** `collections::Error` wraps `magoi::Error` in `Error::Magoi` and implements `From<magoi::Error>` and `From<io::Error>`, so `?` works seamlessly in functions returning `collections::Error` (including commit-loop closures). Refusals from the `named` handle—such as opening a collection at a system key—come back as `Error::Magoi` wrapping `magoi::Error::Model`, which `named::Error::of` inspects. The remaining error variants are:
+**Error handling:** `collections::Error` wraps `engine::Error` in `Error::Engine` and implements `From<engine::Error>` and `From<io::Error>`, so `?` works seamlessly in functions returning `collections::Error` (including commit-loop closures). Refusals from the `named` handle—such as opening a collection at a system key—come back as `Error::Engine` wrapping `engine::Error::Model`, which `named::Error::of` inspects. The remaining error variants are:
 
 - `Malformed { key, why }`
 - `EntryTooLong`
@@ -177,7 +177,7 @@ To retry a rejected transaction, start a new transaction on the new head and rep
 Delimited string collections do not support positional access. To index strings by position, store the rows in a `FixedKeyStringMap` mapping row ID to string, and maintain a `FixedList` of row IDs sorted by each row's string. Because each slot in `FixedList<u64>` is 8 bytes, the index supports `len` and `get(i)`.
 
 ```rust
-use db::collections::FixedKeyStringMap;
+use magoidb::collections::FixedKeyStringMap;
 
 let rows: FixedKeyStringMap<u64> = FixedKeyStringMap::at(RecordKey::from_u128(130));
 let by_name: FixedList<u64> = FixedList::at(RecordKey::from_u128(131));

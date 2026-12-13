@@ -4,7 +4,7 @@
 use super::Change;
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
-use crate::magoi::{Connector, EditKind, Error, Tx};
+use crate::engine::{Connector, EditKind, Error, Tx};
 
 impl Change {
     /// The kind byte and the value of an encoded entry.
@@ -82,7 +82,7 @@ pub fn decode_write_set(bytes: &[u8]) -> Option<Vec<(RecordKey, Change)>> {
 
 /// Writes a write set into record `key` of a bare tree, replacing the one there: for
 /// the tests and the load tool, which build proposals by hand. A model writes its own
-/// through [`Edit::put`](crate::magoi::Edit::put).
+/// through [`Edit::put`](crate::engine::Edit::put).
 pub fn write_write_set<S: BlockStore>(
     tree: &mut BTree<S>,
     key: RecordKey,

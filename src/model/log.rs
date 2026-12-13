@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use super::{At, Merge, Stop};
 use crate::block_store::BlockStore;
 use crate::btree::RecordKey;
-use crate::magoi::{Edit, Error};
+use crate::engine::{Edit, Error};
 
 /// The most bytes one entry holds. A longer one is refused, and a stored length over
 /// it does not decode, so a bad length cannot ask the replay for 4 GiB.

@@ -34,7 +34,7 @@ impl Pool {
         if state.idle <= state.jobs.len() {
             let shared = Arc::clone(&self.shared);
             let started = thread::Builder::new()
-                .name("dbserver worker".into())
+                .name("magoidb-server worker".into())
                 .stack_size(STACK)
                 .spawn(move || work(&shared));
             if started.is_err() {

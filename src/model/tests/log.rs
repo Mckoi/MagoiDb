@@ -5,7 +5,7 @@ use std::io::Read;
 
 use crate::block_store::MemoryBlockStore;
 use crate::btree::{BTree, BTreeConfig, RecordKey, Snapshot};
-use crate::magoi::{Edit, Error, Snapshot as _};
+use crate::engine::{Edit, Error, Snapshot as _};
 use crate::model::log::replay_in_pieces;
 use crate::model::{Entry, EntryTooLong, Log, MAX_LOG_ENTRY, Merge, Replayed, Stop};
 use crate::partition::merge::Proposal;

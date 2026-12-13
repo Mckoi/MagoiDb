@@ -1,4 +1,4 @@
-//! A TCP server for SQL clients over `db::sql` (`docs/sql-server-plan.md`): a client logs in,
+//! A TCP server for SQL clients over `magoidb::sql` (`docs/sql-server-plan.md`): a client logs in,
 //! begins transactions, runs SQL in them, and commits or rolls back. Several transactions can
 //! be open on one connection, each on a thread of its own.
 //! `docs/client-implementors/sql-protocol.md` is what a client speaks.
@@ -6,16 +6,16 @@
 //! ```no_run
 //! use std::net::TcpListener;
 //!
-//! use db::magoi::{LocalConfig, Magoi};
-//! use db::model;
-//! use dbserver::{Config, Server};
+//! use magoidb::engine::{LocalConfig, Engine};
+//! use magoidb::model;
+//! use magoidb_server::{Config, Server};
 //!
 //! let config = Config::default();
 //! let mut system = LocalConfig::single();
 //! system.registry = model::registry();
 //! system.settings.max_idle_sets = config.limits.transactions;
-//! let magoi = Magoi::local("data", system)?;
-//! let server = Server::start(magoi, TcpListener::bind("127.0.0.1:5480")?, config)?;
+//! let engine = Engine::local("data", system)?;
+//! let server = Server::start(engine, TcpListener::bind("127.0.0.1:5480")?, config)?;
 //! server.wait();
 //! # Ok::<_, Box<dyn std::error::Error>>(())
 //! ```
@@ -44,8 +44,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use db::magoi::{self, Connector, LocalConnector, Magoi, TreeCaps};
-use db::model::tables::{self, Db};
+use magoidb::engine::{self, Connector, Engine, LocalConnector, TreeCaps};
+use magoidb::model::tables::{self, Db};
 
 use pool::Pool;
 use profiles::Profiles;
@@ -158,7 +158,7 @@ struct State {
 
 /// What the connections share.
 struct Inner<C: Connector> {
-    magoi: Magoi<C>,
+    engine: Engine<C>,
     config: Config,
     profiles: Profiles<C>,
     /// The databases used so far: the clones of a handle share its row ids.
@@ -199,18 +199,18 @@ impl<C: Connector> Inner<C> {
     }
 
     /// The database `name`.
-    fn database(&self, name: &str) -> Result<Db<C>, magoi::Error> {
+    fn database(&self, name: &str) -> Result<Db<C>, engine::Error> {
         if let Some(db) = lock(&self.databases).get(name) {
             return Ok(db.clone());
         }
-        let db = Db::new(&self.magoi.partition(name)?)?;
+        let db = Db::new(&self.engine.partition(name)?)?;
         // Another thread's may be there by now: its row ids are the ones to share.
         let mut databases = lock(&self.databases);
         Ok(databases.entry(name.to_string()).or_insert(db).clone())
     }
 
-    fn create_database(&self, name: &str) -> Result<(), magoi::Error> {
-        self.magoi
+    fn create_database(&self, name: &str) -> Result<(), engine::Error> {
+        self.engine
             .create_partition(name, tables::KIND, TreeCaps::DEFAULT)
     }
 }
@@ -280,13 +280,13 @@ pub struct Server<C: Connector = LocalConnector> {
 }
 
 impl<C: Connector> Server<C> {
-    /// Serves the system `magoi` to the clients that connect to `listener`. Fails as
+    /// Serves the system `engine` to the clients that connect to `listener`. Fails as
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) for a listener off the loopback address
     /// with no encryption.
     ///
     /// The system's `max_idle_sets` is to be [`Limits::transactions`] or more: past it, each
     /// transaction takes two addresses that are never given out again.
-    pub fn start(magoi: Magoi<C>, listener: TcpListener, config: Config) -> io::Result<Self> {
+    pub fn start(engine: Engine<C>, listener: TcpListener, config: Config) -> io::Result<Self> {
         let address = listener.local_addr()?;
         if config.tls.is_none() && !address.ip().is_loopback() {
             return Err(io::Error::new(
@@ -294,9 +294,9 @@ impl<C: Connector> Server<C> {
                 format!("{address} is not a loopback address: it needs a certificate"),
             ));
         }
-        let profiles = Profiles::open(&magoi, config.iterations)?;
+        let profiles = Profiles::open(&engine, config.iterations)?;
         let inner = Arc::new(Inner {
-            magoi,
+            engine,
             config,
             profiles,
             databases: Mutex::default(),
@@ -311,7 +311,7 @@ impl<C: Connector> Server<C> {
         });
         let server = Arc::clone(&inner);
         let accepting = thread::Builder::new()
-            .name("dbserver listener".into())
+            .name("magoidb-server listener".into())
             .spawn(move || accept(&server, &listener))?;
         Ok(Self {
             inner,
@@ -399,7 +399,7 @@ fn accept<C: Connector>(server: &Arc<Inner<C>>, listener: &TcpListener) {
         let server = Arc::clone(server);
         // With no thread to be had, the socket is dropped, and its client sees it end.
         let _ = thread::Builder::new()
-            .name("dbserver connection".into())
+            .name("magoidb-server connection".into())
             .spawn(move || session::serve(server, socket, permit));
     }
 }

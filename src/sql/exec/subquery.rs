@@ -40,7 +40,7 @@ use sqlparse::Span;
 use super::join::held_bytes;
 use super::memory::{Charge, Memory};
 use super::{Limits, note, query_each, union};
-use crate::magoi::{Connector, StopFlag, StopReason};
+use crate::engine::{Connector, StopFlag, StopReason};
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::CompareOp;

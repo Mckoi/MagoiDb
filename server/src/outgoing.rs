@@ -8,7 +8,7 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-use db::magoi::StopFlag;
+use magoidb::engine::StopFlag;
 
 use crate::lock;
 use crate::stream::{TICK, Writer};

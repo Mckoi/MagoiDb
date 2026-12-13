@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use super::support::{Sim, model_err, reference_cmp, setup_tables};
-use crate::magoi::{self, EditKind, Head, Partition, RecordKey};
+use crate::engine::{self, EditKind, Head, Partition, RecordKey};
 use crate::model::tables::handle::LogEntry;
 use crate::model::tables::{
     self, Column, Db, Error, Index, Rejection, STAMP, Table, TableDef, Tx, Type, Value,
@@ -33,7 +33,7 @@ fn create(db: &Db<Sim>, name: &str, columns: &[Column], indexes: &[Index]) -> Ta
     table
 }
 
-fn ids(iter: Result<tables::IndexRows<'_>, magoi::Error>) -> Vec<u64> {
+fn ids(iter: Result<tables::IndexRows<'_>, engine::Error>) -> Vec<u64> {
     iter.unwrap().map(Result::unwrap).collect()
 }
 
@@ -191,9 +191,9 @@ fn a_batch_writes_what_the_single_calls_write_with_the_cache_of_probed_rows() {
 }
 
 fn twins(name: &str, cache: bool) {
-    let (_c, magoi, db) = setup_tables(name);
+    let (_c, engine, db) = setup_tables(name);
     let batch = db.with_lease_size(5).with_probe_cache(cache);
-    let single = Db::new(&client_partition(&magoi, "db2", tables::KIND))
+    let single = Db::new(&client_partition(&engine, "db2", tables::KIND))
         .unwrap()
         .with_lease_size(5)
         .with_probe_cache(cache);
@@ -313,7 +313,7 @@ fn state(tx: &mut Tx<Sim>, table: &Table) -> State {
 fn refused(
     tx: &mut Tx<Sim>,
     table: &Table,
-    call: impl FnOnce(&mut Tx<Sim>) -> Result<(), magoi::Error>,
+    call: impl FnOnce(&mut Tx<Sim>) -> Result<(), engine::Error>,
 ) -> Error {
     let before = state(tx, table);
     let err = model_err(call(tx));
@@ -595,7 +595,7 @@ fn a_row_at_its_last_version_refuses_the_batch() {
 fn the_handle_and_a_build_are_checked_even_for_an_empty_batch() {
     let (_c, _magoi, db) = setup_tables("tables_batch_handle");
     let (t, r) = refusal_table(&db);
-    type Call = Box<dyn Fn(&mut Tx<Sim>, &Table) -> Result<(), magoi::Error>>;
+    type Call = Box<dyn Fn(&mut Tx<Sim>, &Table) -> Result<(), engine::Error>>;
     let calls = |rows: bool| -> Vec<Call> {
         let n = usize::from(rows);
         let first = r[0];
@@ -710,7 +710,7 @@ fn set(
     model: &mut Rows,
     column: usize,
     rows: &[(u64, Value)],
-) -> Result<(), magoi::Error> {
+) -> Result<(), engine::Error> {
     let name = ["k", "s", "b"][column];
     let batch: Vec<(u64, Vec<Value>)> = rows.iter().map(|(id, v)| (*id, vec![v.clone()])).collect();
     tx.update_rows(t, &[name], &batch)?;

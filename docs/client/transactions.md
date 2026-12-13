@@ -256,7 +256,7 @@ empty tree. Use an index only to identify a version.
 Nothing retries a transaction automatically. `named::Tx::commit` returns a rejection,
 together with the new head, to its caller, and every layer below it does the same. A
 client that wants to retry writes its own loop, using the following parts from
-`db::model`:
+`magoidb::model`:
 
 | Part | Description |
 | --- | --- |
@@ -269,8 +269,8 @@ client that wants to retry writes its own loop, using the following parts from
 A loop built from these parts:
 
 ```rust
-use db::magoi::Head;
-use db::model::{Backoff, worth_another_attempt};
+use magoidb::engine::Head;
+use magoidb::model::{Backoff, worth_another_attempt};
 
 /// Runs `f` on a new transaction and commits it. A rejection worth another attempt
 /// runs `f` again on the new head, after a wait; a commit in doubt is resumed once.

@@ -13,7 +13,7 @@ use sqlparse::ast::{
 
 use super::write::check_stored;
 use super::{Alter, Cx, Node};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{
     Column, DEFAULT_COLLATION, INLINE_MAX, Index, MAX_NAME, Table, Tx, Type, Value,
 };

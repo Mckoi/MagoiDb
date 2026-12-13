@@ -11,9 +11,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use std::vec;
 
-use db::magoi::{self, Connector, StopFlag, StopReason};
-use db::model::tables::{self, Db, StoredBlob, Tx};
-use db::sql::{self, Params, Prepared, ResultSet};
+use magoidb::engine::{self, Connector, StopFlag, StopReason};
+use magoidb::model::tables::{self, Db, StoredBlob, Tx};
+use magoidb::sql::{self, Params, Prepared, ResultSet};
 
 use crate::failures::{self, Named};
 use crate::outgoing::Unsent;
@@ -150,7 +150,7 @@ struct Held {
     columns: Option<Vec<Column>>,
     rows: vec::IntoIter<Vec<tables::Value>>,
     changed: u64,
-    /// What the rows left take in memory, as `db::sql` counts a result.
+    /// What the rows left take in memory, as `magoidb::sql` counts a result.
     bytes: u64,
 }
 
@@ -585,7 +585,7 @@ impl<C: Connector> Worker<C> {
         }
         let db = tx.db().clone();
         let committed = match tx.commit() {
-            Err(magoi::Error::InDoubt(pending)) => db.partition().resume(pending),
+            Err(engine::Error::InDoubt(pending)) => db.partition().resume(pending),
             committed => committed,
         };
         settle(&self.conn, db, committed, self.number)
@@ -726,7 +726,7 @@ fn params(execute: &mut Execute, uploads: &Uploads) -> Result<Params, Failure> {
 fn settle<C: Connector>(
     conn: &Connection<C>,
     db: Db<C>,
-    committed: Result<magoi::Head, magoi::Error>,
+    committed: Result<engine::Head, engine::Error>,
     transaction: u32,
 ) -> Result<Answer, Failure> {
     let err = match committed {
@@ -734,7 +734,7 @@ fn settle<C: Connector>(
         Err(err) => err,
     };
     let failure = failures::commit(&err, &Named::of(&db, &err));
-    if let magoi::Error::InDoubt(pending) = err {
+    if let engine::Error::InDoubt(pending) = err {
         conn.keep_in_doubt(transaction, InDoubt { db, pending });
     }
     Err(failure)

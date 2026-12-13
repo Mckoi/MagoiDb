@@ -8,10 +8,10 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Condvar, Mutex};
 
-use db::magoi::{self, Connector, Magoi, TreeCaps};
-use db::model::tables::{self, Db, Tx, Value, worth_another_attempt};
-use db::model::{Backoff, tables::Error as TablesError};
-use db::sql::{self, Params, Prepared};
+use magoidb::engine::{self, Connector, Engine, TreeCaps};
+use magoidb::model::tables::{self, Db, Tx, Value, worth_another_attempt};
+use magoidb::model::{Backoff, tables::Error as TablesError};
+use magoidb::sql::{self, Params, Prepared};
 use ring::{pbkdf2, rand};
 
 use crate::failures;
@@ -100,10 +100,10 @@ pub(crate) struct Profiles<C: Connector> {
 impl<C: Connector> Profiles<C> {
     /// The profiles of the system, their partition and their table made where they are missing.
     /// A new password is hashed `iterations` times.
-    pub(crate) fn open(magoi: &Magoi<C>, iterations: NonZeroU32) -> Result<Self, magoi::Error> {
-        magoi.create_partition(PARTITION, tables::KIND, TreeCaps::DEFAULT)?;
+    pub(crate) fn open(engine: &Engine<C>, iterations: NonZeroU32) -> Result<Self, engine::Error> {
+        engine.create_partition(PARTITION, tables::KIND, TreeCaps::DEFAULT)?;
         let profiles = Self {
-            db: Db::new(&magoi.partition(PARTITION)?)?,
+            db: Db::new(&engine.partition(PARTITION)?)?,
             kept: Mutex::new(None),
             hashes: Mutex::new(0),
             hashed: Condvar::new(),
@@ -116,15 +116,15 @@ impl<C: Connector> Profiles<C> {
     /// Runs `write` in a transaction, again after a conflict.
     fn write<T>(
         &self,
-        write: impl Fn(&mut Tx<C>) -> Result<T, magoi::Error>,
-    ) -> Result<T, magoi::Error> {
+        write: impl Fn(&mut Tx<C>) -> Result<T, engine::Error>,
+    ) -> Result<T, engine::Error> {
         let backoff = Backoff::default();
         let mut attempt = 1;
         loop {
             let mut tx = self.db.begin()?;
             let written = write(&mut tx)?;
             match tx.commit() {
-                Err(magoi::Error::Rejected { reason, .. })
+                Err(engine::Error::Rejected { reason, .. })
                     if worth_another_attempt(&reason) && backoff.another_after(attempt) =>
                 {
                     backoff.wait(self.db.partition(), attempt);
@@ -135,7 +135,7 @@ impl<C: Connector> Profiles<C> {
         }
     }
 
-    fn all(&self) -> Result<Found, magoi::Error> {
+    fn all(&self) -> Result<Found, engine::Error> {
         let head = self.db.partition().head()?.index;
         if let Some((index, found)) = &*lock(&self.kept)
             && *index == head
@@ -300,15 +300,15 @@ impl<C: Connector> Profiles<C> {
     }
 }
 
-/// Makes `name` an administrator of the system `magoi`, its password `password`: the first one, or
+/// Makes `name` an administrator of the system `engine`, its password `password`: the first one, or
 /// one whose password is lost. While a server runs, an administrator's `PutProfile` does it.
 pub fn put_admin<C: Connector>(
-    magoi: &Magoi<C>,
+    engine: &Engine<C>,
     name: &str,
     password: &str,
 ) -> Result<(), Failure> {
     let iterations = NonZeroU32::new(ITERATIONS).expect("not zero");
-    let profiles = Profiles::open(magoi, iterations).map_err(|err| failures::below(&err))?;
+    let profiles = Profiles::open(engine, iterations).map_err(|err| failures::below(&err))?;
     profiles.put(name, Some(password), true, true)
 }
 
@@ -317,7 +317,7 @@ fn run<C: Connector, const N: usize>(
     tx: &mut Tx<C>,
     sql: &str,
     params: [Value; N],
-) -> Result<Vec<Vec<Value>>, magoi::Error> {
+) -> Result<Vec<Vec<Value>>, engine::Error> {
     let run = |tx| {
         let prepared = sql::prepare(sql)?;
         sql::execute(tx, &prepared, &Params::positional(params))
@@ -325,7 +325,7 @@ fn run<C: Connector, const N: usize>(
     match run(tx) {
         Ok(result) => Ok(result.into_rows()),
         Err(sql::Error::Db(err)) => Err(err),
-        Err(err) => Err(magoi::Error::Io(std::io::Error::other(err))),
+        Err(err) => Err(engine::Error::Io(std::io::Error::other(err))),
     }
 }
 
@@ -352,6 +352,6 @@ fn profile(row: Vec<Value>) -> Option<Profile> {
     }
 }
 
-fn malformed() -> magoi::Error {
+fn malformed() -> engine::Error {
     TablesError::BadDefinition("a profile that does not read as one").into()
 }

@@ -68,15 +68,15 @@ fn passwords_are_hashed_with_a_salt_of_their_own() {
         .begin()
         .unwrap();
     let select = "SELECT salt, hash, iterations FROM profiles WHERE name IN ('ann', 'bob')";
-    let select = db::sql::prepare(select).unwrap();
-    let rows = db::sql::execute(&mut system, &select, &db::sql::Params::new()).unwrap();
+    let select = magoidb::sql::prepare(select).unwrap();
+    let rows = magoidb::sql::execute(&mut system, &select, &magoidb::sql::Params::new()).unwrap();
     let [ann, bob] = rows.rows() else {
         panic!("{rows:?}");
     };
     for column in 0..2 {
         assert_ne!(ann[column], bob[column]);
     }
-    assert_eq!(ann[2], db::model::tables::Value::Integer(10));
+    assert_eq!(ann[2], magoidb::model::tables::Value::Integer(10));
 }
 
 /// Each administrator's request, from a profile that is none.

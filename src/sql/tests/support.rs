@@ -164,7 +164,9 @@ pub(super) fn assert_invalid<T: std::fmt::Debug>(result: Result<T, Error>, what:
 #[track_caller]
 pub(super) fn model_err<T: std::fmt::Debug>(result: Result<T, Error>) -> tables::Error {
     match result.unwrap_err() {
-        Error::Db(crate::magoi::Error::Model(inner)) => *inner.downcast::<tables::Error>().unwrap(),
+        Error::Db(crate::engine::Error::Model(inner)) => {
+            *inner.downcast::<tables::Error>().unwrap()
+        }
         err => panic!("not the model's error: {err:?}"),
     }
 }

@@ -34,7 +34,7 @@ fn create(db: &Db<Sim>, name: &str) -> Table {
 }
 
 /// The version a row is stored with, as `s` sees it.
-fn version(s: &impl crate::magoi::Snapshot, table: &Table, row: u64) -> u32 {
+fn version(s: &impl crate::engine::Snapshot, table: &Table, row: u64) -> u32 {
     table.shape().get(s, row).unwrap().unwrap().version
 }
 
@@ -380,7 +380,7 @@ fn batch(
     model: &mut Model,
     existing: &[u64],
     rng: &mut Rng,
-) -> Result<(), crate::magoi::Error> {
+) -> Result<(), crate::engine::Error> {
     let mut picked = existing.to_vec();
     for i in (1..picked.len()).rev() {
         picked.swap(i, rng.below(i as u64 + 1) as usize);

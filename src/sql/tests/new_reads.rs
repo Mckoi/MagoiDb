@@ -13,7 +13,7 @@ use crate::sql::{self, Params};
 /// but their keys': `p` 20 rows, `q` 100, `k` the id modulo 10, `t` a letter of the id modulo
 /// 3 and `n` its capital.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for (table, rows) in [("p", 20), ("q", 100)] {
         run(
@@ -44,7 +44,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
         )
         .unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The `keyed by:` lines of `text`'s plan under `choices`, trimmed.
@@ -242,7 +242,7 @@ fn a_key_gives_the_rows_every_held_row_gives() {
 /// orders, 10 a user (`note` the user's name and the order's id modulo 3), an index on
 /// `o.user_id` and one on `o.note`; `e`, as `o`, empty.
 pub(super) fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
         "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, name TEXT)",
@@ -273,7 +273,7 @@ pub(super) fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
         &format!("INSERT INTO o VALUES {}", orders.join(", ")),
     )
     .unwrap();
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The plan's lines of `text` under `choices`, trimmed.

@@ -16,10 +16,10 @@ fn setup(
     name: &str,
 ) -> (
     crate::test_support::SimCluster,
-    crate::magoi::Magoi<Sim>,
+    crate::engine::Engine<Sim>,
     Db<Sim>,
 ) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     for text in [
         "CREATE TABLE one (i INTEGER)",
         "INSERT INTO one VALUES (0)",
@@ -34,7 +34,7 @@ fn setup(
     ] {
         run_committed(&db, text).unwrap_or_else(|err| panic!("{text}: {err:?}"));
     }
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// `'value' LIKE 'pattern'`, both written as literals, on the one row of `one`: TRUE,

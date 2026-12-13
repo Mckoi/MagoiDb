@@ -14,7 +14,7 @@ use super::handle::LogEntry;
 use super::worth_another_attempt;
 use super::{Error, LOG, STAMP, Table, catalog, sequence_key, stored};
 use crate::collections::Sequence;
-use crate::magoi::{self, Connector, Partition};
+use crate::engine::{self, Connector, Partition};
 use crate::model::{Backoff, Log};
 
 /// How many row ids a lease takes unless asked for another number.
@@ -81,7 +81,7 @@ impl Cache {
 /// A lease made up to its commit: a tree transaction on the head that adds `n` to the
 /// table's sequence, with its log and stamp written. [`finish`] commits it.
 pub(crate) struct Prepared<C: Connector> {
-    tx: magoi::Tx<C>,
+    tx: engine::Tx<C>,
     table: u32,
     n: u64,
 }
@@ -102,7 +102,7 @@ pub(crate) fn prepare<C: Connector>(
     partition: &Partition<C>,
     table: &Table,
     n: u64,
-) -> Result<Prepared<C>, magoi::Error> {
+) -> Result<Prepared<C>, engine::Error> {
     let mut tx = partition.begin()?;
     if catalog::schema(&tx, table.id)?.is_none_or(|schema| schema.name != table.name()) {
         return Err(Error::NoTable(table.name().to_string()).into());
@@ -127,7 +127,7 @@ pub(crate) fn prepare<C: Connector>(
 
 /// Commits a prepared lease, and returns its run, read from the head the commit
 /// returned.
-pub(crate) fn finish<C: Connector>(prepared: Prepared<C>) -> Result<(u64, u64), magoi::Error> {
+pub(crate) fn finish<C: Connector>(prepared: Prepared<C>) -> Result<(u64, u64), engine::Error> {
     let Prepared { tx, table, n } = prepared;
     let partition = tx.partition().clone();
     let head = tx.commit()?;
@@ -145,7 +145,7 @@ pub(crate) fn lease<C: Connector>(
     cache: &Cache,
     table: &Table,
     n: u64,
-) -> Result<(), magoi::Error> {
+) -> Result<(), engine::Error> {
     if n == 0 {
         return Ok(());
     }
@@ -158,16 +158,16 @@ pub(crate) fn lease<C: Connector>(
                 cache.add(table.id, first, last);
                 return Ok(());
             }
-            Err(magoi::Error::Rejected { reason, .. })
+            Err(engine::Error::Rejected { reason, .. })
                 if backoff.another_after(attempt) && worth_another_attempt(&reason) =>
             {
                 backoff.wait(partition, attempt);
             }
             // Left as it is: a lease made twice wastes a run, and nothing more.
-            Err(magoi::Error::InDoubt(_)) if backoff.another_after(attempt) => {}
+            Err(engine::Error::InDoubt(_)) if backoff.another_after(attempt) => {}
             // The caller's own commit was never sent: its pending commit must not reach
             // a caller who would resume it and take the transaction as committed.
-            Err(magoi::Error::InDoubt(_)) => return Err(Error::LeaseInDoubt.into()),
+            Err(engine::Error::InDoubt(_)) => return Err(Error::LeaseInDoubt.into()),
             Err(err) => return Err(err),
         }
     }

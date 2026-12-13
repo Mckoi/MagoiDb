@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, MemoryBlockStore};
 use crate::btree::{BTree, BTreeConfig, BTreeError, RecordKey};
 use crate::collections;
-use crate::magoi::{Error, PartitionError};
+use crate::engine::{Error, PartitionError};
 use crate::model::{Merge, Stop};
 use crate::partition::merge::{Decision, Proposal};
 use crate::wire::CommitRejection;
@@ -57,7 +57,7 @@ fn only_a_store_failure_is_a_failure() {
     let model = Error::Model(Box::new(std::io::Error::other("a model's")));
     assert_eq!(Stop::from(model), none());
     assert_eq!(
-        Stop::from(collections::Error::Magoi(Error::Tree(store_failed()))),
+        Stop::from(collections::Error::Engine(Error::Tree(store_failed()))),
         Stop::Failed(store_failed())
     );
     for err in [

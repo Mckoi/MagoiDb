@@ -4,14 +4,14 @@ use std::io::{BufRead, BufReader};
 use std::ops::{Bound, RangeBounds};
 
 use super::support::{PLAIN, cluster, partition, put_all, rk, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::test_support::{Rng, SimConnector};
 
 #[test]
 fn a_view_never_changes() {
     let c = cluster("magoi_view");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"one")]);
     let view = db.view().unwrap();
     let head = view.head();
@@ -28,8 +28,8 @@ fn a_view_never_changes() {
 #[test]
 fn view_at_opens_each_older_version() {
     let c = cluster("magoi_view_at");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     let mut versions = Vec::new();
     for i in 0..5u8 {
         let line = format!("version {i}\nmore\n");
@@ -58,12 +58,12 @@ fn view_at_opens_each_older_version() {
 #[test]
 fn keys_in_ranges_the_top_keys_included() {
     let c = cluster("magoi_keys");
-    let magoi = c.magoi(settings());
+    let engine = c.engine(settings());
     let below_system = u128::MAX - 0x10000;
     let present = [0, 1, 5, 9, 100, below_system, below_system + 1, u128::MAX];
     {
         let kind = PLAIN;
-        let db = partition(&magoi, kind, kind);
+        let db = partition(&engine, kind, kind);
         let records: Vec<(u128, &[u8])> = present.iter().map(|&k| (k, &b"x"[..])).collect();
         put_all(&db, &records);
         let view = db.view().unwrap();
@@ -120,8 +120,8 @@ fn keys_in_ranges_the_top_keys_included() {
 #[test]
 fn keys_end_after_an_error() {
     let c = cluster("magoi_keys_error");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(1, b"one")]);
     // Holds the set that wrote, so the view gets a set that has read nothing.
     let holder = db.begin().unwrap();
@@ -138,10 +138,10 @@ fn keys_end_after_an_error() {
 #[test]
 fn views_take_and_give_back_a_set() {
     let c = cluster("magoi_view_sets");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     let views: Vec<View<SimConnector>> = (0..3).map(|_| db.view().unwrap()).collect();
-    assert!(magoi.idle_addresses().is_empty());
+    assert!(engine.idle_addresses().is_empty());
     drop(views);
-    assert_eq!(magoi.idle_addresses().len(), 3);
+    assert_eq!(engine.idle_addresses().len(), 3);
 }

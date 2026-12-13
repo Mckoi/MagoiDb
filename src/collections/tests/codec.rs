@@ -4,7 +4,7 @@
 use std::fmt::Debug;
 
 use crate::collections::FixedWidth;
-use crate::magoi::RecordKey;
+use crate::engine::RecordKey;
 use crate::test_support::Rng;
 
 fn encode<T: FixedWidth>(value: &T) -> Vec<u8> {

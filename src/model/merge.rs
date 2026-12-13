@@ -10,7 +10,7 @@ use std::ops::RangeBounds;
 use crate::block_store::BlockStore;
 use crate::btree::{self, BTree, BTreeError, RecordKey};
 use crate::collections;
-use crate::magoi::{Edit, Error, Keys, Record, Snapshot};
+use crate::engine::{Edit, Error, Keys, Record, Snapshot};
 use crate::partition::merge::{Decision, Proposal};
 use crate::wire::CommitRejection;
 use crate::wire::partition::MAX_DETAIL;
@@ -146,7 +146,7 @@ impl From<io::Error> for Stop {
 impl From<collections::Error> for Stop {
     fn from(err: collections::Error) -> Self {
         match err {
-            collections::Error::Magoi(err) => err.into(),
+            collections::Error::Engine(err) => err.into(),
             _ => Stop::Violation(Vec::new()),
         }
     }
@@ -159,15 +159,15 @@ impl From<collections::Error> for Stop {
 /// [`evaluate`](crate::partition::merge::MergeFunction::evaluate):
 ///
 /// ```
-/// use db::block_store::BlockStore;
-/// use db::btree::{BTree, BTreeError};
-/// use db::partition::merge::{Decision, MergeFunction, Proposal};
+/// use magoidb::block_store::BlockStore;
+/// use magoidb::btree::{BTree, BTreeError};
+/// use magoidb::partition::merge::{Decision, MergeFunction, Proposal};
 ///
 /// struct Mine;
 ///
 /// impl<S: BlockStore> MergeFunction<S> for Mine {
 ///     fn evaluate(&mut self, job: &Proposal, tree: &mut BTree<S>) -> Result<Decision, BTreeError> {
-///         let _merge = db::model::Merge::new(job, tree);
+///         let _merge = magoidb::model::Merge::new(job, tree);
 ///         // Reads through merge.base(), merge.head() and merge.proposal(), edits
 ///         // through merge itself.
 ///         Ok(Decision::Merge)

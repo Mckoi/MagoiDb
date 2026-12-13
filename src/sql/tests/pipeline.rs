@@ -38,9 +38,9 @@ fn the_outline_runs() {
 
 #[test]
 fn one_prepared_statement_runs_in_two_transactions_and_on_two_partitions() {
-    let (_c, magoi, db) = setup_tables("sql_pipeline_reuse");
+    let (_c, engine, db) = setup_tables("sql_pipeline_reuse");
     let other = Db::new(&client_partition(
-        &magoi,
+        &engine,
         "other",
         crate::model::tables::KIND,
     ))

@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use db::magoi::{Shape, reshape, shape_of};
+use magoidb::engine::{Shape, reshape, shape_of};
 
 const USAGE: &str = "\
 usage:

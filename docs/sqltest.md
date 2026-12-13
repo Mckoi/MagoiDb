@@ -1,8 +1,8 @@
 # SQL test files (`sqltests/`)
 
 The SQL test suite is a set of script files, each holding named tests: SQL statements,
-each followed by what it must give, rows or an error. A runner inside `db`'s tests
-reads them and runs them through `db::sql` on the simulated cluster, as part of
+each followed by what it must give, rows or an error. A runner inside `magoidb`'s tests
+reads them and runs them through `magoidb::sql` on the simulated cluster, as part of
 `cargo test`, so a run is the same every time. This page is for whoever writes a test
 file. `docs/sql-test-suite-plan.md` is the design, and its Implementation notes say
 where the build departs from it; `src/sqltest.rs` and `src/sqltest/` are the runner.
@@ -15,7 +15,7 @@ random expressions, the stack, a plan's `Debug` form, faults and speed stay ther
 ## 1. Running it
 
 ```powershell
-cargo test -p db sqltest
+cargo test -p magoidb sqltest
 ```
 
 Each folder of `sqltests/` is one test function (`sqltest::grammar`,
@@ -268,7 +268,7 @@ test two-indexes-of-one-name-on-two-tables {
   committed at the end of the test, where its commit must succeed. `@in` does not go
   on a `@parse` statement, which does not run.
 - **`@commit <name>`** commits it, and must succeed. **`@commit <name> rejected
-  [<detail>]`** must be rejected by the partition (`magoi::Error::Rejected`), as the
+  [<detail>]`** must be rejected by the partition (`engine::Error::Rejected`), as the
   detail says, below.
 - **`@rollback <name>`** drops it. A name can be begun again once it is ended.
 - **Checked as the file is read**, so that the check of the files finds them with no

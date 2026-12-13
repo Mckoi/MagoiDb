@@ -1,6 +1,6 @@
 //! Messages to bytes and back, and what comes cut into frames.
 
-use db::model::tables::{self, Type};
+use magoidb::model::tables::{self, Type};
 
 use super::{
     Answer, Code, Column, Execute, Failure, Frame, HEADER, MAGIC, MAX_EARLY_FRAME, MAX_PARTS,

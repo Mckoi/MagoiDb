@@ -25,9 +25,9 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-use db::magoi::{LocalConfig, Magoi, Snapshot, TreeCaps};
-use db::model::tables::{self, Db, Index, LOG, TableDef, Value};
-use db::partition::PartitionServerConfig;
+use magoidb::engine::{Engine, LocalConfig, Snapshot, TreeCaps};
+use magoidb::model::tables::{self, Db, Index, LOG, TableDef, Value};
+use magoidb::partition::PartitionServerConfig;
 
 use crate::Result;
 use crate::clients::{Rng, Sample};
@@ -64,7 +64,7 @@ pub(crate) fn catch_up_scenario(options: &Options) -> Result<()> {
 
 fn run(options: &Options, dir: &std::path::Path, n: u64, entries: u64, cache: usize) -> Result<()> {
     let mut config = LocalConfig {
-        registry: db::model::registry(),
+        registry: magoidb::model::registry(),
         ..options.local_config()
     };
     config.settings.tree_memory_budget = 256 << 20;
@@ -77,11 +77,11 @@ fn run(options: &Options, dir: &std::path::Path, n: u64, entries: u64, cache: us
     config.block_server.scrub_rate = options.scrub_rate;
     config.partition_server.sync_log = options.sync;
     config.lookup.sync_journal = options.sync;
-    let magoi = Magoi::local(dir, config).map_err(|e| format!("starting: {e}"))?;
-    magoi
+    let engine = Engine::local(dir, config).map_err(|e| format!("starting: {e}"))?;
+    engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .map_err(|e| format!("creating the partition: {e}"))?;
-    let partition = magoi
+    let partition = engine
         .partition("bench")
         .map_err(|e| format!("opening the partition: {e}"))?;
     let db = Db::new(&partition).map_err(|e| e.to_string())?;

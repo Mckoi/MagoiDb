@@ -9,7 +9,7 @@ use super::shapes::composed_index;
 use super::support::{Model, Sim, all, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{self, CommitRejection, Edit, Snapshot, Store};
+use crate::engine::{self, CommitRejection, Edit, Snapshot, Store};
 use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk, transact};
 
@@ -295,9 +295,9 @@ fn a_batch_of_edits_in_one_commit() {
     assert_eq!(all(whole.iter(&view)), Vec::from(want_queue));
 }
 
-fn conflict<T: std::fmt::Debug>(result: Result<T, magoi::Error>) {
+fn conflict<T: std::fmt::Debug>(result: Result<T, engine::Error>) {
     match result {
-        Err(magoi::Error::Rejected {
+        Err(engine::Error::Rejected {
             reason: CommitRejection::Conflict(_),
             ..
         }) => {}

@@ -4,14 +4,15 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
-use dbserver::client::Client;
-use dbserver::protocol::{Code, Execute, Value};
+use magoidb_server::client::Client;
+use magoidb_server::protocol::{Code, Execute, Value};
 
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("dbserver-{}-{name}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("magoidb-server-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Self(dir)
     }
@@ -24,7 +25,7 @@ impl Drop for TempDir {
 }
 
 fn program(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_dbserver"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_magoidb-server"));
     command
         .args(args)
         .stdin(Stdio::piped())

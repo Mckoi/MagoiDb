@@ -12,7 +12,7 @@ use std::ops::Bound;
 use super::support::{
     Sim, fifteen_columns, fifteen_indexes, model_err, pick, reference_cmp, setup_tables, transact,
 };
-use crate::magoi::RecordKey;
+use crate::engine::RecordKey;
 use crate::model::tables::index::{compare_value, prefix, value_of_prefix};
 use crate::model::tables::schema::Schema;
 use crate::model::tables::{
@@ -194,14 +194,14 @@ fn key_cmp(table: &Table, index: &Index, row: &[Value], key: &[Value]) -> Orderi
     Ordering::Equal
 }
 
-fn ids(iter: Result<crate::model::tables::IndexRows<'_>, crate::magoi::Error>) -> Vec<u64> {
+fn ids(iter: Result<crate::model::tables::IndexRows<'_>, crate::engine::Error>) -> Vec<u64> {
     iter.unwrap().map(Result::unwrap).collect()
 }
 
 /// An index's entries, each its row id and the first value it gives.
 type Entries = Vec<(u64, Option<Value>)>;
 
-fn entries(iter: Result<crate::model::tables::IndexEntries<'_>, crate::magoi::Error>) -> Entries {
+fn entries(iter: Result<crate::model::tables::IndexEntries<'_>, crate::engine::Error>) -> Entries {
     iter.unwrap().map(Result::unwrap).collect()
 }
 
@@ -541,7 +541,7 @@ fn batch_call(
     table: &Table,
     rows: &mut Rows,
     rng: &mut Rng,
-) -> Result<u32, crate::magoi::Error> {
+) -> Result<u32, crate::engine::Error> {
     let mut ids: Vec<u64> = rows.keys().copied().collect();
     for i in (1..ids.len()).rev() {
         ids.swap(i, rng.below(i as u64 + 1) as usize);

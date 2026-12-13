@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::support::{cluster, decode_log, partition, rk, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::model::named::{self, LOG, Op, key_of};
 use crate::test_support::{Rng, SimConnector};
 
@@ -94,8 +94,8 @@ fn log_at(db: &Partition<SimConnector>, index: u64) -> Vec<Op> {
 #[test]
 fn clients_on_names_against_a_model() {
     let c = cluster("names_model");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     let mut rng = Rng::new(31);
     let mut model = Model::default();
     let (mut merged, mut rejected) = (0, 0);

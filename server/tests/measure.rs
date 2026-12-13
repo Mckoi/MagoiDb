@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use db::magoi::{LocalConfig, Magoi};
-use db::model::{self, tables};
-use db::sql::{self, Params};
-use dbserver::client::{Client, Tls};
-use dbserver::protocol::{Execute, Part, Request, Value};
-use dbserver::{Config, Server, profiles};
+use magoidb::engine::{Engine, LocalConfig};
+use magoidb::model::{self, tables};
+use magoidb::sql::{self, Params};
+use magoidb_server::client::{Client, Tls};
+use magoidb_server::protocol::{Execute, Part, Request, Value};
+use magoidb_server::{Config, Server, profiles};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -117,19 +117,19 @@ fn batch(client: &mut Client, sql: &str, id: i64) {
 #[ignore = "a measurement, some minutes"]
 fn the_server_beside_the_same_work_in_process() {
     let under = std::env::var("MEASURE_DIR").map_or(std::env::temp_dir(), PathBuf::from);
-    let dir = under.join(format!("dbserver-measure-{}", std::process::id()));
+    let dir = under.join(format!("magoidb-server-measure-{}", std::process::id()));
     let mut system = LocalConfig::single();
     system.registry = model::registry();
     system.settings.max_idle_sets = 64;
-    let magoi = Magoi::local(&dir, system).unwrap();
-    profiles::put_admin(&magoi, "root", "secret").unwrap();
+    let engine = Engine::local(&dir, system).unwrap();
+    profiles::put_admin(&engine, "root", "secret").unwrap();
     let start = |tls: bool| {
         let config = Config {
             tls: tls.then(server_tls),
             ..Config::default()
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        Server::start(magoi.clone(), listener, config).unwrap()
+        Server::start(engine.clone(), listener, config).unwrap()
     };
     let (plain, encrypted) = (start(false), start(true));
     let mut client = connect(plain.address(), false);
@@ -147,7 +147,7 @@ fn the_server_beside_the_same_work_in_process() {
     }
     client.commit(tx).unwrap();
 
-    let db = tables::Db::new(&magoi.partition("shop").unwrap()).unwrap();
+    let db = tables::Db::new(&engine.partition("shop").unwrap()).unwrap();
     let in_process = |db: &mut tables::Db, sql: &str, id: i64| {
         let mut tx = db.begin().unwrap();
         let prepared = sql::prepare(sql).unwrap();
@@ -241,6 +241,6 @@ fn the_server_beside_the_same_work_in_process() {
             client.commit(tx).unwrap();
         });
     }
-    drop((plain, encrypted, db, client, magoi));
+    drop((plain, encrypted, db, client, engine));
     let _ = std::fs::remove_dir_all(&dir);
 }

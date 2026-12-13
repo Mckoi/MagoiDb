@@ -34,7 +34,7 @@ use super::memory::Charge;
 use super::{
     Entry, Factor, Fetch, RowsIter, Span, bounds, by_id, keeps, made, no_row, note, passes,
 };
-use crate::magoi::{self, Connector};
+use crate::engine::{self, Connector};
 use crate::model::tables::{Collations, StoredBlob, Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
@@ -254,7 +254,7 @@ pub(super) fn width(steps: &[Step]) -> usize {
 
 /// The entries of a range in hand: each id, with the first value its slot gives where the
 /// index is read alone (`docs/sql-new-reads-plan.md`, section 14), else none.
-type IdsIter<'a> = Box<dyn Iterator<Item = Result<(u64, Option<Value>), magoi::Error>> + 'a>;
+type IdsIter<'a> = Box<dyn Iterator<Item = Result<(u64, Option<Value>), engine::Error>> + 'a>;
 
 /// An open read of a table, giving its rows in row id order, or in its index's.
 enum Stream<'a> {

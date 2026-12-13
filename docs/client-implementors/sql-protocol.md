@@ -1,6 +1,6 @@
 # SQL Wire Protocol Specification
 
-This document specifies the binary TCP wire protocol spoken between `dbserver` and custom SQL clients in any language.
+This document specifies the binary TCP wire protocol spoken between `magoidb-server` and custom SQL clients in any language.
 
 - **Server setup and operations:** `docs/operations.md`
 - **Supported SQL dialect:** `docs/client/sql.md`

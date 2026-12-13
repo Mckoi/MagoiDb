@@ -1,9 +1,9 @@
 //! The server as a program, and its operator's commands. `docs/operations.md` says how it is run.
 //!
 //! ```text
-//! dbserver DIR [--listen 127.0.0.1:5480] [--cert cert.pem --key key.pem]
-//! dbserver profile DIR NAME
-//! dbserver admin ADDRESS --as NAME [--ca ca.pem] COMMAND
+//! magoidb-server DIR [--listen 127.0.0.1:5480] [--cert cert.pem --key key.pem]
+//! magoidb-server profile DIR NAME
+//! magoidb-server admin ADDRESS --as NAME [--ca ca.pem] COMMAND
 //! ```
 //!
 //! Passwords are read from standard input, a line each, never from the command line. Exits 1 on a
@@ -15,24 +15,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use db::magoi::{self, LocalConfig, Magoi, shape_of};
-use db::model;
-use dbserver::client::{Client, Error, Tls};
-use dbserver::protocol::{Answer, Code, Request};
-use dbserver::{Config, Server, profiles};
+use magoidb::engine::{self, Engine, LocalConfig, shape_of};
+use magoidb::model;
+use magoidb_server::client::{Client, Error, Tls};
+use magoidb_server::protocol::{Answer, Code, Request};
+use magoidb_server::{Config, Server, profiles};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 const USAGE: &str = "\
 usage:
-  dbserver DIR [--listen ADDRESS] [--cert FILE --key FILE]
+  magoidb-server DIR [--listen ADDRESS] [--cert FILE --key FILE]
       Start the SQL server for data directory DIR (created if missing or
       empty).
-  dbserver profile DIR NAME
+  magoidb-server profile DIR NAME
       Create or update an administrator profile in a stopped data directory
       DIR. Reads the password from stdin.
-  dbserver admin ADDRESS --as NAME [--ca FILE] COMMAND
+  magoidb-server admin ADDRESS --as NAME [--ca FILE] COMMAND
       Run an admin command against ADDRESS as NAME. Reads the password for
       NAME from the first line of stdin.
 
@@ -224,10 +224,10 @@ fn doing<T, E: std::fmt::Display>(what: &str, result: Result<T, E>) -> Result<T,
 
 /// Opens the system in `dir`, in the shape it records. A missing or empty directory gets a new one
 /// of the single shape.
-fn open(dir: &Path, transactions: usize) -> Result<Magoi, String> {
+fn open(dir: &Path, transactions: usize) -> Result<Engine, String> {
     let mut config = match shape_of(dir) {
         Ok(report) => LocalConfig::of_shape(report.shape),
-        Err(magoi::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+        Err(engine::Error::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
             let empty = match std::fs::read_dir(dir) {
                 Ok(mut entries) => entries.next().is_none(),
                 Err(err) => err.kind() == io::ErrorKind::NotFound,
@@ -250,7 +250,7 @@ fn open(dir: &Path, transactions: usize) -> Result<Magoi, String> {
     config.registry = model::registry();
     // Past it, each transaction takes addresses that are never given out again.
     config.settings.max_idle_sets = transactions;
-    doing("opening the system", Magoi::local(dir, config))
+    doing("opening the system", Engine::local(dir, config))
 }
 
 fn serve(dir: &Path, listen: &str, tls: Option<&(PathBuf, PathBuf)>) -> Failed {
@@ -259,8 +259,8 @@ fn serve(dir: &Path, listen: &str, tls: Option<&(PathBuf, PathBuf)>) -> Failed {
         config.tls = Some(server_tls(cert, key)?);
     }
     let listener = doing("listening", TcpListener::bind(listen))?;
-    let magoi = open(dir, config.limits.transactions)?;
-    let server = doing("starting", Server::start(magoi, listener, config))?;
+    let engine = open(dir, config.limits.transactions)?;
+    let server = doing("starting", Server::start(engine, listener, config))?;
     println!("listening on {}", server.address());
     server.wait();
     // Whoever read the address may be gone.
@@ -317,10 +317,10 @@ fn password(of: &str) -> Result<String, String> {
 
 fn profile(dir: &Path, name: &str) -> Failed {
     let password = password(name)?;
-    let magoi = open(dir, 1)?;
+    let engine = open(dir, 1)?;
     doing(
         "making the profile",
-        profiles::put_admin(&magoi, name, &password),
+        profiles::put_admin(&engine, name, &password),
     )?;
     println!("{name} is an administrator");
     Ok(())

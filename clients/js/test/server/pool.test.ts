@@ -1,4 +1,4 @@
-/** The pool against `dbserver`. */
+/** The pool against `magoidb-server`. */
 
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';

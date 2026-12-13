@@ -3,16 +3,17 @@
 //! (`docs/client-api-plan.md`).
 //!
 //! ```no_run
-//! use db::magoi::{Error, LocalConfig, Magoi, RecordKey, TreeCaps};
-//! use db::model::{self, named};
+//! use magoidb::{Engine, LocalConfig, RecordKey, TreeCaps};
+//! use magoidb::engine::Error;
+//! use magoidb::model::{self, named};
 //!
 //! let config = LocalConfig {
 //!     registry: model::registry(),
 //!     ..LocalConfig::default()
 //! };
-//! let magoi = Magoi::local("data", config)?;
-//! magoi.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
-//! let db1 = magoi.partition("db1")?;
+//! let engine = Engine::local("data", config)?;
+//! engine.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
+//! let db1 = engine.partition("db1")?;
 //! let key = RecordKey::from_u128(7);
 //!
 //! // Applications go through a data model's handle, here the reference model's.
@@ -72,7 +73,7 @@ use crate::transport::Endpoint;
 use crate::wire::NodeId;
 use pool::{ClientSet, Lease};
 
-/// How a [`Magoi`] reaches a system: it gives out endpoints and says where the lookup
+/// How a [`Engine`] reaches a system: it gives out endpoints and says where the lookup
 /// service is.
 pub trait Connector: Send + Sync + 'static {
     type Endpoint: Endpoint + Send + 'static;
@@ -141,7 +142,7 @@ pub trait Edit: Snapshot {
     fn compact(&mut self, key: RecordKey) -> Result<bool, Error>;
 }
 
-/// Settings of the clients a [`Magoi`] makes, the same for every way in.
+/// Settings of the clients a [`Engine`] makes, the same for every way in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// Each client set's block client. Its `cache_budget` is the cache of each set.
@@ -172,20 +173,20 @@ impl Default for Settings {
 /// The system as a whole: the handle an application opens to it. Cloning shares it,
 /// and every clone shares the pool of client sets. Partitions, transactions and views
 /// each hold a clone, and once the last of them is dropped, a system started by
-/// [`Magoi::local`] stops.
-pub struct Magoi<C: Connector = LocalConnector> {
+/// [`Engine::local`] stops.
+pub struct Engine<C: Connector = LocalConnector> {
     inner: Arc<Inner<C>>,
 }
 
-impl<C: Connector> fmt::Debug for Magoi<C> {
+impl<C: Connector> fmt::Debug for Engine<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Magoi")
+        f.debug_struct("Engine")
             .field("idle_sets", &lock(&self.inner.pool).len())
             .finish_non_exhaustive()
     }
 }
 
-impl<C: Connector> Clone for Magoi<C> {
+impl<C: Connector> Clone for Engine<C> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -220,7 +221,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl<C: Connector> Magoi<C> {
+impl<C: Connector> Engine<C> {
     /// A handle over a system reached through `connector`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_connector(connector: C, settings: Settings) -> Self {
@@ -263,7 +264,7 @@ impl<C: Connector> Magoi<C> {
         tree.memory_budget = self.inner.settings.tree_memory_budget;
         tree.validate()?;
         Ok(Partition {
-            magoi: self.clone(),
+            engine: self.clone(),
             name: Arc::from(name),
             info: Arc::new(info),
             tree,
@@ -309,7 +310,7 @@ impl<C: Connector> Magoi<C> {
 
 /// One named database, found through the lookup service. Cheap to clone.
 pub struct Partition<C: Connector = LocalConnector> {
-    magoi: Magoi<C>,
+    engine: Engine<C>,
     name: Arc<str>,
     info: Arc<PartitionInfo>,
     /// The config of every tree of this partition.
@@ -328,7 +329,7 @@ impl<C: Connector> fmt::Debug for Partition<C> {
 impl<C: Connector> Clone for Partition<C> {
     fn clone(&self) -> Self {
         Self {
-            magoi: self.magoi.clone(),
+            engine: self.engine.clone(),
             name: Arc::clone(&self.name),
             info: Arc::clone(&self.info),
             tree: self.tree.clone(),
@@ -352,18 +353,18 @@ impl<C: Connector> Partition<C> {
 
     /// The partition's head: its last committed entry.
     pub fn head(&self) -> Result<Head, Error> {
-        Ok(self.magoi.lease().partitions.head(&self.name)?)
+        Ok(self.engine.lease().partitions.head(&self.name)?)
     }
 
     /// A transaction on the head.
     pub fn begin(&self) -> Result<Tx<C>, Error> {
-        Tx::begin(self.clone(), self.magoi.lease())
+        Tx::begin(self.clone(), self.engine.lease())
     }
 
     /// Bytes to be stored with no transaction open, which a transaction then makes a record
     /// of ([`Tx::adopt`]): for a value too large for memory, or that comes slowly.
     pub fn upload(&self) -> Upload<C> {
-        Upload::begin(self.clone(), self.magoi.lease())
+        Upload::begin(self.clone(), self.engine.lease())
     }
 
     /// Sends a commit that ended in doubt again, and returns its true answer.
@@ -376,7 +377,7 @@ impl<C: Connector> Partition<C> {
         if pending.partition() != &*self.name {
             return Err(Error::Partition(PartitionError::NotFound));
         }
-        self.magoi.lease().resume(pending)
+        self.engine.lease().resume(pending)
     }
 
     /// Waits a random time from 0 to `bound`, on the endpoint of a client set from the
@@ -385,11 +386,11 @@ impl<C: Connector> Partition<C> {
     ///
     /// [`model::Backoff`]: crate::model::Backoff
     pub fn pause_up_to(&self, bound: Duration) -> Duration {
-        let mut lease = self.magoi.lease();
+        let mut lease = self.engine.lease();
         let nanos = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
         let wait = Duration::from_nanos(lease.random() % nanos.saturating_add(1));
         #[cfg(test)]
-        lock(&self.magoi.inner.waits).push((bound, wait));
+        lock(&self.engine.inner.waits).push((bound, wait));
         lease.partitions.pause(wait);
         wait
     }

@@ -16,7 +16,7 @@ mod tests;
 
 use std::fmt;
 
-use db::model::tables::{self, Type};
+use magoidb::model::tables::{self, Type};
 
 pub use code::Code;
 pub use codec::{Frames, Raw, RowsFrame, encoded_len};

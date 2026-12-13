@@ -66,7 +66,7 @@ use super::plan::{
     Skipped, Source, Step, Target, Window,
 };
 use super::{Error, ResultSet};
-use crate::magoi::{self, BTreeError, Connector, RecordKey, StopReason};
+use crate::engine::{self, BTreeError, Connector, RecordKey, StopReason};
 use crate::model::tables::{self, Chosen, Table, TableDef, Tx, Value};
 use join::held_bytes;
 use memory::{Charge, Memory, Most};
@@ -473,7 +473,7 @@ fn passes(filter: Option<&Bound>, row: &[Value], env: &Env<'_>) -> Result<bool, 
 /// return it, some of them under every level of subqueries, hold no slot for an error.
 #[cold]
 fn stopped<T>() -> Result<T, Error> {
-    Err(Error::Db(magoi::Error::Tree(BTreeError::Stopped)))
+    Err(Error::Db(engine::Error::Tree(BTreeError::Stopped)))
 }
 
 /// [`keeps`] of a conjunct that is an `AND`: its operands in turn, each `AND` among them
@@ -1231,7 +1231,7 @@ pub(super) fn get<C: Connector>(tx: &Tx<C>, table: &Table, id: u64) -> Result<Ve
 
 /// A table's rows, each with its id, as a read gives them.
 pub(super) type RowsIter<'a> =
-    Box<dyn Iterator<Item = Result<(u64, Vec<Value>), magoi::Error>> + 'a>;
+    Box<dyn Iterator<Item = Result<(u64, Vec<Value>), engine::Error>> + 'a>;
 
 /// How a table's rows are read (`docs/sql-new-reads-plan.md`, section 13): whole, or the
 /// columns its block names alone (`As::columns`), through `Tx::get_of` and `Tx::rows_of`, each
@@ -1411,7 +1411,7 @@ impl Span {
 /// [`ControlFlow::Break`]. An id the walk passes without meeting its row is
 /// [`no_row`].
 pub(super) fn walk(
-    rows: impl Iterator<Item = Result<(u64, Vec<Value>), magoi::Error>>,
+    rows: impl Iterator<Item = Result<(u64, Vec<Value>), engine::Error>>,
     ids: &[u64],
     table: &Table,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
@@ -1447,7 +1447,7 @@ pub(super) fn no_row(table: &Table) -> Error {
         key: rows_record(table),
         why: "an index names a row the table does not have",
     };
-    crate::magoi::Error::from(err).into()
+    crate::engine::Error::from(err).into()
 }
 
 /// The key of a table's rows record, by the layout `tables` documents for its keys:

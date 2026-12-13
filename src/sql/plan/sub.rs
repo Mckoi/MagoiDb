@@ -38,7 +38,7 @@ use super::{
     Access, Choices, Cx, Derived, FilterOrder, Group, Key, Node, Output, Reading, Source, Weigh,
     conditions, estimate, known, order,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, Column, Type, Value};
 use crate::sql::Error;
 use crate::sql::exec::note::{self, Rule};

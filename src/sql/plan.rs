@@ -44,7 +44,7 @@ use super::expr::aggregate::Aggregate;
 use super::expr::bind::{Around, Enclosing, Origin, Plans};
 use super::system::SystemTable;
 use super::{Error, Params};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Column, Index, Statistics, Table, Tx, Type, Value};
 use estimate::{Estimate, Note, Stepped};
 use index::Template;

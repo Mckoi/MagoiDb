@@ -4,7 +4,7 @@
 use std::io;
 
 use super::support::{PLAIN, caps, cluster, get, partition, put_all, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::test_support::SimConnector;
 
 #[test]
@@ -12,9 +12,9 @@ fn handles_and_errors_cross_threads() {
     fn shared<T: Clone + Send + Sync>() {}
     fn sent<T: Send>() {}
     fn error<T: std::error::Error + Send + Sync + 'static>() {}
-    shared::<Magoi>();
+    shared::<Engine>();
     shared::<Partition>();
-    shared::<Magoi<SimConnector>>();
+    shared::<Engine<SimConnector>>();
     sent::<Tx>();
     sent::<Tx<SimConnector>>();
     sent::<View>();
@@ -41,8 +41,8 @@ fn an_io_error_gives_back_the_error_it_wraps() {
 #[test]
 fn partitions_are_created_and_found() {
     let c = cluster("magoi_partitions");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     assert_eq!(db.name(), "db");
     assert_eq!(db.kind(), PLAIN);
     assert_eq!(db.caps(), caps());
@@ -55,33 +55,33 @@ fn partitions_are_created_and_found() {
         }
     );
     // Creating it again with the same type and caps succeeds; with others it fails.
-    magoi.create_partition("db", PLAIN, caps()).unwrap();
+    engine.create_partition("db", PLAIN, caps()).unwrap();
     assert!(matches!(
-        magoi.create_partition("db", "other", caps()),
+        engine.create_partition("db", "other", caps()),
         Err(Error::Partition(PartitionError::Exists))
     ));
     assert!(matches!(
-        magoi.partition("missing"),
+        engine.partition("missing"),
         Err(Error::Partition(PartitionError::NotFound))
     ));
     // Every call gave its set back: one set served them all.
-    assert_eq!(magoi.idle_addresses().len(), 1);
+    assert_eq!(engine.idle_addresses().len(), 1);
 }
 
 #[test]
 fn the_pool_keeps_at_most_max_idle_sets_and_releases_the_rest() {
     let c = cluster("magoi_pool");
-    let magoi = c.magoi(Settings {
+    let engine = c.engine(Settings {
         max_idle_sets: 2,
         ..settings()
     });
-    let db = partition(&magoi, "db", PLAIN);
+    let db = partition(&engine, "db", PLAIN);
     let txs: Vec<Tx<SimConnector>> = (0..4).map(|_| db.begin().unwrap()).collect();
-    assert!(magoi.idle_addresses().is_empty());
+    assert!(engine.idle_addresses().is_empty());
     assert!(c.released().is_empty());
     drop(txs);
     // Two sets are kept, and the other two release both their addresses.
-    let idle = magoi.idle_addresses();
+    let idle = engine.idle_addresses();
     assert_eq!(idle.len(), 2);
     let released = c.released();
     assert_eq!(released.len(), 4);
@@ -91,5 +91,5 @@ fn the_pool_keeps_at_most_max_idle_sets_and_releases_the_rest() {
     );
     put_all(&db, &[(1, b"x")]);
     assert_eq!(get(&db, 1), b"x");
-    assert_eq!(magoi.idle_addresses().len(), 2);
+    assert_eq!(engine.idle_addresses().len(), 2);
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::model::{self, COLUMNS, Gen, write};
 use super::support::{Sim, check_text, plan_with, query, run, setup_tables, subquery_of};
-use crate::magoi::Magoi;
+use crate::engine::Engine;
 use crate::model::tables::{Db, Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{self, WALK_FACTOR};
@@ -403,16 +403,16 @@ const SHOP: &[&str] = &[
     "INSERT INTO z VALUES (1, 0, NULL), (2, 5, 50), (3, 20, 200)",
 ];
 
-type Setup = (SimCluster, Magoi<Sim>, Db<Sim>);
+type Setup = (SimCluster, Engine<Sim>, Db<Sim>);
 
 fn shop(name: &str) -> Setup {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in SHOP {
         run(&mut tx, text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
     }
     tx.commit().unwrap();
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// Stages 1 and 3 alone.

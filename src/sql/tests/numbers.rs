@@ -19,7 +19,7 @@ use crate::sql::plan::{
 /// long and as `big` and `short`, with an index on `(x, v)` too, a second candidate; and
 /// `o`, as `big`, with an index on `x`, one on `v` and one on `(x, v)`.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows = |n: u64, of: u64| -> String {
         (1..=n)
@@ -57,7 +57,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, &text).unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The ranges counted when `text` is planned under `choices`.

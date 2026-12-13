@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::subqueries::assert_evaluation;
 use super::support::{Sim, at, query, run, run_committed, setup_tables};
-use crate::magoi::{LocalConfig, Magoi, StopFlag, StopReason, TreeCaps};
+use crate::engine::{Engine, LocalConfig, StopFlag, StopReason, TreeCaps};
 use crate::model::tables::{self, Db, Tx, Value};
 use crate::sql::exec::join::LOOK_ROWS;
 use crate::sql::{self, Error, Limits, Params, ResultSet};
@@ -386,11 +386,11 @@ fn another_thread_stops_a_statement() {
         registry: crate::model::registry(),
         ..LocalConfig::single()
     };
-    let magoi = Magoi::local(dir.path(), config).unwrap();
-    magoi
+    let engine = Engine::local(dir.path(), config).unwrap();
+    engine
         .create_partition("db", tables::KIND, TreeCaps::DEFAULT)
         .unwrap();
-    let db = Db::new(&magoi.partition("db").unwrap()).unwrap();
+    let db = Db::new(&engine.partition("db").unwrap()).unwrap();
     let mut tx = db.begin().unwrap();
     let run = |tx: &mut Tx, text: &str, limits: &Limits| {
         sql::execute_with(tx, &sql::prepare(text).unwrap(), &Params::new(), limits)

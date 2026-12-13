@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use super::support::{Sim, conflict, model_err, serialization, setup_counting};
 use crate::block_store::ClusterBlockStore;
-use crate::magoi::{self, CommitRejection, Head, Magoi, RecordKey};
+use crate::engine::{self, CommitRejection, Engine, Head, RecordKey};
 use crate::model::named;
 use crate::model::tables::merge::Paths;
 use crate::model::tables::merge::Tables;
@@ -51,14 +51,14 @@ fn row(k: i64, name: &str, data: Value) -> Vec<Value> {
 fn setup(
     name: &str,
     registry: Option<Registry<ClusterBlockStore<SimEndpoint>>>,
-) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
+) -> (SimCluster, Engine<Sim>, Db<Sim>) {
     let c = match registry {
         Some(registry) => client_cluster_with(name, |c| c.registry = registry),
         None => client_cluster(name),
     };
-    let magoi = c.magoi(client_settings());
-    let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
-    (c, magoi, db)
+    let engine = c.engine(client_settings());
+    let db = Db::new(&client_partition(&engine, "db", tables::KIND)).unwrap();
+    (c, engine, db)
 }
 
 /// Tables `t` and `u`, each with four rows (k 1 to 4, names `a` to `d`, row 1 with a
@@ -160,7 +160,7 @@ fn reads_are_not_checked() {
 }
 
 /// B's commit is refused as a serialization failure of `row`, worth running again.
-fn refused(result: Result<Head, magoi::Error>, t: &Table, row: u64) {
+fn refused(result: Result<Head, engine::Error>, t: &Table, row: u64) {
     let detail = conflict(result);
     assert_eq!(detail, serialization(t.id(), row));
     assert_eq!(
@@ -240,7 +240,7 @@ fn a_unique_key_two_commits_inserted_is_a_constraint_violation() {
     // The table's handle names what the rejection gives by id.
     assert_eq!(t.index_by_id(1), t.indexes().next());
     assert_eq!(t.index_by_id(u16::MAX), None);
-    let magoi::Error::Rejected { reason, .. } = &err else {
+    let engine::Error::Rejected { reason, .. } = &err else {
         panic!("{err:?}");
     };
     assert!(!worth_another_attempt(reason));
@@ -429,7 +429,7 @@ fn rejections_decode_and_others_do_not() {
     assert!(worth_another_attempt(&CommitRejection::BaseTooOld));
     assert!(worth_another_attempt(&CommitRejection::Stale));
     assert!(!worth_another_attempt(&CommitRejection::Busy));
-    let err = magoi::Error::Io(std::io::Error::other("x"));
+    let err = engine::Error::Io(std::io::Error::other("x"));
     assert_eq!(Rejection::of(&err), None);
 }
 

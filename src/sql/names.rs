@@ -15,7 +15,7 @@ use sqlparse::ast::{Ident, QualifiedName};
 use super::error::{Error, NameError};
 use super::expr::func::{FUNCTIONS, Named};
 use super::system::{Schemas, SystemTable};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{self, CATALOG, Collations, Column, Table, Tx};
 
 /// The one schema, which holds the system tables.
@@ -255,7 +255,7 @@ fn listed<C: Connector>(tx: &Tx<C>, names: &[String]) -> Result<Vec<Table>, Erro
                 key: CATALOG,
                 why: "a name the catalog lists and does not find",
             };
-            return Err(crate::magoi::Error::from(err).into());
+            return Err(crate::engine::Error::from(err).into());
         };
         tables.push(table);
     }

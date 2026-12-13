@@ -15,7 +15,7 @@ use super::format::{
     Variant,
 };
 use super::value::{self, Row};
-use crate::magoi;
+use crate::engine;
 use crate::model::tables::{self, Rejection, Type};
 use crate::sql::{self, ResultSet, Span};
 
@@ -429,7 +429,7 @@ pub(super) fn span_of(err: &sql::Error) -> Option<Span> {
 
 /// What `@error Db` and a failed `@insert` or commit say: the `Debug` form of the
 /// `tables::Error` inside, or of the rejection, or else the error's text.
-pub(super) fn db_detail(err: &magoi::Error) -> String {
+pub(super) fn db_detail(err: &engine::Error) -> String {
     if let Some(inner) = tables::Error::of(err) {
         return format!("{inner:?}");
     }

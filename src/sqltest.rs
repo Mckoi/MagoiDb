@@ -1,5 +1,5 @@
 //! The SQL test suite (`docs/sql-test-suite-plan.md`): script files under
-//! `sqltests/<folder>/<name>.sqltest`, read and run through `db::sql` on the simulated
+//! `sqltests/<folder>/<name>.sqltest`, read and run through `magoidb::sql` on the simulated
 //! cluster, one test function a folder.
 //!
 //! Each file holds named `setup` blocks and named `test` blocks (`format`). Each test
@@ -10,7 +10,7 @@
 //! clients on one head, their commits made in the order the script gives.
 //!
 //! ```powershell
-//! cargo test -p db sqltest
+//! cargo test -p magoidb sqltest
 //! ```
 //!
 //! Two environment variables: `SQLTEST=<text>` runs only the tests whose

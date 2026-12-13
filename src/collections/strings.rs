@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 
 use super::codec::{decode_key, encode_key};
 use super::{DelimitedList, Entries, EntrySearch, Error, SevenBitKey};
-use crate::magoi::{BlockStore, Edit, RecordKey, Snapshot};
+use crate::engine::{BlockStore, Edit, RecordKey, Snapshot};
 
 /// The byte between a `StringStringMap` entry's key and its value.
 const SEP: u8 = 0xFE;

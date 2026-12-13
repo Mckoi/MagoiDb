@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use super::shape::{self, Shape};
-use super::{Connector, Error, Magoi, Settings};
+use super::{Connector, Engine, Error, Settings};
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::ClusterBlockStore;
 use crate::host::LocalHost;
@@ -48,7 +48,7 @@ pub struct LocalConfig {
     pub registry: Registry<ClusterBlockStore<LocalEndpoint>>,
     /// The clients' settings.
     pub settings: Settings,
-    /// How long [`Magoi::local`] waits for every server to register.
+    /// How long [`Engine::local`] waits for every server to register.
     pub start_timeout: Duration,
     /// How often each service ticks.
     pub tick: Duration,
@@ -252,7 +252,7 @@ pub(super) fn lock_dir(dir: &Path) -> io::Result<File> {
     }
 }
 
-impl Magoi<LocalConnector> {
+impl Engine<LocalConnector> {
     /// Starts a whole system in this process, in `dir`: a lookup service, block servers
     /// and partition servers, each on its own thread and in a subdirectory of its own.
     /// Starting again from the same directory recovers from the files.
@@ -316,17 +316,17 @@ impl Magoi<LocalConnector> {
             network,
             next: AtomicU64::new(FIRST_CLIENT),
         };
-        let magoi = Self::assemble(connector, config.settings, Some(Box::new(system)));
-        magoi.wait_for_servers(
+        let engine = Self::assemble(connector, config.settings, Some(Box::new(system)));
+        engine.wait_for_servers(
             config.block_servers,
             config.partition_servers,
             config.start_timeout,
         )?;
-        Ok(magoi)
+        Ok(engine)
     }
 }
 
-impl<C: Connector> Magoi<C> {
+impl<C: Connector> Engine<C> {
     /// Asks the lookup service how many servers are alive until there are `blocks`
     /// block servers and `partitions` partition servers, or `timeout` passes.
     pub(super) fn wait_for_servers(

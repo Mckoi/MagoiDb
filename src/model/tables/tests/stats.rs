@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use super::support::{
     Sim, conflict, fifteen_columns, fifteen_indexes, model_err, pick, reference_cmp, setup_tables,
 };
-use crate::magoi;
+use crate::engine;
 use crate::model::tables::handle::LogEntry;
 use crate::model::tables::stats::Kept;
 use crate::model::tables::{
@@ -56,7 +56,7 @@ fn head_statistics(db: &Db<Sim>, name: &str) -> Option<Statistics> {
     view.statistics(&table).unwrap()
 }
 
-fn is_malformed(err: &magoi::Error, key: crate::magoi::RecordKey) -> bool {
+fn is_malformed(err: &engine::Error, key: crate::engine::RecordKey) -> bool {
     matches!(Error::of(err), Some(Error::Malformed { key: k, .. }) if *k == key)
 }
 

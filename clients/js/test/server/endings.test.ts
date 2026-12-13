@@ -1,4 +1,4 @@
-/** Endings against `dbserver`: the server stopped with work open, killed and started again. */
+/** Endings against `magoidb-server`: the server stopped with work open, killed and started again. */
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';

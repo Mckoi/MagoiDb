@@ -2,16 +2,17 @@
 //! records by key, which merge record by record, appends included.
 //!
 //! ```no_run
-//! use db::magoi::{Error, LocalConfig, Magoi, RecordKey, TreeCaps};
-//! use db::model::{self, named};
+//! use magoidb::{Engine, LocalConfig, RecordKey, TreeCaps};
+//! use magoidb::engine::Error;
+//! use magoidb::model::{self, named};
 //!
 //! let config = LocalConfig {
 //!     registry: model::registry(),
 //!     ..LocalConfig::default()
 //! };
-//! let magoi = Magoi::local("data", config)?;
-//! magoi.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
-//! let db1 = magoi.partition("db1")?;
+//! let engine = Engine::local("data", config)?;
+//! engine.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
+//! let db1 = engine.partition("db1")?;
 //!
 //! let mut tx = named::begin(&db1)?;
 //! tx.append(RecordKey::from_u128(7), b"Hello!")?;
@@ -20,7 +21,7 @@
 //! ```
 //!
 //! **The client side.** [`begin`] gives a [`Tx`], a handle over a tree transaction:
-//! the calls of [`magoi::Tx`], with the model's one key rule, that the
+//! the calls of [`engine::Tx`], with the model's one key rule, that the
 //! [`SYSTEM_KEYS`] hold the model's metadata, so an edit of one is
 //! refused ([`Error::SystemKey`]) and `keys` leaves them out. Any other key can be
 //! edited, so a record needs no name, and collections and code that chooses its own
@@ -51,8 +52,8 @@
 //! [`MAX_NAME`] bytes. The rules are written once, over [`Edit`], and run by the
 //! client on its tree and by the replay on the merged one.
 //!
-//! **Errors.** Every call returns [`magoi::Error`], so that the handle is an
-//! [`Edit`]. The model's own refusals are an [`Error`] inside [`magoi::Error::Model`],
+//! **Errors.** Every call returns [`engine::Error`], so that the handle is an
+//! [`Edit`]. The model's own refusals are an [`Error`] inside [`engine::Error::Model`],
 //! which [`Error::of`] finds.
 
 use std::collections::BTreeSet;
@@ -67,7 +68,7 @@ use super::{
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError, RecordKey};
 use crate::collections::{self, Bytewise, CollatedStringSet, StringEntries};
-use crate::magoi::{
+use crate::engine::{
     self, Appender, Connector, Edit, Head, Keys, LocalConnector, Partition, Record, RecordMut,
     Snapshot, Store,
 };
@@ -112,7 +113,7 @@ pub fn write_metadata<S: BlockStore>(
 /// fits [`MAX_DETAIL`](crate::wire::partition::MAX_DETAIL).
 pub const MAX_NAME: usize = 1023;
 
-/// The model's own refusals, each inside a [`magoi::Error::Model`].
+/// The model's own refusals, each inside a [`engine::Error::Model`].
 #[derive(Debug)]
 pub enum Error {
     /// An edit named one of the system keys, which the model keeps for its metadata.
@@ -136,9 +137,9 @@ pub enum Error {
 
 impl Error {
     /// The model's error inside `err`, if it holds one.
-    pub fn of(err: &magoi::Error) -> Option<&Error> {
+    pub fn of(err: &engine::Error) -> Option<&Error> {
         match err {
-            magoi::Error::Model(inner) => inner.downcast_ref(),
+            engine::Error::Model(inner) => inner.downcast_ref(),
             _ => None,
         }
     }
@@ -162,14 +163,14 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<Error> for magoi::Error {
+impl From<Error> for engine::Error {
     fn from(err: Error) -> Self {
-        magoi::Error::Model(Box::new(err))
+        engine::Error::Model(Box::new(err))
     }
 }
 
 /// Refuses a system key.
-fn check_key(key: RecordKey) -> Result<(), magoi::Error> {
+fn check_key(key: RecordKey) -> Result<(), engine::Error> {
     if is_system_key(key) {
         return Err(Error::SystemKey(key).into());
     }
@@ -177,7 +178,7 @@ fn check_key(key: RecordKey) -> Result<(), magoi::Error> {
 }
 
 /// Refuses a partition of another type.
-fn check_type<C: Connector>(partition: &Partition<C>) -> Result<(), magoi::Error> {
+fn check_type<C: Connector>(partition: &Partition<C>) -> Result<(), engine::Error> {
     if partition.kind() != KIND {
         return Err(Error::WrongType(partition.kind().to_string()).into());
     }
@@ -224,7 +225,7 @@ pub(crate) fn catalog() -> CollatedStringSet<Bytewise> {
 }
 
 /// Refuses a name over [`MAX_NAME`] bytes.
-fn check_name(name: &str) -> Result<(), magoi::Error> {
+fn check_name(name: &str) -> Result<(), engine::Error> {
     if name.len() > MAX_NAME {
         return Err(Error::NameTooLong {
             len: name.len(),
@@ -237,9 +238,9 @@ fn check_name(name: &str) -> Result<(), magoi::Error> {
 
 /// A catalog error on the client: the error of the shared interface inside it as it
 /// is, and any other as [`Error::Catalog`].
-fn catalog_error(err: collections::Error) -> magoi::Error {
+fn catalog_error(err: collections::Error) -> engine::Error {
     match err {
-        collections::Error::Magoi(err) => err,
+        collections::Error::Engine(err) => err,
         err => Error::Catalog(err).into(),
     }
 }
@@ -324,7 +325,7 @@ impl Entry for Op {
 }
 
 /// A transaction on the head of a `named` partition.
-pub fn begin<C: Connector>(partition: &Partition<C>) -> Result<Tx<C>, magoi::Error> {
+pub fn begin<C: Connector>(partition: &Partition<C>) -> Result<Tx<C>, engine::Error> {
     check_type(partition)?;
     Ok(Tx {
         tx: partition.begin()?,
@@ -335,7 +336,7 @@ pub fn begin<C: Connector>(partition: &Partition<C>) -> Result<Tx<C>, magoi::Err
 }
 
 /// A view at the head of a `named` partition.
-pub fn view<C: Connector>(partition: &Partition<C>) -> Result<View<C>, magoi::Error> {
+pub fn view<C: Connector>(partition: &Partition<C>) -> Result<View<C>, engine::Error> {
     check_type(partition)?;
     Ok(View {
         view: partition.view()?,
@@ -346,17 +347,17 @@ pub fn view<C: Connector>(partition: &Partition<C>) -> Result<View<C>, magoi::Er
 pub fn view_at<C: Connector>(
     partition: &Partition<C>,
     index: u64,
-) -> Result<View<C>, magoi::Error> {
+) -> Result<View<C>, engine::Error> {
     check_type(partition)?;
     Ok(View {
         view: partition.view_at(index)?,
     })
 }
 
-/// A transaction of the reference model: a tree transaction ([`magoi::Tx`]) with the
+/// A transaction of the reference model: a tree transaction ([`engine::Tx`]) with the
 /// model's key rule, whose `commit` writes the write set. Dropping it discards it.
 pub struct Tx<C: Connector = LocalConnector> {
-    tx: magoi::Tx<C>,
+    tx: engine::Tx<C>,
     log: Log<Op>,
     /// The key of each name deleted, which the commit declares as replaced.
     deleted: Vec<RecordKey>,
@@ -375,24 +376,24 @@ impl<C: Connector> Tx<C> {
     }
 
     /// The record's length, with this transaction's changes. System keys can be read.
-    pub fn len(&self, key: RecordKey) -> Result<u64, magoi::Error> {
+    pub fn len(&self, key: RecordKey) -> Result<u64, engine::Error> {
         self.tx.len(key)
     }
 
     /// The whole record, with this transaction's changes. Empty for a missing record.
     /// System keys can be read.
-    pub fn get(&self, key: RecordKey) -> Result<Vec<u8>, magoi::Error> {
+    pub fn get(&self, key: RecordKey) -> Result<Vec<u8>, engine::Error> {
         self.tx.get(key)
     }
 
     /// Replaces the whole record with `bytes`. Empty `bytes` removes it.
-    pub fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), magoi::Error> {
+    pub fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), engine::Error> {
         check_key(key)?;
         self.tx.put(key, bytes)
     }
 
     /// Removes the record. Removing a missing record does nothing.
-    pub fn remove(&mut self, key: RecordKey) -> Result<(), magoi::Error> {
+    pub fn remove(&mut self, key: RecordKey) -> Result<(), engine::Error> {
         self.put(key, &[])
     }
 
@@ -403,13 +404,13 @@ impl<C: Connector> Tx<C> {
         key: RecordKey,
         offset: u64,
         bytes: &[u8],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         check_key(key)?;
         self.tx.insert(key, offset, bytes)
     }
 
     /// Removes `n` bytes from `offset`. They must be within the record.
-    pub fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), magoi::Error> {
+    pub fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), engine::Error> {
         check_key(key)?;
         self.tx.delete(key, offset, n)
     }
@@ -421,7 +422,7 @@ impl<C: Connector> Tx<C> {
         key: RecordKey,
         offset: u64,
         bytes: &[u8],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         check_key(key)?;
         self.tx.overwrite(key, offset, bytes)
     }
@@ -431,7 +432,7 @@ impl<C: Connector> Tx<C> {
     /// bytes land after that commit's. So where they land is known only from the new
     /// head, or from the write set of the entry committed. A record that this
     /// transaction also changes in any other way is an ordinary change.
-    pub fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), magoi::Error> {
+    pub fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), engine::Error> {
         check_key(key)?;
         self.tx.append(key, bytes)
     }
@@ -440,26 +441,26 @@ impl<C: Connector> Tx<C> {
     /// changed anything. It merges with appends other clients committed meanwhile:
     /// their bytes follow the compacted ones. A record this transaction also changes in
     /// any other way is an ordinary change.
-    pub fn compact(&mut self, key: RecordKey) -> Result<bool, magoi::Error> {
+    pub fn compact(&mut self, key: RecordKey) -> Result<bool, engine::Error> {
         check_key(key)?;
         self.tx.compact(key)
     }
 
     /// A handle whose `Write` makes explicit appends to the record, as
     /// [`append`](Self::append) does.
-    pub fn appender(&mut self, key: RecordKey) -> Result<Appender<'_, C>, magoi::Error> {
+    pub fn appender(&mut self, key: RecordKey) -> Result<Appender<'_, C>, engine::Error> {
         check_key(key)?;
         self.tx.appender(key)
     }
 
     /// A read-only handle on a record, at position 0. System keys can be read.
-    pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.tx.record(key)
     }
 
     /// A handle that reads and writes a record, at position 0. Its `append` is an
     /// explicit append; a write at the end is an ordinary change.
-    pub fn record_mut(&mut self, key: RecordKey) -> Result<RecordMut<'_, C>, magoi::Error> {
+    pub fn record_mut(&mut self, key: RecordKey) -> Result<RecordMut<'_, C>, engine::Error> {
         check_key(key)?;
         self.tx.record_mut(key)
     }
@@ -474,7 +475,7 @@ impl<C: Connector> Tx<C> {
     /// Refused as [`Error::Exists`] if the name is in the catalog, or its key holds a
     /// record. Logged, so that the merge refuses it if another commit created the
     /// name first.
-    pub fn create(&mut self, name: &str) -> Result<RecordKey, magoi::Error> {
+    pub fn create(&mut self, name: &str) -> Result<RecordKey, engine::Error> {
         check_name(name)?;
         let key = key_of(name);
         let held = self.tx.len(key)? > 0;
@@ -490,7 +491,7 @@ impl<C: Connector> Tx<C> {
     /// The key of `name`'s record, and the transaction relies on the name: its commit
     /// is refused if another commit deleted it first. Refused as [`Error::Missing`] if
     /// the name is not in the catalog.
-    pub fn open(&mut self, name: &str) -> Result<RecordKey, magoi::Error> {
+    pub fn open(&mut self, name: &str) -> Result<RecordKey, engine::Error> {
         check_name(name)?;
         if !open_in(&self.tx, name).map_err(catalog_error)? {
             return Err(Error::Missing(name.to_string()).into());
@@ -501,7 +502,7 @@ impl<C: Connector> Tx<C> {
 
     /// The key of `name`'s record, if the name is in the catalog. Unlike
     /// [`open`](Self::open), the transaction does not rely on the name.
-    pub fn lookup(&self, name: &str) -> Result<Option<RecordKey>, magoi::Error> {
+    pub fn lookup(&self, name: &str) -> Result<Option<RecordKey>, engine::Error> {
         check_name(name)?;
         Ok(open_in(&self.tx, name)
             .map_err(catalog_error)?
@@ -514,7 +515,7 @@ impl<C: Connector> Tx<C> {
     /// the record's key, even if the record was empty, so that it conflicts with
     /// another client's change to the record. (Named `delete_name`, since `delete`
     /// removes bytes of a record.)
-    pub fn delete_name(&mut self, name: &str) -> Result<(), magoi::Error> {
+    pub fn delete_name(&mut self, name: &str) -> Result<(), engine::Error> {
         check_name(name)?;
         let key = key_of(name);
         self.steps(|tx, log| {
@@ -534,8 +535,8 @@ impl<C: Connector> Tx<C> {
     /// commit is refused from then on.
     fn steps<T>(
         &mut self,
-        f: impl FnOnce(&mut magoi::Tx<C>, &mut Log<Op>) -> Result<T, magoi::Error>,
-    ) -> Result<T, magoi::Error> {
+        f: impl FnOnce(&mut engine::Tx<C>, &mut Log<Op>) -> Result<T, engine::Error>,
+    ) -> Result<T, engine::Error> {
         let result = f(&mut self.tx, &mut self.log);
         if let Err(err) = &result
             && !matches!(Error::of(err), Some(Error::Exists(_) | Error::Missing(_)))
@@ -546,7 +547,7 @@ impl<C: Connector> Tx<C> {
     }
 
     /// The names in the catalog, in byte order, from `from` on.
-    pub fn names(&self, from: &str) -> Result<Names<'_, Store<C>>, magoi::Error> {
+    pub fn names(&self, from: &str) -> Result<Names<'_, Store<C>>, engine::Error> {
         names_in(&self.tx, from)
     }
 
@@ -565,9 +566,9 @@ impl<C: Connector> Tx<C> {
     /// with [`Partition::resume`], never redone. A transaction in which a name call
     /// failed part way is refused as [`Error::Interrupted`], and nothing is sent. One
     /// with a failed edit of its tree, through the transaction or a record handle, is
-    /// refused with an error, the first failed edit's, as [`magoi::Tx::commit`] refuses
+    /// refused with an error, the first failed edit's, as [`engine::Tx::commit`] refuses
     /// it, and nothing is sent.
-    pub fn commit(self) -> Result<Head, magoi::Error> {
+    pub fn commit(self) -> Result<Head, engine::Error> {
         let Tx {
             mut tx,
             mut log,
@@ -602,11 +603,11 @@ impl<C: Connector> fmt::Debug for Tx<C> {
 impl<C: Connector> Snapshot for Tx<C> {
     type Store = Store<C>;
 
-    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         Tx::record(self, key)
     }
 
-    fn len(&self, key: RecordKey) -> Result<u64, magoi::Error> {
+    fn len(&self, key: RecordKey) -> Result<u64, engine::Error> {
         Tx::len(self, key)
     }
 
@@ -617,35 +618,40 @@ impl<C: Connector> Snapshot for Tx<C> {
 
 /// With the model's key rule: an edit of a system key is refused.
 impl<C: Connector> Edit for Tx<C> {
-    fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), magoi::Error> {
+    fn put(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), engine::Error> {
         Tx::put(self, key, bytes)
     }
 
-    fn insert(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), magoi::Error> {
+    fn insert(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), engine::Error> {
         Tx::insert(self, key, offset, bytes)
     }
 
-    fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), magoi::Error> {
+    fn delete(&mut self, key: RecordKey, offset: u64, n: u64) -> Result<(), engine::Error> {
         Tx::delete(self, key, offset, n)
     }
 
-    fn overwrite(&mut self, key: RecordKey, offset: u64, bytes: &[u8]) -> Result<(), magoi::Error> {
+    fn overwrite(
+        &mut self,
+        key: RecordKey,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), engine::Error> {
         Tx::overwrite(self, key, offset, bytes)
     }
 
-    fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), magoi::Error> {
+    fn append(&mut self, key: RecordKey, bytes: &[u8]) -> Result<(), engine::Error> {
         Tx::append(self, key, bytes)
     }
 
-    fn compact(&mut self, key: RecordKey) -> Result<bool, magoi::Error> {
+    fn compact(&mut self, key: RecordKey) -> Result<bool, engine::Error> {
         Tx::compact(self, key)
     }
 }
 
-/// A read-only view of a `named` partition at one committed entry: a [`magoi::View`]
+/// A read-only view of a `named` partition at one committed entry: a [`engine::View`]
 /// whose `keys` leaves the system keys out.
 pub struct View<C: Connector = LocalConnector> {
-    view: magoi::View<C>,
+    view: engine::View<C>,
 }
 
 impl<C: Connector> View<C> {
@@ -659,17 +665,17 @@ impl<C: Connector> View<C> {
     }
 
     /// The record's length. 0 for a missing record.
-    pub fn len(&self, key: RecordKey) -> Result<u64, magoi::Error> {
+    pub fn len(&self, key: RecordKey) -> Result<u64, engine::Error> {
         self.view.len(key)
     }
 
     /// The whole record. Empty for a missing record.
-    pub fn get(&self, key: RecordKey) -> Result<Vec<u8>, magoi::Error> {
+    pub fn get(&self, key: RecordKey) -> Result<Vec<u8>, engine::Error> {
         self.view.get(key)
     }
 
     /// A read-only handle on a record, at position 0.
-    pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.view.record(key)
     }
 
@@ -679,7 +685,7 @@ impl<C: Connector> View<C> {
     }
 
     /// The key of `name`'s record, if the name is in the catalog.
-    pub fn lookup(&self, name: &str) -> Result<Option<RecordKey>, magoi::Error> {
+    pub fn lookup(&self, name: &str) -> Result<Option<RecordKey>, engine::Error> {
         check_name(name)?;
         Ok(open_in(&self.view, name)
             .map_err(catalog_error)?
@@ -687,12 +693,12 @@ impl<C: Connector> View<C> {
     }
 
     /// The names in the catalog, in byte order, from `from` on.
-    pub fn names(&self, from: &str) -> Result<Names<'_, Store<C>>, magoi::Error> {
+    pub fn names(&self, from: &str) -> Result<Names<'_, Store<C>>, engine::Error> {
         names_in(&self.view, from)
     }
 }
 
-fn names_in<'s, S: Snapshot>(s: &'s S, from: &str) -> Result<Names<'s, S::Store>, magoi::Error> {
+fn names_in<'s, S: Snapshot>(s: &'s S, from: &str) -> Result<Names<'s, S::Store>, engine::Error> {
     Ok(Names {
         entries: catalog().iter_from(s, from).map_err(catalog_error)?,
     })
@@ -705,7 +711,7 @@ pub struct Names<'a, S: BlockStore> {
 }
 
 impl<S: BlockStore> Iterator for Names<'_, S> {
-    type Item = Result<String, magoi::Error>;
+    type Item = Result<String, engine::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         Some(self.entries.next()?.map_err(catalog_error))
@@ -729,11 +735,11 @@ impl<C: Connector> fmt::Debug for View<C> {
 impl<C: Connector> Snapshot for View<C> {
     type Store = Store<C>;
 
-    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         View::record(self, key)
     }
 
-    fn len(&self, key: RecordKey) -> Result<u64, magoi::Error> {
+    fn len(&self, key: RecordKey) -> Result<u64, engine::Error> {
         View::len(self, key)
     }
 

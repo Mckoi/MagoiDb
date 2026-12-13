@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::support::{Sim, reference_cmp};
-use crate::magoi::{self, CommitRejection, Head};
+use crate::engine::{self, CommitRejection, Head};
 use crate::model::named;
 use crate::model::tables::merge::Tables;
 use crate::model::tables::{
@@ -216,7 +216,7 @@ fn batch_client(
         picked.swap(i, rng.below(i as u64 + 1) as usize);
     }
     picked.truncate(1 + rng.below(2) as usize);
-    let refused = |err: &magoi::Error| {
+    let refused = |err: &engine::Error| {
         assert!(
             matches!(
                 tables::Error::of(err),
@@ -455,7 +455,7 @@ fn settle(
     touched: &Touched,
     altered: &[bool],
     base: Head,
-    result: Result<Head, magoi::Error>,
+    result: Result<Head, engine::Error>,
     context: &str,
 ) {
     match result {
@@ -524,7 +524,7 @@ fn settle(
             }
             (
                 None,
-                magoi::Error::Rejected {
+                engine::Error::Rejected {
                     reason: CommitRejection::BaseTooOld,
                     ..
                 },
@@ -542,7 +542,7 @@ fn settle_alter(
     counts: &mut Counts,
     work: &Work,
     base: Head,
-    result: Result<Head, magoi::Error>,
+    result: Result<Head, engine::Error>,
     context: &str,
 ) {
     match result {
@@ -563,7 +563,7 @@ fn settle_alter(
                 Work::Rows(_) => unreachable!("an alter"),
             }
         }
-        Err(magoi::Error::Rejected {
+        Err(engine::Error::Rejected {
             reason: CommitRejection::BaseTooOld,
             ..
         }) => counts.too_old += 1,
@@ -586,8 +586,8 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
     let c = client_cluster_with(&format!("tables_faults_{seed}"), |c| c.registry = registry);
     let mut settings = client_settings();
     settings.partition_client.commit_timeout = Duration::from_secs(2);
-    let magoi = c.magoi(settings);
-    let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
+    let engine = c.engine(settings);
+    let db = Db::new(&client_partition(&engine, "db", tables::KIND)).unwrap();
     let cols = columns();
     let mut tx = db.begin().unwrap();
     let mut rng = Rng::new(seed);
@@ -687,7 +687,7 @@ fn run(seed: u64, probe_cache: bool) -> Counts {
                 c.start_partition_server(0);
                 c.start_partition_server(1);
             }
-            if let Err(magoi::Error::InDoubt(pending)) = result {
+            if let Err(engine::Error::InDoubt(pending)) = result {
                 counts.in_doubt += 1;
                 if let Some(i) = down.take() {
                     c.start_partition_server(i);

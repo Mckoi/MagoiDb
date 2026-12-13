@@ -1,7 +1,7 @@
 /**
- * Every `js` snippet of `README.md`, run as written, in order, against `dbserver` (plain loopback
+ * Every `js` snippet of `README.md`, run as written, in order, against `magoidb-server` (plain loopback
  * for snippets without `tls:`, and TLS for snippets with `tls:`): each a program of its own,
- * importing `dbclient` by its name. What a `console.log` line's comment says it prints is checked
+ * importing `magoidb` by its name. What a `console.log` line's comment says it prints is checked
  * against stdout.
  */
 
@@ -96,7 +96,7 @@ before(async () => {
     DbServer.start({ name: 'readme-tls', tls: true }),
   ]);
   await Promise.all([seed(plainServer), seed(tlsServer)]);
-  cwd = mkdtempSync(join(tmpdir(), 'dbclient-readme-'));
+  cwd = mkdtempSync(join(tmpdir(), 'magoidb-readme-'));
   copyFileSync(join(CERTS, 'ca.pem'), join(cwd, 'ca.pem'));
 });
 
@@ -110,7 +110,7 @@ after(async () => {
 test('every snippet of the README runs as written, and prints what its comments say', async () => {
   const all = snippets();
   assert.ok(all.length >= 10, `${all.length} snippets`);
-  // Inside the package, so that 'dbclient' is found by its own name.
+  // Inside the package, so that 'magoidb' is found by its own name.
   const dir = join(PACKAGE, 'dist', 'readme');
   mkdirSync(dir, { recursive: true });
   for (const [i, snippet] of all.entries()) {

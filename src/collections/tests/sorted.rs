@@ -7,7 +7,7 @@ use std::ops::Bound;
 use super::support::{Model, Sim, all, probes, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{Edit, Snapshot, Store, Tx};
+use crate::engine::{Edit, Snapshot, Store, Tx};
 use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use super::support::{Sim, escapy_bytes, model_err, setup, text, value};
-use crate::magoi::{RecordKey, Snapshot, Store};
+use crate::engine::{RecordKey, Snapshot, Store};
 use crate::model::named;
 use crate::model::tables::store::{Layout, Shape, Stored, large_keys};
 use crate::model::tables::value::{Cell, encode_body, encode_entry};

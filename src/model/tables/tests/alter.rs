@@ -60,7 +60,7 @@ fn head_log(db: &Db<Sim>) -> Vec<LogEntry> {
     entries
 }
 
-fn ids(rows: Result<crate::model::tables::IndexRows<'_>, crate::magoi::Error>) -> Vec<u64> {
+fn ids(rows: Result<crate::model::tables::IndexRows<'_>, crate::engine::Error>) -> Vec<u64> {
     rows.unwrap().map(Result::unwrap).collect()
 }
 

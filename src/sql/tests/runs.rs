@@ -18,7 +18,7 @@ use crate::sql::plan::{Choices, Reads, Tuning};
 /// `k` and then one on `name`), `p2` (the same, its index on `name` first) and `q` (a
 /// TEXT `name` in `nocase`).
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     setup(&mut tx);
     for text in [
@@ -35,7 +35,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// Section 9 off, every other section on.

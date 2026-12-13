@@ -44,7 +44,7 @@ use super::value::Cell;
 use super::{Error, Type, Value, index_key, stored};
 use crate::btree::RecordKey;
 use crate::collections::{self, FixedList, FixedWidth, Search};
-use crate::magoi::{self, Edit, Snapshot};
+use crate::engine::{self, Edit, Snapshot};
 
 #[cfg(test)]
 thread_local! {
@@ -399,7 +399,7 @@ impl Ix {
         s: &S,
         shape: &Shape,
         row: u64,
-    ) -> Result<Vec<Value>, magoi::Error> {
+    ) -> Result<Vec<Value>, engine::Error> {
         let table = shape.table();
         if let Some(values) = self
             .probes
@@ -421,7 +421,7 @@ impl Ix {
                 Cell::Value(value) => Ok(value.clone()),
                 Cell::Large => shape.load_key(s, row, c.position),
             })
-            .collect::<Result<Vec<_>, magoi::Error>>()?;
+            .collect::<Result<Vec<_>, engine::Error>>()?;
         if let Some(probes) = &self.probes {
             probes.put(table, row, self.positions().zip(values.iter().cloned()));
         }
@@ -443,7 +443,7 @@ impl Ix {
         shape: &Shape,
         slot: &T,
         target: &Target<'_>,
-    ) -> Result<Ordering, magoi::Error> {
+    ) -> Result<Ordering, engine::Error> {
         let (prefix, row) = slot.parts();
         // A row has one place, and an empty key is equal to every row.
         if target.row == Some(row) || target.values.is_empty() {
@@ -488,10 +488,10 @@ impl Ix {
         shape: &Shape,
         target: &Target<'_>,
         upper: bool,
-    ) -> Result<Search, magoi::Error> {
+    ) -> Result<Search, engine::Error> {
         let cmp = |slot: &T| {
             self.compare(s, shape, slot, target)
-                .map_err(collections::Error::Magoi)
+                .map_err(collections::Error::Engine)
         };
         let list = self.list::<T>();
         if upper {
@@ -511,7 +511,7 @@ impl Ix {
         shape: &Shape,
         row: u64,
         key: &[Value],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         if self.prefixed {
             self.put_in_as::<Prefixed>(e, shape, row, key)
         } else {
@@ -525,7 +525,7 @@ impl Ix {
         shape: &Shape,
         row: u64,
         key: &[Value],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         let target = self.target(key, Some(row));
         let at = match self.search::<_, T>(&*e, shape, &target, false)? {
             Search::Found(_) => {
@@ -545,7 +545,7 @@ impl Ix {
         shape: &Shape,
         row: u64,
         key: &[Value],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         if self.prefixed {
             self.take_out_as::<Prefixed>(e, shape, row, key)
         } else {
@@ -559,7 +559,7 @@ impl Ix {
         shape: &Shape,
         row: u64,
         key: &[Value],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         let target = self.target(key, Some(row));
         match self.search::<_, T>(&*e, shape, &target, false)? {
             Search::Found(at) => {
@@ -582,7 +582,7 @@ impl Ix {
         shape: &Shape,
         row: u64,
         key: &[Value],
-    ) -> Result<Option<u64>, magoi::Error> {
+    ) -> Result<Option<u64>, engine::Error> {
         let target = self.target(key, Some(row));
         let search = if self.prefixed {
             self.search::<_, Prefixed>(s, shape, &target, false)?
@@ -596,7 +596,7 @@ impl Ix {
     }
 
     /// Removes the slot at `position`, reading no row.
-    pub(crate) fn remove_at(&self, e: &mut impl Edit, position: u64) -> Result<(), magoi::Error> {
+    pub(crate) fn remove_at(&self, e: &mut impl Edit, position: u64) -> Result<(), engine::Error> {
         if self.prefixed {
             self.list::<Prefixed>()
                 .remove_at(e, position)
@@ -615,7 +615,7 @@ impl Ix {
         shape: &Shape,
         key: &[Value],
         except: Option<u64>,
-    ) -> Result<Option<u64>, magoi::Error> {
+    ) -> Result<Option<u64>, engine::Error> {
         if !self.unique || key.iter().any(Value::is_null) {
             return Ok(None);
         }
@@ -632,7 +632,7 @@ impl Ix {
         shape: &Shape,
         key: &[Value],
         except: Option<u64>,
-    ) -> Result<Option<u64>, magoi::Error> {
+    ) -> Result<Option<u64>, engine::Error> {
         let target = self.target(key, None);
         let Search::Found(at) = self.search::<_, T>(s, shape, &target, false)? else {
             return Ok(None);
@@ -656,7 +656,7 @@ impl Ix {
     }
 
     /// The number of rows the index holds.
-    pub(crate) fn len<S: Snapshot>(&self, s: &S) -> Result<u64, magoi::Error> {
+    pub(crate) fn len<S: Snapshot>(&self, s: &S) -> Result<u64, engine::Error> {
         if self.prefixed {
             self.list::<Prefixed>().len(s).map_err(stored)
         } else {
@@ -669,7 +669,7 @@ impl Ix {
         &self,
         s: &S,
         position: u64,
-    ) -> Result<Option<u64>, magoi::Error> {
+    ) -> Result<Option<u64>, engine::Error> {
         Ok(if self.prefixed {
             self.list::<Prefixed>()
                 .get(s, position)
@@ -689,7 +689,7 @@ impl Ix {
         shape: &Shape,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexRows<'s>, magoi::Error>
+    ) -> Result<IndexRows<'s>, engine::Error>
     where
         S::Store: 's,
     {
@@ -707,7 +707,7 @@ impl Ix {
         shape: &Shape,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexRows<'s>, magoi::Error>
+    ) -> Result<IndexRows<'s>, engine::Error>
     where
         S::Store: 's,
     {
@@ -726,7 +726,7 @@ impl Ix {
         shape: &Shape,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<u64, magoi::Error> {
+    ) -> Result<u64, engine::Error> {
         let (start, end) = if self.prefixed {
             self.positions_as::<_, Prefixed>(s, shape, from, to)?
         } else {
@@ -744,8 +744,8 @@ impl Ix {
         shape: &Shape,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<(u64, u64), magoi::Error> {
-        let bound = |key: &[Value], upper: bool| -> Result<u64, magoi::Error> {
+    ) -> Result<(u64, u64), engine::Error> {
+        let bound = |key: &[Value], upper: bool| -> Result<u64, engine::Error> {
             self.check_key(key)?;
             Ok(self
                 .search::<_, T>(s, shape, &self.target(key, None), upper)?
@@ -771,7 +771,7 @@ impl Ix {
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
         backward: bool,
-    ) -> Result<IndexRows<'s>, magoi::Error>
+    ) -> Result<IndexRows<'s>, engine::Error>
     where
         S::Store: 's,
     {
@@ -789,7 +789,7 @@ impl Ix {
         shape: &Shape,
         (from, to): (Bound<&[Value]>, Bound<&[Value]>),
         backward: bool,
-    ) -> Result<Slots<'s>, magoi::Error>
+    ) -> Result<Slots<'s>, engine::Error>
     where
         S::Store: 's,
     {
@@ -816,7 +816,7 @@ impl Ix {
         shape: &Shape,
         (from, to): (Bound<&[Value]>, Bound<&[Value]>),
         backward: bool,
-    ) -> Result<IndexEntries<'s>, magoi::Error>
+    ) -> Result<IndexEntries<'s>, engine::Error>
     where
         S::Store: 's,
     {
@@ -834,7 +834,7 @@ impl Ix {
 }
 
 /// An index's slots, each its prefix (where it has one) and its row id.
-type Slots<'s> = Box<dyn Iterator<Item = Result<(Option<[u8; 8]>, u64), magoi::Error>> + 's>;
+type Slots<'s> = Box<dyn Iterator<Item = Result<(Option<[u8; 8]>, u64), engine::Error>> + 's>;
 
 /// The value of a first column of type `ty` whose prefix is `p`, where the prefix is the
 /// whole value ([`prefix`] inverted): INTEGER and REAL but for all zeros, which NULL shares
@@ -928,7 +928,7 @@ pub struct IndexEntries<'s> {
 }
 
 /// An entry of [`IndexEntries`]: a row id and the first value its slot gives.
-type Entry = Result<(u64, Option<Value>), magoi::Error>;
+type Entry = Result<(u64, Option<Value>), engine::Error>;
 
 impl Iterator for IndexEntries<'_> {
     type Item = Entry;
@@ -946,11 +946,11 @@ impl fmt::Debug for IndexEntries<'_> {
 
 /// Row ids in an index's order. Each item is a `Result`; after an error it ends.
 pub struct IndexRows<'s> {
-    rows: Box<dyn Iterator<Item = Result<u64, magoi::Error>> + 's>,
+    rows: Box<dyn Iterator<Item = Result<u64, engine::Error>> + 's>,
 }
 
 impl Iterator for IndexRows<'_> {
-    type Item = Result<u64, magoi::Error>;
+    type Item = Result<u64, engine::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.rows.next()

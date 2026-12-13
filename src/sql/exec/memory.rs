@@ -18,7 +18,7 @@
 use std::cell::Cell;
 
 use super::join::held_bytes;
-use crate::magoi::{StopFlag, StopReason};
+use crate::engine::{StopFlag, StopReason};
 use crate::model::tables::Value;
 use crate::sql::expr::eval::Env;
 

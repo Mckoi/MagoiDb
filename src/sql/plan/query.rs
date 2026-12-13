@@ -49,7 +49,7 @@ use sqlparse::ast::{
 use super::block::{self, Block, Blocks, Done};
 use super::join::{Joined, Written};
 use super::{Cx, Node, Output, Planned, Source, group, join, order, union};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, Column, DEFAULT_COLLATION, Tx, Type};
 use crate::sql::expr::Bound;
 use crate::sql::expr::bind::{Alias, Around, Binder, Origin, Part, Place, check_supported};

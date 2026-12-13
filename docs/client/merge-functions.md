@@ -2,7 +2,7 @@
 
 A partition's *merge function* decides, on every commit, whether a client's proposed version is accepted as-is, merged with commits that landed concurrently, or rejected. It controls the concurrency and isolation semantics of the partition. A *data model* owns a partition type: it supplies both the merge function and the client handle that applications use.
 
-This guide covers the default merge function (`HeadOnly`), the reference data model (`named`), and how to build a custom data model using `db::model`. Read [`introduction.md`](introduction.md) and [`transactions.md`](transactions.md) first.
+This guide covers the default merge function (`HeadOnly`), the reference data model (`named`), and how to build a custom data model using `magoidb::model`. Read [`introduction.md`](introduction.md) and [`transactions.md`](transactions.md) first.
 
 ## 1. What a merge function is
 
@@ -38,13 +38,13 @@ Each model owns its metadata format. The handle writes metadata automatically; a
 - **Strict serializability:** Every committed transaction observed all commits before it; the partition's history is equivalent to running transactions sequentially.
 - **No concurrent write merging:** If two transactions run concurrently and both modify the partition, at most one can commit on its first attempt, regardless of which records they touch. The second must retry on the new head.
 - **No metadata:** `HeadOnly` reads no metadata records.
-- **Fallback for unregistered types:** Any partition type not present in the server's registry uses `HeadOnly`. With `db::model::registry()`, that means every type other than `"named"` and `"tables"`. With the empty registry of `LocalConfig::default()`, every type—including `"named"`—falls back to `HeadOnly`.
+- **Fallback for unregistered types:** Any partition type not present in the server's registry uses `HeadOnly`. With `magoidb::model::registry()`, that means every type other than `"named"` and `"tables"`. With the empty registry of `LocalConfig::default()`, every type—including `"named"`—falls back to `HeadOnly`.
 
 Use `HeadOnly` when invariants span the entire partition and commit rates are low, or as a safe default while developing a custom data model.
 
 ## 3. `named`
 
-The reference data model `named` (type string `"named"`, constant `named::KIND`, registered in `db::model::registry()`) has two parts:
+The reference data model `named` (type string `"named"`, constant `named::KIND`, registered in `magoidb::model::registry()`) has two parts:
 
 1. **Per-record merging by key**, so transactions that modify different records never conflict.
 2. **A catalog of names** mapped onto records, whose invariants are re-checked against the head during merge.
@@ -145,7 +145,7 @@ If a single transaction both appends to a record and modifies that same record i
 Because concurrent appends land in commit order, the final byte offset of a transaction's appended bytes is known only after commit. Read the committed entry's write set to find where the bytes landed:
 
 ```rust
-use db::model::{Change, decode_write_set};
+use magoidb::model::{Change, decode_write_set};
 
 let mut tx = named::begin(&db1)?;
 tx.append(key, b"[entry]")?;
@@ -175,23 +175,23 @@ The write set is a sorted list of 25-byte little-endian entries, one per modifie
 
 - **Built at commit:** The handle builds and writes the write set at commit time from the transaction's edit log, excluding its four system keys (`WRITE_SET`, `LOG`, `CATALOG`, and `STAMP`) and adding `Replaced` for the key of each deleted name. The handle rejects any direct edit to a system key so application code cannot overwrite metadata accidentally.
 - **Updated on graft:** Every commit log entry carries the write set describing its diff from the entry immediately before it. If a merge grafts one or more records, the merge function rewrites the write set so that each grafted append's `from` reflects the actual offset where its bytes landed.
-- **Readable by clients:** Any client can inspect a commit's write set from a view or transaction via `get(named::WRITE_SET)` and `db::model::decode_write_set`. Note that a no-op entry added during primary failover repeats the previous tree verbatim, including its write set.
+- **Readable by clients:** Any client can inspect a commit's write set from a view or transaction via `get(named::WRITE_SET)` and `magoidb::model::decode_write_set`. Note that a no-op entry added during primary failover repeats the previous tree verbatim, including its write set.
 
 ### What `named` does not do
 
 - **No read-set conflict detection (except `open`):** A transaction that reads record 1 and writes record 2 merges cleanly even if another commit modified record 1 in the meantime. If a write depends on the contents of an existing record, rewrite that record in the same transaction (even with its existing bytes) so concurrent edits trigger a conflict. This technique cannot guard a *missing* record, because removing an already-missing record is a no-op and declares nothing. To guard against a key being concurrently created, either create the record in the same transaction, use a name (`create` conflicts if another commit creates the same name), or use a stricter merge function.
 - **No cross-record invariants beyond names:** `named` does not enforce secondary uniqueness, totals, or referential integrity across records.
 - **No intra-record merging beyond appends and compactions:** Two clients editing different byte ranges of the same record conflict. Data that different clients update independently should live in separate records.
-- **Rejects commits made without its handle:** A bare `magoi::Tx` writes no metadata, leaving the proposal with its base entry's stamp, write set, and log. Because the stamp does not match the proposal's base index, `named`'s merge function rejects the commit both on and off the head ([`introduction.md`](introduction.md), section 4). Any commit that explicitly writes a matching stamp is trusted just like the handle.
+- **Rejects commits made without its handle:** A bare `engine::Tx` writes no metadata, leaving the proposal with its base entry's stamp, write set, and log. Because the stamp does not match the proposal's base index, `named`'s merge function rejects the commit both on and off the head ([`introduction.md`](introduction.md), section 4). Any commit that explicitly writes a matching stamp is trusted just like the handle.
 - **Does not bind a name's key exclusively to name calls:** The record at `key_of("x")` is an ordinary key. If client A calls `create("x")` and client B concurrently writes directly to `key_of("x")` without using the name API, B's commit merges and `"x"` points to B's bytes. In the reverse order, `create("x")` is rejected because the key already holds a record. Always access named records through name calls.
 
 ## 4. Writing a data model
 
-When neither `HeadOnly` nor `named` fits your requirements, write a custom data model consisting of a type string, a merge function registered under that type string, and a client handle. The `db::model` library provides the shared building blocks. Custom models use only public APIs and compile outside the `db` crate, as the worked example below demonstrates.
+When neither `HeadOnly` nor `named` fits your requirements, write a custom data model consisting of a type string, a merge function registered under that type string, and a client handle. The `magoidb::model` library provides the shared building blocks. Custom models use only public APIs and compile outside the `magoidb` crate, as the worked example below demonstrates.
 
 *Verification note:* The following were compiled and run outside the crate on a local system: the worked `Counters` model below; a key-based record model using `changes`, `encode_write_set`, `check`, `apply`, `Landed`, and `take` (verifying two merged appends with updated `from` offsets, and two conflicting `put`s returning the record key); `push` rejecting entries over `MAX_LOG_ENTRY`; and (on 4 December 2026) the cancellable `Notes` search model. `unchanged`, `graft`, `check_one`, and `tree` were compile-checked only. `Replayed::Replace`, `Replayed::Drop`, details exceeding `1,024` bytes, and replays exceeding `evaluate_timeout` were not run separately for this guide and are documented from the rustdoc and crate tests.
 
-| Provided by `db::model` | Provided by your model |
+| Provided by `magoidb::model` | Provided by your model |
 | --- | --- |
 | Unified read/write traits across client and merge: `Snapshot`, `Edit`, `Merge`, and `At` | Client handle, public API, and `commit` implementation |
 | Record-level merge primitives, append grafting, and write-set encoding | Key layout and which keys participate in record-level merging |
@@ -202,7 +202,7 @@ When neither `HeadOnly` nor `named` fits your requirements, write a custom data 
 
 ### One interface on both sides
 
-Model logic that runs on the client and again during merge is written generically against `Snapshot` and `Edit` ([`introduction.md`](introduction.md), section 4). On the client, these traits are implemented by the underlying tree transaction `magoi::Tx` (obtained from `Partition::begin`, which allows any key and knows nothing about model rules). In the merge function, they are implemented by `Merge`. Writing domain logic once against these traits lets the client validate against its base and the merge function validate against the head.
+Model logic that runs on the client and again during merge is written generically against `Snapshot` and `Edit` ([`introduction.md`](introduction.md), section 4). On the client, these traits are implemented by the underlying tree transaction `engine::Tx` (obtained from `Partition::begin`, which allows any key and knows nothing about model rules). In the merge function, they are implemented by `Merge`. Writing domain logic once against these traits lets the client validate against its base and the merge function validate against the head.
 
 A merge function wraps its inputs using `Merge::new(job, tree)`:
 
@@ -221,7 +221,7 @@ A merge function wraps its inputs using `Merge::new(job, tree)`:
 
 ### Record-level merges
 
-`db::model` exposes the record-level merge rules from section 3 as key-agnostic library calls:
+`magoidb::model` exposes the record-level merge rules from section 3 as key-agnostic library calls:
 
 - **Client side:** `model::changes(&tx)` converts the tree transaction's edit log (`Tx::edits()`) into `(RecordKey, Change)` pairs: `Replaced` for general edits, `Appended { from }` for explicit appends, and `Compacted { upto }` for compactions (with lengths from `base`). `encode_write_set` and `decode_write_set` implement the binary format from section 3. The model chooses which key stores the write set.
 - **Merge check:** `merge.check(&changes)` evaluates all changes against `base`, `head`, and `proposal` (never reading the merged tree and making no edits), returning either a `Vec<Step>` or the first conflicting record as `Stop::conflict(key)`. Use `merge.check_one(key, change)` when different keys follow different merge rules.
@@ -262,12 +262,12 @@ Any edited key that falls outside these three categories is silently dropped fro
 
 ### Failures and rejections: `Stop`
 
-Model code returns `magoi::Error`, whereas `MergeFunction::evaluate` returns `Result<Decision, BTreeError>`. `Stop` bridges the two under a single rule: **only a block store failure is a transient failure.**
+Model code returns `engine::Error`, whereas `MergeFunction::evaluate` returns `Result<Decision, BTreeError>`. `Stop` bridges the two under a single rule: **only a block store failure is a transient failure.**
 
-- **`Stop::Failed(err)`**: A transient block store error that a retry might overcome. Only `magoi::Error::Tree(BTreeError::Store(_))` maps to `Stop::Failed`.
-- **`Stop::Violation(detail)`**: A deterministic rejection—the commit can never succeed on this head. Models construct `Stop::Violation` for domain rule failures with model-defined detail bytes. Using `?` converts every other error into a `Stop::Violation` with an empty detail: all non-`Store` `BTreeError` variants (out of bounds, too large, corrupt), unmapped `Error::Model` values, other `magoi::Error` variants, and `collections::Error` variants other than `Magoi` (a malformed record on `head` fails identically on every attempt; `collections::Error::Magoi` delegates to its inner `magoi::Error`).
+- **`Stop::Failed(err)`**: A transient block store error that a retry might overcome. Only `engine::Error::Tree(BTreeError::Store(_))` maps to `Stop::Failed`.
+- **`Stop::Violation(detail)`**: A deterministic rejection—the commit can never succeed on this head. Models construct `Stop::Violation` for domain rule failures with model-defined detail bytes. Using `?` converts every other error into a `Stop::Violation` with an empty detail: all non-`Store` `BTreeError` variants (out of bounds, too large, corrupt), unmapped `Error::Model` values, other `engine::Error` variants, and `collections::Error` variants other than `Engine` (a malformed record on `head` fails identically on every attempt; `collections::Error::Engine` delegates to its inner `engine::Error`).
 - **`Stop::conflict(key)`**: Constructs a record-conflict `Stop::Violation` with the 16-byte little-endian `RecordKey` as the detail (matching `Merge::check`).
-- **`Stop::into_decision(result)`**: Converts `Result<Decision, Stop>` into `Result<Decision, BTreeError>`. It passes `Ok(decision)` through, converts `Err(Stop::Violation(detail))` to `Ok(Decision::Reject(CommitRejection::Conflict(detail)))`, and converts `Err(Stop::Failed(err))` to `Err(err)`. If `detail` exceeds `1,024` bytes (`db::wire::partition::MAX_DETAIL`), it cannot be transmitted to the client, so `into_decision` replaces it with an empty detail and triggers a debug assertion.
+- **`Stop::into_decision(result)`**: Converts `Result<Decision, Stop>` into `Result<Decision, BTreeError>`. It passes `Ok(decision)` through, converts `Err(Stop::Violation(detail))` to `Ok(Decision::Reject(CommitRejection::Conflict(detail)))`, and converts `Err(Stop::Failed(err))` to `Err(err)`. If `detail` exceeds `1,024` bytes (`magoidb::wire::partition::MAX_DETAIL`), it cannot be transmitted to the client, so `into_decision` replaces it with an empty detail and triggers a debug assertion.
 
 **Why deterministic errors must be rejections:** If `evaluate` returns `Err`, panics, or exceeds `evaluate_timeout`, the partition server replies `Unavailable`. The client retries automatically until `commit_timeout` (`60` seconds by default) and then reports `InDoubt` (and `resume` retries again). Turning a deterministic error into a failure would stall every such commit for a full minute before ending in `InDoubt`, even though it could never succeed. Anything that fails identically on every attempt must be a `Stop::Violation`.
 
@@ -290,10 +290,10 @@ A merge function may hold mutable state across commits (`&mut self`), such as a 
 
 ### Stopping a call
 
-A model with long-running operations can support cancellation from another thread using the `StopFlag` attached to the underlying `magoi::Tx` ([`introduction.md`](introduction.md), section 4). The B-tree checks this flag on every block read and edit, failing immediately with `Error::Tree(BTreeError::Stopped)` once set:
+A model with long-running operations can support cancellation from another thread using the `StopFlag` attached to the underlying `engine::Tx` ([`introduction.md`](introduction.md), section 4). The B-tree checks this flag on every block read and edit, failing immediately with `Error::Tree(BTreeError::Stopped)` once set:
 
 ```rust
-use db::magoi::{BTreeError, Error, RecordKey, StopFlag, StopReason, Tx};
+use magoidb::engine::{BTreeError, Error, RecordKey, StopFlag, StopReason, Tx};
 
 /// A transaction of a model of notes, each a record.
 struct Notes {
@@ -333,7 +333,7 @@ assert!(matches!(stopped, Err(Error::Tree(BTreeError::Stopped))));
 Higher-level cancellation handling is the model's responsibility (see `tables` for a complete implementation):
 
 - **Call `check_stop` before the first edit of a write.** If the flag is already set, no mutation is attempted and the transaction remains clean and committable.
-- **Invalidate the transaction if a multi-edit write is stopped mid-way.** `magoi::Tx` refuses to commit after a failed edit, but not after a failed read occurring between two edits.
+- **Invalidate the transaction if a multi-edit write is stopped mid-way.** `engine::Tx` refuses to commit after a failed edit, but not after a failed read occurring between two edits.
 - **Call `check_stop` during CPU-bound loops** that perform no tree reads (such as in-memory sorts).
 - **Track model-allocated memory** and call `stop(StopReason::Memory)` if the operation exceeds its memory budget.
 
@@ -355,10 +355,10 @@ Instead, this model logs each operation as a relative delta and replays the oper
 use std::fmt;
 use std::io::Read;
 
-use db::btree::{BTree, BTreeError};
-use db::magoi::{BlockStore, Edit, Error, Head, Partition, RecordKey, Snapshot, Tx};
-use db::model::{Entry, Log, Merge, Model, Replayed, Stop, replay};
-use db::partition::{Decision, MergeFunction, Proposal};
+use magoidb::btree::{BTree, BTreeError};
+use magoidb::engine::{BlockStore, Edit, Error, Head, Partition, RecordKey, Snapshot, Tx};
+use magoidb::model::{Entry, Log, Merge, Model, Replayed, Stop, replay};
+use magoidb::partition::{Decision, MergeFunction, Proposal};
 
 /// The type string.
 const KIND: &str = "counters";
@@ -532,20 +532,20 @@ fn merge<S: BlockStore>(merge: &mut Merge<'_, S>) -> Result<Decision, Stop> {
 Registering `Counters` alongside the built-in models:
 
 ```rust
-use db::magoi::{LocalConfig, Magoi, TreeCaps};
-use db::model;
+use magoidb::engine::{LocalConfig, Engine, TreeCaps};
+use magoidb::model;
 
 let mut config = LocalConfig { registry: model::registry(), ..LocalConfig::default() };
 model::register::<Counters>(&mut config.registry);
-let magoi = Magoi::local("data", config)?;
-magoi.create_partition("counters", KIND, TreeCaps::DEFAULT)?;
-let db = magoi.partition("counters")?;
+let engine = Engine::local("data", config)?;
+engine.create_partition("counters", KIND, TreeCaps::DEFAULT)?;
+let db = engine.partition("counters")?;
 ```
 
 Running two concurrent clients against the `counters` partition:
 
 ```rust
-use db::magoi::CommitRejection;
+use magoidb::engine::CommitRejection;
 
 let mut tx = begin(&db)?;
 tx.add(1, 100)?;
@@ -587,12 +587,12 @@ Both of B's commits were built off the head, so the `Counters` merge function ra
 
 **Client `commit()` sequence:**
 
-1. If no edits are pending, delegate straight to `magoi::Tx::commit` (which sends nothing).
+1. If no edits are pending, delegate straight to `engine::Tx::commit` (which sends nothing).
 2. Call `log.finish(&mut tx)` to flush or clear the operation log.
 3. Compute `model::changes(&tx)` and filter out `named`'s four system keys (`WRITE_SET`, `LOG`, `CATALOG`, and `STAMP`; the catalog is rebuilt by replaying the log).
 4. Append `(key, Change::Replaced)` for every name deleted in the transaction.
 5. Write the encoded write set to `named::WRITE_SET` and the base entry's index to `named::STAMP`.
-6. Call `magoi::Tx::commit`.
+6. Call `engine::Tx::commit`.
 
 **Server `evaluate()` merge sequence:**
 

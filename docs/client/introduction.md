@@ -1,6 +1,6 @@
 # Client Guide: Introduction
 
-This guide is for developers writing application code that uses this database as a client. An application accesses a partition through a *data model*—such as the reference model `db::model::named`—whose handle provides transactions and views on top of the lower-level client API in `db::magoi`.
+This guide is for developers writing application code that uses this database as a client. An application accesses a partition through a *data model*—such as the reference model `magoidb::model::named`—whose handle provides transactions and views on top of the lower-level client API in `magoidb::engine`.
 
 This guide covers what client code needs: the data model, the public API, and the guarantees each operation provides. It intentionally omits internal storage and networking layers (block services, B-tree layout, and replication), which are documented in `AGENTS.md` and the design plans in `docs/`.
 
@@ -8,12 +8,12 @@ This guide covers what client code needs: the data model, the public API, and th
 | --- | --- |
 | `introduction.md` (this file) | Core concepts, design trade-offs, client API overview, and partitioning strategy |
 | [`transactions.md`](transactions.md) | Transaction lifecycle from `begin` to commit, handling every outcome, and writing a retry loop |
-| [`merge-functions.md`](merge-functions.md) | How concurrent commits are accepted, merged, or rejected (`HeadOnly`, `named`, and writing custom data models with `db::model`) |
-| [`collections.md`](collections.md) | `db::collections`: lists, sets, and maps stored inside individual records |
-| [`tables.md`](tables.md) | `db::model::tables`: typed relational tables with indexes, unique constraints, and row-level merging |
-| [`sql.md`](sql.md) | `db::sql`: SQL execution on a `tables` transaction (DDL, queries with expressions/functions/joins/subqueries/aggregates, and DML) |
+| [`merge-functions.md`](merge-functions.md) | How concurrent commits are accepted, merged, or rejected (`HeadOnly`, `named`, and writing custom data models with `magoidb::model`) |
+| [`collections.md`](collections.md) | `magoidb::collections`: lists, sets, and maps stored inside individual records |
+| [`tables.md`](tables.md) | `magoidb::model::tables`: typed relational tables with indexes, unique constraints, and row-level merging |
+| [`sql.md`](sql.md) | `magoidb::sql`: SQL execution on a `tables` transaction (DDL, queries with expressions/functions/joins/subqueries/aggregates, and DML) |
 
-Every code snippet in these files was compiled and run against a local system on 20 November 2026 (those in `tables.md` on 21 November 2026, and those in `sql.md` on 23 November 2026), as was every row of the two-client concurrency table in `merge-functions.md`. The only exceptions are the `InDoubt` example and the `InDoubt` arm of the commit loop in `transactions.md`, which were compile-checked only. For per-method API reference details, see the rustdoc in `src/magoi.rs`, `src/magoi/`, `src/model.rs`, and `src/model/`.
+Every code snippet in these files was compiled and run against a local system on 20 November 2026 (those in `tables.md` on 21 November 2026, and those in `sql.md` on 23 November 2026), as was every row of the two-client concurrency table in `merge-functions.md`. The only exceptions are the `InDoubt` example and the `InDoubt` arm of the commit loop in `transactions.md`, which were compile-checked only. For per-method API reference details, see the rustdoc in `src/engine.rs`, `src/engine/`, `src/model.rs`, and `src/model/`.
 
 ## 1. The model
 
@@ -44,15 +44,15 @@ A looser partition type rejects fewer concurrent commits and does less merge wor
 ## 3. Quick start
 
 ```rust
-use db::magoi::{LocalConfig, Magoi, RecordKey, TreeCaps};
-use db::model::{self, named};
+use magoidb::engine::{LocalConfig, Engine, RecordKey, TreeCaps};
+use magoidb::model::{self, named};
 
 // Starts a whole system in this process, in the directory "data". The registry gives
 // the partition servers the merge functions of the library's models.
 let config = LocalConfig { registry: model::registry(), ..LocalConfig::default() };
-let magoi = Magoi::local("data", config)?;
-magoi.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
-let db1 = magoi.partition("db1")?;
+let engine = Engine::local("data", config)?;
+engine.create_partition("db1", named::KIND, TreeCaps::DEFAULT)?;
+let db1 = engine.partition("db1")?;
 let key = RecordKey::from_u128(7);
 
 // One transaction, through the reference model's handle.
@@ -83,21 +83,21 @@ A commit can be rejected if another client committed first and the partition typ
 
 ## 4. The API
 
-The system handle, partitions, record handles, traits, and core errors live in `db::magoi`. The reference model's handle lives in `db::model::named`. All calls are synchronous (blocking).
+The system handle, partitions, record handles, traits, and core errors live in `magoidb::engine`. The reference model's handle lives in `magoidb::model::named`. All calls are synchronous (blocking).
 
-### The system: `Magoi`
+### The system: `Engine`
 
 | Call | Description |
 | --- | --- |
-| `Magoi::local(dir, LocalConfig)` | Starts a lookup service, block servers, and partition servers (three of each by default) on background threads in the current process, storing data in subdirectories of `dir`. This is the only public entry point. Reopening the same directory recovers existing data. The directory records its cluster shape, and opening it with a different shape is rejected (see below). |
+| `Engine::local(dir, LocalConfig)` | Starts a lookup service, block servers, and partition servers (three of each by default) on background threads in the current process, storing data in subdirectories of `dir`. This is the only public entry point. Reopening the same directory recovers existing data. The directory records its cluster shape, and opening it with a different shape is rejected (see below). |
 | `create_partition(name, kind, caps)` | Creates a partition. `kind` is the partition type string (such as `named::KIND`); `caps` configures the tree geometry (normally `TreeCaps::DEFAULT`). Succeeds idempotently if a partition with the same name, type, and caps already exists; fails with `PartitionError::Exists` if an existing partition has the same name but a different type or caps. All three properties are immutable once created. |
 | `partition(name)` | Looks up an existing partition by name, returning `PartitionError::NotFound` if it does not exist. |
 
-- **Thread safety and lifecycle**: `Magoi` is `Clone + Send + Sync` and can be cloned and shared freely across threads. Partitions, transactions, and views each hold an internal clone of `Magoi`; the local system shuts down when the last handle is dropped.
-- **Directory locking**: `dir` is exclusively locked while the system is running. A second `Magoi::local` call on the same directory fails, whether from the same process or another.
-- **Shapes**: `LocalConfig::default()` runs three block servers and three partition servers, with replication factor 3 for both blocks and partitions. `LocalConfig::single()` runs one of each with replication factor 1—the same API in a single-node topology that commits faster (no replication wait) but keeps only one copy of all data, so disk loss loses data. Construct it with the built-in registry as `LocalConfig { registry: db::model::registry(), ..LocalConfig::single() }`. `LocalConfig::shape()` returns these four counts as a `Shape` (`block_servers`, `partition_servers`, `replication`, `partition_replication`). `LocalConfig::of_shape(shape)` builds a config for a given shape; combine it with `db::magoi::shape_of(dir)` to reopen a directory in its recorded shape.
-- **The shape rule**: The first `Magoi::local` call in a directory writes its shape to `magoi.shape`. Every subsequent start in that directory must supply the exact same four counts; passing any other shape (even with more servers) fails with `Error::Io` (`InvalidInput`) without starting any services. Opening an existing system directory whose `magoi.shape` is missing or corrupted fails with `Error::Io` (`InvalidData`). Changing a system's shape is an offline operational task (`docs/operations.md`, not part of this guide).
-- **Merge-function registry**: `LocalConfig::registry` maps partition type strings to merge functions on the partition servers. `LocalConfig::default()` uses an empty registry, which causes every partition type to fall back to `HeadOnly` ([`merge-functions.md`](merge-functions.md), section 2). Pass `db::model::registry()` to register `named` and `tables` ([`tables.md`](tables.md)), as shown in the Quick Start.
+- **Thread safety and lifecycle**: `Engine` is `Clone + Send + Sync` and can be cloned and shared freely across threads. Partitions, transactions, and views each hold an internal clone of `Engine`; the local system shuts down when the last handle is dropped.
+- **Directory locking**: `dir` is exclusively locked while the system is running. A second `Engine::local` call on the same directory fails, whether from the same process or another.
+- **Shapes**: `LocalConfig::default()` runs three block servers and three partition servers, with replication factor 3 for both blocks and partitions. `LocalConfig::single()` runs one of each with replication factor 1—the same API in a single-node topology that commits faster (no replication wait) but keeps only one copy of all data, so disk loss loses data. Construct it with the built-in registry as `LocalConfig { registry: magoidb::model::registry(), ..LocalConfig::single() }`. `LocalConfig::shape()` returns these four counts as a `Shape` (`block_servers`, `partition_servers`, `replication`, `partition_replication`). `LocalConfig::of_shape(shape)` builds a config for a given shape; combine it with `magoidb::engine::shape_of(dir)` to reopen a directory in its recorded shape.
+- **The shape rule**: The first `Engine::local` call in a directory writes its shape to `magoi.shape`. Every subsequent start in that directory must supply the exact same four counts; passing any other shape (even with more servers) fails with `Error::Io` (`InvalidInput`) without starting any services. Opening an existing system directory whose `magoi.shape` is missing or corrupted fails with `Error::Io` (`InvalidData`). Changing a system's shape is an offline operational task (`docs/operations.md`, not part of this guide).
+- **Merge-function registry**: `LocalConfig::registry` maps partition type strings to merge functions on the partition servers. `LocalConfig::default()` uses an empty registry, which causes every partition type to fall back to `HeadOnly` ([`merge-functions.md`](merge-functions.md), section 2). Pass `magoidb::model::registry()` to register `named` and `tables` ([`tables.md`](tables.md)), as shown in the Quick Start.
 - **Client settings**: `LocalConfig::settings` (`Settings`) configures client-side parameters: `write_buffer`, `tree_memory_budget`, `max_idle_sets`, and the block-client and partition-client configurations (`block_client` and `partition_client`), including timeouts such as `commit_timeout`.
 
 ### Settings for speed
@@ -113,7 +113,7 @@ The measurements below were taken on the block servers alone (with no partitions
 | 32 | 1,560–1,700 reads/s; 300–330 writes/s | 5,440–5,490 reads/s; 34–35 writes/s |
 | 4 (no writers) | 7,130–7,150 reads/s | 4,180–4,240 reads/s |
 
-- **`LocalConfig::block_server.read_workers`** (`db::block_server::BlockServerConfig`, default `4`): Maximum number of dedicated read worker threads each block server uses in addition to its main loop thread. At `4`, write throughput holds steady at 300–400 writes/s regardless of reader count, and read-only throughput is highest. At `0`, each block server executes reads on its main thread: a few concurrent readers read slightly faster alongside writers, but higher reader counts starve writes.
+- **`LocalConfig::block_server.read_workers`** (`magoidb::block_server::BlockServerConfig`, default `4`): Maximum number of dedicated read worker threads each block server uses in addition to its main loop thread. At `4`, write throughput holds steady at 300–400 writes/s regardless of reader count, and read-only throughput is highest. At `0`, each block server executes reads on its main thread: a few concurrent readers read slightly faster alongside writers, but higher reader counts starve writes.
 - **`LocalConfig::sync_thread`** (default `false`): Runs file `fsync` calls on a dedicated thread per server so each server can continue handling messages while a sync is in flight. Under the same benchmark:
   - Reads alongside writers were 4–5x faster (3,700–3,800 reads/s with 4 readers; 7,100–7,750 reads/s with 12–32 readers), while writes dropped by ~25% with 4 readers (267–309 writes/s) and by 30–50% with 12–32 readers (159–212 writes/s), because the extra read I/O slowed disk syncs on the shared SSD.
   - Commit throughput increased from 210–285 commits/s to 320–370 commits/s for 4 clients on 4 partitions, and from ~560 commits/s to 775–790 commits/s for 16 clients on 16 partitions.
@@ -132,7 +132,7 @@ The measurements below were taken on the block servers alone (with no partitions
 | `resume(pending)` | Resolves the final outcome of a commit that returned `InDoubt`. |
 | `pause_up_to(bound)` | Sleeps for a random duration up to `bound` and returns the actual wait duration (used for backoff between commit retries). |
 | `name()`, `kind()`, `caps()` | Returns the name, type string, and `TreeCaps` the partition was created with. |
-| `upload()` | Starts an `Upload` for streaming bytes to storage without an open transaction: call `append(bytes)` as chunks arrive, then `finish()` to obtain an `Uploaded` handle. A model transaction can attach an `Uploaded` value to a key via `magoi::Tx::adopt(key, &uploaded)` without copying bytes, across any number of transactions on the same partition. If dropped or never adopted, the data is invisible to all clients, though its blocks remain on disk. Application code typically uses uploads through `tables` ([`tables.md`](tables.md), section 4). |
+| `upload()` | Starts an `Upload` for streaming bytes to storage without an open transaction: call `append(bytes)` as chunks arrive, then `finish()` to obtain an `Uploaded` handle. A model transaction can attach an `Uploaded` value to a key via `engine::Tx::adopt(key, &uploaded)` without copying bytes, across any number of transactions on the same partition. If dropped or never adopted, the data is invisible to all clients, though its blocks remain on disk. Application code typically uses uploads through `tables` ([`tables.md`](tables.md), section 4). |
 | `begin()`, `view()`, `view_at(index)` | Opens a bare tree transaction or bare tree view. Intended for data-model implementations; application code should use the model's wrappers (`named::begin`, `named::view`, `named::view_at`). |
 
 `Partition` is cheap to clone and can be sent across threads (`Send`).
@@ -164,7 +164,7 @@ The measurements below were taken on the block servers alone (with no partitions
 - **A failed edit poisons the transaction**: If any mutating operation returns an error—whether called directly on the transaction (`put`, `remove`, `insert`, `delete`, `overwrite`, `append`, `compact`) or through a record handle (writes, appends, flushing buffered bytes, edit methods, `finish`, or dropping a handle with unflushed bytes)—`commit()` sends nothing to the server and returns an error: either the first failed edit's error, or `named::Error::Interrupted` if a catalog name operation also failed partway through (see [`transactions.md`](transactions.md), section 4, for precedence rules). Because an edit can fail partway through and leave partial changes in memory, any failed edit—even a rejected call that modified nothing, such as an out-of-bounds offset—poisons the transaction. Subsequent reads and edits still execute locally, but the transaction can never commit; drop it and start a new one. Failed reads, rejected seeks, and pre-check model refusals (`SystemKey`, or `Exists`/`Missing` from name calls) do **not** poison the transaction.
 - **Discarding**: Dropping a transaction discards all uncommitted changes without sending anything to the server.
 - **Threading**: `named::Tx` is `Send`. Record handles borrow their transaction and therefore remain on one thread.
-- **Client pooling**: Each open transaction and view leases a client set from `Magoi`'s pool until dropped. Avoid holding many transactions or views open unnecessarily.
+- **Client pooling**: Each open transaction and view leases a client set from `Engine`'s pool until dropped. Avoid holding many transactions or views open unnecessarily.
 
 ### Record handles: `Record`, `RecordMut`, `Appender`
 
@@ -202,7 +202,7 @@ Both `named::Tx` and `named::View` implement `Snapshot`, which provides `record(
 
 ```rust
 use std::io::Read;
-use db::magoi::{Error, Snapshot};
+use magoidb::engine::{Error, Snapshot};
 
 fn first_byte(s: &impl Snapshot, key: RecordKey) -> Result<Option<u8>, Error> {
     let mut byte = [0];
@@ -217,15 +217,15 @@ tx.commit()?;
 assert_eq!(first_byte(&named::view(&db1)?, RecordKey::from_u128(9))?, Some(b'x'));
 ```
 
-`named::Tx` also implements `Edit`, which provides the six key-level mutation methods (`put`, `insert`, `delete`, `overwrite`, `append`, and `compact`) with the handle's validation rules. Mutating helper functions accept `&mut impl Edit`. The collections library (`db::collections`) performs all reads and writes through these traits, and data-model merge functions use the same trait methods when merging trees ([`merge-functions.md`](merge-functions.md), section 4).
+`named::Tx` also implements `Edit`, which provides the six key-level mutation methods (`put`, `insert`, `delete`, `overwrite`, `append`, and `compact`) with the handle's validation rules. Mutating helper functions accept `&mut impl Edit`. The collections library (`magoidb::collections`) performs all reads and writes through these traits, and data-model merge functions use the same trait methods when merging trees ([`merge-functions.md`](merge-functions.md), section 4).
 
-### The tree transaction: `magoi::Tx`
+### The tree transaction: `engine::Tx`
 
 `Partition::begin` returns the bare tree transaction wrapped by `named::Tx`. It exposes the same record operations (without catalog name calls), permits writing to any key (including system keys), and adds three methods for data-model commits: `edits()` (each modified key and its edit kind), `has_pending()`, and `base_len(key)`. It writes no model metadata and is intended solely for implementing data models.
 
-**Cancellation (`StopFlag`)**: For data models with long-running operations, another thread can cancel work on a `magoi::Tx` by attaching a `StopFlag` via `set_stop(Some(flag))`. Once any thread calls `flag.stop(reason)`, every subsequent read and edit fails with `Error::Tree(BTreeError::Stopped)` until `set_stop(None)` is called. `stop_flag()` returns the attached flag, `check_stop()` returns an error if the flag is set, and `flag.reason()` returns the first `StopReason` supplied. `magoi::View` also provides `set_stop` and `check_stop`. See [`merge-functions.md`](merge-functions.md) (section 4) for how models handle cancellation; `tables` and `db::sql` support cancellation natively, whereas `named` (whose operations are short) does not.
+**Cancellation (`StopFlag`)**: For data models with long-running operations, another thread can cancel work on a `engine::Tx` by attaching a `StopFlag` via `set_stop(Some(flag))`. Once any thread calls `flag.stop(reason)`, every subsequent read and edit fails with `Error::Tree(BTreeError::Stopped)` until `set_stop(None)` is called. `stop_flag()` returns the attached flag, `check_stop()` returns an error if the flag is set, and `flag.reason()` returns the first `StopReason` supplied. `engine::View` also provides `set_stop` and `check_stop`. See [`merge-functions.md`](merge-functions.md) (section 4) for how models handle cancellation; `tables` and `magoidb::sql` support cancellation natively, whereas `named` (whose operations are short) does not.
 
-**Do not use `magoi::Tx` on a `named` partition.** A bare `magoi::Tx` writes no `named` metadata, leaving the base entry's write set and operation log in the tree—which the merge function would otherwise misinterpret as the new commit's changes. To prevent this, `named::Tx` stamps every commit with its base log index (`named::STAMP`), and `named`'s merge function rejects any proposal whose stamp does not match its base index (whether on the head or behind it) as a `Conflict` with no detail.
+**Do not use `engine::Tx` on a `named` partition.** A bare `engine::Tx` writes no `named` metadata, leaving the base entry's write set and operation log in the tree—which the merge function would otherwise misinterpret as the new commit's changes. To prevent this, `named::Tx` stamps every commit with its base log index (`named::STAMP`), and `named`'s merge function rejects any proposal whose stamp does not match its base index (whether on the head or behind it) as a `Conflict` with no detail.
 
 ### Errors: `Error`
 
@@ -256,9 +256,9 @@ let err = tx.create("/user/bob/hello.txt").unwrap_err();   // made in the quick 
 assert!(matches!(named::Error::of(&err), Some(named::Error::Exists(_))));
 ```
 
-`Error` converts losslessly to and from `std::io::Error`, so `?` works directly on record-handle I/O calls inside functions returning `db::magoi::Error`.
+`Error` converts losslessly to and from `std::io::Error`, so `?` works directly on record-handle I/O calls inside functions returning `magoidb::engine::Error`.
 
-### SQL: `db::sql`
+### SQL: `magoidb::sql`
 
 A `tables` partition also supports SQL execution inside a caller-managed `tables::Tx` ([`sql.md`](sql.md)):
 
@@ -285,7 +285,7 @@ Errors are returned as `sql::Error`, including `Type` (expression type mismatch)
 ## 5. Records and keys
 
 - **Key space**: Every key is a `u128` (`RecordKey::from_u128(n)` and `as_u128()`). Keys are ordered numerically, and `keys(range)` iterates in ascending numeric order. Applications choose how to map domain identifiers (tables, rows, paths) onto keys.
-- **System keys**: The top 65,536 keys (`db::model::SYSTEM_KEYS`, starting at `u128::MAX - 0xFFFF`) are reserved for data-model metadata. Never use them for application data. The `named` handle rejects edits to system keys with `named::Error::SystemKey` and excludes them from `keys()`, although they remain readable. `named` uses four system keys:
+- **System keys**: The top 65,536 keys (`magoidb::model::SYSTEM_KEYS`, starting at `u128::MAX - 0xFFFF`) are reserved for data-model metadata. Never use them for application data. The `named` handle rejects edits to system keys with `named::Error::SystemKey` and excludes them from `keys()`, although they remain readable. `named` uses four system keys:
   - `u128::MAX` (`named::WRITE_SET`): the commit's write set
   - `u128::MAX - 1` (`named::LOG`): the commit's operation log
   - `u128::MAX - 2` (`named::CATALOG`): the catalog of names
@@ -311,12 +311,12 @@ fn shard_name(key: RecordKey) -> String {
 }
 
 for shard in 0..SHARDS {
-    magoi.create_partition(&format!("users-{shard}"), named::KIND, TreeCaps::DEFAULT)?;
+    engine.create_partition(&format!("users-{shard}"), named::KIND, TreeCaps::DEFAULT)?;
 }
 
 // Writers on any threads, each committing to its key's shard.
 let key = RecordKey::from_u128(1005);
-let shard = magoi.partition(&shard_name(key))?;
+let shard = engine.partition(&shard_name(key))?;
 let mut tx = named::begin(&shard)?;
 tx.put(key, b"user 1005")?;
 tx.commit()?;
@@ -344,7 +344,7 @@ Different partitions can also use different types—for example, a strict `HeadO
 
 **Write skew in `named`**: `named` checks writes and `open`ed names, not arbitrary reads. Two concurrent transactions can each read a record modified by the other, write to different records, and both commit (write skew). If a decision depends on a record's contents, either modify that record in the same transaction or use a stricter partition type. If it depends on a name's existence, call `open(name)`.
 
-**Unregistered types silently default to `HeadOnly`**: Passing a type string with no registered merge function produces no error. A typo (such as `"name"` instead of `"named"`) or omitting `model::registry()` from `LocalConfig` silently creates a `HeadOnly` partition where every concurrent commit fails with `Stale`. Always use the type constants (`named::KIND`, `tables::KIND`) and pass `db::model::registry()`.
+**Unregistered types silently default to `HeadOnly`**: Passing a type string with no registered merge function produces no error. A typo (such as `"name"` instead of `"named"`) or omitting `model::registry()` from `LocalConfig` silently creates a `HeadOnly` partition where every concurrent commit fails with `Stale`. Always use the type constants (`named::KIND`, `tables::KIND`) and pass `magoidb::model::registry()`.
 
 See [`merge-functions.md`](merge-functions.md) for the complete merge rules and instructions for writing custom data models.
 
@@ -355,18 +355,18 @@ Do not look for these features or write code that assumes them:
 - Cross-partition transactions, invariants, or atomic snapshots.
 - Built-in shard routing or key-to-partition mapping (routing is the application's responsibility).
 - Listing, deleting, renaming, or copying partitions; changing a partition's type or `TreeCaps`; or creating a partition from another partition's snapshot.
-- Connecting to a system in another process or on another host (`Magoi::local` runs all services in the current process).
+- Connecting to a system in another process or on another host (`Engine::local` runs all services in the current process).
 - Asynchronous APIs (every call blocks; use threads for concurrency).
 - Automatic transaction retries (rejected commits always return to the caller; see [`transactions.md`](transactions.md), section 7).
 - Read-set conflict detection on records. The only checked read is `named::Tx::open`; in a `tables` partition, no reads are checked.
-- SQL features beyond what `db::sql` implements. `tables` provides tables, rows, and indexes, and `db::sql` supports DDL, single-table writes, and queries with `WHERE`, joins (excluding `FULL JOIN`), subqueries, row values, aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, and `UNION`/`UNION ALL` ([`sql.md`](sql.md)). There are no SQL views, and planner statistics are updated only by `ANALYZE` ([`tables.md`](tables.md), section 5).
+- SQL features beyond what `magoidb::sql` implements. `tables` provides tables, rows, and indexes, and `magoidb::sql` supports DDL, single-table writes, and queries with `WHERE`, joins (excluding `FULL JOIN`), subqueries, row values, aggregates, `GROUP BY`, `HAVING`, `DISTINCT`, `ORDER BY`, `LIMIT`, and `UNION`/`UNION ALL` ([`sql.md`](sql.md)). There are no SQL views, and planner statistics are updated only by `ANALYZE` ([`tables.md`](tables.md), section 5).
 - Renaming a catalog name. A name's key is its hash, so a different name maps to a different record.
 - Space reclamation. Historical versions are never deleted, and blocks written by rejected commits remain on disk.
 - Persistent `PendingCommit` handles across process restarts. If the process terminates while a commit is `InDoubt`, inspecting the stored data is the only way to determine whether it committed.
 
 ## 9. Rules to keep
 
-1. Always pass `db::model::registry()` in `LocalConfig`, and create partitions using a model's type constant (such as `named::KIND`).
+1. Always pass `magoidb::model::registry()` in `LocalConfig`, and create partitions using a model's type constant (such as `named::KIND`).
 2. Always access a `named` partition through the model's handle (`named::begin`, `named::view`, `named::view_at`). Never use `Partition::begin` on a `named` partition (section 4).
 3. A rejected commit discards all of its changes. To retry, open a new transaction on the new head and re-read all inputs from it. Do not carry over state from the previous attempt, and avoid non-idempotent side effects outside the transaction ([`transactions.md`](transactions.md), section 7).
 4. Never blindly re-execute a transaction whose commit returned `InDoubt`. Resume it instead ([`transactions.md`](transactions.md), section 8).

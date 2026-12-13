@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dbserver::client::Client;
-use dbserver::protocol::{Execute, Request, Value};
+use magoidb_server::client::Client;
+use magoidb_server::protocol::{Execute, Request, Value};
 
 struct Pattern {
     at: u64,
@@ -70,9 +70,9 @@ fn a_large_value_is_stored_committed_and_read_back() {
     let mib: u64 = std::env::var("LARGE_MIB").map_or(512, |n| n.parse().unwrap());
     let len = mib << 20;
     let under = std::env::var("LARGE_DIR").map_or(std::env::temp_dir(), PathBuf::from);
-    let dir = under.join(format!("dbserver-large-{}", std::process::id()));
+    let dir = under.join(format!("magoidb-server-large-{}", std::process::id()));
     let path = dir.to_str().unwrap();
-    let program = || Command::new(env!("CARGO_BIN_EXE_dbserver"));
+    let program = || Command::new(env!("CARGO_BIN_EXE_magoidb-server"));
     let mut made = program()
         .args(["profile", path, "root"])
         .stdin(Stdio::piped())
@@ -144,7 +144,7 @@ fn a_large_value_is_stored_committed_and_read_back() {
         let mut doubts = 0;
         while let Err(err) = &committed {
             let code = err.failure().expect("the server's word").code;
-            assert_eq!(code, dbserver::protocol::Code::InDoubt, "{err}");
+            assert_eq!(code, magoidb_server::protocol::Code::InDoubt, "{err}");
             doubts += 1;
             assert!(doubts < 5, "in doubt for good");
             committed = client.ask(tx, &Request::Resume).map(|_| ());

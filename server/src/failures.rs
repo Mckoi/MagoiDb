@@ -1,8 +1,8 @@
 //! The errors of the layers below as a client is given them.
 
-use db::magoi::{self, BTreeError, Connector, PartitionError, StopReason};
-use db::model::tables::{self, Db, Rejection, Type, worth_another_attempt};
-use db::sql::{self, NameError, ParameterError, Span};
+use magoidb::engine::{self, BTreeError, Connector, PartitionError, StopReason};
+use magoidb::model::tables::{self, Db, Rejection, Type, worth_another_attempt};
+use magoidb::sql::{self, NameError, ParameterError, Span};
 
 use crate::protocol::{Code, Failure};
 
@@ -96,11 +96,11 @@ fn type_name(ty: Option<Type>) -> &'static str {
 }
 
 /// An error of `tables` or of what is below it, met by anything but a commit.
-pub(crate) fn below(err: &magoi::Error) -> Failure {
+pub(crate) fn below(err: &engine::Error) -> Failure {
     match (tables::Error::of(err), err) {
         (Some(err), _) => of_tables(err),
         // A block, or the partition, could not be reached.
-        (None, magoi::Error::Tree(BTreeError::Store(_)) | magoi::Error::Partition(_)) => {
+        (None, engine::Error::Tree(BTreeError::Store(_)) | engine::Error::Partition(_)) => {
             unavailable(err)
         }
         _ => internal(err),
@@ -111,7 +111,7 @@ pub(crate) fn internal(err: &dyn std::fmt::Display) -> Failure {
     Failure::new(Code::Internal, err.to_string())
 }
 
-fn unavailable(err: &magoi::Error) -> Failure {
+fn unavailable(err: &engine::Error) -> Failure {
     Failure::new(Code::Unavailable, err.to_string()).retry()
 }
 
@@ -144,15 +144,15 @@ fn of_tables(err: &tables::Error) -> Failure {
 }
 
 /// Why no transaction could be begun on the database `name`, or made.
-pub(crate) fn database(err: &magoi::Error, name: &str) -> Failure {
+pub(crate) fn database(err: &engine::Error, name: &str) -> Failure {
     let no_database =
         || Failure::new(Code::NoDatabase, format!("no database {name:?}")).with("name", name);
     match (tables::Error::of(err), err) {
         (Some(tables::Error::WrongType(_)), _) => no_database(),
-        (_, magoi::Error::Partition(PartitionError::NotFound | PartitionError::InvalidName)) => {
+        (_, engine::Error::Partition(PartitionError::NotFound | PartitionError::InvalidName)) => {
             no_database()
         }
-        (_, magoi::Error::Partition(PartitionError::Exists)) => {
+        (_, engine::Error::Partition(PartitionError::Exists)) => {
             let text = format!("{name:?} is taken by something that is no database");
             Failure::new(Code::DatabaseExists, text).with("name", name)
         }
@@ -174,7 +174,7 @@ impl Named {
     };
 
     /// The names of `err`, the error of a commit to `db`.
-    pub(crate) fn of<C: Connector>(db: &Db<C>, err: &magoi::Error) -> Self {
+    pub(crate) fn of<C: Connector>(db: &Db<C>, err: &engine::Error) -> Self {
         let (id, index) = match Rejection::of(err) {
             Some(Rejection::Serialization { table, .. }) => (table, None),
             Some(Rejection::Constraint { table, index, .. }) => (table, Some(index)),
@@ -198,7 +198,7 @@ impl Named {
 }
 
 /// Why a commit failed: every one ends its transaction (`docs/sql-server-plan.md`, section 6).
-pub(crate) fn commit(err: &magoi::Error, named: &Named) -> Failure {
+pub(crate) fn commit(err: &engine::Error, named: &Named) -> Failure {
     let name = |mut failure: Failure| {
         for (detail, name) in [("table", &named.table), ("index", &named.index)] {
             if let Some(name) = name {
@@ -208,7 +208,7 @@ pub(crate) fn commit(err: &magoi::Error, named: &Named) -> Failure {
         failure
     };
     let failure = match err {
-        magoi::Error::Rejected { reason, .. } => match Rejection::of(err) {
+        engine::Error::Rejected { reason, .. } => match Rejection::of(err) {
             Some(Rejection::Constraint { .. }) => name(Failure::new(
                 Code::UniqueViolation,
                 "another commit took a unique key this one wrote",
@@ -219,11 +219,11 @@ pub(crate) fn commit(err: &magoi::Error, named: &Named) -> Failure {
             }
             _ => Failure::new(Code::CommitRefused, err.to_string()),
         },
-        magoi::Error::InDoubt(_) => {
+        engine::Error::InDoubt(_) => {
             let text = "the commit may have been made: `Resume` asks again";
             Failure::new(Code::InDoubt, text)
         }
-        magoi::Error::Partition(_) => unavailable(err),
+        engine::Error::Partition(_) => unavailable(err),
         _ => Failure::new(Code::CommitFailed, err.to_string()),
     };
     failure.ended()

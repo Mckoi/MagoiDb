@@ -3,9 +3,10 @@ members = ["sqlparse"]
 default-members = [".", "sqlparse"]
 
 [package]
-name = "db"
+name = "magoidb"
 version = "0.1.0"
 edition = "2024"
+license = "MIT-0"
 # Three binaries, `load`, `admin` and `sql`: `cargo run` runs the load tool.
 default-run = "load"
 

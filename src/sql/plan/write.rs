@@ -37,7 +37,7 @@ use super::{
     Access, As, Cx, Key, Node, Planned, Rows, Source, Target, Window, conditions, numbers, order,
     query,
 };
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, Column, Table, Tx, Type, Value};
 use crate::sql::expr::Bound;
 use crate::sql::expr::bind::{Around, Binder, Place, check_assigned, check_supported};

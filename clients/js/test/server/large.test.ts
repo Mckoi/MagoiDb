@@ -1,4 +1,4 @@
-/** Large values against `dbserver`: uploaded from a stream, read back by reference. */
+/** Large values against `magoidb-server`: uploaded from a stream, read back by reference. */
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';

@@ -481,9 +481,9 @@ fn names_of_columns_by_the_rule() {
 
 #[test]
 fn names_of_collations_by_the_rule() {
-    let (_c, magoi, _db) = setup_tables("sql_create_collation_names");
+    let (_c, engine, _db) = setup_tables("sql_create_collation_names");
     // A handle with two collations that differ only in case, as the Rust API can make.
-    let partition = magoi.partition("db").unwrap();
+    let partition = engine.partition("db").unwrap();
     let db = Db::with_collations(&partition, Collations::new().with("NoCase", Bytewise)).unwrap();
     let mut tx = db.begin().unwrap();
     let text = "CREATE TABLE t (a TEXT COLLATE NOCASE)";

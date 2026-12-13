@@ -66,7 +66,7 @@ use super::{
 const LOAD_PIECE: usize = 1 << 20;
 use crate::btree::RecordKey;
 use crate::collections::Sequence;
-use crate::magoi::{
+use crate::engine::{
     self, Connector, Head, LocalConnector, Partition, Record, Snapshot, StopFlag, Store, Upload,
 };
 use crate::model::{Entry, Log};
@@ -262,7 +262,7 @@ impl Checked {
 
     /// Refuses a handle whose table is not in `s` ([`Error::NoTable`]), or is there
     /// with another schema ([`Error::TableChanged`]).
-    fn check<S: Snapshot>(&self, s: &S, table: &Table) -> Result<(), magoi::Error> {
+    fn check<S: Snapshot>(&self, s: &S, table: &Table) -> Result<(), engine::Error> {
         let mut checked = self.lock();
         if let Some(schema) = checked.get(&table.id) {
             if !Arc::ptr_eq(schema, &table.schema) && **schema != *table.schema {
@@ -293,7 +293,7 @@ impl Checked {
 }
 
 /// Refuses a partition of another type.
-fn check_type<C: Connector>(partition: &Partition<C>) -> Result<(), magoi::Error> {
+fn check_type<C: Connector>(partition: &Partition<C>) -> Result<(), engine::Error> {
     if partition.kind() != KIND {
         return Err(Error::WrongType(partition.kind().to_string()).into());
     }
@@ -337,7 +337,7 @@ impl<C: Connector> fmt::Debug for Db<C> {
 impl<C: Connector> Db<C> {
     /// A handle with the library's collations. Refuses a partition of another type
     /// ([`Error::WrongType`]).
-    pub fn new(partition: &Partition<C>) -> Result<Self, magoi::Error> {
+    pub fn new(partition: &Partition<C>) -> Result<Self, engine::Error> {
         Self::with_collations(partition, Collations::new())
     }
 
@@ -346,7 +346,7 @@ impl<C: Connector> Db<C> {
     pub fn with_collations(
         partition: &Partition<C>,
         collations: Collations,
-    ) -> Result<Self, magoi::Error> {
+    ) -> Result<Self, engine::Error> {
         check_type(partition)?;
         Ok(Self {
             partition: partition.clone(),
@@ -399,7 +399,7 @@ impl<C: Connector> Db<C> {
     }
 
     /// A transaction on the head.
-    pub fn begin(&self) -> Result<Tx<C>, magoi::Error> {
+    pub fn begin(&self) -> Result<Tx<C>, engine::Error> {
         Ok(Tx {
             reads: Reads::new(),
             referring: AtomicBool::new(false),
@@ -429,7 +429,7 @@ impl<C: Connector> Db<C> {
     }
 
     /// A view at the head.
-    pub fn view(&self) -> Result<View<C>, magoi::Error> {
+    pub fn view(&self) -> Result<View<C>, engine::Error> {
         Ok(View {
             view: self.partition.view()?,
             shared: Arc::clone(&self.shared),
@@ -440,7 +440,7 @@ impl<C: Connector> Db<C> {
     }
 
     /// A view at the committed entry `index`.
-    pub fn view_at(&self, index: u64) -> Result<View<C>, magoi::Error> {
+    pub fn view_at(&self, index: u64) -> Result<View<C>, engine::Error> {
         Ok(View {
             view: self.partition.view_at(index)?,
             shared: Arc::clone(&self.shared),
@@ -453,7 +453,7 @@ impl<C: Connector> Db<C> {
     /// Leases `n` row ids of `table` into the cache now, in a commit of its own, so that
     /// a transaction's inserts take ids without a lease of their own, which would move
     /// the head under it. The table must be on the head.
-    pub fn reserve_ids(&self, table: &Table, n: u64) -> Result<(), magoi::Error> {
+    pub fn reserve_ids(&self, table: &Table, n: u64) -> Result<(), engine::Error> {
         lease::lease(&self.partition, &self.shared.cache, table, n)
     }
 
@@ -461,7 +461,7 @@ impl<C: Connector> Db<C> {
     /// of the lease size and the ids still lacking fills it, so the call makes one
     /// lease commit at most, unless another user of the cache takes ids meanwhile. If a
     /// lease fails, the ids taken so far go back to the cache: a failed call takes none.
-    fn take_ids(&self, table: &Table, n: usize) -> Result<Vec<u64>, magoi::Error> {
+    fn take_ids(&self, table: &Table, n: usize) -> Result<Vec<u64>, engine::Error> {
         let cache = &self.shared.cache;
         let mut ids = Vec::with_capacity(n);
         while ids.len() < n {
@@ -520,7 +520,7 @@ impl Reads {
 /// goes on.
 pub struct Tx<C: Connector = LocalConnector> {
     db: Db<C>,
-    tx: magoi::Tx<C>,
+    tx: engine::Tx<C>,
     reads: Reads,
     /// Whether a read has given a reference: from then on the rows written are noted.
     referring: AtomicBool,
@@ -576,7 +576,7 @@ impl<C: Connector> Tx<C> {
 
     /// Runs `f` on the transaction, whose reads and edits `flag` stops, from any thread,
     /// while `f` runs (`docs/sql-stop-plan.md`): once it is set, the call in hand fails
-    /// with [`BTreeError::Stopped`](magoi::BTreeError::Stopped). A write stopped before its
+    /// with [`BTreeError::Stopped`](engine::BTreeError::Stopped). A write stopped before its
     /// first edit changed nothing and took no row id; one stopped after it has ended the
     /// transaction ([`is_ended`](Self::is_ended)). A lease of row ids is not stopped once it
     /// is begun, nor is a commit.
@@ -607,7 +607,7 @@ impl<C: Connector> Tx<C> {
 
     /// Refuses a transaction that has ended ([`is_ended`](Self::is_ended)). Every read and
     /// write asks it: those given a [`Table`] through `open`.
-    fn alive(&self) -> Result<(), magoi::Error> {
+    fn alive(&self) -> Result<(), engine::Error> {
         match self.interrupted {
             true => Err(Error::Interrupted.into()),
             false => Ok(()),
@@ -618,7 +618,7 @@ impl<C: Connector> Tx<C> {
     /// ([`Error::TableExists`]), an index's name is one any table's index has
     /// ([`Error::IndexExists`]), or the definition is not one
     /// ([`Error::BadDefinition`], [`Error::DuplicateColumn`], [`Error::NoCollation`]).
-    pub fn create_table(&mut self, def: &TableDef<'_>) -> Result<Table, magoi::Error> {
+    pub fn create_table(&mut self, def: &TableDef<'_>) -> Result<Table, engine::Error> {
         self.alive()?;
         let schema = Schema::define(def, &self.db.shared.collations)?;
         if catalog::TABLES.lookup(&self.tx, def.name)?.is_some() {
@@ -652,7 +652,7 @@ impl<C: Connector> Tx<C> {
         &mut self,
         def: &TableDef<'_>,
         rows: impl IntoIterator<Item = Vec<Value>>,
-    ) -> Result<Table, magoi::Error> {
+    ) -> Result<Table, engine::Error> {
         self.alive()?;
         let collations = &self.db.shared.collations;
         let schema = Schema::define(def, collations)?;
@@ -717,7 +717,7 @@ impl<C: Connector> Tx<C> {
 
     /// Drops the table named `name`, with every row and record it has, and its
     /// indexes' names. Refused if there is none ([`Error::NoTable`]).
-    pub fn drop_table(&mut self, name: &str) -> Result<(), magoi::Error> {
+    pub fn drop_table(&mut self, name: &str) -> Result<(), engine::Error> {
         self.alive()?;
         let Some(id) = catalog::TABLES.lookup(&self.tx, name)? else {
             return Err(Error::NoTable(name.to_string()).into());
@@ -774,7 +774,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         column: &Column,
         fill: &Value,
-    ) -> Result<Table, magoi::Error> {
+    ) -> Result<Table, engine::Error> {
         self.open(table)?;
         let schema = table
             .schema
@@ -790,7 +790,7 @@ impl<C: Connector> Tx<C> {
     /// Refused, changing nothing, if there is no such column ([`Error::NoColumn`]), an
     /// index names it ([`Error::ColumnInUse`]; drop the index first), or it is the
     /// table's last column ([`Error::BadDefinition`]).
-    pub fn drop_column(&mut self, table: &Table, name: &str) -> Result<Table, magoi::Error> {
+    pub fn drop_column(&mut self, table: &Table, name: &str) -> Result<Table, engine::Error> {
         self.open(table)?;
         let schema = table.schema.without_column(name)?;
         self.alter(table, schema, |_| Ok(()))
@@ -808,7 +808,7 @@ impl<C: Connector> Tx<C> {
     /// for a table of the transaction's base, if the transaction has written rows of it
     /// ([`Error::BuildWithRows`]): such a transaction writes no rows of the table,
     /// before the build or after.
-    pub fn create_index(&mut self, table: &Table, index: &Index) -> Result<Table, magoi::Error> {
+    pub fn create_index(&mut self, table: &Table, index: &Index) -> Result<Table, engine::Error> {
         let shape = self.open(table)?;
         catalog::check_index_names(&self.tx, [index.name()])?;
         let collations = &self.db.shared.collations;
@@ -852,7 +852,7 @@ impl<C: Connector> Tx<C> {
 
     /// Drops the index named `name`, its record and its name, and returns the table's
     /// new handle. Refused, changing nothing, if there is none ([`Error::NoIndex`]).
-    pub fn drop_index(&mut self, table: &Table, name: &str) -> Result<Table, magoi::Error> {
+    pub fn drop_index(&mut self, table: &Table, name: &str) -> Result<Table, engine::Error> {
         self.open(table)?;
         let (schema, id) = table.schema.without_index(name)?;
         let key = index_key(table.id, id);
@@ -878,8 +878,8 @@ impl<C: Connector> Tx<C> {
         &mut self,
         table: &Table,
         schema: Schema,
-        edit: impl FnOnce(&mut magoi::Tx<C>) -> Result<(), magoi::Error>,
-    ) -> Result<Table, magoi::Error> {
+        edit: impl FnOnce(&mut engine::Tx<C>) -> Result<(), engine::Error>,
+    ) -> Result<Table, engine::Error> {
         let first = !self.schema_changed;
         let id = table.id;
         let bytes = schema.encode();
@@ -902,7 +902,7 @@ impl<C: Connector> Tx<C> {
     }
 
     /// Refuses a write to a table of the base this transaction built an index on.
-    fn check_not_built(&self, table: &Table) -> Result<(), magoi::Error> {
+    fn check_not_built(&self, table: &Table) -> Result<(), engine::Error> {
         if self.built.contains_key(&table.id) {
             return Err(Error::BuildWithRows(table.name().to_string()).into());
         }
@@ -924,14 +924,14 @@ impl<C: Connector> Tx<C> {
     /// Refused as a read is ([`Error::NoTable`], [`Error::TableChanged`]). Off the head
     /// the merge takes the record unless the head changed it or dropped the table, and
     /// never refuses over it.
-    pub fn analyze(&mut self, table: &Table) -> Result<Statistics, magoi::Error> {
+    pub fn analyze(&mut self, table: &Table) -> Result<Statistics, engine::Error> {
         let mut found = self.analyze_all(std::slice::from_ref(table))?;
         Ok(found.pop().expect("one table's statistics"))
     }
 
     /// [`analyze`](Self::analyze) of each of `tables`, in order: every table is read before
     /// any record is written, so that a call refused or stopped while it reads writes none.
-    pub fn analyze_all(&mut self, tables: &[Table]) -> Result<Vec<Statistics>, magoi::Error> {
+    pub fn analyze_all(&mut self, tables: &[Table]) -> Result<Vec<Statistics>, engine::Error> {
         self.alive()?;
         let mut found = Vec::with_capacity(tables.len());
         let mut records = Vec::with_capacity(tables.len());
@@ -954,32 +954,32 @@ impl<C: Connector> Tx<C> {
 
     /// The table's statistics as the last analysis left them, this transaction's
     /// included; `None` for a table never analysed.
-    pub fn statistics(&self, table: &Table) -> Result<Option<Statistics>, magoi::Error> {
+    pub fn statistics(&self, table: &Table) -> Result<Option<Statistics>, engine::Error> {
         self.open(table)?;
         stats::read(&self.tx, table)
     }
 
     /// The table named `name`.
-    pub fn table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+    pub fn table(&self, name: &str) -> Result<Option<Table>, engine::Error> {
         self.alive()?;
         catalog::table(&self.tx, name)
     }
 
     /// Every table's name, in byte order.
-    pub fn tables(&self) -> Result<Vec<String>, magoi::Error> {
+    pub fn tables(&self) -> Result<Vec<String>, engine::Error> {
         self.alive()?;
         catalog::TABLES.names(&self.tx)
     }
 
     /// The table that has the index named `name`, in any table of the partition: one
     /// search of the record of index names, then the table's schema record.
-    pub fn index_table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+    pub fn index_table(&self, name: &str) -> Result<Option<Table>, engine::Error> {
         self.alive()?;
         catalog::index_table(&self.tx, name)
     }
 
     /// Every index's name, in byte order: one read of the record of index names.
-    pub fn index_names(&self) -> Result<Vec<String>, magoi::Error> {
+    pub fn index_names(&self) -> Result<Vec<String>, engine::Error> {
         self.alive()?;
         catalog::INDEXES.names(&self.tx)
     }
@@ -994,7 +994,7 @@ impl<C: Connector> Tx<C> {
     /// The id comes from the handle's cache, which a lease commit fills when it is
     /// empty; a table created in this transaction takes ids from its own sequence.
     /// [`insert_rows`](Self::insert_rows) of one row does the same.
-    pub fn insert(&mut self, table: &Table, values: &[Value]) -> Result<u64, magoi::Error> {
+    pub fn insert(&mut self, table: &Table, values: &[Value]) -> Result<u64, engine::Error> {
         Ok(self.insert_batch(table, &[values])?[0])
     }
 
@@ -1018,7 +1018,7 @@ impl<C: Connector> Tx<C> {
         &mut self,
         table: &Table,
         rows: &[Vec<Value>],
-    ) -> Result<Vec<u64>, magoi::Error> {
+    ) -> Result<Vec<u64>, engine::Error> {
         self.insert_batch(table, rows)
     }
 
@@ -1027,7 +1027,7 @@ impl<C: Connector> Tx<C> {
         &mut self,
         table: &Table,
         rows: &[R],
-    ) -> Result<Vec<u64>, magoi::Error> {
+    ) -> Result<Vec<u64>, engine::Error> {
         let shape = self.open(table)?;
         self.check_not_built(table)?;
         let mut news = Vec::with_capacity(rows.len());
@@ -1111,7 +1111,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         row: u64,
         changes: &[(&str, Value)],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         let shape = self.open(table)?;
         self.check_not_built(table)?;
         let Some(old) = shape.get(&self.tx, row)? else {
@@ -1154,7 +1154,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         columns: &[&str],
         rows: &[(u64, Vec<Value>)],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         let shape = self.open(table)?;
         self.check_not_built(table)?;
         let mut positions = Vec::with_capacity(columns.len());
@@ -1202,7 +1202,7 @@ impl<C: Connector> Tx<C> {
         shape: &Shape,
         positions: &[usize],
         rows: &[(u64, Stored, &[Value])],
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         let storable = Storable::of(&table.schema, self.db.partition());
         for (_, _, values) in rows {
             let given = positions.iter().copied().zip(*values);
@@ -1309,7 +1309,7 @@ impl<C: Connector> Tx<C> {
     /// Deletes a row, and returns whether the table had it. Every index takes the row
     /// out first. [`delete_rows`](Self::delete_rows) of one row the table has does the
     /// same.
-    pub fn delete(&mut self, table: &Table, row: u64) -> Result<bool, magoi::Error> {
+    pub fn delete(&mut self, table: &Table, row: u64) -> Result<bool, engine::Error> {
         let shape = self.open(table)?;
         self.check_not_built(table)?;
         let Some(old) = shape.get(&self.tx, row)? else {
@@ -1323,7 +1323,7 @@ impl<C: Connector> Tx<C> {
     /// in turn, checked whole before the first edit. Refused, changing nothing, for a
     /// row named twice ([`Error::RowTwice`]) or that the table lacks
     /// ([`Error::NoRow`]). An empty batch checks the handle and edits nothing.
-    pub fn delete_rows(&mut self, table: &Table, rows: &[u64]) -> Result<(), magoi::Error> {
+    pub fn delete_rows(&mut self, table: &Table, rows: &[u64]) -> Result<(), engine::Error> {
         let shape = self.open(table)?;
         self.check_not_built(table)?;
         check_rows_once(rows.iter().copied())?;
@@ -1347,7 +1347,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         shape: &Shape,
         rows: Vec<(u64, Stored)>,
-    ) -> Result<(), magoi::Error> {
+    ) -> Result<(), engine::Error> {
         let indexes = self.indexes(table)?;
         let mut keys = Vec::with_capacity(rows.len() * indexes.len());
         for (row, old) in &rows {
@@ -1389,7 +1389,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         index: &str,
         key: &[Value],
-    ) -> Result<IndexRows<'_>, magoi::Error> {
+    ) -> Result<IndexRows<'_>, engine::Error> {
         self.index_range(table, index, Bound::Included(key), Bound::Unbounded)
     }
 
@@ -1403,7 +1403,7 @@ impl<C: Connector> Tx<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexRows<'_>, magoi::Error> {
+    ) -> Result<IndexRows<'_>, engine::Error> {
         let shape = self.open(table)?;
         let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
         ix.range(&self.tx, &shape, from, to)
@@ -1418,14 +1418,14 @@ impl<C: Connector> Tx<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexRows<'_>, magoi::Error> {
+    ) -> Result<IndexRows<'_>, engine::Error> {
         let shape = self.open(table)?;
         let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
         ix.range_rev(&self.tx, &shape, from, to)
     }
 
     /// How many rows the index named `index` holds: every row of the table.
-    pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, magoi::Error> {
+    pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, engine::Error> {
         self.open(table)?;
         index_in(&self.db.shared.collations, &None, table, index)?.len(&self.tx)
     }
@@ -1441,7 +1441,7 @@ impl<C: Connector> Tx<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<u64, magoi::Error> {
+    ) -> Result<u64, engine::Error> {
         let shape = self.open(table)?;
         let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
         ix.count(&self.tx, &shape, from, to)
@@ -1453,14 +1453,14 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         index: &str,
         position: u64,
-    ) -> Result<Option<u64>, magoi::Error> {
+    ) -> Result<Option<u64>, engine::Error> {
         self.open(table)?;
         index_in(&self.db.shared.collations, &None, table, index)?.at(&self.tx, position)
     }
 
     /// The table's indexes, with the code of their collations and the cache of
     /// probed rows.
-    fn indexes(&self, table: &Table) -> Result<Vec<Ix>, magoi::Error> {
+    fn indexes(&self, table: &Table) -> Result<Vec<Ix>, engine::Error> {
         Ok(
             Ix::all(table.id, &table.schema, &self.db.shared.collations)?
                 .into_iter()
@@ -1492,13 +1492,13 @@ impl<C: Connector> Tx<C> {
     }
 
     /// The row's values, each large value read whole, with this transaction's changes.
-    pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, magoi::Error> {
+    pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, engine::Error> {
         self.open(table)?;
         values_in(&self.tx, &self.reads, table, row)
     }
 
     /// The table's rows from row id `from` on, in row id order, each with its id.
-    pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, magoi::Tx<C>>, magoi::Error> {
+    pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, engine::Tx<C>>, engine::Error> {
         self.open(table)?;
         rows_in(&self.tx, &self.reads, table, from)
     }
@@ -1513,7 +1513,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         chosen: &Chosen,
         row: u64,
-    ) -> Result<Option<Vec<Value>>, magoi::Error> {
+    ) -> Result<Option<Vec<Value>>, engine::Error> {
         self.open(table)?;
         self.refer(chosen);
         values_of(&self.tx, &self.reads, table, chosen, row)
@@ -1526,7 +1526,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         chosen: &Chosen,
         from: u64,
-    ) -> Result<Rows<'_, magoi::Tx<C>>, magoi::Error> {
+    ) -> Result<Rows<'_, engine::Tx<C>>, engine::Error> {
         self.open(table)?;
         self.refer(chosen);
         rows_of_in(&self.tx, &self.reads, table, chosen, from)
@@ -1544,7 +1544,7 @@ impl<C: Connector> Tx<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexEntries<'_>, magoi::Error> {
+    ) -> Result<IndexEntries<'_>, engine::Error> {
         let shape = self.open(table)?;
         let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
         ix.entries(&self.tx, &shape, (from, to), false)
@@ -1557,7 +1557,7 @@ impl<C: Connector> Tx<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexEntries<'_>, magoi::Error> {
+    ) -> Result<IndexEntries<'_>, engine::Error> {
         let shape = self.open(table)?;
         let ix = index_in(&self.db.shared.collations, &self.probes, table, index)?;
         ix.entries(&self.tx, &shape, (from, to), true)
@@ -1570,7 +1570,7 @@ impl<C: Connector> Tx<C> {
         table: &Table,
         row: u64,
         column: &str,
-    ) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    ) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.open(table)?;
         large_in(&self.tx, table, row, column)
     }
@@ -1586,7 +1586,7 @@ impl<C: Connector> Tx<C> {
     /// ([`Chosen::by_reference`](super::Chosen::by_reference)), at position 0. Refused once the
     /// transaction has written the row again, or for a reference of another
     /// ([`Error::NoReference`]).
-    pub fn open_stored(&self, blob: &StoredBlob) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    pub fn open_stored(&self, blob: &StoredBlob) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.alive()?;
         open_in(&self.tx, self.reads.reader, blob, |row, writes| {
             self.rewritten.get(&row).is_none_or(|&at| at <= writes)
@@ -1600,7 +1600,7 @@ impl<C: Connector> Tx<C> {
     /// edited ([`Error::Uncovered`]), and commits. A rejection loses the changes; a
     /// commit in doubt must be resumed, never redone. A transaction that has ended is
     /// refused ([`Error::Interrupted`]), and nothing is sent. A commit is not stopped.
-    pub fn commit(self) -> Result<Head, magoi::Error> {
+    pub fn commit(self) -> Result<Head, engine::Error> {
         self.alive()?;
         let entries = self.entries();
         let mut tx = self.tx;
@@ -1687,7 +1687,7 @@ impl<C: Connector> Tx<C> {
     /// [`Error::TableChanged`]). A table this transaction dropped is not. Every call given a
     /// table comes through here, so a transaction that has ended refuses each
     /// ([`alive`](Self::alive)).
-    fn open(&self, table: &Table) -> Result<Shape, magoi::Error> {
+    fn open(&self, table: &Table) -> Result<Shape, engine::Error> {
         self.alive()?;
         self.opened.check(&self.tx, table)?;
         Ok(table.shape())
@@ -1709,8 +1709,8 @@ impl<C: Connector> Tx<C> {
     /// nothing, and does not end it.
     fn steps<T>(
         &mut self,
-        f: impl FnOnce(&mut magoi::Tx<C>) -> Result<T, magoi::Error>,
-    ) -> Result<T, magoi::Error> {
+        f: impl FnOnce(&mut engine::Tx<C>) -> Result<T, engine::Error>,
+    ) -> Result<T, engine::Error> {
         self.tx.check_stop()?;
         let result = f(&mut self.tx);
         self.interrupted |= result.is_err();
@@ -1743,13 +1743,13 @@ impl<C: Connector> Tx<C> {
 
     /// The tree transaction, for the tests that edit past the handle.
     #[cfg(test)]
-    pub(crate) fn raw(&mut self) -> &mut magoi::Tx<C> {
+    pub(crate) fn raw(&mut self) -> &mut engine::Tx<C> {
         &mut self.tx
     }
 }
 
 /// Adds 1 to the schema count, if `first`: the transaction's first change of schema.
-fn count_schema_change(tx: &mut impl magoi::Edit, first: bool) -> Result<(), magoi::Error> {
+fn count_schema_change(tx: &mut impl engine::Edit, first: bool) -> Result<(), engine::Error> {
     if first {
         Sequence::at(SCHEMA_CHANGES).next(tx).map_err(stored)?;
     }
@@ -1773,11 +1773,11 @@ fn push_large<'a>(
 }
 
 /// Reads only, the transaction's own changes included: the handle is not an
-/// [`Edit`](crate::magoi::Edit), since every edit must be one its log covers.
+/// [`Edit`](crate::engine::Edit), since every edit must be one its log covers.
 impl<C: Connector> Snapshot for Tx<C> {
     type Store = Store<C>;
 
-    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.alive()?;
         self.tx.record(key)
     }
@@ -1785,7 +1785,7 @@ impl<C: Connector> Snapshot for Tx<C> {
     fn keys(
         &self,
         range: impl std::ops::RangeBounds<RecordKey>,
-    ) -> crate::magoi::Keys<'_, Store<C>> {
+    ) -> crate::engine::Keys<'_, Store<C>> {
         let keys = self.tx.keys(range);
         match self.alive() {
             Ok(()) => keys,
@@ -1797,14 +1797,14 @@ impl<C: Connector> Snapshot for Tx<C> {
 impl<C: Connector> Snapshot for View<C> {
     type Store = Store<C>;
 
-    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.view.record(key)
     }
 
     fn keys(
         &self,
         range: impl std::ops::RangeBounds<RecordKey>,
-    ) -> crate::magoi::Keys<'_, Store<C>> {
+    ) -> crate::engine::Keys<'_, Store<C>> {
         self.view.keys(range)
     }
 }
@@ -1819,7 +1819,7 @@ impl<C: Connector> fmt::Debug for Tx<C> {
 
 /// A read-only view of a `tables` partition at one committed entry.
 pub struct View<C: Connector = LocalConnector> {
-    view: magoi::View<C>,
+    view: engine::View<C>,
     shared: Arc<Shared>,
     /// The cache of probed rows, if the handle keeps one.
     probes: Option<Arc<Probes>>,
@@ -1835,33 +1835,37 @@ impl<C: Connector> View<C> {
     }
 
     /// The table named `name`.
-    pub fn table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+    pub fn table(&self, name: &str) -> Result<Option<Table>, engine::Error> {
         catalog::table(&self.view, name)
     }
 
     /// Every table's name, in byte order.
-    pub fn tables(&self) -> Result<Vec<String>, magoi::Error> {
+    pub fn tables(&self) -> Result<Vec<String>, engine::Error> {
         catalog::TABLES.names(&self.view)
     }
 
     /// The table that has the index named `name`, as [`Tx::index_table`] gives it.
-    pub fn index_table(&self, name: &str) -> Result<Option<Table>, magoi::Error> {
+    pub fn index_table(&self, name: &str) -> Result<Option<Table>, engine::Error> {
         catalog::index_table(&self.view, name)
     }
 
     /// Every index's name, in byte order.
-    pub fn index_names(&self) -> Result<Vec<String>, magoi::Error> {
+    pub fn index_names(&self) -> Result<Vec<String>, engine::Error> {
         catalog::INDEXES.names(&self.view)
     }
 
     /// The row's values, each large value read whole.
-    pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, magoi::Error> {
+    pub fn get(&self, table: &Table, row: u64) -> Result<Option<Vec<Value>>, engine::Error> {
         self.checked.check(&self.view, table)?;
         values_in(&self.view, &self.reads, table, row)
     }
 
     /// The table's rows from row id `from` on, in row id order, each with its id.
-    pub fn rows(&self, table: &Table, from: u64) -> Result<Rows<'_, magoi::View<C>>, magoi::Error> {
+    pub fn rows(
+        &self,
+        table: &Table,
+        from: u64,
+    ) -> Result<Rows<'_, engine::View<C>>, engine::Error> {
         self.checked.check(&self.view, table)?;
         rows_in(&self.view, &self.reads, table, from)
     }
@@ -1872,7 +1876,7 @@ impl<C: Connector> View<C> {
         table: &Table,
         chosen: &Chosen,
         row: u64,
-    ) -> Result<Option<Vec<Value>>, magoi::Error> {
+    ) -> Result<Option<Vec<Value>>, engine::Error> {
         self.checked.check(&self.view, table)?;
         values_of(&self.view, &self.reads, table, chosen, row)
     }
@@ -1884,7 +1888,7 @@ impl<C: Connector> View<C> {
         table: &Table,
         chosen: &Chosen,
         from: u64,
-    ) -> Result<Rows<'_, magoi::View<C>>, magoi::Error> {
+    ) -> Result<Rows<'_, engine::View<C>>, engine::Error> {
         self.checked.check(&self.view, table)?;
         rows_of_in(&self.view, &self.reads, table, chosen, from)
     }
@@ -1897,7 +1901,7 @@ impl<C: Connector> View<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexEntries<'_>, magoi::Error> {
+    ) -> Result<IndexEntries<'_>, engine::Error> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.entries(&self.view, &table.shape(), (from, to), false)
@@ -1910,7 +1914,7 @@ impl<C: Connector> View<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexEntries<'_>, magoi::Error> {
+    ) -> Result<IndexEntries<'_>, engine::Error> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.entries(&self.view, &table.shape(), (from, to), true)
@@ -1923,14 +1927,14 @@ impl<C: Connector> View<C> {
         table: &Table,
         row: u64,
         column: &str,
-    ) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    ) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.checked.check(&self.view, table)?;
         large_in(&self.view, table, row, column)
     }
 
     /// A read-only handle on the bytes of a reference this view's reads gave, as
     /// [`Tx::open_stored`] gives one.
-    pub fn open_stored(&self, blob: &StoredBlob) -> Result<Record<'_, Store<C>>, magoi::Error> {
+    pub fn open_stored(&self, blob: &StoredBlob) -> Result<Record<'_, Store<C>>, engine::Error> {
         open_in(&self.view, self.reads.reader, blob, |_, _| true)
     }
 
@@ -1941,7 +1945,7 @@ impl<C: Connector> View<C> {
         table: &Table,
         index: &str,
         key: &[Value],
-    ) -> Result<IndexRows<'_>, magoi::Error> {
+    ) -> Result<IndexRows<'_>, engine::Error> {
         self.index_range(table, index, Bound::Included(key), Bound::Unbounded)
     }
 
@@ -1953,7 +1957,7 @@ impl<C: Connector> View<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexRows<'_>, magoi::Error> {
+    ) -> Result<IndexRows<'_>, engine::Error> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.range(&self.view, &table.shape(), from, to)
@@ -1967,14 +1971,14 @@ impl<C: Connector> View<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<IndexRows<'_>, magoi::Error> {
+    ) -> Result<IndexRows<'_>, engine::Error> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.range_rev(&self.view, &table.shape(), from, to)
     }
 
     /// How many rows the index named `index` holds.
-    pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, magoi::Error> {
+    pub fn index_len(&self, table: &Table, index: &str) -> Result<u64, engine::Error> {
         self.checked.check(&self.view, table)?;
         index_in(&self.shared.collations, &None, table, index)?.len(&self.view)
     }
@@ -1987,7 +1991,7 @@ impl<C: Connector> View<C> {
         index: &str,
         from: Bound<&[Value]>,
         to: Bound<&[Value]>,
-    ) -> Result<u64, magoi::Error> {
+    ) -> Result<u64, engine::Error> {
         self.checked.check(&self.view, table)?;
         let ix = index_in(&self.shared.collations, &self.probes, table, index)?;
         ix.count(&self.view, &table.shape(), from, to)
@@ -1995,7 +1999,7 @@ impl<C: Connector> View<C> {
 
     /// The table's statistics as the last analysis left them, `None` for a table
     /// never analysed, as [`Tx::statistics`] gives them.
-    pub fn statistics(&self, table: &Table) -> Result<Option<Statistics>, magoi::Error> {
+    pub fn statistics(&self, table: &Table) -> Result<Option<Statistics>, engine::Error> {
         self.checked.check(&self.view, table)?;
         stats::read(&self.view, table)
     }
@@ -2006,7 +2010,7 @@ impl<C: Connector> View<C> {
         table: &Table,
         index: &str,
         position: u64,
-    ) -> Result<Option<u64>, magoi::Error> {
+    ) -> Result<Option<u64>, engine::Error> {
         self.checked.check(&self.view, table)?;
         index_in(&self.shared.collations, &None, table, index)?.at(&self.view, position)
     }
@@ -2018,7 +2022,7 @@ fn index_in(
     probes: &Option<Arc<Probes>>,
     table: &Table,
     index: &str,
-) -> Result<Ix, magoi::Error> {
+) -> Result<Ix, engine::Error> {
     let Some(stored) = table.schema.index(index) else {
         return Err(Error::NoIndex(index.to_string()).into());
     };
@@ -2033,7 +2037,7 @@ fn key_at<S: Snapshot>(
     row: u64,
     cells: &[Cell],
     ix: &Ix,
-) -> Result<Vec<Value>, magoi::Error> {
+) -> Result<Vec<Value>, engine::Error> {
     ix.positions()
         .map(|p| match &cells[p] {
             Cell::Value(value) => Ok(value.clone()),
@@ -2093,12 +2097,12 @@ impl<'a, C: Connector> Storable<'a, C> {
 
 /// Writes a row, `cells` placed as `placed`, as [`Shape::put_placed`] does, and its uploads.
 fn put_row<C: Connector>(
-    tx: &mut magoi::Tx<C>,
+    tx: &mut engine::Tx<C>,
     shape: &Shape,
     row: u64,
     (cells, placed): (&[Cell], &Stored),
     old: Option<&Stored>,
-) -> Result<Vec<u16>, magoi::Error> {
+) -> Result<Vec<u16>, engine::Error> {
     let touched = shape.put_placed(tx, row, cells, placed, old)?;
     for (p, cell) in cells.iter().enumerate() {
         if let Cell::Value(value @ Value::Stored(_)) = cell {
@@ -2110,10 +2114,10 @@ fn put_row<C: Connector>(
 
 /// Writes a large value's record: its bytes, or its upload's, which are there already.
 fn put_large<C: Connector>(
-    tx: &mut magoi::Tx<C>,
+    tx: &mut engine::Tx<C>,
     key: RecordKey,
     value: &Value,
-) -> Result<(), magoi::Error> {
+) -> Result<(), engine::Error> {
     match value {
         Value::Stored(blob) => {
             let uploaded = blob.uploaded().expect("checked before the first edit");
@@ -2133,7 +2137,7 @@ fn check_batch_keys<S: Snapshot>(
     ix: &Ix,
     keys: &[(usize, &[Value])],
     leaving: impl Fn(u64) -> bool,
-) -> Result<(), magoi::Error> {
+) -> Result<(), engine::Error> {
     if !ix.is_unique() {
         return Ok(());
     }
@@ -2160,7 +2164,7 @@ fn check_batch_keys<S: Snapshot>(
 }
 
 /// Refuses a batch that names a row twice ([`Error::RowTwice`]), the first repeated.
-fn check_rows_once(rows: impl ExactSizeIterator<Item = u64>) -> Result<(), magoi::Error> {
+fn check_rows_once(rows: impl ExactSizeIterator<Item = u64>) -> Result<(), engine::Error> {
     if rows.len() < 2 {
         return Ok(());
     }
@@ -2198,7 +2202,7 @@ fn open_in<'s, S: Snapshot>(
     reader: u64,
     blob: &StoredBlob,
     is_there: impl Fn((u32, u64), u64) -> bool,
-) -> Result<Record<'s, S::Store>, magoi::Error> {
+) -> Result<Record<'s, S::Store>, engine::Error> {
     match blob.at {
         StoredAt::Row {
             reader: of,
@@ -2225,7 +2229,7 @@ fn values_in<S: Snapshot>(
     reads: &Reads,
     table: &Table,
     row: u64,
-) -> Result<Option<Vec<Value>>, magoi::Error> {
+) -> Result<Option<Vec<Value>>, engine::Error> {
     let shape = table.shape().loading(reads.most);
     let Some(stored) = shape.get(s, row)? else {
         return Ok(None);
@@ -2241,7 +2245,7 @@ fn live_values<S: Snapshot>(
     table: &Table,
     row: u64,
     stored: Stored,
-) -> Result<Vec<Value>, magoi::Error> {
+) -> Result<Vec<Value>, engine::Error> {
     let mut cells = stored.cells;
     table
         .schema
@@ -2261,7 +2265,7 @@ fn rows_in<'s, S: Snapshot>(
     reads: &Reads,
     table: &Table,
     from: u64,
-) -> Result<Rows<'s, S>, magoi::Error> {
+) -> Result<Rows<'s, S>, engine::Error> {
     let shape = table.shape().loading(reads.most);
     Ok(Rows {
         rows: shape.scan(s, from)?,
@@ -2273,7 +2277,7 @@ fn rows_in<'s, S: Snapshot>(
 }
 
 /// `chosen`, refused where it was chosen of another table or another schema.
-fn chosen_of<'c>(table: &Table, chosen: &'c Chosen) -> Result<&'c Chosen, magoi::Error> {
+fn chosen_of<'c>(table: &Table, chosen: &'c Chosen) -> Result<&'c Chosen, engine::Error> {
     match chosen.of(table) {
         true => Ok(chosen),
         false => Err(Error::TableChanged(table.name().to_string()).into()),
@@ -2289,7 +2293,7 @@ fn values_of<S: Snapshot>(
     table: &Table,
     chosen: &Chosen,
     row: u64,
-) -> Result<Option<Vec<Value>>, magoi::Error> {
+) -> Result<Option<Vec<Value>>, engine::Error> {
     let chosen = chosen_of(table, chosen)?;
     let shape = table.shape().loading(reads.most);
     let Some(stored) = shape.get_of(s, row, chosen.slots())? else {
@@ -2307,7 +2311,7 @@ fn chosen_values<S: Snapshot>(
     row: u64,
     chosen: &Chosen,
     stored: Stored,
-) -> Result<Vec<Value>, magoi::Error> {
+) -> Result<Vec<Value>, engine::Error> {
     (stored.cells.into_iter().zip(chosen.slots()))
         .map(|(cell, &i)| match cell {
             Cell::Value(value) => Ok(value),
@@ -2325,7 +2329,7 @@ fn reference<S: Snapshot>(
     reads: &Reads,
     row: u64,
     position: usize,
-) -> Result<Value, magoi::Error> {
+) -> Result<Value, engine::Error> {
     let key = shape.large_key(row, position);
     match s.len(key)? {
         0 => Err(Error::malformed(key, NO_LARGE)),
@@ -2348,7 +2352,7 @@ fn rows_of_in<'s, S: Snapshot>(
     table: &Table,
     chosen: &Chosen,
     from: u64,
-) -> Result<Rows<'s, S>, magoi::Error> {
+) -> Result<Rows<'s, S>, engine::Error> {
     let chosen = chosen_of(table, chosen)?.clone();
     let shape = table.shape().loading(reads.most);
     Ok(Rows {
@@ -2365,7 +2369,7 @@ fn large_in<'s, S: Snapshot>(
     table: &Table,
     row: u64,
     column: &str,
-) -> Result<Record<'s, S::Store>, magoi::Error> {
+) -> Result<Record<'s, S::Store>, engine::Error> {
     let Some(i) = table.schema.position(column) else {
         return Err(Error::NoColumn(column.to_string()).into());
     };
@@ -2386,7 +2390,7 @@ pub struct Rows<'s, S: Snapshot> {
 }
 
 impl<S: Snapshot> Iterator for Rows<'_, S> {
-    type Item = Result<(u64, Vec<Value>), magoi::Error>;
+    type Item = Result<(u64, Vec<Value>), engine::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let (row, stored) = match self.rows.next()? {

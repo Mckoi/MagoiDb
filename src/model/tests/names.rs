@@ -8,7 +8,7 @@ use std::io::Read;
 use super::support::{caps, cluster, decode_log, partition, rk, settings};
 use crate::block_store::ClusterBlockStore;
 use crate::btree::{BTree, Snapshot as Version};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::model::named::{self, CATALOG, LOG, MAX_NAME, Named, Op, WRITE_SET, key_of};
 use crate::model::{Change, Merge};
 use crate::partition::merge::{Decision, MergeFunction, Proposal};
@@ -19,11 +19,11 @@ use crate::wire::partition::MAX_DETAIL;
 
 type Db = Partition<SimConnector>;
 
-fn setup(name: &str) -> (SimCluster, Magoi<SimConnector>, Db) {
+fn setup(name: &str) -> (SimCluster, Engine<SimConnector>, Db) {
     let c = cluster(name);
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
-    (c, magoi, db)
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
+    (c, engine, db)
 }
 
 fn begin(db: &Db) -> named::Tx<SimConnector> {
@@ -655,7 +655,7 @@ fn a_name_call_that_fails_refuses_the_commit() {
     use crate::block_store::ClientConfig;
     use std::time::Duration;
     let c = cluster("names_interrupted");
-    let magoi = c.magoi(Settings {
+    let engine = c.engine(Settings {
         block_client: ClientConfig {
             neighbours: false,
             cache_budget: 0,
@@ -663,7 +663,7 @@ fn a_name_call_that_fails_refuses_the_commit() {
         },
         ..settings()
     });
-    let db = partition(&magoi, "db", named::KIND);
+    let db = partition(&engine, "db", named::KIND);
     let head = created(&db, &["a", "b", "c"], b"");
     // Holds the set that wrote the catalog, so the next transaction gets a new one,
     // which has read none of it.

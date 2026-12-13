@@ -186,7 +186,7 @@ impl<'a, C: Connector> RecordMut<'a, C> {
     pub(super) fn open(tx: &'a mut Tx<C>, key: RecordKey) -> Result<Self, Error> {
         let cursor = tx.tree().cursor(key)?;
         let applied = cursor.len();
-        let capacity = tx.partition().magoi.inner.settings.write_buffer;
+        let capacity = tx.partition().engine.inner.settings.write_buffer;
         Ok(Self {
             tx,
             key,

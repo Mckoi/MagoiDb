@@ -4,7 +4,7 @@ use std::fmt;
 
 use sqlparse::{ParseError, Span};
 
-use crate::magoi::{self, StopReason};
+use crate::engine::{self, StopReason};
 use crate::model::tables::Type;
 
 /// Why a statement was refused, or failed.
@@ -56,7 +56,7 @@ pub enum Error {
     },
     /// What `tables` or the layers below it returned. `tables::Error::of` finds the
     /// model's own error inside.
-    Db(magoi::Error),
+    Db(engine::Error),
     /// The statement's flag was set ([`execute_with`](super::execute_with)), and why. It
     /// changed nothing, or it has ended its transaction
     /// ([`tables::Tx::is_ended`](crate::model::tables::Tx::is_ended)).
@@ -104,8 +104,8 @@ impl Error {
     }
 }
 
-impl From<magoi::Error> for Error {
-    fn from(err: magoi::Error) -> Self {
+impl From<engine::Error> for Error {
+    fn from(err: engine::Error) -> Self {
         Error::Db(err)
     }
 }

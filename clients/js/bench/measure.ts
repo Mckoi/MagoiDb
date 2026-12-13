@@ -10,7 +10,7 @@
  * MEASURE_SECONDS=5 MEASURE_DIR=/somewhere MEASURE_UPLOAD_MIB=4096 node dist/bench/measure.js
  * ```
  *
- * `MEASURE_ONLY=<text>` runs the measurements whose name has it; `DBSERVER` names the program.
+ * `MEASURE_ONLY=<text>` runs the measurements whose name has it; `MAGOIDB_SERVER` names the program.
  */
 
 import { createHash } from 'node:crypto';

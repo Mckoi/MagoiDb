@@ -1,6 +1,6 @@
 /**
- * `dbserver` as a process, for the tests: a scratch directory, `dbserver profile`, then
- * `--listen 127.0.0.1:0`, the port read from its line. The program is `DBSERVER`, or the one
+ * `magoidb-server` as a process, for the tests: a scratch directory, `magoidb-server profile`, then
+ * `--listen 127.0.0.1:0`, the port read from its line. The program is `MAGOIDB_SERVER`, or the one
  * built in `server/target/release/`; without it a test fails.
  */
 
@@ -21,16 +21,16 @@ export const ROOT_PASSWORD = 'secret';
 
 /** The program, or why there is none. */
 export function program(): string {
-  const named = process.env['DBSERVER'];
+  const named = process.env['MAGOIDB_SERVER'];
   if (named !== undefined && named !== '') {
     if (!existsSync(named)) {
-      throw new Error(`DBSERVER names ${named}, which is not there`);
+      throw new Error(`MAGOIDB_SERVER names ${named}, which is not there`);
     }
     return named;
   }
-  const built = join(ROOT, 'server', 'target', 'release', process.platform === 'win32' ? 'dbserver.exe' : 'dbserver');
+  const built = join(ROOT, 'server', 'target', 'release', process.platform === 'win32' ? 'magoidb-server.exe' : 'magoidb-server');
   if (!existsSync(built)) {
-    throw new Error(`no dbserver: build it in server/ with cargo build --release, or name one with DBSERVER (looked for ${built})`);
+    throw new Error(`no magoidb-server: build it in server/ with cargo build --release, or name one with MAGOIDB_SERVER (looked for ${built})`);
   }
   return built;
 }
@@ -58,7 +58,7 @@ export interface ServeOptions {
   under?: string;
 }
 
-/** A `dbserver` that runs, killed by `stop()`. */
+/** A `magoidb-server` that runs, killed by `stop()`. */
 export class DbServer {
   readonly dir: string;
   readonly tls: boolean;
@@ -75,11 +75,11 @@ export class DbServer {
 
   /** A new system in a scratch directory, its administrator made, served. */
   static async start(options: ServeOptions = {}): Promise<DbServer> {
-    const dir = mkdtempSync(join(options.under ?? tmpdir(), `dbclient-${options.name ?? 'test'}-`));
+    const dir = mkdtempSync(join(options.under ?? tmpdir(), `magoidb-${options.name ?? 'test'}-`));
     try {
       const made = await run(['profile', join(dir, 'data'), ROOT_PROFILE], `${ROOT_PASSWORD}\n`);
       if (made.code !== 0) {
-        throw new Error(`dbserver profile failed: ${made.stderr}`);
+        throw new Error(`magoidb-server profile failed: ${made.stderr}`);
       }
       const server = new DbServer(dir, options.tls ?? false);
       await server.serve(0);
@@ -109,19 +109,19 @@ export class DbServer {
     const lines = createInterface({ input: child.stdout! });
     try {
       const listening = await new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`dbserver did not say where it listens: ${this.stderr}`)), 30_000);
+        const timer = setTimeout(() => reject(new Error(`magoidb-server did not say where it listens: ${this.stderr}`)), 30_000);
         lines.once('line', (line) => {
           clearTimeout(timer);
           resolve(line);
         });
         child.once('exit', (code) => {
           clearTimeout(timer);
-          reject(new Error(`dbserver ended, ${code}: ${this.stderr}`));
+          reject(new Error(`magoidb-server ended, ${code}: ${this.stderr}`));
         });
       });
       const found = /^listening on 127\.0\.0\.1:(\d+)$/.exec(listening.trim());
       if (found === null) {
-        throw new Error(`dbserver said ${listening}`);
+        throw new Error(`magoidb-server said ${listening}`);
       }
       this.port = Number(found[1]);
     } catch (err) {

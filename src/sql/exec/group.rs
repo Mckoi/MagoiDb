@@ -35,7 +35,7 @@ use super::join::held_bytes;
 use super::memory::Charge;
 use super::order::{Held, key_values};
 use super::{Factor, Input, Limits, bounds, by_id, get, input_rows, keeps, no_row, outputs};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::Bound;
@@ -542,7 +542,7 @@ impl<'a, 'e, C: Connector> Kept<'a, 'e, C> {
     /// The row of the first of `ids` the filter keeps, each read by id, within the budget.
     fn first(
         &mut self,
-        ids: impl Iterator<Item = Result<u64, crate::magoi::Error>>,
+        ids: impl Iterator<Item = Result<u64, crate::engine::Error>>,
     ) -> Result<Walked, Error> {
         for id in ids {
             if self.most.is_some_and(|most| self.read >= most) {

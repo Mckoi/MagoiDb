@@ -22,7 +22,7 @@ use crate::sql::plan::{Analysed, Choices, NewReads, Reads, Tuning, Weigh};
 /// on `v` for `oa` alone); `n` (100 rows, `g` = `i % 2`, no index on `g`). Analysed where
 /// `analysed`.
 fn tables(name: &str, analysed: bool) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows = |n: u64, f: &dyn Fn(u64) -> String| -> String {
         (1..=n).map(f).collect::<Vec<_>>().join(", ")
@@ -67,7 +67,7 @@ fn tables(name: &str, analysed: bool) -> (impl Sized, impl Sized, Tx<Sim>) {
     if analysed {
         run(&mut tx, "ANALYZE").unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The default choices, stage 6's rule as the heuristics plan left it: not weighed with the

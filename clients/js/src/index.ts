@@ -1,5 +1,5 @@
 /**
- * `dbclient`: a client of `dbserver` for Node.js. `README.md` is its guide.
+ * `magoidb`: a client of `magoidb-server` for Node.js. `README.md` is its guide.
  */
 
 export { connect, Connection, isLoopback } from './connection.js';

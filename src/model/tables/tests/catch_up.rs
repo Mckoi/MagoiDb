@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 
 use super::support::{Sim, conflict, serialization, value};
-use crate::magoi::{self, Magoi, Snapshot};
+use crate::engine::{self, Engine, Snapshot};
 use crate::model::named;
 use crate::model::tables::merge::Tables;
 use crate::model::tables::{
@@ -26,7 +26,7 @@ fn setup(
     name: &str,
     limits: (usize, usize),
     max_between: usize,
-) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
+) -> (SimCluster, Engine<Sim>, Db<Sim>) {
     let function = Tables::new(Collations::new()).with_catch_up_limits(limits.0, limits.1);
     setup_with(name, function, max_between)
 }
@@ -36,7 +36,7 @@ fn setup_with(
     name: &str,
     function: Tables,
     max_between: usize,
-) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
+) -> (SimCluster, Engine<Sim>, Db<Sim>) {
     let mut registry = Registry::new();
     crate::model::register::<named::Named>(&mut registry);
     function.register(&mut registry);
@@ -44,9 +44,9 @@ fn setup_with(
         c.registry = registry;
         c.partition_config.max_between = max_between;
     });
-    let magoi = c.magoi(client_settings());
-    let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
-    (c, magoi, db)
+    let engine = c.engine(client_settings());
+    let db = Db::new(&client_partition(&engine, "db", tables::KIND)).unwrap();
+    (c, engine, db)
 }
 
 fn columns() -> Vec<Column> {
@@ -203,7 +203,7 @@ fn a_unique_build_beside_a_duplicate_is_a_constraint_violation() {
     );
     // Not worth another attempt.
     assert!(!tables::worth_another_attempt(
-        &magoi::CommitRejection::Conflict(detail)
+        &engine::CommitRejection::Conflict(detail)
     ));
     // The duplicate goes, beside the build, which then goes through.
     let mut b = db.begin().unwrap();
@@ -393,7 +393,7 @@ fn a_build_over_a_limit_is_a_serialization_failure() {
         let result = b.commit();
         (result, before)
     };
-    let refused = |result: Result<magoi::Head, magoi::Error>, before: magoi::Head| {
+    let refused = |result: Result<engine::Head, engine::Error>, before: engine::Head| {
         assert_eq!(conflict(result), serialization(t.id(), 0));
         assert_eq!(db.view().unwrap().head(), before, "nothing committed");
     };

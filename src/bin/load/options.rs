@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use db::block_server::BlockServerConfig;
-use db::lookup::LookupConfig;
-use db::magoi::LocalConfig;
+use magoidb::block_server::BlockServerConfig;
+use magoidb::engine::LocalConfig;
+use magoidb::lookup::LookupConfig;
 
 use crate::Result;
 use crate::build::build_scenario;
@@ -174,7 +174,7 @@ impl Options {
         Ok(options)
     }
 
-    /// The config of a system made with `Magoi::local` in the shape `--servers` names:
+    /// The config of a system made with `Engine::local` in the shape `--servers` names:
     /// `LocalConfig::single()` for one server of each kind, and otherwise the default
     /// with that many servers, copies and members; with `--open-pool`'s pool.
     pub(crate) fn local_config(&self) -> LocalConfig {

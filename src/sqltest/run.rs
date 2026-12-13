@@ -26,7 +26,7 @@ use super::format::{
 };
 use super::report::{self, ErrorPart, Failure, Problem};
 use super::value;
-use crate::magoi::{self, Magoi, Shape};
+use crate::engine::{self, Engine, Shape};
 use crate::model::tables::{self, Db, LEASE_IDS, Rejection, Tx, View};
 use crate::sql::{self, Params, ResultSet};
 use crate::test_support::{
@@ -48,7 +48,7 @@ pub(super) struct Options {
 /// partition.
 pub(super) struct Env {
     // Dropped before the cluster.
-    magoi: Option<Magoi<Sim>>,
+    engine: Option<Engine<Sim>>,
     cluster: Option<SimCluster>,
     name: String,
     partitions: usize,
@@ -58,7 +58,7 @@ impl Env {
     /// No cluster yet; `name` names its directory.
     pub(super) fn new(name: &str) -> Self {
         Self {
-            magoi: None,
+            engine: None,
             cluster: None,
             name: name.replace(['/', '\\', ':'], "-"),
             partitions: 0,
@@ -67,26 +67,26 @@ impl Env {
 
     /// A new `tables` partition, and its name.
     fn partition(&mut self) -> (String, Db<Sim>) {
-        if self.magoi.is_none() {
+        if self.engine.is_none() {
             // The single shape: nothing a script checks depends on the copies, and
             // without them a test runs in well under half the time.
             let cluster =
                 client_cluster_shaped(&format!("sqltest-{}", self.name), Shape::single(), |_| {});
-            self.magoi = Some(cluster.magoi(client_settings()));
+            self.engine = Some(cluster.engine(client_settings()));
             self.cluster = Some(cluster);
         }
-        let magoi = self.magoi.as_ref().expect("made above");
+        let engine = self.engine.as_ref().expect("made above");
         self.partitions += 1;
         let name = format!("t{}", self.partitions);
         let db =
-            Db::new(&client_partition(magoi, &name, tables::KIND)).expect("a tables partition");
+            Db::new(&client_partition(engine, &name, tables::KIND)).expect("a tables partition");
         (name, db)
     }
 
     /// A handle on the partition `name`, made by a test of this file.
     pub(super) fn db(&self, name: &str) -> Db<Sim> {
-        let magoi = self.magoi.as_ref().expect("a test made a partition");
-        Db::new(&magoi.partition(name).expect("the partition")).expect("a tables partition")
+        let engine = self.engine.as_ref().expect("a test made a partition");
+        Db::new(&engine.partition(name).expect("the partition")).expect("a tables partition")
     }
 
     /// Whether a cluster was made.
@@ -390,7 +390,7 @@ impl TestRun<'_> {
 
     /// A failed commit as a report says it: a rejection as `@commit` writes one, or
     /// else what `@error Db` says.
-    fn commit_failure(&self, base: u64, err: &magoi::Error) -> String {
+    fn commit_failure(&self, base: u64, err: &engine::Error) -> String {
         match self.rejected_of(base, err) {
             Some(rejected) => report::write_rejected(&rejected),
             None => report::db_detail(err),
@@ -399,8 +399,8 @@ impl TestRun<'_> {
 
     /// The rejection `err` is, every part given, if it is one; `base` is the
     /// transaction's base, where a table's name is looked for first.
-    fn rejected_of(&self, base: u64, err: &magoi::Error) -> Option<Rejected> {
-        let magoi::Error::Rejected { reason, .. } = err else {
+    fn rejected_of(&self, base: u64, err: &engine::Error) -> Option<Rejected> {
+        let engine::Error::Rejected { reason, .. } = err else {
             return None;
         };
         Some(match Rejection::of(err) {
@@ -503,7 +503,7 @@ impl TestRun<'_> {
 /// each in a commit of its own, so that an insert in a named transaction takes its id
 /// from the handle's cache.
 fn reserve_ids(db: &Db<Sim>) -> Result<(), Problem> {
-    let fail = |err: magoi::Error| {
+    let fail = |err: engine::Error| {
         Problem::Begin(format!("reserving row ids: {}", report::db_detail(&err)))
     };
     let view = db.view().map_err(fail)?;

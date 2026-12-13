@@ -6,7 +6,7 @@ use std::io;
 use super::support::{PLAIN, cluster, cluster_with, get, partition, put_all, rk, settings};
 use crate::block_store::BlockStore;
 use crate::btree::{BTree, BTreeError};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::model::named;
 use crate::partition::merge::{Decision, MergeFunction, Proposal};
 use crate::test_support::Rng;
@@ -14,9 +14,9 @@ use crate::test_support::Rng;
 #[test]
 fn edits_by_offset_against_a_model() {
     let c = cluster("magoi_model");
-    let magoi = c.magoi(settings());
+    let engine = c.engine(settings());
     for (kind, seed) in [(PLAIN, 7), (PLAIN, 13)] {
-        let db = partition(&magoi, &format!("{kind}-{seed}"), kind);
+        let db = partition(&engine, &format!("{kind}-{seed}"), kind);
         let mut rng = Rng::new(seed);
         let mut model: BTreeMap<u128, Vec<u8>> = BTreeMap::new();
         let mut head = db.head().unwrap();
@@ -112,8 +112,8 @@ fn edits_by_offset_against_a_model() {
 #[test]
 fn any_key_can_be_edited() {
     let c = cluster("magoi_any_key");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     let (first, last) = (rk(u128::MAX - 0xFFFF), rk(u128::MAX));
     let mut tx = db.begin().unwrap();
     for key in [first, last] {
@@ -161,8 +161,8 @@ fn a_type_of_the_applications_own_reads_a_key_the_client_put() {
     let c = cluster_with("magoi_put_system", |c| {
         c.registry.register("gated", || Box::new(Gated));
     });
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", "gated");
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", "gated");
     let mut tx = db.begin().unwrap();
     tx.put(rk(1), b"one").unwrap();
     tx.put(GATE, b"shut").unwrap();
@@ -188,8 +188,8 @@ fn a_type_of_the_applications_own_reads_a_key_the_client_put() {
 fn the_edit_log_holds_exactly_the_keys_edited_with_their_kinds() {
     use EditKind::{Appended, Changed};
     let c = cluster("magoi_edit_log");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(3, b"three"), (9, b"nine")]);
     let mut tx = db.begin().unwrap();
     assert!(!tx.has_pending());
@@ -253,8 +253,8 @@ fn the_edit_log_holds_exactly_the_keys_edited_with_their_kinds() {
 #[test]
 fn an_overwrite_is_an_ordinary_change() {
     let c = cluster("magoi_overwrite_noted");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     put_all(&db, &[(4, b"four"), (7, b"seven"), (9, b"nine")]);
     let mut tx = db.begin().unwrap();
     tx.append(rk(4), b"!").unwrap();
@@ -283,10 +283,10 @@ fn an_overwrite_is_an_ordinary_change() {
 #[test]
 fn a_transaction_that_changed_nothing_sends_nothing() {
     let c = cluster("magoi_nothing");
-    let magoi = c.magoi(settings());
+    let engine = c.engine(settings());
     {
         let kind = PLAIN;
-        let db = partition(&magoi, kind, kind);
+        let db = partition(&engine, kind, kind);
         let head = put_all(&db, &[(1, b"one")]);
         let mut tx = db.begin().unwrap();
         tx.get(rk(1)).unwrap();
@@ -305,8 +305,8 @@ fn a_transaction_that_changed_nothing_sends_nothing() {
 fn every_handle_edit_is_in_the_edit_log() {
     use EditKind::{Appended, Changed};
     let c = cluster("magoi_handle_edits");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", PLAIN);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
     let records: Vec<(u128, &[u8])> = (1..=7).map(|k| (k, &b"abcdef"[..])).collect();
     put_all(&db, &records);
     let mut tx = db.begin().unwrap();

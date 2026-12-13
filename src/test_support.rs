@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use crate::block_server::{BlockServer, BlockServerConfig};
 use crate::block_store::{BlockKey, ClientConfig, ClusterBlockStore};
+use crate::engine::{
+    self, Connector, Engine, Head, Partition, RecordKey, Settings, Shape, TreeCaps,
+};
 use crate::lookup::{LookupConfig, LookupService};
-use crate::magoi::{self, Connector, Head, Magoi, Partition, RecordKey, Settings, Shape, TreeCaps};
 use crate::model::tables::Value;
 use crate::model::{Backoff, named, tables, worth_another_attempt};
 use crate::partition::{
@@ -145,9 +147,9 @@ pub(crate) fn sim_lookup_config() -> LookupConfig {
 /// one copy of each block, one member for each partition, and a heartbeat timeout out
 /// of reach, so that no server is ever taken as lost.
 ///
-/// [`LocalConfig::single`]: crate::magoi::LocalConfig::single
+/// [`LocalConfig::single`]: crate::engine::LocalConfig::single
 pub(crate) fn single_lookup_config() -> LookupConfig {
-    let single = crate::magoi::LocalConfig::single().lookup;
+    let single = crate::engine::LocalConfig::single().lookup;
     LookupConfig {
         replication: single.replication,
         partition_replication: single.partition_replication,
@@ -414,15 +416,15 @@ impl SimCluster {
         ClusterBlockStore::new(self.endpoint(), NodeId::LOOKUP, config)
     }
 
-    /// A [`Magoi`] over this cluster. Every one of this cluster's handles gives out
+    /// A [`Engine`] over this cluster. Every one of this cluster's handles gives out
     /// addresses from one counter.
-    pub(crate) fn magoi(&self, settings: Settings) -> Magoi<SimConnector> {
+    pub(crate) fn engine(&self, settings: Settings) -> Engine<SimConnector> {
         let connector = SimConnector {
             network: self.network.clone(),
             next: Arc::clone(&self.connector_addresses),
             released: Arc::clone(&self.released),
         };
-        Magoi::with_connector(connector, settings)
+        Engine::with_connector(connector, settings)
     }
 
     /// The addresses this cluster's connectors have released, in order.
@@ -457,7 +459,7 @@ pub(crate) fn rk(n: u128) -> RecordKey {
 /// rejection, it was not added and is handled as any other, while one still in doubt
 /// is returned. `f` never runs again while a commit's outcome is unknown, and an error
 /// from `f` is returned as it is.
-pub(crate) fn transact_with<C: Connector, T, E: From<magoi::Error>>(
+pub(crate) fn transact_with<C: Connector, T, E: From<engine::Error>>(
     db: &Partition<C>,
     backoff: &Backoff,
     mut f: impl FnMut(&mut named::Tx<C>) -> Result<T, E>,
@@ -468,12 +470,12 @@ pub(crate) fn transact_with<C: Connector, T, E: From<magoi::Error>>(
         let mut tx = named::begin(db)?;
         let value = f(&mut tx)?;
         let result = match tx.commit() {
-            Err(magoi::Error::InDoubt(pending)) => db.resume(pending),
+            Err(engine::Error::InDoubt(pending)) => db.resume(pending),
             other => other,
         };
         match result {
             Ok(head) => return Ok((value, head)),
-            Err(magoi::Error::Rejected { reason, .. })
+            Err(engine::Error::Rejected { reason, .. })
                 if backoff.another_after(attempt) && worth_another_attempt(&reason) =>
             {
                 backoff.wait(db, attempt);
@@ -484,7 +486,7 @@ pub(crate) fn transact_with<C: Connector, T, E: From<magoi::Error>>(
 }
 
 /// [`transact_with`] with the default backoff.
-pub(crate) fn transact<C: Connector, T, E: From<magoi::Error>>(
+pub(crate) fn transact<C: Connector, T, E: From<engine::Error>>(
     db: &Partition<C>,
     f: impl FnMut(&mut named::Tx<C>) -> Result<T, E>,
 ) -> Result<(T, Head), E> {
@@ -546,12 +548,12 @@ pub(crate) fn client_cluster(name: &str) -> SimCluster {
 
 /// A partition of type `kind` with [`client_caps`], created and found.
 pub(crate) fn client_partition(
-    magoi: &Magoi<SimConnector>,
+    engine: &Engine<SimConnector>,
     name: &str,
     kind: &str,
 ) -> Partition<SimConnector> {
-    magoi.create_partition(name, kind, client_caps()).unwrap();
-    magoi.partition(name).unwrap()
+    engine.create_partition(name, kind, client_caps()).unwrap();
+    engine.partition(name).unwrap()
 }
 
 /// A cluster, a system on it and a handle on a `tables` partition named "db", for the
@@ -559,11 +561,11 @@ pub(crate) fn client_partition(
 /// reverse order.
 pub(crate) fn setup_tables(
     name: &str,
-) -> (SimCluster, Magoi<SimConnector>, tables::Db<SimConnector>) {
+) -> (SimCluster, Engine<SimConnector>, tables::Db<SimConnector>) {
     let c = client_cluster(name);
-    let magoi = c.magoi(client_settings());
-    let db = tables::Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
-    (c, magoi, db)
+    let engine = c.engine(client_settings());
+    let db = tables::Db::new(&client_partition(&engine, "db", tables::KIND)).unwrap();
+    (c, engine, db)
 }
 
 /// How two values of one column are ordered in an index, written apart from the code

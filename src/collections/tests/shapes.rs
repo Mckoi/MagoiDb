@@ -2,7 +2,7 @@
 //! model's handle, compiled for any connector.
 
 use crate::collections::*;
-use crate::magoi::{Connector, Partition, RecordKey};
+use crate::engine::{Connector, Partition, RecordKey};
 use crate::model::named;
 
 /// A row put in a map of rows, and its id in an index ordered by the rows' strings

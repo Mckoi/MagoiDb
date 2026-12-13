@@ -17,8 +17,10 @@
 
 use std::time::{Duration, Instant};
 
-use db::magoi::{self, LocalConfig, Magoi, TreeCaps};
-use db::model::tables::{self, CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN, Db, Index, Rejection, TableDef};
+use magoidb::engine::{self, Engine, LocalConfig, TreeCaps};
+use magoidb::model::tables::{
+    self, CATCH_UP_ROWS, CATCH_UP_ROWS_PLAIN, Db, Index, Rejection, TableDef,
+};
 
 use crate::Result;
 use crate::clients::Rng;
@@ -57,7 +59,7 @@ pub(crate) fn build_scenario(options: &Options) -> Result<()> {
 
 fn run(options: &Options, dir: &std::path::Path, n: u64) -> Result<()> {
     let mut config = LocalConfig {
-        registry: db::model::registry(),
+        registry: magoidb::model::registry(),
         ..options.local_config()
     };
     config.settings.tree_memory_budget = 256 << 20;
@@ -66,11 +68,11 @@ fn run(options: &Options, dir: &std::path::Path, n: u64) -> Result<()> {
     config.block_server.scrub_rate = options.scrub_rate;
     config.partition_server.sync_log = options.sync;
     config.lookup.sync_journal = options.sync;
-    let magoi = Magoi::local(dir, config).map_err(|e| format!("starting: {e}"))?;
-    magoi
+    let engine = Engine::local(dir, config).map_err(|e| format!("starting: {e}"))?;
+    engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .map_err(|e| format!("creating the partition: {e}"))?;
-    let partition = magoi
+    let partition = engine
         .partition("bench")
         .map_err(|e| format!("opening the partition: {e}"))?;
     let db = Db::new(&partition).map_err(|e| e.to_string())?;
@@ -127,7 +129,7 @@ fn run(options: &Options, dir: &std::path::Path, n: u64) -> Result<()> {
         let commit_beside = started.elapsed();
         let outcome = match &result {
             Ok(_) => "merged".to_string(),
-            Err(err @ magoi::Error::Rejected { .. }) => match Rejection::of(err) {
+            Err(err @ engine::Error::Rejected { .. }) => match Rejection::of(err) {
                 Some(r) => format!("refused: {r:?}"),
                 None => format!("refused: {err}"),
             },

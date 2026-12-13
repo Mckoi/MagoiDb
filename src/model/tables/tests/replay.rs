@@ -7,7 +7,7 @@ use std::io::Read;
 
 use super::support::{Sim, conflict, model_err, serialization, setup_counting, setup_tables};
 use crate::collections::Sequence;
-use crate::magoi::Head;
+use crate::engine::Head;
 use crate::model::Entry;
 use crate::model::tables::handle::LogEntry;
 use crate::model::tables::lease::{finish, prepare};

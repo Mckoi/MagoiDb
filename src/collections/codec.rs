@@ -4,7 +4,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 use super::Error;
-use crate::magoi::{BlockStore, Record, RecordKey, Snapshot};
+use crate::engine::{BlockStore, Record, RecordKey, Snapshot};
 
 /// An element of a fixed-width collection: always `WIDTH` bytes.
 ///
@@ -229,11 +229,11 @@ impl<'a, B: BlockStore> Reader<'a, B> {
 
 /// The calls that change records, and the length a call reads before it edits, which
 /// every edit goes through, so that the tests can count them. Each is a walk of the
-/// tree. They take an [`Edit`](crate::magoi::Edit): a transaction, a model's handle or
+/// tree. They take an [`Edit`](crate::engine::Edit): a transaction, a model's handle or
 /// a merge.
 pub(super) mod edit {
     use super::Error;
-    use crate::magoi::{Edit, RecordKey, Snapshot};
+    use crate::engine::{Edit, RecordKey, Snapshot};
 
     fn count() {
         #[cfg(test)]

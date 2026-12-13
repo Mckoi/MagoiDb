@@ -150,7 +150,7 @@ fn the_rules_of_held() {
 /// `t` of 20 rows: `a` the id over 2, `b` the same (so `a = b` keeps every row), `c` the id
 /// modulo 3; an index on `a` and one on `c`. `u`, the same rows with no index.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows: Vec<String> = (1..=20)
         .map(|i| format!("({i}, {}, {}, {})", i / 2, i / 2, i % 3))
@@ -165,7 +165,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, &text).unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The index `text`'s plan of one table reads under `choices`, and its ids.
@@ -311,7 +311,7 @@ fn a_held_tables_read_is_left_whole() {
 /// 2,000, 10 a user (`at` the id, `total` the id modulo 97), an index on `(user_id, at)` and
 /// one on `at`.
 fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
         "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, city INTEGER)",
@@ -338,7 +338,7 @@ fn shop(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
         &format!("INSERT INTO orders VALUES {}", orders.join(", ")),
     )
     .unwrap();
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The plan of `text` under `choices`, its text and its estimate.
@@ -733,7 +733,7 @@ fn a_join_whose_first_step_is_a_made_read() {
 /// (no two alike in a run), `c` the id modulo 5; an index on `a`. `wide`, the same rows, an
 /// index on `b`.
 fn runs_tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, mut tx) = shop(name);
+    let (c, engine, mut tx) = shop(name);
     for text in [
         "CREATE TABLE big (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER)",
         "CREATE INDEX big_a ON big (a)",
@@ -748,7 +748,7 @@ fn runs_tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, text).unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// Section 8 on one table: `ORDER BY a, b LIMIT 3` on an index of `a` alone, read whole in
@@ -1098,7 +1098,7 @@ fn the_cases_of_the_reviews() {
 /// `shop` with `customers`: `code` a NOT NULL INTEGER, unique by `customers_code`, and
 /// `name` by `customers_name`, not unique; 200 rows, each of `orders`' users.
 fn customers(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, mut tx) = shop(name);
+    let (c, engine, mut tx) = shop(name);
     for text in [
         "CREATE TABLE customers (id INTEGER PRIMARY KEY, code INTEGER NOT NULL, name TEXT)",
         "CREATE UNIQUE INDEX customers_code ON customers (code)",
@@ -1114,7 +1114,7 @@ fn customers(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
         &format!("INSERT INTO customers VALUES {}", rows.join(", ")),
     )
     .unwrap();
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// Whether a plan's trimmed lines hold a lookup in its index's order, a chain's link.
@@ -1658,7 +1658,7 @@ fn tied(got: &[Vec<Value>], want: &[Vec<Value>], text: &str) {
 #[test]
 fn rule_14_lifted() {
     use crate::sql::exec::note::Rule;
-    let (c, magoi, db) = setup_tables("sql_in_order_rule_14");
+    let (c, engine, db) = setup_tables("sql_in_order_rule_14");
     let mut tx = db.begin().unwrap();
     let p: Vec<String> = (1..=2_000)
         .map(|i| format!("({i}, {}, {}, {})", i / 3, i % 7, i % 11))
@@ -1855,7 +1855,7 @@ fn rule_14_lifted() {
         let (want, _) = rows_read(&mut tx, text, &rule_as_it_was, Factor::Measured, false);
         tied(&rows, &want, text);
     }
-    drop((c, magoi));
+    drop((c, engine));
 }
 
 /// Section 7: a chain of two links. `cc`'s `code` a key (NOT NULL, unique), then `oo` looked up

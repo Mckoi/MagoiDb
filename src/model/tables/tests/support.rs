@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::magoi::{self, CommitRejection, Head, Magoi, Partition};
+use crate::engine::{self, CommitRejection, Engine, Head, Partition};
 use crate::model::tables::Collations;
 use crate::model::tables::merge::{Paths, Tables};
 use crate::model::tables::worth_another_attempt;
@@ -21,11 +21,11 @@ pub(super) type Sim = SimConnector;
 
 /// A cluster, a system on it and a `named` partition named "db". Bind all three, so
 /// that they drop in reverse order.
-pub(super) fn setup(name: &str) -> (SimCluster, Magoi<Sim>, Partition<Sim>) {
+pub(super) fn setup(name: &str) -> (SimCluster, Engine<Sim>, Partition<Sim>) {
     let c = client_cluster(name);
-    let magoi = c.magoi(client_settings());
-    let db = client_partition(&magoi, "db", named::KIND);
-    (c, magoi, db)
+    let engine = c.engine(client_settings());
+    let db = client_partition(&engine, "db", named::KIND);
+    (c, engine, db)
 }
 
 /// A cluster, a system on it and a handle on a `tables` partition named "db", shared
@@ -38,8 +38,8 @@ pub(super) use crate::test_support::{reference_cmp, setup_tables};
 /// a commit's outcome is unknown. An error from `f` is returned as it is.
 pub(super) fn transact<T>(
     db: &Db<Sim>,
-    mut f: impl FnMut(&mut Tx<Sim>) -> Result<T, magoi::Error>,
-) -> Result<(T, Head), magoi::Error> {
+    mut f: impl FnMut(&mut Tx<Sim>) -> Result<T, engine::Error>,
+) -> Result<(T, Head), engine::Error> {
     let backoff = Backoff::default();
     let mut attempt = 0;
     loop {
@@ -47,12 +47,12 @@ pub(super) fn transact<T>(
         let mut tx = db.begin()?;
         let value = f(&mut tx)?;
         let result = match tx.commit() {
-            Err(magoi::Error::InDoubt(pending)) => db.partition().resume(pending),
+            Err(engine::Error::InDoubt(pending)) => db.partition().resume(pending),
             other => other,
         };
         match result {
             Ok(head) => return Ok((value, head)),
-            Err(magoi::Error::Rejected { reason, .. })
+            Err(engine::Error::Rejected { reason, .. })
                 if backoff.another_after(attempt) && worth_another_attempt(&reason) =>
             {
                 backoff.wait(db.partition(), attempt);
@@ -63,17 +63,17 @@ pub(super) fn transact<T>(
 }
 
 /// The model's error inside a call's error.
-pub(super) fn model_err<T: std::fmt::Debug>(result: Result<T, magoi::Error>) -> tables::Error {
+pub(super) fn model_err<T: std::fmt::Debug>(result: Result<T, engine::Error>) -> tables::Error {
     match result.unwrap_err() {
-        magoi::Error::Model(inner) => *inner.downcast::<tables::Error>().unwrap(),
+        engine::Error::Model(inner) => *inner.downcast::<tables::Error>().unwrap(),
         err => panic!("not the model's error: {err:?}"),
     }
 }
 
 /// The detail of a commit's rejection, failing the test if it was not a conflict.
-pub(super) fn conflict<T: std::fmt::Debug>(result: Result<T, magoi::Error>) -> Vec<u8> {
+pub(super) fn conflict<T: std::fmt::Debug>(result: Result<T, engine::Error>) -> Vec<u8> {
     match result.unwrap_err() {
-        magoi::Error::Rejected {
+        engine::Error::Rejected {
             reason: CommitRejection::Conflict(detail),
             ..
         } => detail,
@@ -155,7 +155,7 @@ pub(super) fn value(rng: &mut Rng, ty: Type, nullable: bool) -> Value {
 
 /// A cluster like [`setup_tables`]'s, whose merge function counts in the `Paths` it
 /// returns how many tables it took whole and how many by the four passes.
-pub(super) fn setup_counting(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>, Arc<Paths>) {
+pub(super) fn setup_counting(name: &str) -> (SimCluster, Engine<Sim>, Db<Sim>, Arc<Paths>) {
     let paths = Arc::new(Paths::default());
     let mut registry = Registry::new();
     crate::model::register::<named::Named>(&mut registry);
@@ -163,9 +163,9 @@ pub(super) fn setup_counting(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>, Ar
         .counting(paths.clone())
         .register(&mut registry);
     let c = client_cluster_with(name, |c| c.registry = registry);
-    let magoi = c.magoi(client_settings());
-    let db = Db::new(&client_partition(&magoi, "db", tables::KIND)).unwrap();
-    (c, magoi, db, paths)
+    let engine = c.engine(client_settings());
+    let db = Db::new(&client_partition(&engine, "db", tables::KIND)).unwrap();
+    (c, engine, db, paths)
 }
 
 /// Values of `ty` that collide, tie and sit at the edges, NULL among them.

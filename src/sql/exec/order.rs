@@ -25,7 +25,7 @@ use std::ops::ControlFlow;
 use super::join::{self, View, held_bytes};
 use super::memory::{Charge, Row};
 use super::{Factor, Input, Limits, Read, by_id, input_rows, keeps};
-use crate::magoi::Connector;
+use crate::engine::Connector;
 use crate::model::tables::{Collations, Table, Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::eval::{Env, eval};

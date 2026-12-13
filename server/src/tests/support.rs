@@ -4,8 +4,8 @@ use std::net::TcpListener;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use db::magoi::{LocalConfig, Magoi};
-use db::model;
+use magoidb::engine::{Engine, LocalConfig};
+use magoidb::model;
 
 use crate::client::{Client, Error, Rows, Tls};
 use crate::protocol::{Code, Execute, Failure, Value};
@@ -41,9 +41,9 @@ pub(super) fn config() -> Config {
 }
 
 fn start(dir: &TempDir, system: LocalConfig, config: Config) -> Server {
-    let magoi = Magoi::local(dir.path(), system).unwrap();
+    let engine = Engine::local(dir.path(), system).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    Server::start(magoi, listener, config).unwrap()
+    Server::start(engine, listener, config).unwrap()
 }
 
 /// A server with an administrator, [`ADMIN`], and a database, `shop`, of a table `t` of ids from

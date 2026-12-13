@@ -7,7 +7,7 @@ use std::ops::Bound;
 use super::support::{Sim, all, err, probes, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{Edit, Snapshot, Tx};
+use crate::engine::{Edit, Snapshot, Tx};
 use crate::test_support::{PLAIN, Rng, rk};
 
 /// Checks both lists against their models, whole and in a random range.

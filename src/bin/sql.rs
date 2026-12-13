@@ -1,5 +1,5 @@
 //! A SQL shell over a system in a directory: it opens the system in DIR, making a new
-//! one if DIR is missing or empty, and runs statements through `db::sql` on a `tables`
+//! one if DIR is missing or empty, and runs statements through `magoidb::sql` on a `tables`
 //! partition of it, each in a transaction of its own, committed when it succeeds.
 //!
 //! ```text
@@ -30,9 +30,9 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use db::magoi::{self, LocalConfig, Magoi, Shape, TreeCaps, shape_of};
-use db::model::{self, tables};
-use db::sql::{self, Params, ResultSet, Span};
+use magoidb::engine::{self, Engine, LocalConfig, Shape, TreeCaps, shape_of};
+use magoidb::model::{self, tables};
+use magoidb::sql::{self, Params, ResultSet, Span};
 use sqlparse::ast::Statement;
 use tables::Value;
 
@@ -138,14 +138,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
 /// A system opened, and the handle of the partition statements run on.
 struct Session {
     db: tables::Db,
-    _magoi: Magoi,
+    _magoi: Engine,
 }
 
 impl Session {
     fn open(dir: &Path, partition: &str) -> Result<Session, String> {
         let config = match shape_of(dir) {
             Ok(report) => config_of(report.shape),
-            Err(magoi::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+            Err(engine::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
                 let empty = match std::fs::read_dir(dir) {
                     Ok(mut entries) => entries.next().is_none(),
                     Err(e) => e.kind() == io::ErrorKind::NotFound,
@@ -165,16 +165,16 @@ impl Session {
             }
             Err(e) => return Err(format!("reading the shape of {}: {e}", dir.display())),
         };
-        let magoi = Magoi::local(dir, config).map_err(|e| format!("opening the system: {e}"))?;
-        magoi
+        let engine = Engine::local(dir, config).map_err(|e| format!("opening the system: {e}"))?;
+        engine
             .create_partition(partition, tables::KIND, TreeCaps::DEFAULT)
             .map_err(|e| format!("making the partition {partition}: {e}"))?;
-        let handle = magoi
+        let handle = engine
             .partition(partition)
             .map_err(|e| format!("opening the partition {partition}: {e}"))?;
         let db = tables::Db::new(&handle)
             .map_err(|e| format!("opening the partition {partition}: {e}"))?;
-        Ok(Session { db, _magoi: magoi })
+        Ok(Session { db, _magoi: engine })
     }
 
     /// Runs one statement and prints what it gives, or why it failed: false if it

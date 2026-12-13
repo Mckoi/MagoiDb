@@ -6,7 +6,7 @@ use std::ops::RangeBounds;
 use super::codec::{Reader, edit};
 use super::fixed_list::encode;
 use super::{Error, FixedIter, FixedList, FixedWidth};
-use crate::magoi::{Edit, RecordKey, Snapshot};
+use crate::engine::{Edit, RecordKey, Snapshot};
 
 /// A queue of fixed-width elements: pushed at the end, popped at the front. Each call
 /// is one walk of the tree, and an edit adds one edit; popping deletes the front slot,

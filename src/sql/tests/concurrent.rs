@@ -4,7 +4,7 @@
 //! the head; a read of a system table is not guarded.
 
 use super::support::{Sim, assert_name, run, run_committed, setup_tables};
-use crate::magoi::{self, Magoi};
+use crate::engine::{self, Engine};
 use crate::model::tables::{Db, Rejection, Table, Tx, Value, worth_another_attempt};
 use crate::sql::{NameError, Span};
 use crate::test_support::SimCluster;
@@ -12,8 +12,8 @@ use crate::test_support::SimCluster;
 /// Tables `t` and `u` (`a INTEGER`), made through SQL, with an index `i` on `t` if
 /// `with_i`, and ids reserved for `u`. Bind all four, so that they drop in reverse
 /// order.
-fn setup(name: &str, with_i: bool) -> (SimCluster, Magoi<Sim>, Db<Sim>, Table) {
-    let (c, magoi, db) = setup_tables(name);
+fn setup(name: &str, with_i: bool) -> (SimCluster, Engine<Sim>, Db<Sim>, Table) {
+    let (c, engine, db) = setup_tables(name);
     run_committed(&db, "CREATE TABLE t (a INTEGER)").unwrap();
     run_committed(&db, "CREATE TABLE u (a INTEGER)").unwrap();
     if with_i {
@@ -21,7 +21,7 @@ fn setup(name: &str, with_i: bool) -> (SimCluster, Magoi<Sim>, Db<Sim>, Table) {
     }
     let u = db.begin().unwrap().table("u").unwrap().unwrap();
     db.reserve_ids(&u, 16).unwrap();
-    (c, magoi, db, u)
+    (c, engine, db, u)
 }
 
 /// Runs `a` and then commits it, then `b`'s commit from the same head: B's result.
@@ -29,7 +29,7 @@ fn race(
     db: &Db<Sim>,
     a: &dyn Fn(&mut Tx<Sim>),
     b: &dyn Fn(&mut Tx<Sim>),
-) -> Result<magoi::Head, magoi::Error> {
+) -> Result<engine::Head, engine::Error> {
     let mut ta = db.begin().unwrap();
     let mut tb = db.begin().unwrap();
     a(&mut ta);
@@ -40,7 +40,7 @@ fn race(
 
 /// A serialization failure of the catalog: `table` 0.
 #[track_caller]
-fn assert_catalog_conflict(result: Result<magoi::Head, magoi::Error>) {
+fn assert_catalog_conflict(result: Result<engine::Head, engine::Error>) {
     let err = result.unwrap_err();
     assert_eq!(
         Rejection::of(&err),
@@ -48,7 +48,7 @@ fn assert_catalog_conflict(result: Result<magoi::Head, magoi::Error>) {
         "{err:?}"
     );
     match &err {
-        magoi::Error::Rejected { reason, .. } => {
+        engine::Error::Rejected { reason, .. } => {
             assert!(worth_another_attempt(reason))
         }
         other => panic!("not a rejection: {other:?}"),
@@ -200,7 +200,7 @@ fn the_two_client_rows_that_insert_written_as_statements() {
         "{err:?}"
     );
     match &err {
-        magoi::Error::Rejected { reason, .. } => assert!(!worth_another_attempt(reason)),
+        engine::Error::Rejected { reason, .. } => assert!(!worth_another_attempt(reason)),
         other => panic!("{other:?}"),
     }
     assert_eq!(count(&db, "k"), 1);

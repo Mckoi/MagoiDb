@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use super::support::{get, quick, rk};
 use crate::block_server::BlockServerConfig;
+use crate::engine::*;
 use crate::lookup::LookupConfig;
-use crate::magoi::*;
 use crate::model::named;
 use crate::partition::PartitionServerConfig;
 use crate::test_support::{TempDir, transact};
@@ -39,7 +39,7 @@ fn synced(mut config: LocalConfig) -> LocalConfig {
 }
 
 fn refused(dir: &Path, config: LocalConfig, kind: io::ErrorKind) -> String {
-    match Magoi::local(dir, config) {
+    match Engine::local(dir, config) {
         Err(Error::Io(err)) => {
             assert_eq!(err.kind(), kind, "{err}");
             err.to_string()
@@ -94,21 +94,21 @@ fn a_config_of_a_shape_has_its_four_numbers() {
 fn the_single_shape_commits_stops_and_starts_again() {
     let dir = TempDir::new("magoi_single");
     {
-        let magoi = Magoi::local(dir.path(), quick_single()).unwrap();
-        magoi
+        let engine = Engine::local(dir.path(), quick_single()).unwrap();
+        engine
             .create_partition("db", named::KIND, TreeCaps::DEFAULT)
             .unwrap();
-        let db = magoi.partition("db").unwrap();
+        let db = engine.partition("db").unwrap();
         for i in 0..10u128 {
             transact(&db, |tx| tx.put(rk(i), format!("first {i}").as_bytes())).unwrap();
         }
     }
     assert_eq!(
         Some(Shape::single()),
-        crate::magoi::shape::read(dir.path()).unwrap()
+        crate::engine::shape::read(dir.path()).unwrap()
     );
-    let magoi = Magoi::local(dir.path(), quick_single()).unwrap();
-    let db = magoi.partition("db").unwrap();
+    let engine = Engine::local(dir.path(), quick_single()).unwrap();
+    let db = engine.partition("db").unwrap();
     for i in 0..10u128 {
         assert_eq!(get(&db, i), format!("first {i}").as_bytes());
     }
@@ -122,11 +122,11 @@ fn the_single_shape_commits_stops_and_starts_again() {
 fn the_single_shape_syncs_what_threads_commit() {
     let dir = TempDir::new("magoi_single_synced");
     {
-        let magoi = Magoi::local(dir.path(), synced(quick_single())).unwrap();
-        magoi
+        let engine = Engine::local(dir.path(), synced(quick_single())).unwrap();
+        engine
             .create_partition("db", named::KIND, TreeCaps::DEFAULT)
             .unwrap();
-        let db = magoi.partition("db").unwrap();
+        let db = engine.partition("db").unwrap();
         let threads: Vec<_> = (0..4u128)
             .map(|t| {
                 let db = db.clone();
@@ -144,8 +144,8 @@ fn the_single_shape_syncs_what_threads_commit() {
             thread.join().unwrap();
         }
     }
-    let magoi = Magoi::local(dir.path(), synced(quick_single())).unwrap();
-    let db = magoi.partition("db").unwrap();
+    let engine = Engine::local(dir.path(), synced(quick_single())).unwrap();
+    let db = engine.partition("db").unwrap();
     for t in 0..4u128 {
         for i in 0..5u128 {
             assert_eq!(get(&db, t * 100 + i), format!("{t}-{i}").as_bytes());
@@ -195,13 +195,13 @@ fn a_restart_after_a_stop_part_way_through_a_seal() {
     let mut written: Vec<(u128, Vec<u8>)> = Vec::new();
     let mut part_way = 0;
     for round in 0..8u128 {
-        let magoi = Magoi::local(dir.path(), config()).unwrap();
+        let engine = Engine::local(dir.path(), config()).unwrap();
         if round == 0 {
-            magoi
+            engine
                 .create_partition("db", named::KIND, TreeCaps::DEFAULT)
                 .unwrap();
         }
-        let db = magoi.partition("db").unwrap();
+        let db = engine.partition("db").unwrap();
         // Everything committed before reads back after the restart.
         for (key, bytes) in &written {
             assert_eq!(&get(&db, *key), bytes, "record {key}, round {round}");
@@ -224,7 +224,7 @@ fn a_restart_after_a_stop_part_way_through_a_seal() {
             written.push((key, bytes));
         }
         drop(db);
-        drop(magoi);
+        drop(engine);
         let (frozen, _) = seal_state(dir.path());
         if !frozen.is_empty() {
             part_way += 1;
@@ -239,7 +239,7 @@ fn a_restart_after_a_stop_part_way_through_a_seal() {
 #[test]
 fn a_damaged_shape_file_and_a_system_without_one_are_refused() {
     let dir = TempDir::new("magoi_shape_damaged");
-    drop(Magoi::local(dir.path(), quick_single()).unwrap());
+    drop(Engine::local(dir.path(), quick_single()).unwrap());
     let path = dir.path().join("magoi.shape");
     let whole = std::fs::read(&path).unwrap();
     let mut damaged = whole.clone();
@@ -253,5 +253,5 @@ fn a_damaged_shape_file_and_a_system_without_one_are_refused() {
     assert!(why.contains("no shape file"), "{why}");
     assert!(!path.exists());
     std::fs::write(&path, &whole).unwrap();
-    drop(Magoi::local(dir.path(), quick_single()).unwrap());
+    drop(Engine::local(dir.path(), quick_single()).unwrap());
 }

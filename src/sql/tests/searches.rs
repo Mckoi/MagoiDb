@@ -26,7 +26,7 @@ use crate::sql::plan::{Access, Choices, LoopOrder, Node, Tuning};
 /// and 10 rows; `u<n>` (`a` and `b`, a unique index on `a` and one on `(a, b)`) of 0 and
 /// 100 rows.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let letters = |i: u64| format!("s{:08}", i.wrapping_mul(2_654_435_761) % 100_000_000);
     let insert = |tx: &mut Tx<Sim>, table: &str, rows: Vec<String>| {
@@ -94,7 +94,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
         let rows = (1..=n).map(|i| format!("({i}, {i})")).collect();
         insert(&mut tx, &format!("u{n}"), rows);
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The ranges counted, and the index read, when `text` is planned under `choices`.

@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use super::support::{cluster, get, partition, put_all, rk, settings};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::model::named::{self, WRITE_SET};
 use crate::model::{Backoff, worth_another_attempt};
 use crate::test_support::{SimCluster, SimConnector, ask, transact, transact_with};
@@ -62,13 +62,13 @@ fn primary(c: &mut SimCluster, name: &str) -> NodeId {
 #[test]
 fn the_loop_retries_a_conflict_waits_between_attempts_and_gives_up() {
     let c = cluster("magoi_transact");
-    let magoi = c.magoi(settings());
+    let engine = c.engine(settings());
     let backoff = Backoff {
         max_attempts: 3,
         first: Duration::from_millis(100),
         max: Duration::from_millis(150),
     };
-    let db = partition(&magoi, "db", named::KIND);
+    let db = partition(&engine, "db", named::KIND);
     let other = db.clone();
     let network = c.network.clone();
 
@@ -91,7 +91,7 @@ fn the_loop_retries_a_conflict_waits_between_attempts_and_gives_up() {
     assert_eq!(get(&db, 1), b"theirs");
     // Two waits, each within a bound that doubled up to `max_backoff`, made on the
     // network's clock.
-    let waits = magoi.waits();
+    let waits = engine.waits();
     let bounds: Vec<Duration> = waits.iter().map(|w| w.0).collect();
     assert_eq!(
         bounds,
@@ -119,7 +119,7 @@ fn the_loop_retries_a_conflict_waits_between_attempts_and_gives_up() {
     assert_eq!(attempts, 2);
     assert_eq!(db.head().unwrap(), head);
     assert_eq!(get(&db, 1), b"mine");
-    assert_eq!(magoi.waits().len(), 3);
+    assert_eq!(engine.waits().len(), 3);
 }
 
 #[test]
@@ -135,8 +135,8 @@ fn an_error_from_the_closure_is_returned_and_nothing_is_sent() {
         }
     }
     let c = cluster("magoi_closure_error");
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     let start = db.head().unwrap();
     let result: Result<((), Head), Mine> = transact(&db, |tx| {
         tx.put(rk(1), b"lost")?;
@@ -147,28 +147,28 @@ fn an_error_from_the_closure_is_returned_and_nothing_is_sent() {
     // A system key refused inside the closure comes back through `From`.
     let result: Result<((), Head), Mine> = transact(&db, |tx| Ok(tx.put(WRITE_SET, b"x")?));
     assert!(matches!(result, Err(Mine::Api)));
-    assert_eq!(magoi.idle_addresses().len(), 1);
+    assert_eq!(engine.idle_addresses().len(), 1);
 }
 
 /// Commits for which `meddle` makes trouble on the first attempt, with a 2-second
 /// commit timeout, so a commit in doubt is resumed while its base is young.
-fn in_doubt_cluster(name: &str) -> (SimCluster, Magoi<SimConnector>) {
+fn in_doubt_cluster(name: &str) -> (SimCluster, Engine<SimConnector>) {
     let c = cluster(name);
     let mut settings = settings();
     settings.partition_client.commit_timeout = Duration::from_secs(2);
-    let magoi = c.magoi(settings);
-    (c, magoi)
+    let engine = c.engine(settings);
+    (c, engine)
 }
 
 const AN_HOUR: Duration = Duration::from_secs(3600);
 
 #[test]
 fn the_loop_resumes_a_commit_in_doubt_that_was_added() {
-    let (mut c, magoi) = in_doubt_cluster("magoi_doubt_added");
-    let db = partition(&magoi, "db", named::KIND);
+    let (mut c, engine) = in_doubt_cluster("magoi_doubt_added");
+    let db = partition(&engine, "db", named::KIND);
     let primary = primary(&mut c, "db");
     let start = db.head().unwrap();
-    let before = magoi.idle_addresses();
+    let before = engine.idle_addresses();
     assert_eq!(before.len(), 1);
 
     // The primary adds the commit, but its answer is lost to this client.
@@ -187,7 +187,7 @@ fn the_loop_resumes_a_commit_in_doubt_that_was_added() {
     assert_eq!(get(&db, 1), b"once");
     // A new partition client on a new address, and the same block client. The old
     // address is released, and only it.
-    let after = magoi.idle_addresses();
+    let after = engine.idle_addresses();
     assert_eq!(after.len(), 1);
     assert_ne!(after[0].0, before[0].0);
     assert_eq!(after[0].1, before[0].1);
@@ -196,8 +196,8 @@ fn the_loop_resumes_a_commit_in_doubt_that_was_added() {
 
 #[test]
 fn the_loop_runs_again_when_a_resumed_commit_is_rejected() {
-    let (mut c, magoi) = in_doubt_cluster("magoi_doubt_rejected");
-    let db = partition(&magoi, "db", named::KIND);
+    let (mut c, engine) = in_doubt_cluster("magoi_doubt_rejected");
+    let db = partition(&engine, "db", named::KIND);
     let other = db.clone();
     let primary = primary(&mut c, "db");
 
@@ -219,17 +219,17 @@ fn the_loop_runs_again_when_a_resumed_commit_is_rejected() {
     .unwrap();
     assert_eq!(attempts, 2);
     assert_eq!(get(&db, 1), b"mine");
-    assert_eq!(magoi.waits().len(), 1);
+    assert_eq!(engine.waits().len(), 1);
     // The commit ended in doubt: the client that sent it was replaced.
     let held_up = held_up.unwrap();
-    assert!(magoi.idle_addresses().iter().all(|&(p, _)| p != held_up));
+    assert!(engine.idle_addresses().iter().all(|&(p, _)| p != held_up));
 }
 
 #[test]
 fn the_loop_returns_a_commit_still_in_doubt_and_resume_finishes_it() {
-    let (c, magoi) = in_doubt_cluster("magoi_doubt_still");
-    let db = partition(&magoi, "db", named::KIND);
-    let elsewhere = partition(&magoi, "elsewhere", named::KIND);
+    let (c, engine) = in_doubt_cluster("magoi_doubt_still");
+    let db = partition(&engine, "db", named::KIND);
+    let elsewhere = partition(&engine, "elsewhere", named::KIND);
 
     // Every partition server stops before the commit is sent.
     let mut attempts = 0;
@@ -254,7 +254,7 @@ fn the_loop_returns_a_commit_still_in_doubt_and_resume_finishes_it() {
     assert_eq!(released.len(), 2, "{released:?}");
     assert_eq!(released[0], sent_by.unwrap());
     assert!(
-        magoi
+        engine
             .idle_addresses()
             .iter()
             .all(|(p, _)| !released.contains(p))

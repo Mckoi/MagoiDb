@@ -10,10 +10,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use db::magoi::{self, LocalConfig, Magoi, TreeCaps};
-use db::model::named::Named;
-use db::model::tables::{self, Collations, Db, Index, TableDef, Tables};
-use db::partition::Registry;
+use magoidb::engine::{self, Engine, LocalConfig, TreeCaps};
+use magoidb::model::named::Named;
+use magoidb::model::tables::{self, Collations, Db, Index, TableDef, Tables};
+use magoidb::partition::Registry;
 
 use crate::Result;
 use crate::clients::{Op, Rng, timed};
@@ -63,7 +63,7 @@ fn run(
     cache: bool,
 ) -> Result<()> {
     let mut registry = Registry::new();
-    db::model::register::<Named>(&mut registry);
+    magoidb::model::register::<Named>(&mut registry);
     Tables::new(Collations::new())
         .with_probe_cache(cache)
         .register(&mut registry);
@@ -77,11 +77,11 @@ fn run(
     config.block_server.scrub_rate = options.scrub_rate;
     config.partition_server.sync_log = options.sync;
     config.lookup.sync_journal = options.sync;
-    let magoi = Magoi::local(dir, config).map_err(|e| format!("starting: {e}"))?;
-    magoi
+    let engine = Engine::local(dir, config).map_err(|e| format!("starting: {e}"))?;
+    engine
         .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
         .map_err(|e| format!("creating the partition: {e}"))?;
-    let partition = magoi
+    let partition = engine
         .partition("bench")
         .map_err(|e| format!("opening the partition: {e}"))?;
     let db = Db::new(&partition).map_err(|e| e.to_string())?;
@@ -126,7 +126,7 @@ fn run(
                                 merged.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        Err(magoi::Error::Rejected { reason, .. })
+                        Err(engine::Error::Rejected { reason, .. })
                             if tables::worth_another_attempt(&reason) =>
                         {
                             refused.fetch_add(1, Ordering::Relaxed);

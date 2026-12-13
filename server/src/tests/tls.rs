@@ -41,9 +41,9 @@ fn a_client_speaks_to_a_server_that_encrypts() {
 #[test]
 fn a_listener_off_the_loopback_address_needs_encryption() {
     let dir = crate::test_support::TempDir::new("off_loopback");
-    let magoi = db::magoi::Magoi::local(dir.path(), super::support::system()).unwrap();
+    let engine = magoidb::engine::Engine::local(dir.path(), super::support::system()).unwrap();
     let listener = || TcpListener::bind("0.0.0.0:0").unwrap();
-    let refused = crate::Server::start(magoi.clone(), listener(), config()).map(|_| ());
+    let refused = crate::Server::start(engine.clone(), listener(), config()).map(|_| ());
     assert_eq!(refused.unwrap_err().kind(), ErrorKind::InvalidInput);
     let mut config = config();
     config.tls = Some(server_tls());
@@ -55,7 +55,7 @@ fn a_listener_off_the_loopback_address_needs_encryption() {
     ];
     for (listener, host) in every {
         let Some(listener) = listener else { continue };
-        let server = crate::Server::start(magoi.clone(), listener, config.clone()).unwrap();
+        let server = crate::Server::start(engine.clone(), listener, config.clone()).unwrap();
         let mut address = server.address();
         address.set_ip(host);
         server.stop();

@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
 use super::support::{caps, cluster, get, partition, put_all, rk, settings};
 use crate::btree::{BTree, Snapshot};
-use crate::magoi::{CommitRejection, Connector, Error, Head, Magoi, Partition, RecordKey};
+use crate::engine::{CommitRejection, Connector, Engine, Error, Head, Partition, RecordKey};
 use crate::model::named::{self, Tx, WRITE_SET};
 use crate::model::{self, Change};
 use crate::partition::tree_config;
@@ -45,15 +45,15 @@ fn short_record(
     name: &str,
 ) -> (
     SimCluster,
-    Magoi<SimConnector>,
+    Engine<SimConnector>,
     Partition<SimConnector>,
     Head,
 ) {
     let c = cluster(name);
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     let head = put_all(&db, &[(1, b"abc")]);
-    (c, magoi, db, head)
+    (c, engine, db, head)
 }
 
 #[test]
@@ -229,8 +229,8 @@ fn mixing_writes_and_appends_makes_an_ordinary_change() {
 /// Record 1 built by `n` appends committed one at a time: many small leaves.
 fn appended_record(name: &str, n: usize) -> (SimCluster, Partition<SimConnector>, Head) {
     let c = cluster(name);
-    let magoi = c.magoi(settings());
-    let db = partition(&magoi, "db", named::KIND);
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", named::KIND);
     let mut head = put_all(&db, &[(2, b"other")]);
     for i in 0..n {
         let mut tx = named::begin(&db).unwrap();

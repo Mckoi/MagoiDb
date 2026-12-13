@@ -1,4 +1,4 @@
-/** Rows streamed by windows against `dbserver`: a slow reader holds up nobody. */
+/** Rows streamed by windows against `magoidb-server`: a slow reader holds up nobody. */
 
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';

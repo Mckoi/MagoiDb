@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use db::block_store::{BlockKey, BlockStore};
-use db::btree::{BTree, BTreeConfig, RecordKey};
-use db::model::{Change, named};
-use db::partition::{CommitError, PartitionError, TreeCaps, tree_config};
+use magoidb::block_store::{BlockKey, BlockStore};
+use magoidb::btree::{BTree, BTreeConfig, RecordKey};
+use magoidb::model::{Change, named};
+use magoidb::partition::{CommitError, PartitionError, TreeCaps, tree_config};
 
 use crate::Result;
 use crate::clients::{Op, Rng, Sample, reader, reader_once, timed, unlimited, writer};
@@ -571,12 +571,12 @@ pub(crate) fn settle(options: &Options, dir: &Path) -> Result<()> {
         let states = cluster.all_block_states()?;
         let open: Vec<u64> = states
             .iter()
-            .filter(|(_, s)| *s == db::wire::BlockState::Open)
+            .filter(|(_, s)| *s == magoidb::wire::BlockState::Open)
             .map(|(b, _)| *b)
             .collect();
         let sealed = states
             .iter()
-            .filter(|(_, s)| matches!(s, db::wire::BlockState::Sealed { .. }))
+            .filter(|(_, s)| matches!(s, magoidb::wire::BlockState::Sealed { .. }))
             .count();
         if sealed == states.len() {
             println!(

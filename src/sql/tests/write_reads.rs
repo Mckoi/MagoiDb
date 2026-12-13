@@ -14,7 +14,7 @@ use crate::sql::plan::{Choices, InOrder, NewReads, Tuning};
 /// `big` of 400 rows, analysed: `a` in runs of 4 ids, `b` no two alike in a run, `c` the id
 /// modulo 5; an index on `a`. `few` holds three of `a`'s values. Committed.
 fn tables(name: &str) -> (impl Sized, impl Sized, Db<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     let rows: Vec<String> = (1..=400)
         .map(|i| format!("({i}, {}, {}, {})", (i - 1) / 4, i * 7 % 13, i % 5))
@@ -32,7 +32,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Db<Sim>) {
         run(&mut tx, &text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
     }
     tx.commit().unwrap();
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// Every read in an index's order taken where it applies, nothing weighed; carrying on where

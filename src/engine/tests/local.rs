@@ -4,7 +4,7 @@ use std::io;
 use std::time::Duration;
 
 use super::support::{PLAIN, get, put_all, quick, rk};
-use crate::magoi::*;
+use crate::engine::*;
 use crate::model::named;
 use crate::test_support::TempDir;
 use crate::test_support::transact;
@@ -12,11 +12,11 @@ use crate::test_support::transact;
 #[test]
 fn threads_transact_on_records_of_their_own() {
     let dir = TempDir::new("magoi_threads");
-    let magoi = Magoi::local(dir.path(), quick()).unwrap();
-    magoi
+    let engine = Engine::local(dir.path(), quick()).unwrap();
+    engine
         .create_partition("db", named::KIND, TreeCaps::DEFAULT)
         .unwrap();
-    let db = magoi.partition("db").unwrap();
+    let db = engine.partition("db").unwrap();
     let start = db.head().unwrap();
     let threads: Vec<_> = (0..4u128)
         .map(|t| {
@@ -56,16 +56,16 @@ fn threads_transact_on_records_of_their_own() {
 fn a_restart_from_the_same_directory_recovers_the_partitions() {
     let dir = TempDir::new("magoi_restart");
     let head = {
-        let magoi = Magoi::local(dir.path(), quick()).unwrap();
-        magoi
+        let engine = Engine::local(dir.path(), quick()).unwrap();
+        engine
             .create_partition("db", PLAIN, TreeCaps::DEFAULT)
             .unwrap();
-        let db = magoi.partition("db").unwrap();
+        let db = engine.partition("db").unwrap();
         put_all(&db, &[(1, b"before")])
         // Dropping the last handle stops the system.
     };
-    let magoi = Magoi::local(dir.path(), quick()).unwrap();
-    let db = magoi.partition("db").unwrap();
+    let engine = Engine::local(dir.path(), quick()).unwrap();
+    let db = engine.partition("db").unwrap();
     // Starting again appends a no-op entry for the new epoch.
     let now = db.head().unwrap();
     assert!(now.index > head.index);
@@ -107,11 +107,11 @@ fn a_system_with_the_sync_thread_commits_and_recovers() {
         config
     };
     {
-        let magoi = Magoi::local(dir.path(), synced()).unwrap();
-        magoi
+        let engine = Engine::local(dir.path(), synced()).unwrap();
+        engine
             .create_partition("db", named::KIND, TreeCaps::DEFAULT)
             .unwrap();
-        let db = magoi.partition("db").unwrap();
+        let db = engine.partition("db").unwrap();
         let threads: Vec<_> = (0..4u128)
             .map(|t| {
                 let db = db.clone();
@@ -130,8 +130,8 @@ fn a_system_with_the_sync_thread_commits_and_recovers() {
         }
     }
     // Every acknowledged commit was synced: a restart finds them all.
-    let magoi = Magoi::local(dir.path(), synced()).unwrap();
-    let db = magoi.partition("db").unwrap();
+    let engine = Engine::local(dir.path(), synced()).unwrap();
+    let db = engine.partition("db").unwrap();
     for t in 0..4u128 {
         for i in 0..5u128 {
             assert_eq!(get(&db, t * 100 + i), format!("{t}-{i}").as_bytes());
@@ -142,7 +142,7 @@ fn a_system_with_the_sync_thread_commits_and_recovers() {
 #[test]
 fn a_directory_in_use_and_too_few_servers_are_refused() {
     let dir = TempDir::new("magoi_refused");
-    let refused = |config: LocalConfig, kind: io::ErrorKind| match Magoi::local(dir.path(), config)
+    let refused = |config: LocalConfig, kind: io::ErrorKind| match Engine::local(dir.path(), config)
     {
         Err(Error::Io(err)) => assert_eq!(err.kind(), kind, "{err}"),
         Err(err) => panic!("unexpected {err}"),
@@ -162,17 +162,17 @@ fn a_directory_in_use_and_too_few_servers_are_refused() {
         },
         io::ErrorKind::InvalidInput,
     );
-    let magoi = Magoi::local(dir.path(), quick()).unwrap();
+    let engine = Engine::local(dir.path(), quick()).unwrap();
     refused(quick(), io::ErrorKind::ResourceBusy);
     // Once the first system has stopped, the directory is free again.
-    drop(magoi);
-    Magoi::local(dir.path(), quick()).unwrap();
+    drop(engine);
+    Engine::local(dir.path(), quick()).unwrap();
 
     // The directory was made with three servers of each kind and three copies of
     // each: a config of any other shape is refused, more servers included, and starts
     // nothing.
     assert_eq!(
-        crate::magoi::shape::read(dir.path()).unwrap(),
+        crate::engine::shape::read(dir.path()).unwrap(),
         Some(Shape::whole(3, 3))
     );
     let mut more_blocks = quick();
@@ -199,7 +199,7 @@ fn a_directory_in_use_and_too_few_servers_are_refused() {
     }
     assert!(!dir.path().join("block-3").exists());
     assert!(!dir.path().join("partition-3").exists());
-    Magoi::local(dir.path(), quick()).unwrap();
+    Engine::local(dir.path(), quick()).unwrap();
 }
 
 #[test]
@@ -210,7 +210,7 @@ fn a_start_that_fails_stops_what_it_started_and_frees_the_directory() {
         start_timeout: Duration::ZERO,
         ..quick()
     };
-    match Magoi::local(late.path(), config) {
+    match Engine::local(late.path(), config) {
         Err(Error::Io(err)) => assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}"),
         other => panic!("unexpected {other:?}"),
     }
@@ -219,17 +219,17 @@ fn a_start_that_fails_stops_what_it_started_and_frees_the_directory() {
     let in_the_way = blocked.path().join("block-2");
     std::fs::write(&in_the_way, b"not a directory").unwrap();
     assert!(matches!(
-        Magoi::local(blocked.path(), quick()),
+        Engine::local(blocked.path(), quick()),
         Err(Error::Io(_))
     ));
     std::fs::remove_file(&in_the_way).unwrap();
     // Each failure stopped its services and released the lock.
     for dir in [&late, &blocked] {
-        let magoi = Magoi::local(dir.path(), quick()).unwrap();
-        magoi
+        let engine = Engine::local(dir.path(), quick()).unwrap();
+        engine
             .create_partition("db", PLAIN, TreeCaps::DEFAULT)
             .unwrap();
-        let db = magoi.partition("db").unwrap();
+        let db = engine.partition("db").unwrap();
         put_all(&db, &[(1, b"works")]);
         assert_eq!(get(&db, 1), b"works");
     }

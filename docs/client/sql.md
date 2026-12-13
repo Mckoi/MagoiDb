@@ -1,6 +1,6 @@
 # Client guide: SQL
 
-`db::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)). It supports the following statements:
+`magoidb::sql` runs SQL on a transaction of a `tables` partition ([`tables.md`](tables.md)). It supports the following statements:
 
 - **Five schema statements:** `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` (`ADD` and `DROP` of a column), `CREATE INDEX` and `DROP INDEX`.
 - **`ANALYZE`**, which collects statistics on a table for the planner (section 4).
@@ -49,18 +49,18 @@ How the examples in this guide were checked is recorded in [About the examples](
 ## 2. Quick start
 
 ```rust
-use db::magoi::{LocalConfig, Magoi, TreeCaps};
-use db::model::{self, tables};
-use db::model::tables::{Type, Value};
-use db::sql::{self, Params};
+use magoidb::engine::{LocalConfig, Engine, TreeCaps};
+use magoidb::model::{self, tables};
+use magoidb::model::tables::{Type, Value};
+use magoidb::sql::{self, Params};
 
 let config = LocalConfig {
     registry: model::registry(),
     ..LocalConfig::default()
 };
-let magoi = Magoi::local("data", config)?;
-magoi.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
-let db = tables::Db::new(&magoi.partition("shop")?)?;
+let engine = Engine::local("data", config)?;
+engine.create_partition("shop", tables::KIND, TreeCaps::DEFAULT)?;
+let db = tables::Db::new(&engine.partition("shop")?)?;
 
 let create = sql::prepare(
     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT COLLATE nocase, UNIQUE (name))",
@@ -135,7 +135,7 @@ A `Plan`'s `Display` form is its text: the lines an `EXPLAIN` of the statement r
 | `Type { what, found, span }` | An expression of the wrong type, found when the plan is made. `what` says what was expected (`` `=` takes two values of one type ``, `a value for a REAL column`). `found` lists the types of the operands examined, with `None` for an untyped NULL. The span is the one wrong operand's when only one is wrong, and the whole form's when two operands disagree. |
 | `Evaluation { what, span }` | A value that cannot be computed, found when a row reaches it; or, for a `LIMIT`, an `OFFSET` or an `ALTER TABLE`'s `DEFAULT`, when the plan is made. The cases are listed below the table. The span is the form's: a call's, or a `LIKE`'s. |
 | `Parameter { kind, name, span }` | `kind` is a `ParameterError`: `NoValue`, a parameter of the statement with no value, at its span; or `Unused`, a value that no parameter uses, with no span. `name` is the parameter as numbered or named, such as `?2` or `:a`. |
-| `Db(magoi::Error)` | An error returned by `tables` or the layers below. The cases are listed below the table. None has a span. `tables::Error::of(&err)` extracts the model's own error. |
+| `Db(engine::Error)` | An error returned by `tables` or the layers below. The cases are listed below the table. None has a span. `tables::Error::of(&err)` extracts the model's own error. |
 | `Stopped(StopReason)` | The statement's stop flag was set (below): `Cancelled`, `TimedOut`, `Closing`, `Memory` or `ResultTooLong`. Returned by `execute_with`, or by `execute` inside `tables::Tx::stoppable`. |
 
 **`Invalid` cases:**
@@ -185,7 +185,7 @@ A `Plan`'s `Display` form is its text: the lines an `EXPLAIN` of the statement r
 A span is a byte range of the statement text (`sql::Span`, the parser's type). An error prints as the parser's errors do, with the byte offset it starts at. `sql::ParseError` and `sql::Span` are re-exports of the parser's types, so an application does not need to name anything in `sqlparse`.
 
 ```rust
-use db::sql::{Error, NameError};
+use magoidb::sql::{Error, NameError};
 
 let mut tx = db.begin()?;
 match sql::execute(&mut tx, &sql::prepare("DROP TABLE nope")?, &params) {
@@ -243,8 +243,8 @@ A statement run by `execute` runs to its end, however long that takes. `execute_
 `Limits::default()` has a flag of its own and no limits.
 
 ```rust
-use db::magoi::StopReason;
-use db::sql::Limits;
+use magoidb::engine::StopReason;
+use magoidb::sql::Limits;
 
 let mut tx = db.begin()?;
 let limits = Limits { memory: 256 << 20, result: 64 << 20, ..Limits::default() };

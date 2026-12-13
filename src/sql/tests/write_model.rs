@@ -50,7 +50,7 @@ fn outcome_of(result: Result<sql::ResultSet, Error>, text: &str) -> Outcome {
     match result {
         Ok(result) => Outcome::Changed(result.rows_changed()),
         Err(Error::Evaluation { .. }) => Outcome::Evaluation,
-        Err(Error::Db(crate::magoi::Error::Model(inner))) => {
+        Err(Error::Db(crate::engine::Error::Model(inner))) => {
             match *inner.downcast::<tables::Error>().unwrap() {
                 tables::Error::NotNull(column) => Outcome::Refused(format!("NotNull {column}")),
                 tables::Error::Duplicate { index, .. } => {

@@ -53,7 +53,7 @@
 //!   --open-pool N       open blocks the lookup service hands out in turn (default 2)
 //!   --servers N         N block servers with N copies of each block, and N partition
 //!                       servers with N members for each partition (default 3; at 1,
-//!                       `LocalConfig::single()` for the scenarios on `Magoi::local`)
+//!                       `LocalConfig::single()` for the scenarios on `Engine::local`)
 //! ```
 
 mod build;

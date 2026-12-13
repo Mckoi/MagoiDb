@@ -4,12 +4,13 @@
 [workspace]
 
 [package]
-name = "dbserver"
+name = "magoidb-server"
 version = "0.1.0"
 edition = "2024"
+license = "MIT-0"
 
 [dependencies]
-db = { path = ".." }
+magoidb = { path = ".." }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 # Named directly for PBKDF2 and secure random bytes; `rustls` builds it anyway.
 ring = "0.17"

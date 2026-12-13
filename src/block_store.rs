@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```
-//! use db::block_store::{BlockStore, MemoryBlockStore};
+//! use magoidb::block_store::{BlockStore, MemoryBlockStore};
 //!
 //! let mut store = MemoryBlockStore::new();
 //! let key = store.write(b"hello").unwrap();

@@ -17,7 +17,7 @@ use crate::sql::{self, Params};
 /// `users` and `orders` as `docs/sql-estimate-plan.md`'s examples have them, a few rows
 /// each, and `p` (4 rows) and `q` (6 rows) of real lengths.
 fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
         "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER, city TEXT, \
@@ -36,7 +36,7 @@ fn tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
     ] {
         run(&mut tx, text).unwrap();
     }
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The lengths given, every other choice the planner's.
@@ -815,7 +815,7 @@ fn a_set_sized_by_its_estimate() {
 /// index on it: `EXISTS (SELECT 1 FROM w WHERE w.g = <outer>)` scans 200 rows to keep 10,
 /// and stops a tenth of the way, a run costing 20.
 fn costed_tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
         "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, v INTEGER)",
@@ -831,7 +831,7 @@ fn costed_tables(name: &str) -> (impl Sized, impl Sized, Tx<Sim>) {
         &format!("INSERT INTO w VALUES {}", rows.join(", ")),
     )
     .unwrap();
-    (c, magoi, tx)
+    (c, engine, tx)
 }
 
 /// The estimate's cost of the loops of `text` in `order` (`note::estimates`), by `a` of

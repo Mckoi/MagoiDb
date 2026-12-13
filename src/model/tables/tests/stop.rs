@@ -4,7 +4,7 @@
 use std::ops::Bound;
 
 use super::support::{Sim, model_err, setup_tables};
-use crate::magoi::{self, BTreeError, Snapshot, StopFlag, StopReason};
+use crate::engine::{self, BTreeError, Snapshot, StopFlag, StopReason};
 use crate::model::tables::{Column, Db, Error, Index, Table, TableDef, Tx, Type, Value, index_key};
 use crate::test_support::rk;
 
@@ -64,7 +64,7 @@ fn all(tx: &Tx<Sim>) -> Vec<String> {
     out
 }
 
-fn interrupted<T>(result: Result<T, magoi::Error>) {
+fn interrupted<T>(result: Result<T, engine::Error>) {
     let err = model_err(result.map(drop));
     assert!(matches!(err, Error::Interrupted), "{err:?}");
 }
@@ -122,7 +122,7 @@ fn refuses_everything(mut tx: Tx<Sim>, t: &Table) {
 }
 
 /// A call that writes, giving the row ids it took.
-type Call = fn(&mut Tx<Sim>, &Table) -> Result<Vec<u64>, magoi::Error>;
+type Call = fn(&mut Tx<Sim>, &Table) -> Result<Vec<u64>, engine::Error>;
 
 const CALLS: &[(&str, Call)] = &[
     ("insert_rows", |tx, t| {
@@ -200,7 +200,7 @@ fn a_call_stopped_at_any_look_changed_nothing_or_its_transaction_is_over() {
                 assert!(ids.is_empty() || *ids == [next, next + 1], "{name} {n}");
                 break;
             }
-            let stopped = matches!(result, Err(magoi::Error::Tree(BTreeError::Stopped)));
+            let stopped = matches!(result, Err(engine::Error::Tree(BTreeError::Stopped)));
             assert!(stopped, "{name} {n}: {result:?}");
             if tx.is_ended() {
                 ended += 1;
@@ -256,7 +256,7 @@ fn a_stop_before_the_first_edit_does_not_end_the_transaction() {
     let result = tx.stoppable(&flag, |tx| tx.load_table(&def, rows));
     assert!(matches!(
         result,
-        Err(magoi::Error::Tree(BTreeError::Stopped))
+        Err(engine::Error::Tree(BTreeError::Stopped))
     ));
     assert!(!tx.is_ended());
     assert_eq!(all(&tx), before);
@@ -285,7 +285,7 @@ fn a_stopped_insert_leases_no_row_ids() {
     let result = tx.stoppable(&flag, |tx| tx.insert(&t, &row(1)));
     assert!(matches!(
         result,
-        Err(magoi::Error::Tree(BTreeError::Stopped))
+        Err(engine::Error::Tree(BTreeError::Stopped))
     ));
     assert_eq!(db.begin().unwrap().base(), tx.base());
     tx.insert(&t, &row(1)).unwrap();
@@ -313,8 +313,8 @@ fn a_flag_stops_what_runs_under_it_and_nothing_else() {
     made(&db);
     let mut tx = db.begin().unwrap();
     let t = tx.table("t").unwrap().unwrap();
-    let is_stopped = |r: Result<Option<Vec<Value>>, magoi::Error>| {
-        matches!(r, Err(magoi::Error::Tree(BTreeError::Stopped)))
+    let is_stopped = |r: Result<Option<Vec<Value>>, engine::Error>| {
+        matches!(r, Err(engine::Error::Tree(BTreeError::Stopped)))
     };
     // Set before: the first read.
     let set = StopFlag::new();

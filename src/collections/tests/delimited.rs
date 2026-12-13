@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use super::support::{Model, Sim, err, run, setup};
 use crate::collections::codec::counter;
 use crate::collections::*;
-use crate::magoi::{Edit, Snapshot, Store};
+use crate::engine::{Edit, Snapshot, Store};
 use crate::model::named;
 use crate::test_support::{PLAIN, Rng, rk};
 

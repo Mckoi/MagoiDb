@@ -122,7 +122,7 @@ impl<C: Connector> Drop for View<C> {
 impl<C: Connector> Partition<C> {
     /// A view at the head.
     pub fn view(&self) -> Result<View<C>, Error> {
-        let mut lease = self.magoi.lease();
+        let mut lease = self.engine.lease();
         let head = lease.partitions.head(self.name())?;
         Ok(View::open(self.clone(), lease, head))
     }
@@ -131,7 +131,7 @@ impl<C: Connector> Partition<C> {
     /// [`PartitionError::NotFound`](super::PartitionError::NotFound) if the log has no
     /// such entry.
     pub fn view_at(&self, index: u64) -> Result<View<C>, Error> {
-        let mut lease = self.magoi.lease();
+        let mut lease = self.engine.lease();
         let head = lease.partitions.entry(self.name(), index)?;
         Ok(View::open(self.clone(), lease, head))
     }

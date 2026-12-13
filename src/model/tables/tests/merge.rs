@@ -4,7 +4,7 @@
 //! as a serialization failure by the type's own function, from the crate's registry.
 
 use super::support::{conflict, model_err, serialization, setup_tables};
-use crate::magoi::CommitRejection;
+use crate::engine::CommitRejection;
 use crate::model::tables::handle::LogEntry;
 use crate::model::tables::{
     Column, Error, Index, LOG, STAMP, TableDef, Type, Value, index_key, rows_key,

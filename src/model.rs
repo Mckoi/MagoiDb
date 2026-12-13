@@ -3,10 +3,10 @@
 //! A data model owns a partition type: it lays out the key space, gives its client an
 //! API made for one kind of work, and supplies its type's merge function. The library
 //! gives model code one interface on both sides of a commit. On the client it runs on
-//! a transaction ([`magoi::Tx`](crate::magoi::Tx)); in the merge it runs on a
+//! a transaction ([`engine::Tx`](crate::engine::Tx)); in the merge it runs on a
 //! [`Merge`], which wraps the tree a merge function is given, and reads the base, the
 //! head and the proposal through an [`At`]. Both sides are a
-//! [`Snapshot`](crate::magoi::Snapshot) and an [`Edit`](crate::magoi::Edit), so a
+//! [`Snapshot`](crate::engine::Snapshot) and an [`Edit`](crate::engine::Edit), so a
 //! constraint is written once and checked on each side.
 //!
 //! Beside that interface it has the record-level merge of a list of [`Change`]s

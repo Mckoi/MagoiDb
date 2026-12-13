@@ -6,7 +6,7 @@
 //! each a violation with no detail.
 
 use super::support::{Sim, conflict, model_err, serialization, setup_tables, transact};
-use crate::magoi;
+use crate::engine;
 use crate::model::Log;
 use crate::model::tables::catalog;
 use crate::model::tables::handle::LogEntry;
@@ -63,7 +63,7 @@ enum Change {
 }
 
 /// Makes `change` in `tx`, fetching the table it names.
-fn make(tx: &mut crate::model::tables::Tx<Sim>, change: Change) -> Result<(), magoi::Error> {
+fn make(tx: &mut crate::model::tables::Tx<Sim>, change: Change) -> Result<(), engine::Error> {
     match change {
         Change::Create(name) => tx
             .create_table(&TableDef {
@@ -309,9 +309,9 @@ fn the_merged_log_keeps_the_alter() {
 fn bare_commit(
     db: &Db<Sim>,
     u: &Table,
-    edit: impl FnOnce(&mut magoi::Tx<Sim>),
+    edit: impl FnOnce(&mut engine::Tx<Sim>),
     entries: &[LogEntry],
-) -> Result<magoi::Head, magoi::Error> {
+) -> Result<engine::Head, engine::Error> {
     let mut bare = db.partition().begin().unwrap();
     let base = bare.base().index;
     // Move the head, leaving t alone.
@@ -364,7 +364,7 @@ fn an_index_changed_only_in_its_mark_is_a_violation() {
 fn what_the_handle_does_not_write_is_a_violation() {
     let (_c, _magoi, db) = setup_tables("tables_alter_merge_violations");
     let (t, u) = two_tables(&db);
-    let schema_of = |tx: &magoi::Tx<Sim>| catalog::schema(tx, t.id()).unwrap().unwrap();
+    let schema_of = |tx: &engine::Tx<Sim>| catalog::schema(tx, t.id()).unwrap().unwrap();
     let alter = [LogEntry::Alter { table: t.id() }];
     // A change as the handle makes it goes through, written by hand the same way.
     bare_commit(
@@ -578,7 +578,7 @@ fn an_alter_and_rows_of_its_table_merge_by_the_four_passes() {
 fn an_alter_out_of_place_or_with_an_unknown_collation_is_a_violation() {
     let (_c, _magoi, db) = setup_tables("tables_alter_merge_out_of_place");
     let (t, u) = two_tables(&db);
-    let schema_of = |tx: &magoi::Tx<Sim>| catalog::schema(tx, t.id()).unwrap().unwrap();
+    let schema_of = |tx: &engine::Tx<Sim>| catalog::schema(tx, t.id()).unwrap().unwrap();
     let result = bare_commit(
         &db,
         &u,

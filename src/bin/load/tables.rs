@@ -1,7 +1,7 @@
 //! The `tables` scenario (`docs/table-model-plan.md`, build step 4): what the table
 //! model's client calls cost at ten thousand, a hundred thousand and a million rows.
 //!
-//! For each size it starts a system with `Magoi::local`, and loads eight tables of the
+//! For each size it starts a system with `Engine::local`, and loads eight tables of the
 //! same rows with `tables::Tx::load_table`: one with no index, six with one index each
 //! (an INTEGER column with and without a prefix, a TEXT column of distinct leads with
 //! and without, and a TEXT column whose values share their first 8 bytes with and
@@ -23,8 +23,8 @@
 
 use std::time::{Duration, Instant};
 
-use db::magoi::{LocalConfig, Magoi, TreeCaps};
-use db::model::tables::{self, Column, Db, Index, LEASE_IDS, TableDef, Type, Value};
+use magoidb::engine::{Engine, LocalConfig, TreeCaps};
+use magoidb::model::tables::{self, Column, Db, Index, LEASE_IDS, TableDef, Type, Value};
 
 use crate::Result;
 use crate::clients::{Rng, Sample};
@@ -122,7 +122,7 @@ pub(crate) fn tables_scenario(options: &Options) -> Result<()> {
         .unwrap_or_else(|| vec![10_000, 100_000, 1_000_000]);
     let ops = options.ops.unwrap_or(400);
     let limit = options.seconds(5.0);
-    let budget = db::magoi::Settings::default().tree_memory_budget;
+    let budget = magoidb::engine::Settings::default().tree_memory_budget;
     println!();
     println!(
         "== tables: {} KiB leaves, a tree memory budget of {} MiB, a block client cache of \
@@ -130,7 +130,7 @@ pub(crate) fn tables_scenario(options: &Options) -> Result<()> {
          transactions) or {:.0} s",
         TreeCaps::DEFAULT.max_leaf_size >> 10,
         budget >> 20,
-        db::magoi::ClientConfig::default().cache_budget >> 20,
+        magoidb::engine::ClientConfig::default().cache_budget >> 20,
         ops / 4,
         limit.as_secs_f64()
     );
@@ -146,7 +146,7 @@ fn run_size(options: &Options, n: u64, ops: usize, limit: Duration, budget: usiz
         .join(format!("db-tables-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut config = LocalConfig {
-        registry: db::model::registry(),
+        registry: magoidb::model::registry(),
         ..options.local_config()
     };
     config.settings.tree_memory_budget = budget;
@@ -156,11 +156,11 @@ fn run_size(options: &Options, n: u64, ops: usize, limit: Duration, budget: usiz
     config.partition_server.sync_log = options.sync;
     config.lookup.sync_journal = options.sync;
     let result = (|| {
-        let magoi = Magoi::local(&dir, config).map_err(|e| format!("starting: {e}"))?;
-        magoi
+        let engine = Engine::local(&dir, config).map_err(|e| format!("starting: {e}"))?;
+        engine
             .create_partition("bench", tables::KIND, TreeCaps::DEFAULT)
             .map_err(|e| format!("creating the partition: {e}"))?;
-        let partition = magoi
+        let partition = engine
             .partition("bench")
             .map_err(|e| format!("opening the partition: {e}"))?;
         let db = Db::new(&partition).map_err(|e| e.to_string())?;

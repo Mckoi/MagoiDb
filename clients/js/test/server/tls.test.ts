@@ -1,4 +1,4 @@
-/** TLS against `dbserver` with the tests' certificates. */
+/** TLS against `magoidb-server` with the tests' certificates. */
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

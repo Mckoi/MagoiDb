@@ -8,15 +8,15 @@
 
 use super::support::{Sim, assert_invalid, assert_name, assert_unsupported, at, first, query};
 use super::support::{query_with, run, setup_tables};
-use crate::magoi::Magoi;
+use crate::engine::Engine;
 use crate::model::tables::{Collations, Db, Tx, Type, Value};
 use crate::sql::{self, Error, MAX_TEXT, NameError, Params, Span};
 use crate::test_support::SimCluster;
 
 /// A transaction with `one`, a table of one row, `none`, a table of none, and `t`, a
 /// table of three rows with a column of each type, NULLs in the third.
-fn setup(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
-    let (c, magoi, db) = setup_tables(name);
+fn setup(name: &str) -> (SimCluster, Engine<Sim>, Db<Sim>) {
+    let (c, engine, db) = setup_tables(name);
     let mut tx = db.begin().unwrap();
     for text in [
         "CREATE TABLE one (i INTEGER)",
@@ -31,7 +31,7 @@ fn setup(name: &str) -> (SimCluster, Magoi<Sim>, Db<Sim>) {
         run(&mut tx, text).unwrap_or_else(|err| panic!("{text}: {err:?}"));
     }
     tx.commit().unwrap();
-    (c, magoi, db)
+    (c, engine, db)
 }
 
 /// The value of `expr` on the one row of `one`.

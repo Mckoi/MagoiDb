@@ -6,7 +6,7 @@ use std::ops::{Bound, RangeBounds};
 
 use super::fixed_list::encode;
 use super::{Error, FixedIter, FixedList, FixedWidth, Search};
-use crate::magoi::{Edit, RecordKey, Snapshot};
+use crate::engine::{Edit, RecordKey, Snapshot};
 
 /// A list of fixed-width elements kept in `T`'s order. It keeps duplicates, in the
 /// order they came.

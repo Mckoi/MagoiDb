@@ -9,15 +9,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use db::block_server::{BlockServer, BlockServerConfig};
-use db::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig, ClusterBlockStore};
-use db::lookup::LookupService;
-use db::partition::{
+use magoidb::block_server::{BlockServer, BlockServerConfig};
+use magoidb::block_store::{
+    BlockKey, BlockStore, BlockStoreError, ClientConfig, ClusterBlockStore,
+};
+use magoidb::lookup::LookupService;
+use magoidb::partition::{
     LocalHost, PartitionClient, PartitionClientConfig, PartitionServer, PartitionServerConfig,
 };
-use db::service::{RunCounters, RunSettings, RunStats};
-use db::transport::{Endpoint, LocalEndpoint, LocalNetwork};
-use db::wire::{AllocId, BlockState, Message, NodeId, decode_frame, encode_frame};
+use magoidb::service::{RunCounters, RunSettings, RunStats};
+use magoidb::transport::{Endpoint, LocalEndpoint, LocalNetwork};
+use magoidb::wire::{AllocId, BlockState, Message, NodeId, decode_frame, encode_frame};
 
 use crate::Result;
 use crate::options::Options;
@@ -140,7 +142,7 @@ impl Cluster {
                     id,
                     NodeId::LOOKUP,
                     host.clone(),
-                    db::model::registry(),
+                    magoidb::model::registry(),
                 )
                 .map_err(|e| io(&name, e))?;
                 cluster.add(&name, id, server);
@@ -150,7 +152,7 @@ impl Cluster {
         Ok(cluster)
     }
 
-    fn add<S: db::service::Service + Send + 'static>(&mut self, name: &str, id: NodeId, s: S) {
+    fn add<S: magoidb::service::Service + Send + 'static>(&mut self, name: &str, id: NodeId, s: S) {
         let stats = RunStats::new();
         let settings = RunSettings {
             stats: Some(stats.clone()),

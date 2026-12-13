@@ -8,7 +8,7 @@ use std::ops::{Bound, RangeBounds};
 
 use super::codec::{Reader, edit};
 use super::{Error, FixedWidth};
-use crate::magoi::{BlockStore, Edit, RecordKey, Snapshot};
+use crate::engine::{BlockStore, Edit, RecordKey, Snapshot};
 
 /// The most bytes a search leaves to finish in memory, and the most an iterator reads
 /// at once.
