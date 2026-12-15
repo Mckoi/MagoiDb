@@ -15,6 +15,10 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 # Named directly for PBKDF2 and secure random bytes; `rustls` builds it anyway.
 ring = "0.17"
 
+# Backtraces keep their line numbers; full debug info takes a lot of disk space in target/.
+[profile.dev]
+debug = "line-tables-only"
+
 # A login's 600,000 rounds take seconds with no optimisation.
 [profile.dev.package.ring]
 opt-level = 3

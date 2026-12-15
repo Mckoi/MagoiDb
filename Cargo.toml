@@ -12,3 +12,7 @@ default-run = "load"
 
 [dependencies]
 sqlparse = { path = "sqlparse" }
+
+# Backtraces keep their line numbers; full debug info takes a lot of disk space in target/.
+[profile.dev]
+debug = "line-tables-only"
