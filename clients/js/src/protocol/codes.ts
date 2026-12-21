@@ -18,6 +18,7 @@ export const codes = {
   DatabaseExists: 203,
   NoProfile: 204,
   BadName: 205,
+  LastAdministrator: 206,
 
   // 3xx: the statement.
   Parse: 300,

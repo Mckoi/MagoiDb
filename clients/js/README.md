@@ -496,6 +496,10 @@ await conn.admin.dropProfile('bob');
 await conn.close();
 ```
 
+`putProfile` sets both flags each time: `admin` defaults to `false` and `enabled` to `true`. To change an administrator's password, pass `admin: true` as well.
+
+The server always keeps one enabled administrator. Dropping, disabling, or demoting the last one fails with a `LastAdministrator` error and changes nothing.
+
 ## Limits
 
 Default limits enforced by `magoidb-server` and `magoidb` (negotiated limits are available at runtime on `conn.limits`):

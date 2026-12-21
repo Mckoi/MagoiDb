@@ -62,6 +62,17 @@ test("each refused to a profile that is no administrator's", async () => {
   await bob.close();
 });
 
+test('the last enabled administrator is neither dropped, disabled nor made an ordinary profile', async () => {
+  const last = (err: unknown) => err instanceof DbError && err.code === 'LastAdministrator' && !err.retry;
+  await assert.rejects(root.admin.dropProfile('root'), last);
+  await assert.rejects(root.admin.putProfile('root', { admin: true, enabled: false }), last);
+  await assert.rejects(root.admin.putProfile('root'), last);
+  assert.deepEqual(
+    (await root.admin.listProfiles()).find((p) => p.name === 'root'),
+    { name: 'root', admin: true, enabled: true },
+  );
+});
+
 test('stop: a Goodbye follows once the server stops', async () => {
   const other = await server.connect();
   await root.admin.stop();

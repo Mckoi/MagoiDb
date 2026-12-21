@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::support::{ADMIN, PASSWORD, Served, code, config, serve, system, until};
 use crate::client::{Client, Error};
+use crate::profiles;
 use crate::protocol::{Answer, Code, Execute, Part, ProfileInfo, Request, VERSION, Value};
 
 /// Makes the profile `name`, its password its name, or changes it.
@@ -199,6 +200,137 @@ fn a_profile_is_put_dropped_and_listed() {
     client.ask(0, &drop).unwrap();
     assert_eq!(code(client.ask(0, &drop)), (Code::NoProfile, false));
     assert_eq!(client.profiles().unwrap().len(), 1);
+}
+
+/// The changes that make `name` no enabled administrator: dropped, disabled, made an ordinary
+/// profile, and both at once, with a new password and without.
+fn endings(name: &str) -> Vec<Request> {
+    let mut endings = vec![Request::DropProfile { name: name.into() }];
+    for (admin, enabled) in [(true, false), (false, true), (false, false)] {
+        for password in [None, Some("another".to_string())] {
+            endings.push(Request::PutProfile {
+                name: name.into(),
+                password,
+                admin,
+                enabled,
+            });
+        }
+    }
+    endings
+}
+
+/// Every way to be rid of the only one, its own request, changes nothing: not its password
+/// either. Neither a disabled administrator nor an ordinary profile counts as another.
+#[test]
+fn the_last_administrator_stays() {
+    let served = serve("last");
+    let mut client = served.client();
+    put(&mut client, "ann", true, false);
+    put(&mut client, "bob", false, true);
+    let before = client.profiles().unwrap();
+    for request in endings(ADMIN) {
+        let refused = client.ask(0, &request);
+        assert_eq!(
+            code(refused),
+            (Code::LastAdministrator, false),
+            "{request:?}"
+        );
+        assert_eq!(client.profiles().unwrap(), before, "{request:?}");
+        served.client();
+    }
+    // Its password is its own to change, and the others are anyone's.
+    put(&mut client, ADMIN, true, true);
+    login(&served, ADMIN, ADMIN).unwrap();
+    put(&mut client, "ann", false, false);
+    for name in ["ann", "bob"] {
+        let name = name.into();
+        client.ask(0, &Request::DropProfile { name }).unwrap();
+    }
+}
+
+/// With another there, each way is taken, and the other is then the last.
+#[test]
+fn an_administrator_goes_while_another_stays() {
+    let served = serve("another");
+    let mut client = served.client();
+    for request in endings("ann") {
+        put(&mut client, "ann", true, true);
+        client.ask(0, &request).unwrap();
+        let name = ADMIN.into();
+        let refused = client.ask(0, &Request::DropProfile { name });
+        assert_eq!(
+            code(refused),
+            (Code::LastAdministrator, false),
+            "{request:?}"
+        );
+    }
+    // The one that stays keeps its password.
+    served.client();
+}
+
+/// Two transactions that each drop an administrator, having seen the other's there: the second
+/// to commit is refused, and finds it is the last when it is run again.
+#[test]
+fn two_administrators_dropped_at_once_conflict() {
+    let served = serve("conflict");
+    let mut client = served.client();
+    put(&mut client, "ann", true, true);
+    let db = served.server().inner.database("_server").unwrap();
+    let mut first = db.begin().unwrap();
+    let mut second = db.begin().unwrap();
+    profiles::remove(&mut first, "ann").unwrap().unwrap();
+    profiles::remove(&mut second, ADMIN).unwrap().unwrap();
+    first.commit().unwrap();
+    let Err(magoidb::engine::Error::Rejected { reason, .. }) = second.commit() else {
+        panic!("both were dropped");
+    };
+    assert!(magoidb::model::tables::worth_another_attempt(&reason));
+    let mut again = db.begin().unwrap();
+    let refused = profiles::remove(&mut again, ADMIN).unwrap().unwrap_err();
+    assert_eq!(refused.code, Code::LastAdministrator);
+}
+
+/// The same by requests, each administrator ending the others' at the same moment, in every
+/// way: at least one is left each time.
+#[test]
+fn administrators_ending_each_other_leave_one() {
+    let served = serve("each-other");
+    let names = ["ann", "bob", "eve"];
+    let profiles = &served.server().inner.profiles;
+    for round in 0..endings("").len() * 3 {
+        for name in names {
+            profiles.put(name, Some(name), true, true).unwrap();
+        }
+        // The three are all there are.
+        profiles.remove(ADMIN).map_or_else(
+            |failure| assert_eq!(failure.code, Code::NoProfile),
+            |()| assert_eq!(round, 0),
+        );
+        let start = std::sync::Barrier::new(names.len());
+        std::thread::scope(|scope| {
+            for (n, name) in names.into_iter().enumerate() {
+                let (served, start) = (&served, &start);
+                scope.spawn(move || {
+                    let mut client = login(served, name, name).unwrap();
+                    let other = names[(n + 1) % names.len()];
+                    let request = endings(other).swap_remove(round % endings(other).len());
+                    start.wait();
+                    match client.ask(0, &request) {
+                        Ok(answer) => assert_eq!(answer, Answer::Ok),
+                        // The last, or no administrator's request any more.
+                        refused => {
+                            let (code, _) = code(refused);
+                            let allowed = [Code::LastAdministrator, Code::NotAllowed];
+                            assert!(allowed.contains(&code), "{code:?}");
+                        }
+                    }
+                });
+            }
+        });
+        let left = profiles.list().unwrap();
+        let left = left.iter().filter(|p| p.admin && p.enabled).count();
+        assert!(left > 0, "round {round}");
+    }
 }
 
 /// A message out of its place, another version, and something that is no client at all.

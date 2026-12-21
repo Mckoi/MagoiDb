@@ -39,6 +39,8 @@ codes! {
     NoProfile = 204,
     /// A name or a password that cannot be one.
     BadName = 205,
+    /// A change that would leave no enabled administrator. Nothing was changed.
+    LastAdministrator = 206,
 
     // 3xx: the statement.
     Parse = 300,

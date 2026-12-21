@@ -29,12 +29,16 @@ export class Admin {
     await this.#conn._ask(null, messages.createDatabase(name), 'Ok');
   }
 
-  /** Makes a profile, or changes one there is. */
+  /**
+   * Makes a profile, or changes one there is: `admin` left out is false, and `enabled` true. Refused,
+   * `LastAdministrator`, where it would leave no enabled administrator.
+   */
   async putProfile(name: string, options: ProfileOptions = {}): Promise<void> {
     const frame = messages.putProfile(name, options.password, options.admin ?? false, options.enabled ?? true);
     await this.#conn._ask(null, frame, 'Ok');
   }
 
+  /** Drops a profile. Refused, `LastAdministrator`, where it is the last enabled administrator. */
   async dropProfile(name: string): Promise<void> {
     await this.#conn._ask(null, messages.dropProfile(name), 'Ok');
   }

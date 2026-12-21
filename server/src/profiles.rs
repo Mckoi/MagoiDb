@@ -207,7 +207,8 @@ impl<C: Connector> Profiles<C> {
         result
     }
 
-    /// Makes the profile `name`, or changes it: its password kept where none is given.
+    /// Makes the profile `name`, or changes it: its password kept where none is given. Refused
+    /// where it would leave no enabled administrator ([`keeps_an_administrator`]).
     pub(crate) fn put(
         &self,
         name: &str,
@@ -242,13 +243,21 @@ impl<C: Connector> Profiles<C> {
             let name = Value::text(name);
             let there = run(tx, "SELECT 1 FROM profiles WHERE name = ?", [name.clone()])?;
             let [admin, enabled] = flags.clone();
+            if there.is_empty() && kept.is_none() {
+                return Ok(Err(Failure::new(
+                    Code::BadName,
+                    "a new profile needs a password",
+                )));
+            }
+            if flags != [Value::Boolean(true), Value::Boolean(true)]
+                && !keeps_an_administrator(tx, &name)?
+            {
+                return Ok(Err(last_administrator()));
+            }
             let Some((salt, hash)) = &kept else {
-                if there.is_empty() {
-                    return Ok(false);
-                }
                 let update = "UPDATE profiles SET admin = ?2, enabled = ?3 WHERE name = ?1";
                 run(tx, update, [name, admin, enabled])?;
-                return Ok(true);
+                return Ok(Ok(()));
             };
             let write = match there.is_empty() {
                 true => "INSERT INTO profiles VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -260,33 +269,16 @@ impl<C: Connector> Profiles<C> {
             let iterations = Value::Integer(i64::from(self.iterations.get()));
             let (salt, hash) = (Value::blob(*salt), Value::blob(*hash));
             run(tx, write, [name, salt, iterations, hash, admin, enabled])?;
-            Ok(true)
+            Ok(Ok(()))
         });
-        match written {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Failure::new(
-                Code::BadName,
-                "a new profile needs a password",
-            )),
-            Err(err) => Err(failures::below(&err)),
-        }
+        written.unwrap_or_else(|err| Err(failures::below(&err)))
     }
 
+    /// Drops the profile `name`. Refused where it would leave no enabled administrator
+    /// ([`keeps_an_administrator`]).
     pub(crate) fn remove(&self, name: &str) -> Result<(), Failure> {
-        let removed = self.write(|tx| {
-            let name = || [Value::text(name)];
-            let there = run(tx, "SELECT 1 FROM profiles WHERE name = ?", name())?;
-            run(tx, "DELETE FROM profiles WHERE name = ?", name())?;
-            Ok(!there.is_empty())
-        });
-        match removed {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(Failure::new(
-                Code::NoProfile,
-                format!("no profile {name:?}"),
-            )),
-            Err(err) => Err(failures::below(&err)),
-        }
+        self.write(|tx| remove(tx, name))
+            .unwrap_or_else(|err| Err(failures::below(&err)))
     }
 
     pub(crate) fn list(&self) -> Result<Vec<ProfileInfo>, Failure> {
@@ -310,6 +302,57 @@ pub fn put_admin<C: Connector>(
     let iterations = NonZeroU32::new(ITERATIONS).expect("not zero");
     let profiles = Profiles::open(engine, iterations).map_err(|err| failures::below(&err))?;
     profiles.put(name, Some(password), true, true)
+}
+
+/// Drops the profile `name` in `tx`, or says why not, nothing written.
+pub(crate) fn remove<C: Connector>(
+    tx: &mut Tx<C>,
+    name: &str,
+) -> Result<Result<(), Failure>, engine::Error> {
+    let key = Value::text(name);
+    let there = run(tx, "SELECT 1 FROM profiles WHERE name = ?", [key.clone()])?;
+    if there.is_empty() {
+        let text = format!("no profile {name:?}");
+        return Ok(Err(Failure::new(Code::NoProfile, text)));
+    }
+    if !keeps_an_administrator(tx, &key)? {
+        return Ok(Err(last_administrator()));
+    }
+    run(tx, "DELETE FROM profiles WHERE name = ?", [key])?;
+    Ok(Ok(()))
+}
+
+/// Whether an enabled administrator is left once `name` is none, which `tx` is about to make
+/// it. Where `name` is one now, the one that is left is written again as it is: two of these at
+/// once are changes to different rows, which would merge, each having seen the other's there.
+/// So each writes a row it leans on, and the second to commit conflicts and is run again.
+fn keeps_an_administrator<C: Connector>(
+    tx: &mut Tx<C>,
+    name: &Value,
+) -> Result<bool, engine::Error> {
+    let is_one = "SELECT 1 FROM profiles WHERE name = ? AND admin AND enabled";
+    if run(tx, is_one, [name.clone()])?.is_empty() {
+        return Ok(true);
+    }
+    let another = "SELECT name FROM profiles WHERE name <> ? AND admin AND enabled \
+         ORDER BY name LIMIT 1";
+    let Some(another) = run(tx, another, [name.clone()])?
+        .pop()
+        .and_then(|mut r| r.pop())
+    else {
+        return Ok(false);
+    };
+    let again = "UPDATE profiles SET enabled = TRUE WHERE name = ?";
+    run(tx, again, [another])?;
+    Ok(true)
+}
+
+fn last_administrator() -> Failure {
+    Failure::new(
+        Code::LastAdministrator,
+        "the last enabled administrator: make another before it is dropped, disabled or made \
+         an ordinary profile",
+    )
 }
 
 /// The rows `sql`, a statement of this module's, gives in `tx`.

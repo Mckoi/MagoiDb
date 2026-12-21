@@ -41,11 +41,10 @@ step, 5 December 2026, reviewed and validated; section 1), and a select item's s
 rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
 2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
-in. One
-item is required in the near term, the SQL server's guard of its last administrator (section 2);
-every other is for the user to take up or leave. Sections 1 and 3 are a
+in. Nothing
+is scheduled (section 2): each item is for the user to take up or leave. Sections 1 and 3 are a
 record, of the plans built and of the user's decisions, and hold nothing open; what is left is in
-sections 2, 4, 5, 7 and 8. Read `AGENTS.md` first for the architecture
+sections 4, 5, 7 and 8. Read `AGENTS.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
 ## 1. Plans built, a record
@@ -510,26 +509,10 @@ later (section 5 below).
 
 ## 2. To do now
 
-**The SQL server keeps its last administrator** (required in the near term; the user, 21 December
-2026). Not built. Today the server lets an administrator drop the only enabled administrator's
-profile, disable it, or change it to an ordinary one (`put-profile` without `--admin`), their own
-included. After that nobody can run an administrator's request, `stop` among them, and the only way
-back is to end the process and run `magoidb-server profile DIR NAME`. Found on 21 December 2026 by
-dropping the only one, while the operator's guide was rewritten.
-
-- **What is required:** a `DropProfile` or a `PutProfile` that would leave no profile both an
-  administrator and enabled is refused, with an error that says why, and changes nothing. A disabled
-  administrator does not count.
-- **Where:** `Profiles::put` and `Profiles::remove` (`server/src/profiles.rs`), so that every client
-  is held to it and not the command line alone. `profiles::put_admin`, the way back, always writes an
-  enabled administrator and is not affected.
-- **Two at once:** the check belongs in the transaction that writes, but that may not be enough. Two
-  administrators dropped at the same moment are changes to different rows, which `tables` can merge,
-  each having seen the other still there. The writes need to be made one at a time, or to conflict.
-- **With it:** a code for the refusal, which goes in `server/src/protocol/code.rs`,
-  `docs/client-implementors/sql-protocol.md` and the JavaScript library (`.claude/rules/server.md`);
-  "Lost administrator access" in `docs/operators/sql-server.md`, which describes today's behaviour;
-  and tests of a drop, a disabling, a demotion, a disabled second administrator and two at once.
+**The SQL server keeps its last administrator** (the user, 21 December 2026): **built the same day**.
+A `DropProfile` or a `PutProfile` that would leave no enabled administrator is refused,
+`LastAdministrator` (206), and changes nothing; two at once conflict, by a row each writes of the
+administrator that stays (`keeps_an_administrator`, `server/src/profiles.rs`).
 
 No plan is scheduled. The last plan built, `docs/js-client-plan.md` (section 1), the JavaScript
 library for the SQL server, leaves what is in section 5, "The SQL server", beside what the server

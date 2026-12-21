@@ -74,7 +74,14 @@ root, an administrator
 
 ### Lost administrator access
 
-The server does not stop you from deleting, disabling, or demoting its last administrator. After that no `admin` command works, `stop` included. To recover from this, or from a lost password, end the server's process and run:
+The server always keeps one enabled administrator. Deleting, disabling, or demoting the last one is refused and changes nothing:
+
+```text
+$ echo secret | magoidb-server admin 127.0.0.1:5480 --as root drop-profile root
+error: asking: the last enabled administrator: make another before it is dropped, disabled or made an ordinary profile (LastAdministrator)
+```
+
+A disabled administrator does not count as another. If the password is lost, end the server's process and run:
 
 ```text
 $ echo secret | magoidb-server profile data root

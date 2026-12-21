@@ -320,6 +320,7 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 | 203 | `DatabaseExists` | `CreateDatabase` name is already occupied by a non-database partition. |
 | 204 | `NoProfile` | Referenced profile does not exist. |
 | 205 | `BadName` | Invalid database name, profile name, or password. |
+| 206 | `LastAdministrator` | `PutProfile` or `DropProfile` would leave no enabled administrator. Nothing was changed. |
 
 ### 3xx — SQL Statements and Constraints
 
