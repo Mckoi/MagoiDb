@@ -1,5 +1,5 @@
 //! The operator's tool: what shape a system's directory records, and a reshape of a
-//! stopped system into a new directory (`docs/operations.md`).
+//! stopped system into a new directory (`docs/operators/operations.md`).
 //!
 //! ```text
 //! admin shape DIR

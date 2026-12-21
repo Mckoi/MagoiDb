@@ -3,7 +3,7 @@
 //! A *shape* is four numbers: block servers, partition servers, copies of each block
 //! and members of each partition. [`Engine::local`](super::Engine::local) writes the
 //! shape file, `magoi.shape`, in a directory it makes a system in, and refuses a
-//! config whose shape is not the file's. A reshape (`docs/operations.md`) writes it as
+//! config whose shape is not the file's. A reshape (`docs/operators/operations.md`) writes it as
 //! the last thing it does to its target.
 //!
 //! ```text
@@ -183,7 +183,7 @@ pub(crate) fn settle(dir: &Path, wanted: Shape) -> io::Result<()> {
             format!(
                 "{} was made as a system of {recorded}, and the config asks for {wanted}: \
                  start it with the shape it was made with, or reshape it \
-                 (docs/operations.md)",
+                 (docs/operators/operations.md)",
                 dir.display()
             ),
         )),
@@ -192,7 +192,7 @@ pub(crate) fn settle(dir: &Path, wanted: Shape) -> io::Result<()> {
             format!(
                 "{} holds a system and no shape file ({SHAPE_FILE}): a system made before \
                  shape files, or the target of a reshape that did not finish \
-                 (docs/operations.md)",
+                 (docs/operators/operations.md)",
                 dir.display()
             ),
         )),

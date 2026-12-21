@@ -3,11 +3,12 @@ paths:
   - "server/**"
   - "docs/sql-server-plan.md"
   - "docs/client-implementors/sql-protocol.md"
+  - "docs/operators/sql-server.md"
 ---
 
 # The SQL server (`server/`, `docs/sql-server-plan.md`)
 
-`magoidb-server`, a TCP server for SQL clients over `magoidb::sql`, built whole. `docs/client-implementors/sql-protocol.md` is what a client speaks, for whoever writes one, and `docs/operations.md`, section 10, how it is run. The plan's Implementation notes give each step's report, its gates, the user's decisions and the deliberate breaks.
+`magoidb-server`, a TCP server for SQL clients over `magoidb::sql`, built whole. `docs/client-implementors/sql-protocol.md` is what a client speaks, for whoever writes one, and `docs/operators/sql-server.md` how it is run. The plan's Implementation notes give each step's report, its gates, the user's decisions and the deliberate breaks.
 
 - **A workspace and a lock file of its own** (gate 1): as a member of the root's workspace its dependencies would have to be found before the root could be built, offline too. So its commands run in `server/` (`cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`), and **the root's tests do not build it**: after a change to a public item of `magoidb::sql`, `magoidb::model` or `magoidb::engine`, build it too (an exhaustive `match` on `tables::Value`, `sql::Error` or `engine::Error` is there).
 - It may take `rustls` and `ring` (the user's decision); `magoidb` and `sqlparse` keep no dependencies. It names `magoidb::sql`, `magoidb::model` and `magoidb::engine` alone. It is an application, not a `Service`: it blocks and reads the clock.

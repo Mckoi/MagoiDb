@@ -13,8 +13,10 @@
 //! - **The read**: the `WHERE` picks an index as any `WHERE` does, and its ids are
 //!   read in row id order, [`Ids::Sorted`], so that what depends on the order rows
 //!   arrive in (a group's first row, a REAL `sum`, the row a `DISTINCT` keeps) is the
-//!   same by any access. Nothing of the tail reaches the read: no index is picked for
-//!   an order, and the read never stops early.
+//!   same by any access. Nothing of the tail reaches that read. An aggregate query
+//!   of one table may be read otherwise, to the same rows: with a `GROUP BY`, in its keys'
+//!   order, stopping at the window's end (`conditions::groups_read`), or by hops along an
+//!   index ([`hops`]); with none, answered from an index ([`answered`]).
 
 use super::query::Tree;
 use super::{

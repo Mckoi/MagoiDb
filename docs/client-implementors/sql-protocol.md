@@ -2,7 +2,7 @@
 
 This document specifies the binary TCP wire protocol spoken between `magoidb-server` and custom SQL clients in any language.
 
-- **Server setup and operations:** `docs/operations.md`
+- **Server setup and operations:** `docs/operators/sql-server.md`
 - **Supported SQL dialect:** `docs/client/sql.md`
 - **Design rationale:** `docs/sql-server-plan.md`
 - **Reference code:** `server/src/protocol.rs` and `server/src/protocol/` (wire codec and types); `server/src/client.rs` (reference client)

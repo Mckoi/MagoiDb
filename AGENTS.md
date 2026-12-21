@@ -12,11 +12,11 @@ An experimental project for exploring data structures suited to database storage
 
 Nothing is deployed, so compatibility between versions is not kept (the user, 19 November 2026): a file format, wire message or encoding is changed in place, with no reader for the old one and no migration.
 
-A system runs in one process in a *shape*: block servers, partition servers, copies of each block and members of each partition (`magoidb::engine::Shape`). `LocalConfig::default()` is three of each, `LocalConfig::single()` one of each; a directory records its shape in `magoi.shape`, and only a reshape of the stopped system into a new directory (`admin reshape`, `docs/operations.md`) changes it.
+A system runs in one process in a *shape*: block servers, partition servers, copies of each block and members of each partition (`magoidb::engine::Shape`). `LocalConfig::default()` is three of each, `LocalConfig::single()` one of each; a directory records its shape in `magoi.shape`, and only a reshape of the stopped system into a new directory (`admin reshape`, `docs/operators/operations.md`) changes it.
 
 ## Five kinds of work
 
-- **Working on the database itself** (its services, data structures, tests and plans): this file, then the plan in `docs/` for the area. Running a system (its shape, backups, promoting and demoting): `docs/operations.md`, the operator's document, which is not part of the client guide.
+- **Working on the database itself** (its services, data structures, tests and plans): this file, then the plan in `docs/` for the area. Running a system (its shape, backups, promoting and demoting): `docs/operators/operations.md`, and the SQL server: `docs/operators/sql-server.md`. They are the operator's documents, which are not part of the client guide.
 - **Writing a data model**: a partition type with its own API and merge function, built on the model library `magoidb::model` (`src/model.rs`, `src/model/`), with `magoidb::model::named` as the worked example. Read `docs/client/merge-functions.md` (writing a model with the library), then `.claude/rules/model.md` and the rustdoc in `src/model/`. A model owns its key layout and its rules; nothing below it checks a key or runs a transaction again. `docs/data-model-plan.md` is the design, and its Implementation notes say where the code departs from it.
 - **Writing a client of the SQL server**, in any language: `docs/client-implementors/sql-protocol.md`, which stands on its own, and the vectors in `server/vectors/`. That directory is for implementors of clients; the guide in `docs/client/` is for application code.
 - **Writing JavaScript application code** that uses the database through the SQL server, on Node: `clients/js/README.md` alone, the guide of the library `magoidb` (`clients/js/`), which stands on its own. Working on the library itself: `.claude/rules/js-client.md` and `docs/js-client-plan.md`.
@@ -53,7 +53,7 @@ cargo fmt --check
 The server is a workspace of its own, which none of these build. In `server/`:
 
 ```bash
-cargo run --release -- DIR          # serves SQL on the system in DIR over TCP (docs/operations.md, section 10)
+cargo run --release -- DIR          # serves SQL on the system in DIR over TCP (docs/operators/sql-server.md)
 cargo test                          # and clippy and fmt, as above
 ```
 
@@ -74,7 +74,7 @@ Each area has a description in a file of its own under `.claude/rules/`, which C
 - `.claude/rules/btree.md`: Record B*-tree (`src/btree.rs`, `docs/btree-plan.md`)
 - `.claude/rules/block-services.md`: Block services (`wire`, `transport`, `service`, `host`, `block_server`, `lookup`, `block_store/cluster.rs`, `test_support`, `cluster_tests`; `docs/block-services-plan.md`)
 - `.claude/rules/partition.md`: Partition service (`src/partition.rs`, `docs/partition-service-plan.md`)
-- `.claude/rules/engine.md`: Client API, the tree transaction, shapes and the reshape (`src/engine.rs`, `src/bin/admin.rs`, `docs/client-api-plan.md`, `docs/operations.md`)
+- `.claude/rules/engine.md`: Client API, the tree transaction, shapes and the reshape (`src/engine.rs`, `src/bin/admin.rs`, `docs/client-api-plan.md`, `docs/operators/operations.md`)
 - `.claude/rules/model.md`: Data models (`src/model.rs`, `docs/data-model-plan.md`)
 - `.claude/rules/tables.md`: The table model (`src/model/tables.rs`, `docs/table-model-plan.md`)
 - `.claude/rules/sql.md`: The SQL layer (`src/sql.rs`, `src/bin/sql.rs`, `docs/sql-layer-plan.md`, `docs/sql-expressions-plan.md`, `docs/index-picking-plan.md`, `docs/sql-writes-plan.md`, `docs/sql-order-limit-plan.md`, `docs/sql-functions-plan.md`, `docs/sql-aggregates-plan.md`, `docs/sql-joins-plan.md`, `docs/sql-subqueries-plan.md`, `docs/sql-quantified-plan.md`, `docs/sql-row-values-plan.md`, `docs/sql-union-plan.md`, `docs/sql-explain-plan.md`, `docs/sql-conditions-plan.md`, `docs/sql-planner-form-plan.md`, `docs/sql-proofs-plan.md`, `docs/sql-from-merge-plan.md`, `docs/sql-estimate-plan.md`, `docs/sql-counts-plan.md`, `docs/sql-statistics-plan.md`, `docs/sql-subquery-joins-plan.md`, `docs/sql-heuristics-plan.md`, `docs/sql-ordered-reads-plan.md`, `docs/sql-rule14-items-plan.md`, `docs/sql-new-reads-plan.md`, `docs/sql-alter-table-plan.md`, `docs/sql-stop-plan.md`, `docs/sql-filter-order-plan.md`)

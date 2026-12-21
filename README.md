@@ -184,7 +184,7 @@ Key architectural invariants:
 | `sqltests/` | Declarative SQL test suite (`*.sqltest`) covering grammar, expressions, joins, subqueries, indexes, `EXPLAIN`, writes, and transactions. |
 | `server/` | Standalone workspace for the optional TCP SQL server (`magoidb-server`, using `rustls` and `ring`), protocol codec, reference Rust client, and canonical wire test vectors (`server/vectors/`). |
 | `clients/js/` | Standalone Node.js/TypeScript client binding (`magoidb`) for `magoidb-server`. |
-| `docs/` | Client guides (`docs/client/`), operations manual (`docs/operations.md`), wire protocol spec (`docs/client-implementors/`), and design plans. |
+| `docs/` | Client guides (`docs/client/`), operator guides (`docs/operators/`), wire protocol spec (`docs/client-implementors/`), and design plans. |
 
 ---
 
@@ -316,7 +316,8 @@ Beyond being an experimental system with no on-disk or wire backward compatibili
   - [Table Model (`magoidb::model::tables`)](docs/client/tables.md)
   - [SQL Dialect & Query Planner Reference (`magoidb::sql`)](docs/client/sql.md)
 - **Operations & Networking**
-  - [Operations Guide: Shapes, Backups, Reshaping & `magoidb-server`](docs/operations.md)
+  - [Operator Guide: Shapes, Backups & Reshaping](docs/operators/operations.md)
+  - [Operator Guide: Running `magoidb-server`](docs/operators/sql-server.md)
   - [SQL Wire Protocol Specification](docs/client-implementors/sql-protocol.md) & [Test Vectors](server/vectors/)
   - [Node.js Client Guide (`magoidb`)](clients/js/README.md)
 - **Internals**

@@ -260,7 +260,7 @@ impl Engine<LocalConnector> {
     /// The directory records the [`Shape`] it was made with, in its file `magoi.shape`,
     /// written before any service starts in a directory that holds no system. A config
     /// of any other shape is refused, more servers included: only a reshape changes a
-    /// system's shape (`docs/operations.md`).
+    /// system's shape (`docs/operators/operations.md`).
     ///
     /// It returns once every server has registered with the lookup service. It holds a
     /// lock on `dir` while the system runs. Every failure is an [`Error::Io`]: a config

@@ -184,7 +184,7 @@ fn a_block_cut_back_by_a_power_loss_is_sealed() {
 }
 
 /// The only sealed copy of a block is damaged while the server is stopped. What
-/// happens is pinned here, and `docs/operations.md` describes it: the scrub sets the
+/// happens is pinned here, and `docs/operators/operations.md` describes it: the scrub sets the
 /// file aside as `.corrupt` and the server registers again without the block; the
 /// lookup service finds no live holder and seals the block again; the server has no
 /// file for it, makes an empty frozen one marked incomplete and reports its list as

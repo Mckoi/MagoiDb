@@ -1349,8 +1349,9 @@ fn tail_parts<'a>(
 /// subquery in `FROM`, every table of the reference). A plain query's read is then fitted
 /// to its keys and its window ([`order::access`]); the rows under a grouping or a `SELECT
 /// DISTINCT` are read in row id order, and nothing of the tail reaches the read
-/// (`docs/sql-aggregates-plan.md`), a `HAVING`'s conjuncts on a key first moved to the
-/// `WHERE`; and an arm `by_row_id` reads in row id order. Where it is `estimated`, or its
+/// (`docs/sql-aggregates-plan.md`), but for a grouping read in its keys' order, by hops or
+/// answered from an index (`plan/group.rs`), a `HAVING`'s conjuncts on a key first moved to
+/// the `WHERE`; and an arm `by_row_id` reads in row id order. Where it is `estimated`, or its
 /// grouping may be read by hops and is weighed (`group::hops_weighed`), its source's length is
 /// gathered (one `Tx::index_len`, or the length a test gives) and its plan holds its estimate (`docs/sql-estimate-plan.md`, section 5): where it runs `once`
 /// a statement, what its uncorrelated subqueries cost, once each, with it (section 7).

@@ -1,5 +1,5 @@
 //! Reshaping: a system of one whole shape made from a stopped system of another, in a
-//! new directory (`docs/single-server-plan.md`, section 8; `docs/operations.md`).
+//! new directory (`docs/single-server-plan.md`, section 8; `docs/operators/operations.md`).
 //!
 //! A reshape runs with the source stopped (it takes the source's lock), reads the
 //! source without changing it, and writes a new directory, which gets its shape file

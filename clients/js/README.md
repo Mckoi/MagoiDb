@@ -81,7 +81,7 @@ console.log(rtt >= 0); // true
 await conn.close();
 ```
 
-See [docs/operations.md](../../docs/operations.md) (section 10) for configuring TLS certificates on `magoidb-server`.
+See [docs/operators/sql-server.md](../../docs/operators/sql-server.md) (section 3) for configuring TLS certificates on `magoidb-server`.
 
 ### Connection Lifecycle
 
@@ -520,5 +520,5 @@ Default limits enforced by `magoidb-server` and `magoidb` (negotiated limits are
 ## Further Reading
 
 - [SQL dialect reference](../../docs/client/sql.md)
-- [Running and configuring `magoidb-server`](../../docs/operations.md)
+- [Running and configuring `magoidb-server`](../../docs/operators/sql-server.md)
 - [SQL wire protocol specification](../../docs/client-implementors/sql-protocol.md)

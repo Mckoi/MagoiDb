@@ -16,7 +16,8 @@
 //!   comparison settles it, under `UNION ALL` too.
 //! - **The tail**: the sort keys bound by a binder of no columns and one alias for each
 //!   result column, whose value is the column of the result row; the window as a
-//!   query's. Nothing of the tail reaches an arm.
+//!   query's. Under a `UNION ALL` alone it is carried into the arms where it may be
+//!   ([`tails`]); else nothing of it reaches an arm.
 
 use sqlparse::Span;
 use sqlparse::ast::{CompoundOp, Ident, Query, Select};

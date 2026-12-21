@@ -354,7 +354,7 @@ fn the_budget() {
         10,
     );
     assert_eq!((reads, column(&rows)), ((9, 0), vec![8]));
-    // The 10th would be: the read gives up after 9 and starts again on the sort path.
+    // The 10th would be: the read gives up after 9 and carries on by the sort path.
     let (reads, rows) = counted(
         &mut tx,
         "SELECT k FROM k WHERE f = 1 ORDER BY k LIMIT 2",

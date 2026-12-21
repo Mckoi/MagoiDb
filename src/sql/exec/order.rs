@@ -11,9 +11,11 @@
 //!   read stops once the window is full.
 //! - **The index path**: an index that holds the order, read in it (`InIndexOrder` or
 //!   `InReverseOrder`), each row by its id, stopping once the window is full. Under a
-//!   budget: past `n / factor` rows read by id, `n` the table's rows, it gives up and
-//!   starts again on the sort path, the same ranges read as `Ids::Sorted`, or the scan
-//!   for an index read whole.
+//!   budget: past `n / factor` rows read by id, `n` the table's rows, or past the plan's
+//!   own where it gives one, it gives up onto its fallback on the sort path: the read the
+//!   plan names, else the same ranges read as `Ids::Sorted`, or the scan for an index read
+//!   whole. Where the access says (`carry`), the fallback carries on ([`carried_on`]): the
+//!   rows taken are kept and the ids read are passed over; else it starts again.
 //!
 //! The sort itself, [`Held`], is apart from the read, so that an aggregate query and a
 //! `SELECT DISTINCT` (`exec/group.rs`) sort the rows they make by it.

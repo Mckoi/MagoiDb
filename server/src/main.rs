@@ -1,4 +1,5 @@
-//! The server as a program, and its operator's commands. `docs/operations.md` says how it is run.
+//! The server as a program, and its operator's commands. `docs/operators/sql-server.md` says how it
+//! is run.
 //!
 //! ```text
 //! magoidb-server DIR [--listen 127.0.0.1:5480] [--cert cert.pem --key key.pem]

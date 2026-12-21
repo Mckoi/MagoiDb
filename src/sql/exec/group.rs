@@ -1,7 +1,9 @@
 //! Running an aggregate query and a `SELECT DISTINCT` (`docs/sql-aggregates-plan.md`,
 //! section 12). Every row the `WHERE` keeps is read, in row id order whatever the
 //! access, since the planner asks an index for `Ids::Sorted`; nothing of the tail
-//! stops the read, but `LIMIT 0`, which reads nothing.
+//! stops the read, but `LIMIT 0`, which reads nothing. A grouping read in its keys' order
+//! (below), one read by hops and one answered from an index (`docs/sql-new-reads-plan.md`,
+//! sections 9 and 10) are read otherwise.
 //!
 //! **An aggregate query**: for each row kept, each key and then each aggregate's
 //! argument is evaluated, from left to right, and the row's group found by its keys, in

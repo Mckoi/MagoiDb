@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 6 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 21 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -41,11 +41,17 @@ step, 5 December 2026, reviewed and validated; section 1), and a select item's s
 rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
 2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
-in. Section 2 is
-what comes next; nothing else here is scheduled: each is for the user to take up or leave. Read `AGENTS.md` first for the architecture
+in. One
+item is required in the near term, the SQL server's guard of its last administrator (section 2);
+every other is for the user to take up or leave. Sections 1 and 3 are a
+record, of the plans built and of the user's decisions, and hold nothing open; what is left is in
+sections 2, 4, 5, 7 and 8. Read `AGENTS.md` first for the architecture
 and the rules (the user makes every commit; no compatibility between versions is kept).
 
-## 1. Planned, not started
+## 1. Plans built, a record
+
+Every plan here is built, the latest first; none is waiting to start. What each leaves is in
+sections 5 and 8.
 
 **A JavaScript library for the SQL server, with a pool**: `docs/js-client-plan.md`, written on 6
 December 2026 against `2584772`, **built the same day, every step**, step 8's measurements taken on
@@ -54,7 +60,7 @@ the laptop server, Node 22 and 24 installed there with the user's word: the guid
 deliberate breaks each seen to fail a named test (its Implementation notes); after a review of it the
 same night, 126, and the review's fixes each broken once to see its test fail. Its gate kept the pool's
 defaults as built (the user's decision, 6 December 2026; section 3). What it leaves is in section 5,
-"The SQL server". A package of its own, `clients/js/` (`dbclient`), for
+"The SQL server". A package of its own, `clients/js/` (`magoidb`), for
 Node: connections that carry many transactions with requests sent without waiting, values strict both
 ways (a number's tag, an INTEGER past 2^53 never rounded), commit outcomes told apart with a commit in
 doubt resumed, a retry loop on the **retry** flag, batches, rows streamed by windows, large values
@@ -119,7 +125,8 @@ server, below, rests on it. Its nine assumptions are confirmed (section 3); what
 leaves is in section 5, "Stopping a statement".
 
 **A TCP server for SQL clients**: `docs/sql-server-plan.md`, written on 3 December 2026, **built on
-4 December, its ten steps**. A crate of its own, `server/`, that hosts a system and runs `db::sql` for clients over a
+4 December, its ten steps**. A crate of its own, `server/`, that hosts a system and runs
+`magoidb::sql` for clients over a
 binary protocol: log in, begin, execute, commit or roll back, several transactions side by side
 on one connection. Several statements, with their begin and commit, can go as one request, and a
 running statement can be stopped (both added on 4 December 2026). The user decided its reach on 3
@@ -471,7 +478,7 @@ step; at its step 8 gate the user set the estimate's `SEARCH` and `TRY` at the m
 0.3 rows walked (26 November 2026). Its section 20 lists what it leaves for
 later.
 
-The plan before it, aggregates, `GROUP BY`, `HAVING` and `DISTINCT`, `GROUP BY`, `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`,
+The plan before it, aggregates, `GROUP BY`, `HAVING` and `DISTINCT` (`docs/sql-aggregates-plan.md`,
 step 4 of section 7's order: an aggregate query's group row, the columns of the row a group shows
 and then its aggregates, the five aggregates, a column outside an aggregate taken from that row,
 `HAVING`, and `SELECT DISTINCT`, on one table, the rows under a grouping read in row id order by
@@ -491,7 +498,7 @@ gate the user kept the budget of the index path at `n / WALK_FACTOR` rows read b
 section 19 lists what it leaves for later.
 
 Before it, writing rows through SQL (`docs/sql-writes-plan.md`: `INSERT`, `UPDATE` and
-`DELETE` in `db::sql`, step 1 of section 7's order, on three batch calls new in `tables`,
+`DELETE` in `magoidb::sql`, step 1 of section 7's order, on three batch calls new in `tables`,
 `insert_rows`, `update_rows` and `delete_rows`, so that a refused statement of several rows
 changes nothing), was built on 25 November 2026, every step; at its step 1 gate the user took the
 batch calls as built. Its section 18 lists what it leaves for later.
@@ -503,12 +510,38 @@ later (section 5 below).
 
 ## 2. To do now
 
-Nothing is scheduled. The last plan built, `docs/js-client-plan.md` (section 1), the JavaScript
+**The SQL server keeps its last administrator** (required in the near term; the user, 21 December
+2026). Not built. Today the server lets an administrator drop the only enabled administrator's
+profile, disable it, or change it to an ordinary one (`put-profile` without `--admin`), their own
+included. After that nobody can run an administrator's request, `stop` among them, and the only way
+back is to end the process and run `magoidb-server profile DIR NAME`. Found on 21 December 2026 by
+dropping the only one, while the operator's guide was rewritten.
+
+- **What is required:** a `DropProfile` or a `PutProfile` that would leave no profile both an
+  administrator and enabled is refused, with an error that says why, and changes nothing. A disabled
+  administrator does not count.
+- **Where:** `Profiles::put` and `Profiles::remove` (`server/src/profiles.rs`), so that every client
+  is held to it and not the command line alone. `profiles::put_admin`, the way back, always writes an
+  enabled administrator and is not affected.
+- **Two at once:** the check belongs in the transaction that writes, but that may not be enough. Two
+  administrators dropped at the same moment are changes to different rows, which `tables` can merge,
+  each having seen the other still there. The writes need to be made one at a time, or to conflict.
+- **With it:** a code for the refusal, which goes in `server/src/protocol/code.rs`,
+  `docs/client-implementors/sql-protocol.md` and the JavaScript library (`.claude/rules/server.md`);
+  "Lost administrator access" in `docs/operators/sql-server.md`, which describes today's behaviour;
+  and tests of a drop, a disabling, a demotion, a disabled second administrator and two at once.
+
+No plan is scheduled. The last plan built, `docs/js-client-plan.md` (section 1), the JavaScript
 library for the SQL server, leaves what is in section 5, "The SQL server", beside what the server
 plan leaves. The one before it, `docs/sql-filter-order-plan.md` (section 1), leaves what is in
-section 8, "What the filter-order plan leaves".
+section 8, "What the filter-order plan leaves". Since then (7 to 15 December 2026) no plan was built:
+the client guide and the protocol document were rewritten, the crate's modules came to be named
+under `magoidb`, and a license and a root `README.md` were added.
 
-## 3. Waiting for the user's decision
+## 3. The user's decisions, a record
+
+Nothing waits for the user's decision. What follows is what was asked and how it was answered, the
+latest first.
 
 **The pool's defaults, step 8's gate of `docs/js-client-plan.md`**: 1 to 4 connections, 8
 transactions on one before another is opened, 32 in all, 30 s to wait for a place, 60 s idle, **kept
@@ -892,7 +925,7 @@ partition server syncing through jobs like the block server), which its missed s
 to the user, was decided on 24 November 2026: it is kept (`docs/sync-thread-plan.md`). The one
 before it, a failed apply inside a record handle's `write` or `append` (raised by the append
 plan's review), was decided the same day: every failed edit of a transaction, through `Tx` or a
-record handle, fails its `commit` (`.claude/rules/magoi.md`).
+record handle, fails its `commit` (`.claude/rules/engine.md`).
 
 ## 4. Known issues, not scheduled
 
@@ -943,7 +976,7 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
 - In the single shape one disk worker builds every sealed file. Writing with syncing off at about
   190 MiB a second, the seals fell behind and about 1,020 open files piled up past the limit of
   1,024, and writes failed; a set written so is mostly unsealed until `load settle` (734 s for 40
-  GiB). `docs/operations.md` section 9 tells an operator to raise `ulimit -n` for such loads.
+  GiB). `docs/operators/operations.md` section 7 tells an operator to raise `ulimit -n` for such loads.
 - An alias of an `AND` named in an `AND` is one conjunct, an `AND` itself: `Binder::logical`
   takes into its `AND` the pairs of a row `=` alone, so with `a = 1 AND b = 2 AS m`, `WHERE m
   AND c > 0` scans where `WHERE a = 1 AND b = 2 AND c > 0` reads `a`'s index, and no rule of
@@ -1013,7 +1046,7 @@ record handle, fails its `commit` (`.claude/rules/magoi.md`).
   place (`src/partition_tests/local.rs:125`, a client thread's `tree.flush().unwrap()`, then the
   join of the clients at line 140), the error text again not captured; it passed 3 runs of 3
   alone straight after. Nothing that build changed is below the SQL layer.
-- `magoi::tests::shapes::a_restart_after_a_stop_part_way_through_a_seal` failed once in four full
+- `engine::tests::shapes::a_restart_after_a_stop_part_way_through_a_seal` failed once in four full
   `cargo test` runs on 5 December 2026, building `docs/commit-log-plan.md` (its assertion that some stop
   found a seal part way, or that more than three blocks were sealed; the message was not captured), and
   passed three runs of three alone straight after. It runs on real threads and times nothing, and uses
@@ -1159,7 +1192,7 @@ section it comes from. An item several plans list is written once.
 Left for later by `docs/sql-server-plan.md` (its section 14), which is built:
 
 - **Joining a remote cluster**, once its services have sockets ("Networking", above): a public way
-  to make a `Magoi` over another connector.
+  to make an `Engine` over another connector.
 - **Permission allow and deny groups** (its section 9), and a profile changing its own password.
 - **Language libraries** beyond JavaScript's (`clients/js/`, `docs/js-client-plan.md`, built), and the
   `sql` shell as a client of a server.
@@ -1294,7 +1327,7 @@ defaults are under the SQL schema below.
 
 ### The SQL layer, expressions, index picking, order and functions
 
-The SQL layer's first piece is built (`db::sql`, `docs/sql-layer-plan.md`): four schema statements
+The SQL layer's first piece is built (`magoidb::sql`, `docs/sql-layer-plan.md`): four schema statements
 and four system tables. The expressions plan (`docs/sql-expressions-plan.md`) is built on it: a
 query on one table, with expressions, parameters and result columns with types.
 Index picking (`docs/index-picking-plan.md`) is built on it: a query's `WHERE` conjuncts that
@@ -1304,18 +1337,22 @@ Its section 14 lists what it leaves: a count of a range before it is read (so th
 could be weighed by cost; built by `docs/sql-counts-plan.md`, on a table of 1,000 rows or more); a walk that skips between far clusters of ids (a walk of each, or a
 search from where the last ended, which needs a call in `tables`); `ORDER BY` and `LIMIT`
 on `Ids::InIndexOrder` (built by the order plan, with a `LIMIT`); `OR` as several ranges, and two
-indexes for one `AND` (below), on `Ids::Sorted`;
-a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points; a prefix of text for `LIKE` (built by
-the functions plan); a read of an index alone; `@plan` in the script files and a way to turn picking off for one query;
+indexes for one `AND` (both built by `docs/sql-new-reads-plan.md`, but an `OR` of bounds of one column:
+section 8, "One table");
+a bare BOOLEAN column, `IS TRUE` and `IS FALSE` as points (built by
+`docs/sql-conditions-plan.md`); a prefix of text for `LIKE` (built by
+the functions plan); a read of an index alone (built by `docs/sql-new-reads-plan.md`, as far as an
+index's
+slots allow); `@plan` in the script files and a way to turn picking off for one query;
 and a scenario in the load tool on the second machine, which would give `WALK_FACTOR` its
-number (step 3's first look, on the development PC, put a row read by id at about 40 rows
-walked, not 16). The expressions plan's section 18 lists what it leaves: the features of section 7's
+number (built: `sql-costs`, `docs/sql-counts-plan.md`, which set it at 64). The expressions plan's
+section 18 lists what it leaves: the features of section 7's
 order, each since built (`ORDER BY`, writes, functions, aggregates, joins, subqueries and
 `UNION`); and later, a scan of
-chosen columns in `tables` (a query reads every large value of its rows), a result read as the
+chosen columns in `tables` (built by `docs/sql-new-reads-plan.md`), a result read as the
 caller asks, a comparison resolved once in place of a collation found by name for each row, a
-filter taken into the read of a system table, a query on a `tables::View`, a parameter's type
-from where it stands with plans kept across values, and a scenario in the load tool. The layer's
+filter taken into the read of a system table, a query on a `tables::View`, and a parameter's type
+from where it stands with plans kept across values. The layer's
 plan's section 15 lists the rest: `ALTER TABLE` (its `ADD` and `DROP COLUMN` since built,
 `docs/sql-alter-table-plan.md`), views, `CHECK`, `DEFAULT` and foreign keys, each needing
 something in `tables` first; running on a
@@ -1326,17 +1363,19 @@ as a list of their own in the schema; a call that runs a plan made by `create_pl
 plans kept across calls; what a read of a system table costs (every schema at each read), a
 filter taken into the read, more system tables (the collations, the partition's head and schema
 count), and stored ones, which the user set aside; syntax
-for an index's form of slots; and a scenario in the load tool. `ORDER BY`, `LIMIT` and `OFFSET`
+for an index's form of slots. `ORDER BY`, `LIMIT` and `OFFSET`
 are built (`docs/sql-order-limit-plan.md`), and its section 19 lists what it leaves: a count of a
-range, so that the planner can weigh the `WHERE`'s index against one that holds the order (it keeps
-the `WHERE`'s); the order as a line of the picking rule; an index that holds only the first keys,
-with a sort inside each group; keys past a unique index's columns dropped; carrying on from where
-an index read gave up in place of starting again; an index path without a `LIMIT`, for a result
-read as the caller asks; ties settled by the row id; `NULLS FIRST`, `NULLS LAST`, a column's
+range, so that the planner can weigh the `WHERE`'s index against one that holds the order (built by
+`docs/sql-counts-plan.md`); an index that holds only the first keys, with a sort inside each group,
+and carrying on from where an index read gave up in place of starting again (both built by
+`docs/sql-ordered-reads-plan.md`); keys past a unique index's columns dropped (built by
+`docs/sql-proofs-plan.md`); an index path without a `LIMIT` (built by `docs/sql-new-reads-plan.md` for
+an index read alone), and one for a result read as the caller asks; ties settled by the row id;
+`NULLS FIRST`, `NULLS LAST`, a column's
 position and `LIMIT a, b`; indexes in descending order; a sort larger than memory; a read of chosen
-columns; a key compared without finding its collation by name each time; `DISTINCT`, `GROUP BY`
-and aggregates, whose `ORDER BY` sorts the rows they make (built); `@plan` in the script files; and a
-scenario in the load tool, with `WALK_FACTOR`'s number, which the budget now leans on too.
+columns (built by `docs/sql-new-reads-plan.md`); a key compared without finding its collation by
+name each time; `DISTINCT`, `GROUP BY`
+and aggregates, whose `ORDER BY` sorts the rows they make (built); and `@plan` in the script files.
 Functions and `LIKE` are built (`docs/sql-functions-plan.md`), and its section 16 lists what it
 leaves: aggregates with `GROUP BY`, `HAVING` and `DISTINCT` (built, step 4 of section 7); a
 function that makes a key, or reads a clock or a random number, each needing a rule for
@@ -1345,10 +1384,11 @@ folding and for a transaction run again; functions an application adds, and
 `least`, `greatest`, `hex`, `typeof`, `lower` and `upper` past ASCII, dates); `||`, `%` and
 `CASE` in the grammar; `REGEXP`, with an engine written here; a `LIKE` that leaves the filter
 where its collation's range is exact, one with no wildcard read as a point, and a stem from a
-pattern that is not a constant (ranges made when the plan runs, which joins make first); an
+pattern that is not a constant (built by `docs/sql-new-reads-plan.md` for a pattern from the outer
+row of
+a join); an
 index on a function of a column; a collation resolved once; a call simplified when only some
-arguments are constants; a function's result carrying a collation; and `@plan` and a scenario in
-the load tool.
+arguments are constants; a function's result carrying a collation; and `@plan`.
 
 ### SQL entries written out
 
@@ -1423,7 +1463,10 @@ order of the rows has to be chosen too (after every other row is the plain choic
 user, 25 November 2026: not in the joins plan, the limit and its cure noted here). The limit as
 planned: a join whose column has no index holds the table and tries every pair, so 10,000 rows
 against 10,000 is 10^8 evaluations of the condition, and the cure a user has is to create an
-index on the column. The addition: the held rows kept in an ordered map by the joined columns
+index on the column. **Built** by `docs/sql-new-reads-plan.md` (section 4, 2 December 2026) for an
+equality: a held table is keyed by the columns it is joined on. A key on a bound is left (section 8,
+"What stage 8 leaves"). What follows is the section as it was written. The addition: the held rows
+kept in an ordered map by the joined columns
 (`aggregate::Ordered` compares as an index does), where a conjunct is an equality or a bound in
 the column's order, so that each outer row is a search of memory. It is what SQLite's automatic
 index is: run for the plan, SQLite showed `SEARCH b USING AUTOMATIC COVERING INDEX` for the
@@ -1446,8 +1489,8 @@ every row of the range. Where it could do more:
 - **A `LIKE` that leaves the filter** where its stem's range holds exactly the rows the pattern
   matches (`'abc%'`, a stem and then `%` alone), so that no row of the range is matched again.
 - **A stem known only when the read opens**: a pattern that is a captured value or an
-  uncorrelated scalar subquery's, as a made read's template; and one that is an outer column of
-  a join, as a lookup's value (the joins plan, section 20).
+  uncorrelated scalar subquery's, as a made read's template. (One that is an outer column of
+  a join, as a lookup's value, is built: `docs/sql-new-reads-plan.md`, section 5.)
 - **A pattern that does not start with a stem** (`'%abc'`), which no index of a column answers:
   an index on a function of the column, which `tables` does not have.
 
@@ -1596,13 +1639,15 @@ From the SQL test suite plan's section 14. Setups written in `INSERT`, and `UPDA
 - **`@plan`**: a plan's `Debug` form as an expectation, blessed (also index picking and the
   later SQL plans).
 - **A way to make many rows** in a setup (a repeat).
-- **The same files on a real system**, `Magoi::local` or a cluster, from a binary, which needs
+- **The same files on a real system**, `Engine::local` or a cluster, from a binary, which needs
   the runner outside `cfg(test)`.
 - **Moving cases out of `src/sql/tests/`** that are a statement and its result.
 - **A block for a statement the `;` rule cannot write.**
-- **Load tool scenarios for SQL** on the second machine (the expressions, layer, index picking,
-  order, functions, aggregates, joins and writes plans), which would give `WALK_FACTOR` and the
-  planner's other numbers their values; the tool has none.
+- **Load tool scenarios for SQL statements** on the second machine (the expressions, layer, index
+  picking, order, functions, aggregates, joins and writes plans). The tool has one scenario for SQL,
+  `sql-costs`, which measures the planner's reads through `tables` and gave `WALK_FACTOR` and
+  `SEARCH` their values; whole statements are timed only by the ignored tests of
+  `src/sql/tests/costs.rs`.
 
 ## 6. Measuring
 
@@ -1876,7 +1921,7 @@ scope is better built on it.
 
 ## 8. Query optimization work
 
-Where `db::sql` reads, holds or computes more than a query needs: the points to look at when the
+Where `magoidb::sql` reads, holds or computes more than a query needs: the points to look at when the
 work turns to making queries faster. Each says what is done now, where, and what would do less.
 Most come from a plan's "later" section; the larger ones are written out in section 5, and are
 only named here. None is measured unless it says so. Each plan promises a statement's rows and
@@ -2125,12 +2170,12 @@ it (27 November 2026): each point below says what the plan built of it.
 ### Compounds
 
 From `docs/sql-union-plan.md`, sections 13 and 16. Each arm is planned and read as a query of
-its own; nothing of the compound's tail or of the query around it reaches an arm.
+its own; what reaches it from outside is the tail and the conditions of the first two points.
 
-- **The tail carried into the arms.** Under `UNION ALL` with keys and a `LIMIT`, each arm needs
-  only its first `offset + count` rows by the keys, and an arm whose index holds the order could
-  be read in it and the arms merged, so that no arm is read whole. Today every arm is read whole
-  and its rows held by the sort (`exec/union.rs`, `sorted`).
+- **The tail carried into the arms.** **Built** by `docs/sql-ordered-reads-plan.md` (section 11): under
+  `UNION ALL` with keys that are bare result columns and a `LIMIT`, each arm gives only its first
+  `offset + count` rows by the keys, through an index that holds the order where it has one, and
+  the compound sorts what they give. Left: the arms merged in order ("What stage 7 leaves").
 - **A `WHERE` around a compound in `FROM` carried into its arms**: built
   (`docs/sql-from-merge-plan.md`, section 9), each arm's own item in place, under a plain
   `UNION` in its collation alone. The compound itself is never merged (its section 18).
@@ -2235,10 +2280,11 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   row where an index then answers an equality to a captured value is
   `docs/sql-heuristics-plan.md`, section 9 (built); one where the index
   answers a range of a captured value, not an equality, is left.
-- **A made read is never in the index's order**: a read whose ranges are made when it opens
-  gives its ids sorted, so "the latest order of each user" (`ORDER BY o.at DESC LIMIT 1` under
-  a captured `user_id`) sorts the user's orders where an index on `(user_id, at)` could give one
-  row. Section 20 and assumption 18.
+- **A made read is never in the index's order**: it is since, **built** by
+  `docs/sql-ordered-reads-plan.md` (section 9), so that
+  "the latest order of each user" (`ORDER BY o.at DESC LIMIT 1` under a captured `user_id`) reads one
+  row of an index on `(user_id, at)`. Left: one that holds only the first keys, and one weighed on
+  a table not analysed ("What stage 7 leaves").
 - **A correlated subquery is never a range's value** at a later table of a join (`b.k =
   (SELECT max(k) FROM c WHERE c.a = a.id)`): the conjunct is a filter. Assumption 21. **Built** by
   `docs/sql-new-reads-plan.md` (section 5): a correlated scalar subquery over outer columns is a lookup's value,
@@ -2335,9 +2381,13 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   on a bound (`a.x < b.y`), and a key of a hash (its section 22).
 - **A held table past `HOLD_BYTES` is read again** for every outer row; nothing goes to disk.
 - **Past eight tables a run's order is chosen greedily** (`EXACT_TABLES`), not exactly.
-- **A join's sort keys are always sorted.** `FROM users u JOIN orders o ON o.user_id = u.id
-  ORDER BY u.id LIMIT 2` reads every joined row and sorts: a `LIMIT` alone stops the loops,
-  keys never do (`exec/order.rs`, `joined`), and every index read of a join is `Ids::Sorted`.
+- **A join's sort keys are always sorted.** **Built** by `docs/sql-ordered-reads-plan.md` (sections
+  4 to 7),
+  with a `LIMIT`: the loops are read in their keys' order where an index holds the keys and the
+  margin takes it, a chain past the first table among them; what it leaves is in "What stage 7
+  leaves". The rest is the point as it was written. `FROM users u JOIN orders o ON o.user_id = u.id
+  ORDER BY u.id LIMIT 2` read every joined row and sorted: a `LIMIT` alone stopped the loops,
+  keys never did (`exec/order.rs`, `joined`), and every index read of a join was `Ids::Sorted`.
   The loops give their rows in the first table's order, so the sort can go where an index of
   the first table holds the keys by `order::held`'s rules: every key a column of that table;
   or a column an equality makes equal to one (`ORDER BY o.user_id` under `o.user_id = u.id`,
@@ -2439,10 +2489,12 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   the columns a block names are read and held, and an index is read alone where its entries
   give them (its first column of INTEGER, REAL or BOOLEAN, and the columns its points fix);
   an index that holds its columns' values is left (its section 22).
-- **An index read in order that gives up starts again** as a sort over the same ranges, in place
-  of carrying on; an index that holds only an `ORDER BY`'s first keys is not used with a sort
-  inside each group; keys past a unique index's columns are not dropped. The order plan's
-  section 19.
+- **An index read in order that gives up starts again**: one of one table now carries on, and an
+  index that holds only an `ORDER BY`'s first keys is read with a sort inside
+  each group: both **built** by `docs/sql-ordered-reads-plan.md` (sections 10 and 8). Keys past a
+  key of the
+  rows are dropped (`docs/sql-proofs-plan.md`, section 8). Left: a join's fallback carried on ("What
+  stage 7 leaves").
 - **A `LIKE` stays in the filter** where its stem's range is exact, and one with no wildcard is
   not read as a point; a stem from a pattern that is not a constant makes no range, and no index
   is on a function of a column (the functions plan's section 16). Written out in section 5,
@@ -2519,11 +2571,12 @@ its own; nothing of the compound's tail or of the query around it reaches an arm
   values equal but not alike. Proposed by a review on 29 November 2026 and left by
   `docs/sql-heuristics-plan.md` (its section 16): a guard of what a statement gives, its
   cost not measured.
-- **A grouping's rows read backwards.** Sort keys that order nothing are dropped
+- **A grouping's rows read backwards**: **built** by `docs/sql-ordered-reads-plan.md` (section 12).
+  Sort keys that order nothing are dropped
   (`docs/sql-proofs-plan.md`, section 8: one row, a fixed column, a key again, keys past a key
   of the rows, and the first keys of the grouping or of a `SELECT DISTINCT` in order,
-  ascending); every key of the grouping, all descending, is still a sort: the groups read
-  backwards is a field of `Group` and a line of the executor (its section 22).
+  ascending); every key of the grouping, all descending, is the groups read backwards, a field of
+  `Group`.
 
 ### Plans
 
