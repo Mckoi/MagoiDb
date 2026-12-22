@@ -23,6 +23,11 @@ export function welcome(changes: Partial<Extract<ServerMessage, { kind: 'Welcome
     results: BigInt(64 * MiB),
     ahead: MiB,
     upload: (1n << 64n) - 1n,
+    uploads: 4,
+    serverTransactions: 64,
+    requestBytes: BigInt(64 * MiB),
+    idleTransaction: 5 * 60_000,
+    idleConnection: 10 * 60_000,
     ...changes,
   };
 }

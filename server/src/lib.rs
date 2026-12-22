@@ -49,7 +49,7 @@ use magoidb::model::tables::{self, Db};
 
 use pool::Pool;
 use profiles::Profiles;
-use protocol::{Code, Failure};
+use protocol::{Code, Failure, MAX_FRAME};
 
 /// The most requests other than transactions' that threads of the pool are at.
 const TASKS: usize = 16;
@@ -69,6 +69,8 @@ pub struct Limits {
     pub transactions_each: usize,
     /// The requests waiting at once for a transaction.
     pub requests: usize,
+    /// The bytes of their bodies at which the next is refused, 1 or more: one alone may be longer.
+    pub request_bytes: usize,
     /// How long a client may take to log in.
     pub login: Duration,
     /// How long a transaction stays open with no request.
@@ -100,6 +102,7 @@ impl Default for Limits {
             transactions: 64,
             transactions_each: 32,
             requests: 64,
+            request_bytes: MAX_FRAME,
             login: Duration::from_secs(10),
             idle_transaction: Duration::from_secs(5 * 60),
             idle_connection: Duration::from_secs(10 * 60),
@@ -282,7 +285,8 @@ pub struct Server<C: Connector = LocalConnector> {
 impl<C: Connector> Server<C> {
     /// Serves the system `engine` to the clients that connect to `listener`. Fails as
     /// [`InvalidInput`](io::ErrorKind::InvalidInput) for a listener off the loopback address
-    /// with no encryption.
+    /// with no encryption, and for a [`Limits::request_bytes`] of 0, with which every request
+    /// behind a `Begin` would be refused.
     ///
     /// The system's `max_idle_sets` is to be [`Limits::transactions`] or more: past it, each
     /// transaction takes two addresses that are never given out again.
@@ -292,6 +296,12 @@ impl<C: Connector> Server<C> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{address} is not a loopback address: it needs a certificate"),
+            ));
+        }
+        if config.limits.request_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the limit `request_bytes` is 0: it is 1 or more",
             ));
         }
         let profiles = Profiles::open(&engine, config.iterations)?;

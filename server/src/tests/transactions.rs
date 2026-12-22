@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::support::{code, endless, failure, one, serve, serve_with};
 use crate::client::Client;
-use crate::protocol::{Answer, Code, Execute, MAX_FRAME, ROWS_FRAME, Request, Value};
+use crate::protocol::{Answer, Code, Execute, HEADER, MAX_FRAME, ROWS_FRAME, Request, Value};
 
 fn begin(client: &mut Client) -> u32 {
     client.begin("shop").unwrap()
@@ -343,4 +343,54 @@ fn a_transactions_queue_has_an_end_and_the_reader_never_waits() {
     for number in &waiting[..5] {
         assert_eq!(one(&client.rows(*number).unwrap()), Value::Integer(200));
     }
+}
+
+/// The bytes of requests waiting have a limit too: once they reach it the next is refused, one of no
+/// bytes among them, and one longer than the limit is taken where nothing else waits.
+#[test]
+fn a_transactions_queue_has_an_end_in_bytes() {
+    let mut config = super::support::config();
+    config.limits.request_bytes = 1_000;
+    let served = serve_with("queue_bytes", config, 200);
+    let mut client = served.client();
+    // A statement whose body has `bytes` in all, its text padded.
+    let select = |bytes: usize| {
+        let of = |pad: usize| {
+            let sql = format!("SELECT count(*) FROM t{}", " ".repeat(pad));
+            Request::Execute(Execute::new(sql))
+        };
+        let body = |request: &Request| request.encode(1, 1).len() - 4 - HEADER;
+        let request = of(bytes - body(&of(0)));
+        assert_eq!(body(&request), bytes);
+        request
+    };
+    let tx = begin(&mut client);
+    let running = client.send(tx, &Request::Execute(endless())).unwrap();
+    // It is taken out of the queue when its turn comes: at once.
+    std::thread::sleep(Duration::from_millis(200));
+    // 999 bytes wait before the last, so it is taken, whatever its length.
+    let waiting = [400, 599, 300].map(|bytes| client.send(tx, &select(bytes)).unwrap());
+    let refused = client.send(tx, &select(100)).unwrap();
+    assert_eq!(code(client.rows(refused)), (Code::TooManyRequests, false));
+    assert_eq!(
+        code(client.ask(tx, &Request::Rollback)),
+        (Code::TooManyRequests, false)
+    );
+    client.send(0, &Request::Cancel { of: running }).unwrap();
+    assert_eq!(code(client.rows(running)), (Code::Cancelled, false));
+    for number in waiting {
+        assert_eq!(one(&client.rows(number).unwrap()), Value::Integer(200));
+    }
+    // One alone, of just the limit and far past it: it is behind nothing.
+    for bytes in [1_000, 5_000] {
+        let running = client.send(tx, &Request::Execute(endless())).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let alone = client.send(tx, &select(bytes)).unwrap();
+        let refused = client.ask(tx, &Request::Rollback);
+        assert_eq!(code(refused), (Code::TooManyRequests, false), "{bytes}");
+        client.send(0, &Request::Cancel { of: running }).unwrap();
+        assert_eq!(code(client.rows(running)), (Code::Cancelled, false));
+        assert_eq!(one(&client.rows(alone).unwrap()), Value::Integer(200));
+    }
+    client.rollback(tx).unwrap();
 }

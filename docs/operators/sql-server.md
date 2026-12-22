@@ -147,6 +147,7 @@ These are fields of `magoidb_server::Limits`. They have no command-line options:
 | Connections | 256 |
 | Open transactions, whole server / per connection | 64 / 32 |
 | Requests waiting for one transaction | 64 |
+| Bytes of requests waiting for one transaction | 64 MiB |
 | Time to log in after connecting | 10 s |
 | Transaction with no request | 5 minutes |
 | Connection with no frame and nothing running | 10 minutes |

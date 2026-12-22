@@ -553,6 +553,11 @@ impl Answer {
                 out.u64(welcome.results);
                 out.u32(welcome.ahead);
                 out.u64(welcome.upload);
+                out.u32(welcome.uploads);
+                out.u32(welcome.server_transactions);
+                out.u64(welcome.request_bytes);
+                out.u32(welcome.idle_transaction);
+                out.u32(welcome.idle_connection);
             }
             Answer::Ok => out = begin(kind::OK),
             Answer::Began => out = begin(kind::BEGAN),
@@ -633,6 +638,11 @@ impl Answer {
                 results: from.u64()?,
                 ahead: from.u32()?,
                 upload: from.u64()?,
+                uploads: from.u32()?,
+                server_transactions: from.u32()?,
+                request_bytes: from.u64()?,
+                idle_transaction: from.u32()?,
+                idle_connection: from.u32()?,
             }),
             kind::OK => Answer::Ok,
             kind::BEGAN => Answer::Began,

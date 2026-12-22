@@ -40,8 +40,9 @@ rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
 step, 5 December 2026, reviewed and validated; section 1), and a select item's subquery under
 rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
 2026; section 1), and so is syncing directories (`docs/directory-sync-plan.md`, every step, 21
-December 2026; section 1), and an `IN` of constants searched (`docs/sql-in-list-plan.md`, every
-step, 22 December 2026; section 1). Section 8
+December 2026; section 1), an `IN` of constants searched (`docs/sql-in-list-plan.md`, every
+step, 22 December 2026; section 1), and `Welcome` giving the limits it left out
+(`docs/welcome-limits-plan.md`, every step, 22 December 2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing
 is scheduled (section 2): each item is for the user to take up or leave. Sections 1 and 3 are a
@@ -51,8 +52,15 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Plans built, a record
 
-Every plan here is built, the latest first. One plan is written and not built,
-`docs/welcome-limits-plan.md` (section 5, "The SQL server"). What each leaves is in sections 5 and 8.
+Every plan here is built, the latest first. What each leaves is in sections 5 and 8.
+
+**`Welcome` gives the limits it left out**: `docs/welcome-limits-plan.md`, written on 22 December 2026
+against `cf1d74d`, **built the same day, its three steps**, its eight assumptions confirmed by the user
+as written, with no gate. Five numbers more at the end of the message, the version still 1: uploads at
+once, the server's cap on transactions, the bytes of requests waiting (a field of `Limits` now, a
+constant before) and the two idle limits. The JavaScript library keeps to them in place of its
+constants, and its pool lowers its own cap and its ping to the server's. With the default limits
+nothing behaves differently. What it leaves is in section 5, "The SQL server".
 
 **An `IN` of constants searched**: `docs/sql-in-list-plan.md`, written on 22 December 2026 against
 `cf1d74d`, **built the same day, its three steps**, its eight assumptions confirmed by the user as
@@ -534,7 +542,8 @@ A `DropProfile` or a `PutProfile` that would leave no enabled administrator is r
 `LastAdministrator` (206), and changes nothing; two at once conflict, by a row each writes of the
 administrator that stays (`keeps_an_administrator`, `server/src/profiles.rs`).
 
-No plan is scheduled; `docs/welcome-limits-plan.md` is written and not built. The last plan built, `docs/sql-in-list-plan.md` (section 1), leaves what is in
+No plan is scheduled, and none is written and not built. The last plan built, `docs/welcome-limits-plan.md` (section 1), leaves what is in
+section 5, "The SQL server". The one before it, `docs/sql-in-list-plan.md` (section 1), leaves what is in
 section 8, "What the `IN` list's plan leaves". The one before it, `docs/directory-sync-plan.md` (section 1), leaves what is in
 sections 4 and 5. The one before it, `docs/js-client-plan.md` (section 1), the JavaScript
 library for the SQL server, leaves what is in section 5, "The SQL server", beside what the server
@@ -547,6 +556,11 @@ under `magoidb`, and a license and a root `README.md` were added.
 
 Nothing waits for the user's decision. What follows is what was asked and how it was answered, the
 latest first.
+
+**The assumptions of `docs/welcome-limits-plan.md`**, written on 22 December 2026: eight, each with its
+other choice, **all confirmed by the user as written the same day**. The ones that decide most: fixed
+fields at the end of `Welcome`, the version still 1 (2, 3); and the pool lowers its cap and its ping to
+the server's (6, 7).
 
 **From how many elements an `IN` is searched, step 3's gate of `docs/sql-in-list-plan.md`**: 4, **kept as
 built by the user on 22 December 2026**, with the one loss measured, a value that is always the first
@@ -1231,11 +1245,11 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is built:
 - **Permission allow and deny groups** (its section 9), and a profile changing its own password.
 - **Language libraries** beyond JavaScript's (`clients/js/`, `docs/js-client-plan.md`, built), and the
   `sql` shell as a client of a server.
-- **`Welcome` saying more**, found while `docs/js-client-plan.md` was written: it does not give the 4
-  uploads at once on a connection, the server's cap of 64 transactions, the idle limits (5 and 10
-  minutes) or that the requests waiting for one transaction are limited in bytes too (to the longest
-  frame, `worker.rs`), so a library keeps them as constants. A change to the server and the protocol.
-  Planned: `docs/welcome-limits-plan.md` (22 December 2026), not built.
+- **Options of `magoidb-server` for its limits** (`docs/welcome-limits-plan.md`, section 8). Only a
+  program that embeds `magoidb_server` can change one today. `Welcome` gives a client every limit it
+  keeps to, so changing them is safe for clients.
+- **A connection of the JavaScript library that pings itself** without a pool (the same plan, section
+  8): one kept silent for the server's 10 minutes is closed.
 - **Left for later by `docs/js-client-plan.md`** (its section 16; the plan is built):
   Deno and Bun, which may run it through their Node compatibility, and browsers (through a gateway,
   since a browser opens no raw TCP socket); publishing to npm, and keeping versions; a pool over

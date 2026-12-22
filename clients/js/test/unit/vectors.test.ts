@@ -107,7 +107,7 @@ const ALL_ONES = (1n << 64n) - 1n;
 const blob = () => Buffer.from([0, 0xff]);
 
 const SERVER: Record<string, ServerVector> = {
-  'Welcome: version 1, frames of 64 MiB, 32 transactions, 64 requests waiting, results of 64 MiB, uploads 1 MiB ahead and of any length; request 1, transaction 0':
+  'Welcome: version 1, frames of 64 MiB, 32 transactions, 64 requests waiting, results of 64 MiB, uploads 1 MiB ahead and of any length, 4 uploads at once, 64 transactions on the server, 64 MiB of requests waiting, idle transactions 5 minutes and connections 10; request 1, transaction 0':
     {
       request: 1,
       transaction: 0,
@@ -121,6 +121,11 @@ const SERVER: Record<string, ServerVector> = {
           results: 64 * MiB,
           ahead: MiB,
           upload: Infinity,
+          uploads: 4,
+          serverTransactions: 64,
+          requestBytes: 64 * MiB,
+          idleTransaction: 300_000,
+          idleConnection: 600_000,
         },
       },
       written: {
@@ -132,6 +137,11 @@ const SERVER: Record<string, ServerVector> = {
         results: BigInt(64 * MiB),
         ahead: MiB,
         upload: ALL_ONES,
+        uploads: 4,
+        serverTransactions: 64,
+        requestBytes: BigInt(64 * MiB),
+        idleTransaction: 300_000,
+        idleConnection: 600_000,
       },
     },
   'Ok; request 2, transaction 0': { request: 2, transaction: 0, read: { kind: 'Ok' }, written: { kind: 'Ok' } },

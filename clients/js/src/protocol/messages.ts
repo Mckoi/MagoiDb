@@ -270,6 +270,18 @@ export interface Welcome {
   ahead: number;
   /** The longest upload: `Infinity` for no limit. */
   upload: number;
+  /** The uploads that run at once on a connection. */
+  uploads: number;
+  /** The transactions open at once on the whole server, every client's, running uploads among
+   * them. */
+  serverTransactions: number;
+  /** The bytes of request bodies waiting for a transaction at which the next is refused. */
+  requestBytes: number;
+  /** How long a transaction stays open with no request, in ms: `Infinity` for no limit. */
+  idleTransaction: number;
+  /** How long a connection stays open with nothing sent and nothing running, in ms: `Infinity` for
+   * no limit. */
+  idleConnection: number;
 }
 
 /** A column of a result. */
@@ -333,6 +345,11 @@ function limit(n: bigint): number {
   return n > BigInt(Number.MAX_SAFE_INTEGER) ? Infinity : Number(n);
 }
 
+/** A time in ms, all ones for no limit. */
+function time(ms: number): number {
+  return ms === 0xffff_ffff ? Infinity : ms;
+}
+
 /** The message of a frame the server sent. */
 export function decodeAnswer(raw: RawFrame, reading: Reading = DEFAULT_READING): Answer {
   const from = new BodyReader(raw.body);
@@ -349,6 +366,11 @@ export function decodeAnswer(raw: RawFrame, reading: Reading = DEFAULT_READING):
           results: limit(from.u64()),
           ahead: from.u32(),
           upload: limit(from.u64()),
+          uploads: from.u32(),
+          serverTransactions: from.u32(),
+          requestBytes: limit(from.u64()),
+          idleTransaction: time(from.u32()),
+          idleConnection: time(from.u32()),
         },
       };
       break;

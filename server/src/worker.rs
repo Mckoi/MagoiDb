@@ -92,14 +92,19 @@ impl Queue {
         queue
     }
 
-    /// Adds `asked`, behind fewer than `most` requests that wait and a frame's worth of their
-    /// bytes. A request refused is given by its number.
-    pub(crate) fn push(&self, asked: Asked, most: usize) -> Result<(), (u32, Refused)> {
+    /// Adds `asked`, behind fewer than `most` requests that wait and fewer than `most_bytes` of
+    /// their bytes. A request refused is given by its number.
+    pub(crate) fn push(
+        &self,
+        asked: Asked,
+        most: usize,
+        most_bytes: usize,
+    ) -> Result<(), (u32, Refused)> {
         let mut waiting = lock(&self.waiting);
         if waiting.over {
             return Err((asked.number, Refused::Over));
         }
-        if waiting.asked.len() >= most || waiting.bytes >= MAX_FRAME {
+        if waiting.asked.len() >= most || waiting.bytes >= most_bytes {
             return Err((asked.number, Refused::Full));
         }
         waiting.bytes += asked.bytes;

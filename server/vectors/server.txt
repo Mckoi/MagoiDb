@@ -1,5 +1,5 @@
-Welcome: version 1, frames of 64 MiB, 32 transactions, 64 requests waiting, results of 64 MiB, uploads 1 MiB ahead and of any length; request 1, transaction 0
-2b0000008001000000000000000100000000042000000040000000000000040000000000001000ffffffffffffffff
+Welcome: version 1, frames of 64 MiB, 32 transactions, 64 requests waiting, results of 64 MiB, uploads 1 MiB ahead and of any length, 4 uploads at once, 64 transactions on the server, 64 MiB of requests waiting, idle transactions 5 minutes and connections 10; request 1, transaction 0
+430000008001000000000000000100000000042000000040000000000000040000000000001000ffffffffffffffff04000000400000000000000400000000e0930400c0270900
 
 Ok; request 2, transaction 0
 09000000810200000000000000

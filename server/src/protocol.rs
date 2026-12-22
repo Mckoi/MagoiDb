@@ -254,6 +254,19 @@ pub struct Welcome {
     pub ahead: u32,
     /// The longest upload: `u64::MAX` for no limit.
     pub upload: u64,
+    /// The uploads that run at once on a connection.
+    pub uploads: u32,
+    /// The transactions open at once on the whole server, every client's, running uploads among
+    /// them.
+    pub server_transactions: u32,
+    /// The bytes of request bodies waiting for a transaction at which the next is refused.
+    pub request_bytes: u64,
+    /// How long a transaction stays open with no request, and an upload with no `Data`, in ms:
+    /// `u32::MAX` for no limit that matters.
+    pub idle_transaction: u32,
+    /// How long a connection stays open with no frame from the client and nothing running, in ms,
+    /// by the same.
+    pub idle_connection: u32,
 }
 
 /// Why a request failed, or a transaction or the connection ended.

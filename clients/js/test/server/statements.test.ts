@@ -35,6 +35,23 @@ async function count(table: string): Promise<number> {
   return rows[0]![0] as number;
 }
 
+test("the server's default limits are those the README gives", () => {
+  assert.deepEqual(conn.limits, {
+    version: 1,
+    frame: 64 << 20,
+    transactions: 32,
+    requests: 64,
+    results: 64 << 20,
+    ahead: 1 << 20,
+    upload: Infinity,
+    uploads: 4,
+    serverTransactions: 64,
+    requestBytes: 64 << 20,
+    idleTransaction: 5 * 60_000,
+    idleConnection: 10 * 60_000,
+  });
+});
+
 test('every statement kind, and every value both ways', async () => {
   await conn.transaction('shop', async (tx) => {
     const made = await tx.execute(

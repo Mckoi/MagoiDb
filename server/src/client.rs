@@ -148,6 +148,11 @@ impl Client {
                 results: 0,
                 ahead: 0,
                 upload: 0,
+                uploads: 0,
+                server_transactions: 0,
+                request_bytes: 0,
+                idle_transaction: 0,
+                idle_connection: 0,
             },
             timeout: Some(TIMEOUT),
         };

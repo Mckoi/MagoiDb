@@ -266,6 +266,27 @@ test('a fifth upload waits until one of the four at once ends', async () => {
   await server.done();
 });
 
+test("past Welcome's uploads at once, the next sends nothing until one has ended", async () => {
+  const server = await Scripted.start(async (peer) => {
+    await peer.handshake({ uploads: 1 });
+    const first = await peer.expect('Upload');
+    await peer.expect('Data');
+    await peer.expect('Finish');
+    assert.equal(await peer.maybe(300), null);
+    peer.send({ kind: 'Uploaded', length: 3n }, first.request);
+    const second = await peer.expect('Upload');
+    await peer.expect('Data');
+    await peer.expect('Finish');
+    peer.send({ kind: 'Uploaded', length: 3n }, second.request);
+    await peer.rest();
+  });
+  const conn = await connect(server.options);
+  const uploads = await Promise.all([1, 2].map(() => conn.upload('shop', new Uint8Array([1, 2, 3]))));
+  assert.equal(uploads.length, 2);
+  conn.destroy();
+  await server.done();
+});
+
 test("an upload of another connection is refused before anything is sent", async () => {
   const server = await Scripted.start(async (peer, index) => {
     await peer.handshake();

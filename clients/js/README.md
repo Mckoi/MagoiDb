@@ -374,11 +374,11 @@ await pool.end();
 | `min` | `1` | Minimum connections kept open. |
 | `max` | `4` | Maximum connections opened by the pool. |
 | `perConnection` | `8` | Concurrent transactions on a connection before opening another. |
-| `transactions` | `32` | Maximum concurrent transactions across the pool. |
+| `transactions` | `32` | Maximum concurrent transactions across the pool. Lowered to the server's own limit if that is less. |
 | `waitFor` | `30000` | Max milliseconds to wait for capacity before throwing `PoolTimeoutError`. |
 | `idle` | `60000` | Milliseconds before closing an idle connection above `min`. |
 | `maxLifetime` | *(none)* | Optional max age in milliseconds before retiring a connection. |
-| `pingAfter` | `240000` | Milliseconds of inactivity before pinging an open connection. |
+| `pingAfter` | `240000` | Milliseconds of inactivity before pinging an open connection. Lowered if the server closes idle connections sooner than its default. |
 
 Pool methods mirror `Connection`: `pool.run()`, `pool.transaction()`, `pool.batch()`, `pool.begin()`, `pool.upload()`, plus `pool.withConnection(fn)` (borrows a connection for the duration of `fn`), `pool.stats()`, and `pool.end({ timeout? })` (graceful shutdown, default `10000` ms).
 
@@ -502,19 +502,21 @@ The server always keeps one enabled administrator. Dropping, disabling, or demot
 
 ## Limits
 
-Default limits enforced by `magoidb-server` and `magoidb` (negotiated limits are available at runtime on `conn.limits`):
+Default limits enforced by `magoidb-server` and `magoidb`. A server can be set up with others: `conn.limits` gives those of the server you are connected to, with sizes in bytes, times in milliseconds, and `Infinity` for no limit.
 
-| Limit | Default | Notes |
-| --- | --- | --- |
-| Open transactions per connection | `32` | Additional `begin()` calls queue until a slot frees up. |
-| Open transactions per server | `64` | Shared across all connected clients. |
-| Concurrent requests per transaction | `64` | Extra requests queue client-side until earlier ones finish. |
-| Concurrent uploads per connection | `4` | Additional uploads wait for an active upload to finish. |
-| Statements per batch | `1,000` | Includes implicit begin/commit parts for `conn.batch()`. |
-| Result data held per transaction | `64 MiB` | Use `tx.query()` to stream larger result sets. |
-| Single message / inline value size | `64 MiB` | Use `upload()` for larger binary values. |
-| Idle transaction timeout | `5 min` | The server automatically ends transactions with no activity. |
-| Idle connection timeout | `10 min` | `createPool()` automatically pings idle connections every 4 minutes. |
+| Limit | Default | `conn.limits` | Notes |
+| --- | --- | --- | --- |
+| Open transactions per connection | `32` | `transactions` | Additional `begin()` calls queue until a slot frees up. |
+| Open transactions per server | `64` | `serverTransactions` | Shared across all connected clients, and counts uploads in progress. |
+| Concurrent requests per transaction | `64` | `requests` | Extra requests queue client-side until earlier ones finish. |
+| Request data waiting per transaction | `64 MiB` | `requestBytes` | Extra requests queue client-side until earlier ones finish. |
+| Concurrent uploads per connection | `4` | `uploads` | Additional uploads wait for an active upload to finish. |
+| Upload size | *(none)* | `upload` | A longer upload is rejected with `RangeError`. |
+| Statements per batch | `1,000` | — | Includes implicit begin/commit parts for `conn.batch()`. |
+| Result data held per transaction | `64 MiB` | `results` | Use `tx.query()` to stream larger result sets. |
+| Single message / inline value size | `64 MiB` | `frame` | Use `upload()` for larger binary values. |
+| Idle transaction timeout | `5 min` | `idleTransaction` | The server automatically ends transactions with no activity. |
+| Idle connection timeout | `10 min` | `idleConnection` | `createPool()` automatically pings idle connections every 4 minutes. A connection used without a pool needs its own `conn.ping()`. |
 
 ### Platform Notes
 

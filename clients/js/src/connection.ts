@@ -47,14 +47,8 @@ export interface ConnectOptions {
   lastTransaction?: number;
 }
 
-/** What a connection keeps to: what `Welcome` gave, and what it does not give. */
-export interface Limits extends Welcome {
-  /** Uploads at once on a connection: 4, which `Welcome` does not say. */
-  uploads: number;
-}
-
-/** The uploads at once on a connection (the protocol document, section 7). */
-const UPLOADS_AT_ONCE = 4;
+/** What a connection keeps to: what `Welcome` gave. */
+export type Limits = Welcome;
 
 /** When TCP keep-alive sends its first probe. */
 const KEEP_ALIVE = 30_000;
@@ -178,7 +172,7 @@ async function within(promise: Promise<unknown>, ms: number): Promise<void> {
 
 /** A connection to a server, logged in as one profile. */
 export class Connection {
-  /** What the server allows, with what `Welcome` does not say. */
+  /** What the server allows: its defaults until `Welcome` has come. */
   limits: Limits = {
     version: messages.VERSION,
     frame: MAX_FRAME,
@@ -187,7 +181,11 @@ export class Connection {
     results: 64 << 20,
     ahead: 1 << 20,
     upload: Infinity,
-    uploads: UPLOADS_AT_ONCE,
+    uploads: 4,
+    serverTransactions: 64,
+    requestBytes: 64 << 20,
+    idleTransaction: 5 * 60_000,
+    idleConnection: 10 * 60_000,
   };
   /** How INTEGERs are read unless a statement says otherwise. */
   readonly integers: Integers;
@@ -267,7 +265,7 @@ export class Connection {
     if (welcome.kind !== 'Welcome') {
       throw new ProtocolError('no Welcome');
     }
-    this.limits = { ...welcome.welcome, uploads: UPLOADS_AT_ONCE };
+    this.limits = welcome.welcome;
     // The password goes out only now that the server has answered.
     const login = messages.login(options.profile, options.password);
     if (login.length - 4 > MAX_EARLY_FRAME) {
@@ -442,9 +440,10 @@ export class Connection {
       if (tx.outstanding >= this.limits.requests) {
         return;
       }
-      // The server refuses a request once the bytes waiting before it reach a frame's worth, a
-      // request of no bytes among them (`worker.rs`, `Queue::push`).
-      if (tx.outstanding > 0 && (tx.outstandingBytes >= this.limits.frame || tx.outstandingBytes + bytes > this.limits.frame)) {
+      // The server refuses a request once the bytes waiting before it reach the limit, a request of
+      // no bytes among them (`worker.rs`, `Queue::push`).
+      const most = this.limits.requestBytes;
+      if (tx.outstanding > 0 && (tx.outstandingBytes >= most || tx.outstandingBytes + bytes > most)) {
         return;
       }
       tx.queue.shift();

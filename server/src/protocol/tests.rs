@@ -210,7 +210,9 @@ fn answers() -> Sent<Answer> {
     vec![
         (
             "Welcome: version 1, frames of 64 MiB, 32 transactions, 64 requests waiting, results \
-             of 64 MiB, uploads 1 MiB ahead and of any length",
+             of 64 MiB, uploads 1 MiB ahead and of any length, 4 uploads at once, 64 transactions \
+             on the server, 64 MiB of requests waiting, idle transactions 5 minutes and \
+             connections 10",
             1,
             0,
             Answer::Welcome(Welcome {
@@ -221,6 +223,11 @@ fn answers() -> Sent<Answer> {
                 results: 64 << 20,
                 ahead: 1 << 20,
                 upload: u64::MAX,
+                uploads: 4,
+                server_transactions: 64,
+                request_bytes: 64 << 20,
+                idle_transaction: 5 * 60_000,
+                idle_connection: 10 * 60_000,
             }),
         ),
         ("Ok", 2, 0, Answer::Ok),

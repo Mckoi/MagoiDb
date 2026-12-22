@@ -38,7 +38,8 @@ export interface PoolOptions extends ConnectOptions {
   max?: number;
   /** Transactions on a connection before another is opened: 8 by default. */
   perConnection?: number;
-  /** Transactions open at once in the pool, uploads being sent among them: 32 by default. */
+  /** Transactions open at once in the pool, uploads being sent among them: 32 by default, and no
+   * more than the server allows in all. */
   transactions?: number;
   /** How long a transaction waits for a place, in ms: 30 s by default. */
   waitFor?: number;
@@ -46,8 +47,8 @@ export interface PoolOptions extends ConnectOptions {
   idle?: number;
   /** How long a connection is used before it takes no more, in ms: none by default. */
   maxLifetime?: number;
-  /** A kept connection that sent nothing for this long is pinged, in ms: 4 minutes by default,
-   * within the server's 10. */
+  /** A kept connection that sent nothing for this long is pinged, in ms: 4 minutes by default, and
+   * sooner where the server closes a silent connection sooner than its default 10. */
   pingAfter?: number;
 }
 
@@ -86,6 +87,10 @@ interface Waiter {
 
 const ATTEMPTS = 10;
 
+/** The part of the server's `idleConnection` after which a silent connection is pinged at the
+ * latest. */
+const PING_WITHIN = 0.4;
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal?.aborted === true) {
@@ -118,6 +123,9 @@ export class Pool extends EventEmitter {
   readonly #max: number;
   readonly #perConnection: number;
   readonly #cap: number;
+  /** The server's own cap, every client's transactions among them, as the last connection opened
+   * gave it. */
+  #serverCap = Infinity;
   readonly #waitFor: number;
   readonly #idle: number;
   readonly #maxLifetime: number | undefined;
@@ -232,6 +240,8 @@ export class Pool extends EventEmitter {
         slot.state = 'open';
         slot.opened = Date.now();
         slot.idleSince = Date.now();
+        // At least 1, or no caller would ever be given a connection.
+        this.#serverCap = Math.max(1, conn.limits.serverTransactions);
         void conn.closed.then(() => {
           // Lost or closed: its transactions failed as the connection's do; the pool forgets it.
           this.#remove(slot);
@@ -308,7 +318,7 @@ export class Pool extends EventEmitter {
         this.#close(slot);
       } else if (empty && open > this.#min && now - slot.idleSince >= this.#idle) {
         this.#close(slot);
-      } else if (now - conn.state.lastSent >= this.#pingAfter) {
+      } else if (now - conn.state.lastSent >= Math.min(this.#pingAfter, PING_WITHIN * conn.limits.idleConnection)) {
         conn.ping().catch(() => {});
       }
     }
@@ -319,7 +329,7 @@ export class Pool extends EventEmitter {
 
   /** A slot for a transaction, if one may be had now. */
   #place(on: Connection | undefined): Slot | null {
-    if (this.#placed >= this.#cap) {
+    if (this.#placed >= Math.min(this.#cap, this.#serverCap)) {
       return null;
     }
     if (on !== undefined) {

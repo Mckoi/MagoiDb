@@ -493,6 +493,8 @@ impl<C: Connector> Session<C> {
     fn welcome(&self) -> Welcome {
         let limits = self.conn.server.limits();
         let short = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        // Rounded down, so that a client is never told more than it has.
+        let millis = |time: Duration| u32::try_from(time.as_millis()).unwrap_or(u32::MAX);
         Welcome {
             version: VERSION,
             frame: MAX_FRAME as u32,
@@ -501,6 +503,11 @@ impl<C: Connector> Session<C> {
             results: limits.results,
             ahead: u32::try_from(limits.ahead).unwrap_or(u32::MAX),
             upload: limits.upload,
+            uploads: short(limits.uploads),
+            server_transactions: short(limits.transactions),
+            request_bytes: limits.request_bytes as u64,
+            idle_transaction: millis(limits.idle_transaction),
+            idle_connection: millis(limits.idle_connection),
         }
     }
 
@@ -536,10 +543,14 @@ impl<C: Connector> Session<C> {
             | Request::Commit { .. }
             | Request::Rollback
             | Request::Batch(_) => {
+                let limits = self.conn.server.limits();
                 let queue = lock(&self.conn.open).get(&transaction).map(Arc::clone);
                 let refused = match queue {
                     None => Some((asked.number, Refused::Over)),
-                    Some(queue) => queue.push(asked, self.conn.server.limits().requests).err(),
+                    Some(queue) => {
+                        let pushed = queue.push(asked, limits.requests, limits.request_bytes);
+                        pushed.err()
+                    }
                 };
                 if let Some((number, why)) = refused {
                     self.refuse(number, transaction, why.failure());

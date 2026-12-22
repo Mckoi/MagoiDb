@@ -75,6 +75,61 @@ test("the pool places no more on a connection than Welcome's transactions", asyn
   await server.done();
 });
 
+for (const [named, pingAfter] of [['left alone', undefined], ['set to a minute', 60_000]] as const) {
+  test(`the pool pings within the server's idleConnection, pingAfter ${named}`, async () => {
+    let pinged = Infinity;
+    const server = await Scripted.start(async (peer) => {
+      await peer.handshake({ idleConnection: 3000 });
+      const start = Date.now();
+      // Due after 1.2 s, and seen by a look of each second.
+      const ping = await peer.expect('Ping', 6_000);
+      pinged = Date.now() - start;
+      peer.ok(ping);
+      await peer.rest();
+    });
+    const pool = createPool({ ...server.options, min: 1, max: 1, ...(pingAfter === undefined ? {} : { pingAfter }) });
+    while (pinged === Infinity && server.failures.length === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    await pool.end();
+    await server.done();
+    // The server would have closed the connection at 3 s.
+    assert.ok(pinged >= 1_100 && pinged < 2_800, `pinged after ${pinged} ms`);
+  });
+}
+
+test("the pool opens no more transactions than the server allows in all", async () => {
+  const server = await Scripted.start(async (peer) => {
+    await peer.handshake({ serverTransactions: 2 });
+    const begins = [await peer.expect('Begin'), await peer.expect('Begin')];
+    for (const begin of begins) {
+      peer.send({ kind: 'Began' }, begin.request, begin.transaction);
+    }
+    // The third waits in the pool.
+    const third = await peer.maybe(300);
+    released();
+    assert.equal(third, null);
+    const rollback = await peer.expect('Rollback');
+    peer.ok(rollback);
+    const last = await peer.expect('Begin');
+    peer.send({ kind: 'Began' }, last.request, last.transaction);
+    await peer.rest();
+  });
+  let released!: () => void;
+  const waited = new Promise<void>((resolve) => (released = resolve));
+  const pool = createPool({ ...server.options, min: 1, max: 1, transactions: 32 });
+  const [a, b] = await Promise.all([pool.begin('shop'), pool.begin('shop')]);
+  const third = pool.begin('shop');
+  await waited;
+  assert.equal(pool.stats().waiting, 1);
+  assert.equal(pool.stats().transactions, 2);
+  await a.rollback();
+  const c = await third;
+  await Promise.all([b.rollback(), c.rollback()]);
+  await pool.end();
+  await server.done();
+});
+
 /** Answers uploads as well as what `rest` answers. */
 async function serveAll(peer: Peer): Promise<void> {
   for (;;) {

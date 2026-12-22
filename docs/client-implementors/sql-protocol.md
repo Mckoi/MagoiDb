@@ -35,6 +35,7 @@ Commit   (req=5, tx=1)                -->
 2. **Send `Hello` and wait for `Welcome`.** **Do not send `Login` until `Welcome` is received.** Waiting ensures that a client mistakenly speaking plaintext to a TLS-enabled port fails during the handshake rather than leaking its password.
 3. **Authenticate with `Login`.** Send `Login` with a profile name and password. If the server replies with `LoginFailed` (`200`), the client may retry `Login`. Authentication must succeed within 10 seconds of connecting, or the server closes the connection with `Idle` (`508`).
 4. **Send normal requests.** After `Login` succeeds (`Ok`), the connection is open for transactions, uploads, and administrative commands.
+5. **Keep a quiet connection open with `Ping`.** If the client sends no frame for **10 minutes** (the `idle_connection` limit in `Welcome`) and no request is waiting for its answer, the server sends `Goodbye` with code `Idle` (`508`) and closes the connection. This applies even while transactions are open. Any frame from the client restarts the time, so a connection kept for later use needs a `Ping` well within it.
 
 **Protocol version:** The protocol has a single fixed version (`1`) with no version negotiation. Sending any other version causes the server to respond with `Version` (`101`) and close the connection.
 
@@ -84,7 +85,7 @@ All multi-byte integers are **little-endian**.
 - **Within a transaction:** Requests sharing the same `transaction` ID execute strictly in the order sent, and their responses arrive in that same order.
 - **Across transactions:** Requests for different transactions may run concurrently, and their responses (including individual `Rows` frames of streaming queries) may arrive in any order.
 - **Non-transactional requests (`transaction = 0`):** Execute independently alongside active transactions.
-- **Pipelining and queue limits:** Because intra-transaction ordering is guaranteed, clients may pipeline requests for a transaction without waiting for prior responses. Each transaction's queue allows at most **64** waiting requests (or the `requests` limit advertised in `Welcome`) and less than **64 MiB** of queued request body bytes. Once either limit is reached (including when queued bodies total 64 MiB or more, even if the next request has an empty body), additional requests for that transaction are rejected with `TooManyRequests` (`506`).
+- **Pipelining and queue limits:** Because intra-transaction ordering is guaranteed, clients may pipeline requests for a transaction without waiting for prior responses. Each transaction's queue has two limits, both advertised in `Welcome`: `requests` (default **64**) waiting requests, and `request_bytes` (default **64 MiB**) of their bodies. Once either limit is reached, additional requests for that transaction are rejected with `TooManyRequests` (`506`). The byte limit is checked before a request is added: once the waiting bodies total `request_bytes` or more, even a request with an empty body is rejected, while a request that takes the total past the limit is accepted.
 
 ---
 
@@ -137,7 +138,7 @@ Any request may receive an `Error` response instead of its normal response; `Err
 
 #### `Commit` and `Rollback`
 
-- A transaction that remains open with no requests for **5 minutes** is aborted by the server, which sends an unsolicited `Ended` message with code `Idle` (`508`).
+- A transaction that remains open with no requests for **5 minutes** (the `idle_transaction` limit in `Welcome`) is aborted by the server, which sends an unsolicited `Ended` message with code `Idle` (`508`).
 
 ---
 
@@ -165,7 +166,7 @@ Every value is encoded as a 1-byte `tag` followed by a type-specific payload:
 
 | Kind | Message | Body |
 | --- | --- | --- |
-| 128 | `Welcome` | `version: u16`, `frame: u32`, `transactions: u32`, `requests: u32`, `results: u64`, `ahead: u32`, `upload: u64` |
+| 128 | `Welcome` | `version: u16`, `frame: u32`, `transactions: u32`, `requests: u32`, `results: u64`, `ahead: u32`, `upload: u64`, `uploads: u32`, `server_transactions: u32`, `request_bytes: u64`, `idle_transaction: u32`, `idle_connection: u32` |
 | 129 | `Ok` | *(empty)* |
 | 130 | `Began` | *(empty)* |
 | 131 | `Columns` | `list<(name: text, type: u8)>` |
@@ -189,6 +190,13 @@ Every value is encoded as a 1-byte `tag` followed by a type-specific payload:
 - `results`: Maximum buffered unfetched result bytes per transaction.
 - `ahead`: Maximum unacknowledged upload bytes allowed ahead of the latest `More`.
 - `upload`: Maximum allowed upload size in bytes (`0xFFFF_FFFF_FFFF_FFFF` / `u64::MAX` means no limit).
+- `uploads`: Maximum concurrent uploads on this connection. They do not count toward `transactions`.
+- `server_transactions`: Maximum concurrent open transactions on the whole server, shared by every client. Running uploads count toward it. It is the total, not the number currently free, so a client that stays within it can still be refused.
+- `request_bytes`: Total bytes of request bodies waiting for one transaction at which the next request is rejected (Section 2).
+- `idle_transaction`: Milliseconds a transaction may stay open with no request, and an upload with no `Data`, before the server ends it.
+- `idle_connection`: Milliseconds a connection may go without a frame from the client while no request is waiting for its answer, before the server closes it.
+
+For both times, `0xFFFF_FFFF` (`u32::MAX`) means no limit that matters.
 
 **`Columns` type codes:** `0` = untyped expression, `1` = `INTEGER`, `2` = `REAL`, `3` = `TEXT`, `4` = `BLOB`, `5` = `BOOLEAN`.
 
@@ -285,7 +293,7 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 - **Failed uploads:** If the server responds to `Upload` with `Error`, any already-sent `Data` or `Finish` frames for that upload are ignored and the `request` ID becomes free for reuse.
 - **Flow control:** The server advertises an `ahead` window in `Welcome` (default 1 MiB). At any time, total bytes sent across `Data` frames must not exceed `taken + ahead`, where `taken` starts at `0` and updates with each `More` response. Exceeding this window closes the connection with `TooFarAhead` (`511`).
 - **Using uploads in SQL:** A completed upload can be passed as an `Upload` parameter (tag `7`) to any transaction on the same database, and may be reused multiple times (for example, when retrying a transaction after `Conflict` without re-uploading the bytes). Uploads are accepted only as whole column values in an `INSERT ... VALUES` or `UPDATE ... SET` targeting a non-indexed `BLOB` column. Using an upload anywhere else fails with `Invalid` (`302`) or `BadUpload` (`338`), because it would require loading the value into memory.
-- **Limits and timeouts:** Up to **4** uploads may be active concurrently on a single connection. An upload that receives no data for **5 minutes** is aborted by the server.
+- **Limits and timeouts:** Up to **4** uploads (the `uploads` limit in `Welcome`) may be active concurrently on a single connection. Each also counts as an open transaction toward `server_transactions` while it runs. An upload that receives no data for **5 minutes** (`idle_transaction`) is aborted by the server.
 - **Large upload commit impact:** Uploads have no hard size limit by default (`upload = u64::MAX` in `Welcome`). However, committing a transaction that stores a large upload blocks concurrent commits on that database during merge (roughly 5 seconds for 16 GiB on a small server), and merges time out after 30 seconds. Beyond roughly 60 GiB, a commit that contends with another commit may remain `InDoubt` regardless of how many times it is resumed.
 
 ### Reading
@@ -374,11 +382,11 @@ Commit  (req=10, tx=3)                -->     (zero-copy reference into storage)
 | 502 | `TooMuchMemory` | Statement's working row set exceeded the server's per-statement memory limit. |
 | 503 | `ResultTooLong` | Result set, buffered unfetched results, or inline large value exceeded the size limit. |
 | 504 | `Closing` | Server is shutting down. |
-| 505 | `TooManyTransactions` | Per-connection or server-wide open transaction limit reached. |
+| 505 | `TooManyTransactions` | Per-connection (`transactions` in `Welcome`) or server-wide (`server_transactions`) open transaction limit reached. |
 | 506 | `TooManyRequests` | Too many requests queued for the transaction (count or byte limit), or too many concurrent non-transactional tasks. |
 | 507 | `TooManyConnections` | Server-wide connection limit reached. |
 | 508 | `Idle` | Login, transaction, or connection idle timeout expired. |
-| 509 | `TooManyUploads` | Concurrent upload limit (4 per connection) reached. |
+| 509 | `TooManyUploads` | Concurrent upload limit for the connection (`uploads` in `Welcome`) reached. |
 | 510 | `UploadTooLong` | Upload exceeded the server's configured size limit. |
 | 511 | `TooFarAhead` | Client sent upload `Data` bytes past the `ahead` flow-control window. **Closes the connection.** |
 

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { ConnectionError, DbError, connect } from '../../src/index.js';
-import { Scripted } from '../support/script.js';
+import { Scripted, welcome } from '../support/script.js';
 
 test("a Goodbye in place of Welcome fails connect, holding the server's failure", async () => {
   const server = await Scripted.start(async (peer) => {
@@ -25,7 +25,7 @@ test('a login refused fails connect, and the password goes only after Welcome', 
     const hello = await peer.expect('Hello');
     // Nothing more comes before the Welcome.
     assert.equal(await peer.maybe(200), null);
-    peer.send({ kind: 'Welcome', version: 1, frame: 64 << 20, transactions: 32, requests: 64, results: 1n, ahead: 1 << 20, upload: 10n }, hello.request);
+    peer.send(welcome({ results: 1n, upload: 10n }), hello.request);
     const login = await peer.expect('Login');
     assert.equal(login.message.profile, 'ann');
     peer.error(login, 200, 'the login failed');
@@ -40,15 +40,49 @@ test('a login refused fails connect, and the password goes only after Welcome', 
 
 test("Welcome's limits are kept", async () => {
   const server = await Scripted.start(async (peer) => {
-    await peer.handshake({ transactions: 3, requests: 5, ahead: 4096, upload: 1000n });
+    await peer.handshake({
+      frame: 8192,
+      transactions: 3,
+      requests: 5,
+      results: 2000n,
+      ahead: 4096,
+      upload: 1000n,
+      uploads: 2,
+      serverTransactions: 7,
+      requestBytes: 6000n,
+      idleTransaction: 9000,
+      idleConnection: 11_000,
+    });
     await peer.closed;
   });
   const conn = await connect(server.options);
-  assert.equal(conn.limits.transactions, 3);
-  assert.equal(conn.limits.requests, 5);
-  assert.equal(conn.limits.ahead, 4096);
-  assert.equal(conn.limits.upload, 1000);
-  assert.equal(conn.limits.uploads, 4);
+  assert.deepEqual(conn.limits, {
+    version: 1,
+    frame: 8192,
+    transactions: 3,
+    requests: 5,
+    results: 2000,
+    ahead: 4096,
+    upload: 1000,
+    uploads: 2,
+    serverTransactions: 7,
+    requestBytes: 6000,
+    idleTransaction: 9000,
+    idleConnection: 11_000,
+  });
+  await conn.close();
+  await server.done();
+});
+
+test("Welcome's times and lengths of all ones are no limit", async () => {
+  const server = await Scripted.start(async (peer) => {
+    const [u32, u64] = [0xffff_ffff, (1n << 64n) - 1n];
+    await peer.handshake({ upload: u64, requestBytes: u64, idleTransaction: u32, idleConnection: u32 });
+    await peer.closed;
+  });
+  const conn = await connect(server.options);
+  const { upload, requestBytes, idleTransaction, idleConnection } = conn.limits;
+  assert.deepEqual([upload, requestBytes, idleTransaction, idleConnection], [Infinity, Infinity, Infinity, Infinity]);
   await conn.close();
   await server.done();
 });
@@ -509,10 +543,11 @@ test('a held Begin is refused once the transaction numbers run out, never number
   await server.done();
 });
 
-test("requests waiting whose bytes reach Welcome's frame hold back the next, one of no bytes too", async () => {
+test("requests waiting whose bytes reach Welcome's requestBytes hold back the next, one of no bytes too", async () => {
   const sql = 'SELECT ' + 'x'.repeat(72);
   const server = await Scripted.start(async (peer) => {
-    await peer.handshake({ frame: 200 });
+    // Under a frame of 64 MiB.
+    await peer.handshake({ requestBytes: 200n });
     const begin = await peer.expect('Begin');
     peer.send({ kind: 'Began' }, begin.request, begin.transaction);
     const first = await peer.expect('Execute');
@@ -531,6 +566,29 @@ test("requests waiting whose bytes reach Welcome's frame hold back the next, one
   const statements = [tx.execute(sql), tx.execute(sql)];
   await tx.rollback();
   await Promise.all(statements);
+  await conn.close();
+  await server.done();
+});
+
+test("a request longer than Welcome's requestBytes goes once nothing else waits", async () => {
+  const long = 'SELECT ' + 'x'.repeat(1000);
+  const server = await Scripted.start(async (peer) => {
+    await peer.handshake({ requestBytes: 200n });
+    const begin = await peer.expect('Begin');
+    peer.send({ kind: 'Began' }, begin.request, begin.transaction);
+    const first = await peer.expect('Execute');
+    assert.equal(await peer.maybe(300), null);
+    peer.send({ kind: 'Done', changed: 0n }, first.request, first.transaction);
+    const second = await peer.expect('Execute');
+    assert.equal(second.message.statement.sql, long);
+    peer.send({ kind: 'Done', changed: 0n }, second.request, second.transaction);
+    await peer.rest();
+  });
+  const conn = await connect(server.options);
+  const tx = conn.begin('shop');
+  await tx.began;
+  await Promise.all([tx.execute('SELECT 1'), tx.execute(long)]);
+  await tx.rollback();
   await conn.close();
   await server.done();
 });

@@ -11,3 +11,4 @@ mod stopping;
 mod support;
 mod tls;
 mod transactions;
+mod welcome;

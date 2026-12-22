@@ -33,6 +33,11 @@ export type ServerMessage =
       results: bigint;
       ahead: number;
       upload: bigint;
+      uploads: number;
+      serverTransactions: number;
+      requestBytes: bigint;
+      idleTransaction: number;
+      idleConnection: number;
     }
   | { kind: 'Ok' }
   | { kind: 'Began' }
@@ -153,6 +158,11 @@ export function encodeAnswer(m: ServerMessage, request: number, transaction: num
       out.u64(m.results);
       out.u32(m.ahead);
       out.u64(m.upload);
+      out.u32(m.uploads);
+      out.u32(m.serverTransactions);
+      out.u64(m.requestBytes);
+      out.u32(m.idleTransaction);
+      out.u32(m.idleConnection);
       break;
     case 'Ok':
     case 'Began':
