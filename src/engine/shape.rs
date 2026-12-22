@@ -19,6 +19,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::Path;
 
+use crate::service::names;
 use crate::wire::crc32c;
 
 /// How a system is made up.
@@ -155,7 +156,8 @@ pub(crate) fn read(dir: &Path) -> io::Result<Option<Shape>> {
 }
 
 /// Writes `shape` as `dir`'s shape file: under a temporary name, synced, then renamed
-/// into place, so that the file is whole or missing.
+/// into place, so that the file is whole or missing. Its name is durable once this
+/// returns.
 pub(crate) fn write(dir: &Path, shape: Shape) -> io::Result<()> {
     let bytes = shape.encode()?;
     let tmp = dir.join(SHAPE_TEMPORARY);
@@ -167,7 +169,8 @@ pub(crate) fn write(dir: &Path, shape: Shape) -> io::Result<()> {
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, dir.join(SHAPE_FILE))
+    names::rename(&tmp, &dir.join(SHAPE_FILE))?;
+    names::sync_dir(dir, true)
 }
 
 /// Checks `wanted`, a config's shape, against the shape `dir` records, before any
@@ -232,6 +235,18 @@ mod tests {
             let err = read(dir.path()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "cut at {cut}");
         }
+    }
+
+    /// The file's name is durable once it is written, or the write fails.
+    #[test]
+    fn the_shape_files_name_is_durable_once_written() {
+        use crate::test_support::failing_syncs;
+        let dir = TempDir::new("shape_name");
+        write(dir.path(), Shape::single()).unwrap();
+        assert!(crate::test_support::names::pending(dir.path()).is_empty());
+        failing_syncs::fail(dir.path());
+        assert!(write(dir.path(), Shape::single()).is_err());
+        failing_syncs::heal(dir.path());
     }
 
     #[test]

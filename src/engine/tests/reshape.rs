@@ -19,9 +19,11 @@ use crate::partition::{
     MoveStep, append_to_log, cut_log, log_file_name, move_log, new_log_file, old_path, read_log,
     read_log_file, write_log_file,
 };
+use crate::test_support::names::{pending, pending_under};
 use crate::test_support::{
-    SimCluster, TempDir, block_of, client_partition, client_settings, partition_server_id,
-    sim_client_config, sim_lookup_config, single_lookup_config, tiny_server_config, transact,
+    SimCluster, TempDir, block_of, client_partition, client_settings, failing_syncs,
+    partition_server_id, sim_client_config, sim_lookup_config, single_lookup_config,
+    tiny_server_config, transact,
 };
 use crate::transport::sim::SimConfig;
 use crate::wire::{BlockState, LogEntry, NodeId, PartitionMeta};
@@ -779,6 +781,13 @@ fn a_reshape_stopped_after_any_step_leaves_the_source_and_a_target_that_does_not
             continue;
         }
         assert!(!target.join("magoi.shape").exists(), "{step:?}");
+        // What makes the target refused is durable from the start, and every name in it
+        // before the shape file is written.
+        assert!(!pending(base.path()).contains(&target), "{step:?}");
+        assert!(!pending(&target).contains(&target.join("lookup")));
+        if step >= Step::Journal {
+            assert_eq!(pending_under(&target), Vec::<PathBuf>::new(), "{step:?}");
+        }
         assert_eq!(
             start_kind(&target, to),
             io::ErrorKind::InvalidData,
@@ -792,8 +801,29 @@ fn a_reshape_stopped_after_any_step_leaves_the_source_and_a_target_that_does_not
     }
     let target = base.path().join("done");
     reshape_dirs(&src, &target, to, Step::Done).unwrap();
+    assert_eq!(pending_under(&target), Vec::<PathBuf>::new());
     let engine = Engine::local(&target, config(to)).unwrap();
     assert_same(&before, &seen(&engine));
+}
+
+/// A reshape that cannot make a name in its target durable fails, and leaves no shape
+/// file: the operator, who may delete the source once it succeeds, is told.
+#[test]
+fn a_reshape_whose_names_may_be_lost_fails_with_no_shape_file() {
+    let base = TempDir::new("reshape_names");
+    let src = base.path().join("src");
+    made(&src, Shape::single(), 4);
+    for (n, name) in ["lookup", "block-0", "block-2", "partition-0", "partition-2"]
+        .into_iter()
+        .enumerate()
+    {
+        let target = base.path().join(format!("target-{n}"));
+        failing_syncs::fail(&target.join(name));
+        let reshaped = reshape(&src, &target, Shape::whole(3, 3));
+        failing_syncs::heal(&target.join(name));
+        assert!(matches!(reshaped, Err(Error::Io(_))), "{name}");
+        assert!(!target.join("magoi.shape").exists(), "{name}");
+    }
 }
 
 /// A sealed copy that fails its check is passed over for a sound one on another

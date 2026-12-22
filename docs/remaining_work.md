@@ -1,6 +1,6 @@
 # Remaining work
 
-What is left to do, as of 21 December 2026. Every item of the original request (the throughput,
+What is left to do, as of 22 December 2026. Every item of the original request (the throughput,
 client API and append plans, and what followed them) is built and committed, and so are the table
 model, the data-model plan and the SQL parser's plans, the first piece of the SQL layer
 (`docs/sql-layer-plan.md`), the first section of the query planner and evaluator
@@ -39,7 +39,8 @@ rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
 `docs/sql-heuristics-plan.md` (section 1). So is shortening the commit log (`docs/commit-log-plan.md`, every
 step, 5 December 2026, reviewed and validated; section 1), and a select item's subquery under
 rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
-2026; section 1). Section 8
+2026; section 1), and so is syncing directories (`docs/directory-sync-plan.md`, every step, 21
+December 2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing
 is scheduled (section 2): each item is for the user to take up or leave. Sections 1 and 3 are a
@@ -51,6 +52,15 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 Every plan here is built, the latest first; none is waiting to start. What each leaves is in
 sections 5 and 8.
+
+**Syncing directories**: `docs/directory-sync-plan.md`, written on 21 December 2026 against
+`9c330d3`, **built the same day, all four steps**, its eight assumptions confirmed by the user as
+written, and its gate kept as built on 22 December (section 3). A block server syncs its directory after a
+file is created or renamed, before it relies on the name: above all, before it deletes a block's open
+file for the sealed one just renamed into place. So do the places that make the names above it (the
+services' directories, the lookup service's journal, the shape file, a new partition log, a reshape's
+target). On a power loss the simulator undoes the names not yet durable. What it leaves is in sections 4
+and 5.
 
 **A JavaScript library for the SQL server, with a pool**: `docs/js-client-plan.md`, written on 6
 December 2026 against `2584772`, **built the same day, every step**, step 8's measurements taken on
@@ -514,10 +524,11 @@ A `DropProfile` or a `PutProfile` that would leave no enabled administrator is r
 `LastAdministrator` (206), and changes nothing; two at once conflict, by a row each writes of the
 administrator that stays (`keeps_an_administrator`, `server/src/profiles.rs`).
 
-No plan is scheduled. The last plan built, `docs/js-client-plan.md` (section 1), the JavaScript
+No plan is scheduled. The last plan built, `docs/directory-sync-plan.md` (section 1), leaves what is in
+sections 4 and 5. The one before it, `docs/js-client-plan.md` (section 1), the JavaScript
 library for the SQL server, leaves what is in section 5, "The SQL server", beside what the server
 plan leaves. The one before it, `docs/sql-filter-order-plan.md` (section 1), leaves what is in
-section 8, "What the filter-order plan leaves". Since then (7 to 15 December 2026) no plan was built:
+section 8, "What the filter-order plan leaves". Between those two and the last (7 to 15 December 2026) no plan was built:
 the client guide and the protocol document were rewritten, the crate's modules came to be named
 under `magoidb`, and a license and a root `README.md` were added.
 
@@ -525,6 +536,17 @@ under `magoidb`, and a license and a root `README.md` were added.
 
 Nothing waits for the user's decision. What follows is what was asked and how it was answered, the
 latest first.
+
+**Where the directory is synced, step 4's gate of `docs/directory-sync-plan.md`**: in the handler, **kept
+as built by the user on 22 December 2026**. Measured on the laptop server: putting a sealed file in place
+took 8.7 ms at the mean against 5.3, slower in all 8 pairs of runs, and no number a client sees moved. The
+other choice, in the service's next sync job with the deletion and the answer held until it ends, is
+entered in section 5.
+
+**The assumptions of `docs/directory-sync-plan.md`**, written on 21 December 2026: eight, each with
+its other choice, **all confirmed by the user as written the same day**. The ones that decide most:
+the names above the block servers' are part of the work (2); the sync is made in the handler (3); and
+a failed directory sync stops the server (4).
 
 **The pool's defaults, step 8's gate of `docs/js-client-plan.md`**: 1 to 4 connections, 8
 transactions on one before another is opened, 32 in all, 30 s to wait for a place, 60 s idle, **kept
@@ -982,9 +1004,14 @@ record handle, fails its `commit` (`.claude/rules/engine.md`).
   writing `docs/commit-log-plan.md`, which limits it to the recent entries, 8,192 to 16,384 (built, 5 December
   2026). Telling a damaged entry from a torn end, so that the good entries after it are kept, is its section
   11's third item (section 5 here).
-- No directory is synced after a file is created or renamed, so on Linux a new or renamed file's
-  name may not survive a power loss; but a partition log's move (`docs/commit-log-plan.md`, section 3) syncs
-  its directory when it creates `<id>.old` and after it renames the new log into place, on Unix.
+- On Windows no directory is synced after a file is created or renamed (the standard library has no such
+  call), so names there rest on NTFS's own journal. On Unix each is, before anything relies on it
+  (`docs/directory-sync-plan.md`).
+- An open block's file lost some other way than by a power loss, such as by hand or by a damaged file system,
+  comes back as a complete empty block when a client next uses it (`docs/directory-sync-plan.md`, section 8).
+- A system's first start fails if this user can write the directory above it and not read it, since that
+  directory has to be opened to be synced; a second start finds the directory made and goes on
+  (`docs/directory-sync-plan.md`, Implementation notes).
 - A failed scrub is not tried again, and the scrub waits while the disk worker has other jobs, so
   constant seals would starve it.
 - A failed delete of an open file, when a copy replaces it, is retried only at the next startup.
@@ -1116,8 +1143,12 @@ section it comes from. An item several plans list is written once.
 - **Appends kept in memory during a sync**, written when it ends, only if the probe shows that
   appends wait for an `fsync`; and **more than one sync in flight**, one for each file (sync
   thread, section 17).
-- **Syncing directories** after a file is created or renamed (sync thread, section 17; the
-  fault is in section 4).
+- **A directory's sync off the server's thread**, in the service's next sync job, with the deletion of the
+  open file and the answer held until it ends (`docs/directory-sync-plan.md`, assumption 3's other choice).
+  It would save the thread some 3.4 ms a sealed block, and needs a state for blocks between the rename and
+  the sync, with crash tests of its own.
+- **Fewer directory syncs**, by one for several names (`docs/directory-sync-plan.md`, section 8). One a
+  block is already rare.
 - **Reading the sound chunks of a damaged sealed file** when it is the only copy
   (single-server, section 14).
 
@@ -1702,7 +1733,10 @@ user said it is closer to the hardware the system will run on.
   `~/db_work/heuristics-five.sh` and `heuristics-five-b.sh`), results in
   `results/sql_costs_five_*.txt`; its step 9, part six (`sql_costs_part_six`, by
   `~/db_work/heuristics-six.sh`, each group and size a file of its own), results in
-  `results/sql_costs_six_<group>_<size>.txt`, `sql_costs_six_done.txt` written at the end.
+  `results/sql_costs_six_<group>_<size>.txt`, `sql_costs_six_done.txt` written at the end. The
+  directory-sync plan's step 4 (21 December 2026): `~/db_work/db-dirsync-before` (`9c330d3`) and
+  `~/db_work/db-dirsync`, run interleaved by `~/db_work/dirsync-step4.sh` (`ROUNDS` and `WHAT` narrow
+  it), results in `results/dirsync/`.
 - **`tables` and `tables-writers` print no runner counters**, so their syncs a commit are not
   counted; `commits` and `all` print them.
 - **Its disk varies a lot**: probe before and after each run with

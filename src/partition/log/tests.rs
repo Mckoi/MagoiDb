@@ -527,3 +527,29 @@ fn a_move_whose_first_sync_fails_changes_nothing() {
     assert!(!old_path(&path).exists());
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
+
+/// A log's name is durable once it is created, and so is its old file's once it moves.
+/// A new log whose name cannot be made durable is marked failed, as by a move, so that
+/// the server stops before it answers from it.
+#[test]
+fn a_logs_names_are_durable_once_made() {
+    use crate::test_support::failing_syncs;
+    use crate::test_support::names::pending;
+    let dir = TempDir::new("log_names");
+    let path = dir.path().join("p.log");
+    let mut log = log_of(&path, 10);
+    assert!(pending(dir.path()).is_empty());
+    assert!(!log.failed());
+    log.move_out(5).unwrap();
+    assert!(pending(dir.path()).is_empty());
+
+    // The old file's name, at a first move: the move is not tried again.
+    let mut unmoved = log_of(&dir.path().join("r.log"), 10);
+    failing_syncs::fail(dir.path());
+    let other = Log::create(&dir.path().join("q.log"), meta(), false).unwrap();
+    assert!(unmoved.move_out(5).is_err());
+    failing_syncs::heal(dir.path());
+    assert!(other.failed());
+    assert!(unmoved.failed());
+    assert_eq!(unmoved.start(), 0);
+}

@@ -10,7 +10,10 @@ use super::support::caps;
 use crate::lookup::{LookupConfig, LookupService};
 use crate::partition::{CommitRejection, PartitionServer, PartitionServerConfig, WorkerHost};
 use crate::service::{Envelope, Outbox, Outgoing, Service};
-use crate::test_support::{TempDir, partition_server_id, sim_lookup_config, sim_partition_config};
+use crate::test_support::names::pending;
+use crate::test_support::{
+    TempDir, failing_syncs, partition_server_id, sim_lookup_config, sim_partition_config,
+};
 use crate::transport::LocalEndpoint;
 use crate::wire::{LogEntry, Message, NodeId, Outcome, Time};
 
@@ -1562,4 +1565,87 @@ fn a_client_with_nothing_queued_or_rejected_is_not_remembered() {
     // Sent again, found in the log: still none.
     committed(answer(&mut net, p(0), sent, 100));
     assert_eq!(net.server(0).clients_remembered(pid), Some(0));
+}
+
+/// The promises the lookup service asks server 0 for when partitions "a" and "b" are
+/// created, taken from the queue.
+fn two_promises(net: &mut Net) -> [Envelope; 2] {
+    ["a", "b"].map(|name| {
+        let create = Message::CreatePartition {
+            name: name.to_string(),
+            kind: "head-only".to_string(),
+            caps: caps(),
+        };
+        net.send(NodeId::LOOKUP, create);
+        net.deliver(|_, to, _| to == NodeId::LOOKUP);
+        let at = net
+            .queue
+            .iter()
+            .position(|s| s.out.to == p(0) && matches!(s.out.message, Message::Promise { .. }))
+            .expect("a promise asked for");
+        let Sent { from, out } = net.queue.remove(at);
+        Envelope {
+            from,
+            request_id: out.request_id,
+            message: out.message,
+        }
+    })
+}
+
+/// A new partition's log whose name cannot be made durable stops the server before it
+/// answers for the partition: at the end of a sync in flight meanwhile, and at the
+/// next to begin.
+#[test]
+fn a_new_log_whose_name_may_be_lost_stops_the_server() {
+    let mut net = Net::new("log_name_failed", 1, sim_partition_config());
+    let [first, second] = two_promises(&mut net);
+    let dir = net.dir.path().join("partition-0");
+    let now = Time(net.now);
+    let server = net.servers[0].as_mut().unwrap();
+    let mut out = Outbox::new();
+    server.handle(first, now, &mut out);
+    let job = server.begin_sync().unwrap().expect("a vote to sync");
+    failing_syncs::fail(&dir);
+    server.handle(second, now, &mut out);
+    failing_syncs::heal(&dir);
+    assert!(server.end_sync(job.run()).is_err());
+    assert!(server.begin_sync().is_err());
+}
+
+/// A start makes every name in the server's directory durable before it deletes or
+/// renames anything there, and then the name of a log whose creation it finishes.
+#[test]
+fn a_start_makes_the_names_of_its_logs_durable() {
+    let mut net = Net::new("log_names_open", 1, sim_partition_config());
+    let pid = net.create();
+    net.stop(0);
+    let dir = net.dir.path().join("partition-0");
+    let log = dir.join(crate::partition::log_file_name(pid));
+    let tmp = log.with_extension(crate::partition::TEMPORARY_EXTENSION);
+    assert!(pending(&dir).is_empty());
+
+    // The rename undone, and a creation cut short beside it.
+    std::fs::rename(&log, &tmp).unwrap();
+    let torn = dir.join(crate::partition::log_file_name(pid + 1));
+    let torn = torn.with_extension(crate::partition::TEMPORARY_EXTENSION);
+    std::fs::write(&torn, b"").unwrap();
+    crate::service::names::created(&tmp);
+    failing_syncs::fail(&dir);
+    let config = sim_partition_config();
+    let registry = crate::model::registry();
+    let opened = PartitionServer::open(
+        &dir,
+        config,
+        p(0),
+        NodeId::LOOKUP,
+        net.host.clone(),
+        registry,
+    );
+    failing_syncs::heal(&dir);
+    assert!(opened.is_err());
+    assert!(tmp.exists() && torn.exists() && !log.exists());
+
+    net.start(0);
+    assert!(log.exists() && !tmp.exists() && !torn.exists());
+    assert!(pending(&dir).is_empty());
 }

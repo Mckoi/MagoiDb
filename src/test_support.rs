@@ -742,6 +742,123 @@ pub(crate) mod failing_syncs {
     }
 }
 
+/// The names in each directory that a power loss may still undo: the files created and
+/// renamed through `service::names` since the directory was last synced.
+///
+/// Kept whether or not syncing is on, as `synced` is, and outliving the services too. A
+/// deletion is not noted: it stays done, the worst order POSIX allows.
+pub(crate) mod names {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::synced as lengths;
+    use crate::service::names::dir_of;
+
+    /// One name not yet durable.
+    struct Change {
+        /// The name made.
+        to: PathBuf,
+        /// The name it had, for a rename.
+        from: Option<PathBuf>,
+        /// The bytes of the file a rename replaced, and its synced length.
+        replaced: Option<(Vec<u8>, Option<u64>)>,
+    }
+
+    /// The changes in each directory, the first made first.
+    static CHANGES: Mutex<BTreeMap<PathBuf, Vec<Change>>> = Mutex::new(BTreeMap::new());
+
+    fn changes() -> MutexGuard<'static, BTreeMap<PathBuf, Vec<Change>>> {
+        CHANGES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note(change: Change) {
+        let dir = dir_of(&change.to).to_path_buf();
+        changes().entry(dir).or_default().push(change);
+    }
+
+    /// Notes that `path` was created.
+    pub(crate) fn created(path: &Path) {
+        note(Change {
+            to: path.to_path_buf(),
+            from: None,
+            replaced: None,
+        });
+    }
+
+    /// Notes that `from` was renamed to `to`, over a file that held `replaced` if
+    /// there was one.
+    pub(crate) fn renamed(from: &Path, to: &Path, replaced: Option<Vec<u8>>) {
+        note(Change {
+            to: to.to_path_buf(),
+            from: Some(from.to_path_buf()),
+            replaced: replaced.map(|bytes| (bytes, lengths::get(to))),
+        });
+    }
+
+    /// The names in `dir` are durable.
+    pub(crate) fn synced(dir: &Path) {
+        changes().remove(dir);
+    }
+
+    /// The names made in `dir` that are not durable, in the order they were made.
+    pub(crate) fn pending(dir: &Path) -> Vec<PathBuf> {
+        changes()
+            .get(dir)
+            .map(|c| c.iter().map(|c| c.to.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// [`pending`], in `dir` and every directory under it.
+    pub(crate) fn pending_under(dir: &Path) -> Vec<PathBuf> {
+        changes()
+            .iter()
+            .filter(|(d, _)| d.starts_with(dir))
+            .flat_map(|(_, c)| c.iter().map(|c| c.to.clone()))
+            .collect()
+    }
+
+    /// Loses power over `dir` and what is under it: each name not yet durable is
+    /// undone if `lost` says so, the last made first, and is durable otherwise.
+    pub(crate) fn undo(dir: &Path, mut lost: impl FnMut() -> bool) {
+        let mut changes = changes();
+        let under: Vec<PathBuf> = changes
+            .keys()
+            .filter(|d| d.starts_with(dir))
+            .cloned()
+            .collect();
+        for dir in under {
+            for change in changes.remove(&dir).expect("listed above").iter().rev() {
+                if lost() {
+                    undo_one(change);
+                }
+            }
+        }
+    }
+
+    /// Undoes one change. A file since deleted or renamed away stays so.
+    fn undo_one(change: &Change) {
+        let Some(from) = &change.from else {
+            if change.to.is_dir() {
+                std::fs::remove_dir_all(&change.to).expect("undo a directory's creation");
+            } else if change.to.exists() {
+                std::fs::remove_file(&change.to).expect("undo a file's creation");
+            }
+            return;
+        };
+        if !change.to.exists() {
+            return;
+        }
+        std::fs::rename(&change.to, from).expect("undo a rename");
+        if let Some((bytes, synced)) = &change.replaced {
+            std::fs::write(&change.to, bytes).expect("put back a file renamed over");
+            if let Some(len) = synced {
+                lengths::set(&change.to, *len);
+            }
+        }
+    }
+}
+
 pub(crate) mod synced {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -803,6 +920,13 @@ pub(crate) mod switches {
     pub(crate) fn skip_sync_at_open() -> bool {
         static CELL: OnceLock<bool> = OnceLock::new();
         on("DB_SKIP_SYNC_AT_OPEN", &CELL)
+    }
+
+    /// `DB_SKIP_DIR_SYNC`: syncing a directory (`service::names::sync_dir`) does nothing,
+    /// so a power loss may undo the names in it.
+    pub(crate) fn skip_dir_sync() -> bool {
+        static CELL: OnceLock<bool> = OnceLock::new();
+        on("DB_SKIP_DIR_SYNC", &CELL)
     }
 
     /// `DB_BREAK_APPEND_HEAD_CHECK`: the record-level merge (`model::Merge::check_one`)

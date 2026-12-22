@@ -1,4 +1,5 @@
-//! Servers losing power or crashing while appending, and while a sync is in flight.
+//! Servers losing power or crashing while appending, while a sync is in flight, and once
+//! they rely on the name of a file they made.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -7,7 +8,7 @@ use super::support::{aging, cluster, tell, wait_until_sealed};
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError, ClientConfig, ClusterBlockStore};
 use crate::test_support::{
     SimCluster, block_of, locate, read_from, sim_client_config, sim_lookup_config,
-    tiny_server_config,
+    single_lookup_config, tiny_server_config,
 };
 use crate::transport::Endpoint;
 use crate::transport::sim::{Crash, SimConfig, SimEndpoint};
@@ -254,6 +255,65 @@ fn every_holder_losing_power_just_after_a_sync_loses_nothing_acknowledged() {
     for (key, bytes) in written {
         assert_eq!(read_fresh(&mut c, key), Ok(bytes.to_vec()));
     }
+}
+
+/// Every server of `c` loses power after it has acknowledged the first write to a new
+/// block, or, with `sealed`, once each has put the block's sealed file in place and
+/// deleted the open one. The allocation still reads back.
+///
+/// The step that loses power does nothing itself: what is at stake is whether the name
+/// an earlier step made was durable before the server relied on it. With the
+/// directory's sync skipped (`DB_SKIP_DIR_SYNC`) the open file's creation, or the
+/// sealed file's rename, is undone on every server, and nothing holds the block.
+fn every_server_loses_power_relying_on_a_name(mut c: SimCluster, sealed: bool) {
+    let mut store = c.client(ClientConfig {
+        cache_budget: 0,
+        ..sim_client_config()
+    });
+    let probe = c.endpoint();
+    let key = store.write(b"acknowledged").unwrap();
+    let block = block_of(key);
+    if sealed {
+        tell(
+            &probe,
+            NodeId::LOOKUP,
+            Message::RequestSeal { block_id: block },
+        );
+        wait_until_sealed(&c, &probe, block);
+    }
+    let set = locate(&probe, block).0;
+    assert_eq!(set, c.servers);
+    for &server in &set {
+        c.network.crash_on_step(server, Crash::PowerLoss, is_ping);
+        tell(&probe, server, Message::Ping { token: 1 });
+    }
+    after_the_crashes(&c, &probe, &set);
+    assert_eq!(read_fresh(&mut c, key), Ok(b"acknowledged".to_vec()));
+}
+
+fn single(name: &str) -> SimCluster {
+    let (sim, server) = (SimConfig::default(), tiny_server_config());
+    SimCluster::new(name, sim, 1, server, single_lookup_config())
+}
+
+#[test]
+fn every_holder_losing_power_keeps_a_new_block_it_acknowledged_a_write_to() {
+    every_server_loses_power_relying_on_a_name(cluster("crash_name_new"), false);
+}
+
+#[test]
+fn every_holder_losing_power_keeps_the_sealed_file_it_put_in_place() {
+    every_server_loses_power_relying_on_a_name(cluster("crash_name_sealed"), true);
+}
+
+#[test]
+fn the_only_server_losing_power_keeps_a_new_block_it_acknowledged_a_write_to() {
+    every_server_loses_power_relying_on_a_name(single("crash_name_new_one"), false);
+}
+
+#[test]
+fn the_only_server_losing_power_keeps_the_sealed_file_it_put_in_place() {
+    every_server_loses_power_relying_on_a_name(single("crash_name_sealed_one"), true);
 }
 
 /// A read of a sealed block is answered while the server's sync is in flight, long

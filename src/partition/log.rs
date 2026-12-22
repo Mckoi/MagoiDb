@@ -26,7 +26,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::service::FileSync;
+use crate::service::{FileSync, names};
 use crate::wire::partition::ENTRY_LEN;
 use crate::wire::{LogEntry, PartitionMeta, Reader, WireError, Writer, crc32c};
 
@@ -224,19 +224,9 @@ fn read_old(mut file: &File, from: u64, to: u64) -> io::Result<Vec<LogEntry>> {
 }
 
 /// Makes the directory that holds `path` durable, so that a file created or renamed
-/// in it keeps its name through a power loss. Only on Unix: Windows has no such call.
-fn sync_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+/// in it keeps its name through a power loss. Whether or not the log syncs.
+fn sync_dir_of(path: &Path) -> io::Result<()> {
+    names::sync_dir(names::dir_of(path), true)
 }
 
 /// Where a move of entries to the old file stops, for tests that leave one as a
@@ -283,7 +273,9 @@ impl Log {
     /// Creates the log file at `path` for a partition it does not yet hold. Its `Meta`
     /// record is written under the temporary name [`temporary_path`] and the file then
     /// renamed, so a log file always begins with a whole first record unless it is
-    /// damaged. A creation cut short leaves only the temporary file.
+    /// damaged. A creation cut short leaves only the temporary file. If the log's name
+    /// cannot be made durable, the log is marked failed, as by a move, and the server
+    /// stops at its next sync point.
     pub(crate) fn create(path: &Path, meta: PartitionMeta, sync: bool) -> io::Result<Self> {
         let mut bytes = Vec::new();
         Record::Meta(meta.clone()).encode(&mut bytes);
@@ -298,7 +290,8 @@ impl Log {
         // lost would read as damaged and stop the server.
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)?;
+        names::rename(&tmp, path)?;
+        let dir_synced = sync_dir_of(path);
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let mut log = Self {
             path: path.to_path_buf(),
@@ -313,6 +306,9 @@ impl Log {
             old: None,
         };
         log.sync_whole()?;
+        if dir_synced.is_err() {
+            log.lengths.fail();
+        }
         Ok(log)
     }
 
@@ -674,11 +670,11 @@ impl Log {
             return Ok(());
         }
         // 3. Renamed into place.
-        if let Err(err) = std::fs::rename(&tmp, &self.path) {
+        if let Err(err) = names::rename(&tmp, &self.path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
-        let dir_synced = sync_dir(&self.path);
+        let dir_synced = sync_dir_of(&self.path);
         if step == MoveStep::Renamed {
             return dir_synced;
         }
@@ -719,7 +715,8 @@ impl Log {
     /// Step 1 of a move: entries `start + 1..=upto` written to the old file at their
     /// places, over any left from a move that did not finish, and synced; the file cut
     /// after them; and its directory synced on the log's first move, whether this
-    /// created the file or an earlier try, cut short, did.
+    /// created the file or an earlier try, cut short, did. If that last sync fails the
+    /// log is marked failed.
     fn write_old(&mut self, upto: u64) -> io::Result<()> {
         let path = old_path(&self.path);
         let created = !path.try_exists()?;
@@ -729,6 +726,9 @@ impl Log {
             .create(true)
             .truncate(false)
             .open(&path)?;
+        if created {
+            names::created(&path);
+        }
         let mut bytes = Vec::new();
         for entry in &self.entries[..(upto - self.start.index) as usize] {
             encode_old(entry, &mut bytes);
@@ -741,8 +741,13 @@ impl Log {
         // A sync of its own each time, so that a sync that once failed is not taken
         // as covering what this move wrote: it writes every entry not yet moved again.
         FileSync::open(&path, len, false)?.sync_whole(&file, true)?;
-        if created || self.start.index == 0 {
-            sync_dir(&path)?;
+        if (created || self.start.index == 0)
+            && let Err(err) = sync_dir_of(&path)
+        {
+            // The move would be tried again, and a later sync of the directory can
+            // succeed although the name was lost.
+            self.lengths.fail();
+            return Err(err);
         }
         if self.old.is_none() {
             self.old = Some(File::open(&path)?);
@@ -930,6 +935,7 @@ pub(crate) fn copy_old_file(from: &Path, to: &Path, log: &LogFile) -> io::Result
         .write(true)
         .create_new(true)
         .open(&target)?;
+    names::created(&target);
     let len = log.start.index * OLD_ENTRY;
     let mut left = len;
     let mut buf = vec![0; (OLD_PIECE * OLD_ENTRY) as usize];
@@ -940,7 +946,7 @@ pub(crate) fn copy_old_file(from: &Path, to: &Path, log: &LogFile) -> io::Result
         left -= n as u64;
     }
     file.sync_all()?;
-    sync_dir(&target)?;
+    sync_dir_of(&target)?;
     Ok(len)
 }
 
@@ -965,8 +971,8 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(&tmp, path)?;
-    sync_dir(path)
+    names::rename(&tmp, path)?;
+    sync_dir_of(path)
 }
 
 /// The promise and every entry of the log at `path`, those moved out included, read

@@ -48,6 +48,7 @@ use crate::partition::{
     LogFile, OLD_EXTENSION, TEMPORARY_EXTENSION, check_old_file, copy_old_file, log_file_name,
     new_log_file, read_log_file, write_log_file,
 };
+use crate::service::names;
 use crate::wire::{BlockState, LogEntry, NodeId};
 
 /// What a reshape did.
@@ -458,7 +459,7 @@ pub(crate) fn run(
     // of the first source server.
     let existing_below = servers.first().and_then(|f| f.existing_below);
     for (_, dir) in &target.block_servers {
-        std::fs::create_dir_all(dir)?;
+        names::create_dirs(dir)?;
         if let Some(below) = existing_below {
             block_files::write_existing_below(dir, below)?;
         }
@@ -486,6 +487,9 @@ pub(crate) fn run(
             }
             Copy::Unwritten => {}
         }
+    }
+    for (_, dir) in &target.block_servers {
+        names::sync_dir(dir, true)?;
     }
     done.sealed_blocks = copies
         .iter()
@@ -521,7 +525,7 @@ pub(crate) fn run(
         }
     }
     for (_, dir) in &target.partition_servers {
-        std::fs::create_dir_all(dir)?;
+        names::create_dirs(dir)?;
         for (partition_id, copy) in &logs {
             let path = dir.join(log_file_name(*partition_id));
             // The old entries first, so that a log never names a start its old file
@@ -577,8 +581,12 @@ pub(crate) fn run(
             epoch: p.epoch.max(copy.highest_promise) + 1,
         }));
     }
-    std::fs::create_dir_all(&target.lookup)?;
+    names::create_dirs(&target.lookup)?;
     write_synced(&target.lookup.join(JOURNAL_FILE), &journal)?;
+    // Every name in the target is durable before the shape file says it is a system,
+    // and so before the operator may delete the source.
+    names::sync_dir(&target.lookup, true)?;
+    names::sync_dir(&target.dir, true)?;
     done.bytes_written += journal.len() as u64;
     if until == Step::Journal {
         return Ok(done);
@@ -613,10 +621,11 @@ fn check_target(dir: &Path) -> io::Result<()> {
 /// Creates the target directory, which must be missing or empty, with its lookup
 /// service's directory, so that a target left part way, with no shape file, is one
 /// `Engine::local` refuses, and takes its lock, so that nothing starts a system in it
-/// meanwhile.
+/// meanwhile. The lookup service's directory is durable before anything else is
+/// written: without its name, `Engine::local` would take what is there for a new system.
 fn take_target(dir: &Path) -> io::Result<File> {
     check_target(dir)?;
-    std::fs::create_dir_all(dir.join(LOOKUP_DIR))?;
+    names::create_dirs_synced(&dir.join(LOOKUP_DIR))?;
     lock_dir(dir)
 }
 
@@ -754,7 +763,8 @@ fn ids_of(file: &OpenFile) -> Vec<(u32, u32, u32)> {
         .collect()
 }
 
-/// Copies the file at `from` to a new file at `to`, synced.
+/// Copies the file at `from` to a new file at `to`, synced, its name left for the
+/// caller to make durable.
 fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
     if to.exists() {
         return Err(io::Error::new(
@@ -763,6 +773,7 @@ fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
         ));
     }
     std::fs::copy(from, to)?;
+    names::created(to);
     std::fs::OpenOptions::new().write(true).open(to)?.sync_all()
 }
 
@@ -954,13 +965,15 @@ fn verify(
     Ok(())
 }
 
-/// Writes `bytes` as a new file at `path`, synced.
+/// Writes `bytes` as a new file at `path`, synced, its name left for the caller to make
+/// durable.
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
+    names::created(path);
     file.write_all(bytes)?;
     file.sync_all()
 }

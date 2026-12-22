@@ -279,3 +279,26 @@ fn reshape_records_replay_and_the_read_only_replay_agrees() {
     drop(read_only);
     assert_eq!(std::fs::read(&path).unwrap(), damaged);
 }
+
+/// The journal's name is made durable at every open, whether this one created it or
+/// one that died before its sync did, and a journal whose name cannot be is not opened.
+#[test]
+fn the_journals_name_is_durable_once_it_opens() {
+    use crate::test_support::names::pending;
+    use crate::test_support::{failing_syncs, sim_lookup_config};
+    let base = TempDir::new("journal_name");
+    let dir = base.path().join("lookup");
+    drop(service(&dir));
+    assert!(pending(&dir).is_empty());
+    // The directory's own name is left to whoever made the system.
+    assert_eq!(pending(base.path()), vec![dir.clone()]);
+
+    crate::service::names::created(&dir.join(JOURNAL_FILE));
+    drop(service(&dir));
+    assert!(pending(&dir).is_empty());
+
+    failing_syncs::fail(&dir);
+    assert!(LookupService::open(&dir, sim_lookup_config()).is_err());
+    failing_syncs::heal(&dir);
+    drop(service(&dir));
+}

@@ -17,7 +17,7 @@ use super::{
     SEALED_EXTENSION, SealedBlock, temp_path,
 };
 use crate::host::WorkerHost;
-use crate::service::Outbox;
+use crate::service::{Outbox, names};
 use crate::wire::disk::{SealRow, row_pieces};
 use crate::wire::runs::{Piece, Pieces, ids_of, pieces, runs_from_ids};
 use crate::wire::{AllocId, MAX_PAYLOAD, Message, NodeId, Run, Time, allocation_checksum};
@@ -94,7 +94,8 @@ impl<H: WorkerHost> BlockServer<H> {
     /// Freezes a block and returns the pieces of its id list. A sealed block answers
     /// with its length and checksum instead. A block this server does not have is
     /// created frozen, empty and incomplete, so that it can take no allocations later,
-    /// and so that its empty list never stands for allocations the server once held.
+    /// and so that its empty list never stands for allocations the server once held. If
+    /// that block's name cannot be made durable, nothing is answered.
     pub(super) fn freeze(&mut self, block_id: u64) -> Vec<Message> {
         // A new seal attempt makes any build of this block stale, and any copy of a
         // sealed version too: the block is being sealed again.
@@ -106,6 +107,9 @@ impl<H: WorkerHost> BlockServer<H> {
             let Ok(block) = OpenBlock::create(&path, block_id, true, sync) else {
                 return Vec::new();
             };
+            if !self.sync_names() {
+                return Vec::new();
+            }
             self.blocks.insert(block_id, Block::Open(block));
         }
         match self.blocks.get_mut(&block_id).expect("inserted above") {
@@ -402,7 +406,8 @@ impl<H: WorkerHost> BlockServer<H> {
     }
 
     /// Takes the disk worker's answer to build job `id`. The sealed file is renamed
-    /// into place and replaces the open block. Allocations found damaged are taken out
+    /// into place, its name is made durable, and only then does it replace the open
+    /// block, whose file is deleted. Allocations found damaged are taken out
     /// of the block, which becomes incomplete, and fetched again, so that damage on
     /// this server never reaches the sealed file.
     pub(super) fn built(
@@ -427,9 +432,12 @@ impl<H: WorkerHost> BlockServer<H> {
         match answer {
             Answer::Sealed(written) => {
                 let path = self.path(block_id, SEALED_EXTENSION);
-                if std::fs::rename(&tmp, &path).is_err() {
+                if names::rename(&tmp, &path).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                     self.fail_build(block_id, out);
+                    return;
+                }
+                if !self.sync_names() {
                     return;
                 }
                 let reply = Message::Built {
@@ -502,7 +510,8 @@ impl<H: WorkerHost> BlockServer<H> {
     }
 
     /// Puts a sealed block in place of whatever the server held, and deletes the open
-    /// file. A build of the block still under way is cancelled.
+    /// file. The sealed file's name must be durable by now: once the open file is gone
+    /// it is this server's only copy. A build of the block still under way is cancelled.
     fn replace_with_sealed(&mut self, block_id: u64, sealed: SealedBlock) {
         // Its file is closed, and the next read opens it.
         self.open_sealed.forget(block_id);
@@ -762,7 +771,8 @@ impl<H: WorkerHost> BlockServer<H> {
     }
 
     /// Takes the disk worker's answer to the check of copy `id`: a copy that checks
-    /// out as the version asked for is renamed into place.
+    /// out as the version asked for is renamed into place, its name made durable before
+    /// the open file is deleted.
     pub(super) fn checked(&mut self, block_id: u64, id: u64, answer: Answer, out: &mut Outbox) {
         let tmp = temp_path(&self.dir, block_id, id, FETCH_EXTENSION);
         if self.fetches.get(&block_id).is_none_or(|job| job.id != id) {
@@ -786,8 +796,11 @@ impl<H: WorkerHost> BlockServer<H> {
             old.close();
         }
         let path = self.path(block_id, SEALED_EXTENSION);
-        if std::fs::rename(&tmp, &path).is_err() {
+        if names::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if !self.sync_names() {
             return;
         }
         self.replace_with_sealed(block_id, SealedBlock::from_written(path, written));

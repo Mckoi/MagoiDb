@@ -30,7 +30,7 @@ use std::time::Duration;
 
 use crate::block_store::{ClientConfig, ClusterBlockStore};
 use crate::btree::BTreeConfig;
-use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
+use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob, names};
 use crate::wire::{HeldPartition, Message, NodeId, Outcome, PartitionMeta, RejectReason, Time};
 
 mod client;
@@ -238,11 +238,14 @@ impl<H: WorkerHost> PartitionServer<H> {
             .validate()
             .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
         let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
+        names::create_dirs(&dir)?;
         let mut partitions = BTreeMap::new();
         let paths = std::fs::read_dir(&dir)?
             .map(|entry| entry.map(|e| e.path()))
             .collect::<io::Result<Vec<_>>>()?;
+        // Before anything is deleted or answered from: a process that died between a
+        // rename and its sync leaves a name a power loss may still undo.
+        names::sync_dir(&dir, true)?;
         for tmp in &paths {
             if partition_id_of(tmp, log::TEMPORARY_EXTENSION).is_some() {
                 finish_creation(tmp, &tmp.with_extension(LOG_EXTENSION))?;
@@ -849,7 +852,8 @@ fn finish_creation(tmp: &Path, path: &Path) -> io::Result<()> {
         match Log::open(tmp, false) {
             Ok(log) => {
                 drop(log);
-                return std::fs::rename(tmp, path);
+                names::rename(tmp, path)?;
+                return names::sync_dir(names::dir_of(path), true);
             }
             Err(err) if err.kind() == io::ErrorKind::InvalidData => {}
             Err(err) => return Err(err),
@@ -930,6 +934,20 @@ impl<H: WorkerHost> Drop for PartitionServer<H> {
     }
 }
 
+impl<H: WorkerHost> PartitionServer<H> {
+    /// Fails if any log has failed. A log whose sync failed, as it was created, in a
+    /// move or at a sync's end, is never trusted again, even with nothing left to sync:
+    /// the service stops.
+    fn failed_log(&self) -> io::Result<()> {
+        match self.partitions.iter().find(|(_, p)| p.log.failed()) {
+            Some((id, _)) => Err(io::Error::other(format!(
+                "partition {id}: a sync of its log failed"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 impl<H: WorkerHost> Service for PartitionServer<H> {
     /// Whether any log was written to since the last sync began.
     fn unsynced(&self) -> bool {
@@ -941,13 +959,7 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
     /// `Append` a primary sends, so no member counts an entry before the primary has
     /// it on disk.
     fn begin_sync(&mut self) -> io::Result<Option<SyncJob>> {
-        // A log whose sync failed, in a move or at a sync's end, is never trusted
-        // again, even with nothing left to sync: the service stops.
-        if let Some((id, _)) = self.partitions.iter().find(|(_, p)| p.log.failed()) {
-            return Err(io::Error::other(format!(
-                "partition {id}: a sync of its log failed"
-            )));
-        }
+        self.failed_log()?;
         let mut files = Vec::new();
         for (&id, partition) in &mut self.partitions {
             if let Some(handle) = partition.log.begin_sync() {
@@ -962,7 +974,8 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
     }
 
     /// Ends the sync in flight: moves each log's synced length up to the length noted
-    /// when it began. Fails if any log's sync failed.
+    /// when it began. Fails if any log's sync failed, this one or one made in a handler
+    /// meanwhile, so that no message held for this sync leaves relying on it.
     fn end_sync(&mut self, done: SyncDone) -> io::Result<()> {
         let mut results: BTreeMap<u64, io::Result<()>> = done.into_results().into_iter().collect();
         let mut failed = Ok(());
@@ -977,7 +990,8 @@ impl<H: WorkerHost> Service for PartitionServer<H> {
                 failed = Err(err);
             }
         }
-        failed
+        failed?;
+        self.failed_log()
     }
 
     fn sync(&mut self) -> io::Result<()> {

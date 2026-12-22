@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use crate::transport::{Endpoint, Waker};
 use crate::wire::{Message, NodeId, Time, decode_frame, encode_frame};
 
+pub(crate) mod names;
 mod stats;
 mod sync;
 

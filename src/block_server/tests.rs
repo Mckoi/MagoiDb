@@ -4,6 +4,7 @@ mod begin_end;
 mod disk;
 mod files;
 mod freeze;
+mod names;
 mod reads;
 mod recovery;
 mod registration;

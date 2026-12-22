@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::service::FileSync;
+use crate::service::{FileSync, names};
 use crate::wire::{NodeId, PartitionMeta, Reader, WireError, Writer, crc32c};
 
 /// One change to the lookup service's durable state.
@@ -245,14 +245,20 @@ impl Journal {
     /// Opens the journal at `path`, creating it if it is missing, and returns it with
     /// every whole record in it. The file is cut after its last whole record, then
     /// synced, when `sync` is on: after a process crash it still holds a tail that was
-    /// never synced, which reads back as good records.
+    /// never synced, which reads back as good records. The journal's name is made durable
+    /// at every open, since a process may have died after creating it and before that.
     pub(crate) fn open(path: &Path, sync: bool) -> io::Result<(Self, Vec<Record>)> {
+        let created = !path.try_exists()?;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
+        if created {
+            names::created(path);
+        }
+        names::sync_dir(names::dir_of(path), sync)?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
 

@@ -20,7 +20,7 @@ use crate::block_store::ClusterBlockStore;
 use crate::host::LocalHost;
 use crate::lookup::{LookupConfig, LookupService};
 use crate::partition::{PartitionServer, PartitionServerConfig, Registry};
-use crate::service::{RunSettings, Service};
+use crate::service::{RunSettings, Service, names};
 use crate::transport::{Endpoint, LocalEndpoint, LocalNetwork};
 use crate::wire::{Message, NodeId, decode_frame, encode_frame};
 
@@ -266,15 +266,15 @@ impl Engine<LocalConnector> {
     /// lock on `dir` while the system runs. Every failure is an [`Error::Io`]: a config
     /// that cannot work, a directory in use, a shape that is not the directory's
     /// (`InvalidInput`), a directory that holds a system and no shape file or a damaged
-    /// one (`InvalidData`), a service that cannot open its files, or servers that do
-    /// not register within `start_timeout`.
+    /// one (`InvalidData`), a service that cannot open its files, a directory whose names
+    /// cannot be made durable, or servers that do not register within `start_timeout`.
     pub fn local(dir: impl AsRef<Path>, config: LocalConfig) -> Result<Self, Error> {
         Self::start_local(dir.as_ref(), config).map_err(Error::Io)
     }
 
     fn start_local(dir: &Path, config: LocalConfig) -> io::Result<Self> {
         config.check()?;
-        std::fs::create_dir_all(dir)?;
+        names::create_dirs_synced(dir)?;
         let lock = lock_dir(dir)?;
         // Before the lookup service opens: it makes its subdirectory, which marks a
         // directory that holds a system.
@@ -312,6 +312,9 @@ impl Engine<LocalConnector> {
             )?;
             system.spawn(id, server, &run);
         }
+        // The names of the services' directories, before anything is written for a
+        // client. At every start: the last may have died before its sync.
+        names::sync_dir(dir, true)?;
         let connector = LocalConnector {
             network,
             next: AtomicU64::new(FIRST_CLIENT),

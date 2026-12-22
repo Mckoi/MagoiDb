@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::host::WorkerHost;
-use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
+use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob, names};
 use crate::wire::runs::MAX_LIST_IDS;
 use crate::wire::{
     AllocId, BlockState, MAX_PAYLOAD, Message, NodeId, RejectReason, Time, allocation_checksum,
@@ -241,7 +241,8 @@ pub struct BlockServer<H: WorkerHost> {
     /// that still listed the block does not stop the server registering again.
     register_from: u64,
     /// A sync made in a handler failed, so the service stops at the next sync point:
-    /// a later sync of the same file can report success for data that was lost.
+    /// a later sync of the same file, or of the directory, can report success for what
+    /// was lost.
     sync_failed: Option<io::ErrorKind>,
     /// From the first registration of this server's directory, kept in the file
     /// `existing_below`: every block with a lower id existed before, so this server
@@ -279,6 +280,7 @@ pub(crate) mod files {
         BUILD_EXTENSION, CORRUPT_EXTENSION, CUT_OFF_FILE, FETCH_EXTENSION, OPEN_EXTENSION,
         SEALED_EXTENSION, block_id_of, block_path,
     };
+    use crate::service::names;
 
     /// The files of one block in a server's directory.
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -347,10 +349,13 @@ pub(crate) mod files {
         block_path(dir, block_id, SEALED_EXTENSION)
     }
 
-    /// Writes the cut-off of a directory's first registration into `dir`, synced.
+    /// Writes the cut-off of a directory's first registration into `dir`, synced, its
+    /// name left for the caller to make durable.
     pub(crate) fn write_existing_below(dir: &Path, existing_below: u64) -> io::Result<()> {
         let path = dir.join(CUT_OFF_FILE);
-        super::sealed::write_file(&path, &existing_below.to_le_bytes(), true)
+        super::sealed::write_file(&path, &existing_below.to_le_bytes(), true)?;
+        names::created(&path);
+        Ok(())
     }
 }
 
@@ -394,6 +399,9 @@ impl<H: WorkerHost> BlockServer<H> {
     /// ignored; its chunks are checked later by the scrub. A block with both files is
     /// sealed, and its open file is deleted. Every `.build` and `.fetch` file is
     /// deleted.
+    ///
+    /// The directory is synced before the first deletion: a process that died between a
+    /// rename and its sync leaves a name a power loss may still undo.
     pub fn open(
         dir: impl Into<PathBuf>,
         config: BlockServerConfig,
@@ -404,11 +412,12 @@ impl<H: WorkerHost> BlockServer<H> {
             .validate()
             .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
         let dir = dir.into();
-        std::fs::create_dir_all(&dir)?;
+        names::create_dirs(&dir)?;
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
             paths.push(entry?.path());
         }
+        names::sync_dir(&dir, config.sync_writes)?;
         let mut blocks = BTreeMap::new();
         for path in &paths {
             let extension = path.extension().and_then(|e| e.to_str());
@@ -553,10 +562,11 @@ impl<H: WorkerHost> BlockServer<H> {
 
     /// Creates a block. One that existed before this server first registered, or
     /// that arrives before then, is created incomplete: this server may have held it
-    /// and lost it, with allocations it acknowledged.
-    fn new_block(&mut self, block_id: u64, now: Time) -> Message {
+    /// and lost it, with allocations it acknowledged. `None`, no answer, if its name
+    /// cannot be made durable: the server stops.
+    fn new_block(&mut self, block_id: u64, now: Time) -> Option<Message> {
         if self.blocks.contains_key(&block_id) {
-            return Message::Ok;
+            return Some(Message::Ok);
         }
         let sync = self.config.sync_writes;
         let path = self.open_path(block_id);
@@ -565,11 +575,32 @@ impl<H: WorkerHost> BlockServer<H> {
         };
         let maybe_held = self.existing_below.is_none_or(|below| block_id < below);
         let Ok(mut block) = OpenBlock::create(&path, block_id, maybe_held, sync) else {
-            return io_error;
+            return Some(io_error);
         };
+        if !self.sync_names() {
+            return None;
+        }
         block.opened_at = Some(now);
         self.blocks.insert(block_id, Block::Open(block));
-        Message::Ok
+        Some(Message::Ok)
+    }
+
+    /// Makes the names of the files created and renamed in the directory durable, before
+    /// the server relies on one. If that fails it returns false, the caller deletes
+    /// nothing and answers nothing, and the next sync point stops the server. Once any
+    /// sync in a handler has failed it is not tried: a later sync of the directory can
+    /// succeed although the names were lost.
+    fn sync_names(&mut self) -> bool {
+        if self.sync_failed.is_some() {
+            return false;
+        }
+        match names::sync_dir(&self.dir, self.config.sync_writes) {
+            Ok(()) => true,
+            Err(err) => {
+                self.sync_failed = Some(err.kind());
+                false
+            }
+        }
     }
 
     /// Applies the write rules, in order.
@@ -878,7 +909,7 @@ impl<H: WorkerHost> Service for BlockServer<H> {
         let from = envelope.from;
         let from_lookup = from == self.lookup;
         let reply = match &envelope.message {
-            Message::NewBlock { block_id } => Some(self.new_block(*block_id, now)),
+            Message::NewBlock { block_id } => self.new_block(*block_id, now),
             Message::WriteTo {
                 alloc_id,
                 checksum,

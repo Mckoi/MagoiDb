@@ -20,7 +20,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::service::FileSync;
+use crate::service::{FileSync, names};
 use crate::wire::{AllocId, Time, allocation_checksum};
 
 const MAGIC: [u8; 4] = *b"DBOB";
@@ -70,7 +70,8 @@ pub(crate) struct OpenBlock {
 impl OpenBlock {
     /// Creates the file for an empty block, incomplete if this server may have held
     /// the block before. Fails if the file exists. The incomplete mark is in the
-    /// header's one write, so no crash leaves the block without it.
+    /// header's one write, so no crash leaves the block without it. The file is synced;
+    /// its name is durable only once the caller has synced the directory.
     pub(crate) fn create(
         path: &Path,
         block_id: u64,
@@ -83,6 +84,7 @@ impl OpenBlock {
             .write(true)
             .create_new(true)
             .open(path)?;
+        names::created(path);
         if let Err(err) = file.write_all(&header_with(block_id, flags)) {
             drop(file);
             let _ = std::fs::remove_file(path);
@@ -465,6 +467,7 @@ pub(crate) fn write_file(path: &Path, block_id: u64, file: &OpenFile) -> io::Res
         bytes.extend_from_slice(&e.bytes);
     }
     let mut out = OpenOptions::new().write(true).create_new(true).open(path)?;
+    names::created(path);
     out.write_all(&bytes)?;
     out.sync_all()
 }

@@ -18,7 +18,7 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob};
+use crate::service::{Envelope, Outbox, Service, SyncDone, SyncJob, names};
 use crate::wire::{BlockState, Message, NodeId, Time};
 
 mod journal;
@@ -169,7 +169,7 @@ impl LookupService {
             .validate()
             .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
         let dir = dir.as_ref();
-        std::fs::create_dir_all(dir)?;
+        names::create_dirs(dir)?;
         let (journal, records) = Journal::open(&dir.join(JOURNAL_FILE), config.sync_journal)?;
         Ok(Self::replayed(config, journal, records))
     }

@@ -19,10 +19,14 @@
 //! synced length and its length, or only the process crashed, and the files are left
 //! as they are. The service is then opened again from its files.
 //!
+//! A power loss also undoes names: each file created or renamed since its directory was
+//! last synced (`test_support::names`) loses its new name, with even odds, before the
+//! files are cut. Deletions stay done.
+//!
 //! A test can also plan a crash with [`crash_on`](SimNetwork::crash_on): the service
 //! crashes in the first step that delivers it a message the test picks and leaves
 //! one of its files with bytes not yet synced. A planned power loss cuts every file
-//! back to exactly its synced length.
+//! back to exactly its synced length, and undoes every name not yet durable.
 //!
 //! The network can also host real threads, for code that blocks, such as a merge
 //! worker. Exactly one thread runs at a time: the one holding the *turn*. The test's
@@ -1271,6 +1275,12 @@ impl State {
             self.stats.process_crashes += 1;
         } else {
             self.stats.power_losses += 1;
+            // The names first: a file whose rename is undone is cut under its old one.
+            let rng = &mut self.rng;
+            crate::test_support::names::undo(&restart.dir, || match cut {
+                Cut::Random => rng.one_in(2),
+                _ => true,
+            });
             for (path, synced) in crate::test_support::synced::under(&restart.dir) {
                 let Ok(len) = std::fs::metadata(&path).map(|m| m.len()) else {
                     continue;

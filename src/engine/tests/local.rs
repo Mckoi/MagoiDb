@@ -1,13 +1,14 @@
 //! The client API on `LocalNetwork` threads, in directories on disk.
 
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::support::{PLAIN, get, put_all, quick, rk};
 use crate::engine::*;
 use crate::model::named;
-use crate::test_support::TempDir;
-use crate::test_support::transact;
+use crate::test_support::names::{pending, pending_under};
+use crate::test_support::{TempDir, failing_syncs, transact};
 
 #[test]
 fn threads_transact_on_records_of_their_own() {
@@ -233,4 +234,61 @@ fn a_start_that_fails_stops_what_it_started_and_frees_the_directory() {
         put_all(&db, &[(1, b"works")]);
         assert_eq!(get(&db, 1), b"works");
     }
+}
+
+/// Every name a system makes is durable once it has started: the directories made for
+/// it, its services', and every file in them; and so are those it makes as it runs. A
+/// start that cannot make one durable fails.
+#[test]
+fn every_name_of_a_system_is_durable_once_it_starts() {
+    let base = TempDir::new("magoi_names");
+    let above = base.path().join("above");
+    let dir = above.join("system");
+    let refused = |failing: &Path| {
+        failing_syncs::fail(failing);
+        let started = Engine::local(&dir, quick());
+        failing_syncs::heal(failing);
+        assert!(
+            matches!(started, Err(Error::Io(_))),
+            "{}",
+            failing.display()
+        );
+    };
+    {
+        let engine = Engine::local(&dir, quick()).unwrap();
+        for made in [base.path(), &above, &dir] {
+            assert_eq!(pending(made), Vec::<PathBuf>::new());
+        }
+        assert_eq!(pending_under(&dir), Vec::<PathBuf>::new());
+        engine
+            .create_partition("db", PLAIN, TreeCaps::DEFAULT)
+            .unwrap();
+        put_all(&engine.partition("db").unwrap(), &[(1, b"one")]);
+    }
+    assert_eq!(pending_under(&dir), Vec::<PathBuf>::new());
+
+    // A start again syncs each directory, though it makes nothing.
+    for name in ["", "lookup", "block-0", "block-2", "partition-0"] {
+        refused(&if name.is_empty() {
+            dir.clone()
+        } else {
+            dir.join(name)
+        });
+    }
+    // But not the parent of a system's directory that was there already.
+    failing_syncs::fail(&above);
+    let engine = Engine::local(&dir, quick());
+    failing_syncs::heal(&above);
+    assert_eq!(get(&engine.unwrap().partition("db").unwrap(), 1), b"one");
+}
+
+/// The parent of a directory a start makes is synced, or the start fails.
+#[test]
+fn a_new_systems_own_name_is_durable_or_it_does_not_start() {
+    let base = TempDir::new("magoi_own_name");
+    let dir = base.path().join("system");
+    failing_syncs::fail(base.path());
+    let started = Engine::local(&dir, quick());
+    failing_syncs::heal(base.path());
+    assert!(matches!(started, Err(Error::Io(_))));
 }
