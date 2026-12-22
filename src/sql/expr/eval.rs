@@ -28,6 +28,7 @@ use sqlparse::ast::LogicalOp;
 
 use super::func::{self, Function};
 use super::like::{self, Pattern};
+use super::list::searched_from;
 use super::text;
 use super::{ArithmeticOp, Bound, By, CompareOp, Fails, RowForm, Subquery, cast};
 use crate::model::tables::{Collations, Value};
@@ -925,7 +926,9 @@ fn between<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'
 }
 
 /// `x IN (list)`: TRUE if `x = e` is TRUE for an element, else NULL if `x` or an
-/// element is NULL, else FALSE; FALSE for an empty list, whatever `x` is.
+/// element is NULL, else FALSE; FALSE for an empty list, whatever `x` is. A list of
+/// `SEARCHED_FROM` elements or more, constants alone, is searched, sorted when the first
+/// value reaches it, with the same answer (`docs/sql-in-list-plan.md`, section 3).
 fn in_list<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'a> {
     let Bound::In {
         operand,
@@ -943,8 +946,14 @@ fn in_list<'a>(bound: &'a Bound, row: &'a [Value], env: &Env<'a>) -> Evaluated<'
     if x.is_null() {
         return boolean(None);
     }
+    if list.len() >= searched_from()
+        && let Some(searched) = list.searched(env.collations)
+    {
+        let found = searched.contains(&x, *span, env.collations)?;
+        return boolean(found.map(|b| b != *negated));
+    }
     let mut null = false;
-    for (element, by) in list {
+    for (element, by) in list.iter() {
         let e = eval(element, row, env)?;
         match order(by, &x, &e, *span, env.collations)? {
             Some(Ordering::Equal) => return boolean(Some(!*negated)),

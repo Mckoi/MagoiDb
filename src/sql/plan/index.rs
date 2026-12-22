@@ -826,7 +826,7 @@ pub(in crate::sql) fn usable_at(
             let c = own(operand, start, n)?;
             let column = &columns[c];
             let mut points = Vec::new();
-            for (element, by) in list {
+            for (element, by) in list.iter() {
                 let Bound::Const(k) = element else {
                     return None;
                 };
@@ -2075,7 +2075,7 @@ pub(in crate::sql) fn template(
             let c = own(x, start, n)?;
             let column = &columns[c];
             let mut values = Vec::with_capacity(list.len());
-            for (element, by) in list {
+            for (element, by) in list.iter() {
                 if !in_order(column, by) {
                     return None;
                 }

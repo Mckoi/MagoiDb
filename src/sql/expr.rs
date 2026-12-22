@@ -37,6 +37,7 @@ pub(super) mod cast;
 pub(super) mod eval;
 pub(super) mod func;
 pub(super) mod like;
+pub(super) mod list;
 pub(super) mod text;
 
 use std::sync::Arc;
@@ -49,6 +50,7 @@ use crate::sql::Error;
 use crate::sql::plan::block::Blocks;
 use func::Function;
 use like::Pattern;
+use list::List;
 
 /// What the binder and the evaluator give: their error is boxed, since an `Error` is
 /// 112 bytes and a result of each is held in a frame at every level of an expression.
@@ -91,10 +93,12 @@ pub(super) enum Bound {
         by: Box<[By; 2]>,
         span: Span,
     },
-    /// `operand [NOT] IN (list)`, each element with how it compares with the operand.
+    /// `operand [NOT] IN (list)`, each element with how it compares with the operand, and
+    /// what a list of constants is searched by (`docs/sql-in-list-plan.md`). Boxed, so that a
+    /// `Bound` stays 64 bytes.
     In {
         operand: Box<Bound>,
-        list: Vec<(Bound, By)>,
+        list: Box<List>,
         negated: bool,
         span: Span,
     },
@@ -1123,11 +1127,14 @@ impl Bound {
                     ..
                 },
             ) => {
-                if na != nb || la.len() != lb.len() || la.iter().zip(lb).any(|(a, b)| a.1 != b.1) {
+                if na != nb
+                    || la.len() != lb.len()
+                    || la.iter().zip(lb.iter()).any(|(a, b)| a.1 != b.1)
+                {
                     return false;
                 }
                 pairs.push((xa, xb));
-                pairs.extend(la.iter().zip(lb).map(|(a, b)| (&a.0, &b.0)));
+                pairs.extend(la.iter().zip(lb.iter()).map(|(a, b)| (&a.0, &b.0)));
                 true
             }
             (

@@ -32,6 +32,8 @@
 //!   index plan as made take them in the order written, as the reference does; the index
 //!   plan with the default order (those that cannot fail first), and every plan of the
 //!   checks below, are held to the rule above, which holds that plan's section 3 too.
+//! - **A list of constants searched** (`docs/sql-in-list-plan.md`, section 4): one statement
+//!   in two is planned and run with every such list searched, whatever its length.
 //! - **The new reads forced** (the margin off: `docs/sql-new-reads-plan.md`, section 18):
 //!   a read of several indexes and one past an index's first column, at factors of 0 and
 //!   `u64::MAX` and a skip under a budget of one hop; and in a test of its own, statements
@@ -50,6 +52,7 @@ use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
 use crate::sql::expr::Bound;
 use crate::sql::expr::like::{Pattern, stem};
+use crate::sql::expr::list::VALUES_SEARCHED;
 use crate::sql::plan::index::conjuncts;
 use crate::sql::plan::{Access, Choices, Counts, Ids, NewReads, Node, Pick, Plan, Tuning};
 use crate::sql::{self, Error, Params};
@@ -660,7 +663,10 @@ fn an_index_plan_gives_what_the_scan_gives() {
     };
     let forced = forced();
     let mut seen = Seen::default();
-    for _ in 0..1_000 {
+    let half = model::SearchHalf::start();
+    let searched = VALUES_SEARCHED.get();
+    for statement in 0..1_000 {
+        half.statement(statement);
         let mut g = Gen { rng: &mut rng };
         let filter = random_where(&mut g, &indexes);
         let filter = with_a_boolean(&mut g, filter);
@@ -911,6 +917,9 @@ fn an_index_plan_gives_what_the_scan_gives() {
             seen.analysed_met += usize::from(note::analysed_reads() > 0);
         }
     }
+    let searched = VALUES_SEARCHED.get() - searched;
+    eprintln!("oracle: {searched} values searched for in a sorted list");
+    assert!(searched > 1_000, "searched {searched}");
     eprintln!("oracle: {seen:?}");
     assert!(seen.by_index.len() == indexes.len(), "{seen:?}");
     assert!(seen.by_index.values().all(|&n| n > 3), "{seen:?}");

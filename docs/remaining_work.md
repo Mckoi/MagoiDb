@@ -40,7 +40,8 @@ rule kept as built. Stages 6, 7 and 8 of section 8's order are built too
 step, 5 December 2026, reviewed and validated; section 1), and a select item's subquery under
 rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
 2026; section 1), and so is syncing directories (`docs/directory-sync-plan.md`, every step, 21
-December 2026; section 1). Section 8
+December 2026; section 1), and an `IN` of constants searched (`docs/sql-in-list-plan.md`, every
+step, 22 December 2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing
 is scheduled (section 2): each item is for the user to take up or leave. Sections 1 and 3 are a
@@ -50,8 +51,17 @@ and the rules (the user makes every commit; no compatibility between versions is
 
 ## 1. Plans built, a record
 
-Every plan here is built, the latest first; none is waiting to start. What each leaves is in
-sections 5 and 8.
+Every plan here is built, the latest first. One plan is written and not built,
+`docs/welcome-limits-plan.md` (section 5, "The SQL server"). What each leaves is in sections 5 and 8.
+
+**An `IN` of constants searched**: `docs/sql-in-list-plan.md`, written on 22 December 2026 against
+`cf1d74d`, **built the same day, its three steps**, its eight assumptions confirmed by the user as
+written, and its gate kept as built (section 3). A list of 4 constants or more is sorted when the first
+value that is not NULL reaches it, and searched from then on, a set for each way its elements compare;
+no answer, error, plan or `EXPLAIN` line changes. Measured on the laptop server (part ten of
+`src/sql/tests/costs.rs`, 1,000,000 rows): 100 integers 0.41 times as long, 1,000 0.07, 100 texts
+0.34, and a value that is always the first written 1.04 times as long among 4 and 1.11 among 100.
+What it leaves is in section 8, "What the `IN` list's plan leaves".
 
 **Syncing directories**: `docs/directory-sync-plan.md`, written on 21 December 2026 against
 `9c330d3`, **built the same day, all four steps**, its eight assumptions confirmed by the user as
@@ -95,7 +105,7 @@ time within noise; a `LIKE` and a correlated subquery written before a compariso
 0.46 and 0.03 times as long; and four cases more, added to find the rule's cost, a cheap call
 keeping one row written before conjuncts that cannot fail and keep every row, 1.02 to 1.8 times
 as long, the most where those are an `IN` of 100 values; its gate 2 kept the switch on by default
-as built, the `IN`'s cost left to a search of its list sorted (section 8) rather than a price in
+as built, the `IN`'s cost left to a search of its list sorted (since built, `docs/sql-in-list-plan.md`) rather than a price in
 the rule (the user). It answers section 8's
 open question, "Whether a filter's conjuncts may be evaluated in another order than written";
 what it leaves is in section 8, "What the filter-order plan leaves".
@@ -524,11 +534,12 @@ A `DropProfile` or a `PutProfile` that would leave no enabled administrator is r
 `LastAdministrator` (206), and changes nothing; two at once conflict, by a row each writes of the
 administrator that stays (`keeps_an_administrator`, `server/src/profiles.rs`).
 
-No plan is scheduled. The last plan built, `docs/directory-sync-plan.md` (section 1), leaves what is in
+No plan is scheduled; `docs/welcome-limits-plan.md` is written and not built. The last plan built, `docs/sql-in-list-plan.md` (section 1), leaves what is in
+section 8, "What the `IN` list's plan leaves". The one before it, `docs/directory-sync-plan.md` (section 1), leaves what is in
 sections 4 and 5. The one before it, `docs/js-client-plan.md` (section 1), the JavaScript
 library for the SQL server, leaves what is in section 5, "The SQL server", beside what the server
 plan leaves. The one before it, `docs/sql-filter-order-plan.md` (section 1), leaves what is in
-section 8, "What the filter-order plan leaves". Between those two and the last (7 to 15 December 2026) no plan was built:
+section 8, "What the filter-order plan leaves". Between those two and the directory plan (7 to 15 December 2026) no plan was built:
 the client guide and the protocol document were rewritten, the crate's modules came to be named
 under `magoidb`, and a license and a root `README.md` were added.
 
@@ -536,6 +547,16 @@ under `magoidb`, and a license and a root `README.md` were added.
 
 Nothing waits for the user's decision. What follows is what was asked and how it was answered, the
 latest first.
+
+**From how many elements an `IN` is searched, step 3's gate of `docs/sql-in-list-plan.md`**: 4, **kept as
+built by the user on 22 December 2026**, with the one loss measured, a value that is always the first
+written, 3 to 4% of a query among 4 constants and 11% among 100. The other choice, the first element
+compared before the search, is entered in section 8.
+
+**The assumptions of `docs/sql-in-list-plan.md`**, written on 22 December 2026: eight, each with its
+other choice, **all confirmed by the user as written the same day**. The ones that decide most: sorted
+at the first row that needs it, not when the plan is made (1); lists of constants alone (3); and one
+value, not rows (4).
 
 **Where the directory is synced, step 4's gate of `docs/directory-sync-plan.md`**: in the handler, **kept
 as built by the user on 22 December 2026**. Measured on the laptop server: putting a sealed file in place
@@ -1214,6 +1235,7 @@ Left for later by `docs/sql-server-plan.md` (its section 14), which is built:
   uploads at once on a connection, the server's cap of 64 transactions, the idle limits (5 and 10
   minutes) or that the requests waiting for one transaction are limited in bytes too (to the longest
   frame, `worker.rs`), so a library keeps them as constants. A change to the server and the protocol.
+  Planned: `docs/welcome-limits-plan.md` (22 December 2026), not built.
 - **Left for later by `docs/js-client-plan.md`** (its section 16; the plan is built):
   Deno and Bun, which may run it through their Node compatibility, and browsers (through a gateway,
   since a browser opens no raw TCP socket); publishing to npm, and keeping versions; a pool over
@@ -1734,9 +1756,11 @@ user said it is closer to the hardware the system will run on.
   `results/sql_costs_five_*.txt`; its step 9, part six (`sql_costs_part_six`, by
   `~/db_work/heuristics-six.sh`, each group and size a file of its own), results in
   `results/sql_costs_six_<group>_<size>.txt`, `sql_costs_six_done.txt` written at the end. The
-  directory-sync plan's step 4 (21 December 2026): `~/db_work/db-dirsync-before` (`9c330d3`) and
-  `~/db_work/db-dirsync`, run interleaved by `~/db_work/dirsync-step4.sh` (`ROUNDS` and `WHAT` narrow
-  it), results in `results/dirsync/`.
+  directory-sync plan's step 4 (21 December 2026): `~/db_work/dirsync-step4.sh` (`ROUNDS` and `WHAT`
+  narrow it), results in `results/dirsync/`. It ran two trees interleaved, `db-dirsync-before`
+  (`9c330d3`) and `db-dirsync`, since deleted: build them again to run it. The `IN` list's step 3 (22
+  December 2026): `~/db_work/db-in-list`, a copy of the tree, parts ten and nine run by
+  `~/db_work/in-list.sh`, results in `results/in-list/`.
 - **`tables` and `tables-writers` print no runner counters**, so their syncs a commit are not
   counted; `commits` and `all` print them.
 - **Its disk varies a lot**: probe before and after each run with
@@ -2876,6 +2900,31 @@ gates found.
   block has two select items priced, the second's `K` is taken on the block with the first's
   set kept as a source, a grouped set `choose.rs` may count as more than one row a key, so
   more rows than the block keeps. The price would then refuse more than it should, not less.
+
+### What the `IN` list's plan leaves
+
+`docs/sql-in-list-plan.md` (22 December 2026): its section 7, its gate, and what its build found.
+
+- **The first element compared before the search**: a value that is always the first written costs one
+  comparison in turn, and a search at any length (3 to 4% of a query among 4 constants, 11% among 100).
+  It would take most of that away for one comparison more in every other search. Not built or measured
+  (its gate, the user's decision).
+- **An `IN` of rows** (`(a, b) IN ((1, 2), ...)`) is still taken in turn. `RowSet` would serve, but the
+  elements of one position may compare in different ways from row to row, so it needs a group for each
+  combination.
+- **A list of constants and a few others** (`x IN (1, 2, ..., y)`), taken in turn too: search the
+  constants, then take the others. The constants written after one that can fail must still wait for it,
+  or an error goes missing.
+- **More than 64 points through an index**: `id IN (100 constants)` on a key walks the whole table and
+  tests each row, 868 ms over 1,000,000 rows on the laptop server with the list searched. The limit is
+  the index-picking plan's assumption 10. Likely the larger gain for such a query.
+- **Keys for TEXT**: a `nocase` search folds both sides at every comparison.
+- **The sort looks at no flag**: a long list's sort can run past a statement's time limit (10,000 texts
+  took 3.8 ms on the development PC).
+- **A gap in `group_oracle`'s check**: where a `DISTINCT` is proved away it takes the reference with no
+  window, which can fail where a `LIMIT 0` evaluates nothing. No seed in use reaches it; found when the
+  generator's draws moved.
+
 ### What the filter-order plan leaves
 
 `docs/sql-filter-order-plan.md` (6 December 2026): its section 12, and what its build found.
@@ -2891,20 +2940,17 @@ gates found.
   report found put after the comparisons and so read through other ranges; it touches
   `factored` and the known values too (the user, 6 December 2026: left for later).
 - **What the rule costs** (its step 4, cases d to g; kept at its gate 2, the user's decision of
-  6 December 2026, the `IN`'s share left to the next entry): a conjunct that can fail and keeps few
+  6 December 2026): a conjunct that can fail and keeps few
   rows, cheap to evaluate, written before conjuncts that cannot fail and keep most rows, is now
   evaluated after them, which run for every row it would have turned away. Over 1,000,000 rows,
   `abs(x) = 5` written first: before two integer comparisons 1.02 to 1.06 times as long, before
-  a TEXT comparison under `nocase` 1.03 to 1.08, before an `IN` of 100 constants 1.6, before all
-  three 1.7 to 1.8. Ordering those that cannot fail by what they keep (above) does not reach
+  a TEXT comparison under `nocase` 1.03 to 1.08, before an `IN` of 100 constants 1.11 to 1.14 (1.6
+  until the list was searched, `docs/sql-in-list-plan.md`, 22 December 2026), before an `IN`, a
+  `BETWEEN` and a TEXT comparison 1.21 (1.7 to 1.8). Ordering those that cannot fail by what they keep (above) does not reach
   it. Leaving a costly one that cannot fail where it was written, after a cheap one that can,
   would, and adds no error (the plan's section 3 covers any order in which those that can fail
   keep their order), but loses the guard written after what it guards wherever it is done, so
   it needs a price of what each conjunct costs and keeps.
-- **An `IN` of a list searched element by element** (`eval::in_list`): every element evaluated
-  and compared until one is equal, some 50 comparisons a row for an `IN` of 100 constants. A
-  list of constants sorted once when the plan is made and searched would take most of the
-  filter-order plan's case f away, and an `IN` of a long list anywhere.
 - **The reads the order moves** (kept at its gate 1, the user's decision of 6 December 2026):
   the walk, the pick, the merge, a lookup's and a key's value take the conjuncts in the order
   evaluated, so a read can differ from the one chosen over the order written and meet a row

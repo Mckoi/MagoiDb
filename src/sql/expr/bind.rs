@@ -35,6 +35,7 @@ use super::aggregate::Aggregate;
 use super::eval::{Env, eval};
 use super::func::{AggregateFn, FUNCTIONS, Named, Takes};
 use super::like::Pattern;
+use super::list::List;
 use super::{
     ArithmeticOp, Bound, By, Capture, CompareOp, Fails, RowColumn, RowForm, Subquery, cast,
 };
@@ -1600,7 +1601,7 @@ impl<'a> Binder<'a> {
         }
         let bound = Bound::In {
             operand: x.bound,
-            list: bound,
+            list: List::of(bound),
             negated: *negated,
             span: expr.span,
         };

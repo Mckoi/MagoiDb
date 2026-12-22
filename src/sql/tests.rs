@@ -29,6 +29,7 @@ mod group;
 mod group_oracle;
 mod halloween;
 mod held;
+mod in_list;
 mod in_order;
 mod indexes;
 mod insert;

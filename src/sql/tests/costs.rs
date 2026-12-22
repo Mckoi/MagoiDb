@@ -3,8 +3,9 @@
 //! subquery-joins plan's, part four (`docs/sql-subquery-joins-plan.md`, section 20), and the
 //! heuristics plan's, part five (`docs/sql-heuristics-plan.md`, section 10), and part six, and
 //! the ordered-reads plan's, part seven (`docs/sql-ordered-reads-plan.md`, section 18), the
-//! new-reads plan's, part eight, and the filter-order plan's, part nine
-//! (`docs/sql-filter-order-plan.md`, step 4), at the end. Part two: each
+//! new-reads plan's, part eight, the filter-order plan's, part nine
+//! (`docs/sql-filter-order-plan.md`, step 4), and the `IN` list's, part ten
+//! (`docs/sql-in-list-plan.md`, step 3), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Engine::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -5222,5 +5223,256 @@ fn sql_costs_part_nine() {
         .unwrap_or(9);
     for &n in &sizes {
         nine(n, rounds);
+    }
+}
+
+// Part ten (`docs/sql-in-list-plan.md`, step 3): an `IN` of constants searched, against its
+// elements taken in turn. Run by hand on the laptop server in a release build:
+//
+// ```text
+// SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_ten -- --ignored --nocapture
+// ```
+//
+// `SQL_COSTS_TEN` the halves run (`eval`, one evaluation; `queries`, whole queries; both by
+// default), `SQL_COSTS_ROWS` the queries' rows (default `1000000`), `SQL_COSTS_ROUNDS` the
+// rounds of each query (default 7), the two ways taking turns, each round starting with the
+// other, and `SQL_COSTS_ONLY` the queries run, by their letters, `,` between them. The tests'
+// count of values searched for is in the search's time, and in no other build's.
+
+/// Elements enough that no list is searched: each taken in turn.
+const IN_TURN: usize = usize::MAX;
+
+/// One evaluation of `x IN (n constants)`, in nanoseconds, in turn and searched: a value
+/// found (each element as often as another), one not found, and the first written.
+fn ten_eval() {
+    use crate::model::tables::Collations;
+    use crate::sql::expr::eval::{Env, eval};
+    use crate::sql::expr::list::{List, searching_from};
+    use crate::sql::expr::{Bound, By};
+    use std::hint::black_box;
+    const VALUES: usize = 1_024;
+    let collations = Collations::new();
+    let env = Env::plain(&collations);
+    let binary = || By::Index(Some("binary".to_string()));
+    let nocase = || By::Index(Some("nocase".to_string()));
+    // The `k`th value of a type: the even ones are in the lists, the odd ones are not.
+    type Make = fn(u64) -> Value;
+    let integer: Make = |k| Value::Integer(k as i64 * 3);
+    let text: Make = |k| Value::Text(format!("Name {:05} of", k * 3));
+    let real: Make = |k| Value::Real(k as f64 * 3.0);
+    let types: [(&str, Make, Make, By); 4] = [
+        ("INTEGER", integer, integer, By::Index(None)),
+        ("INTEGER in REALs", integer, real, By::Numbers),
+        ("TEXT binary", text, text, binary()),
+        ("TEXT nocase", text, text, nocase()),
+    ];
+    for (name, operand, element, by) in types {
+        println!();
+        println!("-- {name}: ns an evaluation, in turn / searched");
+        println!("   elements          found      not found      the first");
+        for n in [1u64, 2, 3, 4, 5, 6, 7, 8, 16, 100, 1_000] {
+            // The elements in no order: a step prime to every `n` here.
+            let at = |k: u64| (k * 7_919) % n * 2;
+            let elements = (0..n).map(|k| (Bound::Const(element(at(k))), by.clone()));
+            let bound = Bound::In {
+                operand: Box::new(Bound::Column(0)),
+                list: List::of(elements.collect()),
+                negated: false,
+                span: crate::sql::Span::new(0, 0),
+            };
+            let rows = |of: &dyn Fn(u64) -> u64| -> Vec<[Value; 1]> {
+                (0..VALUES as u64).map(|k| [operand(of(k))]).collect()
+            };
+            let cases = [
+                rows(&|k| (k * 6_007) % n * 2),
+                rows(&|k| (k * 6_007) % n * 2 + 1),
+                rows(&|_| at(0)),
+            ];
+            let mut least = [[f64::MAX; 2]; 3];
+            let passes = (600 / (n + 8)).max(1);
+            for _ in 0..7 {
+                for (case, least) in cases.iter().zip(&mut least) {
+                    for (way, from) in [IN_TURN, 1].into_iter().enumerate() {
+                        let took = searching_from(from, || {
+                            let started = Instant::now();
+                            for _ in 0..passes {
+                                for row in case {
+                                    black_box(eval(black_box(&bound), row, &env).unwrap());
+                                }
+                            }
+                            started.elapsed()
+                        });
+                        let each = took.as_secs_f64() * 1e9 / (passes * VALUES as u64) as f64;
+                        least[way] = least[way].min(each);
+                    }
+                }
+            }
+            let cells: Vec<String> = (least.iter())
+                .map(|[turn, searched]| format!("{turn:>7.1}/{searched:>6.1}"))
+                .collect();
+            println!("   {n:>8} {}", cells.join(" "));
+        }
+    }
+}
+
+/// Part ten's table at `n` rows: `f` (`x` from 1, a shuffle of the ids; `kind` of 100 values;
+/// `one` always 7; `body` a text of some 20 bytes), its key's index alone.
+fn load_ten(db: &Db<LocalConnector>, n: u64) {
+    let mut tx = db.begin().unwrap();
+    let columns = [
+        int("id"),
+        int("x"),
+        int("kind"),
+        int("one"),
+        Column::new("body", Type::Text).not_null(),
+    ];
+    let indexes = [Index::primary("f_pkey", &["id"])];
+    let rows = (1..=n).map(|i| {
+        vec![
+            Value::Integer(i as i64),
+            Value::Integer((i * 7_919 % n + 1) as i64),
+            Value::Integer((i % 100) as i64),
+            Value::Integer(7),
+            Value::Text(format!("body {:0>9} text", i * 7_919 % n)),
+        ]
+    });
+    let def = TableDef {
+        name: "f",
+        columns: &columns,
+        indexes: &indexes,
+    };
+    tx.load_table(&def, rows).unwrap();
+    tx.commit().unwrap();
+}
+
+/// Part ten's whole queries at `n` rows, each `rounds` times searched and in turn, the two
+/// taking turns: each way's least and median time, and searched over in turn.
+fn ten(n: u64, rounds: usize) {
+    use crate::sql::expr::list::searching_from;
+    let (dir, engine, db) = system_six(&format!("ten-{n}"));
+    let started = Instant::now();
+    load_ten(&db, n);
+    println!();
+    println!("== part ten, {n} rows, loaded in {:?}", started.elapsed());
+    unit_six(&db, "f", n);
+    // `n` INTEGERs from `from`, in no order.
+    let ints = |n: u64, from: i64| -> String {
+        let all: Vec<String> = (0..n)
+            .map(|k| (from + (k * 7_919 % n) as i64).to_string())
+            .collect();
+        all.join(", ")
+    };
+    let texts: Vec<String> = (0..100u64)
+        .map(|k| format!("'body {:0>9} texu'", k * 7_919 % 100 * (n / 100)))
+        .collect();
+    let none = |count: u64| format!("x IN ({})", ints(count, -5_000));
+    // Every value of `none`'s lists is below every `x`, so a search takes the same steps for
+    // every row, which a processor predicts. These are spread over `x`, a row found for each.
+    let spread = |count: u64| -> String {
+        let all: Vec<String> = (0..count)
+            .map(|k| ((k * 7_919 % count) * (n / count) + n / count / 2).to_string())
+            .collect();
+        format!("x IN ({})", all.join(", "))
+    };
+    let cases = [
+        ("a: no IN", "x < 0".to_string()),
+        ("b: 2 INTEGERs, none found", none(2)),
+        ("c: 4 INTEGERs, none found", none(4)),
+        ("d: 10 INTEGERs, none found", none(10)),
+        ("e: 100 INTEGERs, none found", none(100)),
+        ("f: 1,000 INTEGERs, none found", none(1_000)),
+        (
+            "g: 100 INTEGERs, every row found",
+            format!("kind IN ({})", ints(100, 0)),
+        ),
+        (
+            "h: 100 INTEGERs on the key",
+            format!("id IN ({})", ints(100, 1)),
+        ),
+        (
+            "i: 100 TEXTs, none found",
+            format!("body IN ({})", texts.join(", ")),
+        ),
+        (
+            "j: 4 INTEGERs, always the first written",
+            "one IN (7, 1, 2, 3)".to_string(),
+        ),
+        (
+            "k: 100 INTEGERs, always the first written",
+            format!("one IN (7, {})", ints(99, 100)),
+        ),
+        ("l: 4 INTEGERs, spread", spread(4)),
+        ("m: 10 INTEGERs, spread", spread(10)),
+        ("n: 100 INTEGERs, spread", spread(100)),
+        ("o: 1,000 INTEGERs, spread", spread(1_000)),
+    ];
+    let only = std::env::var("SQL_COSTS_ONLY").ok();
+    let way = WaySix::chosen();
+    for (label, filter) in cases {
+        let letter = &label[..1];
+        if (only.as_ref()).is_some_and(|o| !o.split(',').any(|c| c == letter)) {
+            continue;
+        }
+        // The rows are counted, so that a query that keeps every row gives one.
+        let text = format!("SELECT count(*) FROM f WHERE {filter}");
+        let stop = StopFlag::new();
+        let run = |from: Option<usize>| match from {
+            Some(from) => searching_from(from, || once_six(&db, &text, &way, &stop).unwrap()),
+            None => once_six(&db, &text, &way, &stop).unwrap(),
+        };
+        let ways = [None, Some(IN_TURN)];
+        let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+        // One run each way first, not timed.
+        for from in ways {
+            run(from);
+        }
+        for round in 0..rounds {
+            for k in 0..2 {
+                let at = (k + round) % 2;
+                times[at].push(run(ways[at]).0);
+            }
+        }
+        times.iter_mut().for_each(|t| t.sort());
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let [searched, turn] = times.map(|t| (ms(t[0]), ms(t[t.len() / 2])));
+        println!(
+            "   {label:<42} in turn {:>9.1} (median {:>9.1}) ms  searched {:>9.1} ({:>9.1}) ms  \
+             least x{:.3}, median x{:.3}",
+            turn.0,
+            turn.1,
+            searched.0,
+            searched.1,
+            searched.0 / turn.0,
+            searched.1 / turn.1,
+        );
+    }
+    drop(db);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part ten (`docs/sql-in-list-plan.md`, step 3).
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-in-list-plan.md, step 3"]
+fn sql_costs_part_ten() {
+    let halves = std::env::var("SQL_COSTS_TEN").unwrap_or_else(|_| "eval,queries".to_string());
+    let half = |name: &str| halves.split(',').any(|h| h.trim() == name);
+    if half("eval") {
+        ten_eval();
+    }
+    if !half("queries") {
+        return;
+    }
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "1000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let rounds: usize = std::env::var("SQL_COSTS_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7);
+    for &n in &sizes {
+        ten(n, rounds);
     }
 }

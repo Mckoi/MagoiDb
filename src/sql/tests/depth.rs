@@ -78,6 +78,14 @@ fn statements() -> Vec<(&'static str, usize, String)> {
         format!("SELECT o FROM t WHERE o{}", " IN (o)".repeat(n))
     });
     out.push(("a chain of IN", n, text));
+    // Each list searched (`docs/sql-in-list-plan.md`).
+    let (n, text) = tallest(200, |n| {
+        format!(
+            "SELECT o FROM t WHERE o{}",
+            " IN (TRUE, FALSE, TRUE, FALSE)".repeat(n)
+        )
+    });
+    out.push(("a chain of IN, each list searched", n, text));
     let (n, text) = tallest(200, |n| format!("SELECT o{} FROM t", " IS NULL".repeat(n)));
     out.push(("a chain of IS NULL", n, text));
     let (n, text) = tallest(200, |n| format!("SELECT o{} FROM t", " IS TRUE".repeat(n)));
@@ -1954,6 +1962,7 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
             ("CAST nested", 63),
             ("a chain of `=`", 127),
             ("a chain of IN", 127),
+            ("a chain of IN, each list searched", 127),
             ("a chain of IS NULL", 127),
             ("a chain of IS TRUE", 127),
             ("a chain of COLLATE", 127),

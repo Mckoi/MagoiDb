@@ -179,3 +179,47 @@ test nullif-of-numbers {
         inf
     }
 }
+
+# A list of 4 constants or more, searched: its INTEGERs and its REALs each compared as `=`
+# compares them, whichever the operand is.
+setup listed {
+    CREATE TABLE l (i INTEGER, r REAL);
+    INSERT INTO l VALUES
+        (1, 1.0),
+        (2, 2.5),
+        (4, 2.0),
+        (0, 0.0),
+        (0, -0.0),
+        (9007199254740992, 9007199254740992.0),
+        (9007199254740993, 9007199254740994.0);
+}
+
+@setup listed
+test numbers-in-a-long-list {
+    SELECT i, i IN (1, 2.5, 3, 0.5, 4.0) AS is_in, i IN (1, 2.5, NULL, 0.5, 4.0) AS with_null FROM l WHERE i BETWEEN 1 AND 4;
+    @columns i INTEGER, is_in BOOLEAN, with_null BOOLEAN
+    @rows {
+        1, TRUE, TRUE
+        2, FALSE, NULL
+        4, TRUE, TRUE
+    }
+    SELECT r, r IN (1, 2.5, 3, 0.5, 4.0) AS is_in, r IN (NULL, 1, 1.5, 2.5) AS with_null FROM l WHERE r BETWEEN 1 AND 4;
+    @columns r REAL, is_in BOOLEAN, with_null BOOLEAN
+    @rows {
+        1.0, TRUE, TRUE
+        2.5, TRUE, TRUE
+        2.0, FALSE, NULL
+    }
+    SELECT r, r IN (0, 1, 2, 3) AS ints, r IN (0.0, 1.0, 2.0, 3.0) AS reals, r IN (-0.0, 1.0, 2.0, 3.0) AS negative FROM l WHERE i = 0;
+    @columns r REAL, ints BOOLEAN, reals BOOLEAN, negative BOOLEAN
+    @rows {
+        0.0, TRUE, TRUE, FALSE
+        -0.0, FALSE, FALSE, TRUE
+    }
+    SELECT i, i IN (9007199254740992.0, 9007199254740994.0, 1.5, 2.5) AS reals, r IN (9007199254740991, 9007199254740993, 9007199254740994, 5) AS ints FROM l WHERE i > 4;
+    @columns i INTEGER, reals BOOLEAN, ints BOOLEAN
+    @rows {
+        9007199254740992, TRUE, FALSE
+        9007199254740993, FALSE, TRUE
+    }
+}

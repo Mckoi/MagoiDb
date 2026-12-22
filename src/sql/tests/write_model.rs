@@ -31,6 +31,7 @@ use super::support::{Sim, setup_tables, written};
 use super::write_oracle::{Tail, taken, write_set};
 use crate::model::tables::{self, Index, Table, Tx, Type, Value};
 use crate::sql::exec;
+use crate::sql::expr::list::VALUES_SEARCHED;
 use crate::sql::plan::{Choices, FilterOrder};
 use crate::sql::{self, Error, Params};
 use crate::test_support::{Rng, reference_cmp};
@@ -241,10 +242,14 @@ fn random_writes_against_a_model() {
     let mut model: Vec<Vec<Value>> = Vec::new();
     let mut seen = Seen::default();
     let mut statements = 0u64;
+    let half = model::SearchHalf::start();
+    let searched = VALUES_SEARCHED.get();
     for _round in 0..16 {
         let mut tx = db.begin().unwrap();
         let mut rows = model.clone();
         for _ in 0..30 {
+            // Two in four of them with every list of constants searched.
+            half.statement(statements / 2);
             let mut g = Gen { rng: &mut rng };
             let kind = if rows.len() < 8 { 0 } else { g.rng.below(3) };
             let (text, expected, after, index_alternative) = match kind {
@@ -447,6 +452,9 @@ fn random_writes_against_a_model() {
         let tx = db.begin().unwrap();
         check(&tx, &table, &model, "the commit");
     }
+    let searched = VALUES_SEARCHED.get() - searched;
+    eprintln!("write_model: {searched} values searched for in a sorted list");
+    assert!(searched > 10, "searched {searched}");
     eprintln!("write_model: {seen:?}");
     assert!(seen.several > 20, "{seen:?}");
     assert!(seen.changed.iter().all(|&n| n > 15), "{seen:?}");

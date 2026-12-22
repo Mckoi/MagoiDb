@@ -77,6 +77,45 @@ test in-a-list {
     }
 }
 
+# A list of 4 constants or more is searched and not compared element by element
+# (docs/sql-in-list-plan.md), with the same answers; one that holds anything else is not.
+@setup xs
+test in-a-long-list {
+    SELECT x, x IN (9, 1, 7, 5), x NOT IN (9, 1, 7, 5), x IN (9, NULL, 1, 7), x NOT IN (9, NULL, 1, 7) FROM xs;
+    @columns x INTEGER, "x IN (9, 1, 7, 5)" BOOLEAN, "x NOT IN (9, 1, 7, 5)" BOOLEAN, "x IN (9, NULL, 1, 7)" BOOLEAN, "x NOT IN (9, NULL, 1, 7)" BOOLEAN
+    @rows {
+        1, TRUE, FALSE, TRUE, FALSE
+        3, FALSE, TRUE, NULL, NULL
+        NULL, NULL, NULL, NULL, NULL
+    }
+    SELECT x FROM xs WHERE x IN (4, 3, 3, 2, 2, 4);
+    @rows {
+        3
+    }
+    SELECT x FROM xs WHERE x IN (4, 3, 2, 5, x);
+    @rows {
+        1
+        3
+    }
+    SELECT x FROM xs WHERE x IN (4, 3, 2, 1, 1 / 0);
+    @rows {
+        1
+        3
+    }
+    SELECT x FROM xs WHERE x IN (4, 3, 2, 5, 1 / 0);
+                                             ^^^^^
+    @error Evaluation "division by zero"
+    SELECT x FROM xs WHERE x = 9 OR x = 3 OR 7 = x OR x IN (5, 11);
+    @rows {
+        3
+    }
+    SELECT (SELECT NULL FROM xs LIMIT 1) IN (1, TRUE, 2, FALSE) AS n FROM xs WHERE x = 1;
+    @columns n
+    @rows {
+        NULL
+    }
+}
+
 @setup xs
 test the-empty-list {
     SELECT x, x IN (), x NOT IN () FROM xs;

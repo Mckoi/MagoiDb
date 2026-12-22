@@ -19,6 +19,9 @@
 //! it exactly with `FilterOrder::Written`; with the default, those that cannot fail first
 //! (`docs/sql-filter-order-plan.md`), it is held to that plan's section 3 ([`fits`]).
 //!
+//! One statement in two is run with every `IN`'s list of constants searched, whatever its
+//! length (`docs/sql-in-list-plan.md`, section 4), and now and then a list is long.
+//!
 //! The expressions are well typed and their collations agree, so the errors are those
 //! of evaluation. Every compound form is written in parentheses, which widen its span:
 //! the spans the reference reports are those. The generator and the reference are
@@ -29,6 +32,7 @@ use std::cmp::Ordering;
 use super::support::{Sim, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec;
+use crate::sql::expr::list::{SEARCHED_FROM_AT, VALUES_SEARCHED};
 use crate::sql::plan::{Choices, FilterOrder};
 use crate::sql::{self, Error, Params};
 use crate::test_support::Rng;
@@ -257,6 +261,13 @@ fn agree(a: &E, b: E) -> E {
     }
 }
 
+thread_local! {
+    /// Whether a [`Gen`] of this thread writes long lists of constants now and then: only in
+    /// the tests that search them ([`SearchHalf`]), so that what the other oracles draw is
+    /// as it was.
+    static LONG_LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) struct Gen<'a> {
     pub(super) rng: &'a mut Rng,
 }
@@ -354,6 +365,9 @@ impl Gen<'_> {
                     }
                     if self.rng.one_in(6) {
                         list.clear();
+                    }
+                    if LONG_LISTS.get() && self.rng.one_in(4) {
+                        list = self.long_list(&x, d);
                     }
                     e(K::In(Box::new(x), list, self.rng.one_in(2)))
                 }
@@ -603,6 +617,36 @@ impl Gen<'_> {
             None => self.any_type(),
         };
         let y = self.of(ty, d);
+        agree(x, y)
+    }
+
+    /// An `IN`'s list of 4 to 12 constants that compare with `x`, NULLs among them and a
+    /// TEXT now and then of a collation of its own; in one list of four, one element is any
+    /// expression (`docs/sql-in-list-plan.md`, section 4).
+    fn long_list(&mut self, x: &E, d: u32) -> Vec<E> {
+        let n = 4 + self.rng.below(9) as usize;
+        let mut list: Vec<E> = (0..n).map(|_| self.constant_like(x)).collect();
+        if self.rng.one_in(4) {
+            let at = self.rng.below(n as u64) as usize;
+            list[at] = self.like(x, d);
+        }
+        list
+    }
+
+    /// A constant that compares with `x`.
+    fn constant_like(&mut self, x: &E) -> E {
+        if self.rng.one_in(12) {
+            return e(K::Lit(Value::Null));
+        }
+        let ty = match type_of(x) {
+            Some(Type::Integer | Type::Real) => self.pick(&[Type::Integer, Type::Real]),
+            Some(ty) => ty,
+            None => self.any_type(),
+        };
+        let mut y = e(K::Lit(self.literal(ty)));
+        if ty == Type::Text && self.rng.one_in(4) {
+            y = e(K::Collate(Box::new(y), self.pick(&["binary", "nocase"])));
+        }
         agree(x, y)
     }
 }
@@ -1642,6 +1686,31 @@ pub(super) fn setup(tx: &mut Tx<Sim>, rows: &[Vec<Value>]) {
     }
 }
 
+/// While it lives, this thread's [`Gen`]s write long lists of constants now and then, and
+/// [`statement`](Self::statement) says which lists are searched
+/// (`docs/sql-in-list-plan.md`, section 4). Dropped, by a panic too, both are as built.
+pub(super) struct SearchHalf(());
+
+impl SearchHalf {
+    pub(super) fn start() -> Self {
+        LONG_LISTS.set(true);
+        SearchHalf(())
+    }
+
+    /// Has every list of constants searched, whatever its length, where `statement` is even,
+    /// and those of `SEARCHED_FROM` elements or more where it is odd.
+    pub(super) fn statement(&self, statement: u64) {
+        SEARCHED_FROM_AT.set(statement.is_multiple_of(2).then_some(1));
+    }
+}
+
+impl Drop for SearchHalf {
+    fn drop(&mut self) {
+        LONG_LISTS.set(false);
+        SEARCHED_FROM_AT.set(None);
+    }
+}
+
 /// Whether `x` holds a form over rows.
 pub(super) fn has_row(x: &mut E) -> bool {
     let mut found = false;
@@ -1663,7 +1732,10 @@ fn the_layer_agrees_with_a_reference() {
     // Statements whose filter's order evaluated changed what they gave.
     let mut moved = 0;
     let mut errors: std::collections::BTreeMap<&str, usize> = Default::default();
-    for _ in 0..800 {
+    let half = SearchHalf::start();
+    let searched = VALUES_SEARCHED.get();
+    for statement in 0..800 {
+        half.statement(statement);
         let mut g = Gen { rng: &mut rng };
         let mut filter = g.of(Type::Boolean, 4);
         let n = 1 + g.rng.below(3);
@@ -1726,7 +1798,8 @@ fn the_layer_agrees_with_a_reference() {
     // (`docs/sql-filter-order-plan.md`, section 9), so that the statements above are drawn
     // as they were: as written, the reference's; the default by its section 3.
     let mut rng = Rng::new(FILTER_ORDER_SEED);
-    for _ in 0..400 {
+    for statement in 0..400 {
+        half.statement(statement);
         let mut g = Gen { rng: &mut rng };
         let n = 2 + g.rng.below(3) as usize;
         let mut filter = e(K::Logic(
@@ -1751,6 +1824,9 @@ fn the_layer_agrees_with_a_reference() {
             moved += 1;
         }
     }
+    let searched = VALUES_SEARCHED.get() - searched;
+    eprintln!("reference: {searched} values searched for in a sorted list");
+    assert!(searched > 200, "searched {searched}");
     eprintln!("reference: {moved} gave otherwise with those that cannot fail first");
     assert!(moved > 20, "moved {moved}");
     for what in [
@@ -1770,8 +1846,10 @@ fn where_e_and_not_e_and_e_is_null_partition_the_rows() {
     let mut tx = db.begin().unwrap();
     let rows = rows(&mut rng, 14);
     setup(&mut tx, &rows);
+    let half = SearchHalf::start();
     let (mut failed, mut split) = (0, 0);
-    for _ in 0..300 {
+    for statement in 0..300 {
+        half.statement(statement);
         let mut g = Gen { rng: &mut rng };
         let mut filter = g.of(Type::Boolean, 4);
         let mut text = String::new();

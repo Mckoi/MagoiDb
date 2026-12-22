@@ -37,6 +37,7 @@ use crate::engine::Connector;
 use crate::model::tables::Table;
 use crate::sql::Error;
 use crate::sql::exec::note::{self, Rule};
+use crate::sql::expr::list::List;
 use crate::sql::expr::{Bound, By, CompareOp};
 
 /// How the rows of one source, `source`, are read in `cx`, its `WHERE`'s conjuncts (and a
@@ -2406,7 +2407,7 @@ fn factors(arms: &[Bound], one_source: bool) -> Vec<Vec<bool>> {
 /// k` or `k = c`, `c` a bare column and `k` a constant, or `c IN (k1, ...)`, not negated,
 /// of constants. The `IN` holds the arms' constants in the order written, each with the
 /// `By` its arm compared by, and the first arm's span; it has the `OR`'s value for every
-/// row, and evaluates as it did, from the left to the first that is equal. Else
+/// row and raises nothing, as it did, in turn or searched (`docs/sql-in-list-plan.md`). Else
 /// `conjunct` as it is.
 fn one_column(conjunct: Bound) -> Bound {
     let Bound::Logical {
@@ -2441,7 +2442,7 @@ fn one_column(conjunct: Bound) -> Bound {
                 span,
             } => match &**operand {
                 Bound::Column(c) if list.iter().all(|(k, _)| k.is_const()) => {
-                    (*c, *span, list.clone())
+                    (*c, *span, list.to_vec())
                 }
                 _ => return conjunct,
             },
@@ -2459,7 +2460,7 @@ fn one_column(conjunct: Bound) -> Bound {
     note::fired(Rule::In);
     Bound::In {
         operand: Box::new(Bound::Column(c)),
-        list,
+        list: List::of(list),
         negated: false,
         span,
     }

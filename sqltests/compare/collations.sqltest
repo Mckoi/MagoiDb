@@ -459,6 +459,21 @@ test a-collation-a-comparison {
         'a'
         'B'
     }
+    SELECT b FROM c WHERE b IN ('A' COLLATE nocase, 'B' COLLATE binary, 'C' COLLATE binary, 'x');
+    @rows {
+        'a'
+        'B'
+    }
+    SELECT b FROM c WHERE b NOT IN ('A' COLLATE nocase, 'B' COLLATE binary, 'C' COLLATE binary, 'x');
+    @rows {
+        'c'
+        'b'
+    }
+    SELECT b FROM c WHERE b COLLATE nocase IN ('A', 'C', 'y', 'z');
+    @rows {
+        'a'
+        'c'
+    }
     SELECT b FROM c WHERE (b COLLATE nocase, n COLLATE binary) = ('A', 'A');
     @rows {
         'a'
