@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::support::{PLAIN, get, put_all, quick, rk};
+use super::support::{PLAIN, get, put_all, quick, rk, synced};
 use crate::engine::*;
 use crate::model::named;
 use crate::test_support::names::{pending, pending_under};
@@ -99,16 +99,12 @@ fn the_config_gives_every_runner_its_tick_and_sync_thread() {
 fn a_system_with_the_sync_thread_commits_and_recovers() {
     let dir = TempDir::new("magoi_sync_thread");
     // Syncing on, so that every service's syncs name files and run on its sync thread.
-    let synced = || {
-        let mut config = quick();
-        config.lookup.sync_journal = true;
-        config.block_server.sync_writes = true;
-        config.partition_server.sync_log = true;
-        config.sync_thread = true;
-        config
+    let config = || LocalConfig {
+        sync_thread: true,
+        ..synced(quick())
     };
     {
-        let engine = Engine::local(dir.path(), synced()).unwrap();
+        let engine = Engine::local(dir.path(), config()).unwrap();
         engine
             .create_partition("db", named::KIND, TreeCaps::DEFAULT)
             .unwrap();
@@ -131,7 +127,7 @@ fn a_system_with_the_sync_thread_commits_and_recovers() {
         }
     }
     // Every acknowledged commit was synced: a restart finds them all.
-    let engine = Engine::local(dir.path(), synced()).unwrap();
+    let engine = Engine::local(dir.path(), config()).unwrap();
     let db = engine.partition("db").unwrap();
     for t in 0..4u128 {
         for i in 0..5u128 {

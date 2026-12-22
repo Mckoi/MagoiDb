@@ -65,3 +65,19 @@ pub(super) fn quick() -> LocalConfig {
         ..LocalConfig::default()
     }
 }
+
+/// `config` with every service syncing its files, and the default request timeouts in
+/// place of [`quick`]'s: on a busy disk one sync can outlast three of those, and the
+/// request that waits for it then fails `Unavailable`.
+pub(super) fn synced(mut config: LocalConfig) -> LocalConfig {
+    config.lookup.sync_journal = true;
+    config.block_server.sync_writes = true;
+    config.partition_server.sync_log = true;
+    let defaults = LocalConfig::default();
+    config.partition_server.worker_request_timeout =
+        defaults.partition_server.worker_request_timeout;
+    config.settings.block_client.request_timeout = defaults.settings.block_client.request_timeout;
+    config.settings.partition_client.request_timeout =
+        defaults.settings.partition_client.request_timeout;
+    config
+}

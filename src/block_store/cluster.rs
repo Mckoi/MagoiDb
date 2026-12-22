@@ -32,9 +32,11 @@ pub struct ClientConfig {
     /// How long to wait for a reply before sending a request again.
     pub request_timeout: Duration,
     /// How many times a request is sent before giving up on it, and how many blocks
-    /// may fail to store an allocation before its write fails. A block that stored
-    /// others of the same window and then had no room for it does not count: that is
-    /// the window running on into the next block.
+    /// may fail to store an allocation before its write fails. A block that its servers
+    /// answer is full or closed does not count while the window has been under way for
+    /// less than this many `request_timeout`s: other clients filled it first. Nor, at
+    /// any time, does one that stored others of the same window and then took no more:
+    /// that is the window running on into the next block.
     pub max_attempts: usize,
     /// The most bytes of allocations kept in the cache.
     pub cache_budget: usize,
@@ -201,7 +203,11 @@ enum Outcome {
     Stored,
     /// A server reported it larger than it accepts: the write fails.
     TooLarge,
-    /// A server had no room for it: it goes to another block.
+    /// A server answered that the block takes no more, being full or closed to be
+    /// sealed: it goes to another block.
+    Refused,
+    /// A server reported the block full, and another did not answer: it goes to another
+    /// block.
     Full,
     /// A server refused it for another reason, or did not answer: it goes to another
     /// block.
@@ -275,6 +281,13 @@ impl Window for Linked<'_> {
 impl<E: Endpoint> Client<E> {
     fn attempts(&self) -> usize {
         self.config.max_attempts.max(1)
+    }
+
+    /// When a budget of `max_attempts` request timeouts that starts now is spent.
+    fn budget(&self) -> Time {
+        let sends = u32::try_from(self.attempts()).unwrap_or(u32::MAX);
+        let budget = self.config.request_timeout.saturating_mul(sends);
+        self.endpoint.now().after(budget)
     }
 
     /// Where the window that starts at block `start` of `n` ends: the blocks after it
@@ -391,14 +404,24 @@ impl<E: Endpoint> Client<E> {
     /// referenced.
     ///
     /// An allocation fails `Unavailable` once `max_attempts` blocks have not stored
-    /// it. A block counts against an allocation unless it only ran out of room for it
-    /// after storing others of the window for good: that is the window running on into
-    /// the next block, and each such block stores at least one allocation for good. A
-    /// block that only had to be written again for a key that moved uses no try. A
+    /// it. Two kinds of block do not count against it:
+    ///
+    /// - One that took no more after storing others of the window for good:
+    ///   that is the window running on into the next block, and each such block stores
+    ///   at least one allocation for good.
+    /// - One whose servers answered that it takes no more, full or closed to be sealed,
+    ///   within the window's budget of `max_attempts` request timeouts: other clients
+    ///   filled it between its being handed out and the window reaching it, which says
+    ///   nothing against the servers. After the budget such a block counts, so a window
+    ///   still ends. A closed endpoint, to which no time may pass, gets no answers, so
+    ///   its tries count.
+    ///
+    /// A block that only had to be written again for a key that moved uses no try. A
     /// block whose link failed gets that failure.
     fn write_window<W: Window>(&mut self, client_id: u32, window: &mut W) -> Vec<WriteResult> {
         let n = window.len();
         let attempts = self.attempts();
+        let budget = self.budget();
         let mut results: Vec<Option<WriteResult>> = vec![None; n];
         let mut tries = vec![0; n];
         let mut count_try = |results: &mut [Option<WriteResult>], i: usize| {
@@ -491,6 +514,7 @@ impl<E: Endpoint> Client<E> {
                 })
                 .collect();
             let (outcomes, full) = self.write_to(block_id, &messages);
+            let in_budget = self.endpoint.now() < budget;
             // Stored for good: stored, and so is every block of the window it links to.
             let mut good = vec![false; n];
             for (&i, &outcome) in pending.iter().zip(&outcomes) {
@@ -516,13 +540,17 @@ impl<E: Endpoint> Client<E> {
                     Outcome::Stored => self.stats.relinked += 1,
                     Outcome::TooLarge => results[i] = Some(Err(BlockStoreError::TooLarge)),
                     // Ran on past the block's room: no try is used.
-                    Outcome::Full if stored_any => {}
-                    Outcome::Full | Outcome::Failed => count_try(&mut results, i),
+                    Outcome::Refused | Outcome::Full if stored_any => {}
+                    // Other clients filled the block first: no try is used either.
+                    Outcome::Refused if in_budget => {}
+                    Outcome::Refused | Outcome::Full | Outcome::Failed => {
+                        count_try(&mut results, i);
+                    }
                 }
             }
             let moving = outcomes
                 .iter()
-                .any(|o| matches!(o, Outcome::Full | Outcome::Failed));
+                .any(|o| matches!(o, Outcome::Refused | Outcome::Full | Outcome::Failed));
             if moving {
                 self.stats.moved_on += 1;
                 if full {
@@ -565,6 +593,7 @@ impl<E: Endpoint> Client<E> {
             .iter()
             .map(|replies| {
                 let mut full = false;
+                let mut refused = false;
                 let mut stored = 0;
                 for reply in replies {
                     match reply {
@@ -577,13 +606,21 @@ impl<E: Endpoint> Client<E> {
                         }) => return Outcome::TooLarge,
                         Some(Message::Rejected {
                             reason: RejectReason::Full,
-                        }) => full = true,
+                        }) => {
+                            full = true;
+                            refused = true;
+                        }
+                        Some(Message::Rejected {
+                            reason: RejectReason::NotOpen,
+                        }) => refused = true,
                         _ => {}
                     }
                 }
                 block_full |= full;
                 if stored == servers.len() {
                     Outcome::Stored
+                } else if refused {
+                    Outcome::Refused
                 } else if full {
                     Outcome::Full
                 } else {
@@ -618,8 +655,7 @@ impl<E: Endpoint> Client<E> {
         let full = self.full;
         let message = Message::NextBlock { full, failed };
         let timeout = self.config.request_timeout;
-        let sends = u32::try_from(self.attempts()).unwrap_or(u32::MAX);
-        let budget = self.endpoint.now().after(timeout.saturating_mul(sends));
+        let budget = self.budget();
         let mut sent = Vec::new();
         loop {
             let now = self.endpoint.now();

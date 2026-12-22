@@ -542,6 +542,24 @@ A `DropProfile` or a `PutProfile` that would leave no enabled administrator is r
 `LastAdministrator` (206), and changes nothing; two at once conflict, by a row each writes of the
 administrator that stays (`keeps_an_administrator`, `server/src/profiles.rs`).
 
+**A block other clients filled or closed uses no attempt of a write** (the user, 22 December 2026):
+**built the same day**. `partition_tests::local::on_local_threads` had failed now and then since
+November with `Store(Unavailable)`, a timeout under load being the guess. It was none: a write that
+was handed three blocks in a row that others had filled (`Full`) or closed to be sealed (`NotOpen`)
+before it reached them gave up within some 35 ms, every server well. Such a block now counts only
+once the window's budget of `max_attempts` request timeouts is spent (`write_window`,
+`src/block_store/cluster.rs`; its tests in `cluster/tests/refusals.rs`). Real blocks, of 32 MiB,
+made it far rarer than the test's of 1 KiB; how rare was not measured.
+
+**The seal restart test's two faults** (the user, 22 December 2026): **fixed the same day**, in the
+tests alone. `engine::tests::shapes::a_restart_after_a_stop_part_way_through_a_seal` had failed once
+on 5 December 2026, its message not captured. Under heavy load it failed in two ways, neither of them
+its last assertions, which that entry guessed: a sync of the lookup service's journal took 1.5 to 1.7 s,
+longer than the clients' three tries of 500 ms, so a write was `Unavailable`; and its scan of the block
+server's directory read an open file that the server had just replaced with the sealed one. The tests that
+sync now have the default request timeouts (`synced`, `src/engine/tests/support.rs`), the sync thread's
+test among them, and the scan passes over a file that is gone.
+
 No plan is scheduled, and none is written and not built. The last plan built, `docs/welcome-limits-plan.md` (section 1), leaves what is in
 section 5, "The SQL server". The one before it, `docs/sql-in-list-plan.md` (section 1), leaves what is in
 section 8, "What the `IN` list's plan leaves". The one before it, `docs/directory-sync-plan.md` (section 1), leaves what is in
@@ -1083,19 +1101,6 @@ record handle, fails its `commit` (`.claude/rules/engine.md`).
   They took 16 s before the read workers, whose hosted worker threads in the simulator cost real
   time at each hand-off, and 25 to 28 s just after; the table model, the SQL layer and the
   single-server plan (the single shape's model tests and the reshape's) added the rest.
-- `partition_tests::local::on_local_threads` failed once in 21 suite runs (a client thread's
-  `tree.flush().unwrap()` panicked; the error text was not captured) and was not reproduced in
-  about 90 further runs. A timeout under load is the likely cause (500 ms request timeouts on real
-  threads); not confirmed. Seen again on 29 November 2026, building
-  `docs/sql-subquery-joins-plan.md`: once in some eight full `cargo test` runs, at the same
-  place (`src/partition_tests/local.rs:125`, a client thread's `tree.flush().unwrap()`, then the
-  join of the clients at line 140), the error text again not captured; it passed 3 runs of 3
-  alone straight after. Nothing that build changed is below the SQL layer.
-- `engine::tests::shapes::a_restart_after_a_stop_part_way_through_a_seal` failed once in four full
-  `cargo test` runs on 5 December 2026, building `docs/commit-log-plan.md` (its assertion that some stop
-  found a seal part way, or that more than three blocks were sealed; the message was not captured), and
-  passed three runs of three alone straight after. It runs on real threads and times nothing, and uses
-  the default `log_tail`, so no entry moves in it: load on the machine is the likely cause.
 - No test of a server silent through a window of several allocations (throughput step 4); one
   losing power part way through a linked window and starting again is tested
   (`a_server_losing_power_part_way_through_a_window_loses_no_link`). Nor of one put-back path of the B-tree's partial flush (unwritten pieces before a written piece of one

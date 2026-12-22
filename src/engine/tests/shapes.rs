@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::support::{get, quick, rk};
+use super::support::{get, quick, rk, synced};
 use crate::block_server::BlockServerConfig;
 use crate::engine::*;
 use crate::lookup::LookupConfig;
@@ -28,14 +28,6 @@ fn quick_single() -> LocalConfig {
         },
         ..quick
     }
-}
-
-/// `config` with every service syncing its files.
-fn synced(mut config: LocalConfig) -> LocalConfig {
-    config.lookup.sync_journal = true;
-    config.block_server.sync_writes = true;
-    config.partition_server.sync_log = true;
-    config
 }
 
 fn refused(dir: &Path, config: LocalConfig, kind: io::ErrorKind) -> String {
@@ -153,8 +145,9 @@ fn the_single_shape_syncs_what_threads_commit() {
     }
 }
 
-/// The block files of the one block server: those frozen and not yet sealed, and
-/// those sealed.
+/// The block files of the one block server: those frozen and not yet sealed, and how
+/// many are sealed. While the system runs the count can miss a block that is put in
+/// place during the scan.
 fn seal_state(dir: &Path) -> (Vec<String>, usize) {
     let mut frozen = Vec::new();
     let mut sealed = 0;
@@ -163,7 +156,12 @@ fn seal_state(dir: &Path) -> (Vec<String>, usize) {
         match path.extension().and_then(|e| e.to_str()) {
             Some("sealed") => sealed += 1,
             Some("open") => {
-                let bytes = std::fs::read(&path).unwrap();
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    // Sealed since the directory was listed, and so not frozen.
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => panic!("{}: {err}", path.display()),
+                };
                 let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
                 if flags & 1 != 0 && !path.with_extension("sealed").exists() {
                     frozen.push(path.file_name().unwrap().to_string_lossy().into_owned());
