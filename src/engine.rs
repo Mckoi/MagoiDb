@@ -109,6 +109,14 @@ pub trait Snapshot {
         Ok(self.record(key)?.len())
     }
 
+    /// A read-only handle on the first record whose key is `key` or above, at position 0,
+    /// or `None` if there is none. [`Record::next_record`] goes on from there. A model's
+    /// handle may leave out keys it reserves, as for [`keys`](Self::keys).
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Self::Store>>, Error> {
+        let next = self.keys(key..).next().transpose()?;
+        next.map(|key| self.record(key)).transpose()
+    }
+
     /// The keys of the records in `range`, in order. A model's handle may leave out
     /// keys it reserves, by ending the range early.
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Self::Store>;

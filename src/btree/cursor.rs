@@ -35,6 +35,9 @@ const SPARES: usize = 8;
 /// as it must, and a scan of the record reads each branch and leaf once. Leaves are read
 /// only when bytes are read from them.
 ///
+/// [`next_record`](Self::next_record) moves it on to the next record in key order, by the
+/// same path, so a scan of many records reads each branch and leaf once too.
+///
 /// Every call takes the tree the cursor was made from; with another tree, it gives wrong
 /// answers. A cursor on the working tree may outlive edits: after any change to the
 /// working tree, its next call finds its place again and sees the change.
@@ -88,7 +91,50 @@ impl Cursor {
         key: RecordKey,
     ) -> Result<Self, BTreeError> {
         tree.access.check_stop()?;
-        let mut cursor = Self {
+        let mut cursor = Self::unplaced(source, key);
+        let path = cursor.find(tree)?;
+        cursor.save(path);
+        Ok(cursor)
+    }
+
+    /// A cursor on the first record whose key is `key` or above, or `None` if there is
+    /// none. One walk, which reads what [`new`](Self::new) on that record would.
+    pub(crate) fn from<S: BlockStore>(
+        tree: &BTree<S>,
+        source: Source,
+        key: RecordKey,
+    ) -> Result<Option<Self>, BTreeError> {
+        tree.access.check_stop()?;
+        let mut cursor = Self::unplaced(source, key);
+        let mut path = Vec::new();
+        let mut below = cursor.root(tree)?.map(|root| (root, 0));
+        while let Some((branch, node_start)) = below.take() {
+            let index = branch.entries.partition_point(|e| e.key < key.as_u128());
+            if index == branch.entries.len() {
+                // Only the root can lie wholly below the key.
+                break;
+            }
+            let start = node_start + sizes(&branch.entries[..index]);
+            if branch.level > 0 {
+                below = Some((cursor.child(tree, &branch, index)?, start));
+            }
+            path.push(Step {
+                branch,
+                index,
+                start,
+            });
+        }
+        if path.is_empty() {
+            return Ok(None);
+        }
+        cursor.settle(tree, &path)?;
+        cursor.found = Some(tree.state);
+        cursor.save(path);
+        Ok(Some(cursor))
+    }
+
+    fn unplaced(source: Source, key: RecordKey) -> Self {
+        Self {
             key,
             source,
             found: None,
@@ -97,10 +143,7 @@ impl Cursor {
             path: Vec::new(),
             spares: Vec::new(),
             leaf: None,
-        };
-        let path = cursor.find(tree)?;
-        cursor.save(path);
-        Ok(cursor)
+        }
     }
 
     pub fn key(&self) -> RecordKey {
@@ -159,6 +202,85 @@ impl Cursor {
         from: u64,
     ) -> Result<Option<u64>, BTreeError> {
         self.next_of_kind(tree, from, true)
+    }
+
+    /// Moves on to the next record in key order, and returns whether there is one: if not,
+    /// the cursor stays on the record it is on, as it does if a read fails. A cursor on a
+    /// missing record moves to the first one after where it would be, and one on the
+    /// working tree, after a change to it, to the first with a key above its own.
+    ///
+    /// It goes on along the path, and keeps as spares the branches it reads to find where
+    /// the record ends, so moving through many records and reading them reads each branch
+    /// and leaf once.
+    pub fn next_record<S: BlockStore>(&mut self, tree: &BTree<S>) -> Result<bool, BTreeError> {
+        self.next_record_to(tree, RecordKey::from_u128(u128::MAX))
+    }
+
+    /// [`next_record`](Self::next_record), but false, and no move, if the next record's key
+    /// is above `last`.
+    pub(crate) fn next_record_to<S: BlockStore>(
+        &mut self,
+        tree: &BTree<S>,
+        last: RecordKey,
+    ) -> Result<bool, BTreeError> {
+        let mut path = self.begin(tree)?;
+        let result = self.go_on(tree, &mut path, last);
+        self.save(path);
+        result
+    }
+
+    /// Takes the path to the next record's first byte, and the cursor with it. The cursor
+    /// changes only once every read has succeeded: until then it is on its record, and the
+    /// path, wherever it stopped, is one that a read there can go on from.
+    fn go_on<'t, S: BlockStore>(
+        &mut self,
+        tree: &'t BTree<S>,
+        path: &mut Vec<Step<'t>>,
+        last: RecordKey,
+    ) -> Result<bool, BTreeError> {
+        let end = self.start + self.len;
+        // With no path there is no record at or after the cursor's key.
+        if path.first().is_none_or(|root| end >= root.branch.size()) {
+            return Ok(false);
+        }
+        self.move_to(tree, path, end)?;
+        let bottom = path.last().expect("a path has its root");
+        if bottom.branch.entries[bottom.index].key > last.as_u128() {
+            return Ok(false);
+        }
+        self.settle(tree, path)?;
+        Ok(true)
+    }
+
+    /// Puts the cursor on the record whose first entry is at the path's end. The record's
+    /// end is found along the path, from the bottom up: it is at the first entry of
+    /// another record, or under the first child that holds one, whose branches are read,
+    /// and kept as spares, to see whether it begins with the record's tail.
+    fn settle<S: BlockStore>(
+        &mut self,
+        tree: &BTree<S>,
+        path: &[Step<'_>],
+    ) -> Result<(), BTreeError> {
+        let bottom = path.last().expect("a path has its root");
+        let key = bottom.branch.entries[bottom.index].key;
+        let mut end = bottom.start;
+        for step in path.iter().rev() {
+            // Above the bottom, the entry on the path was counted on the level below.
+            let after = step.index + usize::from(step.branch.level > 0);
+            let past = after + step.branch.entries[after..].partition_point(|e| e.key <= key);
+            end += sizes(&step.branch.entries[after..past]);
+            if past < step.branch.entries.len() {
+                if step.branch.level > 0 {
+                    let child = self.child(tree, &step.branch, past)?;
+                    end += self.end_below(tree, child, key)?;
+                }
+                break;
+            }
+        }
+        self.key = RecordKey::from_u128(key);
+        self.start = bottom.start;
+        self.len = end - bottom.start;
+        Ok(())
     }
 
     fn next_of_kind<S: BlockStore>(
@@ -220,7 +342,7 @@ impl Cursor {
                     // The two ends part here.
                     let tail = if past < branch.entries.len() {
                         let child = self.child(tree, &branch, past)?;
-                        self.end_below(tree, child)?
+                        self.end_below(tree, child, key)?
                     } else {
                         0
                     };
@@ -242,19 +364,19 @@ impl Cursor {
         Ok(path)
     }
 
-    /// The bytes under `node` of records with keys up to the cursor's: where its record
-    /// ends under `node`. The stored branches it reads are kept as spares.
+    /// The bytes under `node` of records with keys up to `key`: where record `key` ends
+    /// under `node`. The stored branches it reads are kept as spares.
     fn end_below<'t, S: BlockStore>(
         &mut self,
         tree: &'t BTree<S>,
         node: View<'t>,
+        key: u128,
     ) -> Result<u64, BTreeError> {
-        let key = self.key.as_u128();
         let past = node.entries.partition_point(|e| e.key <= key);
         let before = sizes(&node.entries[..past]);
         let below = if node.level > 0 && past < node.entries.len() {
             match self.child(tree, &node, past) {
-                Ok(child) => self.end_below(tree, child),
+                Ok(child) => self.end_below(tree, child, key),
                 Err(err) => Err(err),
             }
         } else {

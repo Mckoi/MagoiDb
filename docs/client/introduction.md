@@ -151,6 +151,7 @@ The measurements below were taken on the block servers alone (with no partitions
 | `appender(key)` | Returns a `Write` handle (`Appender`) whose writes are recorded as explicit appends, suitable for `io::copy` and `BufWriter`. |
 | `compact(key)` | Rewrites a record fragmented by many small appends into full leaves without changing its byte contents. |
 | `record(key)`, `record_mut(key)` | Returns a cursor-based handle (`Record` or `RecordMut`) for reading, or reading and writing. |
+| `record_from(key)` | Returns a `Record` on the first record whose key is `key` or above, or `None` if there is none. System keys are excluded. |
 | `keys(range)` | Iterates over existing record keys in `range` in ascending numeric order, excluding system keys (section 5). Yields `Result` items. |
 | `create(name)` | Adds `name` to the catalog and returns its derived `RecordKey`. Fails if the name already exists or if its derived key already holds a record. |
 | `open(name)` | Returns the `RecordKey` for `name` and records a read dependency on it: the commit will be rejected if another commit deletes `name` concurrently. Fails if `name` does not exist. |
@@ -187,18 +188,18 @@ BufReader::new(view.record(RecordKey::from_u128(8))?).read_line(&mut line)?;
 assert_eq!(line, "line ONE\n");
 ```
 
-- **`Record`** (from a transaction or view): implements `Read` and `Seek`, plus `len`, `seek_data`, and `seek_hole`.
+- **`Record`** (from a transaction or view): implements `Read` and `Seek`, plus `len`, `seek_data`, and `seek_hole`. `next_record()` moves the handle to the next record in key order, at position 0, and returns `false`, leaving the handle where it was, when there is none (it never moves on to a system key). To read many records in key order, call `record_from` and then `next_record`: that reads each block of the tree once, where `keys` with a `record` for each key walks the tree twice per record.
 - **`RecordMut`** (from a transaction): also implements `Write` (overwriting at the current cursor and extending past the end), plus `insert`, `delete`, `insert_zeros`, `truncate`, and `append`.
 - **Flushing with `finish()`**: Always call `finish()` when done with a `RecordMut` or `Appender` to flush buffered writes and surface any error immediately. Dropping the handle also flushes buffered bytes, but any failure is deferred until `commit()`. In both cases, a flush failure poisons the transaction, ensuring that unflushed bytes dropped by a wrapper such as `BufWriter` are never silently lost.
 - **Sparse holes**: Seeking past the end of a record is allowed. Writing past the end creates a *hole* between the previous end and the write offset; holes read back as zero bytes and consume no storage space.
 
 ### Views: `named::View`
 
-`named::view(&partition)` opens a read-only view at the current head, and `named::view_at(&partition, index)` opens a view at an earlier log entry (failing with `PartitionError::NotFound` if that entry does not exist). A view provides `get`, `len`, `record`, `keys` (excluding system keys), `lookup`, `names`, and `head` against a single committed entry. Views can be held as long as needed and always read the same bytes.
+`named::view(&partition)` opens a read-only view at the current head, and `named::view_at(&partition, index)` opens a view at an earlier log entry (failing with `PartitionError::NotFound` if that entry does not exist). A view provides `get`, `len`, `record`, `record_from` and `keys` (both excluding system keys), `lookup`, `names`, and `head` against a single committed entry. Views can be held as long as needed and always read the same bytes.
 
 ### Reading and editing through traits: `Snapshot` and `Edit`
 
-Both `named::Tx` and `named::View` implement `Snapshot`, which provides `record(key)`, `len(key)`, and `keys(range)`. Read-only helper functions that accept `&impl Snapshot` work on both views and transactions; when passed a transaction, they see that transaction's uncommitted edits.
+Both `named::Tx` and `named::View` implement `Snapshot`, which provides `record(key)`, `len(key)`, `record_from(key)`, and `keys(range)`. Read-only helper functions that accept `&impl Snapshot` work on both views and transactions; when passed a transaction, they see that transaction's uncommitted edits.
 
 ```rust
 use std::io::Read;

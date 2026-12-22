@@ -5,7 +5,7 @@
 
 use std::fmt;
 use std::io;
-use std::ops::RangeBounds;
+use std::ops::{RangeBounds, RangeInclusive};
 
 use crate::block_store::BlockStore;
 use crate::btree::{self, BTree, BTreeError, RecordKey};
@@ -249,6 +249,28 @@ impl<'a, S: BlockStore> Merge<'a, S> {
         self.base().same_record(&self.head(), key)
     }
 
+    /// Whether the head left every record of `range` as it was in the base
+    /// ([`BTree::changed_records_at`]). True means that the two hold the same records there,
+    /// with the same bytes; false that they may not. It reads branches only, and passes
+    /// over what the two versions share.
+    pub fn unchanged_range(&self, range: RangeInclusive<RecordKey>) -> Result<bool, Error> {
+        let (base, head) = (self.job.base.1, self.job.head.1);
+        let changed = self.tree.changed_records_at(base, head, range, 1)?;
+        Ok(changed.is_empty())
+    }
+
+    /// [`take`](Self::take)s each record of `range` that the proposal holds differently
+    /// from the base, one that only one of them has included. The others stay as the
+    /// merged tree has them, so where [`unchanged_range`](Self::unchanged_range) is true
+    /// and the merge has not edited the range, the range becomes the proposal's.
+    pub fn take_range(&mut self, range: RangeInclusive<RecordKey>) -> Result<(), Error> {
+        let (base, proposal) = (self.job.base.1, self.job.proposal);
+        for key in (self.tree).changed_records_at(base, proposal, range, usize::MAX)? {
+            self.take(key)?;
+        }
+        Ok(())
+    }
+
     /// Makes record `key` of the merged tree the proposal's, by graft: no leaf is read
     /// or written. A record the proposal lacks is removed.
     pub fn take(&mut self, key: RecordKey) -> Result<(), Error> {
@@ -396,6 +418,10 @@ impl<S: BlockStore> Snapshot for Merge<'_, S> {
         Ok(self.tree.record_len(key)?)
     }
 
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, S>>, Error> {
+        Record::open_from(self.tree, None, key)
+    }
+
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, S> {
         Keys::new(self.tree, None, range)
     }
@@ -433,7 +459,7 @@ impl<S: BlockStore> Edit for Merge<'_, S> {
 /// [`Merge::base`], [`Merge::head`] and [`Merge::proposal`]; it borrows the `Merge`,
 /// so it must be let go before the next edit.
 ///
-/// Its own `record`, `len` and `keys` are the [`Snapshot`] calls, with results that
+/// Its own `record`, `record_from`, `len` and `keys` are the [`Snapshot`] calls, with results that
 /// borrow the `Merge` rather than the `At`, so that
 /// `let record = merge.head().record(key)?;` can be kept in a variable.
 pub struct At<'a, S: BlockStore> {
@@ -474,6 +500,12 @@ impl<'a, S: BlockStore> At<'a, S> {
         Ok(self.tree.record_len_at(self.at, key)?)
     }
 
+    /// A read-only handle on this version's first record whose key is `key` or above, at
+    /// position 0, or `None` if there is none.
+    pub fn record_from(&self, key: RecordKey) -> Result<Option<Record<'a, S>>, Error> {
+        Record::open_from(self.tree, Some(self.at), key)
+    }
+
     /// The keys of this version's records in `range`, in order.
     pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'a, S> {
         Keys::new(self.tree, Some(self.at), range)
@@ -497,6 +529,10 @@ impl<S: BlockStore> Snapshot for At<'_, S> {
 
     fn len(&self, key: RecordKey) -> Result<u64, Error> {
         At::len(self, key)
+    }
+
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, S>>, Error> {
+        At::record_from(self, key)
     }
 
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, S> {

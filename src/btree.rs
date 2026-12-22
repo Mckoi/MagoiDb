@@ -48,11 +48,13 @@
 //! ```
 
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::block_store::{BlockKey, BlockStore, BlockStoreError};
 
 mod access;
+mod changed;
 mod cursor;
 mod edit;
 mod flush;
@@ -812,6 +814,35 @@ impl<S: BlockStore> BTree<S> {
         locate::same_prefix(&self.access, ra.as_deref(), rb.as_deref(), key.0, len)
     }
 
+    /// The records of `range` that `a` and `b` store differently, one of them perhaps not
+    /// at all: the first `most` of their keys, in order. With a `most` of 1 it tells
+    /// whether the two hold the range the same way.
+    ///
+    /// A record that is not listed has the same bytes in both. One that is listed may have
+    /// them too, as for [`same_record_at`](Self::same_record_at), and more often: a hole
+    /// cut into other pieces counts as different here.
+    ///
+    /// Only branches are read. A subtree that is the same block in both versions is
+    /// skipped unread, but for a few beside a record that one of them lacks, so the cost
+    /// follows the size of the difference, not of the range.
+    pub fn changed_records_at(
+        &self,
+        a: Snapshot,
+        b: Snapshot,
+        range: RangeInclusive<RecordKey>,
+        most: usize,
+    ) -> Result<Vec<RecordKey>, BTreeError> {
+        if a.root == b.root || range.is_empty() || most == 0 {
+            return Ok(Vec::new());
+        }
+        let ra = locate::stored_root(&self.access, a.root)?;
+        let rb = locate::stored_root(&self.access, b.root)?;
+        let range = (range.start().0, range.end().0);
+        let keys =
+            changed::changed_records(&self.access, ra.as_deref(), rb.as_deref(), range, most)?;
+        Ok(keys.into_iter().map(RecordKey).collect())
+    }
+
     /// Checks the version `at` against every limit of the stored tree.
     pub fn verify_at(&self, at: Snapshot) -> Result<(), BTreeError> {
         verify::stored(&self.access, &self.config, at.root)
@@ -848,6 +879,23 @@ impl<S: BlockStore> BTree<S> {
     /// A read cursor on record `key` as of `at`.
     pub fn cursor_at(&self, at: Snapshot, key: RecordKey) -> Result<Cursor, BTreeError> {
         Cursor::new(self, cursor::Source::Stored(at.root), key)
+    }
+
+    /// A read cursor on the first record of the working tree whose key is `key` or above,
+    /// or `None` if there is none. It is one walk from the root, where
+    /// [`next_key_after`](Self::next_key_after) and then [`cursor`](Self::cursor) are two,
+    /// and [`Cursor::next_record`] goes on from there.
+    pub fn cursor_from(&self, key: RecordKey) -> Result<Option<Cursor>, BTreeError> {
+        Cursor::from(self, cursor::Source::Working, key)
+    }
+
+    /// [`cursor_from`](Self::cursor_from) as of `at`.
+    pub fn cursor_from_at(
+        &self,
+        at: Snapshot,
+        key: RecordKey,
+    ) -> Result<Option<Cursor>, BTreeError> {
+        Cursor::from(self, cursor::Source::Stored(at.root), key)
     }
 
     /// Gives back the store, dropping the working tree and any pending change. Every

@@ -1,6 +1,6 @@
 //! Views and the key iterator.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::ops::{Bound, RangeBounds};
 
 use super::support::{PLAIN, cluster, partition, put_all, rk, settings};
@@ -144,4 +144,77 @@ fn views_take_and_give_back_a_set() {
     assert!(engine.idle_addresses().is_empty());
     drop(views);
     assert_eq!(engine.idle_addresses().len(), 3);
+}
+
+/// A snapshot with only what the trait asks for, so that `record_from` is the default's.
+struct Plain<'a>(&'a View<SimConnector>);
+
+impl Snapshot for Plain<'_> {
+    type Store = Store<SimConnector>;
+
+    fn record(&self, key: RecordKey) -> Result<Record<'_, Self::Store>, Error> {
+        self.0.record(key)
+    }
+
+    fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Self::Store> {
+        self.0.keys(range)
+    }
+}
+
+/// Every record from `from` on, through one handle.
+fn walk(snapshot: &impl Snapshot, from: u128) -> Vec<(u128, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Some(mut record) = snapshot.record_from(rk(from)).unwrap() else {
+        return out;
+    };
+    loop {
+        let mut bytes = Vec::new();
+        record.read_to_end(&mut bytes).unwrap();
+        assert_eq!(record.len(), bytes.len() as u64);
+        out.push((record.key().as_u128(), bytes));
+        if !record.next_record().unwrap() {
+            // The handle stays on the last record, at the position it was at.
+            assert_eq!(record.key().as_u128(), out.last().unwrap().0);
+            assert_eq!(record.stream_position().unwrap(), record.len());
+            return out;
+        }
+        assert_eq!(record.stream_position().unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_handle_goes_on_from_the_first_record_at_a_key() {
+    let c = cluster("magoi_record_from");
+    let engine = c.engine(settings());
+    let db = partition(&engine, "db", PLAIN);
+    assert_eq!(walk(&db.view().unwrap(), 0), []);
+    let long = [7; 90];
+    let held: [(u128, &[u8]); 5] = [
+        (1, b"one"),
+        (4, &long),
+        (5, b"5"),
+        (90, b"ninety"),
+        (u128::MAX, b"last"),
+    ];
+    let old = db.head().unwrap();
+    put_all(&db, &held);
+    let want = |from: u128| -> Vec<(u128, Vec<u8>)> {
+        let from = held.iter().filter(|(k, _)| *k >= from);
+        from.map(|(k, bytes)| (*k, bytes.to_vec())).collect()
+    };
+    let view = db.view().unwrap();
+    let mut tx = db.begin().unwrap();
+    for from in [0, 1, 2, 4, 5, 6, 90, 91, u128::MAX] {
+        assert_eq!(walk(&view, from), want(from), "from {from}");
+        assert_eq!(walk(&Plain(&view), from), want(from), "from {from}");
+        assert_eq!(walk(&tx, from), want(from), "from {from}");
+    }
+    assert_eq!(walk(&db.view_at(old.index).unwrap(), 0), []);
+    // A transaction's own changes are there, and a view does not see them.
+    tx.remove(rk(4)).unwrap();
+    tx.put(rk(3), b"three").unwrap();
+    let mut mine = want(0);
+    mine[1] = (3, b"three".to_vec());
+    assert_eq!(walk(&tx, 0), mine);
+    assert_eq!(walk(&view, 0), want(0));
 }

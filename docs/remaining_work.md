@@ -573,7 +573,10 @@ server's directory read an open file that the server had just replaced with the 
 sync now have the default request timeouts (`synced`, `src/engine/tests/support.rs`), the sync thread's
 test among them, and the scan passes over a file that is gone.
 
-No plan is scheduled, and none is written and not built. The last plan built,
+One plan is part built: `docs/chunked-rows-plan.md` (22 December 2026), a table's rows in
+records of about a leaf each, keyed by row id. Its eleven assumptions are confirmed; its
+measurement on the laptop server met every bar, its gate is passed, and the tree's two reads
+(step 2) are built; the rows in chunks (step 3) are next. The last plan built,
 `docs/sql-from-rows-plan.md` (section 1), leaves what is in section 8, "What the from-rows plan
 leaves". The one before it, `docs/welcome-limits-plan.md` (section 1), leaves what is in
 section 5, "The SQL server". The one before it, `docs/sql-in-list-plan.md` (section 1), leaves what is in
@@ -1183,9 +1186,9 @@ section it comes from. An item several plans list is written once.
 - **Cloning a range of a record, `clone_range`** (partition, sections 7 and 18): the ends of
   the range fall inside leaves, so their bytes are rewritten and may need merging with their
   neighbours. **Merging inserts in the middle of a record** rests on it (append, section 12).
-- **Skipping the subtrees two trees share** when a record is cloned (partition, section 7), and
-  **`same_record_at` over a range of keys**, with a walk that lists the records that differ
-  between two trees (partition, section 18).
+- **Skipping the subtrees two trees share** when a record is cloned (partition, section 7). (The
+  walk that lists the records that differ between two trees, named beside it in the partition
+  plan's section 18, is built: `BTree::changed_records_at`.)
 - **Appends** (append plan, section 12): a splice addressed by record end, so that an append is
   one descent; appending a hole, so that a write after a seek past the end can be a declared
   append; and packing the right edge's branches full for records written in key order.

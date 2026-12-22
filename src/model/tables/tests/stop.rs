@@ -115,6 +115,7 @@ fn refuses_everything(mut tx: Tx<Sim>, t: &Table) {
     interrupted(tx.large(t, 1, "data"));
     interrupted(tx.record(rk(1)));
     interrupted(Snapshot::len(&tx, rk(1)));
+    interrupted(tx.record_from(rk(1)));
     let mut keys = Snapshot::keys(&tx, ..);
     interrupted(keys.next().unwrap());
     assert!(keys.next().is_none());

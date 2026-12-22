@@ -189,7 +189,7 @@ The write set is a sorted list of 25-byte little-endian entries, one per modifie
 
 When neither `HeadOnly` nor `named` fits your requirements, write a custom data model consisting of a type string, a merge function registered under that type string, and a client handle. The `magoidb::model` library provides the shared building blocks. Custom models use only public APIs and compile outside the `magoidb` crate, as the worked example below demonstrates.
 
-*Verification note:* The following were compiled and run outside the crate on a local system: the worked `Counters` model below; a key-based record model using `changes`, `encode_write_set`, `check`, `apply`, `Landed`, and `take` (verifying two merged appends with updated `from` offsets, and two conflicting `put`s returning the record key); `push` rejecting entries over `MAX_LOG_ENTRY`; and (on 4 December 2026) the cancellable `Notes` search model. `unchanged`, `graft`, `check_one`, and `tree` were compile-checked only. `Replayed::Replace`, `Replayed::Drop`, details exceeding `1,024` bytes, and replays exceeding `evaluate_timeout` were not run separately for this guide and are documented from the rustdoc and crate tests.
+*Verification note:* The following were compiled and run outside the crate on a local system: the worked `Counters` model below; a key-based record model using `changes`, `encode_write_set`, `check`, `apply`, `Landed`, and `take` (verifying two merged appends with updated `from` offsets, and two conflicting `put`s returning the record key); `push` rejecting entries over `MAX_LOG_ENTRY`; and (on 4 December 2026) the cancellable `Notes` search model. `unchanged`, `graft`, `check_one`, and `tree` were compile-checked only, and `unchanged_range` and `take_range` are documented from the crate tests. `Replayed::Replace`, `Replayed::Drop`, details exceeding `1,024` bytes, and replays exceeding `evaluate_timeout` were not run separately for this guide and are documented from the rustdoc and crate tests.
 
 | Provided by `magoidb::model` | Provided by your model |
 | --- | --- |
@@ -213,11 +213,13 @@ A merge function wraps its inputs using `Merge::new(job, tree)`:
 - **Zero-copy record helpers:**
   - `merge.unchanged(key)`: returns whether `head` left the record identical to `base`.
   - `merge.take(key)`: copies the proposal's record into the merged tree by grafting (removing it if absent in the proposal).
+  - `merge.unchanged_range(from..=to)`: returns whether `head` left every record in a range of keys as it was in `base`. Its cost follows what the two versions do not share, not the length of the range.
+  - `merge.take_range(from..=to)`: does `take` for each record in the range that differs between `base` and the proposal. Check `unchanged_range` first: a record that `head` changed and the proposal also changed becomes the proposal's.
   - `merge.graft(from, key, offset)`: appends version `from`'s record starting at `offset` to the end of the merged record.
-  - None of these three methods reads record data.
+  - None of these methods reads record data.
 - **`merge.tree()`**: Exposes the underlying `&mut BTree<S>` for operations not wrapped by `Merge`.
 
-**Borrowing rules:** An `At` borrows the `Merge`, so a merge function reads from a version, drops the `At`, and then edits `Merge`. Because read helpers return owned bytes, no data is lost. `At`'s `record`, `len`, and `keys` methods borrow the `Merge` rather than the `At` temporary itself, so `let mut record = merge.head().record(key)?;` compiles and can be held in a local variable until the next mutation.
+**Borrowing rules:** An `At` borrows the `Merge`, so a merge function reads from a version, drops the `At`, and then edits `Merge`. Because read helpers return owned bytes, no data is lost. `At`'s `record`, `record_from`, `len`, and `keys` methods borrow the `Merge` rather than the `At` temporary itself, so `let mut record = merge.head().record(key)?;` compiles and can be held in a local variable until the next mutation.
 
 ### Record-level merges
 

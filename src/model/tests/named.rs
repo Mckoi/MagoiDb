@@ -151,6 +151,35 @@ fn keys_end_before_the_system_keys() {
         .map(|k| k.unwrap().as_u128())
         .collect();
     assert_eq!(all, present);
+    // A handle found by its key, and one that goes on, end there as well: one opened by the
+    // last key and one on a system key too, which can be read.
+    let walk = |record: Option<Record<'_, _>>| -> Vec<u128> {
+        let mut keys = Vec::new();
+        let Some(mut record) = record else {
+            return keys;
+        };
+        loop {
+            keys.push(record.key().as_u128());
+            if !record.next_record().unwrap() {
+                return keys;
+            }
+        }
+    };
+    for from in [0, 5, 6, below_system] {
+        let want: Vec<u128> = present.into_iter().filter(|k| *k >= from).collect();
+        assert_eq!(walk(view.record_from(rk(from)).unwrap()), want);
+        assert_eq!(walk(tx.record_from(rk(from)).unwrap()), want);
+        assert_eq!(walk(Snapshot::record_from(&view, rk(from)).unwrap()), want);
+        assert_eq!(walk(Snapshot::record_from(&tx, rk(from)).unwrap()), want);
+    }
+    for key in [first_system, WRITE_SET, rk(u128::MAX)] {
+        assert!(view.record_from(key).unwrap().is_none());
+        assert!(tx.record_from(key).unwrap().is_none());
+    }
+    for key in [rk(below_system), first_system] {
+        assert_eq!(walk(Some(view.record(key).unwrap())), [key.as_u128()]);
+        assert_eq!(walk(Some(tx.record(key).unwrap())), [key.as_u128()]);
+    }
 }
 
 #[test]

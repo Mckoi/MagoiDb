@@ -76,6 +76,13 @@ impl<C: Connector> View<C> {
         Record::open(self.tree(), key)
     }
 
+    /// A read-only handle on the first record whose key is `key` or above, at position 0,
+    /// or `None` if there is none. It is one walk of the tree, and
+    /// [`Record::next_record`] goes on from there.
+    pub fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, Error> {
+        Record::open_from(self.tree(), None, key)
+    }
+
     /// The keys of the records in `range`, in order.
     pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
         Keys::new(self.tree(), None, range)
@@ -95,6 +102,10 @@ impl<C: Connector> super::Snapshot for View<C> {
 
     fn len(&self, key: RecordKey) -> Result<u64, Error> {
         View::len(self, key)
+    }
+
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, Error> {
+        View::record_from(self, key)
     }
 
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
@@ -138,6 +149,14 @@ impl<C: Connector> Partition<C> {
 }
 
 impl<C: Connector> Tx<C> {
+    /// A read-only handle on the first record whose key is `key` or above, at position 0,
+    /// or `None` if there is none. It is one walk of the tree, and
+    /// [`Record::next_record`] goes on from there. This transaction's changes are
+    /// included.
+    pub fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, Error> {
+        Record::open_from(self.tree(), None, key)
+    }
+
     /// The keys of the records in `range`, in order, this transaction's changes
     /// included.
     pub fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {

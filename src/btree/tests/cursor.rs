@@ -6,11 +6,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::block_store::BlockKey;
-use crate::btree::{BTree, BTreeConfig};
+use crate::btree::{BTree, BTreeConfig, BTreeError, Cursor};
 
 use super::support::{
-    Dump, Model, Spec, TestStore, assert_cursor_matches, assert_holes, build, dump, expected_next,
-    is_injected, open, rk, spans_of,
+    Dump, Model, Rng, Spec, TestStore, assert_cursor_matches, assert_holes, assert_walks, build,
+    dump, expected_next, is_injected, open, rk, spans_of,
 };
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
@@ -544,4 +544,228 @@ fn holes_are_found_from_every_offset_without_reading_a_leaf() {
     assert_eq!(cursor.next_hole(&tree, 10).unwrap(), Some(10));
     assert_eq!(cursor.next_data(&tree, 8).unwrap(), None);
     assert_eq!(cursor.next_hole(&tree, 11).unwrap(), None);
+}
+
+/// Every block of a stored tree.
+fn all_blocks(shape: &Dump) -> HashSet<BlockKey> {
+    let mut out = HashSet::new();
+    shape.blocks(&mut out);
+    out
+}
+
+/// The record the cursor is on, read in pieces of 5 bytes.
+fn whole(tree: &BTree<TestStore>, cursor: &mut Cursor) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0; 5];
+    loop {
+        let n = cursor.read(tree, out.len() as u64, &mut buf).unwrap();
+        if n == 0 {
+            return out;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[test]
+fn a_walk_through_every_record_reads_each_block_once() {
+    for spec in [spread(), deep(), holes()] {
+        let (tree, model, shape) = cold(&spec);
+        let mut cursor = tree.cursor_from(rk(0)).unwrap().unwrap();
+        for (i, (&key, want)) in model.records.iter().enumerate() {
+            assert!(i == 0 || cursor.next_record(&tree).unwrap());
+            assert_eq!(cursor.key(), rk(key));
+            assert_eq!(&whole(&tree, &mut cursor), want, "record {key}");
+        }
+        assert!(!cursor.next_record(&tree).unwrap());
+        assert_eq!(read_once(&tree), all_blocks(&shape));
+    }
+}
+
+/// Moving on without reading a record passes over its leaves, and its branches but those
+/// on the ways to its ends.
+#[test]
+fn a_walk_that_reads_no_record_reads_no_leaf() {
+    let (tree, model, shape) = cold(&deep());
+    let mut cursor = tree.cursor_from(rk(0)).unwrap().unwrap();
+    let mut keys = vec![cursor.key().as_u128()];
+    while cursor.next_record(&tree).unwrap() {
+        keys.push(cursor.key().as_u128());
+    }
+    assert!(keys.iter().eq(model.records.keys()));
+    let leaves: HashSet<BlockKey> = (shape.bottom().into_iter()).map(Dump::block).collect();
+    let read = read_once(&tree);
+    assert!(read.is_disjoint(&leaves), "a leaf was read");
+    assert!(read.len() <= 27 + 9 + 3 + 1);
+}
+
+#[test]
+fn a_cursor_from_a_key_is_one_walk() {
+    for from in [0, 1, 2, 3, 5, 9] {
+        let (tree, _, _) = cold(&deep());
+        let found = tree.cursor_from(rk(from)).unwrap().unwrap();
+        let reads = read_once(&tree).len();
+        let (tree, _, _) = cold(&deep());
+        let made = tree.cursor(found.key()).unwrap();
+        assert_eq!((made.key(), made.len()), (found.key(), found.len()));
+        assert_eq!(read_once(&tree).len(), reads, "from {from}");
+    }
+    // Above every key: the root alone.
+    let (tree, _, _) = cold(&deep());
+    assert!(tree.cursor_from(rk(10)).unwrap().is_none());
+    assert_eq!(read_once(&tree).len(), 1);
+    let empty = BTree::with_config(TestStore::new(), BTreeConfig::new(8, 4)).unwrap();
+    assert!(empty.cursor_from(rk(0)).unwrap().is_none());
+    let flushed = empty.snapshot();
+    assert!(empty.cursor_from_at(flushed, rk(0)).unwrap().is_none());
+    assert!(!empty.cursor(rk(0)).unwrap().next_record(&empty).unwrap());
+}
+
+#[test]
+fn a_cursor_moves_on_from_a_missing_record_and_from_one_that_went() {
+    let (mut tree, mut model, _) = cold(&spread());
+    tree.write(rk(20), 0, b"twenty").unwrap();
+    model.write(20, 0, b"twenty");
+    tree.write(rk(u128::MAX), 0, b"last").unwrap();
+    // Between two records, below them all once 0 goes, and above them all.
+    let mut cursor = tree.cursor(rk(7)).unwrap();
+    assert!(cursor.next_record(&tree).unwrap());
+    assert_eq!(cursor.key(), rk(20));
+    assert_eq!(whole(&tree, &mut cursor), b"twenty");
+    assert!(cursor.next_record(&tree).unwrap());
+    assert_eq!(cursor.key(), rk(u128::MAX));
+    assert_eq!(whole(&tree, &mut cursor), b"last");
+    assert!(!cursor.next_record(&tree).unwrap());
+    tree.replace(rk(0), 0, 8, &[]).unwrap();
+    let mut below = tree.cursor(rk(0)).unwrap();
+    assert!(below.next_record(&tree).unwrap());
+    assert_eq!(whole(&tree, &mut below), model.get(1));
+
+    // The record under the cursor goes, and others come: before it, which a walk that has
+    // passed them does not see, and straight after it.
+    let mut cursor = tree.cursor_from(rk(2)).unwrap().unwrap();
+    tree.replace(rk(2), 0, 16, &[]).unwrap();
+    tree.write(rk(0), 0, b"a record of a few leaves").unwrap();
+    tree.replace(rk(3), 0, 16, b"other").unwrap();
+    assert!(cursor.next_record(&tree).unwrap());
+    assert_eq!(cursor.key(), rk(3));
+    assert_eq!(whole(&tree, &mut cursor), b"other");
+    tree.write(rk(4), 0, b"new").unwrap();
+    assert!(cursor.next_record(&tree).unwrap());
+    assert_eq!(whole(&tree, &mut cursor), b"new");
+    // And through a flush, which moves what was in memory to the store.
+    tree.flush().unwrap();
+    assert!(cursor.next_record(&tree).unwrap());
+    assert_eq!(whole(&tree, &mut cursor), b"twenty");
+}
+
+/// The bound a handle has: a cursor does not go on to a record above it, and stays on its
+/// own.
+#[test]
+fn a_cursor_stops_before_a_record_above_its_last() {
+    let (tree, model, _) = cold(&spread());
+    let mut cursor = tree.cursor_from(rk(1)).unwrap().unwrap();
+    assert!(!cursor.next_record_to(&tree, rk(1)).unwrap());
+    assert_eq!(whole(&tree, &mut cursor), model.get(1));
+    assert!(cursor.next_record_to(&tree, rk(2)).unwrap());
+    assert!(!cursor.next_record_to(&tree, rk(2)).unwrap());
+    assert_eq!(cursor.key(), rk(2));
+    assert_eq!(whole(&tree, &mut cursor), model.get(2));
+    assert!(cursor.next_record(&tree).unwrap());
+    assert_eq!(whole(&tree, &mut cursor), model.get(3));
+}
+
+/// Wherever a read fails, the cursor stays on the record it was on, and goes on from there
+/// once the store is healed.
+#[test]
+fn a_failed_move_to_the_next_record_leaves_the_cursor_on_its_own() {
+    // The branches of the tree: moving on reads no leaf.
+    let (_, _, shape) = cold(&deep());
+    let branches = all_blocks(&shape).len() - shape.bottom().len();
+    let mut failures = 0;
+    for n in 0.. {
+        let (tree, model, _) = cold(&deep());
+        tree.store().fail_reads_after(n);
+        let mut failed = false;
+        let mut heal = |err: &BTreeError| {
+            assert!(is_injected(err), "n {n}: {err}");
+            failed = true;
+            tree.store().heal();
+        };
+        let mut cursor = match tree.cursor_from(rk(1)) {
+            Ok(cursor) => cursor.unwrap(),
+            Err(err) => {
+                heal(&err);
+                tree.cursor_from(rk(1)).unwrap().unwrap()
+            }
+        };
+        for key in 1..=9 {
+            assert_eq!(cursor.key(), rk(key), "n {n}");
+            assert_eq!(cursor.len(), model.len(key), "n {n}");
+            // Only the moves are made to fail here, so the records are read at the end.
+            let more = match cursor.next_record(&tree) {
+                Ok(more) => more,
+                Err(err) => {
+                    heal(&err);
+                    assert_eq!(cursor.key(), rk(key), "n {n}");
+                    assert_eq!(cursor.len(), model.len(key), "n {n}");
+                    assert_eq!(whole(&tree, &mut cursor), model.get(key), "n {n}");
+                    cursor.next_record(&tree).unwrap()
+                }
+            };
+            assert_eq!(more, key < 9, "n {n}, record {key}");
+        }
+        if !failed {
+            break;
+        }
+        failures += 1;
+    }
+    assert!(failures > branches / 2, "{failures} of {branches}");
+}
+
+/// Trees of many small records, some of one byte and some with holes, so that records end
+/// at every place in the branches, in memory, stored, and part of each.
+#[test]
+fn walks_match_a_model_of_many_small_records() {
+    for seed in 0..12 {
+        let mut rng = Rng::new(seed);
+        let mut config = BTreeConfig::new(8, 4 + seed as usize % 4);
+        config.small_hole_cutoff = [0, 8][seed as usize % 2];
+        let mut tree = BTree::with_config(TestStore::new(), config).unwrap();
+        let mut model = Model::default();
+        for step in 0..60 {
+            for _ in 0..1 + rng.below(8) {
+                let key = u128::from(rng.below(80));
+                let len = model.len(key);
+                match rng.below(6) {
+                    0 => {
+                        tree.replace(rk(key), 0, len, &[]).unwrap();
+                        model.replace(key, 0, len, &[]);
+                    }
+                    1 => {
+                        let (at, n) = (rng.upto(len), 1 + rng.below(30) as i64);
+                        tree.shift(rk(key), at, n).unwrap();
+                        model.shift(key, at, n);
+                    }
+                    2 => {
+                        tree.replace(rk(key), 0, len, b"1").unwrap();
+                        model.replace(key, 0, len, b"1");
+                    }
+                    _ => {
+                        let (at, bytes) = (rng.upto(len), rng.bytes_upto(24));
+                        tree.write(rk(key), at, &bytes).unwrap();
+                        model.write(key, at, &bytes);
+                    }
+                }
+            }
+            let context = format!("seed {seed} step {step}");
+            assert_walks(&tree, None, &model, 82, &context);
+            if rng.below(4) == 0 {
+                let at = tree.flush().unwrap();
+                if rng.below(2) == 0 {
+                    tree.drop_clean_nodes();
+                }
+                assert_walks(&tree, Some(at), &model, 82, &context);
+            }
+        }
+    }
 }

@@ -83,6 +83,13 @@ fn a_cursor_looks_at_the_flag_when_it_is_made_and_at_each_call() {
     assert_eq!(cursor.read(&tree, 4, &mut buf), Err(BTreeError::Stopped));
     assert_eq!(cursor.next_hole(&tree, 4), Err(BTreeError::Stopped));
     assert_eq!(cursor.next_data(&tree, 4), Err(BTreeError::Stopped));
+    assert_eq!(cursor.next_record(&tree), Err(BTreeError::Stopped));
+    // Found by its key: in memory, and in a version with no record, which has no block.
+    assert!(in_memory(|tree| Ok(tree.cursor_from(rk(1))?.is_some())));
+    let none = Snapshot::at(None);
+    assert!(in_memory(|tree| Ok(tree
+        .cursor_from_at(none, rk(1))?
+        .is_some())));
 }
 
 #[test]

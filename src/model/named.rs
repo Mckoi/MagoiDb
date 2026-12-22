@@ -185,15 +185,24 @@ fn check_type<C: Connector>(partition: &Partition<C>) -> Result<(), engine::Erro
     Ok(())
 }
 
+/// The highest key that is not a system key.
+const LAST_KEY: RecordKey = RecordKey::from_u128(*SYSTEM_KEYS.start() - 1);
+
 /// `range`, ended before the system keys.
 fn below_system(range: impl RangeBounds<RecordKey>) -> (Bound<RecordKey>, Bound<RecordKey>) {
-    let last = RecordKey::from_u128(SYSTEM_KEYS.start() - 1);
+    let last = LAST_KEY;
     let end = match range.end_bound() {
         Bound::Included(&end) | Bound::Excluded(&end) if end > last => Bound::Included(last),
         Bound::Unbounded => Bound::Included(last),
         bound => bound.cloned(),
     };
     (range.start_bound().cloned(), end)
+}
+
+/// A handle found by its key, if it is not on a system key, ended before the system keys.
+fn first_below_system<S: BlockStore>(record: Option<Record<'_, S>>) -> Option<Record<'_, S>> {
+    let record = record.filter(|record| record.key() <= LAST_KEY)?;
+    Some(record.ending_at(LAST_KEY))
 }
 
 /// The FNV-1a offset basis at 128 bits.
@@ -455,7 +464,18 @@ impl<C: Connector> Tx<C> {
 
     /// A read-only handle on a record, at position 0. System keys can be read.
     pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
-        self.tx.record(key)
+        Ok(self.tx.record(key)?.ending_at(LAST_KEY))
+    }
+
+    /// A read-only handle on the first record whose key is `key` or above, at position 0,
+    /// this transaction's changes included, or `None` if there is none.
+    /// [`Record::next_record`](engine::Record::next_record) goes on from there. Neither
+    /// goes on to a system key.
+    pub fn record_from(
+        &self,
+        key: RecordKey,
+    ) -> Result<Option<Record<'_, Store<C>>>, engine::Error> {
+        Ok(first_below_system(self.tx.record_from(key)?))
     }
 
     /// A handle that reads and writes a record, at position 0. Its `append` is an
@@ -611,6 +631,10 @@ impl<C: Connector> Snapshot for Tx<C> {
         Tx::len(self, key)
     }
 
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, engine::Error> {
+        Tx::record_from(self, key)
+    }
+
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
         Tx::keys(self, range)
     }
@@ -676,7 +700,18 @@ impl<C: Connector> View<C> {
 
     /// A read-only handle on a record, at position 0.
     pub fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
-        self.view.record(key)
+        Ok(self.view.record(key)?.ending_at(LAST_KEY))
+    }
+
+    /// A read-only handle on the first record whose key is `key` or above, at position 0,
+    /// or `None` if there is none.
+    /// [`Record::next_record`](engine::Record::next_record) goes on from there. Neither
+    /// goes on to a system key.
+    pub fn record_from(
+        &self,
+        key: RecordKey,
+    ) -> Result<Option<Record<'_, Store<C>>>, engine::Error> {
+        Ok(first_below_system(self.view.record_from(key)?))
     }
 
     /// The keys of the records in `range`, in order, without system keys.
@@ -741,6 +776,10 @@ impl<C: Connector> Snapshot for View<C> {
 
     fn len(&self, key: RecordKey) -> Result<u64, engine::Error> {
         View::len(self, key)
+    }
+
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, engine::Error> {
+        View::record_from(self, key)
     }
 
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {

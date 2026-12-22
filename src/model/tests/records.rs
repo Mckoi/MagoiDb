@@ -5,9 +5,11 @@
 
 use crate::block_store::MemoryBlockStore;
 use crate::btree::{BTree, BTreeConfig, RecordKey, Snapshot};
+use crate::engine::Snapshot as _;
 use crate::model::named::{Named, WRITE_SET};
 use crate::model::{
-    Change, SYSTEM_KEYS, WRITE_SET_ENTRY_BYTES, decode_write_set, encode_write_set, is_system_key,
+    At, Change, Merge, SYSTEM_KEYS, WRITE_SET_ENTRY_BYTES, decode_write_set, encode_write_set,
+    is_system_key,
 };
 use crate::partition::merge::{Decision, MergeFunction, Proposal};
 use crate::wire::CommitRejection;
@@ -521,4 +523,84 @@ fn a_compaction_declared_shorter_than_the_base_conflicts() {
     let proposal = version(&mut tree, base, cut, &[compacted(1, 8)]);
     assert_eq!(read(&tree, proposal, 1), b"log 0001");
     assert_eq!(merge(&mut tree, base, head, proposal), conflict(rk(1)));
+}
+
+/// What a merge reads and takes of a range: whether the head left it alone, and the
+/// proposal's records in place of the base's, those added and removed among them.
+#[test]
+fn a_range_the_head_left_alone_is_taken_from_the_proposal() {
+    let mut tree = BTree::with_config(MemoryBlockStore::new(), BTreeConfig::new(8, 4)).unwrap();
+    for key in (0..40).filter(|k| *k != 20) {
+        tree.write(rk(key), 0, &[key as u8; 12]).unwrap();
+    }
+    let base = tree.flush().unwrap();
+    // The head changes 5, removes 30 and adds 50.
+    tree.replace(rk(5), 0, 2, b"head").unwrap();
+    tree.replace(rk(30), 0, 12, &[]).unwrap();
+    tree.write(rk(50), 0, b"head").unwrap();
+    let head = tree.flush().unwrap();
+    tree.reopen(base.root());
+    // The proposal changes 5 and 12, removes 15 and adds 20, and 100, outside the range.
+    for key in [5, 12] {
+        tree.replace(rk(key), 3, 2, b"proposal").unwrap();
+    }
+    tree.replace(rk(15), 0, 12, &[]).unwrap();
+    for key in [20, 100] {
+        tree.write(rk(key), 0, b"proposal").unwrap();
+    }
+    let proposal = tree.flush().unwrap();
+    tree.reopen(head.root());
+    let job = Proposal {
+        base: (1, base),
+        head: (2, head),
+        proposal,
+        between: None,
+    };
+    let mut merge = Merge::new(&job, &mut tree);
+    for (from, to, unchanged) in [
+        (0, 100, false),
+        (0, 5, false),
+        (5, 5, false),
+        (6, 29, true),
+        (29, 30, false),
+        (31, 49, true),
+        (31, 50, false),
+        (51, u128::MAX, true),
+    ] {
+        let range = rk(from)..=rk(to);
+        assert_eq!(
+            merge.unchanged_range(range).unwrap(),
+            unchanged,
+            "{from} to {to}"
+        );
+    }
+    merge.take_range(rk(6)..=rk(29)).unwrap();
+    // The merged tree is the head but in the range, through the shared interface.
+    let mut record = merge.record_from(rk(0)).unwrap().unwrap();
+    let mut merged = vec![record.key().as_u128()];
+    while record.next_record().unwrap() {
+        merged.push(record.key().as_u128());
+    }
+    let want: Vec<u128> = (0..40)
+        .chain([50])
+        .filter(|k| ![15, 30].contains(k))
+        .collect();
+    assert_eq!(merged, want);
+    let at = |at: &At<'_, _>, key| at.record_from(rk(key)).unwrap().map(|r| r.key());
+    assert_eq!(at(&merge.base(), 15), Some(rk(15)));
+    assert_eq!(at(&merge.proposal(), 15), Some(rk(16)));
+    assert_eq!(at(&merge.head(), 40), Some(rk(50)));
+    assert_eq!(at(&merge.head(), 51), None);
+    let merged = tree.flush().unwrap();
+    for key in 0..=100 {
+        let of = if (6..=29).contains(&key) {
+            proposal
+        } else {
+            head
+        };
+        assert!(
+            tree.same_record_at(merged, of, rk(key)).unwrap(),
+            "record {key}"
+        );
+    }
 }

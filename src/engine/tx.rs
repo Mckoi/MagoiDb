@@ -372,6 +372,10 @@ impl<C: Connector> super::Snapshot for Tx<C> {
         Tx::len(self, key)
     }
 
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, Error> {
+        Tx::record_from(self, key)
+    }
+
     fn keys(&self, range: impl RangeBounds<RecordKey>) -> Keys<'_, Store<C>> {
         Tx::keys(self, range)
     }

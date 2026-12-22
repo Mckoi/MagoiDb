@@ -324,6 +324,58 @@ pub(super) fn assert_cursor_matches<S: BlockStore>(
         let spans = spans_of(tree, at, key);
         assert_holes(tree, &mut cursor, &spans, &context);
     }
+    assert_walks(tree, at, model, keys, context);
+}
+
+/// Checks `cursor_from` and `next_record` against the model: the first record found from
+/// every key below `keys`, from each record's key and from the one after it, and every
+/// record walked through by one cursor, each read whole.
+pub(super) fn assert_walks<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    at: Option<Snapshot>,
+    model: &Model,
+    keys: u128,
+    context: &str,
+) {
+    let from = |key: u128| {
+        match at {
+            None => tree.cursor_from(rk(key)),
+            Some(at) => tree.cursor_from_at(at, rk(key)),
+        }
+        .unwrap()
+    };
+    let held = || model.records.keys().copied();
+    let starts = (0..keys).chain(held()).chain(held().map(|k| k + 1));
+    for key in starts.collect::<BTreeSet<u128>>() {
+        let found = from(key).map(|c| (c.key().as_u128(), c.len()));
+        let want = model.records.range(key..).next();
+        let want = want.map(|(k, bytes)| (*k, bytes.len() as u64));
+        assert_eq!(found, want, "the first record from {key}: {context}");
+    }
+    let Some(mut cursor) = from(0) else {
+        assert!(model.records.is_empty(), "no record from 0: {context}");
+        return;
+    };
+    let mut records = model.records.iter().peekable();
+    while let Some((&key, want)) = records.next() {
+        assert_eq!(cursor.key(), rk(key), "walked to: {context}");
+        assert_eq!(
+            cursor.len(),
+            want.len() as u64,
+            "length of {key}: {context}"
+        );
+        let mut got = vec![0; want.len() + 1];
+        let n = cursor.read(tree, 0, &mut got).unwrap();
+        assert_eq!(&got[..n], want, "record {key}, walked to: {context}");
+        let more = cursor.next_record(tree).unwrap();
+        assert_eq!(more, records.peek().is_some(), "after {key}: {context}");
+        if !more {
+            // It stays where it was.
+            assert_eq!(cursor.key(), rk(key), "{context}");
+            assert_eq!(cursor.read(tree, 0, &mut got).unwrap(), n, "{context}");
+            assert_eq!(&got[..n], want, "record {key}, the last: {context}");
+        }
+    }
 }
 
 /// Record `key`'s bottom-level entries in the working tree or in version `at`, as

@@ -41,11 +41,17 @@ fn moved(position: &mut u64, found: Option<u64>) -> Option<u64> {
 /// returns `Ok(0)`. It reads through a [`Cursor`], so reads that go on from one another
 /// read each branch and leaf once, and [`seek_data`](Self::seek_data) and
 /// [`seek_hole`](Self::seek_hole) find the record's holes without reading a leaf.
+/// [`next_record`](Self::next_record) moves the handle on to the next record in key order.
 pub struct Record<'a, S: BlockStore> {
     tree: &'a BTree<S>,
     cursor: Cursor,
     position: u64,
+    /// The highest key that [`next_record`](Self::next_record) goes on to.
+    last: RecordKey,
 }
+
+/// The end of a handle that goes on to any record.
+const LAST: RecordKey = RecordKey::from_u128(u128::MAX);
 
 impl<'a, S: BlockStore> Record<'a, S> {
     /// A handle on the record in `tree`'s working tree, pending changes included.
@@ -54,6 +60,7 @@ impl<'a, S: BlockStore> Record<'a, S> {
             tree,
             cursor: tree.cursor(key)?,
             position: 0,
+            last: LAST,
         })
     }
 
@@ -67,7 +74,48 @@ impl<'a, S: BlockStore> Record<'a, S> {
             tree,
             cursor: tree.cursor_at(at, key)?,
             position: 0,
+            last: LAST,
         })
+    }
+
+    /// A handle on the first record whose key is `key` or above, as of the stored version
+    /// `at`, or in the working tree if `at` is `None`. `None` if there is no such record.
+    pub(crate) fn open_from(
+        tree: &'a BTree<S>,
+        at: Option<btree::Snapshot>,
+        key: RecordKey,
+    ) -> Result<Option<Self>, Error> {
+        let cursor = match at {
+            None => tree.cursor_from(key)?,
+            Some(at) => tree.cursor_from_at(at, key)?,
+        };
+        Ok(cursor.map(|cursor| Self {
+            tree,
+            cursor,
+            position: 0,
+            last: LAST,
+        }))
+    }
+
+    /// The same handle, which goes on to no record above `last`: for a model whose handle
+    /// leaves out keys it reserves.
+    pub(crate) fn ending_at(self, last: RecordKey) -> Self {
+        Self { last, ..self }
+    }
+
+    /// Moves on to the next record in key order, at position 0, and returns whether there
+    /// is one. If not, the handle stays as it was, as it does if a read fails. A model's
+    /// handle may leave out keys it reserves, as its [`keys`](super::Snapshot::keys) does.
+    ///
+    /// It goes on along the handle's path in the tree, so going through many records this
+    /// way reads each branch and leaf once, where opening each reads the way to it from
+    /// the root.
+    pub fn next_record(&mut self) -> Result<bool, Error> {
+        let moved = self.cursor.next_record_to(self.tree, self.last)?;
+        if moved {
+            self.position = 0;
+        }
+        Ok(moved)
     }
 
     pub fn key(&self) -> RecordKey {

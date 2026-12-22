@@ -154,6 +154,35 @@ fn check_kept_cursor<S: BlockStore>(
     }
 }
 
+/// Moves `walker`, a cursor on the working tree that has lived through every step so far,
+/// on by one record, which its own record may have gone from under, and reads the one it
+/// comes to. After the last it starts again.
+fn check_walker<S: BlockStore>(
+    tree: &BTree<TestStore<S>>,
+    walker: &mut Option<Cursor>,
+    model: &Model,
+    context: &str,
+) {
+    let Some(cursor) = walker else {
+        *walker = tree.cursor_from(rk(0)).unwrap();
+        assert_eq!(walker.is_none(), model.records.is_empty(), "{context}");
+        return;
+    };
+    let was = cursor.key().as_u128();
+    let next = model.records.range(was + 1..).next();
+    let moved = cursor.next_record(tree).unwrap();
+    assert_eq!(moved, next.is_some(), "walker after {was}: {context}");
+    let Some((&key, want)) = next else {
+        assert_eq!(cursor.key(), rk(was), "{context}");
+        *walker = None;
+        return;
+    };
+    assert_eq!(cursor.key(), rk(key), "walker after {was}: {context}");
+    let mut got = vec![0; want.len() + 1];
+    let n = cursor.read(tree, 0, &mut got).unwrap();
+    assert_eq!(&got[..n], want, "walker on {key}: {context}");
+}
+
 /// Runs the model test with the tree's blocks in `store`.
 /// Runs `run` on `store`, and gives the store back.
 fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) -> TestStore<S> {
@@ -178,6 +207,8 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) -> TestStore<S> {
     // through every edit, failed edit, flush, failed flush, discard and drop of clean
     // nodes, so each of those must make them find their place again.
     let mut kept: Vec<Cursor> = (0..run.keys).map(|k| tree.cursor(rk(k)).unwrap()).collect();
+    // And one that goes through the tree, a record a step.
+    let mut walker: Option<Cursor> = None;
 
     for step in 0..run.steps {
         let context = run.context(step);
@@ -319,6 +350,18 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) -> TestStore<S> {
                     assert_eq!(ma.get(key), mb.get(key), "same {key}: {context}");
                 }
                 assert!(tree.same_record_at(*a, *a, rk(key)).unwrap());
+                // And every record of a range not listed as changed is one of them.
+                let (from, to) = (rng.below(4) as u128, rng.below(5) as u128);
+                let changed = tree.changed_records_at(*a, *b, rk(from)..=rk(to), usize::MAX);
+                let changed = changed.unwrap();
+                for k in 0..run.keys {
+                    let listed = changed.contains(&rk(k));
+                    assert!(!listed || (from..=to).contains(&k), "{k}: {context}");
+                    if !listed && (from..=to).contains(&k) {
+                        let same = tree.same_record_at(*a, *b, rk(k)).unwrap();
+                        assert!(same, "{k} changed and was not listed: {context}");
+                    }
+                }
                 // And so do two said to hold a prefix the same way.
                 let (la, lb) = (ma.len(key), mb.len(key));
                 let n = rng.upto(la.max(lb) + 1);
@@ -495,6 +538,7 @@ fn run_on<S: BlockStore>(run: &Run, store: TestStore<S>) -> TestStore<S> {
         for cursor in &mut kept {
             check_kept_cursor(&tree, cursor, &model, &context);
         }
+        check_walker(&tree, &mut walker, &model, &context);
     }
 
     let context = run.context(run.steps);

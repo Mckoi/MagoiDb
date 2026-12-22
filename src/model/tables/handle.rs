@@ -1782,6 +1782,11 @@ impl<C: Connector> Snapshot for Tx<C> {
         self.tx.record(key)
     }
 
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, engine::Error> {
+        self.alive()?;
+        self.tx.record_from(key)
+    }
+
     fn keys(
         &self,
         range: impl std::ops::RangeBounds<RecordKey>,
@@ -1799,6 +1804,10 @@ impl<C: Connector> Snapshot for View<C> {
 
     fn record(&self, key: RecordKey) -> Result<Record<'_, Store<C>>, engine::Error> {
         self.view.record(key)
+    }
+
+    fn record_from(&self, key: RecordKey) -> Result<Option<Record<'_, Store<C>>>, engine::Error> {
+        self.view.record_from(key)
     }
 
     fn keys(
