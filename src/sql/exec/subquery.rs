@@ -26,12 +26,16 @@
 //!   that its elements reached for one row run it once; an uncorrelated `IN` or
 //!   quantified comparison of a row every row, kept as a [`RowSet`]; a correlated one
 //!   rows until one decides it.
+//! - **A subquery in `FROM`** (`docs/sql-from-rows-plan.md`) that a block run once reads first
+//!   hands each row on as it is made, nothing kept, and stops when that block does; one read
+//!   later in the loops, or in a block run for each row, is run once and its rows kept. No more
+//!   than [`OPEN`] hand their rows on at a time.
 //! - **No borrow of what is kept is held across a run**, since runs nest, 16 deep at
 //!   most: the evaluator calls the executor, which calls the evaluator.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
@@ -39,7 +43,7 @@ use sqlparse::Span;
 
 use super::join::held_bytes;
 use super::memory::{Charge, Memory};
-use super::{Limits, note, query_each, union};
+use super::{Each, Limits, note, query_each, union};
 use crate::engine::{Connector, StopFlag, StopReason};
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
@@ -77,6 +81,15 @@ pub(in crate::sql) const KEPT_RUNS: usize = 1_024;
 /// The bytes of a key and an answer together past which an answer is not kept: not
 /// measured (assumption 15).
 pub(in crate::sql) const KEPT_BYTES: usize = 1_024;
+
+/// The most subqueries in `FROM` that hand their rows on at a time
+/// (`docs/sql-from-rows-plan.md`, section 4); past them one is run and its rows kept, as all
+/// were. The frames of one handing its rows on lie beneath the query around it, its filter, its
+/// items and every subquery those run, so that the depth of `FROM` and the depth of the
+/// expressions add up. Up to 3, no shape took more stack than before (in steps of 64 KiB); 4 took
+/// 512 KiB and no limit 640, where `depth` holds the layer to 448. 2 keeps a margin (assumption
+/// 5, kept at step 4's gate, the user's decision, 22 December 2026).
+pub(in crate::sql) const OPEN: usize = 2;
 
 /// What a correlated run gave, kept by its captured values (section 14): a scalar's value,
 /// whether an `EXISTS` found a row, an `IN`'s or a quantified comparison's answer.
@@ -160,6 +173,11 @@ pub(super) struct Runner<'t, C: Connector> {
     /// (`docs/sql-stop-plan.md`, section 6).
     memory: Option<Memory<'t>>,
     limits: Limits,
+    /// How many subqueries in `FROM` are handing their rows on.
+    open: Cell<usize>,
+    /// In a debug build, the subqueries in `FROM` that handed their rows on and ended with no
+    /// error since the last error of any: none is asked for again (`Runner::failed`).
+    ended: RefCell<BTreeSet<usize>>,
     kept: RefCell<HashMap<usize, Kept>>,
     /// A correlated row subquery's last row, by its number, with the captured values it
     /// was run for.
@@ -177,6 +195,8 @@ impl<'t, C: Connector> Runner<'t, C> {
             stop: stop.cloned(),
             memory: Memory::of(stop, most, StopReason::Memory),
             limits,
+            open: Cell::new(0),
+            ended: RefCell::new(BTreeSet::new()),
             kept: RefCell::new(HashMap::new()),
             last: RefCell::new(HashMap::new()),
             answers: RefCell::new(HashMap::new()),
@@ -278,10 +298,71 @@ impl<'t, C: Connector> Runner<'t, C> {
             outer: &outer,
             subqueries: self,
         };
-        if let Node::Union(compound) = &subquery.node {
-            return union::rows(self.tx, compound, &env, self.limits, &mut each).map_err(Box::new);
+        let done = match &subquery.node {
+            Node::Union(compound) => {
+                union::rows(self.tx, compound, &env, self.limits, &mut each).map_err(Box::new)
+            }
+            node => query_each(self.tx, node, &env, self.limits, each).map_err(Box::new),
+        };
+        if done.is_err() {
+            self.failed();
         }
-        query_each(self.tx, &subquery.node, &env, self.limits, each).map_err(Box::new)
+        done
+    }
+
+    /// A subquery gave an error, and so nothing of it is kept. The error may be caught, a held
+    /// table's key's or a lookup's value set aside (`Loops::probe`, `index::known_values`), and
+    /// the subquery then run again, and every subquery in `FROM` inside it, those that ended
+    /// among them: they may be asked for again.
+    fn failed(&self) {
+        if cfg!(debug_assertions) {
+            self.ended.borrow_mut().clear();
+        }
+    }
+
+    /// Whether `derived`, read first by its block, hands its rows on as they are made: its rows
+    /// are not kept already (a fallback of a join read in order can start from one its first
+    /// attempt held), its block runs once, and fewer than [`OPEN`] are open.
+    fn hands_on(&self, derived: &Derived) -> bool {
+        #[cfg(not(test))]
+        let most = OPEN;
+        #[cfg(test)]
+        let most = open::most();
+        derived.once
+            && self.open.get() < most
+            && !matches!(self.kept.borrow().get(&derived.id), Some(Kept::Rows(_)))
+    }
+
+    /// One run of `derived`, its rows given to `each`, which can stop them. Not inlined: a frame
+    /// under every level of subqueries in `FROM`, which holds no slot of what is kept.
+    #[inline(never)]
+    fn handed_on(&self, derived: &Derived, each: &mut Each<'_>) -> Result<(), Error> {
+        note::run();
+        debug_assert!(
+            derived.bound.is_none(),
+            "a subquery in FROM run while bound"
+        );
+        debug_assert!(
+            !self.ended.borrow().contains(&derived.id),
+            "a subquery in FROM made twice"
+        );
+        // It sees nothing outside itself: no captured values.
+        let env = self.env();
+        note::hand_on();
+        self.open.set(self.open.get() + 1);
+        let done = match &derived.node {
+            Node::Union(compound) => union::rows(self.tx, compound, &env, self.limits, each),
+            node => query_each(self.tx, node, &env, self.limits, each),
+        };
+        self.open.set(self.open.get() - 1);
+        match done.is_err() {
+            true => self.failed(),
+            false if cfg!(debug_assertions) => {
+                self.ended.borrow_mut().insert(derived.id);
+            }
+            false => {}
+        }
+        done
     }
 }
 
@@ -364,6 +445,7 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             Ok(ControlFlow::Continue(()))
         })?;
         if rows > 1 {
+            self.failed();
             return Err(Box::new(Error::Evaluation {
                 what: "a subquery of more than one row where a row value stands",
                 span: subquery.span,
@@ -490,23 +572,37 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             derived.bound.is_none(),
             "a subquery in FROM run while bound"
         );
+        debug_assert!(
+            !self.ended.borrow().contains(&derived.id),
+            "a subquery in FROM made twice"
+        );
         // It sees nothing outside itself: no captured values.
-        let env = Env {
-            collations: self.tx.db().collations(),
-            outer: &[],
-            subqueries: self,
-        };
+        let env = self.env();
         let mut rows = Vec::new();
         let mut gathered = Charge::new(&env);
         query_each(self.tx, &derived.node, &env, self.limits, |row| {
             gathered.take_row(&row);
             rows.push(row);
             Ok(ControlFlow::Continue(()))
-        })?;
+        })
+        .inspect_err(|_| self.failed())?;
         drop(gathered);
         let rows = Rc::new(rows);
         self.keep(derived.id, Kept::Rows(rows.clone()));
         Ok(rows)
+    }
+
+    fn derived_each(&self, derived: &Derived, each: &mut Each<'_>) -> Result<(), Error> {
+        if self.hands_on(derived) {
+            return self.handed_on(derived, each);
+        }
+        let rows = self.derived(derived)?;
+        for row in rows.iter() {
+            if each(row.clone())?.is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn set(&self, subquery: &Subquery, by: &By, row: &[Value], env: &Env<'_>) -> Fails<Rc<Set>> {
@@ -634,6 +730,7 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             Ok(ControlFlow::Continue(()))
         })?;
         if rows > 1 {
+            self.failed();
             return Err(Box::new(Error::Evaluation {
                 what: "a subquery of more than one row where a value stands",
                 span: subquery.span,
@@ -724,5 +821,26 @@ impl<C: Connector> Subqueries for Runner<'_, C> {
             self.keep_answer(subquery.id, key, Answer::Truth(answer));
         }
         Ok(answer)
+    }
+}
+
+/// A thread's number for the tests in place of [`OPEN`]: with 0 every subquery in `FROM` is
+/// run and its rows kept, as before `docs/sql-from-rows-plan.md`.
+#[cfg(test)]
+pub(in crate::sql) mod open {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MOST: Cell<usize> = const { Cell::new(super::OPEN) };
+    }
+
+    /// The most open at a time on this thread.
+    pub(in crate::sql) fn most() -> usize {
+        MOST.with(Cell::get)
+    }
+
+    /// Sets the most on this thread, giving what it was.
+    pub(in crate::sql) fn set(most: usize) -> usize {
+        MOST.with(|c| c.replace(most))
     }
 }

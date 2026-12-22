@@ -179,6 +179,60 @@ fn a_statement_stopped_at_any_look_changed_nothing_or_its_transaction_is_over() 
     }
 }
 
+/// A subquery in `FROM` whose rows are handed on (`docs/sql-from-rows-plan.md`): stopped at any
+/// look, in each form handed on, by one source and by the loops, a batch's rows gathered among
+/// them, the transaction goes on, and the statement run again gives its rows.
+#[test]
+fn a_subquery_handing_its_rows_on_stopped_at_any_look() {
+    let (_c, _magoi, db) = setup_tables("sql_stop_from_rows");
+    let mut tx = numbered(&db, 40);
+    run(
+        &mut tx,
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT)",
+    )
+    .unwrap();
+    run(&mut tx, "INSERT INTO p SELECT id, 'a' FROM n").unwrap();
+    let choices = super::new_reads::batched(true);
+    let within = |tx: &mut Tx<Sim>, text: &str, stop: &StopFlag| {
+        let prepared = sql::prepare(text).unwrap();
+        tx.stoppable(stop, |tx| {
+            let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices)?;
+            sql::exec::run(tx, plan)
+        })
+    };
+    for form in [
+        "SELECT id, k FROM n LIMIT 30",
+        "SELECT id, k FROM n UNION ALL SELECT id, k FROM n",
+        "SELECT id, k FROM n UNION SELECT id, k FROM n",
+        "SELECT DISTINCT id, k FROM n",
+        "SELECT id, count(*) AS k FROM n GROUP BY id",
+        "SELECT id, k FROM n ORDER BY k LIMIT 30",
+    ] {
+        for text in [
+            format!("SELECT s.k FROM ({form}) s WHERE s.id >= 0"),
+            format!("SELECT s.k, p.name FROM ({form}) s LEFT JOIN p ON p.id = s.id"),
+        ] {
+            let wanted = within(&mut tx, &text, &StopFlag::new()).unwrap();
+            let mut stopped = 0;
+            for n in 1.. {
+                let stop = StopFlag::after(n);
+                let result = within(&mut tx, &text, &stop);
+                assert!(!tx.is_ended(), "{text} {n}");
+                if let Ok(result) = result {
+                    assert_eq!(result.rows(), wanted.rows(), "{text} {n}");
+                    break;
+                }
+                assert_eq!(stop.reason(), Some(StopReason::Cancelled), "{text} {n}");
+                stopped += 1;
+            }
+            // Once at least for each row of it, and for each it gives.
+            assert!(stopped > 60, "{text}: {stopped}");
+            let again = within(&mut tx, &text, &StopFlag::new()).unwrap();
+            assert_eq!(again.rows(), wanted.rows(), "{text}");
+        }
+    }
+}
+
 fn is_interrupted(result: Result<(), Error>) -> bool {
     match result {
         Err(Error::Db(err)) => {

@@ -41,8 +41,9 @@ step, 5 December 2026, reviewed and validated; section 1), and a select item's s
 rule 14 made a join with its set keyed (`docs/sql-rule14-items-plan.md`, every step, 6 December
 2026; section 1), and so is syncing directories (`docs/directory-sync-plan.md`, every step, 21
 December 2026; section 1), an `IN` of constants searched (`docs/sql-in-list-plan.md`, every
-step, 22 December 2026; section 1), and `Welcome` giving the limits it left out
-(`docs/welcome-limits-plan.md`, every step, 22 December 2026; section 1). Section 8
+step, 22 December 2026; section 1), `Welcome` giving the limits it left out
+(`docs/welcome-limits-plan.md`, every step, 22 December 2026; section 1), and a subquery in `FROM`
+read as its rows are made (`docs/sql-from-rows-plan.md`, every step, 22 December 2026; section 1). Section 8
 gathers the points where queries could be made faster, and proposes an order to take them
 in. Nothing
 is scheduled (section 2): each item is for the user to take up or leave. Sections 1 and 3 are a
@@ -53,6 +54,18 @@ and the rules (the user makes every commit; no compatibility between versions is
 ## 1. Plans built, a record
 
 Every plan here is built, the latest first. What each leaves is in sections 5 and 8.
+
+**A subquery in `FROM` read as its rows are made**: `docs/sql-from-rows-plan.md`, written on 22
+December 2026 against `c96b5b6`, **built the same day, its four steps**, its ten assumptions confirmed
+by the user as written; its gate kept the limit of two (section 3). One that is not merged,
+read first by a block that runs once, hands each row on as it is made in place of holding them all, so
+that a `LIMIT` around stops it; at most two do so at a time, for the stack; and a `LIMIT` with no sort
+holds nothing, whatever the statement. No row, order or plan changes; an error in a row not reached is
+no longer raised, and `EXPLAIN` says which way each is read. Measured on the laptop server (part eleven of
+`src/sql/tests/costs.rs`, 1,000,000 rows): a `UNION ALL` or a `LIMIT` counted 0.85 to 0.87 times as
+long and nothing held where it was 294 and 147 MB, one with a `LIMIT 10` around under a millisecond
+where it was 1.2 to 2.4 s, one joined 0.93 to 0.97, and no case slower by more than 2%.
+What it leaves is in section 8, "What the from-rows plan leaves".
 
 **`Welcome` gives the limits it left out**: `docs/welcome-limits-plan.md`, written on 22 December 2026
 against `cf1d74d`, **built the same day, its three steps**, its eight assumptions confirmed by the user
@@ -560,7 +573,9 @@ server's directory read an open file that the server had just replaced with the 
 sync now have the default request timeouts (`synced`, `src/engine/tests/support.rs`), the sync thread's
 test among them, and the scan passes over a file that is gone.
 
-No plan is scheduled, and none is written and not built. The last plan built, `docs/welcome-limits-plan.md` (section 1), leaves what is in
+No plan is scheduled, and none is written and not built. The last plan built,
+`docs/sql-from-rows-plan.md` (section 1), leaves what is in section 8, "What the from-rows plan
+leaves". The one before it, `docs/welcome-limits-plan.md` (section 1), leaves what is in
 section 5, "The SQL server". The one before it, `docs/sql-in-list-plan.md` (section 1), leaves what is in
 section 8, "What the `IN` list's plan leaves". The one before it, `docs/directory-sync-plan.md` (section 1), leaves what is in
 sections 4 and 5. The one before it, `docs/js-client-plan.md` (section 1), the JavaScript
@@ -574,6 +589,17 @@ under `magoidb`, and a license and a root `README.md` were added.
 
 Nothing waits for the user's decision. What follows is what was asked and how it was answered, the
 latest first.
+
+**How many subqueries in `FROM` hand their rows on at a time, step 4's gate of
+`docs/sql-from-rows-plan.md`**: two, **kept as built by the user on 22 December 2026**, no case measured
+slower by more than 2%. The other choices were three, which showed no cost in stack in steps of 64 KiB, or
+no limit, with 640 KiB in place of 448 as what `depth` holds.
+
+**The assumptions of `docs/sql-from-rows-plan.md`**, written on 22 December 2026: ten, each with its
+other choice, **all confirmed by the user as written the same day**. The ones that decide most: only
+where the block around runs once (2); a `LIMIT` alone gives its rows as they come, for every statement
+(3); an error in a row not reached is not raised (4); and at most two subqueries hand their rows on at a
+time, decided again at step 4's gate (5).
 
 **The assumptions of `docs/welcome-limits-plan.md`**, written on 22 December 2026: eight, each with its
 other choice, **all confirmed by the user as written the same day**. The ones that decide most: fixed
@@ -1083,6 +1109,15 @@ record handle, fails its `commit` (`.claude/rules/engine.md`).
 
 ### Tests
 
+- **`engine::tests::shapes::a_restart_after_a_stop_part_way_through_a_seal` can miss what it looks for**: it
+  failed once in some 16 runs on 22 December 2026, in a whole run with two other parts of the suite beside
+  it, by its last assertion, "no stop found a seal part way": in none of its eight rounds did the stop, which
+  the test does not time, fall inside a seal. No record was lost and nothing timed out, the two faults fixed
+  that day. Alone it passed 12 times of 12. Load moving the stop is the likely cause, not reproduced.
+  **Suggested, not built** (the user, 22 December 2026: not now): the test waits after its commits until it
+  sees a block frozen and not yet sealed (`seal_state`, which it reads already while the system runs), and
+  stops then, in place of stopping at once and trying again for up to eight rounds. A seal can still end
+  between the look and the stop, so a few rounds stay.
 - **`sub_oracle`'s reference and the layer disagree on an error** where a join's `ON` holds a
   conjunct that folds to a constant NULL (found building `docs/sql-conditions-plan.md`, step
   5): `... JOIN sc m ON m.id = p.id AND ... AND ((NULL, substr(...), ...) = (upper('true'),
@@ -2134,8 +2169,8 @@ them.
   that holds less", the shown row held whole ("Work a grouping does not need"), and "A result
   is held whole in memory". And, to be done later (the user, 28 November 2026, on confirming
   assumption 22 of `docs/sql-from-merge-plan.md`): the rows of a subquery in `FROM` that
-  stays, not held where it is the first table of the loops ("A subquery in `FROM` is read
-  whole", below).
+  stays, not held where it is the first table of the loops: **built**,
+  `docs/sql-from-rows-plan.md` ("A subquery in `FROM` is read whole", below).
 - "A plan is made at every `execute`".
 - "`LIKE` exploits indexes when able" (section 5; "A `LIKE` stays in the filter" below), which
   stage 1's plan leaves and which needs a call in `tables::Collations` first.
@@ -2321,7 +2356,9 @@ its own; what reaches it from outside is the tail and the conditions of the firs
   that a `LIMIT` around it stops it and nothing is kept, where the block around runs once (in
   a correlated subquery it is made once and kept for every run, and stays so). One that stays
   is a grouping, a `DISTINCT`, a window or a compound: a `UNION ALL` and a `LIMIT` with no
-  sort need hold nothing, and the others hold their rows to make them.
+  sort need hold nothing, and the others hold their rows to make them. **Built**:
+  `docs/sql-from-rows-plan.md` (22 December 2026), for a block that runs once, at most two
+  open at a time. What it leaves is below, "What the from-rows plan leaves".
 - **Left by the merges** (`docs/sql-from-merge-plan.md`, section 18, and its Implementation
   notes): a merge into a block run for each row, and a condition with a captured value
   carried in (the subquery's result kept by its captured values); a subquery its own pass
@@ -2919,6 +2956,23 @@ gates found.
   block has two select items priced, the second's `K` is taken on the block with the first's
   set kept as a source, a grouped set `choose.rs` may count as more than one row a key, so
   more rows than the block keeps. The price would then refuse more than it should, not less.
+
+### What the from-rows plan leaves
+
+`docs/sql-from-rows-plan.md` (22 December 2026): its section 9.
+
+- **A subquery in `FROM` first in a correlated block** is still held. Where the correlated subquery
+  stops early and runs once or twice, making the rows each time would be cheaper; that needs a price.
+- **The loops' order weighed with it in mind**: a large `UNION ALL` read first now costs no memory, and
+  read later still does. The planner prices both as before (assumption 7), and as if every row were
+  wanted: `(f UNION ALL f) s, f g WHERE g.id = s.x LIMIT 10` holds `g` whole, 0.9 s over 1,000,000 rows,
+  where ten lookups would do (the plan's step 4 notes, case *k*).
+- **A `LIMIT` around carried into the subquery**, so that a sort or a grouping in it keeps fewer rows
+  (also among what the merges leave, "Subqueries" above).
+- **A `DISTINCT` that gives each row when first met**, as SQLite does. Its rows come in the order of
+  their columns today, which this would change where no key asks for an order.
+- **A sort's rows freed as they are taken**: each row is, but the `Vec` that held them is not until the
+  last.
 
 ### What the `IN` list's plan leaves
 

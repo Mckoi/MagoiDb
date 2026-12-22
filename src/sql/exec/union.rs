@@ -17,20 +17,15 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use super::memory::Charge;
-use super::order::{Held, key_values};
-use super::{Limits, query_each};
+use super::memory::{Charge, Handed};
+use super::order::{Cut, Held, key_values};
+use super::{Each, Limits, query_each};
 use crate::engine::Connector;
 use crate::model::tables::{Tx, Value};
 use crate::sql::Error;
 use crate::sql::expr::aggregate::Ordered;
 use crate::sql::expr::eval::Env;
 use crate::sql::plan::{Union, Window};
-
-/// What a row is given to: an answer that can stop the rows. A trait object, so that
-/// [`query_each`], which runs a compound through here and each arm through itself, is
-/// not instantiated without end.
-pub(super) type Each<'a> = dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error> + 'a;
 
 /// The result rows of `union` in `env`, each given to `each`, which can stop them: the
 /// rows of its arms, a plain `UNION`'s once, sorted by its keys and cut to its window.
@@ -66,17 +61,13 @@ fn first<C: Connector>(
     window: Window,
     each: &mut Each<'_>,
 ) -> Result<(), Error> {
-    let mut given = 0u64;
+    let mut cut = Cut::new(window);
     arms(tx, union, env, limits, &mut |row| {
-        given += 1;
-        if given > window.offset && each(row)?.is_break() {
-            return Ok(ControlFlow::Break(()));
+        if cut.skips() {
+            return Ok(ControlFlow::Continue(()));
         }
-        Ok(if given == window.wanted() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        })
+        let flow = each(row)?;
+        Ok(cut.after(flow))
     })
 }
 
@@ -127,7 +118,7 @@ fn keyed(
 /// The window's rows of `held`, in order, each given to `each`, which can stop them.
 #[inline(never)]
 fn window(held: Held<'_, Vec<Value>>, env: &Env<'_>, each: &mut Each<'_>) -> Result<(), Error> {
-    for row in held.window_rows(env)? {
+    for row in Handed::new(held.window_rows(env)?, env) {
         if each(row)?.is_break() {
             break;
         }

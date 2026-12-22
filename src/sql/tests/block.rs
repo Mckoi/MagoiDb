@@ -145,7 +145,7 @@ output: "(SELECT max(y) FROM b WHERE b.a_id = a.id)" INTEGER = (subquery 0)
         "SELECT d.y FROM (SELECT y FROM b WHERE y > 100) AS d WHERE d.y < 400 ORDER BY d.y",
         r#"sort y
   scan (subquery 0) AS d
-    subquery 0, in FROM, run once and held
+    subquery 0, in FROM, run once, its rows read as they are made
       search b
         index b_y: y > 100
       output: y INTEGER = y

@@ -35,11 +35,16 @@
 //!   as written with the merges, under `Counts::Always`, each table's read by cost, every
 //!   range counted, and as each of its first four candidates, gives the reference's rows,
 //!   and fails only where the same plan by the rule failed.
+//! - **Handed on** (`docs/sql-from-rows-plan.md`, section 6): every run that hands the rows
+//!   of a subquery in `FROM` on gives the rows it gives with every one held, in the same
+//!   order (`support::run_both`, counted).
 
 use std::cmp::Ordering;
 
 use super::proof_oracle::tables;
-use super::support::{ANALYSED_SEED, Facts, Sim, analysed, check_known, check_text, setup_tables};
+use super::support::{
+    ANALYSED_SEED, Facts, Sim, analysed, both, check_known, check_text, run_both, setup_tables,
+};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::note::{self, RULES, Rule};
 use crate::sql::exec::{self, Factor, WALK_FACTOR};
@@ -675,7 +680,7 @@ fn rows(
         .unwrap_or_else(|e| panic!("{text}: {e:?}"));
     let fired = note::rules();
     let lines = check_text(&plan);
-    let result = exec::run_with(tx, plan, factor).map(|r| r.rows().to_vec());
+    let result = run_both(tx, plan, factor, exec::HOLD_BYTES).map(|r| r.rows().to_vec());
     if let Err(err) = &result
         && !matches!(err, Error::Evaluation { .. })
     {
@@ -955,6 +960,9 @@ fn the_merges_give_the_references_rows() {
             }
         }
     }
+    let both = both();
+    eprintln!("from_oracle, handed on: {both:?}");
+    assert!(both.handed_on > 0, "{both:?}");
     eprintln!("from_oracle: {seen:?}");
     assert!(
         seen.statements as usize == count && seen.windows > 0 && seen.unchanged > 0,

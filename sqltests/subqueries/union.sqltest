@@ -184,3 +184,34 @@ test a-condition-around-one-in-from {
         0
     }
 }
+
+# A LIMIT around a compound in FROM, read as its rows are made (docs/sql-from-rows-plan.md):
+# inside the first arm, across two, past the last, and of a plain UNION, whose equal rows are
+# given once; the rows are SQLite 3.50.4's.
+@setup shop
+test a-limit-around-one-in-from {
+    SELECT v FROM (SELECT x AS v FROM a UNION ALL SELECT z FROM c) s LIMIT 2;
+    @rows ordered {
+        10
+        20
+    }
+    SELECT v FROM (SELECT x AS v FROM a UNION ALL SELECT z FROM c) s LIMIT 2 OFFSET 2;
+    @rows ordered {
+        30
+        7
+    }
+    SELECT v FROM (SELECT x AS v FROM a UNION ALL SELECT z FROM c) s LIMIT 9 OFFSET 4;
+    @rows ordered {
+        8
+    }
+    SELECT v FROM (SELECT a_id AS v FROM b WHERE a_id > 0 UNION SELECT id FROM c UNION ALL SELECT id FROM c) s LIMIT 3;
+    @rows ordered {
+        1
+        2
+        1
+    }
+    SELECT count(*) FROM (SELECT x AS v FROM a UNION ALL SELECT z FROM c LIMIT 4) s;
+    @rows {
+        4
+    }
+}

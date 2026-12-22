@@ -36,6 +36,10 @@
 //! by `order_oracle`'s rule of ties: the window's rows have the reference's keys place by
 //! place, and a row that ties with none outside the window is among them; and the compound
 //! planned with that section off (`InOrder::arms`) gives the reference's rows exactly.
+//!
+//! Every run that hands the rows of a subquery in `FROM` on gives the rows it gives with every
+//! one held, in the same order (`docs/sql-from-rows-plan.md`, section 6,
+//! `support::run_both`, counted).
 
 use std::cmp::Ordering;
 
@@ -44,7 +48,7 @@ use super::oracle::{indexes, random_where, twins};
 use super::support::{
     ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, subjoined_share,
 };
-use super::support::{Sim, setup_tables};
+use super::support::{Sim, both, run_both, setup_tables};
 use crate::model::tables::{Index, Tx, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor};
@@ -315,7 +319,7 @@ fn layer(
     let plan = sql::create_plan_with(tx, &prepared, &Params::new(), choices)
         .unwrap_or_else(|err| panic!("{text}: {err:?}"));
     super::support::check_text(&plan);
-    match exec::run_held(tx, plan, factor, u64::MAX) {
+    match run_both(tx, plan, factor, u64::MAX) {
         Ok(result) => Ok(result.rows().to_vec()),
         Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
         Err(err) => panic!("{text}: {err:?}"),
@@ -637,6 +641,9 @@ fn random_compounds_against_an_oracle() {
         seen.in_kept += kept.len();
         assert_eq!(layer(&mut tx, &within, &chosen, 16), Ok(kept), "{within}");
     }
+    let both = both();
+    eprintln!("union_oracle, handed on: {both:?}");
+    assert!(both.handed_on > 0, "{both:?}");
     eprintln!("union_oracle: {seen:?}");
     eprintln!("union_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
     assert!(

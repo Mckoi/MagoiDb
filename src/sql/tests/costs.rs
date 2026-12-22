@@ -4,8 +4,9 @@
 //! heuristics plan's, part five (`docs/sql-heuristics-plan.md`, section 10), and part six, and
 //! the ordered-reads plan's, part seven (`docs/sql-ordered-reads-plan.md`, section 18), the
 //! new-reads plan's, part eight, the filter-order plan's, part nine
-//! (`docs/sql-filter-order-plan.md`, step 4), and the `IN` list's, part ten
-//! (`docs/sql-in-list-plan.md`, step 3), at the end. Part two: each
+//! (`docs/sql-filter-order-plan.md`, step 4), the `IN` list's, part ten
+//! (`docs/sql-in-list-plan.md`, step 3), and the from-rows plan's, part eleven
+//! (`docs/sql-from-rows-plan.md`, section 7), at the end. Part two: each
 //! statement whose plan the plan chooses, planned and run as chosen and with each other
 //! choice forced, on a `Engine::local` system of the single shape, each timed from the plan
 //! to the last row, so that a count's own cost is in the time. Ignored, and run by hand on
@@ -5474,5 +5475,172 @@ fn sql_costs_part_ten() {
         .unwrap_or(7);
     for &n in &sizes {
         ten(n, rounds);
+    }
+}
+
+// Part eleven (`docs/sql-from-rows-plan.md`, section 7): the rows of a subquery in `FROM`
+// handed on as they are made, against held. Run by hand on the laptop server in a release
+// build:
+//
+// ```text
+// SQL_COSTS_DIR=<dir> cargo test --release -p magoidb sql_costs_part_eleven -- --ignored --nocapture
+// ```
+//
+// `SQL_COSTS_ROWS` the rows (default `1000000`), `SQL_COSTS_ROUNDS` the rounds of each query
+// (default 7), the two ways taking turns, each round starting with the other, and
+// `SQL_COSTS_ONLY` the queries run, by their letters, `,` between them.
+
+/// The most bytes counted for `sql::Limits::memory` at a time by a run of `text`.
+fn peak_eleven(db: &Db<LocalConnector>, text: &str) -> u64 {
+    use crate::sql::exec::memory::peak;
+    let mut tx = db.begin().unwrap();
+    // A limit no statement reaches: with none, nothing is counted.
+    let limits = sql::Limits {
+        memory: u64::MAX - 1,
+        ..sql::Limits::default()
+    };
+    peak::take();
+    sql::execute_with(
+        &mut tx,
+        &sql::prepare(text).unwrap(),
+        &Params::new(),
+        &limits,
+    )
+    .unwrap();
+    peak::take()
+}
+
+/// Part eleven at `n` rows of part ten's table, each query `rounds` times with no subquery
+/// handing its rows on and with [`OPEN`](crate::sql::exec::subquery::OPEN), the two taking
+/// turns: each way's least and median time and the most it held, and the second over the first.
+fn eleven(n: u64, rounds: usize) {
+    use super::support::open_at_most;
+    use crate::sql::exec::subquery::OPEN;
+    let (dir, engine, db) = system_six(&format!("eleven-{n}"));
+    let started = Instant::now();
+    load_ten(&db, n);
+    println!();
+    println!(
+        "== part eleven, {n} rows, loaded in {:?}",
+        started.elapsed()
+    );
+    unit_six(&db, "f", n);
+    let all = "SELECT id, x, kind, body FROM f";
+    let both = format!("{all} UNION ALL {all}");
+    let nested = (0..4).fold(all.to_string(), |q, k| match k {
+        0 => format!("{q} LIMIT {n}"),
+        _ => format!("SELECT * FROM ({q}) q{k} LIMIT {n}"),
+    });
+    let cases = [
+        (
+            "a: count of f, no subquery",
+            "SELECT count(*) FROM f WHERE x > 0".to_string(),
+        ),
+        (
+            "b: LIMIT n, counted",
+            format!("SELECT count(*) FROM ({all} LIMIT {n}) s WHERE s.x > 0"),
+        ),
+        (
+            "c: LIMIT n, LIMIT 10 around",
+            format!("SELECT * FROM ({all} LIMIT {n}) s LIMIT 10"),
+        ),
+        (
+            "d: UNION ALL, counted",
+            format!("SELECT count(*) FROM ({both}) s"),
+        ),
+        (
+            "e: UNION ALL, LIMIT 10 around",
+            format!("SELECT * FROM ({both}) s LIMIT 10"),
+        ),
+        (
+            "f: DISTINCT, counted",
+            "SELECT count(*) FROM (SELECT DISTINCT x, body FROM f) s".to_string(),
+        ),
+        (
+            "g: grouped into n, summed",
+            "SELECT sum(s.n) FROM (SELECT x, count(*) AS n FROM f GROUP BY x) s".to_string(),
+        ),
+        (
+            "h: sorted, counted",
+            format!("SELECT count(*) FROM ({all} ORDER BY body LIMIT {n}) s"),
+        ),
+        (
+            "i: UNION ALL, joined to 100 held",
+            format!(
+                "SELECT count(*) FROM ({both}) s CROSS JOIN (SELECT DISTINCT kind AS k FROM f) t \
+                 WHERE t.k = s.kind"
+            ),
+        ),
+        (
+            "j: UNION ALL, joined to f by its key",
+            format!("SELECT count(*) FROM ({both}) s CROSS JOIN f g WHERE g.id = s.id"),
+        ),
+        (
+            "k: UNION ALL, joined, LIMIT 10 around",
+            format!("SELECT s.id FROM ({both}) s CROSS JOIN f g WHERE g.id = s.x LIMIT 10"),
+        ),
+        (
+            "l: four LIMITs nested, counted",
+            format!("SELECT count(*) FROM ({nested}) s"),
+        ),
+        ("m: a statement's own LIMIT n", format!("{all} LIMIT {n}")),
+    ];
+    let only = std::env::var("SQL_COSTS_ONLY").ok();
+    let way = WaySix::chosen();
+    for (label, text) in cases {
+        let letter = &label[..1];
+        if (only.as_ref()).is_some_and(|o| !o.split(',').any(|c| c == letter)) {
+            continue;
+        }
+        let stop = StopFlag::new();
+        let run = |most: usize| open_at_most(most, || once_six(&db, &text, &way, &stop).unwrap());
+        let ways = [0, OPEN];
+        let peaks = ways.map(|most| open_at_most(most, || peak_eleven(&db, &text)));
+        let mut times: [Vec<Duration>; 2] = [Vec::new(), Vec::new()];
+        // One run each way first, not timed.
+        let rows = ways.map(|most| run(most).1);
+        assert_eq!(rows[0], rows[1], "{text}");
+        for round in 0..rounds {
+            for k in 0..2 {
+                let at = (k + round) % 2;
+                times[at].push(run(ways[at]).0);
+            }
+        }
+        times.iter_mut().for_each(|t| t.sort());
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        let [held, made] = times.map(|t| (ms(t[0]), ms(t[t.len() / 2])));
+        println!(
+            "   {label:<38} held {:>9.2} (median {:>9.2}) ms {:>7.2} MB  handed on {:>9.2} \
+             ({:>9.2}) ms {:>7.2} MB  least x{:.3}, median x{:.3}",
+            held.0,
+            held.1,
+            peaks[0] as f64 / 1e6,
+            made.0,
+            made.1,
+            peaks[1] as f64 / 1e6,
+            made.0 / held.0,
+            made.1 / held.1,
+        );
+    }
+    drop(db);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Part eleven (`docs/sql-from-rows-plan.md`, section 7).
+#[test]
+#[ignore = "a measurement, run by hand: docs/sql-from-rows-plan.md, section 7"]
+fn sql_costs_part_eleven() {
+    let sizes: Vec<u64> = std::env::var("SQL_COSTS_ROWS")
+        .unwrap_or_else(|_| "1000000".to_string())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap())
+        .collect();
+    let rounds: usize = std::env::var("SQL_COSTS_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7);
+    for &n in &sizes {
+        eleven(n, rounds);
     }
 }

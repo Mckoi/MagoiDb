@@ -7,9 +7,10 @@
 //! flag stops the statement, so no holder has an error of its own. With no limit nothing is
 //! measured.
 //!
-//! **Rows handed on** (a sort's, a grouping's) are counted no more by the holder that gives
-//! them, and by the next as it takes each: whoever takes them lets go of each as it goes, so
-//! that they are never all held twice. What is left of them meanwhile is not counted.
+//! **Rows handed on** (a sort's, a grouping's) are counted until they are taken: [`Handed`]
+//! holds them and lets go of each as it gives it, and the next holder counts it as it takes
+//! it, so that they are never counted twice (`docs/sql-from-rows-plan.md`, section 2). The
+//! group rows a grouping hands its own sort are the ones not counted meanwhile.
 //!
 //! **Not counted**: a join's held tables and the tree's edits, which have budgets of their
 //! own; row ids gathered from an index; and what `tables` copies of a write's rows, of an
@@ -64,6 +65,8 @@ impl<'t> Memory<'t> {
     pub(super) fn take(&self, bytes: u64) {
         let held = self.held.get().saturating_add(bytes);
         self.held.set(held);
+        #[cfg(test)]
+        peak::met(held);
         if held > self.most {
             self.stop.stop(self.why);
         }
@@ -117,6 +120,35 @@ impl Drop for Charge<'_> {
     }
 }
 
+/// Rows held to be handed on one at a time: what is left of them is counted, each let go of
+/// as it is given (`docs/sql-from-rows-plan.md`, section 2).
+pub(super) struct Handed<'a, T> {
+    rows: std::vec::IntoIter<T>,
+    charge: Charge<'a>,
+}
+
+impl<'a, T: Row> Handed<'a, T> {
+    /// `rows`, which whoever made them in `env` counts no more.
+    pub(super) fn new(rows: Vec<T>, env: &Env<'a>) -> Self {
+        let mut charge = Charge::new(env);
+        charge.take(|| rows.iter().map(Row::bytes).sum());
+        Handed {
+            rows: rows.into_iter(),
+            charge,
+        }
+    }
+}
+
+impl<T: Row> Iterator for Handed<'_, T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        let row = self.rows.next()?;
+        self.charge.give(|| row.bytes());
+        Some(row)
+    }
+}
+
 /// A row held, whose bytes are counted.
 pub(super) trait Row {
     fn bytes(&self) -> u64;
@@ -132,5 +164,25 @@ impl Row for Vec<Value> {
 impl Row for (Option<u64>, Vec<Value>) {
     fn bytes(&self) -> u64 {
         held_bytes(&self.1)
+    }
+}
+
+/// The most bytes counted at a time on a thread, for the measurement
+/// (`docs/sql-from-rows-plan.md`, section 7).
+#[cfg(test)]
+pub(in crate::sql) mod peak {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PEAK: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn met(held: u64) {
+        PEAK.set(PEAK.get().max(held));
+    }
+
+    /// The most since the last call.
+    pub(in crate::sql) fn take() -> u64 {
+        PEAK.replace(0)
     }
 }

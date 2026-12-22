@@ -396,6 +396,7 @@ fn derived<C: Connector>(
         columns,
         id,
         node: Node::Nothing,
+        once: false,
         bound: Some(blocks),
     })))
 }

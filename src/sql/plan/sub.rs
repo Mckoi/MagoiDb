@@ -1044,6 +1044,7 @@ fn apply(block: &mut Block, made: Made, at: Standing) -> Applied {
         columns,
         id,
         node: Node::Nothing,
+        once: false,
         bound: Some(Blocks::One(Box::new(set))),
     })));
     block.starts.push(r);

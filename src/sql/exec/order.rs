@@ -7,8 +7,9 @@
 //!   sort; with a `LIMIT`, at most `offset + count` rows are held at a time, in a heap
 //!   ordered by the keys and then by the order the rows arrived, which gives what the
 //!   stable sort followed by a cut would.
-//! - **A `LIMIT` alone**: the rows come in the order of the read, row id order, and the
-//!   read stops once the window is full.
+//! - **A `LIMIT` alone** is not run here: its rows are given as the read gives them, each
+//!   one of the window handed on as it comes, nothing held, and the read stopped once the
+//!   window is full (`docs/sql-from-rows-plan.md`, section 2; [`as_they_come`], [`Cut`]).
 //! - **The index path**: an index that holds the order, read in it (`InIndexOrder` or
 //!   `InReverseOrder`), each row by its id, stopping once the window is full. Under a
 //!   budget: past `n / factor` rows read by id, `n` the table's rows, or past the plan's
@@ -37,9 +38,56 @@ use crate::sql::plan::{Access, Fallback, Fill, Ids, Key, KeysHeld, Source, Step,
 /// A row a statement takes: its id (`None` for a system table's) and its values.
 pub(super) type Taken = (Option<u64>, Vec<Value>);
 
-/// The rows `read` takes of `source`, a statement with a tail: the window of the rows
-/// the filter keeps, in the order of the keys, or in row id order with none. `LIMIT 0`
-/// reads nothing.
+/// The window of a statement whose tail is a `LIMIT` alone, its rows given as the read gives
+/// them (`docs/sql-from-rows-plan.md`, section 2): no sort key, and no read in an index's
+/// order, which has a budget and a fallback of its own ([`rows`]). An `EXISTS` whose sort
+/// keys are cleared once its read is chosen keeps such a read.
+pub(super) fn as_they_come(read: &Read<'_>) -> Option<Window> {
+    let in_order = matches!(
+        read.access,
+        Access::Index {
+            ids: Ids::InIndexOrder | Ids::InReverseOrder,
+            ..
+        } | Access::Made {
+            ids: Ids::InIndexOrder | Ids::InReverseOrder,
+            ..
+        }
+    );
+    read.window.filter(|_| read.order.is_empty() && !in_order)
+}
+
+/// A window over rows given as they come: how many have come.
+pub(super) struct Cut {
+    window: Window,
+    came: u64,
+}
+
+impl Cut {
+    /// `window`, no row come yet: one of no rows is not read at all, which the caller sees to.
+    pub(super) fn new(window: Window) -> Self {
+        debug_assert!(window.count > 0, "`LIMIT 0` reads nothing");
+        Cut { window, came: 0 }
+    }
+
+    /// Counts a row that comes: whether it is before the window.
+    pub(super) fn skips(&mut self) -> bool {
+        self.came += 1;
+        self.came <= self.window.offset
+    }
+
+    /// What follows the row that came last, given on, `flow` the answer to it: no more once
+    /// the window is full.
+    pub(super) fn after(&self, flow: ControlFlow<()>) -> ControlFlow<()> {
+        match self.came == self.window.wanted() {
+            true => ControlFlow::Break(()),
+            false => flow,
+        }
+    }
+}
+
+/// The rows `read` takes of `source`, a statement with a tail whose rows do not come as they
+/// are read ([`as_they_come`]): the window of the rows the filter keeps, in the order of the
+/// keys. `LIMIT 0` reads nothing.
 pub(super) fn rows<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
@@ -70,10 +118,6 @@ pub(super) fn rows<C: Connector>(
     ) = (source, read.access, read.window)
     {
         return index_order(tx, (source, table), read, env, window);
-    }
-    if read.order.is_empty() {
-        let window = read.window.expect("a tail with no keys has a LIMIT");
-        return first(tx, source, read, env, window);
     }
     sorted(tx, source, read, env)
 }
@@ -480,37 +524,6 @@ impl<'a, T: Row> Runs<'a, T> {
     }
 }
 
-/// A `LIMIT` with no key: the rows the filter keeps in the order of the read, from the
-/// offset on, the read stopped once the window is full.
-fn first<C: Connector>(
-    tx: &Tx<C>,
-    source: &Source,
-    read: &Read<'_>,
-    env: &Env<'_>,
-    window: Window,
-) -> Result<Vec<Taken>, Error> {
-    let wanted = window.wanted();
-    let mut kept = 0u64;
-    let mut taken = Vec::new();
-    let mut charge = Charge::new(env);
-    super::read(tx, source, read.access, env, read.factor, |id, row| {
-        if !keeps(read.filter, &row, env)? {
-            return Ok(ControlFlow::Continue(()));
-        }
-        kept += 1;
-        if kept > window.offset {
-            charge.take_row(&row);
-            taken.push((id, row));
-        }
-        Ok(if kept == wanted {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        })
-    })?;
-    Ok(taken)
-}
-
 /// The sort path: every row the filter keeps, keyed, sorted, and cut to the window.
 fn sorted<C: Connector>(
     tx: &Tx<C>,
@@ -529,9 +542,8 @@ fn sorted<C: Connector>(
 }
 
 /// The rows of a join with no grouping and no `DISTINCT` (`docs/sql-joins-plan.md`,
-/// section 13): with no tail every joined row in the loops' order; with a `LIMIT` alone
-/// the first of the loops' order, the loops stopped once the window is full; with keys
-/// every row held by the sort and cut to the window; and with loops read in their keys'
+/// section 13) and sort keys: every row held by the sort and cut to the window (with none,
+/// `query_each` gives them as they come); and with loops read in their keys'
 /// order, `held` (`docs/sql-ordered-reads-plan.md`, section 4), their rows as they come,
 /// stopped at the window's end, or past their budget the fallback read and sorted. `LIMIT
 /// 0` reads nothing.
@@ -549,33 +561,6 @@ pub(super) fn joined<C: Connector>(
     }
     if let (Some(held), Some(window), Input::Join { steps, fills }) = (held, window, input) {
         return loops_in_order(tx, (steps, fills), keys, window, held, env, limits);
-    }
-    if keys.is_empty() {
-        let mut taken = Vec::new();
-        let mut charge = Charge::new(env);
-        let mut kept = 0u64;
-        input_rows(tx, input, env, limits, |row| {
-            kept += 1;
-            match window {
-                Some(w) => {
-                    if kept > w.offset {
-                        charge.take_row(&row);
-                        taken.push(row);
-                    }
-                    Ok(if kept == w.wanted() {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    })
-                }
-                None => {
-                    charge.take_row(&row);
-                    taken.push(row);
-                    Ok(ControlFlow::Continue(()))
-                }
-            }
-        })?;
-        return Ok(taken);
     }
     let mut held = Held::new(keys, env, window);
     input_rows(tx, input, env, limits, |row| {

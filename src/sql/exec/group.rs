@@ -34,7 +34,7 @@ use std::collections::btree_map::Entry;
 use std::ops::ControlFlow;
 
 use super::join::held_bytes;
-use super::memory::Charge;
+use super::memory::{Charge, Handed};
 use super::order::{Held, key_values};
 use super::{Factor, Input, Limits, bounds, by_id, get, input_rows, keeps, no_row, outputs};
 use crate::engine::Connector;
@@ -101,7 +101,7 @@ pub(super) fn query<C: Connector>(
             Ok(ControlFlow::Continue(()))
         })?,
     }
-    for row in tail.finish(&stage, *window)? {
+    for row in Handed::new(tail.finish(&stage, *window)?, env) {
         if each(row)?.is_break() {
             break;
         }

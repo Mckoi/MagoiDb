@@ -7,8 +7,11 @@
 //! - **The scan gives the reference's rows**: `model`'s evaluator and a stable sort the
 //!   test writes with `reference_cmp`, over the rows in row id order, then cut; or the
 //!   same error, raised in the order the executor evaluates (the filter and the keys of
-//!   each row in turn, then the outputs of the window's rows; a `LIMIT` alone stops the
-//!   filter once the window is full). Ties come as the stable sort leaves them.
+//!   each row in turn, then the outputs of the window's rows; with a `LIMIT` alone the
+//!   filter and then the outputs of each row in turn, stopping once the window is full,
+//!   `docs/sql-from-rows-plan.md`, section 2). Ties come as the stable sort leaves them.
+//! - **A `LIMIT` with no sort key written**, a test of its own, statements drawn apart: the
+//!   scan gives the reference's rows, or its error, exactly.
 //! - **A filter's conjuncts** (`docs/sql-filter-order-plan.md`, section 9): the scan takes
 //!   them in the order written, as the reference does; the indexed twin's plans in the
 //!   default order, those that cannot fail first, held to the rules below, which hold that
@@ -134,8 +137,8 @@ fn id_of(row: &[Value]) -> i64 {
 /// What the reference gives for the statement: its window of rows, each the `id` and
 /// the outputs, with the key values of each, and every row kept, sorted; or the first
 /// error in the executor's order. `alone` for a plan whose keys all fold to constants,
-/// a `LIMIT` alone, which stops the `WHERE` once the window is full. With
-/// `skip_failing`, a row whose `WHERE` fails is passed over.
+/// a `LIMIT` alone, which gives each row's outputs as it comes and stops once the window is
+/// full. With `skip_failing`, a row whose `WHERE` fails is passed over.
 #[allow(clippy::type_complexity)]
 fn reference<'a>(
     rows: &'a [Vec<Value>],
@@ -174,6 +177,12 @@ fn reference<'a>(
                 keys: values,
                 row,
             });
+            if alone && window.is_some_and(|(offset, _)| kept.len() as u64 > offset) {
+                // Its outputs come before the next row's `WHERE`.
+                for o in outputs {
+                    model::eval(o, row)?;
+                }
+            }
         }
     }
     kept.sort_by(|a, b| compare(keys, &a.keys, &b.keys));
@@ -517,6 +526,62 @@ fn a_tail_through_an_index_gives_what_the_scan_gives() {
     assert!(seen.fallbacks > 5 && seen.fallbacks_read > 5, "{seen:?}");
     assert!(seen.runs > 20, "{seen:?}");
     facts.require("order_oracle", &["not null", "one row"]);
+}
+
+/// A `LIMIT` with no sort key (`docs/sql-from-rows-plan.md`, section 2): the scan's rows, or its
+/// error, are the reference's, which takes each row's `WHERE` and then its outputs. Counted: the
+/// statements that fail, and those that would fail otherwise with every row's `WHERE` first.
+#[test]
+fn a_limit_alone_gives_the_references_rows_or_its_first_error() {
+    let (_c, _magoi, db) = setup_tables("sql_order_oracle_limit");
+    let mut rng = Rng::new(20_261_222);
+    let rows = model::rows(&mut rng, 60);
+    let mut tx = db.begin().unwrap();
+    twins(&mut tx, &rows);
+    let (mut ran, mut failed, mut otherwise) = (0, 0, 0);
+    for _ in 0..4_000 {
+        let mut g = Gen { rng: &mut rng };
+        let mut filter = random_where(&mut g, &indexes());
+        let mut outputs: Vec<E> = (0..1 + g.rng.below(2))
+            .map(|_| {
+                let ty = g.any_type();
+                g.of(ty, 2)
+            })
+            .collect();
+        let window = (g.rng.below(5), g.rng.below(30));
+        let mut text = String::from("SELECT id");
+        for o in &mut outputs {
+            text.push_str(", ");
+            write(o, &mut text);
+        }
+        text.push_str(" FROM sc WHERE ");
+        write(&mut filter, &mut text);
+        text.push_str(&format!(" LIMIT {} OFFSET {}", window.1, window.0));
+        let reference = |alone| {
+            let made = reference(
+                &rows,
+                Some(&filter),
+                &[],
+                &outputs,
+                Some(window),
+                alone,
+                false,
+            );
+            made.map(|(made, _, _)| made)
+        };
+        let want = reference(true);
+        let prepared = sql::prepare(&text).unwrap();
+        let got = result(execute_written(&mut tx, &prepared, &Params::new()), &text);
+        assert_eq!(got, want, "{text}");
+        ran += usize::from(want.is_ok());
+        failed += usize::from(want.is_err());
+        otherwise += usize::from(reference(false) != want);
+    }
+    eprintln!("order_oracle, a LIMIT alone: {ran} ran, {failed} failed, {otherwise} otherwise");
+    assert!(
+        ran > 0 && failed > 0 && otherwise > 0,
+        "{ran} {failed} {otherwise}"
+    );
 }
 
 /// An index read alone under keys, forced (`docs/sql-new-reads-plan.md`, sections 14 and 18):

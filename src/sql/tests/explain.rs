@@ -1225,7 +1225,7 @@ fn subqueries() {
             "SELECT d.n FROM (SELECT n FROM u WHERE k = 1 LIMIT 5) AS d WHERE d.n > 'a'",
             s(&[
                 "scan (subquery 0) AS d",
-                "  subquery 0, in FROM, run once and held",
+                "  subquery 0, in FROM, run once, its rows read as they are made",
                 "    limit 5",
                 "      search u",
                 "        index u_k: k = 1",

@@ -329,13 +329,17 @@ impl Writer {
         self.node(&subquery.node, depth + 1, &subquery.captures, Some(naming));
     }
 
-    /// A subquery in `FROM`: its header, then its block, which sees nothing outside it.
-    fn derived(&mut self, derived: &Derived, depth: usize) {
+    /// A subquery in `FROM`: its header, then its block, which sees nothing outside it. One its
+    /// block reads `first`, and which runs once, has its rows read as they are made
+    /// (`docs/sql-from-rows-plan.md`, section 3), unless as many as may be are open when the
+    /// statement runs, which no plan tells.
+    fn derived(&mut self, derived: &Derived, depth: usize, first: bool) {
         self.written.insert(derived.id);
-        self.plain(
-            depth,
-            format!("subquery {}, in FROM, run once and held", derived.id),
-        );
+        let how = match first && derived.once {
+            true => "run once, its rows read as they are made",
+            false => "run once and held",
+        };
+        self.plain(depth, format!("subquery {}, in FROM, {how}", derived.id));
         self.node(&derived.node, depth + 1, &[], None);
     }
 
@@ -785,7 +789,7 @@ impl Writer {
         };
         self.plain(depth, format!("{word} {}", source_text(source)));
         if let Source::Derived(derived) = source {
-            self.derived(derived, depth + 1);
+            self.derived(derived, depth + 1, true);
         }
         self.access(source, access, depth + 1, scope, ids);
         self.columns(source, index_of(access), depth + 1);
@@ -1073,7 +1077,7 @@ impl Writer {
                 } else {
                     self.plain(depth, format!("hold {}", source_text(source)));
                     if let Source::Derived(derived) = source {
-                        self.derived(derived, depth + 1);
+                        self.derived(derived, depth + 1, false);
                     }
                     self.access(source, access, depth + 1, scope, false);
                     self.columns(source, index_of(access), depth + 1);

@@ -23,7 +23,9 @@
 //! **A statement with a tail** (`docs/sql-order-limit-plan.md`, section 7) takes its
 //! rows through [`order::rows`]: read, filter, sort keys, sort, window, and only then
 //! the outputs, the assignments or the ids, for the window's rows alone. A statement
-//! with no tail takes the path here, as before. Every read can be told to stop: its
+//! with no tail takes the path here, and so does one whose tail is a `LIMIT` alone
+//! (`docs/sql-from-rows-plan.md`, section 2): each row given as it is read, those of the
+//! window counted off. Every read can be told to stop: its
 //! `each` answers [`ControlFlow::Break`] once it has what it needs.
 //!
 //! **An aggregate query and `SELECT DISTINCT`** (`docs/sql-aggregates-plan.md`, section
@@ -43,8 +45,10 @@
 //! **Subqueries** (`docs/sql-subqueries-plan.md`, section 15) are run by the [`Runner`]
 //! of [`subquery`], one a statement, made before its first read and dropped before a
 //! write's batch call; every evaluation here takes its [`Env`]. A read whose ranges are
-//! made when it opens ([`Access::Made`]) makes them from that environment, and a subquery
-//! in `FROM` ([`Source::Derived`]) is read from the rows the runner keeps.
+//! made when it opens ([`Access::Made`]) makes them from that environment. A subquery
+//! in `FROM` ([`Source::Derived`]) that a block run once reads first, as its one source or
+//! the first step of its loops, hands its rows on as they are made
+//! (`docs/sql-from-rows-plan.md`); any other is read from the rows the runner keeps.
 
 mod group;
 pub(super) mod join;
@@ -69,9 +73,16 @@ use super::{Error, ResultSet};
 use crate::engine::{self, BTreeError, Connector, RecordKey, StopReason};
 use crate::model::tables::{self, Chosen, Table, TableDef, Tx, Value};
 use join::held_bytes;
-use memory::{Charge, Memory, Most};
+use memory::{Charge, Handed, Memory, Most};
+use order::Cut;
 use std::sync::Arc;
 use subquery::Runner;
+
+/// What a row is given to: an answer that can stop the rows. A trait object, since
+/// [`query_each`] would else be instantiated without end: it runs a compound through
+/// [`union::rows`] and each arm through itself, and reads the rows of a subquery in `FROM`
+/// from a run of itself.
+pub(super) type Each<'a> = dyn FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error> + 'a;
 
 /// How many times fewer than the rows a walk would pass the ids gathered must be for each
 /// to be read by its id, at a table of up to 300,000 rows: measured by the load tool's
@@ -395,8 +406,9 @@ impl Read<'_> {
 }
 
 /// The rows of `source` that `read` takes, each given to `each` with its id, which can
-/// stop them: with no tail as the access reads them, every row the filter keeps; with
-/// one, the window's rows in their order ([`order::rows`]).
+/// stop them: with no tail as the access reads them, every row the filter keeps; with a
+/// `LIMIT` alone those of its window, as they come ([`order::as_they_come`]); with any other
+/// tail, the window's rows in their order ([`order::rows`]).
 fn taken<C: Connector>(
     tx: &Tx<C>,
     source: &Source,
@@ -404,8 +416,21 @@ fn taken<C: Connector>(
     env: &Env<'_>,
     mut each: impl FnMut(Option<u64>, Vec<Value>) -> Result<ControlFlow<()>, Error>,
 ) -> Result<(), Error> {
+    if let Some(window) = order::as_they_come(read) {
+        if window.count == 0 {
+            return Ok(());
+        }
+        let mut cut = Cut::new(window);
+        return self::read(tx, source, read.access, env, read.factor, |id, row| {
+            if !keeps(read.filter, &row, env)? || cut.skips() {
+                return Ok(ControlFlow::Continue(()));
+            }
+            let flow = each(id, row)?;
+            Ok(cut.after(flow))
+        });
+    }
     if read.has_tail() {
-        for (id, row) in order::rows(tx, source, read, env)? {
+        for (id, row) in Handed::new(order::rows(tx, source, read, env)?, env) {
             if each(id, row)?.is_break() {
                 break;
             }
@@ -626,7 +651,22 @@ pub(super) fn query_each<C: Connector>(
             });
         }
         let held = keys_held.as_deref();
-        for row in order::joined(tx, input, order, *window, held, env, limits)? {
+        if let (true, None, Some(window)) = (order.is_empty(), held, *window) {
+            // With a `LIMIT` alone, each of its window's as it comes, likewise.
+            if window.count == 0 {
+                return Ok(());
+            }
+            let mut cut = Cut::new(window);
+            return input_rows(tx, input, env, limits, |row| {
+                if cut.skips() {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let flow = each(outputs(output, &row, env)?)?;
+                Ok(cut.after(flow))
+            });
+        }
+        let rows = order::joined(tx, input, order, *window, held, env, limits)?;
+        for row in Handed::new(rows, env) {
             if each(outputs(output, &row, env)?)?.is_break() {
                 break;
             }
@@ -718,12 +758,7 @@ fn read<C: Connector>(
             }
         }
         (Source::Derived(derived), Access::Scan) => {
-            let rows = env.subqueries.derived(derived)?;
-            for row in rows.iter() {
-                if each(None, row.clone())?.is_break() {
-                    break;
-                }
-            }
+            (env.subqueries).derived_each(derived, &mut |row| each(None, row))?;
         }
         (
             Source::Table(table, alias),
@@ -1553,6 +1588,24 @@ pub(super) mod note {
     #[cfg(test)]
     pub(in crate::sql) fn runs() -> u64 {
         RUNS.replace(0)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static HANDED_ON: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A run of a subquery in `FROM` that hands its rows on
+    /// (`docs/sql-from-rows-plan.md`, section 4), counted by `run` too.
+    pub(super) fn hand_on() {
+        #[cfg(test)]
+        HANDED_ON.with(|n| n.set(n.get() + 1));
+    }
+
+    /// The runs that handed their rows on since the last call, on this thread.
+    #[cfg(test)]
+    pub(in crate::sql) fn handed_on() -> u64 {
+        HANDED_ON.replace(0)
     }
 
     #[cfg(test)]

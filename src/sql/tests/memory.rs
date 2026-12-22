@@ -77,9 +77,10 @@ fn each_holder_of_rows_is_counted() {
         ("SELECT id FROM n ORDER BY k", ROWS * 3 * V),
         // Less the rows a `LIMIT` drops, each once the next is in.
         ("SELECT id FROM n ORDER BY k LIMIT 10", 11 * 3 * V),
-        // A `LIMIT` alone, of one table and of a join.
-        ("SELECT id FROM n LIMIT 1000", ROWS * 2 * V),
-        ("SELECT n.id FROM n, m LIMIT 50", 50 * 4 * V),
+        // A `LIMIT` alone, of one table and of a join, holds nothing: the result
+        // (`docs/sql-from-rows-plan.md`, section 2).
+        ("SELECT id FROM n LIMIT 1000", ROWS * V),
+        ("SELECT n.id FROM n, m LIMIT 50", 50 * V),
         // Groups: each its key, its state and its row.
         ("SELECT k, count(*) FROM n GROUP BY k", ROWS * (V + group)),
         // What a `DISTINCT` aggregate keeps, and the value of a `min`.
@@ -93,15 +94,21 @@ fn each_holder_of_rows_is_counted() {
             2 * (2 * ROWS * V),
         ),
         ("SELECT id FROM n UNION ALL SELECT id FROM m", 2 * ROWS * V),
-        // A subquery in `FROM`, kept to the end beside the result; in a join, with the copy
-        // its step reads.
+        // A subquery in `FROM` read first, its rows handed on: what is left of them beside the
+        // result, and in a join beside the row in hand's group (`docs/sql-from-rows-plan.md`).
         (
             "SELECT s.id, s.k FROM (SELECT DISTINCT id, k FROM n) s",
-            2 * (ROWS * 2 * V),
+            ROWS * 2 * V,
         ),
         (
             "SELECT count(*) FROM (SELECT DISTINCT id, k FROM n) s, m",
-            2 * (ROWS * 2 * V) + STATE + 4 * V,
+            (ROWS - 1) * 2 * V + STATE + 4 * V,
+        ),
+        // One read later in the loops: kept to the end, with the copy its step reads and the one
+        // it holds not counted.
+        (
+            "SELECT count(*) FROM m LEFT JOIN (SELECT DISTINCT id, k FROM n) s ON s.id = m.id",
+            2 * (ROWS * 2 * V),
         ),
         // An `IN`'s set, of values and of rows.
         ("SELECT id FROM n WHERE id IN (SELECT k FROM m)", ROWS * V),
@@ -129,6 +136,74 @@ fn what_a_run_of_a_subquery_held_is_given_back() {
     let text = "SELECT id, (SELECT m.id FROM m WHERE m.id > n.id ORDER BY m.k LIMIT 1 OFFSET 20)                 FROM n";
     // The last run's sort, of 22 rows and their keys, beside the rows given before it.
     assert_takes(&mut tx, text, (ROWS - 1) * 2 * V + 22 * 3 * V);
+}
+
+/// A sort's rows are counted until each is taken (`docs/sql-from-rows-plan.md`, section 2): an
+/// item that holds rows of its own, run for the first of them, holds them beside the rest, of
+/// one table, of a join and of a compound. (A grouping's: the join over a `DISTINCT` of
+/// [`each_holder_of_rows_is_counted`].)
+#[test]
+fn what_is_left_of_the_rows_handed_on_is_counted() {
+    let (_c, _magoi, db) = setup_tables("sql_memory_handed");
+    let mut tx = made(&db);
+    // It holds 22 rows of two values and a key at a time.
+    let item =
+        |id: &str| format!("(SELECT m.id FROM m WHERE m.id > {id} ORDER BY m.k LIMIT 1 OFFSET 20)");
+    let run = 22 * 3 * V;
+    for (text, wanted) in [
+        (
+            format!("SELECT {} FROM n ORDER BY k", item("n.id")),
+            (ROWS - 1) * 2 * V + run,
+        ),
+        (
+            format!(
+                "SELECT {} FROM n CROSS JOIN n o WHERE o.id = n.id ORDER BY n.k",
+                item("n.id")
+            ),
+            (ROWS - 1) * 4 * V + run,
+        ),
+        // Under a query that holds nothing but its group, there from the second row on; and that
+        // of a compound's sort.
+        (
+            format!(
+                "SELECT count({}) FROM (SELECT id, k FROM n ORDER BY k LIMIT 1000) s",
+                item("s.id")
+            ),
+            (ROWS - 2) * 2 * V + STATE + 2 * V + run,
+        ),
+        (
+            format!(
+                "SELECT count({}) FROM (SELECT id, k FROM n WHERE id < 20 UNION ALL \
+                 SELECT id, k FROM n WHERE id >= 40 ORDER BY k LIMIT 1000) s",
+                item("s.id")
+            ),
+            (2 * 20 - 2) * 2 * V + STATE + 2 * V + run,
+        ),
+    ] {
+        assert_takes(&mut tx, &text, wanted);
+    }
+}
+
+/// A `LIMIT` alone gives each row as it comes: a statement past its memory reads no more, and
+/// not the rest of the window.
+#[test]
+fn a_limit_alone_past_its_memory_reads_no_more() {
+    let (_c, _magoi, db) = setup_tables("sql_memory_limit");
+    let mut tx = made(&db);
+    for text in [
+        "SELECT id FROM n LIMIT 50",
+        "SELECT id FROM n LIMIT 50 OFFSET 0",
+    ] {
+        let limits = Limits {
+            memory: 10 * V,
+            ..Limits::default()
+        };
+        exec::note::take();
+        let stopped = run_within(&mut tx, text, limits);
+        assert!(matches!(stopped, Err(Error::Stopped(StopReason::Memory))));
+        // The eleventh row passes the limit, and the next meets the flag.
+        assert_eq!(exec::note::take(), (0, 12), "{text}");
+    }
 }
 
 #[test]

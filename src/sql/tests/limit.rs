@@ -10,6 +10,7 @@ use super::oracle::{indexes, twins};
 use super::support::{Sim, assert_invalid, at, query, run, run_committed, setup_tables};
 use crate::model::tables::{Tx, Value};
 use crate::sql::exec::{self, note};
+use crate::sql::plan::{Choices, Rewrites};
 use crate::sql::{self, Error, Params, ResultSet};
 use crate::test_support::Rng;
 
@@ -229,6 +230,85 @@ fn the_read_stops_at_the_rows_wanted() {
     assert_eq!(counted("UPDATE t SET a = 9 LIMIT 2", 16), (0, 2));
     // Rows 0 and 1 now hold 9: the first row of `a = 1` is the sixth.
     assert_eq!(counted("DELETE FROM t WHERE a = 1 LIMIT 1", 16), (0, 6));
+}
+
+/// A `LIMIT` alone gives its rows as they come (`docs/sql-from-rows-plan.md`, section 2), so
+/// the first error met, row by row, is the one raised: an output's of a row given before the
+/// filter's of a row after it, as with no `LIMIT`; of one table and of a join. A write
+/// evaluates its assignments so too, and changes nothing.
+#[test]
+fn the_first_error_met_is_raised() {
+    let (_c, _magoi, db) = setup_tables("sql_limit_errors");
+    run_committed(&db, "CREATE TABLE t (a INTEGER, b INTEGER)").unwrap();
+    run_committed(&db, "INSERT INTO t VALUES (1, 1), (0, 1), (1, 0)").unwrap();
+    let mut tx = db.begin().unwrap();
+    for (text, failed) in [
+        ("SELECT 1 / a FROM t WHERE 2 / b > 0", "1 / a"),
+        ("SELECT 1 / a FROM t WHERE 2 / b > 0 LIMIT 5", "1 / a"),
+        (
+            "SELECT 1 / a FROM t WHERE 2 / b > 0 LIMIT 5 OFFSET 1",
+            "1 / a",
+        ),
+        (
+            "SELECT 1 / a FROM t WHERE 2 / b > 0 LIMIT 5 OFFSET 2",
+            "2 / b",
+        ),
+        (
+            "SELECT 1 / t.a FROM t CROSS JOIN t o WHERE o.a = 0 AND 2 / t.b > 0 LIMIT 5",
+            "1 / t.a",
+        ),
+        ("UPDATE t SET b = 1 / a WHERE 2 / b > 0 LIMIT 5", "1 / a"),
+    ] {
+        match run(&mut tx, text) {
+            Err(Error::Evaluation { what, span }) => {
+                assert_eq!(
+                    (what, span),
+                    ("division by zero", at(text, failed)),
+                    "{text}"
+                );
+            }
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        query(&mut tx, "SELECT b FROM t LIMIT 1"),
+        [[Value::Integer(1)]]
+    );
+    // The rows before the first that fails.
+    assert_eq!(
+        query(&mut tx, "SELECT 1 / a FROM t WHERE 2 / b > 0 LIMIT 1"),
+        [[Value::Integer(1)]]
+    );
+}
+
+/// An `EXISTS` whose sort keys are cleared keeps its read in their index's order, with its
+/// budget: past it, it gives up onto its fallback, though it is then a `LIMIT` alone.
+#[test]
+fn a_read_in_order_whose_keys_are_cleared_keeps_its_budget() {
+    let (_c, _magoi, db) = setup_tables("sql_limit_cleared");
+    let mut tx = db.begin().unwrap();
+    run(&mut tx, "CREATE TABLE t (k INTEGER, a INTEGER)").unwrap();
+    run(&mut tx, "CREATE INDEX t_k ON t (k)").unwrap();
+    for i in 0..40 {
+        run(&mut tx, &format!("INSERT INTO t VALUES ({i}, 0)")).unwrap();
+    }
+    let text = "SELECT EXISTS (SELECT 1 FROM t WHERE a > 0 ORDER BY k LIMIT 3) FROM t LIMIT 1";
+    let prepared = sql::prepare(text).unwrap();
+    // Stage 1's rewrites alone: with the proofs its keys are gone before its read is chosen.
+    let choices = Choices {
+        rewrites: Rewrites::Conditions,
+        ..Choices::default()
+    };
+    let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), &choices).unwrap();
+    let debug = format!("{plan:?}");
+    assert!(debug.contains("ids: InIndexOrder"), "{debug}");
+    let was = exec::order::budget::set(true);
+    note::take();
+    let rows = exec::run_with(&mut tx, plan, 0);
+    exec::order::budget::set(was);
+    assert_eq!(rows.unwrap().rows(), [[Value::Boolean(false)]]);
+    // One row by id, then the scan; and the row of the statement's own.
+    assert_eq!(note::take(), (1, 41));
 }
 
 /// The outputs are evaluated for the rows returned alone, the filter for the rows

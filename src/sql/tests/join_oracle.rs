@@ -40,6 +40,10 @@
 //!   too; every other check in the default order, those that cannot fail first, held to it
 //!   wherever it runs, which holds that plan's section 3: the same rows where the order
 //!   written gives them.
+//! - **A subquery in `FROM` that hands its rows on** (`docs/sql-from-rows-plan.md`, section
+//!   6): every run of the first test that hands one's rows on gives the rows it gives with
+//!   every one held, in the same order (`support::run_both`, counted). The other two tests
+//!   draw no subquery in `FROM`.
 //! - **And a fold**: where nothing fails, the rows are those of `FROM` folded from left
 //!   to right, each join made of all it is written after (an inner join a filter of the
 //!   pairs, `LEFT` keeping the left rows that match nothing, `RIGHT` the right ones), and
@@ -53,7 +57,7 @@ use super::support::{
     ANALYSED_SEED, Facts, SUBJOINED_SEED, analysed, check_known, execute_written, subjoined_share,
     written,
 };
-use super::support::{Sim, setup_tables};
+use super::support::{Sim, both, run_both, setup_tables};
 use crate::model::tables::{Column, Index, Table, TableDef, Tx, Type, Value};
 use crate::sql::exec::note::{self, Rule};
 use crate::sql::exec::{self, Factor, HOLD_BYTES, WALK_FACTOR};
@@ -1434,7 +1438,7 @@ fn a_join_gives_what_its_reference_gives() {
         if let Node::Join { fills, .. } = &plan.0 {
             seen.fills += usize::from(!fills.is_empty());
         }
-        let got = result(exec::run_held(&mut tx, plan, 0, u64::MAX), &text);
+        let got = result(run_both(&mut tx, plan, 0, u64::MAX), &text);
         if let Ok(rows) = &got {
             check_known(&tx, &text, rows, true, &mut facts);
         }
@@ -1512,7 +1516,7 @@ fn a_join_gives_what_its_reference_gives() {
                 for factor in FACTORS {
                     for budget in BUDGETS {
                         let plan = sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No);
-                        let other = result(exec::run_held(&mut tx, plan, factor, budget), &text);
+                        let other = result(run_both(&mut tx, plan, factor, budget), &text);
                         let what = format!("{text}\n{order:?} {reads:?} {factor} {budget}");
                         match (&other, &got) {
                             (Ok(a), Ok(b)) if carried => {
@@ -1544,7 +1548,7 @@ fn a_join_gives_what_its_reference_gives() {
                 let plan = sql::create_plan_with(tx, &prepared, &Params::new(), &choices).unwrap();
                 super::support::check_text(&plan);
                 let order = loop_order(&plan);
-                let got = result(exec::run_held(tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
+                let got = result(run_both(tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
                 (order, got)
             };
             let (chosen_order, chosen) = run(&mut tx, LoopOrder::Chosen, Some(lengths.clone()));
@@ -1593,10 +1597,7 @@ fn a_join_gives_what_its_reference_gives() {
                         LoopOrder::Chosen => {}
                     }
                 }
-                let proved = result(
-                    exec::run_held(&mut tx, plan, WALK_FACTOR, HOLD_BYTES),
-                    &text,
-                );
+                let proved = result(run_both(&mut tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
                 match (&proved, &written) {
                     (Ok(a), Ok(b)) => {
                         assert_eq!(sorted(a.clone()), sorted(b.clone()), "{text}: the proofs");
@@ -1621,7 +1622,7 @@ fn a_join_gives_what_its_reference_gives() {
             ] {
                 let plan = sql::create_plan_with(&tx, &prepared, &Params::new(), choices).unwrap();
                 super::support::check_text(&plan);
-                let got = result(exec::run_held(&mut tx, plan, factor, HOLD_BYTES), &text);
+                let got = result(run_both(&mut tx, plan, factor, HOLD_BYTES), &text);
                 if let (Ok(a), Ok(b)) = (&got, &written) {
                     let tuning = choices.tuning;
                     assert_eq!(
@@ -1658,10 +1659,7 @@ fn a_join_gives_what_its_reference_gives() {
                     seen.counted += usize::from(note::counts() > 0);
                     super::support::check_text(&plan);
                     plans.push(format!("{:?}", plan.0));
-                    let got = result(
-                        exec::run_held(&mut tx, plan, WALK_FACTOR, HOLD_BYTES),
-                        &text,
-                    );
+                    let got = result(run_both(&mut tx, plan, WALK_FACTOR, HOLD_BYTES), &text);
                     if let (Ok(a), Ok(b)) = (&got, &written) {
                         assert_eq!(sorted(a.clone()), sorted(b.clone()), "{text}: {pick:?}");
                         seen.counted_against_written += 1;
@@ -1676,7 +1674,7 @@ fn a_join_gives_what_its_reference_gives() {
                 let plan = sql::create_plan(atx, &prepared, &Params::new()).unwrap();
                 seen.analysed_met += usize::from(note::analysed_reads() > 0);
                 super::support::check_text(&plan);
-                let got = result(exec::run_held(atx, plan, WALK_FACTOR, HOLD_BYTES), &text);
+                let got = result(run_both(atx, plan, WALK_FACTOR, HOLD_BYTES), &text);
                 if let (Ok(a), Ok(b)) = (&got, &written) {
                     assert_eq!(sorted(a.clone()), sorted(b.clone()), "{text}: analysed");
                     seen.analysed_against_written += 1;
@@ -1739,6 +1737,9 @@ fn a_join_gives_what_its_reference_gives() {
         let chosen = loop_order(&plan);
         assert!(shape.allows(&chosen), "{text}: {chosen:?}");
     }
+    let both = both();
+    eprintln!("join_oracle, handed on: {both:?}");
+    assert!(both.handed_on > 0, "{both:?}");
     eprintln!("join_oracle: {seen:?}");
     eprintln!("join_oracle: {subjoined_ran} planned with joins, {subjoined_met} made one");
     assert!(

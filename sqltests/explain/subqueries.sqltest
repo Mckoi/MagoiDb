@@ -154,7 +154,7 @@ test a-subquery-in-from {
     @columns plan TEXT
     @rows ordered {
         'scan (subquery 0) AS d'
-        '  subquery 0, in FROM, run once and held'
+        '  subquery 0, in FROM, run once, its rows read as they are made'
         '    limit 3'
         '      search t'
         '        index t_pkey: id > 1'
@@ -309,7 +309,7 @@ test carried-in {
     @columns plan TEXT
     @rows ordered {
         'scan (subquery 0) AS d'
-        '  subquery 0, in FROM, run once and held'
+        '  subquery 0, in FROM, run once, its rows read as they are made'
         '    having count(*) > 0'
         '      group by k'
         '        aggregates: count(*)'
@@ -325,7 +325,7 @@ test carried-in {
     @columns plan TEXT
     @rows ordered {
         'scan (subquery 0) AS d'
-        '  subquery 0, in FROM, run once and held'
+        '  subquery 0, in FROM, run once, its rows read as they are made'
         '    union all'
         '      arm 1'
         '        search t'
@@ -482,5 +482,81 @@ test a-value-from-a-subquery {
         '        output: "max(x.id)" INTEGER = max(id)'
         '    joining: q.id = (subquery 0)'
         'output: id INTEGER = p.id, id INTEGER = q.id'
+    }
+}
+
+# A subquery in FROM that stays: read first by a block that runs once, its rows are read as
+# they are made; read later in the loops, or first in a subquery run for each row, it is held
+# (docs/sql-from-rows-plan.md, section 3).
+@setup t
+test read-as-its-rows-are-made {
+    EXPLAIN SELECT d.k, t.id FROM (SELECT DISTINCT k FROM u) d LEFT JOIN t ON t.a = d.k;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan (subquery 0) AS d'
+        '    subquery 0, in FROM, run once, its rows read as they are made'
+        '      distinct'
+        '        scan u'
+        '          columns: k'
+        '      output: k INTEGER = k'
+        '  fill with NULLs'
+        '    hold t'
+        '      columns: id, a'
+        '      keyed by: t.a = d.k'
+        '      joining: t.a = d.k'
+        'output: k INTEGER = d.k, id INTEGER = t.id'
+    }
+    EXPLAIN SELECT d.k, t.id FROM t LEFT JOIN (SELECT DISTINCT k FROM u) d ON t.a = d.k;
+    @columns plan TEXT
+    @rows ordered {
+        'join'
+        '  scan t'
+        '    columns: id, a'
+        '  fill with NULLs'
+        '    hold (subquery 0) AS d'
+        '      subquery 0, in FROM, run once and held'
+        '        distinct'
+        '          scan u'
+        '            columns: k'
+        '        output: k INTEGER = k'
+        '      keyed by: t.a = d.k'
+        '      joining: t.a = d.k'
+        'output: k INTEGER = d.k, id INTEGER = t.id'
+    }
+    EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT k FROM u LIMIT 2) d WHERE d.k > t.a) AS n FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  columns: id, a'
+        'output: id INTEGER = id, n INTEGER = (subquery 1)'
+        '  subquery 1, run for each row'
+        '    group'
+        '      aggregates: count(*)'
+        '      scan (subquery 0) AS d'
+        '        subquery 0, in FROM, run once and held'
+        '          limit 2'
+        '            scan u'
+        '              columns: k'
+        '          output: k INTEGER = k'
+        '        filter: k > outer(a)'
+        '    output: "count(*)" INTEGER = count(*)'
+    }
+    EXPLAIN SELECT id, (SELECT count(*) FROM (SELECT k FROM u LIMIT 2) d) AS n FROM t;
+    @columns plan TEXT
+    @rows ordered {
+        'scan t'
+        '  columns: id'
+        'output: id INTEGER = id, n INTEGER = (subquery 1)'
+        '  subquery 1, run at most once'
+        '    group'
+        '      aggregates: count(*)'
+        '      scan (subquery 0) AS d'
+        '        subquery 0, in FROM, run once, its rows read as they are made'
+        '          limit 2'
+        '            scan u'
+        '              columns: k'
+        '          output: k INTEGER = k'
+        '    output: "count(*)" INTEGER = count(*)'
     }
 }

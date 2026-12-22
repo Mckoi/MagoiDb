@@ -1097,7 +1097,7 @@ fn what_a_subquerys_holder_does_not_read() {
             &[
                 "join",
                 "  scan (subquery 0) AS t",
-                "    subquery 0, in FROM, run once and held",
+                "    subquery 0, in FROM, run once, its rows read as they are made",
                 "      scan orders",
                 "      output: id INTEGER = id, user_id INTEGER = user_id, \
                  total INTEGER = total, at INTEGER = at",

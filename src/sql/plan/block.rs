@@ -438,10 +438,16 @@ fn read_block<C: Connector>(
 #[inline(never)]
 fn read_own<C: Connector>(
     cx: &Cx<'_, C>,
-    block: Block,
+    mut block: Block,
     estimated: bool,
     once: bool,
 ) -> Result<Node, Error> {
+    // Whether this block runs once is known here, whichever block planned the subquery.
+    for source in &mut block.sources {
+        if let Source::Derived(derived) = source {
+            derived.once = once;
+        }
+    }
     if block.sources.len() > 1 {
         return join::read(cx, block, estimated, once);
     }

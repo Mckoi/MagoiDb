@@ -237,3 +237,41 @@ test merged-at-the-edges {
         1
     }
 }
+
+# A subquery read first hands its rows on as they are made (docs/sql-from-rows-plan.md,
+# section 5): an error in a row the statement does not reach is not raised, as SQLite 3.50.4
+# has it for a LIMIT and a UNION ALL; one it reaches is, and a grouping and a sort meet every
+# row before they give the first.
+test an-error-in-a-row-not-reached {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, x INTEGER);
+    INSERT INTO t VALUES (1, 1), (2, 2), (3, 3), (4, 0), (5, 5);
+    SELECT * FROM (SELECT id, 6 / x AS v FROM t LIMIT 900) s LIMIT 3;
+    @rows ordered {
+        1, 6
+        2, 3
+        3, 2
+    }
+    SELECT * FROM (SELECT id, 6 / x AS v FROM t LIMIT 900) s LIMIT 4;
+                              ^^^^^
+    @error Evaluation "division by zero"
+    SELECT v FROM (SELECT id, 6 / x AS v FROM t UNION ALL SELECT id, x FROM t) s LIMIT 2;
+    @rows ordered {
+        6
+        3
+    }
+    SELECT s.v, u.id FROM (SELECT id, 6 / x AS v FROM t LIMIT 900) s JOIN t u ON u.id = s.id LIMIT 3;
+    @rows {
+        6, 1
+        3, 2
+        2, 3
+    }
+    SELECT * FROM (SELECT max(6 / x) AS v FROM t GROUP BY id) s LIMIT 1;
+                              ^^^^^
+    @error Evaluation "division by zero"
+    SELECT * FROM (SELECT id FROM t ORDER BY 6 / x LIMIT 5) s LIMIT 1;
+                                             ^^^^^
+    @error Evaluation "division by zero"
+    SELECT 1 / (s.id - 2) FROM (SELECT id, 6 / x AS v FROM t LIMIT 900) s;
+           ^^^^^^^^^^^^^^
+    @error Evaluation "division by zero"
+}

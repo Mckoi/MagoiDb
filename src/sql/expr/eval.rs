@@ -33,7 +33,7 @@ use super::text;
 use super::{ArithmeticOp, Bound, By, CompareOp, Fails, RowForm, Subquery, cast};
 use crate::model::tables::{Collations, Value};
 use crate::sql::Error;
-use crate::sql::exec::memory::Memory;
+use crate::sql::exec::{Each, memory::Memory};
 use crate::sql::plan::Derived;
 
 type Evaluated<'a> = Fails<Cow<'a, Value>>;
@@ -126,6 +126,12 @@ pub(in crate::sql) trait Subqueries {
     /// The rows of a subquery in `FROM` (`docs/sql-subqueries-plan.md`, section 10), in
     /// its query's order: run when it is first read, and kept for the statement.
     fn derived(&self, derived: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error>;
+
+    /// The rows of a subquery in `FROM` that a block reads first, in its query's order, each
+    /// given to `each`, which can stop them (`docs/sql-from-rows-plan.md`, section 3): those
+    /// kept, if it has run; else as they are made, nothing kept, where that block runs once a
+    /// statement and few enough are open; else run and kept, as [`Subqueries::derived`] does.
+    fn derived_each(&self, derived: &Derived, each: &mut Each<'_>) -> Result<(), Error>;
 
     /// A row subquery's one row for `row` (`docs/sql-row-values-plan.md`, section 6): its
     /// columns' values, NULLs for no row, an error for a second. Run when an element is
@@ -673,6 +679,10 @@ impl Subqueries for NoSubqueries {
     }
 
     fn derived(&self, _: &Derived) -> Result<Rc<Vec<Vec<Value>>>, Error> {
+        unreachable!("nothing evaluated when the plan is made reads a source")
+    }
+
+    fn derived_each(&self, _: &Derived, _: &mut Each<'_>) -> Result<(), Error> {
         unreachable!("nothing evaluated when the plan is made reads a source")
     }
 

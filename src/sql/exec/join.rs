@@ -4,7 +4,9 @@
 //!   written; each step writes its row at its start, so that every filter reads it as
 //!   any row.
 //! - **The first step** is read once, as a one-table query's source; each row its filter
-//!   keeps is an outer row for the second.
+//!   keeps is an outer row for the second. Where it is a subquery in `FROM`, which pushes its
+//!   rows, the loops are entered once for each as it is made ([`Loops::passed`],
+//!   `docs/sql-from-rows-plan.md`, section 3).
 //! - **A later step** is first read when the first outer row reaches it. A held one is
 //!   read once and the rows its filter keeps are held, up to the budget of bytes the
 //!   statement's held tables take together; past it the rows kept are dropped and it is
@@ -42,7 +44,7 @@ use crate::sql::expr::eval::{Env, eval};
 use crate::sql::names;
 use crate::sql::plan::choose::{BATCH_FIRST, BATCH_IDS, KEPT_LOOKUPS, batch_rows};
 use crate::sql::plan::index::{Made, Template, ranges_for};
-use crate::sql::plan::{Access, Fill, Ids, Keyed, Range, Reading, Source, Step};
+use crate::sql::plan::{Access, Derived, Fill, Ids, Keyed, Range, Reading, Source, Step};
 
 /// The bytes a held row is counted as taking: a fixed number for each value, and the
 /// bytes of a TEXT or a BLOB, or of a reference to one.
@@ -258,6 +260,8 @@ type IdsIter<'a> = Box<dyn Iterator<Item = Result<(u64, Option<Value>), engine::
 
 /// An open read of a table, giving its rows in row id order, or in its index's.
 enum Stream<'a> {
+    /// The one row of a subquery in `FROM` in hand ([`Loops::passed`]), until it is given.
+    One(Option<Vec<Value>>),
     /// The rows of `ranges` of `index` in the index's order, or its reverse: each range's
     /// ids in turn as the index gives them, each row read by its id as it comes, no id
     /// gathered (`docs/sql-ordered-reads-plan.md`, section 4).
@@ -360,6 +364,7 @@ impl<'a> Stream<'a> {
     fn next<C: Connector>(&mut self, tx: &'a Tx<C>) -> Result<Option<Vec<Value>>, Error> {
         match self {
             Stream::Empty => Ok(None),
+            Stream::One(row) => Ok(row.take()),
             Stream::InOrder(read) => read.next(tx),
             Stream::Scan(rows) => match rows.next() {
                 None => Ok(None),
@@ -482,6 +487,18 @@ struct Frame {
     at: usize,
     fill: Option<usize>,
     done: bool,
+}
+
+/// Where the loops' frames start ([`Loops::frames`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Start {
+    /// At the first step, opened by its access.
+    First,
+    /// At the first step, its cursor the one row of a subquery in hand: the rows gathered for a
+    /// batch stay gathered when it is done.
+    Row,
+    /// At the batch gathered, and nothing else.
+    Gathered,
 }
 
 struct Loops<'a, C: Connector> {
@@ -635,26 +652,65 @@ impl<'a, C: Connector> Loops<'a, C> {
         &mut self,
         each: &mut impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
     ) -> Result<(), Error> {
-        match self.frames(each, false) {
+        let done = match self.steps[0].source {
+            Source::Derived(derived) => self.passed(derived, each),
+            _ => self.frames(each, Start::First).map(drop),
+        };
+        match done {
             Err(err) if self.defers() => {
                 self.batch.as_mut().expect("a batch").error = Some(err);
-                self.frames(each, true)
+                self.frames(each, Start::Gathered).map(drop)
             }
             done => done,
         }
     }
 
-    /// The loops' frames, from the first step's, or, where `served`, only the batch gathered.
+    /// The loops over the rows of `derived`, the first step's, entered once for each as it is
+    /// given (`docs/sql-from-rows-plan.md`, section 3), and stopping it where `each` stops them.
+    /// The rows gathered for a batch stay gathered from one row to the next, and are served once
+    /// the subquery ends; an error, its own or the loops', is [`Loops::run`]'s to keep until they
+    /// are. Not inlined, and called above the frames a step is opened from, so that the
+    /// subquery's run lies on as few as may be.
+    #[inline(never)]
+    fn passed(
+        &mut self,
+        derived: &'a Derived,
+        each: &mut impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
+    ) -> Result<(), Error> {
+        debug_assert!(
+            self.starting[0].is_none(),
+            "the side an outer join keeps is read before its group"
+        );
+        debug_assert!(self.first == u64::MAX, "a budget of a table's rows");
+        let subqueries = self.env.subqueries;
+        let mut flow = ControlFlow::Continue(());
+        subqueries.derived_each(derived, &mut |row| {
+            self.states[0].cursor = Cursor::Stream(Stream::One(Some(row)));
+            flow = self.frames(each, Start::Row)?;
+            Ok(flow)
+        })?;
+        match flow.is_continue() && self.gathered() {
+            true => self.frames(each, Start::Gathered).map(drop),
+            false => Ok(()),
+        }
+    }
+
+    /// The loops' frames, from `start`: whether `each` stopped them, or the first step's budget.
     fn frames(
         &mut self,
         each: &mut impl FnMut(Vec<Value>) -> Result<ControlFlow<()>, Error>,
-        served: bool,
-    ) -> Result<(), Error> {
+        start: Start,
+    ) -> Result<ControlFlow<()>, Error> {
         let n = self.steps.len();
         let mut frames: Vec<Frame> = Vec::with_capacity(n);
-        match served {
-            true => self.start_batch(0)?,
-            false => self.enter(0, &mut frames)?,
+        match start {
+            Start::First => self.enter(0, &mut frames)?,
+            Start::Row => frames.push(Frame {
+                at: 0,
+                fill: None,
+                done: false,
+            }),
+            Start::Gathered => self.start_batch(0)?,
         }
         loop {
             // A batch's row served whole, its frames back at the depth it started at.
@@ -663,8 +719,8 @@ impl<'a, C: Connector> Loops<'a, C> {
                 continue;
             }
             let Some(&frame) = frames.last() else {
-                if !self.gathered() {
-                    return Ok(());
+                if start == Start::Row || !self.gathered() {
+                    return Ok(ControlFlow::Continue(()));
                 }
                 self.start_batch(0)?;
                 continue;
@@ -685,7 +741,7 @@ impl<'a, C: Connector> Loops<'a, C> {
                 None => {
                     if !self.next_at(frame.at)? {
                         if self.gave_up {
-                            return Ok(());
+                            return Ok(ControlFlow::Break(()));
                         }
                         frames.pop();
                         if let Some(g) = self.starting[frame.at]
@@ -704,7 +760,7 @@ impl<'a, C: Connector> Loops<'a, C> {
             };
             if next == n {
                 if each(self.row.clone())?.is_break() {
-                    return Ok(());
+                    return Ok(ControlFlow::Break(()));
                 }
             } else if self.gathers(next) {
                 self.gather_outer(frames.len())?;
@@ -1302,7 +1358,8 @@ impl<'a, C: Connector> Loops<'a, C> {
                 let schemas = names::schemas(tx, *system)?;
                 Ok(self.made_whole(system.rows(&schemas)))
             }
-            // Its rows, made at most once a statement, read again from those kept.
+            // A later step's: its rows, made at most once a statement, read again from those
+            // kept. The first step's are given by `passed`.
             (Source::Derived(derived), Access::Scan) => {
                 let rows = self.env.subqueries.derived(derived)?;
                 Ok(self.made_whole(Vec::clone(&rows)))

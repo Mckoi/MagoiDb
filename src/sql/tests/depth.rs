@@ -110,6 +110,74 @@ fn statements() -> Vec<(&'static str, usize, String)> {
     out.extend(conditions());
     out.extend(proofs());
     out.extend(merges());
+    out.extend(from_rows());
+    out
+}
+
+/// The shapes of `docs/sql-from-rows-plan.md`, section 4, whose subqueries in `FROM` lie on the
+/// stack while the query around them runs, up to `subquery::OPEN` of them: `LIMIT`s nested as
+/// deep as the parser takes, alone and each joined to a table; `UNION ALL`s and `DISTINCT`s;
+/// `LIMIT`s with the deepest correlated subqueries in the outermost item; and scalar subqueries
+/// nested, each over three `LIMIT`s of its own. The deepest reads one row of `c`.
+fn from_rows() -> Vec<(&'static str, usize, String)> {
+    let nested = |n: usize, inner: &str, around: &dyn Fn(&str) -> String| {
+        (0..n).fold(inner.to_string(), |q, _| around(&q))
+    };
+    let limit = "SELECT id, i FROM c WHERE id = 0 LIMIT 9";
+    let limits = |q: &str| format!("SELECT id, i FROM ({q}) d LIMIT 9");
+    let mut out = Vec::new();
+    let (n, text) = tallest(20, |n| nested(n, limit, &limits));
+    out.push(("LIMITs in FROM nested", n, text));
+    let (n, text) = tallest(20, |n| {
+        nested(n, limit, &|q| {
+            format!("SELECT d.id, d.i FROM ({q}) d CROSS JOIN c WHERE c.id = d.id LIMIT 9")
+        })
+    });
+    out.push(("LIMITs in FROM nested, each joined", n, text));
+    let (n, text) = tallest(20, |n| {
+        let arms = |q: &str| format!("SELECT id, i FROM ({q}) d UNION ALL SELECT id, i FROM c");
+        format!("{} LIMIT 1", nested(n, "SELECT id, i FROM c", &arms))
+    });
+    out.push(("UNION ALLs in FROM nested, a LIMIT around", n, text));
+    let (n, text) = tallest(20, |n| {
+        nested(n, "SELECT DISTINCT i, j FROM c WHERE id = 0", &|q| {
+            format!("SELECT DISTINCT i, i + j AS j FROM ({q}) d")
+        })
+    });
+    out.push(("DISTINCTs in FROM nested", n, text));
+    // `n` scalar subqueries, each correlated with the one around it, the first with `d`.
+    let correlated = |n: usize| {
+        (0..n).rev().fold(String::new(), |q, l| {
+            let around = match l {
+                0 => "d".to_string(),
+                l => format!("c{}", l - 1),
+            };
+            let inner = match q.is_empty() {
+                true => String::new(),
+                false => format!(" AND {q} IS NOT NULL"),
+            };
+            format!(
+                "(SELECT c{l}.id FROM c c{l} WHERE c{l}.i = {around}.i AND c{l}.id < 1 \
+                 AND c{l}.id >= 0{inner})"
+            )
+        })
+    };
+    let (deep, _) = tallest(20, |n| format!("SELECT {} FROM c d", correlated(n)));
+    let (n, text) = tallest(20, |n| {
+        let from = nested(n, limit, &limits);
+        format!("SELECT {} FROM ({from}) d", correlated(deep))
+    });
+    out.push(("LIMITs in FROM nested, correlated items around", n, text));
+    let (n, text) = tallest(20, |n| {
+        let q = nested(n, "0", &|q| {
+            format!(
+                "(SELECT max(d.i) + max({q}) FROM (SELECT i FROM (SELECT i FROM (SELECT i FROM c \
+                 LIMIT 9) x LIMIT 8) y LIMIT 7) d)"
+            )
+        });
+        format!("SELECT {q} FROM k")
+    });
+    out.push(("scalar subqueries nested, each over three LIMITs", n, text));
     out
 }
 
@@ -2133,6 +2201,12 @@ fn the_tallest_trees_fit_on_a_1_mib_stack() {
                 "a LEFT-joined subquery merged, its WHERE the tallest chain",
                 125
             ),
+            ("LIMITs in FROM nested", 16),
+            ("LIMITs in FROM nested, each joined", 16),
+            ("UNION ALLs in FROM nested, a LIMIT around", 16),
+            ("DISTINCTs in FROM nested", 16),
+            ("LIMITs in FROM nested, correlated items around", 15),
+            ("scalar subqueries nested, each over three LIMITs", 10),
         ]
     );
     // The table, on the test's own thread: only the statements run on the small one.

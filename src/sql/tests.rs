@@ -24,6 +24,7 @@ mod explain_round;
 mod filter_order;
 mod from;
 mod from_oracle;
+mod from_rows;
 mod functions;
 mod group;
 mod group_oracle;

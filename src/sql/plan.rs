@@ -1268,13 +1268,19 @@ impl As {
 /// plan, a [`Node::Query`], a [`Node::Join`] or a [`Node::Union`], `Node::Nothing` while it
 /// is bound, its blocks held until the read half of the block it stands in reads them
 /// (`docs/sql-planner-form-plan.md`, section 6). Its `Debug` form is its name, its columns,
-/// its number and its plan.
+/// its number and its plan, without `once`.
 #[derive(Clone, PartialEq)]
 pub(super) struct Derived {
     pub(super) name: String,
     pub(super) columns: Vec<Column>,
     pub(super) id: usize,
     pub(super) node: Node,
+    /// Whether the block that reads it runs once a statement, so that its rows may be handed
+    /// on as they are made where that block reads it first (`docs/sql-from-rows-plan.md`,
+    /// section 3): set as that block's own reads are chosen (`block::read_own`), and not where
+    /// this is planned, since `sub::copy_of` moves one already planned out of a block run
+    /// often into a set's, which runs once.
+    pub(super) once: bool,
     /// Its blocks, `None` once `node` is its plan.
     pub(super) bound: Option<block::Blocks>,
 }

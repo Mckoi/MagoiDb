@@ -53,6 +53,10 @@
 //!    first four candidates, gives what the second gives, with its exception: a
 //!    subquery's block, always estimated, counts its candidates whatever their number.
 //!
+//! Every query's run that hands the rows of a subquery in `FROM` on gives the rows it gives
+//! with every one held, in the same order (`docs/sql-from-rows-plan.md`, section 6,
+//! `support::run_both`, counted).
+//!
 //! The first and the third hold a statement's result, which a rewrite of subqueries into
 //! joins must leave as it is; the second's count of the exception holds this plan's way.
 
@@ -61,7 +65,7 @@ use std::collections::HashMap;
 use super::model::{self, COLUMNS, E, Failure, Gen, K, e, truth, write};
 use super::oracle::{conjunct, equality, twins};
 use super::support::{ANALYSED_SEED, Facts, SUBJOINED_SEED, check_known, made_joins, subjoined};
-use super::support::{Sim, setup_tables};
+use super::support::{Sim, both, run_both, setup_tables};
 use crate::model::tables::{Tx, Type, Value};
 use crate::sql::exec::Factor;
 use crate::sql::exec::note::{self, Rule};
@@ -1325,7 +1329,7 @@ fn layer(
         Err(err) => panic!("{text}: {err:?}"),
     };
     super::support::check_text(&plan);
-    match sql::exec::run_held(tx, plan, factor, budget) {
+    match run_both(tx, plan, factor, budget) {
         Ok(result) => Ok(result.rows().to_vec()),
         Err(Error::Evaluation { what, span }) => Err((what, (span.start, span.end))),
         Err(err) => panic!("{text}: {err:?}"),
@@ -1726,6 +1730,9 @@ fn random_statements_against_a_reference() {
     let met = MET.with(|m| m.take());
     let rows_met = ROWS_MET.with(|m| m.take());
     let unions_met = UNIONS_MET.with(|m| m.take());
+    let both = both();
+    eprintln!("sub_oracle, handed on: {both:?}");
+    assert!(both.handed_on > 0, "{both:?}");
     eprintln!(
         "sub_oracle: {ran} ran, {failed} failed, {exceptions} exceptions, \
          {checked_constants} values checked with constants, kinds {kinds:?}, \

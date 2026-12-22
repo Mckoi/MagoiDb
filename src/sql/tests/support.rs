@@ -2,6 +2,8 @@
 //! of a statement's parts, and the errors inside a result.
 
 use crate::model::tables::{self, Column, Db, Index, TableDef, Tx, Type, Value};
+use crate::sql::exec;
+use crate::sql::plan::Node;
 use crate::sql::{self, Error, NameError, Params, ResultSet, Span};
 use crate::test_support::SimConnector;
 
@@ -136,6 +138,81 @@ pub(super) fn check_text(plan: &crate::sql::Plan) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// What `f` gives with no more than `most` subqueries in `FROM` handing their rows on at a time
+/// on this thread (`docs/sql-from-rows-plan.md`, section 4), in place of
+/// [`subquery::OPEN`](crate::sql::exec::subquery::OPEN): 0 to hold the rows of every one, as
+/// before that plan.
+pub(super) fn open_at_most<T>(most: usize, f: impl FnOnce() -> T) -> T {
+    let was = crate::sql::exec::subquery::open::set(most);
+    let given = f();
+    crate::sql::exec::subquery::open::set(was);
+    given
+}
+
+/// What [`run_both`] met on this thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Both {
+    /// The runs that handed the rows of a subquery in `FROM` on, held against one that held
+    /// them.
+    pub(super) handed_on: u64,
+    /// Those whose run that held them failed.
+    pub(super) held_failed: u64,
+    /// Those of them that ran.
+    pub(super) ran_past: u64,
+}
+
+thread_local! {
+    static BOTH: std::cell::Cell<Both> = const {
+        std::cell::Cell::new(Both { handed_on: 0, held_failed: 0, ran_past: 0 })
+    };
+}
+
+/// What [`run_both`] met on this thread so far.
+pub(super) fn both() -> Both {
+    BOTH.get()
+}
+
+/// `exec::run_held` of `plan`, which, where it is a query and hands the rows of a subquery in `FROM` on, is
+/// held against a run of the same plan that holds the rows of every one
+/// (`docs/sql-from-rows-plan.md`, section 6): the same rows in the same order wherever that
+/// one runs. Where it fails, the other may run, an error in a row not reached.
+#[track_caller]
+pub(super) fn run_both(
+    tx: &mut Tx<Sim>,
+    plan: sql::Plan,
+    factor: impl Into<exec::Factor>,
+    budget: u64,
+) -> Result<ResultSet, Error> {
+    let factor = factor.into();
+    // A query alone is run twice: a write would write twice.
+    let query = matches!(
+        plan.0,
+        Node::Query { .. } | Node::Join { .. } | Node::Union(_)
+    );
+    let again = (query && format!("{:?}", plan.0).contains("Derived {"))
+        .then(|| sql::Plan(plan.0.clone(), crate::sql::plan::Explain::No));
+    exec::note::handed_on();
+    let given = exec::run_held(tx, plan, factor, budget);
+    if exec::note::handed_on() == 0 || !query {
+        return given;
+    }
+    let again = again.expect("a plan that hands rows on holds a subquery in FROM");
+    let held = open_at_most(0, || exec::run_held(tx, again, factor, budget));
+    assert_eq!(exec::note::handed_on(), 0, "handed on under a limit of 0");
+    let mut both = BOTH.get();
+    both.handed_on += 1;
+    match (&held, &given) {
+        (Ok(held), Ok(given)) => assert_eq!(given.rows(), held.rows(), "handed on, not held"),
+        (Ok(_), Err(err)) => panic!("rows handed on fail where they are held: {err:?}"),
+        (Err(_), given) => {
+            both.held_failed += 1;
+            both.ran_past += u64::from(given.is_ok());
+        }
+    }
+    BOTH.set(both);
+    given
 }
 
 /// Asserts that `result` is [`Error::Unsupported`] for `what`, at `span`.
